@@ -112,6 +112,34 @@ test suite.
 
 ## Install
 
+### One-line install (prebuilt release)
+
+Downloads the tarball matching your OS and CPU from the latest GitHub Release, verifies it
+against the published `SHA256SUMS`, unpacks it under `~/.local/share/rex-explorer/<version>/`,
+and symlinks the binaries into `~/.local/bin` (created if missing):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/bingryan/rex-explorer/main/scripts/install.sh | sh
+```
+
+Or with wget:
+
+```sh
+wget -qO- https://raw.githubusercontent.com/bingryan/rex-explorer/main/scripts/install.sh | sh
+```
+
+Covers macOS (arm64, x86_64) and Linux (x86_64). Re-running upgrades to the newest release;
+the previous version directory stays for rollback. Override the destination with
+`REX_EXPLORER_BIN_DIR` and `REX_EXPLORER_DATA_DIR` if `~/.local/bin` is not your thing.
+
+If `~/.local/bin` is not on your `PATH`, add it:
+
+```sh
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc   # or ~/.bashrc
+```
+
+### Build from source
+
 ```sh
 cargo build --release
 install -m 0755 target/release/rex-explorer ~/.local/bin/
@@ -119,6 +147,8 @@ install -m 0755 target/release/rex-explorer-plugin-example ~/.local/bin/
 install -m 0755 target/release/rex-explorer-plugin-git ~/.local/bin/
 install -m 0755 target/release/rex-explorer-plugin-tasks ~/.local/bin/
 ```
+
+### Verify the setup
 
 Check the local setup with:
 
@@ -141,6 +171,9 @@ require("rex-explorer").setup({
   -- panel_menu_key = "cmd+shift+p",    -- default on macOS; ctrl+shift+p elsewhere; false disables
 })
 ```
+
+With the one-line installer the adapter lives under the installed version directory, e.g.
+`~/.local/share/rex-explorer/v0.1.0/lua/` (the installer prints the exact path).
 
 Reload Rex's config with `rex config reload`.
 
@@ -224,7 +257,7 @@ Built-in palette actions:
 | `skill/SKILL.md` | Embedded agent guide (`rex-explorer skill`) |
 | `AGENTS.md` | Guidance for coding agents: commands, layer rules, conventions, sidebar AGENTS parent-child playbook |
 | `docs` | Current docs; historical specs and research under `docs/archive` |
-| `scripts` | Live Rex verification scripts and `check-rustfmt.sh` |
+| `scripts` | `install.sh` (one-line release installer), live Rex verification scripts, and `check-rustfmt.sh` |
 
 ## Documentation
 
