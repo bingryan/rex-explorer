@@ -126,12 +126,10 @@ fn empty_registry_renders_placeholder_without_selected_block() {
     let text = panel::render_panel(&model, false, 56);
     assert_eq!(
         text,
-        format!(
-            "  \u{f120}   \u{f07b}   \u{f067}   \u{f0c9}   \u{f021} \n\n\
+        "  \u{f120}   \u{f07b}   \u{f067}   \u{f0c9}   \u{f021} \n\n\
 PROJECTS                                               0\n\
 \x20\x20No registered projects\n\
-↑↓ Enter · 1-9 · n new · t/f · r · s help"
-        ),
+↑↓ Enter · 1-9 · n new · t/f · r · s help",
         "empty registry keeps no redundant bottom context"
     );
     assert!(!text.contains('\u{1b}'));
@@ -446,8 +444,7 @@ fn sessions_render_above_projects_with_the_current_one_marked() {
     ]));
     assert_eq!(
         panel::render_panel(&model, false, 56),
-        format!(
-            "  \u{f120}   \u{f07b}   \u{f067}   \u{f0c9}   \u{f021} \n\n\
+        "  \u{f120}   \u{f07b}   \u{f067}   \u{f0c9}   \u{f021} \n\n\
 SPACES                                                 2\n\
 \x20\x20· work\n\n\
 \x20\x20▾ projects-right-sidebar                             ←\n\
@@ -461,7 +458,6 @@ IDLE\n\
 PROJECTS                                               0\n\
 \x20\x20No registered projects\n\
 ↑↓ Enter · 1-9 · n new · t/f · r · s help"
-        )
     );
 }
 
@@ -547,17 +543,14 @@ fn an_empty_session_list_is_not_the_same_as_an_unreadable_one() {
     // than claiming there are no sessions.
     assert_eq!(
         panel::render_panel(&sessions_model(None), false, 56),
-        format!(
-            "  \u{f120}   \u{f07b}   \u{f067}   \u{f0c9}   \u{f021} \n\n\
+        "  \u{f120}   \u{f07b}   \u{f067}   \u{f0c9}   \u{f021} \n\n\
 PROJECTS                                               0\n\
 \x20\x20No registered projects\n\
 ↑↓ Enter · 1-9 · n new · t/f · r · s help"
-        )
     );
     assert_eq!(
         panel::render_panel(&sessions_model(Some(Vec::new())), false, 56),
-        format!(
-            "  \u{f120}   \u{f07b}   \u{f067}   \u{f0c9}   \u{f021} \n\n\
+        "  \u{f120}   \u{f07b}   \u{f067}   \u{f0c9}   \u{f021} \n\n\
 SPACES                                                 0\n\
 \x20\x20No active sessions\n\
 \x20\x20+ New session\n\n\
@@ -566,7 +559,6 @@ AGENTS                                                 0\n\
 PROJECTS                                               0\n\
 \x20\x20No registered projects\n\
 ↑↓ Enter · 1-9 · n new · t/f · r · s help"
-        )
     );
 }
 
@@ -765,16 +757,14 @@ fn a_folded_session_hides_its_tabs_and_their_targets() {
     let frame = panel::render_panel_frame(&clickable_model(), false, 56, &collapsed);
     assert_eq!(
         frame.text,
-        format!(
-            "  \u{f120}   \u{f07b}   \u{f067}   \u{f0c9}   \u{f021} \n\n\
+        "  \u{f120}   \u{f07b}   \u{f067}   \u{f0c9}   \u{f021} \n\n\
 SPACES                                                 1\n\
 \x20\x20▸ alpha                                              ←\n\n\
 AGENTS                                                 0\n\
 \x20\x20No agents\n\n\
 PROJECTS                                               0\n\
 \x20\x20No registered projects\n\
-↑↓ Enter · 1-9 · n new · t/f · r · s help"
-        ),
+↑↓ Enter · 1-9 · n new · t/f · r · s help",
         "the marker flips and the tab rows are gone"
     );
     let hits = &frame.hits[5..];
