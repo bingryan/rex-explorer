@@ -66,6 +66,22 @@ Check the local setup with:
 rex-explorer doctor
 ```
 
+### For AI coding agents
+
+An agent installing rex-explorer for a user: run the one-line install above (non-interactive,
+only needs `curl` or `wget` and `tar`), then finish the Rex integration:
+
+1. Ensure `~/.local/bin` is on the user's `PATH` (the installer warns if it is not).
+2. Add the Lua adapter to `~/.config/rex/init.lua` using the installed version's
+   `lua/` directory — `~/.local/share/rex-explorer/<version>/lua/` — as shown in
+   [Rex Terminal setup](#rex-terminal-setup).
+3. Reload Rex with `rex config reload` and verify with `rex-explorer doctor`.
+4. Print the runtime usage guide with `rex-explorer skill` — it covers the CLI, palette
+   actions, and the sidebar AGENTS parent-child playbook.
+
+Do not edit the user's Rex config beyond the `init.lua` adapter block; everything else is
+configured through the CLI and Rex pickers at runtime.
+
 ## Features
 
 - **Workspace Explorer sidebar** (`Tab1`): fixed toolbar, scrollable workspace view, and shortcut
