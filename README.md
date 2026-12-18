@@ -41,7 +41,9 @@ Then wire the Rex Terminal integration:
 rex-explorer setup
 ```
 
-It is idempotent and backs `init.lua` up before the first write.
+It is idempotent — a config whose recorded `command` is this binary is left
+alone, one whose `command` has died (a cleaned source build, an upgraded-away
+version) is rewritten — and backs `init.lua` up before the first write.
 
 Re-running the install one-liner upgrades to the newest release — or, once installed,
 `rex-explorer upgrade` does it in place (a no-op when this already is the newest release);

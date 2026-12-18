@@ -2,8 +2,12 @@
 //!
 //! The one-line installer deliberately never touches the user's Rex
 //! config; this command is the sanctioned way to add the adapter block.
-//! It is idempotent — a config that already loads the module is left
-//! alone — and it backs the file up before the first write.
+//! It is idempotent in the way that matters: a config whose recorded
+//! `command` is this binary is left alone, while one whose `command` has
+//! died — a source build `cargo clean` removed, a version directory an
+//! upgrade replaced — is rewritten instead of being declared "already
+//! configured" with a path that resolves to nothing. It backs the file up
+//! before the first write of either kind.
 //!
 //! Detection follows doctor's rule: asking Rex (`rex config check`) is
 //! authoritative for the file it read; `~/.config/rex/init.lua` is only
@@ -45,18 +49,111 @@ pub fn detect_lua_dir(exe: &Path) -> Option<PathBuf> {
     None
 }
 
+/// The file's text without its comment halves: the reading rule behind
+/// every config question — `adapter_present`, `configured_command`, and
+/// doctor's reads of the same file. A `--` inside a Lua string loses the
+/// rest of that line too; a pre-existing trade this code never questions.
+pub(crate) fn stripped_text(text: &str) -> String {
+    text.lines()
+        .map(|line| line.split("--").next().unwrap_or("").to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Whether a config already loads the module. Comments do not count, and
 /// either quote style does — the same reading rule as doctor's
 /// `panel_tabs_enabled`. A mention inside a Lua *string* also counts
 /// (false positive, harmless: the safe outcome is "leave the file
 /// alone", and a config that prints the require line is contrived).
 pub fn adapter_present(text: &str) -> bool {
-    let stripped: String = text
-        .lines()
-        .map(|line| line.split("--").next().unwrap_or("").to_string())
-        .collect::<Vec<_>>()
-        .join("\n");
+    let stripped = stripped_text(text);
     stripped.contains("require(\"rex-explorer\")") || stripped.contains("require('rex-explorer')")
+}
+
+/// The `command = "..."` (or `'...'`) path an adapter block records, if
+/// the config has one. The first match wins: setup writes one block, and a
+/// `command` anywhere else in a hand-written config is the human's own.
+pub fn configured_command(text: &str) -> Option<String> {
+    let stripped = stripped_text(text);
+    let mut rest = stripped.as_str();
+    while let Some(at) = rest.find("command") {
+        let after_id = &rest[at + "command".len()..];
+        // An identifier that merely starts with "command" (`commands =`)
+        // is not the option; keep scanning from after it.
+        if after_id
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_')
+        {
+            rest = after_id;
+            continue;
+        }
+        let Some(after_eq) = after_id.trim_start().strip_prefix('=') else {
+            rest = after_id;
+            continue;
+        };
+        let after_eq = after_eq.trim_start();
+        let quote = after_eq.chars().next()?;
+        if quote != '"' && quote != '\'' {
+            rest = after_eq;
+            continue;
+        }
+        let inner = &after_eq[quote.len_utf8()..];
+        // An unterminated string: no sane next match, stop here.
+        return inner.find(quote).map(|end| inner[..end].to_string());
+    }
+    None
+}
+
+/// Whether two paths name the same file: canonicalized when both resolve,
+/// so the ~/.local/bin symlink setup prefers and the versioned binary it
+/// points at count as the same wiring.
+fn same_binary(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        // A path that cannot be resolved cannot be compared: report a
+        // mismatch and let the caller say what that means.
+        _ => false,
+    }
+}
+
+/// What `run` owes a config that already loads the module.
+#[derive(Debug, PartialEq, Eq)]
+enum AdapterState {
+    /// No adapter at all: append the block.
+    Missing,
+    /// The recorded `command` is this binary (or the adapter resolves the
+    /// binary another way): the wiring is current, leave the file alone.
+    Current,
+    /// The recorded `command` is a different, existing binary: possibly
+    /// on purpose (a stable install wired up while a dev build runs), so
+    /// say so and leave the file alone.
+    Other(String),
+    /// The recorded `command` is gone — what `cargo clean`, an upgrade,
+    /// or a moved checkout leaves behind, and the state every pane Rex
+    /// spawns from the config then dies on.
+    Gone(String),
+}
+
+/// Decide, from the config's text and the running binary. Pure, so the
+/// decisions are asserted in tests without a Rex install.
+fn adapter_state(text: &str, exe: &Path) -> AdapterState {
+    if !adapter_present(text) {
+        return AdapterState::Missing;
+    }
+    // No `command` recorded: the adapter falls back to the PATH name, and
+    // there is no path here to go stale.
+    let Some(configured) = configured_command(text) else {
+        return AdapterState::Current;
+    };
+    let configured_path = Path::new(&configured);
+    if !configured_path.exists() {
+        return AdapterState::Gone(configured);
+    }
+    if same_binary(configured_path, exe) {
+        return AdapterState::Current;
+    }
+    AdapterState::Other(configured)
 }
 
 /// The block appended to init.lua. Kept as one pure function so the exact
@@ -114,6 +211,54 @@ pub fn apply_block(path: &Path, block: &str) -> Result<PathBuf> {
     std::fs::write(path, text + block)
         .with_context(|| format!("cannot write {}", path.display()))?;
     Ok(backup.unwrap_or_else(|| PathBuf::from("(new file)")))
+}
+
+/// Replace the block setup wrote in a config whose recorded command died:
+/// back the file up, swap the block, leave every other line byte-identical.
+/// Split from `run` so the write path is testable without a Rex install.
+///
+/// `Err` — the block is not setup's (no marker, or a broken one): a
+/// hand-written config is the human's and stays theirs.
+fn rewrite_block(path: &Path, text: &str, block: &str) -> Result<PathBuf> {
+    let Some(base) = strip_block(text).map_err(anyhow::Error::msg)? else {
+        bail!(
+            "no setup-written adapter block in {} (a hand-written block is not rewritten)",
+            path.display()
+        );
+    };
+    let backup = backup_file(path)?;
+    let mut new_text = base;
+    if !new_text.ends_with('\n') {
+        new_text.push('\n');
+    }
+    std::fs::write(path, new_text + block)
+        .with_context(|| format!("cannot write {}", path.display()))?;
+    Ok(backup)
+}
+
+/// A cargo build's output: the binary sits in `target/<profile>/`, which
+/// `cargo clean` deletes. install.sh's symlinks and `cargo install`'s bin
+/// dir survive a clean, so only this shape warns.
+fn is_source_build(exe: &Path) -> bool {
+    let components: Vec<_> = exe.components().map(|c| c.as_os_str()).collect();
+    components
+        .windows(2)
+        .any(|pair| pair[0] == "target" && (pair[1] == "release" || pair[1] == "debug"))
+}
+
+/// Say it when the wiring this command just recorded points at a path
+/// that dies with the next clean: the warning is the difference between
+/// "my sidebar broke after a rebuild" and knowing why.
+fn warn_if_source_build(exe: &Path) {
+    if install_layout(exe).is_none() && is_source_build(exe) {
+        println!(
+            "warning: {} is a cargo build path; `cargo clean` removes it, and the config dies with it",
+            exe.display()
+        );
+        println!(
+            "for a stable path, install with scripts/install.sh and run setup from the installed binary"
+        );
+    }
 }
 
 /// Remove the block this command appends: everything from the `MARKER` line
@@ -279,13 +424,63 @@ pub fn run(lua_dir_override: Option<PathBuf>) -> Result<()> {
     if init.is_file() {
         let text = std::fs::read_to_string(&init)
             .with_context(|| format!("cannot read {}", init.display()))?;
-        if adapter_present(&text) {
-            println!(
-                "already configured: {} loads the rex-explorer module",
-                init.display()
-            );
-            println!("reload Rex with `rex config reload`, then `rex-explorer doctor`");
-            return Ok(());
+        match adapter_state(&text, &exe) {
+            // The wiring names this binary: nothing to do.
+            AdapterState::Current => {
+                println!(
+                    "already configured: {} loads the rex-explorer module",
+                    init.display()
+                );
+                println!("reload Rex with `rex config reload`, then `rex-explorer doctor`");
+                return Ok(());
+            }
+            // The wiring names a different, existing binary. That may be on
+            // purpose (a stable install recorded while a dev build runs), so
+            // the file is left alone and the difference is only said.
+            AdapterState::Other(configured) => {
+                println!(
+                    "already configured: {} names {}, not this binary",
+                    init.display(),
+                    configured
+                );
+                println!(
+                    "left the file alone; run `rex-explorer setup --remove`, then setup again, to rewire to this binary"
+                );
+                return Ok(());
+            }
+            // The recorded binary is gone — the state after `cargo clean`
+            // or an upgrade removed it. Replace what setup wrote; a block
+            // setup did not write is a human's and stays theirs.
+            AdapterState::Gone(stale) => {
+                let bin = exe.display().to_string();
+                return match rewrite_block(&init, &text, &adapter_block(&lua_dir, Path::new(&bin)))
+                {
+                    Ok(backup) => {
+                        println!(
+                            "updated the adapter block in {}: {stale} did not exist; the command is now {bin}",
+                            init.display()
+                        );
+                        println!("backup: {}", backup.display());
+                        warn_if_source_build(&exe);
+                        println!("reload Rex with `rex config reload`, then `rex-explorer doctor`");
+                        Ok(())
+                    }
+                    Err(e) => {
+                        println!(
+                            "the command in {} names {stale}, which does not exist",
+                            init.display()
+                        );
+                        println!(
+                            "the block was not written by `setup`, so the file was left alone: {e}"
+                        );
+                        println!(
+                            "fix the command line by hand, or run `rex-explorer setup --remove`, then `rex-explorer setup`"
+                        );
+                        Ok(())
+                    }
+                };
+            }
+            AdapterState::Missing => {}
         }
     }
 
@@ -295,6 +490,7 @@ pub fn run(lua_dir_override: Option<PathBuf>) -> Result<()> {
     let bin = exe.display().to_string();
     let block = adapter_block(&lua_dir, Path::new(&bin));
     let backup = apply_block(&init, &block)?;
+    warn_if_source_build(&exe);
 
     println!("added the rex-explorer adapter to {}", init.display());
     println!("backup: {}", backup.display());
@@ -319,6 +515,137 @@ mod tests {
         // A mention inside a string counts as present: the safe outcome
         // of a false positive is "leave the file alone".
         assert!(adapter_present("print('require(\"rex-explorer\")')\n"));
+    }
+
+    #[test]
+    fn configured_command_reads_both_quote_styles_and_ignores_comments() {
+        // A comment is not the option; the real one after it is.
+        assert_eq!(
+            configured_command(
+                "-- command = \"/gone/old\"\nsetup({ command = \"/bin/rex-explorer\" })\n"
+            ),
+            Some("/bin/rex-explorer".to_string())
+        );
+        assert_eq!(
+            configured_command("setup({ command = '/usr/local/bin/rex-explorer' })\n"),
+            Some("/usr/local/bin/rex-explorer".to_string())
+        );
+        // A longer identifier is not the option.
+        assert_eq!(configured_command("commands = { \"a\" }\nsetup({})"), None);
+        // No command at all.
+        assert_eq!(
+            configured_command("require(\"rex-explorer\").setup({})\n"),
+            None
+        );
+        assert_eq!(configured_command(""), None);
+    }
+
+    #[test]
+    fn adapter_state_compares_the_recorded_command_with_the_running_binary() {
+        let dir = std::env::temp_dir().join(format!(
+            "rex-adapter-state-test-{}",
+            std::process::id() as u128 * 1_000_000 + 17
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a");
+        let b = dir.join("b");
+        std::fs::write(&a, b"#!/bin/sh\n").unwrap();
+        std::fs::write(&b, b"#!/bin/sh\n").unwrap();
+
+        // No adapter at all: append.
+        assert_eq!(adapter_state("local x = 1\n", &a), AdapterState::Missing);
+
+        // The recorded command is this binary: current.
+        let wired_to_a = format!(
+            "require(\"rex-explorer\").setup({{ command = \"{}\" }})\n",
+            a.display()
+        );
+        assert_eq!(adapter_state(&wired_to_a, &a), AdapterState::Current);
+
+        // A symlink to the same file is the same wiring.
+        let link = dir.join("link-to-a");
+        std::os::unix::fs::symlink(&a, &link).unwrap();
+        assert_eq!(
+            adapter_state(&wired_to_a, &link),
+            AdapterState::Current,
+            "canonicalized comparison: the symlink and its target are one wiring"
+        );
+
+        // A different, existing binary: left alone, but said.
+        assert_eq!(
+            adapter_state(&wired_to_a, &b),
+            AdapterState::Other(a.display().to_string())
+        );
+
+        // The recorded path does not exist: replace.
+        let gone = dir.join("gone");
+        let wired_to_gone = format!(
+            "require(\"rex-explorer\").setup({{ command = \"{}\" }})\n",
+            gone.display()
+        );
+        assert_eq!(
+            adapter_state(&wired_to_gone, &a),
+            AdapterState::Gone(gone.display().to_string())
+        );
+
+        // No command recorded: the adapter resolves the binary from PATH;
+        // there is no path here to go stale.
+        assert_eq!(
+            adapter_state("require(\"rex-explorer\").setup({})\n", &a),
+            AdapterState::Current
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rewrite_block_swaps_only_the_setup_written_block() {
+        let dir = std::env::temp_dir().join(format!(
+            "rex-rewrite-test-{}",
+            std::process::id() as u128 * 1_000_000 + 19
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("init.lua");
+
+        let old = adapter_block(Path::new("/old/lua"), Path::new("/old/bin/rex-explorer"));
+        let text = format!("local keep = 1\n{old}local mine = 2\n");
+        std::fs::write(&path, &text).unwrap();
+
+        let new = adapter_block(Path::new("/new/lua"), Path::new("/new/bin/rex-explorer"));
+        rewrite_block(&path, &text, &new).unwrap();
+        let out = std::fs::read_to_string(&path).unwrap();
+        assert!(out.starts_with("local keep = 1\n"));
+        assert!(out.contains("/new/bin/rex-explorer"));
+        assert!(!out.contains("/old/bin/rex-explorer"));
+        assert!(
+            out.find("local mine = 2").unwrap() < out.find(MARKER).unwrap(),
+            "the user's lines stay, before the block the rewrite appends"
+        );
+        assert_eq!(out.matches(MARKER).count(), 1, "one block, not two");
+
+        // A hand-written block (no marker): refused, file untouched.
+        let hand = "require(\"rex-explorer\").setup({ command = \"/gone/rex-explorer\" })\n";
+        assert!(rewrite_block(&path, hand, &new).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), out);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn is_source_build_recognizes_cargo_profiles_only() {
+        assert!(is_source_build(Path::new(
+            "/u/checkout/target/release/rex-explorer"
+        )));
+        assert!(is_source_build(Path::new(
+            "/u/checkout/target/debug/rex-explorer"
+        )));
+        // An installed path never warns, whatever its directories are named.
+        assert!(!is_source_build(Path::new("/u/.local/bin/rex-explorer")));
+        assert!(!is_source_build(Path::new(
+            "/u/.local/share/rex-explorer/v0.2.0/bin/rex-explorer"
+        )));
+        // `target` holding the binary directly is not a cargo layout.
+        assert!(!is_source_build(Path::new("/u/bin/target/rex-explorer")));
     }
 
     #[test]
