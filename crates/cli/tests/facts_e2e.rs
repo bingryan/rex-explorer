@@ -241,19 +241,31 @@ fn status_omits_extensions_when_no_plugin_contributes() {
 /// Path of an official-plugin binary built alongside the CLI test binary.
 /// The workspace build produces them in `target/<profile>/`; `CARGO_BIN_EXE_*`
 /// is only defined for the plugin crate's own tests, so resolve by path.
+/// Older cargo runs test binaries from `target/<profile>/deps/`, newer cargo
+/// from `target/<profile>/build/<pkg>/<hash>/out/`, so walk every ancestor of
+/// the test binary (and of this crate's own `CARGO_BIN_EXE`) and return the
+/// first directory that holds the plugin binary.
 fn plugin_bin(name: &str) -> PathBuf {
-    let exe = std::env::current_exe().expect("test binary path");
-    let profile_dir = exe
-        .parent()
-        .and_then(Path::parent)
-        .expect("target/<profile> directory");
-    let candidate = profile_dir.join(name);
-    assert!(
-        candidate.is_file(),
-        "plugin binary not built at {} (run the workspace build first)",
-        candidate.display()
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        candidates.extend(exe.ancestors().skip(1).map(|dir| dir.join(name)));
+    }
+    candidates.extend(
+        Path::new(env!("CARGO_BIN_EXE_rex-explorer"))
+            .ancestors()
+            .skip(1)
+            .map(|dir| dir.join(name)),
     );
-    candidate
+    candidates
+        .into_iter()
+        .find(|candidate| candidate.is_file())
+        .unwrap_or_else(|| {
+            panic!(
+                "plugin binary {name} not found near the test binary or {} \
+                 (run the workspace build first)",
+                env!("CARGO_BIN_EXE_rex-explorer")
+            )
+        })
 }
 
 struct GitFixture {
