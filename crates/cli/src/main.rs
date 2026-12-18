@@ -207,6 +207,14 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Wire the Lua adapter into Rex's init.lua: idempotent, backs the
+    /// file up before the first write, and reports the reload step.
+    Setup {
+        /// Directory holding the `rex-explorer` Lua module (auto-detected
+        /// from the running binary when omitted)
+        #[arg(long, value_name = "DIR")]
+        lua_dir: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -309,6 +317,9 @@ fn main() -> Result<()> {
                 std::process::exit(1);
             }
             return Ok(());
+        }
+        Some(Commands::Setup { lua_dir }) => {
+            return rex_explorer_cli::setup::run(lua_dir);
         }
         Some(Commands::View { path, root, diff }) => {
             return rex_explorer_cli::viewer::run(&path, root.as_deref(), diff);
@@ -468,8 +479,9 @@ fn main() -> Result<()> {
         | Commands::Skill
         | Commands::History { .. }
         | Commands::Doctor { .. }
+        | Commands::Setup { .. }
         | Commands::View { .. } => {
-            unreachable!("config, version and doctor are handled before app load")
+            unreachable!("config, version, doctor and setup are handled before app load")
         }
         Commands::Favorite { name_or_id } => {
             let p = commands::resolve(&registry, &name_or_id)?;
