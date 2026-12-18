@@ -45,6 +45,10 @@ If `~/.local/bin` is not on your `PATH`, add it:
 echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc   # or ~/.bashrc
 ```
 
+After wiring up the [Rex Terminal setup](#rex-terminal-setup), toggle the sidebar with
+`cmd+alt+p` on macOS (`ctrl+alt+p` on Linux); `cmd+shift+p` / `ctrl+shift+p` moves it left or
+right. Shortcuts are rebindable — see [Sidebar shortcuts](#sidebar-shortcuts).
+
 ### Build from source
 
 Requires Rust stable and LuaJIT — see [CONTRIBUTING.md](CONTRIBUTING.md) for the development
