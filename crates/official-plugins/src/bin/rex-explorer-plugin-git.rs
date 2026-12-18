@@ -1,6 +1,5 @@
-
 use rex_explorer_official_plugins::{
-    default_capabilities, default_permissions, git, run_plugin, Plugin,
+    Plugin, default_capabilities, default_permissions, git, run_plugin,
 };
 
 fn main() {

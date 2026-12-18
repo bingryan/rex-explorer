@@ -8,12 +8,12 @@ use std::process::Command;
 
 use rex_explorer_cli::commands;
 use rex_explorer_cli::render::{self, RepoLine, StatusModel};
+use rex_explorer_core::Session;
 use rex_explorer_core::registry::Registry;
 use rex_explorer_core::repository::Repository as CoreRepository;
-use rex_explorer_core::Session;
 use rex_explorer_plugin_api::{SectionContribution, SectionLine, SectionStatus};
-use rex_explorer_storage::store_impl::SqliteStore;
 use rex_explorer_storage::Database;
+use rex_explorer_storage::store_impl::SqliteStore;
 
 // --- shared helpers --------------------------------------------------------
 

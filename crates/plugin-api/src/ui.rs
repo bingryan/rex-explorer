@@ -156,7 +156,12 @@ impl RenderOutput {
             return Err(RenderValidationError::TooManyComponents { count });
         }
 
-        let depth = self.components.iter().map(|c| max_depth(c, 1)).max().unwrap_or(0);
+        let depth = self
+            .components
+            .iter()
+            .map(|c| max_depth(c, 1))
+            .max()
+            .unwrap_or(0);
         if depth > MAX_COMPONENT_DEPTH {
             return Err(RenderValidationError::DepthExceeded { depth });
         }
@@ -179,9 +184,7 @@ impl RenderOutput {
 
 fn count_nodes(component: &Component) -> usize {
     match component {
-        Component::Group { children, .. } => {
-            1 + children.iter().map(count_nodes).sum::<usize>()
-        }
+        Component::Group { children, .. } => 1 + children.iter().map(count_nodes).sum::<usize>(),
         Component::List { items, .. } => 1 + items.len(),
         Component::Table { columns, rows } => 1 + rows.len().max(columns.len()),
         Component::KeyValue { items } => 1 + items.len(),
@@ -253,10 +256,7 @@ fn validate_component(component: &Component) -> Result<(), RenderValidationError
         }
         Component::Status { text, .. } => check_string(text),
         Component::Button {
-            id,
-            label,
-            action,
-            ..
+            id, label, action, ..
         } => {
             check_string(id)?;
             check_string(label)?;
@@ -278,5 +278,3 @@ fn validate_component(component: &Component) -> Result<(), RenderValidationError
         }
     }
 }
-
-

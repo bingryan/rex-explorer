@@ -341,10 +341,7 @@ fn assert_refresh_shape(v: &Value, unavailable: u64) {
     assert!(v["ok"] == true, "ok: {v}");
     assert_eq!(v["action"], "refresh", "action: {v}");
     assert!(v["id"].is_null(), "id: null, got {v}");
-    assert!(
-        v["unavailable"].is_u64(),
-        "unavailable: number, got {v}"
-    );
+    assert!(v["unavailable"].is_u64(), "unavailable: number, got {v}");
     assert_eq!(v["unavailable"], unavailable, "unavailable count: {v}");
 }
 
@@ -494,7 +491,9 @@ fn assert_facts_row_shape(row: &Value) {
         assert!(repository["name"].is_string(), "{repository}");
         for field in ["branch", "dirty", "ahead", "behind"] {
             assert!(
-                repository[field].is_null() || repository[field].is_string() || repository[field].is_u64(),
+                repository[field].is_null()
+                    || repository[field].is_string()
+                    || repository[field].is_u64(),
                 "{field}: null | string | number, got {repository}"
             );
         }
@@ -510,12 +509,20 @@ fn list_json_without_facts_is_unchanged() {
     let v = parse(&listed);
     assert_listed_project_shape(&v);
     for row in v.as_array().unwrap() {
-        assert!(row.get("facts").is_none(), "facts key must be absent: {row}");
+        assert!(
+            row.get("facts").is_none(),
+            "facts key must be absent: {row}"
+        );
         assert!(
             row.get("repositories").is_none(),
             "repositories key must be absent: {row}"
         );
-        let mut keys: Vec<&str> = row.as_object().unwrap().keys().map(String::as_str).collect();
+        let mut keys: Vec<&str> = row
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
         keys.sort_unstable();
         assert_eq!(
             keys,
@@ -542,10 +549,7 @@ fn list_json_without_facts_is_unchanged() {
 #[test]
 fn list_facts_without_plugins_emits_empty_parts() {
     let (home, _dir, _project) = fixture("no-plugins");
-    let v = run_json(
-        home.path(),
-        &["list", "--format", "json", "--facts"],
-    );
+    let v = run_json(home.path(), &["list", "--format", "json", "--facts"]);
     assert_eq!(v.as_array().unwrap().len(), 1);
     assert_facts_row_shape(&v[0]);
     assert_eq!(v[0]["facts"]["subtitle_parts"], Value::Array(vec![]));
@@ -599,10 +603,7 @@ fn list_facts_repositories_comes_from_registry() {
         ],
     );
 
-    let v = run_json(
-        home.path(),
-        &["list", "--format", "json", "--facts"],
-    );
+    let v = run_json(home.path(), &["list", "--format", "json", "--facts"]);
     let row = &v[0];
     assert_facts_row_shape(row);
     let repositories = row["repositories"].as_array().unwrap();
@@ -642,7 +643,8 @@ fn merge_repositories_fills_and_appends_from_git_fact() {
         priority: 21,
     };
 
-    let merged = rex_explorer_cli::commands::merge_repositories(registry, std::slice::from_ref(&fact));
+    let merged =
+        rex_explorer_cli::commands::merge_repositories(registry, std::slice::from_ref(&fact));
     assert_eq!(merged.len(), 3, "{merged:?}");
     assert_eq!(merged[0].name, "control-api");
     assert_eq!(merged[0].branch.as_deref(), Some("main"));

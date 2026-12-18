@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use rex_explorer_plugin_api::protocol::{
-    error_codes, Incoming, JsonRpcNotification, JsonRpcRequest,
-    DEFAULT_TIMEOUT_SECS, JSONRPC_VERSION, MAX_MESSAGE_BYTES, MAX_PROTOCOL_STRIKES,
+    DEFAULT_TIMEOUT_SECS, Incoming, JSONRPC_VERSION, JsonRpcNotification, JsonRpcRequest,
+    MAX_MESSAGE_BYTES, MAX_PROTOCOL_STRIKES, error_codes,
 };
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -376,11 +376,8 @@ where
     }
 }
 
-async fn writer_task<W>(
-    inner: Arc<Inner>,
-    mut writer: W,
-    mut rx: mpsc::Receiver<String>,
-) where
+async fn writer_task<W>(inner: Arc<Inner>, mut writer: W, mut rx: mpsc::Receiver<String>)
+where
     W: AsyncWrite + Unpin,
 {
     let mut closed_rx = inner.closed_tx.subscribe();

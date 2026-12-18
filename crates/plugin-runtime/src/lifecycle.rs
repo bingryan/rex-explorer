@@ -52,19 +52,31 @@ impl Lifecycle {
     }
 
     pub fn validated(&mut self) -> Result<(), LifecycleError> {
-        self.transition(PluginState::Validated, matches!(self.state, PluginState::Discovered))
+        self.transition(
+            PluginState::Validated,
+            matches!(self.state, PluginState::Discovered),
+        )
     }
 
     pub fn started(&mut self) -> Result<(), LifecycleError> {
-        self.transition(PluginState::Started, matches!(self.state, PluginState::Validated))
+        self.transition(
+            PluginState::Started,
+            matches!(self.state, PluginState::Validated),
+        )
     }
 
     pub fn initialized(&mut self) -> Result<(), LifecycleError> {
-        self.transition(PluginState::Initialized, matches!(self.state, PluginState::Started))
+        self.transition(
+            PluginState::Initialized,
+            matches!(self.state, PluginState::Started),
+        )
     }
 
     pub fn activated(&mut self) -> Result<(), LifecycleError> {
-        self.transition(PluginState::Active, matches!(self.state, PluginState::Initialized))
+        self.transition(
+            PluginState::Active,
+            matches!(self.state, PluginState::Initialized),
+        )
     }
 
     /// Any non-terminal state -> Stopped. Failed and Stopped are terminal for this transition.
@@ -131,13 +143,25 @@ mod tests {
     #[test]
     fn invalid_transitions_rejected() {
         let mut lc = Lifecycle::new();
-        assert_eq!(lc.started(), Err(err(PluginState::Discovered, PluginState::Started)));
-        assert_eq!(lc.initialized(), Err(err(PluginState::Discovered, PluginState::Initialized)));
-        assert_eq!(lc.activated(), Err(err(PluginState::Discovered, PluginState::Active)));
+        assert_eq!(
+            lc.started(),
+            Err(err(PluginState::Discovered, PluginState::Started))
+        );
+        assert_eq!(
+            lc.initialized(),
+            Err(err(PluginState::Discovered, PluginState::Initialized))
+        );
+        assert_eq!(
+            lc.activated(),
+            Err(err(PluginState::Discovered, PluginState::Active))
+        );
 
         let mut lc = Lifecycle::new();
         lc.validated().unwrap();
-        assert_eq!(lc.validated(), Err(err(PluginState::Validated, PluginState::Validated)));
+        assert_eq!(
+            lc.validated(),
+            Err(err(PluginState::Validated, PluginState::Validated))
+        );
         assert_eq!(
             lc.initialized(),
             Err(err(PluginState::Validated, PluginState::Initialized))
@@ -146,14 +170,23 @@ mod tests {
         let mut lc = Lifecycle::new();
         lc.validated().unwrap();
         lc.started().unwrap();
-        assert_eq!(lc.started(), Err(err(PluginState::Started, PluginState::Started)));
-        assert_eq!(lc.activated(), Err(err(PluginState::Started, PluginState::Active)));
+        assert_eq!(
+            lc.started(),
+            Err(err(PluginState::Started, PluginState::Started))
+        );
+        assert_eq!(
+            lc.activated(),
+            Err(err(PluginState::Started, PluginState::Active))
+        );
 
         let mut lc = Lifecycle::new();
         lc.validated().unwrap();
         lc.started().unwrap();
         lc.initialized().unwrap();
-        assert_eq!(lc.initialized(), Err(err(PluginState::Initialized, PluginState::Initialized)));
+        assert_eq!(
+            lc.initialized(),
+            Err(err(PluginState::Initialized, PluginState::Initialized))
+        );
     }
 
     #[test]
@@ -194,7 +227,10 @@ mod tests {
         lc.fail("boom");
         assert_eq!(
             lc.stopped(),
-            Err(err(PluginState::Failed("boom".to_string()), PluginState::Stopped))
+            Err(err(
+                PluginState::Failed("boom".to_string()),
+                PluginState::Stopped
+            ))
         );
     }
 

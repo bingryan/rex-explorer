@@ -1,13 +1,13 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use rex_explorer_plugin_api::ContributionType;
 use rex_explorer_plugin_api::manifest::{
     Capabilities, Entrypoint, Manifest, Permissions, PluginInfo,
 };
 use rex_explorer_plugin_api::ui::{
     BadgeTone, Component, KeyValueItem, RenderOutput, RenderState, StatusKind, TextStyle,
 };
-use rex_explorer_plugin_api::ContributionType;
 use rex_explorer_plugin_runtime::{PluginManager, PluginState, PluginTimeouts, RuntimeError};
 use serde_json::json;
 
@@ -105,7 +105,10 @@ fn manifest_env(id: &str, caps: Capabilities, env: &[(&str, &str)]) -> Manifest 
     }
 }
 
-fn manager_with(plugins: &[Manifest], timeouts: PluginTimeouts) -> (tempfile::TempDir, PluginManager) {
+fn manager_with(
+    plugins: &[Manifest],
+    timeouts: PluginTimeouts,
+) -> (tempfile::TempDir, PluginManager) {
     let tmp = tempfile::tempdir().unwrap();
     for m in plugins {
         write_plugin(tmp.path(), m);
@@ -184,10 +187,8 @@ async fn fetch_contributions_invalid_json_env_defaults_to_empty() {
 
 #[tokio::test]
 async fn manager_env_overrides_reach_spawned_plugins() {
-    let (_tmp, manager) = manager_with(
-        &[manifest_env("envexit", ui_caps(), &[])],
-        short_timeouts(),
-    );
+    let (_tmp, manager) =
+        manager_with(&[manifest_env("envexit", ui_caps(), &[])], short_timeouts());
     let mut manager = manager.with_env("MOCK_PLUGIN_MODE", "exit-immediately");
     let err = manager
         .start("envexit")
@@ -543,7 +544,10 @@ async fn render_timeout_fails_plugin_and_kills_process() {
         .expect_err("hung render must time out");
     assert!(matches!(err, RuntimeError::Timeout(_)), "got {err:?}");
     assert!(started.elapsed() >= Duration::from_millis(100));
-    assert!(matches!(manager.state("uihost").unwrap(), PluginState::Failed(_)));
+    assert!(matches!(
+        manager.state("uihost").unwrap(),
+        PluginState::Failed(_)
+    ));
     assert!(manager.get("uihost").unwrap().process.is_none());
 }
 
@@ -567,6 +571,9 @@ async fn fetch_contributions_crash_fails_plugin() {
         .await
         .expect_err("crash mid-request must fail the call");
     assert!(matches!(err, RuntimeError::Closed), "got {err:?}");
-    assert!(matches!(manager.state("uihost").unwrap(), PluginState::Failed(_)));
+    assert!(matches!(
+        manager.state("uihost").unwrap(),
+        PluginState::Failed(_)
+    ));
     assert!(manager.get("uihost").unwrap().process.is_none());
 }

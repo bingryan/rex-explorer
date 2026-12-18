@@ -16,17 +16,32 @@ impl ProjectStore for MemStore {
         Ok(())
     }
     fn get(&self, id: Uuid) -> rex_explorer_core::Result<Option<Project>> {
-        Ok(self.projects.lock().unwrap().iter().find(|p| p.id == id).cloned())
+        Ok(self
+            .projects
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|p| p.id == id)
+            .cloned())
     }
     fn get_by_path(&self, path: &Path) -> rex_explorer_core::Result<Option<Project>> {
-        Ok(self.projects.lock().unwrap().iter().find(|p| p.root_path.as_path() == path).cloned())
+        Ok(self
+            .projects
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|p| p.root_path.as_path() == path)
+            .cloned())
     }
     fn list(&self) -> rex_explorer_core::Result<Vec<Project>> {
         Ok(self.projects.lock().unwrap().clone())
     }
     fn update(&self, p: &Project) -> rex_explorer_core::Result<()> {
         let mut ps = self.projects.lock().unwrap();
-        let slot = ps.iter_mut().find(|x| x.id == p.id).expect("update target exists");
+        let slot = ps
+            .iter_mut()
+            .find(|x| x.id == p.id)
+            .expect("update target exists");
         *slot = p.clone();
         Ok(())
     }
@@ -68,7 +83,10 @@ impl ProjectStore for MemStore {
         }
         Ok(())
     }
-    fn resolve_active_session(&self, project_id: Uuid) -> rex_explorer_core::Result<Option<Session>> {
+    fn resolve_active_session(
+        &self,
+        project_id: Uuid,
+    ) -> rex_explorer_core::Result<Option<Session>> {
         Ok(self
             .sessions
             .lock()
@@ -98,14 +116,20 @@ fn register_dup_path_returns_existing() {
     let dir = make_dir("proj");
     let p1 = reg.register(&dir, None).unwrap();
     let p2 = reg.register(&dir, None).unwrap();
-    assert_eq!(p1.id, p2.id, "duplicate registration must return existing project");
+    assert_eq!(
+        p1.id, p2.id,
+        "duplicate registration must return existing project"
+    );
     assert_eq!(reg.list().unwrap().len(), 1);
 }
 
 #[test]
 fn register_missing_path_errors() {
     let reg = registry();
-    let err = reg.register(std::path::Path::new("/nonexistent/definitely-missing"), None);
+    let err = reg.register(
+        std::path::Path::new("/nonexistent/definitely-missing"),
+        None,
+    );
     assert!(err.is_err());
 }
 
@@ -177,20 +201,34 @@ fn register_conflict_returns_existing() {
         fn get_by_path(&self, _path: &Path) -> rex_explorer_core::Result<Option<Project>> {
             let n = self.calls.fetch_add(1, Ordering::SeqCst);
             // first call: register's pre-check misses; second: conflict re-fetch hits
-            if n == 0 { Ok(None) } else { Ok(Some(self.existing.clone())) }
+            if n == 0 {
+                Ok(None)
+            } else {
+                Ok(Some(self.existing.clone()))
+            }
         }
         fn list(&self) -> rex_explorer_core::Result<Vec<Project>> {
             Ok(vec![self.existing.clone()])
         }
-        fn update(&self, _p: &Project) -> rex_explorer_core::Result<()> { Ok(()) }
-        fn remove(&self, _id: Uuid) -> rex_explorer_core::Result<()> { Ok(()) }
+        fn update(&self, _p: &Project) -> rex_explorer_core::Result<()> {
+            Ok(())
+        }
+        fn remove(&self, _id: Uuid) -> rex_explorer_core::Result<()> {
+            Ok(())
+        }
     }
 
     let dir = make_dir("conflicted");
     let existing = Project::new(dir.clone(), None).unwrap();
-    let reg = Registry::new(Box::new(ConflictStore { existing: existing.clone(), calls: std::sync::atomic::AtomicUsize::new(0) }));
+    let reg = Registry::new(Box::new(ConflictStore {
+        existing: existing.clone(),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    }));
     let got = reg.register(&dir, None).unwrap();
-    assert_eq!(got.id, existing.id, "conflict on insert must return the existing project");
+    assert_eq!(
+        got.id, existing.id,
+        "conflict on insert must return the existing project"
+    );
 }
 
 #[test]
@@ -213,11 +251,28 @@ fn scan_registered_sets_flag_from_registry() {
         follow_symlinks: false,
         hidden_directories: false,
         ignore: Vec::new(),
-        roots: vec![RootConfig { path: holder.to_string_lossy().to_string(), enabled: true }],
+        roots: vec![RootConfig {
+            path: holder.to_string_lossy().to_string(),
+            enabled: true,
+        }],
     };
     let found = scan_registered(&cfg, &reg).unwrap();
-    assert!(found.iter().find(|d| d.path == reg_dir).unwrap().already_registered, "registered dir flagged");
-    assert!(!found.iter().find(|d| d.path == fresh).unwrap().already_registered, "fresh dir unflagged");
+    assert!(
+        found
+            .iter()
+            .find(|d| d.path == reg_dir)
+            .unwrap()
+            .already_registered,
+        "registered dir flagged"
+    );
+    assert!(
+        !found
+            .iter()
+            .find(|d| d.path == fresh)
+            .unwrap()
+            .already_registered,
+        "fresh dir unflagged"
+    );
 }
 
 #[test]
@@ -237,11 +292,17 @@ fn record_open_resolve_and_overwrite_keeps_one_active() {
     let p = reg.register(&dir, None).unwrap();
 
     reg.record_open(p.id, "my-project").unwrap();
-    assert_eq!(reg.resolve_active(p.id).unwrap().as_deref(), Some("my-project"));
+    assert_eq!(
+        reg.resolve_active(p.id).unwrap().as_deref(),
+        Some("my-project")
+    );
 
     // Recording again replaces the previous active row: still exactly one active.
     reg.record_open(p.id, "renamed-project").unwrap();
-    assert_eq!(reg.resolve_active(p.id).unwrap().as_deref(), Some("renamed-project"));
+    assert_eq!(
+        reg.resolve_active(p.id).unwrap().as_deref(),
+        Some("renamed-project")
+    );
     let sessions = reg.sessions_for(p.id).unwrap();
     assert_eq!(sessions.len(), 2, "history rows are kept");
     assert_eq!(sessions.iter().filter(|s| s.active).count(), 1);

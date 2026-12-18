@@ -1,9 +1,10 @@
+use rex_explorer_plugin_api::Capability;
 use rex_explorer_plugin_api::capability::{is_known_method, methods, required_capability};
 use rex_explorer_plugin_api::ui::{
-    BadgeTone, Component, KeyValueItem, RenderOutput, RenderState, RenderValidationError,
-    StatusKind, TextStyle, MAX_COMPONENT_COUNT, MAX_COMPONENT_DEPTH, MAX_COMPONENT_STRING_BYTES,
+    BadgeTone, Component, KeyValueItem, MAX_COMPONENT_COUNT, MAX_COMPONENT_DEPTH,
+    MAX_COMPONENT_STRING_BYTES, RenderOutput, RenderState, RenderValidationError, StatusKind,
+    TextStyle,
 };
-use rex_explorer_plugin_api::Capability;
 use serde_json::json;
 
 #[test]
@@ -111,8 +112,7 @@ fn component_exact_shapes_match_contract() {
         }
     );
 
-    let list: Component =
-        serde_json::from_value(json!({ "type": "list" })).unwrap();
+    let list: Component = serde_json::from_value(json!({ "type": "list" })).unwrap();
     assert_eq!(
         list,
         Component::List {
@@ -145,7 +145,8 @@ fn component_exact_shapes_match_contract() {
         }
     );
 
-    let progress: Component = serde_json::from_value(json!({ "type": "progress", "value": 0.25 })).unwrap();
+    let progress: Component =
+        serde_json::from_value(json!({ "type": "progress", "value": 0.25 })).unwrap();
     assert_eq!(
         progress,
         Component::Progress {
@@ -243,14 +244,12 @@ fn depth_boundary_is_eight() {
 #[test]
 fn component_count_boundary_is_200_including_groups() {
     let ok = RenderOutput {
-        components: vec![
-            Component::Group {
-                title: None,
-                children: (0..MAX_COMPONENT_COUNT - 1)
-                    .map(|_| Component::Divider)
-                    .collect(),
-            },
-        ],
+        components: vec![Component::Group {
+            title: None,
+            children: (0..MAX_COMPONENT_COUNT - 1)
+                .map(|_| Component::Divider)
+                .collect(),
+        }],
         ..Default::default()
     };
     assert_eq!(ok.validate(), Ok(()));
@@ -405,7 +404,10 @@ fn non_finite_progress_rejected() {
             }],
             ..Default::default()
         };
-        assert_eq!(output.validate(), Err(RenderValidationError::NonFiniteProgress));
+        assert_eq!(
+            output.validate(),
+            Err(RenderValidationError::NonFiniteProgress)
+        );
     }
 }
 
@@ -420,7 +422,10 @@ fn empty_button_id_and_label_rejected() {
         }],
         ..Default::default()
     };
-    assert_eq!(empty_id.validate(), Err(RenderValidationError::EmptyButtonId));
+    assert_eq!(
+        empty_id.validate(),
+        Err(RenderValidationError::EmptyButtonId)
+    );
 
     let empty_label = RenderOutput {
         components: vec![Component::Button {
@@ -431,7 +436,10 @@ fn empty_button_id_and_label_rejected() {
         }],
         ..Default::default()
     };
-    assert_eq!(empty_label.validate(), Err(RenderValidationError::EmptyButtonLabel));
+    assert_eq!(
+        empty_label.validate(),
+        Err(RenderValidationError::EmptyButtonLabel)
+    );
 }
 
 #[test]
@@ -467,7 +475,10 @@ fn from_json_validates_and_maps_errors_to_string() {
     let too_long = RenderOutput::from_json(json!({
         "components": [{ "type": "label", "text": "x".repeat(4097) }]
     }));
-    assert_eq!(too_long.unwrap_err(), RenderValidationError::StringTooLong.to_string());
+    assert_eq!(
+        too_long.unwrap_err(),
+        RenderValidationError::StringTooLong.to_string()
+    );
 }
 
 #[test]
@@ -518,10 +529,13 @@ fn list_table_and_key_value_items_count_toward_component_budget() {
 
     let kv_too_big = RenderOutput {
         components: vec![Component::KeyValue {
-            items: vec![rex_explorer_plugin_api::ui::KeyValueItem {
-                label: "l".into(),
-                value: "v".into(),
-            }; MAX_COMPONENT_COUNT],
+            items: vec![
+                rex_explorer_plugin_api::ui::KeyValueItem {
+                    label: "l".into(),
+                    value: "v".into(),
+                };
+                MAX_COMPONENT_COUNT
+            ],
         }],
         ..Default::default()
     };

@@ -230,7 +230,10 @@ fn status_omits_extensions_when_no_plugin_contributes() {
     let out = run(&["status", "--project", "bare"]);
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(!stdout.contains("EXTENSIONS"), "block must be omitted: {stdout}");
+    assert!(
+        !stdout.contains("EXTENSIONS"),
+        "block must be omitted: {stdout}"
+    );
     assert!(stdout.contains("REPOSITORIES"), "{stdout}");
 }
 
@@ -241,19 +244,31 @@ fn status_omits_extensions_when_no_plugin_contributes() {
 /// Path of an official-plugin binary built alongside the CLI test binary.
 /// The workspace build produces them in `target/<profile>/`; `CARGO_BIN_EXE_*`
 /// is only defined for the plugin crate's own tests, so resolve by path.
+/// Older cargo runs test binaries from `target/<profile>/deps/`, newer cargo
+/// from `target/<profile>/build/<pkg>/<hash>/out/`, so walk every ancestor of
+/// the test binary (and of this crate's own `CARGO_BIN_EXE`) and return the
+/// first directory that holds the plugin binary.
 fn plugin_bin(name: &str) -> PathBuf {
-    let exe = std::env::current_exe().expect("test binary path");
-    let profile_dir = exe
-        .parent()
-        .and_then(Path::parent)
-        .expect("target/<profile> directory");
-    let candidate = profile_dir.join(name);
-    assert!(
-        candidate.is_file(),
-        "plugin binary not built at {} (run the workspace build first)",
-        candidate.display()
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        candidates.extend(exe.ancestors().skip(1).map(|dir| dir.join(name)));
+    }
+    candidates.extend(
+        Path::new(env!("CARGO_BIN_EXE_rex-explorer"))
+            .ancestors()
+            .skip(1)
+            .map(|dir| dir.join(name)),
     );
-    candidate
+    candidates
+        .into_iter()
+        .find(|candidate| candidate.is_file())
+        .unwrap_or_else(|| {
+            panic!(
+                "plugin binary {name} not found near the test binary or {} \
+                 (run the workspace build first)",
+                env!("CARGO_BIN_EXE_rex-explorer")
+            )
+        })
 }
 
 struct GitFixture {
@@ -302,7 +317,10 @@ impl GitFixture {
             assert!(out.status.success(), "git {args:?} failed");
         }
         std::fs::write(repo.join("README.md"), "hello\n").unwrap();
-        for args in [vec!["add", "README.md"], vec!["commit", "-q", "-m", "Initial commit"]] {
+        for args in [
+            vec!["add", "README.md"],
+            vec!["commit", "-q", "-m", "Initial commit"],
+        ] {
             let out = Command::new("git")
                 .args(&args)
                 .current_dir(repo)
@@ -355,12 +373,16 @@ fn list_facts_reports_git_branch_and_dirty_in_the_row() {
     );
     let details = row["facts"]["detail_parts"].as_array().unwrap();
     assert!(
-        details.iter().any(|part| part.as_str().unwrap_or("").starts_with("last commit ")),
+        details
+            .iter()
+            .any(|part| part.as_str().unwrap_or("").starts_with("last commit ")),
         "last commit must reach the details: {row}"
     );
     // The structured fact is consumed, never rendered as a row fragment.
     assert!(
-        details.iter().all(|part| !part.as_str().unwrap_or("").contains("\"name\"")),
+        details
+            .iter()
+            .all(|part| !part.as_str().unwrap_or("").contains("\"name\"")),
         "structured repository JSON must not leak into the row: {row}"
     );
 }
@@ -444,5 +466,8 @@ fn status_renders_git_section_in_extensions() {
     assert!(stdout.contains("Git"), "{stdout}");
     assert!(stdout.contains("main"), "{stdout}");
     assert!(stdout.contains("1 modified"), "{stdout}");
-    assert!(!stdout.contains('\u{1b}'), "piped status is color-free: {stdout:?}");
+    assert!(
+        !stdout.contains('\u{1b}'),
+        "piped status is color-free: {stdout:?}"
+    );
 }

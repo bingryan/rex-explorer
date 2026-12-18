@@ -4,13 +4,13 @@ use std::time::{Duration, Instant};
 
 use rex_explorer_plugin_api::capability::methods;
 use rex_explorer_plugin_api::contribution::{
-    validate_contributions, ActionContribution, Contribution, ContributionType, FactContribution,
-    SectionContribution, MAX_ACTIONS_PER_PLUGIN,
+    ActionContribution, Contribution, ContributionType, FactContribution, MAX_ACTIONS_PER_PLUGIN,
+    SectionContribution, validate_contributions,
 };
-use rex_explorer_plugin_api::manifest::{Manifest, HOST_API_VERSION, HOST_NAME, HOST_VERSION};
+use rex_explorer_plugin_api::manifest::{HOST_API_VERSION, HOST_NAME, HOST_VERSION, Manifest};
 use rex_explorer_plugin_api::protocol::{HostInfo, InitializeParams, InitializeResult};
 use rex_explorer_plugin_api::ui::RenderOutput;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tracing::warn;
 
 use crate::discovery::discover_plugins;
@@ -116,7 +116,11 @@ impl PluginManager {
 
     /// Per-plugin override for the fact/section collection budget. Falls back
     /// to [`PluginTimeouts::contribution`].
-    pub fn with_contribution_timeout(mut self, plugin_id: impl Into<String>, timeout: Duration) -> Self {
+    pub fn with_contribution_timeout(
+        mut self,
+        plugin_id: impl Into<String>,
+        timeout: Duration,
+    ) -> Self {
         self.contribution_timeouts.insert(plugin_id.into(), timeout);
         self
     }
@@ -428,7 +432,11 @@ impl PluginManager {
         context: Value,
     ) -> Result<RenderOutput> {
         self.ensure_active_and_allowed(plugin_id, methods::UI_RENDER)?;
-        let context = if context.is_null() { json!({}) } else { context };
+        let context = if context.is_null() {
+            json!({})
+        } else {
+            context
+        };
         let mut params = serde_json::Map::new();
         params.insert(
             "contribution_id".to_string(),
@@ -458,10 +466,7 @@ impl PluginManager {
     /// plugins' facts are unaffected (Review Focus 3).
     ///
     /// Result is sorted by priority (ascending) then contribution id.
-    pub async fn collect_facts(
-        &mut self,
-        context: &ContributionContext,
-    ) -> Vec<FactContribution> {
+    pub async fn collect_facts(&mut self, context: &ContributionContext) -> Vec<FactContribution> {
         self.collect_facts_for(std::slice::from_ref(context), None)
             .await
             .pop()
@@ -556,7 +561,7 @@ impl PluginManager {
             _ => {
                 return Err(RuntimeError::Protocol(
                     "command.execute params must be an object".to_string(),
-                ))
+                ));
             }
         };
         params.insert(
@@ -694,7 +699,8 @@ impl PluginManager {
             for (index, context) in contexts.iter().enumerate() {
                 let mut remaining = deadline.saturating_duration_since(Instant::now());
                 if let Some(batch_deadline) = batch_deadline {
-                    remaining = remaining.min(batch_deadline.saturating_duration_since(Instant::now()));
+                    remaining =
+                        remaining.min(batch_deadline.saturating_duration_since(Instant::now()));
                 }
                 if remaining.is_zero() {
                     warn!(
@@ -763,13 +769,11 @@ impl PluginManager {
         self.plugins()
             .into_iter()
             .filter(|plugin| {
-                plugin.lifecycle.state().is_active()
-                    && predicate(plugin.manifest.contributions())
+                plugin.lifecycle.state().is_active() && predicate(plugin.manifest.contributions())
             })
             .map(|plugin| plugin.manifest.plugin.id.clone())
             .collect()
     }
-
 
     fn ensure_active_and_allowed(&self, plugin_id: &str, method: &str) -> Result<()> {
         let plugin = self.plugins.get(plugin_id).ok_or_else(|| {

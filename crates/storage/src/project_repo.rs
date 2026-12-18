@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
 use rex_explorer_core::Project;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
 use crate::error::{Error, Result};
@@ -109,7 +109,10 @@ impl<'a> ProjectRepo<'a> {
     }
 
     pub fn remove(&self, id: Uuid) -> Result<()> {
-        let n = self.conn.execute("DELETE FROM projects WHERE id = ?1", params![id.to_string()])?;
+        let n = self.conn.execute(
+            "DELETE FROM projects WHERE id = ?1",
+            params![id.to_string()],
+        )?;
         if n == 0 {
             return Err(Error::NotFound(id.to_string()));
         }
@@ -128,23 +131,39 @@ impl<'a> ProjectRepo<'a> {
         let available: i64 = row.get(8)?;
         let metadata: String = row.get(9)?;
         let parse_ts = |s: &str| -> rusqlite::Result<DateTime<Utc>> {
-            chrono::DateTime::parse_from_rfc3339(s).map(|dt| dt.with_timezone(&Utc)).map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e)))
+            chrono::DateTime::parse_from_rfc3339(s)
+                .map(|dt| dt.with_timezone(&Utc))
+                .map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
+                })
         };
         Ok(Project {
-            id: Uuid::parse_str(&id).map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e)))?,
+            id: Uuid::parse_str(&id).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?,
             name,
             description,
             root_path: std::path::PathBuf::from(root_path),
             created_at: parse_ts(&created_at)?,
             updated_at: parse_ts(&updated_at)?,
-            last_opened_at: last_opened_at
-                .as_deref()
-                .map(parse_ts)
-                .transpose()?,
+            last_opened_at: last_opened_at.as_deref().map(parse_ts).transpose()?,
             favorite: favorite != 0,
             available: available != 0,
-            metadata: serde_json::from_str(&metadata)
-                .map_err(|e| rusqlite::Error::FromSqlConversionFailure(9, rusqlite::types::Type::Text, Box::new(e)))?,
+            metadata: serde_json::from_str(&metadata).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    9,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?,
         })
     }
 }

@@ -1,7 +1,7 @@
 use rex_explorer_cli::commands;
 use rex_explorer_core::registry::Registry;
-use rex_explorer_storage::store_impl::SqliteStore;
 use rex_explorer_storage::Database;
+use rex_explorer_storage::store_impl::SqliteStore;
 use std::path::PathBuf;
 
 pub struct TestApp {
@@ -116,7 +116,10 @@ fn resolve_by_id_and_exact_name() {
     assert_eq!(p.name, "alpha-app");
     let by_id = commands::resolve(&app.registry, &p.id.to_string()).unwrap();
     assert_eq!(by_id.id, p.id, "info must resolve by project ID");
-    assert!(commands::resolve(&app.registry, "al").is_err(), "ambiguous substring must not resolve");
+    assert!(
+        commands::resolve(&app.registry, "al").is_err(),
+        "ambiguous substring must not resolve"
+    );
 }
 
 #[test]

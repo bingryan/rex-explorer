@@ -7,12 +7,14 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use rex_explorer_plugin_api::manifest::{Capabilities, Entrypoint, Manifest, Permissions, PluginInfo};
+use rex_explorer_plugin_api::manifest::{
+    Capabilities, Entrypoint, Manifest, Permissions, PluginInfo,
+};
 use rex_explorer_plugin_api::{ManifestContributions, SectionStatus};
 use rex_explorer_plugin_runtime::{
     ContributionContext, PluginManager, PluginState, PluginTimeouts,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 const MOCK: &str = env!("CARGO_BIN_EXE_mock-plugin");
 
@@ -159,8 +161,18 @@ async fn facts_from_multiple_plugins_merge_in_priority_order() {
         { "id": "alpha.tie", "subtitle_parts": ["a3"], "priority": 20 }
     ]));
     let (_tmp, mut manager) = manager_with(&[
-        manifest("alpha", &[("MOCK_PLUGIN_MODE", "ok".into()), alpha_env], &["alpha.slow"], &[]),
-        manifest("beta", &[("MOCK_PLUGIN_MODE", "ok".into()), beta_env], &["beta.mid"], &[]),
+        manifest(
+            "alpha",
+            &[("MOCK_PLUGIN_MODE", "ok".into()), alpha_env],
+            &["alpha.slow"],
+            &[],
+        ),
+        manifest(
+            "beta",
+            &[("MOCK_PLUGIN_MODE", "ok".into()), beta_env],
+            &["beta.mid"],
+            &[],
+        ),
     ]);
     manager.start("alpha").await.unwrap();
     manager.start("beta").await.unwrap();
@@ -213,8 +225,14 @@ async fn slow_plugin_times_out_with_empty_facts_and_other_facts_intact() {
     // Collection itself succeeds; only the stalled plugin's facts are missing.
     assert_eq!(collected.len(), 1, "got {collected:?}");
     assert_eq!(collected[0].id, "good.branch");
-    assert!(elapsed >= Duration::from_millis(250), "timeout not applied: {elapsed:?}");
-    assert!(elapsed < Duration::from_secs(5), "collection blocked too long: {elapsed:?}");
+    assert!(
+        elapsed >= Duration::from_millis(250),
+        "timeout not applied: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "collection blocked too long: {elapsed:?}"
+    );
 
     // A slow fact must never take the plugin down (V3 §12).
     assert_eq!(manager.state("slow").unwrap(), &PluginState::Active);
@@ -284,7 +302,10 @@ async fn per_plugin_timeout_override_is_honoured() {
     assert!(manager.collect_facts(&context()).await.is_empty());
     let elapsed = started.elapsed();
     assert!(elapsed >= Duration::from_millis(80), "{elapsed:?}");
-    assert!(elapsed < Duration::from_millis(2500), "override ignored: {elapsed:?}");
+    assert!(
+        elapsed < Duration::from_millis(2500),
+        "override ignored: {elapsed:?}"
+    );
 }
 
 // ---------------------------------------------------------------- sections
@@ -331,7 +352,10 @@ async fn sections_merge_order_and_status_variants() {
     let titles: Vec<&str> = collected.iter().map(|s| s.title.as_str()).collect();
     assert_eq!(titles, ["Docker", "Git"], "priority ascending");
 
-    let git = collected.iter().find(|s| s.id == "git.repositories").unwrap();
+    let git = collected
+        .iter()
+        .find(|s| s.id == "git.repositories")
+        .unwrap();
     assert_eq!(git.lines[0].status, Some(SectionStatus::Warning));
     assert_eq!(git.lines[1].status, Some(SectionStatus::Ok));
     assert_eq!(collected[0].lines[0].status, None);

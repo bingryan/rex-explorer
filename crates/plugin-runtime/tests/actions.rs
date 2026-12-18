@@ -6,10 +6,10 @@
 use std::path::Path;
 use std::time::Duration;
 
+use rex_explorer_plugin_api::ManifestContributions;
 use rex_explorer_plugin_api::manifest::{
     Capabilities, Entrypoint, Manifest, Permissions, PluginInfo,
 };
-use rex_explorer_plugin_api::ManifestContributions;
 use rex_explorer_plugin_runtime::{PluginManager, PluginTimeouts};
 
 const MOCK: &str = env!("CARGO_BIN_EXE_mock-plugin");

@@ -8,12 +8,12 @@ pub mod process;
 pub mod rpc;
 
 pub use contributions::{ContributionRegistry, RegisterError};
-pub use discovery::{discover_plugins, DiscoveredEntry};
+pub use discovery::{DiscoveredEntry, discover_plugins};
 pub use error::{Result, RuntimeError};
 pub use lifecycle::{Lifecycle, LifecycleError, PluginState};
 pub use manager::{
-    ContributionContext, DiscoveryFailure, ManagedPlugin, PluginManager, PluginTimeouts,
-    DEFAULT_CONTRIBUTION_TIMEOUT, MAX_FACTS_PER_PLUGIN, MAX_SECTIONS_PER_PLUGIN,
+    ContributionContext, DEFAULT_CONTRIBUTION_TIMEOUT, DiscoveryFailure, MAX_FACTS_PER_PLUGIN,
+    MAX_SECTIONS_PER_PLUGIN, ManagedPlugin, PluginManager, PluginTimeouts,
 };
 pub use permissions::{
     AutoApprove, CapabilityCheckError, ConfirmationHook, DenyAll, PermissionPolicy,

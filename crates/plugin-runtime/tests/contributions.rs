@@ -1,9 +1,13 @@
-use rex_explorer_plugin_api::contribution::{
-    Contribution, ContributionType, Placement, Refresh,
-};
+use rex_explorer_plugin_api::contribution::{Contribution, ContributionType, Placement, Refresh};
 use rex_explorer_plugin_runtime::contributions::{ContributionRegistry, RegisterError};
 
-fn contribution(id: &str, kind: ContributionType, page: Option<&str>, region: Option<&str>, priority: i64) -> Contribution {
+fn contribution(
+    id: &str,
+    kind: ContributionType,
+    page: Option<&str>,
+    region: Option<&str>,
+    priority: i64,
+) -> Contribution {
     Contribution {
         id: id.to_string(),
         kind,
@@ -15,9 +19,10 @@ fn contribution(id: &str, kind: ContributionType, page: Option<&str>, region: Op
         }),
         priority,
         refresh: Refresh::default(),
-    
+
         visibility: Default::default(),
-        lifecycle: Default::default(),}
+        lifecycle: Default::default(),
+    }
 }
 
 fn widget(id: &str, page: &str, region: Option<&str>, priority: i64) -> Contribution {
@@ -33,7 +38,10 @@ fn register_get_len_and_unregister() {
     let ids = reg
         .register(
             "p1",
-            vec![widget("a", "dashboard", None, 10), widget("b", "dashboard", None, 20)],
+            vec![
+                widget("a", "dashboard", None, 10),
+                widget("b", "dashboard", None, 20),
+            ],
         )
         .unwrap();
     assert_eq!(ids, vec!["a", "b"]);
@@ -107,11 +115,15 @@ fn register_rejects_invalid_contribution_all_or_nothing() {
         ..widget("t", "dashboard", None, 10)
     };
     let err = reg.register("p1", vec![empty_title]).unwrap_err();
-    assert!(matches!(err, RegisterError::Invalid { ref contribution_id, .. } if contribution_id == "t"));
+    assert!(
+        matches!(err, RegisterError::Invalid { ref contribution_id, .. } if contribution_id == "t")
+    );
 
     let missing_page = contribution("p", ContributionType::Widget, None, None, 10);
     let err = reg.register("p1", vec![missing_page]).unwrap_err();
-    assert!(matches!(err, RegisterError::Invalid { ref contribution_id, .. } if contribution_id == "p"));
+    assert!(
+        matches!(err, RegisterError::Invalid { ref contribution_id, .. } if contribution_id == "p")
+    );
 }
 
 #[test]
@@ -126,7 +138,10 @@ fn replace_owner_replaces_only_that_plugin() {
     let ids = reg
         .replace_owner(
             "p1",
-            vec![widget("a", "dashboard", None, 30), widget("c", "dashboard", None, 5)],
+            vec![
+                widget("a", "dashboard", None, 30),
+                widget("c", "dashboard", None, 5),
+            ],
         )
         .unwrap();
     assert_eq!(ids, vec!["a", "c"]);
@@ -139,7 +154,10 @@ fn replace_owner_replaces_only_that_plugin() {
     let err = reg
         .replace_owner(
             "p1",
-            vec![widget("d", "dashboard", None, 10), widget("b", "dashboard", None, 10)],
+            vec![
+                widget("d", "dashboard", None, 10),
+                widget("b", "dashboard", None, 10),
+            ],
         )
         .unwrap_err();
     assert_eq!(
@@ -192,8 +210,8 @@ fn resolve_filters_kind_page_region_and_sorts() {
             widget("other", "project.detail", None, 1),
             Contribution {
                 kind: ContributionType::Panel,
-            visibility: Default::default(),
-            lifecycle: Default::default(),
+                visibility: Default::default(),
+                lifecycle: Default::default(),
                 ..widget("panel", "dashboard", None, 1)
             },
         ],
@@ -206,10 +224,7 @@ fn resolve_filters_kind_page_region_and_sorts() {
         .iter()
         .map(|(owner, c)| (owner.as_str(), c.id.as_str()))
         .collect();
-    assert_eq!(
-        ids,
-        vec![("p1", "z"), ("p1", "a"), ("p1", "b")]
-    );
+    assert_eq!(ids, vec![("p1", "z"), ("p1", "a"), ("p1", "b")]);
 
     // Some region: exact region match plus regionless entries.
     let resolved = reg.resolve(ContributionType::Widget, "dashboard", Some("widgets"));
@@ -221,17 +236,17 @@ fn resolve_filters_kind_page_region_and_sorts() {
     let ids: Vec<_> = resolved.iter().map(|(_, c)| c.id.as_str()).collect();
     assert_eq!(ids, vec!["a", "b"]);
 
-    assert!(reg.resolve(ContributionType::Panel, "settings", None).is_empty());
+    assert!(
+        reg.resolve(ContributionType::Panel, "settings", None)
+            .is_empty()
+    );
 }
 
 #[test]
 fn all_is_sorted_by_priority_then_id() {
     let mut reg = ContributionRegistry::new();
-    reg.register(
-        "p2",
-        vec![widget("b", "dashboard", None, 10)],
-    )
-    .unwrap();
+    reg.register("p2", vec![widget("b", "dashboard", None, 10)])
+        .unwrap();
     reg.register(
         "p1",
         vec![

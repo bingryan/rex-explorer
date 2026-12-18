@@ -4,10 +4,10 @@ use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use rex_explorer_plugin_api::contribution::{validate_contributions, Contribution};
+use rex_explorer_plugin_api::contribution::{Contribution, validate_contributions};
 use rex_explorer_plugin_api::manifest::parse_manifest;
 use rex_explorer_plugin_api::ui::{RenderOutput, RenderState};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 struct PluginProc {
     child: Child,
@@ -77,7 +77,10 @@ impl PluginProc {
 
     fn shutdown(mut self) {
         let response = self.request("shutdown", json!({}));
-        assert!(response.get("error").is_none(), "shutdown error: {response}");
+        assert!(
+            response.get("error").is_none(),
+            "shutdown error: {response}"
+        );
         assert_eq!(response["result"], Value::Null);
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -132,7 +135,10 @@ fn manifests_parse_validate_and_match_contract() {
         assert!(manifest.capabilities.ui_contributions);
         assert!(!manifest.capabilities.lifecycle_hooks);
         assert!(manifest.permissions.process_execution);
-        assert_eq!(manifest.permissions.network, network, "{id} network permission");
+        assert_eq!(
+            manifest.permissions.network, network,
+            "{id} network permission"
+        );
         assert_eq!(manifest.permissions.filesystem, vec!["project_root"]);
         // V3 manifests declare facts/sections; no V2 widget keys remain.
         let declared = manifest.contributions();
@@ -140,14 +146,21 @@ fn manifests_parse_validate_and_match_contract() {
             declared.widgets.is_empty(),
             "{id} must not declare widgets: {declared:?}"
         );
-        assert!(!declared.actions.is_empty(), "{id} must declare its actions");
+        assert!(
+            !declared.actions.is_empty(),
+            "{id} must declare its actions"
+        );
     }
 }
 
 #[test]
 fn manifests_declare_the_migrated_fact_and_section_ids() {
     let cases = [
-        ("git", vec!["git.status_line", "git.repo_status"], vec!["git.repositories"]),
+        (
+            "git",
+            vec!["git.status_line", "git.repo_status"],
+            vec!["git.repositories"],
+        ),
         ("tasks", vec![], vec!["tasks.list"]),
     ];
     for (id, facts, sections) in cases {
@@ -169,16 +182,25 @@ fn validate_contribution_json(value: Value) -> Vec<Contribution> {
 #[test]
 fn plugin_behaviors_handlers_emit_only_action_contributions() {
     let cases: [(&str, Value, usize); 2] = [
-        ("git", rex_explorer_official_plugins::git::contributions(), 2),
-        ("tasks", rex_explorer_official_plugins::tasks::contributions(), 1),
+        (
+            "git",
+            rex_explorer_official_plugins::git::contributions(),
+            2,
+        ),
+        (
+            "tasks",
+            rex_explorer_official_plugins::tasks::contributions(),
+            1,
+        ),
     ];
     for (id, value, count) in cases {
         let contributions = validate_contribution_json(value);
         assert_eq!(contributions.len(), count, "{id} contribution count");
         // V2 widget/panel/page contributions are replaced by facts/sections.
         assert!(
-            contributions.iter().all(|c| c.kind
-                == rex_explorer_plugin_api::ContributionType::Action),
+            contributions
+                .iter()
+                .all(|c| c.kind == rex_explorer_plugin_api::ContributionType::Action),
             "{id} must only declare actions: {contributions:?}"
         );
     }
@@ -264,17 +286,25 @@ fn all_plugin_binaries_satisfy_stdio_contract() {
             "ui.register_contributions",
             json!({ "contributions": [{ "id": "a" }, { "id": "b" }] }),
         );
-        assert_eq!(registered["registered"], json!(["a", "b"]), "{id}: {registered}");
-        let registered = proc.result(
-            "command.register",
-            json!({ "commands": [{ "id": "c1" }] }),
+        assert_eq!(
+            registered["registered"],
+            json!(["a", "b"]),
+            "{id}: {registered}"
         );
-        assert_eq!(registered["registered"], json!(["c1"]), "{id}: {registered}");
+        let registered = proc.result("command.register", json!({ "commands": [{ "id": "c1" }] }));
+        assert_eq!(
+            registered["registered"],
+            json!(["c1"]),
+            "{id}: {registered}"
+        );
         assert_eq!(
             proc.result("ui.unregister_contributions", json!({ "ids": ["a"] })),
             Value::Null
         );
-        assert_eq!(proc.result("event.subscribe", json!({ "events": [] })), Value::Null);
+        assert_eq!(
+            proc.result("event.subscribe", json!({ "events": [] })),
+            Value::Null
+        );
         assert_eq!(
             proc.result("event.unsubscribe", json!({ "events": [] })),
             Value::Null
@@ -291,10 +321,8 @@ fn all_plugin_binaries_satisfy_stdio_contract() {
         // Bad command.execute params -> -32602.
         let bad = proc.request("command.execute", json!({}));
         assert_eq!(bad["error"]["code"], json!(-32602), "{id}: {bad}");
-        let bad_command = proc.request(
-            "command.execute",
-            json!({ "command_id": "does.not.exist" }),
-        );
+        let bad_command =
+            proc.request("command.execute", json!({ "command_id": "does.not.exist" }));
         assert_eq!(
             bad_command["error"]["code"],
             json!(-32602),

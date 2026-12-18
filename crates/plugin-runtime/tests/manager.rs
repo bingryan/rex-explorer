@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rex_explorer_plugin_api::capability::{methods, Capability};
+use rex_explorer_plugin_api::capability::{Capability, methods};
 use rex_explorer_plugin_api::manifest::{
     Capabilities, Entrypoint, Manifest, Permissions, PluginInfo,
 };
@@ -156,8 +156,12 @@ command = "whatever"
 
     let failures = manager.failures();
     assert_eq!(failures.len(), 2);
-    assert!(failures.iter().any(|f| f.plugin_dir.ends_with("bad-api")
-        && f.error.contains("incompatible api_version")));
+    assert!(
+        failures
+            .iter()
+            .any(|f| f.plugin_dir.ends_with("bad-api")
+                && f.error.contains("incompatible api_version"))
+    );
     assert!(failures.iter().any(|f| f.plugin_dir.ends_with("broken")));
 }
 
@@ -200,13 +204,21 @@ async fn start_call_subscribe_emit_stop_roundtrip() {
         .subscribe("demo", &["project.opened".to_string()])
         .await
         .unwrap();
-    assert!(manager.get("demo").unwrap().subscriptions.contains("project.opened"));
+    assert!(
+        manager
+            .get("demo")
+            .unwrap()
+            .subscriptions
+            .contains("project.opened")
+    );
 
     manager
         .emit_event("project.opened", json!({"project_id": "p-1"}))
         .await;
     // event for an unsubscribed name is ignored too
-    manager.emit_event("project.removed", json!({"project_id": "p-1"})).await;
+    manager
+        .emit_event("project.removed", json!({"project_id": "p-1"}))
+        .await;
 
     // still healthy and responsive after notifications
     let info2 = manager
@@ -232,30 +244,44 @@ async fn missing_executable_marks_failed_without_panic() {
     assert_eq!(manager.discover(tmp.path()), 1);
     let err = manager.start("ghost").await.unwrap_err();
     assert!(matches!(err, RuntimeError::Spawn(_)), "got {err:?}");
-    assert!(matches!(manager.state("ghost").unwrap(), PluginState::Failed(_)));
+    assert!(matches!(
+        manager.state("ghost").unwrap(),
+        PluginState::Failed(_)
+    ));
     assert!(manager.get("ghost").unwrap().process.is_none());
 }
 
 #[tokio::test]
 async fn crash_on_init_marks_failed() {
-    let (_tmp, mut manager) = manager_with(&[manifest("crasher", "crash-on-init", Capabilities::default())]);
+    let (_tmp, mut manager) = manager_with(&[manifest(
+        "crasher",
+        "crash-on-init",
+        Capabilities::default(),
+    )]);
     let err = manager.start("crasher").await.unwrap_err();
     assert!(
         matches!(err, RuntimeError::Closed | RuntimeError::TooManyStrikes),
         "got {err:?}"
     );
-    assert!(matches!(manager.state("crasher").unwrap(), PluginState::Failed(_)));
+    assert!(matches!(
+        manager.state("crasher").unwrap(),
+        PluginState::Failed(_)
+    ));
     assert!(manager.get("crasher").unwrap().process.is_none());
 }
 
 #[tokio::test]
 async fn hang_on_init_times_out_and_fails() {
-    let (_tmp, mut manager) = manager_with(&[manifest("hanger", "hang-init", Capabilities::default())]);
+    let (_tmp, mut manager) =
+        manager_with(&[manifest("hanger", "hang-init", Capabilities::default())]);
     let started = Instant::now();
     let err = manager.start("hanger").await.unwrap_err();
     let elapsed = started.elapsed();
     assert!(matches!(err, RuntimeError::Timeout(_)), "got {err:?}");
-    assert!(matches!(manager.state("hanger").unwrap(), PluginState::Failed(_)));
+    assert!(matches!(
+        manager.state("hanger").unwrap(),
+        PluginState::Failed(_)
+    ));
     assert!(manager.get("hanger").unwrap().process.is_none());
     assert!(elapsed >= Duration::from_millis(900), "elapsed {elapsed:?}");
     assert!(elapsed < Duration::from_secs(4), "elapsed {elapsed:?}");
@@ -263,8 +289,11 @@ async fn hang_on_init_times_out_and_fails() {
 
 #[tokio::test]
 async fn ignore_shutdown_still_stops_and_kills_process() {
-    let (_tmp, mut manager) =
-        manager_with(&[manifest("stubborn", "ignore-shutdown", Capabilities::default())]);
+    let (_tmp, mut manager) = manager_with(&[manifest(
+        "stubborn",
+        "ignore-shutdown",
+        Capabilities::default(),
+    )]);
     manager.start("stubborn").await.unwrap();
     assert_eq!(*manager.state("stubborn").unwrap(), PluginState::Active);
     let pid = manager
@@ -325,7 +354,10 @@ async fn capability_denied_and_unknown_method_before_dispatch() {
         .call("nocaps", methods::PROJECT_GET, json!({"project_id": "p"}))
         .await
         .unwrap_err();
-    assert!(matches!(err, RuntimeError::CapabilityDenied(_)), "got {err:?}");
+    assert!(
+        matches!(err, RuntimeError::CapabilityDenied(_)),
+        "got {err:?}"
+    );
     assert!(err.to_string().contains("project_metadata"));
 
     // unknown method rejected host-side
@@ -340,7 +372,10 @@ async fn capability_denied_and_unknown_method_before_dispatch() {
         .subscribe("nocaps", &["project.opened".to_string()])
         .await
         .unwrap_err();
-    assert!(matches!(err, RuntimeError::CapabilityDenied(_)), "got {err:?}");
+    assert!(
+        matches!(err, RuntimeError::CapabilityDenied(_)),
+        "got {err:?}"
+    );
 }
 
 #[test]
@@ -362,15 +397,29 @@ fn capability_check_error_rpc_code_is_32000() {
 #[tokio::test]
 async fn deny_all_policy_blocks_start() {
     let tmp = tempfile::tempdir().unwrap();
-    write_plugin(tmp.path(), &manifest("blocked", "ok", Capabilities::default()));
-    let mut manager = PluginManager::with_policy(PermissionPolicy::deny_all())
-        .with_timeouts(short_timeouts());
+    write_plugin(
+        tmp.path(),
+        &manifest("blocked", "ok", Capabilities::default()),
+    );
+    let mut manager =
+        PluginManager::with_policy(PermissionPolicy::deny_all()).with_timeouts(short_timeouts());
     assert_eq!(manager.discover(tmp.path()), 1);
 
     let err = manager.start("blocked").await.unwrap_err();
-    assert!(matches!(err, RuntimeError::CapabilityDenied(_)), "got {err:?}");
-    assert!(matches!(manager.state("blocked").unwrap(), PluginState::Failed(_)));
-    assert!(manager.plugins().iter().all(|p| !p.lifecycle.state().is_active()));
+    assert!(
+        matches!(err, RuntimeError::CapabilityDenied(_)),
+        "got {err:?}"
+    );
+    assert!(matches!(
+        manager.state("blocked").unwrap(),
+        PluginState::Failed(_)
+    ));
+    assert!(
+        manager
+            .plugins()
+            .iter()
+            .all(|p| !p.lifecycle.state().is_active())
+    );
 }
 
 #[tokio::test]
@@ -390,7 +439,10 @@ async fn start_all_continues_past_failures() {
     assert_eq!(map.get("crasher"), Some(&false));
 
     assert_eq!(*manager.state("good").unwrap(), PluginState::Active);
-    assert!(matches!(manager.state("crasher").unwrap(), PluginState::Failed(_)));
+    assert!(matches!(
+        manager.state("crasher").unwrap(),
+        PluginState::Failed(_)
+    ));
 
     // the good plugin still serves calls
     let info = manager
@@ -421,7 +473,10 @@ async fn command_execute_requires_capability_and_confirmation() {
         )
         .await
         .unwrap_err();
-    assert!(matches!(err, RuntimeError::CapabilityDenied(_)), "got {err:?}");
+    assert!(
+        matches!(err, RuntimeError::CapabilityDenied(_)),
+        "got {err:?}"
+    );
 
     // 2. AutoApprove allows when manifest declares project_actions (and hook receives command_id)
     let actions = Capabilities {
@@ -443,20 +498,30 @@ async fn command_execute_requires_capability_and_confirmation() {
     // 3. hook denying execution: capability ok but confirmation refuses
     let tmp = tempfile::tempdir().unwrap();
     write_plugin(tmp.path(), &manifest("gated", "ok", actions));
-    let mut manager = PluginManager::with_policy(PermissionPolicy::with_hook(Arc::new(DenyExecute)))
-        .with_timeouts(short_timeouts());
+    let mut manager =
+        PluginManager::with_policy(PermissionPolicy::with_hook(Arc::new(DenyExecute)))
+            .with_timeouts(short_timeouts());
     assert_eq!(manager.discover(tmp.path()), 1);
     manager.start("gated").await.unwrap();
     let err = manager
-        .call("gated", methods::COMMAND_EXECUTE, json!({"command_id": "c1"}))
+        .call(
+            "gated",
+            methods::COMMAND_EXECUTE,
+            json!({"command_id": "c1"}),
+        )
         .await
         .unwrap_err();
-    assert!(matches!(err, RuntimeError::CapabilityDenied(_)), "got {err:?}");
+    assert!(
+        matches!(err, RuntimeError::CapabilityDenied(_)),
+        "got {err:?}"
+    );
     // other capabilities unaffected
-    assert!(manager
-        .call("gated", methods::PLUGIN_GET_INFO, json!({}))
-        .await
-        .is_ok());
+    assert!(
+        manager
+            .call("gated", methods::PLUGIN_GET_INFO, json!({}))
+            .await
+            .is_ok()
+    );
 }
 
 #[tokio::test]
@@ -464,7 +529,10 @@ async fn start_on_active_and_stop_on_stopped_are_handled() {
     let (_tmp, mut manager) = manager_with(&[manifest("demo", "ok", Capabilities::default())]);
     manager.start("demo").await.unwrap();
     let err = manager.start("demo").await.unwrap_err();
-    assert!(matches!(err, RuntimeError::PluginUnavailable(_)), "got {err:?}");
+    assert!(
+        matches!(err, RuntimeError::PluginUnavailable(_)),
+        "got {err:?}"
+    );
     assert_eq!(*manager.state("demo").unwrap(), PluginState::Active);
 
     manager.stop("demo").await.unwrap();
@@ -475,7 +543,10 @@ async fn start_on_active_and_stop_on_stopped_are_handled() {
 
     // starting a stopped plugin is rejected cleanly
     let err = manager.start("demo").await.unwrap_err();
-    assert!(matches!(err, RuntimeError::PluginUnavailable(_)), "got {err:?}");
+    assert!(
+        matches!(err, RuntimeError::PluginUnavailable(_)),
+        "got {err:?}"
+    );
     assert_eq!(*manager.state("demo").unwrap(), PluginState::Stopped);
 
     // unknown id
@@ -488,21 +559,36 @@ async fn start_on_active_and_stop_on_stopped_are_handled() {
         RuntimeError::PluginUnavailable(_)
     ));
     assert!(matches!(
-        manager.call("nope", methods::PLUGIN_GET_INFO, json!({})).await.unwrap_err(),
+        manager
+            .call("nope", methods::PLUGIN_GET_INFO, json!({}))
+            .await
+            .unwrap_err(),
         RuntimeError::PluginUnavailable(_)
     ));
     assert!(matches!(
-        manager.call("demo", methods::PLUGIN_GET_INFO, json!({})).await.unwrap_err(),
+        manager
+            .call("demo", methods::PLUGIN_GET_INFO, json!({}))
+            .await
+            .unwrap_err(),
         RuntimeError::PluginUnavailable(_)
     ));
 
     // stop on a Failed plugin keeps Failed and returns Ok
-    let (_tmp2, mut failing) =
-        manager_with(&[manifest("crasher", "crash-on-init", Capabilities::default())]);
+    let (_tmp2, mut failing) = manager_with(&[manifest(
+        "crasher",
+        "crash-on-init",
+        Capabilities::default(),
+    )]);
     let _ = failing.start("crasher").await;
-    assert!(matches!(failing.state("crasher").unwrap(), PluginState::Failed(_)));
+    assert!(matches!(
+        failing.state("crasher").unwrap(),
+        PluginState::Failed(_)
+    ));
     failing.stop("crasher").await.unwrap();
-    assert!(matches!(failing.state("crasher").unwrap(), PluginState::Failed(_)));
+    assert!(matches!(
+        failing.state("crasher").unwrap(),
+        PluginState::Failed(_)
+    ));
 }
 
 #[tokio::test]
@@ -535,12 +621,18 @@ async fn check_health_noop_when_healthy_and_reaps_killed_process() {
             break;
         }
     }
-    assert!(reaped, "killed plugin was not marked Failed by check_health");
+    assert!(
+        reaped,
+        "killed plugin was not marked Failed by check_health"
+    );
     let err = manager
         .call("demo", methods::PLUGIN_GET_INFO, json!({}))
         .await
         .unwrap_err();
-    assert!(matches!(err, RuntimeError::PluginUnavailable(_)), "got {err:?}");
+    assert!(
+        matches!(err, RuntimeError::PluginUnavailable(_)),
+        "got {err:?}"
+    );
 }
 
 fn manifest_env(id: &str, caps: Capabilities, env: &[(&str, &str)]) -> Manifest {
@@ -673,7 +765,10 @@ async fn normal_call_timeout_fails_plugin_and_keeps_other_plugins_active() {
     assert!(matches!(err, RuntimeError::Timeout(_)), "got {err:?}");
     assert!(started.elapsed() >= Duration::from_millis(100));
 
-    assert!(matches!(manager.state("hanging").unwrap(), PluginState::Failed(_)));
+    assert!(matches!(
+        manager.state("hanging").unwrap(),
+        PluginState::Failed(_)
+    ));
     assert!(manager.get("hanging").unwrap().process.is_none());
     assert_eq!(*manager.state("good").unwrap(), PluginState::Active);
     let info = manager
@@ -704,7 +799,10 @@ async fn mid_request_crash_fails_call_marks_failed_and_keeps_others_active() {
         .await
         .expect_err("crash mid-request must fail the call");
     assert!(matches!(err, RuntimeError::Closed), "got {err:?}");
-    assert!(matches!(manager.state("crasher").unwrap(), PluginState::Failed(_)));
+    assert!(matches!(
+        manager.state("crasher").unwrap(),
+        PluginState::Failed(_)
+    ));
     assert!(manager.get("crasher").unwrap().process.is_none());
 
     assert_eq!(*manager.state("good").unwrap(), PluginState::Active);

@@ -2,7 +2,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
-
 pub const JSONRPC_VERSION: &str = "2.0";
 pub const MAX_MESSAGE_BYTES: usize = 1_048_576;
 pub const DEFAULT_TIMEOUT_SECS: u64 = 10;
@@ -109,8 +108,8 @@ impl Incoming {
     /// response with both result and error or neither. `id` on responses must be an integer >= 0.
     /// Notification/request with `id: null` is treated as a notification when `method` is present.
     pub fn parse_line(line: &str) -> Result<Incoming, ProtocolError> {
-        let value: Value = serde_json::from_str(line)
-            .map_err(|e| ProtocolError::MalformedJson(e.to_string()))?;
+        let value: Value =
+            serde_json::from_str(line).map_err(|e| ProtocolError::MalformedJson(e.to_string()))?;
         let obj = value
             .as_object()
             .ok_or_else(|| ProtocolError::Invalid("message must be a JSON object".into()))?;
@@ -120,7 +119,7 @@ impl Incoming {
             Some(other) => {
                 return Err(ProtocolError::Invalid(format!(
                     "unsupported jsonrpc version: {other}"
-                )))
+                )));
             }
             None => return Err(ProtocolError::Invalid("missing jsonrpc field".into())),
         }
@@ -152,7 +151,7 @@ impl Incoming {
             _ => {
                 return Err(ProtocolError::Invalid(
                     "message has no method and no id".into(),
-                ))
+                ));
             }
         };
         let id = match id_val.as_u64() {
@@ -160,7 +159,7 @@ impl Incoming {
             None => {
                 return Err(ProtocolError::Invalid(
                     "response id must be an integer >= 0".into(),
-                ))
+                ));
             }
         };
 

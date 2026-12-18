@@ -1,6 +1,5 @@
-
 use rex_explorer_official_plugins::{
-    default_capabilities, default_permissions, no_facts, run_plugin, tasks, Plugin,
+    Plugin, default_capabilities, default_permissions, no_facts, run_plugin, tasks,
 };
 
 fn main() {

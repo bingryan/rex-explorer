@@ -1,4 +1,4 @@
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::error::Result;
 
@@ -83,7 +83,11 @@ impl<'a> ContributionRepo<'a> {
         Ok(rows)
     }
 
-    pub fn get(&self, plugin_id: &str, contribution_id: &str) -> Result<Option<StoredContribution>> {
+    pub fn get(
+        &self,
+        plugin_id: &str,
+        contribution_id: &str,
+    ) -> Result<Option<StoredContribution>> {
         self.conn
             .query_row(
                 "SELECT plugin_id, contribution_id, kind, title, placement_page, placement_region,

@@ -2,7 +2,7 @@ use std::io::{self, BufRead, Write};
 use std::process;
 use std::time::Duration;
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
@@ -185,9 +185,9 @@ fn main() {
             "ui.get_contributions" => Ok(json!({ "contributions": contributions.clone() })),
             "get_facts" => Ok(json!({ "facts": facts.clone() })),
             "get_sections" => Ok(json!({ "sections": sections.clone() })),
-            "ui.render" => Ok(render_raw.clone().unwrap_or_else(|| {
-                json!({ "components": [{ "type": "text", "text": "mock render" }] })
-            })),
+            "ui.render" => Ok(render_raw.clone().unwrap_or_else(
+                || json!({ "components": [{ "type": "text", "text": "mock render" }] }),
+            )),
             "command.register" => {
                 let ids = collect_ids(&params, "commands");
                 Ok(json!({"registered": ids}))
