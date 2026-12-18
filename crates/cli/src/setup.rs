@@ -150,7 +150,7 @@ pub fn strip_block(text: &str) -> std::result::Result<Option<String>, String> {
 }
 
 /// The binaries install.sh links into the bin dir.
-const BINARIES: &[&str] = &[
+pub(crate) const BINARIES: &[&str] = &[
     "rex-explorer",
     "rex-explorer-plugin-example",
     "rex-explorer-plugin-git",
