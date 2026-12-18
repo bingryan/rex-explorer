@@ -208,13 +208,23 @@ enum Commands {
         json: bool,
     },
     /// Wire the Lua adapter into Rex's init.lua: idempotent, backs the
-    /// file up before the first write, and reports the reload step.
+    /// file up before the first write, and reports the reload step. With
+    /// --remove, undo it instead: strip the adapter block (backed up
+    /// first) and report the reload step.
     Setup {
         /// Directory holding the `rex-explorer` Lua module (auto-detected
         /// from the running binary when omitted)
         #[arg(long, value_name = "DIR")]
         lua_dir: Option<PathBuf>,
+        /// Remove the adapter block instead of adding it
+        #[arg(long)]
+        remove: bool,
     },
+    /// Undo the install: strip the adapter block `setup` added to Rex's
+    /// init.lua (backed up first), and remove the symlinks and version
+    /// directories install.sh created — only when this binary is one of
+    /// those symlinks. App data is never touched.
+    Uninstall,
 }
 
 #[derive(Subcommand)]
@@ -318,8 +328,14 @@ fn main() -> Result<()> {
             }
             return Ok(());
         }
-        Some(Commands::Setup { lua_dir }) => {
+        Some(Commands::Setup { lua_dir, remove }) => {
+            if remove {
+                return rex_explorer_cli::setup::run_remove();
+            }
             return rex_explorer_cli::setup::run(lua_dir);
+        }
+        Some(Commands::Uninstall) => {
+            return rex_explorer_cli::setup::run_uninstall();
         }
         Some(Commands::View { path, root, diff }) => {
             return rex_explorer_cli::viewer::run(&path, root.as_deref(), diff);
@@ -480,8 +496,9 @@ fn main() -> Result<()> {
         | Commands::History { .. }
         | Commands::Doctor { .. }
         | Commands::Setup { .. }
+        | Commands::Uninstall
         | Commands::View { .. } => {
-            unreachable!("config, version, doctor and setup are handled before app load")
+            unreachable!("config, version, doctor, setup and uninstall are handled before app load")
         }
         Commands::Favorite { name_or_id } => {
             let p = commands::resolve(&registry, &name_or_id)?;
