@@ -77,6 +77,21 @@ require("rex-explorer").setup({{
     )
 }
 
+/// Copy a file to `<name>.bak.<timestamp>` beside it and return the backup
+/// path. Split out so `apply_block` and the removal path back up the same
+/// way.
+fn backup_file(path: &Path) -> Result<PathBuf> {
+    let stamp = chrono::Local::now().format("%Y%m%d%H%M%S");
+    let target = path.with_file_name(format!(
+        "{}.bak.{}",
+        path.file_name().unwrap_or_default().to_string_lossy(),
+        stamp
+    ));
+    std::fs::copy(path, &target)
+        .with_context(|| format!("cannot back up {} to {}", path.display(), target.display()))?;
+    Ok(target)
+}
+
 /// Append the adapter block, backing the file up first. Split from `run`
 /// so the write path is testable without a Rex install.
 pub fn apply_block(path: &Path, block: &str) -> Result<PathBuf> {
@@ -86,16 +101,7 @@ pub fn apply_block(path: &Path, block: &str) -> Result<PathBuf> {
     }
     let mut backup = None;
     if path.is_file() {
-        let stamp = chrono::Local::now().format("%Y%m%d%H%M%S");
-        let target = path.with_file_name(format!(
-            "{}.bak.{}",
-            path.file_name().unwrap_or_default().to_string_lossy(),
-            stamp
-        ));
-        std::fs::copy(path, &target).with_context(|| {
-            format!("cannot back up {} to {}", path.display(), target.display())
-        })?;
-        backup = Some(target);
+        backup = Some(backup_file(path)?);
     }
     let mut text = String::new();
     if path.is_file() {
@@ -108,6 +114,63 @@ pub fn apply_block(path: &Path, block: &str) -> Result<PathBuf> {
     std::fs::write(path, text + block)
         .with_context(|| format!("cannot write {}", path.display()))?;
     Ok(backup.unwrap_or_else(|| PathBuf::from("(new file)")))
+}
+
+/// Remove the block this command appends: everything from the `MARKER` line
+/// through the block's closing `})` line, plus the blank line `apply_block`
+/// put before the marker. Pure so the exact surgery is asserted in a test.
+///
+/// `Ok(None)` — no marker, nothing to do. `Err` — marker found but the
+/// block end is not where `adapter_block` puts it; the file is left alone
+/// for a human rather than guessed at.
+pub fn strip_block(text: &str) -> std::result::Result<Option<String>, String> {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let Some(marker_at) = lines.iter().position(|l| l.trim() == MARKER) else {
+        return Ok(None);
+    };
+    let end_at = lines[marker_at..]
+        .iter()
+        .position(|l| l.trim() == "})")
+        .map(|i| marker_at + i)
+        .ok_or_else(|| {
+            "the adapter block's marker is present but its closing `})` is not; remove the block by hand".to_string()
+        })?;
+    let mut kept: Vec<&str> = lines[..marker_at].to_vec();
+    // Drop the one blank separator line `adapter_block` adds before the
+    // marker, when there is one to drop.
+    if kept.last().is_some_and(|l| l.trim().is_empty()) {
+        kept.pop();
+    }
+    kept.extend_from_slice(&lines[end_at + 1..]);
+    let mut out = kept.join("\n");
+    if text.ends_with('\n') && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    Ok(Some(out))
+}
+
+/// `setup --remove`: undo `run`, reporting what happened.
+pub fn run_remove() -> Result<()> {
+    let init = init_lua_path()?;
+    if !init.is_file() {
+        println!("no init.lua at {}; nothing to remove", init.display());
+        return Ok(());
+    }
+    let text = std::fs::read_to_string(&init)
+        .with_context(|| format!("cannot read {}", init.display()))?;
+    let stripped = strip_block(&text).map_err(anyhow::Error::msg)?;
+    match stripped {
+        None => println!("no rex-explorer adapter block in {}", init.display()),
+        Some(new) => {
+            let backup = backup_file(&init)?;
+            std::fs::write(&init, new)
+                .with_context(|| format!("cannot write {}", init.display()))?;
+            println!("removed the rex-explorer adapter from {}", init.display());
+            println!("backup: {}", backup.display());
+            println!("reload Rex with `rex config reload`");
+        }
+    }
+    Ok(())
 }
 
 /// Run the command: locate the config, decide, and report what happened.
@@ -181,6 +244,38 @@ mod tests {
         assert!(block.contains("package.path = \"/opt/lua/?.lua;/opt/lua/?/init.lua;\""));
         assert!(block.contains("command = \"/usr/local/bin/rex-explorer\""));
         assert!(block.contains("panel_tabs = true"));
+    }
+
+    #[test]
+    fn strip_removes_exactly_the_added_block_and_keeps_the_rest() {
+        let before = "local keep = 1\n";
+        let block = adapter_block(Path::new("/opt/lua"), Path::new("/bin/rex-explorer"));
+        let combined = before.to_string() + &block;
+        let stripped = strip_block(&combined).unwrap().unwrap();
+        assert_eq!(stripped, before);
+        assert!(!adapter_present(&stripped));
+        assert!(!stripped.contains(MARKER));
+    }
+
+    #[test]
+    fn strip_is_a_noop_without_a_marker_and_refuses_a_broken_block() {
+        assert!(
+            strip_block("require(\"rex-explorer\").setup({})\n")
+                .unwrap()
+                .is_none()
+        );
+        assert!(strip_block("").unwrap().is_none());
+        // A marker with no closing `})` after it: refused, not guessed.
+        let broken = format!("local a = 1\n\n{MARKER}\npackage.path = ...\n");
+        assert!(strip_block(&broken).is_err());
+    }
+
+    #[test]
+    fn strip_survives_a_user_who_added_their_own_lines_after_the_block() {
+        let block = adapter_block(Path::new("/opt/lua"), Path::new("/bin/rex-explorer"));
+        let combined = format!("local keep = 1\n{block}local mine = 2\n");
+        let stripped = strip_block(&combined).unwrap().unwrap();
+        assert_eq!(stripped, "local keep = 1\nlocal mine = 2\n");
     }
 
     #[test]

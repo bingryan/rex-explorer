@@ -70,6 +70,20 @@ Check the local setup with:
 rex-explorer doctor
 ```
 
+### Uninstall
+
+The counterpart of the one-line install — removes the bin symlinks and the version
+directories, and strips the adapter block `rex-explorer setup` added to Rex's init.lua
+(backed up first):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/bingryan/rex-explorer/main/scripts/uninstall.sh | sh
+```
+
+To only undo the Rex wiring (keep the binaries), run `rex-explorer setup --remove` instead.
+App data (`database.sqlite`, plugin manifests) is left in place; delete the platform
+application-data directory for a full purge.
+
 ### For AI coding agents
 
 An agent installing rex-explorer for a user: run the one-line install above (non-interactive,

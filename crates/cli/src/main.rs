@@ -208,12 +208,17 @@ enum Commands {
         json: bool,
     },
     /// Wire the Lua adapter into Rex's init.lua: idempotent, backs the
-    /// file up before the first write, and reports the reload step.
+    /// file up before the first write, and reports the reload step. With
+    /// --remove, undo it instead: strip the adapter block (backed up
+    /// first) and report the reload step.
     Setup {
         /// Directory holding the `rex-explorer` Lua module (auto-detected
         /// from the running binary when omitted)
         #[arg(long, value_name = "DIR")]
         lua_dir: Option<PathBuf>,
+        /// Remove the adapter block instead of adding it
+        #[arg(long)]
+        remove: bool,
     },
 }
 
@@ -318,7 +323,10 @@ fn main() -> Result<()> {
             }
             return Ok(());
         }
-        Some(Commands::Setup { lua_dir }) => {
+        Some(Commands::Setup { lua_dir, remove }) => {
+            if remove {
+                return rex_explorer_cli::setup::run_remove();
+            }
             return rex_explorer_cli::setup::run(lua_dir);
         }
         Some(Commands::View { path, root, diff }) => {
