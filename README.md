@@ -43,7 +43,9 @@ rex-explorer setup
 
 It is idempotent and backs `init.lua` up before the first write.
 
-Re-running upgrades to the newest release; the previous version directory stays for rollback.
+Re-running the install one-liner upgrades to the newest release — or, once installed,
+`rex-explorer upgrade` does it in place (a no-op when this already is the newest release);
+the previous version directory stays for rollback.
 Override the destination with `REX_EXPLORER_BIN_DIR` and `REX_EXPLORER_DATA_DIR` if `~/.local/bin`
 is not your thing.
 
@@ -60,6 +62,7 @@ rebindable — see [Sidebar shortcuts](#sidebar-shortcuts).
 The lifecycle continues:
 
 ```sh
+rex-explorer upgrade    # move to the newest release (old versions stay for rollback)
 rex config reload       # Rex picks the adapter up
 rex-explorer uninstall  # undo both: the adapter block, the symlinks, the version directories
 ```
@@ -228,6 +231,7 @@ rex-explorer history --limit 10 --format json
 rex-explorer panel --snapshot
 rex-explorer doctor
 rex-explorer setup
+rex-explorer upgrade
 rex-explorer uninstall
 rex-explorer skill
 ```

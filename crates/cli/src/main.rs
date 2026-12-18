@@ -225,6 +225,11 @@ enum Commands {
     /// directories install.sh created — only when this binary is one of
     /// those symlinks. App data is never touched.
     Uninstall,
+    /// Move an install.sh install to the newest GitHub release: download,
+    /// verify against SHA256SUMS, unpack into a new version directory, and
+    /// re-point the bin symlinks. Old versions stay for rollback. A no-op
+    /// when this already is the newest release.
+    Upgrade,
 }
 
 #[derive(Subcommand)]
@@ -336,6 +341,9 @@ fn main() -> Result<()> {
         }
         Some(Commands::Uninstall) => {
             return rex_explorer_cli::setup::run_uninstall();
+        }
+        Some(Commands::Upgrade) => {
+            return rex_explorer_cli::upgrade::run();
         }
         Some(Commands::View { path, root, diff }) => {
             return rex_explorer_cli::viewer::run(&path, root.as_deref(), diff);
@@ -497,8 +505,11 @@ fn main() -> Result<()> {
         | Commands::Doctor { .. }
         | Commands::Setup { .. }
         | Commands::Uninstall
+        | Commands::Upgrade
         | Commands::View { .. } => {
-            unreachable!("config, version, doctor, setup and uninstall are handled before app load")
+            unreachable!(
+                "config, version, doctor, setup, uninstall and upgrade are handled before app load"
+            )
         }
         Commands::Favorite { name_or_id } => {
             let p = commands::resolve(&registry, &name_or_id)?;
