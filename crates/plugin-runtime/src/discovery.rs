@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use rex_explorer_plugin_api::manifest::{validate_manifest_file, Manifest, ValidationError};
+use rex_explorer_plugin_api::manifest::{Manifest, ValidationError, validate_manifest_file};
 
 #[derive(Debug)]
 pub struct DiscoveredEntry {

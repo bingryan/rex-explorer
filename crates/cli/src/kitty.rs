@@ -7,8 +7,8 @@
 //! with the panel frame. Terminals without this support keep the old glyph
 //! fallback.
 
-use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 
 use crate::icons::WindowLogo;
 

@@ -3,10 +3,10 @@
 //! staleness is allowed and expected; these tests only cover the
 //! write/read bookkeeping, never liveness.
 
-use rex_explorer_core::registry::Registry;
 use rex_explorer_core::Project;
-use rex_explorer_storage::store_impl::SqliteStore;
+use rex_explorer_core::registry::Registry;
 use rex_explorer_storage::Database;
+use rex_explorer_storage::store_impl::SqliteStore;
 use uuid::Uuid;
 
 struct Fixture {
@@ -41,16 +41,25 @@ fn active_rows(f: &Fixture) -> i64 {
 }
 
 fn all_rows(f: &Fixture) -> i64 {
-    f.counter.query_scalar("SELECT COUNT(*) FROM sessions").unwrap()
+    f.counter
+        .query_scalar("SELECT COUNT(*) FROM sessions")
+        .unwrap()
 }
 
 #[test]
 fn record_open_then_resolve_returns_label() {
     let f = fixture();
     let p = project(&f, "sandx");
-    assert_eq!(f.registry.resolve_active(p.id).unwrap(), None, "nothing recorded yet");
+    assert_eq!(
+        f.registry.resolve_active(p.id).unwrap(),
+        None,
+        "nothing recorded yet"
+    );
     f.registry.record_open(p.id, "sandx").unwrap();
-    assert_eq!(f.registry.resolve_active(p.id).unwrap().as_deref(), Some("sandx"));
+    assert_eq!(
+        f.registry.resolve_active(p.id).unwrap().as_deref(),
+        Some("sandx")
+    );
     assert_eq!(active_rows(&f), 1);
 }
 
@@ -60,9 +69,16 @@ fn record_open_overwrite_keeps_exactly_one_active_row() {
     let p = project(&f, "twice");
     f.registry.record_open(p.id, "first").unwrap();
     f.registry.record_open(p.id, "second").unwrap();
-    assert_eq!(f.registry.resolve_active(p.id).unwrap().as_deref(), Some("second"));
+    assert_eq!(
+        f.registry.resolve_active(p.id).unwrap().as_deref(),
+        Some("second")
+    );
     assert_eq!(active_rows(&f), 1, "exactly one active row per project");
-    assert_eq!(all_rows(&f), 2, "superseded rows are kept as inactive history");
+    assert_eq!(
+        all_rows(&f),
+        2,
+        "superseded rows are kept as inactive history"
+    );
 }
 
 #[test]
@@ -109,18 +125,29 @@ fn session_repo_mark_inactive_and_resolve_active() {
     let dir = tempfile::tempdir().unwrap();
     let mut db = Database::open(&dir.path().join("test.sqlite")).unwrap();
     db.migrate().unwrap();
-    let project = Project::new(tempfile::tempdir().unwrap().path().to_path_buf(), Some("repo-level".into())).unwrap();
+    let project = Project::new(
+        tempfile::tempdir().unwrap().path().to_path_buf(),
+        Some("repo-level".into()),
+    )
+    .unwrap();
     db.project_repo().insert(&project).unwrap();
 
     let sessions = db.session_repo();
     let a = rex_explorer_core::Session::new(project.id, "rex: a", "rex", Some("label-a".into()));
-    db.session_repo().replace_active_for_project(project.id, &a).unwrap();
+    db.session_repo()
+        .replace_active_for_project(project.id, &a)
+        .unwrap();
 
     let resolved = sessions.resolve_active_for_project(project.id).unwrap();
     assert_eq!(resolved.unwrap().external_id.as_deref(), Some("label-a"));
 
     sessions.mark_inactive_for_project(project.id).unwrap();
-    assert!(sessions.resolve_active_for_project(project.id).unwrap().is_none());
+    assert!(
+        sessions
+            .resolve_active_for_project(project.id)
+            .unwrap()
+            .is_none()
+    );
     // History row survives, inactive.
     let listed = sessions.list_for_project(project.id).unwrap();
     assert_eq!(listed.len(), 1);

@@ -1,6 +1,6 @@
-use rex_explorer_plugin_runtime::rpc::{CloseReason, RpcConnection, RpcOptions};
 use rex_explorer_plugin_runtime::RuntimeError;
-use serde_json::{json, Value};
+use rex_explorer_plugin_runtime::rpc::{CloseReason, RpcConnection, RpcOptions};
+use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
 
@@ -14,7 +14,10 @@ impl Peer {
         let mut line = String::new();
         let n = self.reader.read_line(&mut line).await.unwrap();
         assert!(n > 0, "peer hit EOF while waiting for a host line");
-        assert!(line.ends_with('\n'), "line not newline-terminated: {line:?}");
+        assert!(
+            line.ends_with('\n'),
+            "line not newline-terminated: {line:?}"
+        );
         serde_json::from_str(&line).unwrap()
     }
 
@@ -383,13 +386,20 @@ async fn stuck_writer_times_out_and_close_recovers_without_blocking() {
             Err(other) => panic!("unexpected notify error: {other:?}"),
         }
     }
-    assert!(saw_full, "notify must eventually report a full outgoing queue");
+    assert!(
+        saw_full,
+        "notify must eventually report a full outgoing queue"
+    );
 
     rpc.close();
     assert_eq!(rpc.close_reason(), Some(CloseReason::ClosedByHost));
-    assert!(matches!(rpc.notify("event", json!({})), Err(RuntimeError::Closed)));
     assert!(matches!(
-        rpc.request_with_timeout("x", json!({}), Duration::from_millis(80)).await,
+        rpc.notify("event", json!({})),
+        Err(RuntimeError::Closed)
+    ));
+    assert!(matches!(
+        rpc.request_with_timeout("x", json!({}), Duration::from_millis(80))
+            .await,
         Err(RuntimeError::Closed)
     ));
     drop(plugin_in);

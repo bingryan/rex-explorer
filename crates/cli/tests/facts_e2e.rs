@@ -230,7 +230,10 @@ fn status_omits_extensions_when_no_plugin_contributes() {
     let out = run(&["status", "--project", "bare"]);
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(!stdout.contains("EXTENSIONS"), "block must be omitted: {stdout}");
+    assert!(
+        !stdout.contains("EXTENSIONS"),
+        "block must be omitted: {stdout}"
+    );
     assert!(stdout.contains("REPOSITORIES"), "{stdout}");
 }
 
@@ -314,7 +317,10 @@ impl GitFixture {
             assert!(out.status.success(), "git {args:?} failed");
         }
         std::fs::write(repo.join("README.md"), "hello\n").unwrap();
-        for args in [vec!["add", "README.md"], vec!["commit", "-q", "-m", "Initial commit"]] {
+        for args in [
+            vec!["add", "README.md"],
+            vec!["commit", "-q", "-m", "Initial commit"],
+        ] {
             let out = Command::new("git")
                 .args(&args)
                 .current_dir(repo)
@@ -367,12 +373,16 @@ fn list_facts_reports_git_branch_and_dirty_in_the_row() {
     );
     let details = row["facts"]["detail_parts"].as_array().unwrap();
     assert!(
-        details.iter().any(|part| part.as_str().unwrap_or("").starts_with("last commit ")),
+        details
+            .iter()
+            .any(|part| part.as_str().unwrap_or("").starts_with("last commit ")),
         "last commit must reach the details: {row}"
     );
     // The structured fact is consumed, never rendered as a row fragment.
     assert!(
-        details.iter().all(|part| !part.as_str().unwrap_or("").contains("\"name\"")),
+        details
+            .iter()
+            .all(|part| !part.as_str().unwrap_or("").contains("\"name\"")),
         "structured repository JSON must not leak into the row: {row}"
     );
 }
@@ -456,5 +466,8 @@ fn status_renders_git_section_in_extensions() {
     assert!(stdout.contains("Git"), "{stdout}");
     assert!(stdout.contains("main"), "{stdout}");
     assert!(stdout.contains("1 modified"), "{stdout}");
-    assert!(!stdout.contains('\u{1b}'), "piped status is color-free: {stdout:?}");
+    assert!(
+        !stdout.contains('\u{1b}'),
+        "piped status is color-free: {stdout:?}"
+    );
 }

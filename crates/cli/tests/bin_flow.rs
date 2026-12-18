@@ -356,12 +356,14 @@ fn history_lists_local_claude_and_codex_transcripts_as_json() {
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).expect("history is JSON");
     let rows = value.as_array().expect("history is an array");
     assert_eq!(rows.len(), 2, "{value}");
-    assert!(rows
-        .iter()
-        .any(|row| row["agent"] == "claude" && row["title"] == "fix the parser"));
-    assert!(rows
-        .iter()
-        .any(|row| row["agent"] == "codex" && row["title"] == "write release notes"));
+    assert!(
+        rows.iter()
+            .any(|row| row["agent"] == "claude" && row["title"] == "fix the parser")
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row["agent"] == "codex" && row["title"] == "write release notes")
+    );
     let table = bin()
         .env("HOME", home.path())
         .env("CLAUDE_CONFIG_DIR", &claude_dir)

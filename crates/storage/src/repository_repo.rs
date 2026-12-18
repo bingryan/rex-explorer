@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
-use rex_explorer_core::{Repository};
-use rusqlite::{params, Connection, OptionalExtension};
+use rex_explorer_core::Repository;
+use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
 use crate::error::{Error, Result};
@@ -78,7 +78,9 @@ impl<'a> RepositoryRepo<'a> {
             params![project_id.to_string(), repository_id.to_string()],
         )?;
         if n == 0 {
-            return Err(Error::NotFound(format!("repository {repository_id} on project {project_id}")));
+            return Err(Error::NotFound(format!(
+                "repository {repository_id} on project {project_id}"
+            )));
         }
         // A repository no longer linked to any project has no owner; drop it.
         tx.execute(

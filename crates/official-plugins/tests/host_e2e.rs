@@ -39,13 +39,7 @@ fn init_repo(dir: &Path) {
     git(dir, &["commit", "-q", "-m", "Initial commit"]);
 }
 
-fn install_plugin(
-    data_dir: &Path,
-    bin_dir: &Path,
-    name: &str,
-    bin_name: &str,
-    bin_src: &str,
-) {
+fn install_plugin(data_dir: &Path, bin_dir: &Path, name: &str, bin_name: &str, bin_src: &str) {
     let manifest_src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .join("plugins")
@@ -114,14 +108,14 @@ fn start(plugins_dir: &Path, extra_path: &Path) -> PluginManager {
         extra_path.display(),
         std::env::var("PATH").unwrap_or_default()
     );
-    let mut manager = PluginManager::new()
-        .with_env("PATH", path)
-        .with_timeouts(rex_explorer_plugin_runtime::PluginTimeouts {
+    let mut manager = PluginManager::new().with_env("PATH", path).with_timeouts(
+        rex_explorer_plugin_runtime::PluginTimeouts {
             initialize: Duration::from_secs(2),
             shutdown: Duration::from_secs(1),
             default_request: Duration::from_secs(2),
             contribution: Duration::from_secs(2),
-        });
+        },
+    );
     let discovered = manager.discover(plugins_dir);
     assert!(discovered > 0, "no plugins discovered");
     manager
@@ -301,7 +295,10 @@ async fn stalling_git_contributes_nothing_and_does_not_affect_tasks() {
     let sections = manager.collect_sections(&context(repo.path())).await;
     let elapsed = started.elapsed();
 
-    assert!(facts.is_empty(), "stalled git must yield no facts: {facts:?}");
+    assert!(
+        facts.is_empty(),
+        "stalled git must yield no facts: {facts:?}"
+    );
     assert_eq!(sections.len(), 1, "{sections:?}");
     assert_eq!(sections[0].id, "tasks.list");
     assert!(

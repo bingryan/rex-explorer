@@ -233,7 +233,9 @@ mod tests {
                 continue;
             }
             assert!(
-                diff.lines.iter().any(|row| row.text == format!("line {line}")),
+                diff.lines
+                    .iter()
+                    .any(|row| row.text == format!("line {line}")),
                 "unchanged line {line} should stay in the diff"
             );
         }

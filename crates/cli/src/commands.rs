@@ -1,6 +1,6 @@
 use crate::output::{FactsRow, ProjectListing, RepositoryFact, SessionRef};
-use rex_explorer_core::registry::Registry;
 use rex_explorer_core::Project;
+use rex_explorer_core::registry::Registry;
 use rex_explorer_plugin_api::FactContribution;
 use serde::Deserialize;
 use uuid::Uuid;

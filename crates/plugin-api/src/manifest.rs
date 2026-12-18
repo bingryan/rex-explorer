@@ -149,7 +149,11 @@ impl Manifest {
         }
 
         let command = &self.entrypoint.command;
-        if command.is_empty() || command.contains('/') || command.contains('\\') || command.contains("..") {
+        if command.is_empty()
+            || command.contains('/')
+            || command.contains('\\')
+            || command.contains("..")
+        {
             return Err(ValidationError::InvalidEntrypoint(command.clone()));
         }
 
@@ -261,10 +265,7 @@ actions  = ["git.push", "git.pull"]
         // TOML round-trip keeps the same block (serde re-serializes it).
         let out = toml::to_string(&manifest).unwrap();
         let reparsed: Manifest = toml::from_str(&out).unwrap();
-        assert_eq!(
-            reparsed.plugin.contributions,
-            manifest.plugin.contributions
-        );
+        assert_eq!(reparsed.plugin.contributions, manifest.plugin.contributions);
     }
 
     #[test]
@@ -285,8 +286,14 @@ widgets = ["git.branch", "git.dirty"]
 actions = ["git.open"]
 "#;
         let manifest = parse_manifest(toml).expect("old v2 manifest must stay loadable");
-        assert_eq!(manifest.plugin.contributions.sections, ["git.status", "git.commits"]);
-        assert_eq!(manifest.plugin.contributions.widgets, ["git.branch", "git.dirty"]);
+        assert_eq!(
+            manifest.plugin.contributions.sections,
+            ["git.status", "git.commits"]
+        );
+        assert_eq!(
+            manifest.plugin.contributions.widgets,
+            ["git.branch", "git.dirty"]
+        );
         assert_eq!(manifest.plugin.contributions.actions, ["git.open"]);
         assert!(manifest.plugin.contributions.facts.is_empty());
     }
@@ -304,6 +311,9 @@ api_version = "1"
 command = "bare-bin"
 "#;
         let manifest = parse_manifest(toml).unwrap();
-        assert_eq!(manifest.plugin.contributions, ManifestContributions::default());
+        assert_eq!(
+            manifest.plugin.contributions,
+            ManifestContributions::default()
+        );
     }
 }

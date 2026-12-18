@@ -3,7 +3,9 @@ use rex_explorer_core::error::Result;
 use rex_explorer_core::project::Project;
 
 fn dir_name(p: &std::path::Path) -> String {
-    p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| p.to_string_lossy().to_string())
+    p.file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| p.to_string_lossy().to_string())
 }
 
 #[test]

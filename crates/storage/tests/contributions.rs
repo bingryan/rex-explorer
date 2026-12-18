@@ -135,7 +135,10 @@ fn v2_to_v3_upgrade_preserves_existing_data() -> StorageResult<()> {
     let mut db = Database::open(&path)?;
     db.migrate()?;
 
-    assert_eq!(db.query_scalar("SELECT COUNT(*) FROM schema_migrations WHERE version = 3")?, 1);
+    assert_eq!(
+        db.query_scalar("SELECT COUNT(*) FROM schema_migrations WHERE version = 3")?,
+        1
+    );
     assert_eq!(
         db.query_scalar(
             "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='plugin_contributions'"
@@ -145,7 +148,10 @@ fn v2_to_v3_upgrade_preserves_existing_data() -> StorageResult<()> {
     assert_eq!(db.project_repo().list()?.len(), 1);
     assert_eq!(db.project_repo().get(project_id)?.unwrap().name, "legacy");
     assert_eq!(db.plugin_repo().get("p1")?.unwrap().name, "Plugin One");
-    assert_eq!(db.plugin_settings_repo().get("p1", "k")?.as_deref(), Some("v"));
+    assert_eq!(
+        db.plugin_settings_repo().get("p1", "k")?.as_deref(),
+        Some("v")
+    );
     Ok(())
 }
 
@@ -197,10 +203,7 @@ fn replace_for_plugin_rolls_back_on_error() -> StorageResult<()> {
     // Duplicate primary key inside the same batch must fail and leave old rows intact.
     let result = repo.replace_for_plugin(
         "p1",
-        &[
-            contribution("p1", "new", 1),
-            contribution("p1", "new", 2),
-        ],
+        &[contribution("p1", "new", 1), contribution("p1", "new", 2)],
     );
     assert!(result.is_err());
 
@@ -251,9 +254,10 @@ fn foreign_keys_cascade_and_reject_missing_plugin() -> StorageResult<()> {
     let repo = db.contribution_repo();
     repo.replace_for_plugin("p1", &[contribution("p1", "a", 1)])?;
 
-    assert!(repo
-        .replace_for_plugin("missing", &[contribution("missing", "x", 1)])
-        .is_err());
+    assert!(
+        repo.replace_for_plugin("missing", &[contribution("missing", "x", 1)])
+            .is_err()
+    );
 
     db.plugin_repo().remove("p1")?;
     assert!(repo.list()?.is_empty());

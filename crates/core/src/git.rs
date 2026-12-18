@@ -266,5 +266,4 @@ mod tests {
         assert_eq!(s.behind, Some(0));
         assert_eq!(s.dirty, Some(0));
     }
-
 }

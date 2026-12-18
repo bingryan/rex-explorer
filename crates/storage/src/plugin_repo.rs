@@ -1,4 +1,4 @@
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::error::Result;
 
@@ -78,7 +78,8 @@ impl<'a> PluginRepo<'a> {
 
     /// Deletes the plugin row; `plugin_settings` rows cascade when foreign keys are ON.
     pub fn remove(&self, id: &str) -> Result<()> {
-        self.conn.execute("DELETE FROM plugins WHERE id = ?1", params![id])?;
+        self.conn
+            .execute("DELETE FROM plugins WHERE id = ?1", params![id])?;
         Ok(())
     }
 
@@ -137,9 +138,9 @@ impl<'a> PluginSettingsRepo<'a> {
     }
 
     pub fn list(&self, plugin_id: &str) -> Result<Vec<(String, String)>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT key, value FROM plugin_settings WHERE plugin_id = ?1 ORDER BY key",
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT key, value FROM plugin_settings WHERE plugin_id = ?1 ORDER BY key")?;
         let rows = stmt
             .query_map(params![plugin_id], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<std::result::Result<Vec<_>, _>>()?;

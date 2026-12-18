@@ -41,15 +41,25 @@ CREATE TABLE projects (
 fn fresh_migrate_creates_plugin_tables_and_versions() -> StorageResult<()> {
     let (_dir, db) = temp_db();
     assert_eq!(
-        db.query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='plugins'")?,
+        db.query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='plugins'"
+        )?,
         1
     );
     assert_eq!(
-        db.query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='plugin_settings'")?,
+        db.query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='plugin_settings'"
+        )?,
         1
     );
-    assert_eq!(db.query_scalar("SELECT COUNT(*) FROM schema_migrations WHERE version = 1")?, 1);
-    assert_eq!(db.query_scalar("SELECT COUNT(*) FROM schema_migrations WHERE version = 2")?, 1);
+    assert_eq!(
+        db.query_scalar("SELECT COUNT(*) FROM schema_migrations WHERE version = 1")?,
+        1
+    );
+    assert_eq!(
+        db.query_scalar("SELECT COUNT(*) FROM schema_migrations WHERE version = 2")?,
+        1
+    );
     Ok(())
 }
 
@@ -85,17 +95,27 @@ fn v1_to_v2_upgrade_preserves_projects() -> StorageResult<()> {
     let mut db = Database::open(&path)?;
     db.migrate()?;
 
-    assert_eq!(db.query_scalar("SELECT COUNT(*) FROM schema_migrations WHERE version = 2")?, 1);
     assert_eq!(
-        db.query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='plugins'")?,
+        db.query_scalar("SELECT COUNT(*) FROM schema_migrations WHERE version = 2")?,
         1
     );
     assert_eq!(
-        db.query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='plugin_settings'")?,
+        db.query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='plugins'"
+        )?,
+        1
+    );
+    assert_eq!(
+        db.query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='plugin_settings'"
+        )?,
         1
     );
 
-    let project = db.project_repo().get(project_id)?.expect("legacy project preserved");
+    let project = db
+        .project_repo()
+        .get(project_id)?
+        .expect("legacy project preserved");
     assert_eq!(project.name, "legacy");
     Ok(())
 }
@@ -202,7 +222,10 @@ fn plugin_settings_set_get_overwrite_list_delete() -> StorageResult<()> {
 fn plugin_settings_isolation_between_plugins_and_fk_violation() -> StorageResult<()> {
     let (_dir, db) = temp_db();
     let settings = db.plugin_settings_repo();
-    assert!(settings.set("ghost", "k", "v").is_err(), "FK violation for missing plugin");
+    assert!(
+        settings.set("ghost", "k", "v").is_err(),
+        "FK violation for missing plugin"
+    );
 
     db.plugin_repo().upsert(&record("a"))?;
     db.plugin_repo().upsert(&record("b"))?;
@@ -212,4 +235,3 @@ fn plugin_settings_isolation_between_plugins_and_fk_violation() -> StorageResult
     assert_eq!(settings.get("b", "shared")?, Some("two".to_string()));
     Ok(())
 }
-

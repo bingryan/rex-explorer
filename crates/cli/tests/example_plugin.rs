@@ -5,10 +5,9 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use rex_explorer_plugin_api::{
-    parse_manifest, validate_contributions, Component, Contribution, ContributionType,
-    RenderOutput,
+    Component, Contribution, ContributionType, RenderOutput, parse_manifest, validate_contributions,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 struct PluginProc {
     child: Child,
@@ -79,7 +78,10 @@ impl PluginProc {
 
     fn shutdown(mut self) {
         let response = self.request("shutdown", json!({}));
-        assert!(response.get("error").is_none(), "shutdown error: {response}");
+        assert!(
+            response.get("error").is_none(),
+            "shutdown error: {response}"
+        );
         assert!(response.get("result").is_some());
         assert_eq!(response["result"], Value::Null);
 
@@ -212,7 +214,10 @@ fn handshake_contributions_render_and_shutdown() {
         ContributionType::Action,
         ContributionType::SettingsPanel,
     ] {
-        assert!(types.contains(&expected), "missing contribution type {expected:?}");
+        assert!(
+            types.contains(&expected),
+            "missing contribution type {expected:?}"
+        );
     }
     let ids: HashSet<&str> = contributions.iter().map(|c| c.id.as_str()).collect();
     for expected_id in [
@@ -226,7 +231,10 @@ fn handshake_contributions_render_and_shutdown() {
         "example.action.dashboard",
         "example.settings",
     ] {
-        assert!(ids.contains(expected_id), "missing contribution id {expected_id}");
+        assert!(
+            ids.contains(expected_id),
+            "missing contribution id {expected_id}"
+        );
     }
 
     // render every contribution id: parseable RenderOutput passing validate()
@@ -264,21 +272,37 @@ fn handshake_contributions_render_and_shutdown() {
         "group",
     ];
     for variant in all {
-        assert!(seen.contains(variant), "example.page missing component type {variant}");
+        assert!(
+            seen.contains(variant),
+            "example.page missing component type {variant}"
+        );
     }
     let has_hello_button = page
         .components
         .iter()
         .any(|c| matches!(c, Component::Button { id, action, .. } if id == "btn-hello" && action.as_deref() == Some("example.action")));
-    assert!(has_hello_button, "example.page should have Say Hello button");
+    assert!(
+        has_hello_button,
+        "example.page should have Say Hello button"
+    );
 
     // specific renders
     let status = RenderOutput::from_json(
         proc.result("ui.render", json!({ "contribution_id": "example.status" })),
     )
     .expect("status render valid");
-    assert!(status.components.iter().any(|c| matches!(c, Component::KeyValue { .. })));
-    assert!(status.components.iter().any(|c| matches!(c, Component::Badge { .. })));
+    assert!(
+        status
+            .components
+            .iter()
+            .any(|c| matches!(c, Component::KeyValue { .. }))
+    );
+    assert!(
+        status
+            .components
+            .iter()
+            .any(|c| matches!(c, Component::Badge { .. }))
+    );
 
     let panel = RenderOutput::from_json(proc.result(
         "ui.render",
@@ -288,7 +312,12 @@ fn handshake_contributions_render_and_shutdown() {
         }),
     ))
     .expect("panel render valid");
-    assert!(panel.components.iter().any(|c| matches!(c, Component::Group { .. })));
+    assert!(
+        panel
+            .components
+            .iter()
+            .any(|c| matches!(c, Component::Group { .. }))
+    );
 
     // unknown contribution -> RenderOutput error state, successful RPC result
     let unknown = RenderOutput::from_json(proc.result(

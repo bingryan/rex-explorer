@@ -3,14 +3,14 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
 use rex_explorer_cli::{
-    collect, commands, plugin_cmd, rex_bridge, Format, PluginCommands, RepoCommands,
+    Format, PluginCommands, RepoCommands, collect, commands, plugin_cmd, rex_bridge,
 };
 use rex_explorer_core::config::GlobalConfig;
 use rex_explorer_core::registry::Registry;
 use rex_explorer_plugin_api::FactContribution;
 use rex_explorer_plugin_runtime::ContributionContext;
-use rex_explorer_storage::store_impl::SqliteStore;
 use rex_explorer_storage::Database;
+use rex_explorer_storage::store_impl::SqliteStore;
 
 #[derive(Parser)]
 #[command(
@@ -345,7 +345,9 @@ fn main() -> Result<()> {
 
     if matches!(command, Some(Commands::Tui)) {
         // The TUI was removed in V3.2 (spec §15: no TUI in any form).
-        eprintln!("error: 'rex-explorer tui' was removed in V3.2; rex-explorer is headless — use Rex actions or the CLI");
+        eprintln!(
+            "error: 'rex-explorer tui' was removed in V3.2; rex-explorer is headless — use Rex actions or the CLI"
+        );
         std::process::exit(1);
     }
 

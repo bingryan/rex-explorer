@@ -1,6 +1,6 @@
 use std::io::{self, BufRead, Write};
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 const PLUGIN_ID: &str = "example";
 const PLUGIN_NAME: &str = "Example Plugin";
@@ -289,10 +289,7 @@ fn handle(method: &str, params: &Value) -> Result<Value, (i64, String)> {
                 .unwrap_or("");
             match command_id {
                 "example.action" | "example.action.dashboard" => {
-                    let project_id = params
-                        .get("project_id")
-                        .cloned()
-                        .unwrap_or(Value::Null);
+                    let project_id = params.get("project_id").cloned().unwrap_or(Value::Null);
                     Ok(json!({
                         "result": {
                             "message": "Hello from example plugin",

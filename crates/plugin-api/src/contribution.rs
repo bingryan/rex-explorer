@@ -394,8 +394,7 @@ mod tests {
         assert_eq!(out, raw);
 
         // Minimal payload: parts default to empty, priority to 100.
-        let minimal: FactContribution =
-            serde_json::from_value(json!({"id": "x.fact"})).unwrap();
+        let minimal: FactContribution = serde_json::from_value(json!({"id": "x.fact"})).unwrap();
         assert!(minimal.subtitle_parts.is_empty());
         assert!(minimal.detail_parts.is_empty());
         assert_eq!(minimal.priority, 100);
@@ -443,19 +442,20 @@ mod tests {
             id: "-bad".into(),
             ..Default::default()
         };
-        assert!(matches!(bad_id.validate(), Err(ContributionError::InvalidId(_))));
+        assert!(matches!(
+            bad_id.validate(),
+            Err(ContributionError::InvalidId(_))
+        ));
 
         let oversized = SectionContribution {
             id: "big.section".into(),
             title: "T".into(),
             priority: 1,
-            lines: vec![
-                SectionLine {
-                    label: "l".into(),
-                    value: "v".repeat(MAX_CONTRIBUTION_STRING_BYTES + 1),
-                    status: None,
-                }
-            ],
+            lines: vec![SectionLine {
+                label: "l".into(),
+                value: "v".repeat(MAX_CONTRIBUTION_STRING_BYTES + 1),
+                status: None,
+            }],
         };
         assert!(matches!(
             oversized.validate(),

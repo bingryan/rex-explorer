@@ -85,7 +85,9 @@ impl ProjectStore for SqliteStore {
     }
     fn remove_repository(&self, project_id: Uuid, repository_id: Uuid) -> Result<()> {
         let db = self.db.lock().map_err(poisoned)?;
-        let r = db.repository_repo().remove_from_project(project_id, repository_id);
+        let r = db
+            .repository_repo()
+            .remove_from_project(project_id, repository_id);
         r.map_err(conv_err)
     }
     fn sessions_for(&self, project_id: Uuid) -> Result<Vec<Session>> {
@@ -95,7 +97,9 @@ impl ProjectStore for SqliteStore {
     }
     fn record_session(&self, session: &Session) -> Result<()> {
         let db = self.db.lock().map_err(poisoned)?;
-        let r = db.session_repo().replace_active_for_project(session.project_id, session);
+        let r = db
+            .session_repo()
+            .replace_active_for_project(session.project_id, session);
         r.map_err(conv_err)
     }
     fn mark_session_inactive(&self, project_id: Uuid) -> Result<()> {

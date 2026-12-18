@@ -131,8 +131,12 @@ impl Registry {
     /// previous active row. Writes `kind = "rex"`, `external_id = <label>`.
     pub fn record_open(&self, project_id: Uuid, label: &str) -> Result<()> {
         self.get(project_id)?;
-        let session =
-            Session::new(project_id, label, Session::KIND_REX, Some(label.to_string()));
+        let session = Session::new(
+            project_id,
+            label,
+            Session::KIND_REX,
+            Some(label.to_string()),
+        );
         self.store.record_session(&session)
     }
 

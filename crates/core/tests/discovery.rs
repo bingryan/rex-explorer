@@ -1,5 +1,5 @@
 use rex_explorer_core::config::DiscoveryConfig;
-use rex_explorer_core::discovery::{scan, DiscoveredProject};
+use rex_explorer_core::discovery::{DiscoveredProject, scan};
 use std::fs;
 use std::path::Path;
 
@@ -24,7 +24,10 @@ fn base_config(root: &Path) -> DiscoveryConfig {
 }
 
 fn find<'a>(found: &'a [DiscoveredProject], path: &Path) -> &'a DiscoveredProject {
-    found.iter().find(|d| d.path == path).expect("expected discovered project present")
+    found
+        .iter()
+        .find(|d| d.path == path)
+        .expect("expected discovered project present")
 }
 
 #[test]
@@ -33,9 +36,20 @@ fn finds_dirs_to_max_depth() {
     mkdirs(root.path(), "l1/l2/l3/l4"); // l4 exceeds depth 3
     let found = scan(&base_config(root.path())).unwrap();
     assert!(find(&found, &root.path().join("l1")).path.ends_with("l1"));
-    assert!(find(&found, &root.path().join("l1/l2")).path.ends_with("l2"));
-    assert!(find(&found, &root.path().join("l1/l2/l3")).path.ends_with("l3"));
-    assert!(found.iter().all(|d| !d.path.ends_with("l4")), "depth 4 must be skipped");
+    assert!(
+        find(&found, &root.path().join("l1/l2"))
+            .path
+            .ends_with("l2")
+    );
+    assert!(
+        find(&found, &root.path().join("l1/l2/l3"))
+            .path
+            .ends_with("l3")
+    );
+    assert!(
+        found.iter().all(|d| !d.path.ends_with("l4")),
+        "depth 4 must be skipped"
+    );
 }
 
 #[test]
@@ -79,7 +93,10 @@ fn permission_error_dir_skipped() {
     }
     let found = scan(&base_config(root.path())).unwrap();
     #[cfg(unix)]
-    assert!(!found.iter().any(|d| d.path.ends_with("inside")), "unreadable dir skipped");
+    assert!(
+        !found.iter().any(|d| d.path.ends_with("inside")),
+        "unreadable dir skipped"
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -97,7 +114,10 @@ fn symlink_not_followed_when_disabled() {
     std::os::unix::fs::symlink(outside.path().join("target"), root.path().join("link")).unwrap();
     let found = scan(&base_config(root.path())).unwrap();
     #[cfg(unix)]
-    assert!(!found.iter().any(|d| d.path.ends_with("target")), "symlink target must not be scanned");
+    assert!(
+        !found.iter().any(|d| d.path.ends_with("target")),
+        "symlink target must not be scanned"
+    );
 }
 
 #[test]
@@ -155,7 +175,10 @@ enabled = true
 "#;
     let cfg: rex_explorer_core::config::GlobalConfig = toml::from_str(raw).unwrap();
     let expanded = rex_explorer_core::config::expand_tilde(&cfg.discovery.roots[0].path).unwrap();
-    assert!(expanded.starts_with(dirs::home_dir().unwrap()), "must expand to $HOME");
+    assert!(
+        expanded.starts_with(dirs::home_dir().unwrap()),
+        "must expand to $HOME"
+    );
     assert!(!expanded.to_string_lossy().contains('~'));
 }
 
@@ -204,8 +227,16 @@ fn ignore_pattern_skips_directory_and_children() {
     let mut cfg = base_config(root.path());
     cfg.ignore = vec!["node_modules".into(), "build-*".into()];
     let found = scan(&cfg).unwrap();
-    assert!(!found.iter().any(|d| d.name == "node_modules" || d.name == "pkg"));
-    assert!(!found.iter().any(|d| d.name == "build-tmp" || d.name == "inside"));
+    assert!(
+        !found
+            .iter()
+            .any(|d| d.name == "node_modules" || d.name == "pkg")
+    );
+    assert!(
+        !found
+            .iter()
+            .any(|d| d.name == "build-tmp" || d.name == "inside")
+    );
     assert!(found.iter().any(|d| d.name == "normal"));
 }
 
@@ -217,7 +248,11 @@ fn ignore_pattern_matches_relative_path() {
     let mut cfg = base_config(root.path());
     cfg.ignore = vec!["packages/legacy".into()];
     let found = scan(&cfg).unwrap();
-    assert!(!found.iter().any(|d| d.name == "legacy" || d.name == "inner"));
+    assert!(
+        !found
+            .iter()
+            .any(|d| d.name == "legacy" || d.name == "inner")
+    );
     assert!(found.iter().any(|d| d.name == "current"));
 }
 
@@ -233,7 +268,8 @@ ignore = ["node_modules", "build-*"]
     let cfg: rex_explorer_core::config::GlobalConfig = toml::from_str(raw).unwrap();
     assert!(cfg.discovery.hidden_directories);
     assert_eq!(cfg.discovery.ignore, vec!["node_modules", "build-*"]);
-    let default: rex_explorer_core::config::GlobalConfig = toml::from_str("[discovery]\nenabled = true").unwrap();
+    let default: rex_explorer_core::config::GlobalConfig =
+        toml::from_str("[discovery]\nenabled = true").unwrap();
     assert!(!default.discovery.hidden_directories);
     assert!(default.discovery.ignore.is_empty());
 }

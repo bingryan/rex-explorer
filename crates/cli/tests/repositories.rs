@@ -46,7 +46,10 @@ fn repo_add_list_and_remove_flow() {
     assert!(ok, "repo list failed: {json}");
     assert!(json.contains("https://example.com/r.git"), "{json}");
     assert!(json.contains("\"default_branch\": \"main\""), "{json}");
-    assert!(json.contains(&repo.file_name().unwrap().to_string_lossy().to_string()), "{json}");
+    assert!(
+        json.contains(&repo.file_name().unwrap().to_string_lossy().to_string()),
+        "{json}"
+    );
 
     let (ok, out) = run(home.path(), &["repo", "remove", "proj", id]);
     assert!(ok, "repo remove failed: {out}");
@@ -62,7 +65,10 @@ fn repo_add_rejects_missing_project_and_missing_path() {
     let project = scratch.path().join("proj");
     std::fs::create_dir_all(&project).unwrap();
     run(home.path(), &["add", project.to_str().unwrap()]);
-    let (ok, out) = run(home.path(), &["repo", "add", "proj", "/definitely/missing/path"]);
+    let (ok, out) = run(
+        home.path(),
+        &["repo", "add", "proj", "/definitely/missing/path"],
+    );
     assert!(!ok, "missing repo path must fail: {out}");
     let (ok, out) = run(
         home.path(),
@@ -82,7 +88,10 @@ fn repo_readd_same_path_prints_existing_id_and_removal_works() {
     std::fs::create_dir_all(&other).unwrap();
     std::fs::create_dir_all(&repo).unwrap();
     run(home.path(), &["add", project.to_str().unwrap()]);
-    run(home.path(), &["add", other.to_str().unwrap(), "--name", "other"]);
+    run(
+        home.path(),
+        &["add", other.to_str().unwrap(), "--name", "other"],
+    );
 
     let (ok, first) = run(
         home.path(),

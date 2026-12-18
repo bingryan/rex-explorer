@@ -1,8 +1,10 @@
-use rex_explorer_plugin_api::capability::{is_known_method, methods, required_capability, Capability};
+use rex_explorer_plugin_api::capability::{
+    Capability, is_known_method, methods, required_capability,
+};
 use rex_explorer_plugin_api::command::PluginCommand;
 use rex_explorer_plugin_api::contribution::{
-    validate_contributions, Contribution, ContributionError, ContributionLifecycle,
-    ContributionType, Placement, Refresh, RefreshStrategy,
+    Contribution, ContributionError, ContributionLifecycle, ContributionType, Placement, Refresh,
+    RefreshStrategy, validate_contributions,
 };
 use rex_explorer_plugin_api::event::{events, is_known_event};
 use rex_explorer_plugin_api::manifest::*;
@@ -94,7 +96,10 @@ fn valid_manifest_from_contract_parses_and_validates() {
     assert_eq!(m.plugin.name, "Docker Integration");
     assert_eq!(m.plugin.version, "0.1.0");
     assert_eq!(m.plugin.api_version, "1");
-    assert_eq!(m.plugin.description.as_deref(), Some("Docker project integration"));
+    assert_eq!(
+        m.plugin.description.as_deref(),
+        Some("Docker project integration")
+    );
     assert_eq!(m.plugin.author.as_deref(), Some("Community"));
     assert_eq!(m.entrypoint.command, "rex-explorer-plugin-docker");
     assert_eq!(m.entrypoint.args, vec!["--stdio"]);
@@ -190,9 +195,17 @@ fn exercises_all_validation_error_variants() {
     assert_eq!(err.code(), -32001);
 
     // InvalidId
-    for bad_id in ["", "Docker", "-docker", "_docker", ".docker", "dock er", "docker!"] {
-        let err = parse_manifest(&VALID_MANIFEST.replace("id = \"docker\"", &format!("id = \"{bad_id}\""))).unwrap_err();
-        assert!(matches!(err, ValidationError::InvalidId(_)), "id={bad_id:?}: {err:?}");
+    for bad_id in [
+        "", "Docker", "-docker", "_docker", ".docker", "dock er", "docker!",
+    ] {
+        let err = parse_manifest(
+            &VALID_MANIFEST.replace("id = \"docker\"", &format!("id = \"{bad_id}\"")),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ValidationError::InvalidId(_)),
+            "id={bad_id:?}: {err:?}"
+        );
         assert_eq!(err.code(), -32001);
     }
     let too_long = "a".repeat(65);
@@ -208,38 +221,80 @@ fn exercises_all_validation_error_variants() {
     );
 
     // InvalidManifest
-    let err = manifest_with(|m| m.plugin.name = String::new()).validate().unwrap_err();
+    let err = manifest_with(|m| m.plugin.name = String::new())
+        .validate()
+        .unwrap_err();
     assert!(matches!(err, ValidationError::InvalidManifest(_)));
-    let err = manifest_with(|m| m.plugin.name = "   ".to_string()).validate().unwrap_err();
+    let err = manifest_with(|m| m.plugin.name = "   ".to_string())
+        .validate()
+        .unwrap_err();
     assert!(matches!(err, ValidationError::InvalidManifest(_)));
 
     // InvalidVersion
-    for bad_ver in ["1", "1.2", "1.2.3.4", "1.2.x", "1..2", "1.2.", ".1.2", "", "v1.2.3", "1.2.3-beta"] {
-        let err = manifest_with(|m| m.plugin.version = bad_ver.to_string()).validate().unwrap_err();
-        assert!(matches!(err, ValidationError::InvalidVersion(_)), "version={bad_ver:?}: {err:?}");
+    for bad_ver in [
+        "1",
+        "1.2",
+        "1.2.3.4",
+        "1.2.x",
+        "1..2",
+        "1.2.",
+        ".1.2",
+        "",
+        "v1.2.3",
+        "1.2.3-beta",
+    ] {
+        let err = manifest_with(|m| m.plugin.version = bad_ver.to_string())
+            .validate()
+            .unwrap_err();
+        assert!(
+            matches!(err, ValidationError::InvalidVersion(_)),
+            "version={bad_ver:?}: {err:?}"
+        );
     }
     for ok_ver in ["0.0.0", "1.2.3", "10.20.30"] {
-        assert_eq!(manifest_with(|m| m.plugin.version = ok_ver.to_string()).validate(), Ok(()));
+        assert_eq!(
+            manifest_with(|m| m.plugin.version = ok_ver.to_string()).validate(),
+            Ok(())
+        );
     }
 
     // IncompatibleApiVersion
-    let err = manifest_with(|m| m.plugin.api_version = "3".to_string()).validate().unwrap_err();
-    assert_eq!(err, ValidationError::IncompatibleApiVersion { found: "3".to_string() });
+    let err = manifest_with(|m| m.plugin.api_version = "3".to_string())
+        .validate()
+        .unwrap_err();
+    assert_eq!(
+        err,
+        ValidationError::IncompatibleApiVersion {
+            found: "3".to_string()
+        }
+    );
 
     // InvalidEntrypoint
     for bad_cmd in ["", "bin/plugin", "bin\\plugin", "../plugin", "plug..in"] {
-        let err = manifest_with(|m| m.entrypoint.command = bad_cmd.to_string()).validate().unwrap_err();
-        assert!(matches!(err, ValidationError::InvalidEntrypoint(_)), "command={bad_cmd:?}: {err:?}");
+        let err = manifest_with(|m| m.entrypoint.command = bad_cmd.to_string())
+            .validate()
+            .unwrap_err();
+        assert!(
+            matches!(err, ValidationError::InvalidEntrypoint(_)),
+            "command={bad_cmd:?}: {err:?}"
+        );
     }
     assert_eq!(
-        manifest_with(|m| m.entrypoint.command = "rex-explorer-plugin-docker".to_string()).validate(),
+        manifest_with(|m| m.entrypoint.command = "rex-explorer-plugin-docker".to_string())
+            .validate(),
         Ok(())
     );
 
     // InvalidPermission
-    let err = manifest_with(|m| m.permissions.filesystem = vec!["home".to_string()]).validate().unwrap_err();
+    let err = manifest_with(|m| m.permissions.filesystem = vec!["home".to_string()])
+        .validate()
+        .unwrap_err();
     assert_eq!(err, ValidationError::InvalidPermission("home".to_string()));
-    let err = manifest_with(|m| m.permissions.filesystem = vec!["project_root".to_string(), "root".to_string()]).validate().unwrap_err();
+    let err = manifest_with(|m| {
+        m.permissions.filesystem = vec!["project_root".to_string(), "root".to_string()]
+    })
+    .validate()
+    .unwrap_err();
     assert_eq!(err, ValidationError::InvalidPermission("root".to_string()));
     assert_eq!(
         manifest_with(|m| m.permissions.filesystem = vec!["plugin_data".to_string()]).validate(),
@@ -270,14 +325,38 @@ fn capability_mapping_covers_all_twelve_methods_plus_notification_and_unknown() 
     assert_eq!(required_capability(methods::SHUTDOWN), None);
     assert_eq!(required_capability(methods::PLUGIN_GET_INFO), None);
     assert_eq!(required_capability(methods::PLUGIN_GET_CAPABILITIES), None);
-    assert_eq!(required_capability(methods::PROJECT_GET), Some(Capability::ProjectMetadata));
-    assert_eq!(required_capability(methods::PROJECT_LIST), Some(Capability::ProjectMetadata));
-    assert_eq!(required_capability(methods::UI_REGISTER_CONTRIBUTIONS), Some(Capability::UiContributions));
-    assert_eq!(required_capability(methods::UI_UNREGISTER_CONTRIBUTIONS), Some(Capability::UiContributions));
-    assert_eq!(required_capability(methods::COMMAND_REGISTER), Some(Capability::ProjectActions));
-    assert_eq!(required_capability(methods::COMMAND_EXECUTE), Some(Capability::ProjectActions));
-    assert_eq!(required_capability(methods::EVENT_SUBSCRIBE), Some(Capability::LifecycleHooks));
-    assert_eq!(required_capability(methods::EVENT_UNSUBSCRIBE), Some(Capability::LifecycleHooks));
+    assert_eq!(
+        required_capability(methods::PROJECT_GET),
+        Some(Capability::ProjectMetadata)
+    );
+    assert_eq!(
+        required_capability(methods::PROJECT_LIST),
+        Some(Capability::ProjectMetadata)
+    );
+    assert_eq!(
+        required_capability(methods::UI_REGISTER_CONTRIBUTIONS),
+        Some(Capability::UiContributions)
+    );
+    assert_eq!(
+        required_capability(methods::UI_UNREGISTER_CONTRIBUTIONS),
+        Some(Capability::UiContributions)
+    );
+    assert_eq!(
+        required_capability(methods::COMMAND_REGISTER),
+        Some(Capability::ProjectActions)
+    );
+    assert_eq!(
+        required_capability(methods::COMMAND_EXECUTE),
+        Some(Capability::ProjectActions)
+    );
+    assert_eq!(
+        required_capability(methods::EVENT_SUBSCRIBE),
+        Some(Capability::LifecycleHooks)
+    );
+    assert_eq!(
+        required_capability(methods::EVENT_UNSUBSCRIBE),
+        Some(Capability::LifecycleHooks)
+    );
     assert_eq!(required_capability(methods::EVENT_NOTIFICATION), None);
     assert_eq!(required_capability("unknown.method"), None);
 
@@ -369,9 +448,10 @@ fn contribution(id: &str, kind: ContributionType, page: Option<&str>) -> Contrib
         }),
         priority: 100,
         refresh: Refresh::default(),
-    
+
         visibility: Default::default(),
-        lifecycle: Default::default(),}
+        lifecycle: Default::default(),
+    }
 }
 
 #[test]
@@ -388,8 +468,14 @@ fn contribution_deserializes_from_contract_example_with_defaults() {
     assert_eq!(c.id, "git.status");
     assert_eq!(c.kind, ContributionType::Widget);
     assert_eq!(c.title, "Git Status");
-    assert_eq!(c.placement.as_ref().unwrap().page.as_deref(), Some("project.detail"));
-    assert_eq!(c.placement.as_ref().unwrap().region.as_deref(), Some("overview"));
+    assert_eq!(
+        c.placement.as_ref().unwrap().page.as_deref(),
+        Some("project.detail")
+    );
+    assert_eq!(
+        c.placement.as_ref().unwrap().region.as_deref(),
+        Some("overview")
+    );
     assert_eq!(c.priority, 100);
     assert_eq!(c.refresh.strategy, RefreshStrategy::OnDemand);
     assert_eq!(c.refresh.seconds, None);
@@ -434,7 +520,15 @@ fn contribution_validation_cases() {
     }
 
     // bad id
-    for bad_id in ["", "-bad", ".bad", "_bad", "has space", "bad!", &"a".repeat(129)] {
+    for bad_id in [
+        "",
+        "-bad",
+        ".bad",
+        "_bad",
+        "has space",
+        "bad!",
+        &"a".repeat(129),
+    ] {
         let c = contribution(bad_id, ContributionType::Page, Some("dashboard"));
         assert!(
             matches!(c.validate(), Err(ContributionError::InvalidId(id)) if id == bad_id),
@@ -442,26 +536,40 @@ fn contribution_validation_cases() {
         );
     }
     assert_eq!(
-        contribution(&format!("a{}", "b".repeat(127)), ContributionType::Page, Some("dashboard")).validate(),
+        contribution(
+            &format!("a{}", "b".repeat(127)),
+            ContributionType::Page,
+            Some("dashboard")
+        )
+        .validate(),
         Ok(())
     );
 
     // empty title
     let mut c = contribution("ok", ContributionType::Page, None);
     c.title = "  ".to_string();
-    assert_eq!(c.validate(), Err(ContributionError::EmptyTitle("ok".to_string())));
+    assert_eq!(
+        c.validate(),
+        Err(ContributionError::EmptyTitle("ok".to_string()))
+    );
 
     // missing placement for widget/panel (None or whitespace page)
     for kind in [ContributionType::Widget, ContributionType::Panel] {
         let c = contribution("c1", kind, None);
         assert_eq!(
             c.validate(),
-            Err(ContributionError::MissingPlacement { id: "c1".to_string(), kind })
+            Err(ContributionError::MissingPlacement {
+                id: "c1".to_string(),
+                kind
+            })
         );
         let c = contribution("c1", kind, Some("   "));
         assert_eq!(
             c.validate(),
-            Err(ContributionError::MissingPlacement { id: "c1".to_string(), kind })
+            Err(ContributionError::MissingPlacement {
+                id: "c1".to_string(),
+                kind
+            })
         );
     }
 
@@ -473,16 +581,28 @@ fn contribution_validation_cases() {
 
     // interval requires positive seconds
     let mut c = contribution("timer", ContributionType::Page, None);
-    c.refresh = Refresh { strategy: RefreshStrategy::Interval, seconds: None };
-    assert_eq!(c.validate(), Err(ContributionError::InvalidRefresh("timer".to_string())));
+    c.refresh = Refresh {
+        strategy: RefreshStrategy::Interval,
+        seconds: None,
+    };
+    assert_eq!(
+        c.validate(),
+        Err(ContributionError::InvalidRefresh("timer".to_string()))
+    );
     c.refresh.seconds = Some(0);
-    assert_eq!(c.validate(), Err(ContributionError::InvalidRefresh("timer".to_string())));
+    assert_eq!(
+        c.validate(),
+        Err(ContributionError::InvalidRefresh("timer".to_string()))
+    );
     c.refresh.seconds = Some(5);
     assert_eq!(c.validate(), Ok(()));
 
     // non-interval ignores seconds
     let mut c = contribution("focus", ContributionType::Page, None);
-    c.refresh = Refresh { strategy: RefreshStrategy::OnFocus, seconds: None };
+    c.refresh = Refresh {
+        strategy: RefreshStrategy::OnFocus,
+        seconds: None,
+    };
     assert_eq!(c.validate(), Ok(()));
 
     // duplicate ids in batch
@@ -492,7 +612,9 @@ fn contribution_validation_cases() {
     ];
     assert_eq!(
         validate_contributions(&batch),
-        Err(ContributionError::InvalidId("duplicate id: dup".to_string()))
+        Err(ContributionError::InvalidId(
+            "duplicate id: dup".to_string()
+        ))
     );
     let ok_batch = vec![
         contribution("a", ContributionType::Page, Some("dashboard")),
@@ -512,14 +634,21 @@ fn command_validation_cases() {
     assert_eq!(ok.validate(), Ok(()));
 
     for bad_id in ["", "has space", "bad/slash", "bad:colon", "bad!"] {
-        let c = PluginCommand { id: bad_id.to_string(), title: "T".to_string(), description: None };
+        let c = PluginCommand {
+            id: bad_id.to_string(),
+            title: "T".to_string(),
+            description: None,
+        };
         assert!(c.validate().is_err(), "id={bad_id:?}");
     }
-    let empty_title = PluginCommand { id: "ok".to_string(), title: "  ".to_string(), description: None };
+    let empty_title = PluginCommand {
+        id: "ok".to_string(),
+        title: "  ".to_string(),
+        description: None,
+    };
     assert!(empty_title.validate().is_err());
 
-    let parsed: PluginCommand =
-        serde_json::from_value(json!({ "id": "x", "title": "X" })).unwrap();
+    let parsed: PluginCommand = serde_json::from_value(json!({ "id": "x", "title": "X" })).unwrap();
     assert_eq!(parsed.description, None);
 }
 
@@ -537,7 +666,10 @@ fn event_names_and_known_check() {
 
 #[test]
 fn parse_line_accepts_request_response_and_notification() {
-    let req = Incoming::parse_line(r#"{"jsonrpc":"2.0","id":7,"method":"project.get","params":{"project_id":"x"}}"#).unwrap();
+    let req = Incoming::parse_line(
+        r#"{"jsonrpc":"2.0","id":7,"method":"project.get","params":{"project_id":"x"}}"#,
+    )
+    .unwrap();
     assert_eq!(
         req,
         Incoming::Request {
@@ -551,10 +683,17 @@ fn parse_line_accepts_request_response_and_notification() {
     let req_str = Incoming::parse_line(r#"{"jsonrpc":"2.0","id":"abc","method":"ping"}"#).unwrap();
     assert_eq!(
         req_str,
-        Incoming::Request { id: json!("abc"), method: "ping".to_string(), params: None }
+        Incoming::Request {
+            id: json!("abc"),
+            method: "ping".to_string(),
+            params: None
+        }
     );
 
-    let notif = Incoming::parse_line(r#"{"jsonrpc":"2.0","method":"event","params":{"event":"project.opened"}}"#).unwrap();
+    let notif = Incoming::parse_line(
+        r#"{"jsonrpc":"2.0","method":"event","params":{"event":"project.opened"}}"#,
+    )
+    .unwrap();
     assert_eq!(
         notif,
         Incoming::Notification {
@@ -564,23 +703,40 @@ fn parse_line_accepts_request_response_and_notification() {
     );
 
     // id null with method -> notification
-    let notif_null = Incoming::parse_line(r#"{"jsonrpc":"2.0","id":null,"method":"event"}"#).unwrap();
+    let notif_null =
+        Incoming::parse_line(r#"{"jsonrpc":"2.0","id":null,"method":"event"}"#).unwrap();
     assert_eq!(
         notif_null,
-        Incoming::Notification { method: "event".to_string(), params: None }
+        Incoming::Notification {
+            method: "event".to_string(),
+            params: None
+        }
     );
 
-    let ok = Incoming::parse_line(r#"{"jsonrpc":"2.0","id":3,"result":{"api_version":"1"}}"#).unwrap();
+    let ok =
+        Incoming::parse_line(r#"{"jsonrpc":"2.0","id":3,"result":{"api_version":"1"}}"#).unwrap();
     assert_eq!(
         ok,
-        Incoming::Response { id: 3, result: Ok(json!({"api_version": "1"})) }
+        Incoming::Response {
+            id: 3,
+            result: Ok(json!({"api_version": "1"}))
+        }
     );
 
     // result null is a valid successful response
     let null_result = Incoming::parse_line(r#"{"jsonrpc":"2.0","id":0,"result":null}"#).unwrap();
-    assert_eq!(null_result, Incoming::Response { id: 0, result: Ok(serde_json::Value::Null) });
+    assert_eq!(
+        null_result,
+        Incoming::Response {
+            id: 0,
+            result: Ok(serde_json::Value::Null)
+        }
+    );
 
-    let err = Incoming::parse_line(r#"{"jsonrpc":"2.0","id":4,"error":{"code":-32000,"message":"denied"}}"#).unwrap();
+    let err = Incoming::parse_line(
+        r#"{"jsonrpc":"2.0","id":4,"error":{"code":-32000,"message":"denied"}}"#,
+    )
+    .unwrap();
     assert_eq!(
         err,
         Incoming::Response {
@@ -593,11 +749,23 @@ fn parse_line_accepts_request_response_and_notification() {
 #[test]
 fn parse_line_rejects_invalid_messages() {
     // garbage / non-JSON
-    assert!(matches!(Incoming::parse_line("not json"), Err(ProtocolError::MalformedJson(_))));
-    assert!(matches!(Incoming::parse_line(""), Err(ProtocolError::MalformedJson(_))));
+    assert!(matches!(
+        Incoming::parse_line("not json"),
+        Err(ProtocolError::MalformedJson(_))
+    ));
+    assert!(matches!(
+        Incoming::parse_line(""),
+        Err(ProtocolError::MalformedJson(_))
+    ));
     // non-object JSON
-    assert!(matches!(Incoming::parse_line("[1,2]"), Err(ProtocolError::Invalid(_))));
-    assert!(matches!(Incoming::parse_line("\"hi\""), Err(ProtocolError::Invalid(_))));
+    assert!(matches!(
+        Incoming::parse_line("[1,2]"),
+        Err(ProtocolError::Invalid(_))
+    ));
+    assert!(matches!(
+        Incoming::parse_line("\"hi\""),
+        Err(ProtocolError::Invalid(_))
+    ));
 
     // wrong/missing jsonrpc
     assert!(matches!(
@@ -625,7 +793,9 @@ fn parse_line_rejects_invalid_messages() {
 
     // response with both result and error
     assert!(matches!(
-        Incoming::parse_line(r#"{"jsonrpc":"2.0","id":1,"result":null,"error":{"code":1,"message":"m"}}"#),
+        Incoming::parse_line(
+            r#"{"jsonrpc":"2.0","id":1,"result":null,"error":{"code":1,"message":"m"}}"#
+        ),
         Err(ProtocolError::Invalid(_))
     ));
     // response with neither
@@ -677,10 +847,7 @@ fn protocol_consts_and_serialization_helpers() {
     let line = serde_json::to_string(&ok).unwrap();
     assert!(line.contains("\"result\""));
     assert!(!line.contains("\"error\""));
-    assert_eq!(
-        serde_json::from_str::<JsonRpcResponse>(&line).unwrap(),
-        ok
-    );
+    assert_eq!(serde_json::from_str::<JsonRpcResponse>(&line).unwrap(), ok);
 
     let err = JsonRpcResponse::err(2, error_codes::TIMEOUT, "timed out");
     assert_eq!(
@@ -711,10 +878,16 @@ fn protocol_consts_and_serialization_helpers() {
 
     let init_params = InitializeParams {
         api_version: HOST_API_VERSION.to_string(),
-        host: HostInfo { name: HOST_NAME.to_string(), version: HOST_VERSION.to_string() },
+        host: HostInfo {
+            name: HOST_NAME.to_string(),
+            version: HOST_VERSION.to_string(),
+        },
     };
     let v = serde_json::to_value(&init_params).unwrap();
-    assert_eq!(v, json!({"api_version": "1", "host": {"name": "rex-explorer", "version": HOST_VERSION}}));
+    assert_eq!(
+        v,
+        json!({"api_version": "1", "host": {"name": "rex-explorer", "version": HOST_VERSION}})
+    );
     let back: InitializeParams = serde_json::from_value(v).unwrap();
     assert_eq!(back, init_params);
 
@@ -738,7 +911,8 @@ fn initialize_result_deserializes_contract_shape_without_plugin_api_version() {
         "api_version": "1",
         "plugin": {"id": "docker", "name": "Docker Integration", "version": "0.1.0"}
     });
-    let parsed: InitializeResult = serde_json::from_value(contract).expect("contract shape must parse");
+    let parsed: InitializeResult =
+        serde_json::from_value(contract).expect("contract shape must parse");
     assert_eq!(parsed.api_version, "1");
     assert_eq!(parsed.plugin.id, "docker");
     assert_eq!(parsed.plugin.name, "Docker Integration");
@@ -746,12 +920,12 @@ fn initialize_result_deserializes_contract_shape_without_plugin_api_version() {
 
     // plugin.get_info result shape from the contract.
     let info = json!({"id": "docker", "name": "Docker Integration", "version": "0.1.0"});
-    let parsed_info: PluginInfoResult = serde_json::from_value(info).expect("contract info shape must parse");
+    let parsed_info: PluginInfoResult =
+        serde_json::from_value(info).expect("contract info shape must parse");
     assert_eq!(parsed_info.id, "docker");
     assert_eq!(parsed_info.description, None);
     assert_eq!(parsed_info.author, None);
 }
-
 
 #[test]
 fn contribution_defaults_visibility_and_lifecycle_and_rejects_blank_page() {
@@ -769,5 +943,8 @@ fn contribution_defaults_visibility_and_lifecycle_and_rejects_blank_page() {
 
     let mut bad = contribution("bad", ContributionType::Widget, Some("dashboard"));
     bad.visibility.pages = vec!["  ".into()];
-    assert!(matches!(bad.validate(), Err(ContributionError::InvalidVisibility(_))));
+    assert!(matches!(
+        bad.validate(),
+        Err(ContributionError::InvalidVisibility(_))
+    ));
 }
