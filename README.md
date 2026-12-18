@@ -45,9 +45,9 @@ If `~/.local/bin` is not on your `PATH`, add it:
 echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc   # or ~/.bashrc
 ```
 
-After wiring up the [Rex Terminal setup](#rex-terminal-setup), toggle the sidebar with
-`cmd+alt+p` on macOS (`ctrl+alt+p` on Linux); `cmd+shift+p` / `ctrl+shift+p` moves it left or
-right. Shortcuts are rebindable — see [Sidebar shortcuts](#sidebar-shortcuts).
+After `rex-explorer setup` wires the [Rex Terminal setup](#rex-terminal-setup), toggle the
+sidebar with `cmd+alt+p` on macOS (`ctrl+alt+p` on Linux); `cmd+shift+p` / `ctrl+shift+p`
+moves it left or right. Shortcuts are rebindable — see [Sidebar shortcuts](#sidebar-shortcuts).
 
 ### Build from source
 
@@ -76,15 +76,15 @@ An agent installing rex-explorer for a user: run the one-line install above (non
 only needs `curl` or `wget` and `tar`), then finish the Rex integration:
 
 1. Ensure `~/.local/bin` is on the user's `PATH` (the installer warns if it is not).
-2. Add the Lua adapter to `~/.config/rex/init.lua` using the installed version's
-   `lua/` directory — `~/.local/share/rex-explorer/<version>/lua/` — as shown in
-   [Rex Terminal setup](#rex-terminal-setup).
+2. Run `rex-explorer setup` — it wires the Lua adapter into `~/.config/rex/init.lua`
+   automatically: idempotent, backs the file up before the first write, and never touches
+   anything beyond the fenced adapter block.
 3. Reload Rex with `rex config reload` and verify with `rex-explorer doctor`.
 4. Print the runtime usage guide with `rex-explorer skill` — it covers the CLI, palette
    actions, and the sidebar AGENTS parent-child playbook.
 
-Do not edit the user's Rex config beyond the `init.lua` adapter block; everything else is
-configured through the CLI and Rex pickers at runtime.
+Do not edit the user's Rex config by hand; `rex-explorer setup` owns the adapter block and
+everything else is configured through the CLI and Rex pickers at runtime.
 
 ## Features
 
@@ -121,7 +121,17 @@ configured through the CLI and Rex pickers at runtime.
 
 ## Rex Terminal setup
 
-Add the Lua adapter to `~/.config/rex/init.lua`:
+The easy way:
+
+```sh
+rex-explorer setup
+```
+
+It finds the config Rex reads, appends the adapter block below (backing the file up first,
+skipping if the module is already loaded), and tells you the reload step. Pass `--lua-dir` if
+the Lua adapter lives somewhere it cannot auto-detect.
+
+Or add the adapter to `~/.config/rex/init.lua` by hand:
 
 ```lua
 package.path = "/path/to/rex-explorer/lua/?.lua;/path/to/rex-explorer/lua/?/init.lua;" .. package.path
@@ -136,7 +146,7 @@ require("rex-explorer").setup({
 ```
 
 With the one-line installer the adapter lives under the installed version directory, e.g.
-`~/.local/share/rex-explorer/v0.1.0/lua/` (the installer prints the exact path).
+`~/.local/share/rex-explorer/v0.1.0/lua/` (what `rex-explorer setup` writes for you).
 
 Reload Rex's config with `rex config reload`.
 
@@ -181,6 +191,7 @@ rex-explorer status --project <project> --color=never
 rex-explorer history --limit 10 --format json
 rex-explorer panel --snapshot
 rex-explorer doctor
+rex-explorer setup
 rex-explorer skill
 ```
 

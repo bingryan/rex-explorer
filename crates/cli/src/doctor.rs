@@ -92,7 +92,7 @@ fn rex_bin() -> String {
 /// `rex config check --json`: the actions Rex defined and the config file it
 /// read, or why it could not tell. Lua `print` output can come before the
 /// JSON on stdout, so the first line that opens an object is tried.
-fn rex_config() -> std::result::Result<(String, Vec<String>), String> {
+pub(crate) fn rex_config() -> std::result::Result<(String, Vec<String>), String> {
     let out = std::process::Command::new(rex_bin())
         .args(["config", "check", "--json"])
         .output()

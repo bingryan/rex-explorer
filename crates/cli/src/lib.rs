@@ -13,6 +13,7 @@ pub mod panel;
 pub mod plugin_cmd;
 pub mod render;
 pub mod rex_bridge;
+pub mod setup;
 pub mod viewer;
 
 use clap::{Subcommand, ValueEnum};
