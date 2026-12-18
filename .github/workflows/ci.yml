@@ -9,8 +9,55 @@ permissions:
   contents: read
 
 jobs:
+  changes:
+    name: Detect changed areas
+    runs-on: ubuntu-latest
+    # Always run so downstream jobs get a definitive yes/no answer
+    # instead of the whole workflow being skipped on filtered events.
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+      lua: ${{ steps.filter.outputs.lua }}
+      hooks: ${{ steps.filter.outputs.hooks }}
+      audit: ${{ steps.filter.outputs.audit }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3.0.3
+        id: filter
+        with:
+          filters: |
+            rust:
+              - 'crates/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'rust-toolchain.toml'
+              - '.rustfmt.toml'
+              - 'plugins/**'
+            lua:
+              - 'lua/**'
+              - 'scripts/*.sh'
+            hooks:
+              - 'crates/**'
+              - 'lua/**'
+              - 'scripts/**'
+              - 'plugins/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'rust-toolchain.toml'
+              - '.rustfmt.toml'
+              - 'prek.toml'
+              - '**/*.toml'
+              - '**/*.yaml'
+              - '**/*.yml'
+              - '**/*.json'
+            audit:
+              - 'Cargo.lock'
+
   rust:
     name: Rust (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -42,6 +89,8 @@ jobs:
 
   lua:
     name: Lua adapter
+    needs: changes
+    if: needs.changes.outputs.lua == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -59,6 +108,8 @@ jobs:
 
   hooks:
     name: Pre-commit hooks
+    needs: changes
+    if: needs.changes.outputs.hooks == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -74,6 +125,8 @@ jobs:
 
   audit:
     name: Security audit
+    needs: changes
+    if: needs.changes.outputs.audit == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
