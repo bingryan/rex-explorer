@@ -14,6 +14,8 @@
 
 use anyhow::Result;
 use serde::Serialize;
+use std::ffi::OsString;
+use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -189,11 +191,7 @@ pub fn panel_tabs_enabled(init_path: &str) -> Option<bool> {
     // A read of the config as *the user wrote it* is only used to say
     // whether the option appears, never to decide behaviour: `rex config
     // check` above is what proves the module loaded.
-    let stripped: String = text
-        .lines()
-        .map(|line| line.split("--").next().unwrap_or("").to_string())
-        .collect::<Vec<_>>()
-        .join("\n");
+    let stripped = crate::setup::stripped_text(&text);
     if !stripped.contains("panel_tabs") {
         return Some(false);
     }
@@ -204,8 +202,12 @@ pub fn panel_tabs_enabled(init_path: &str) -> Option<bool> {
 pub fn run() -> Vec<Check> {
     let mut checks = Vec::new();
 
+    // One `rex config check` answers checks 1, 2, and 4: the file Rex
+    // read, the actions it defined, and the command the config records.
+    let config = rex_config();
+
     // 1. Rex loads the module.
-    match rex_config() {
+    match &config {
         Ok((path, actions)) => {
             let missing: Vec<&str> = ACTIONS
                 .iter()
@@ -236,9 +238,10 @@ pub fn run() -> Vec<Check> {
     }
 
     // 2. The panels that are running match the configuration.
-    let wanted_tabs = rex_config()
+    let wanted_tabs = config
+        .as_ref()
         .ok()
-        .and_then(|(path, _)| panel_tabs_enabled(&path))
+        .and_then(|(path, _)| panel_tabs_enabled(path))
         .unwrap_or(false);
     match panel_processes() {
         Ok(panels) if panels.is_empty() => {
@@ -304,7 +307,15 @@ pub fn run() -> Vec<Check> {
     // 3. The binary that is running.
     checks.push(check_binary());
 
-    // 4. The lock directory the tab backfill needs.
+    // 4. The binary the config's `command` names, when it names one: a
+    //    command that resolves to nothing is the breakage where every pane
+    //    Rex spawns dies with "no such file or directory" while the
+    //    running binary this report just checked keeps looking fine.
+    if let Ok((path, _)) = &config {
+        checks.push(check_configured_binary(path));
+    }
+
+    // 5. The lock directory the tab backfill needs.
     let dir = crate::lock::lock_dir();
     match crate::lock::ensure_private_dir(&dir) {
         Ok(()) => checks.push(Check::ok(
@@ -339,6 +350,51 @@ fn check_binary() -> Check {
         );
     }
     Check::ok("binary", own.display().to_string())
+}
+
+/// The `command = ...` the config records, if it records one. The parse is
+/// setup's (`configured_command`), so what setup writes and what doctor
+/// checks can never drift apart.
+fn check_configured_binary(init_path: &str) -> Check {
+    let Ok(text) = std::fs::read_to_string(init_path) else {
+        return Check::warn(
+            "command",
+            format!("can't read {init_path}"),
+            "check the file and rerun `rex-explorer doctor`",
+        );
+    };
+    let Some(command) = crate::setup::configured_command(&text) else {
+        return Check::ok(
+            "command",
+            "no command recorded: the adapter resolves `rex-explorer` from PATH",
+        );
+    };
+    if command_resolves(&command) {
+        return Check::ok("command", command);
+    }
+    Check::fail(
+        "command",
+        format!("setup({{ command = ... }}) names {command}, which resolves to nothing"),
+        "run `rex-explorer setup` from the binary Rex should run (it rewrites its own block), or fix the line by hand",
+    )
+}
+
+/// Whether a recorded command can run. A path has to exist; a bare name is
+/// searched for on PATH — the adapter runs it through a login shell, so
+/// that is exactly the resolution that has to work.
+fn command_resolves(command: &str) -> bool {
+    command_resolves_in(command, std::env::var_os("PATH"))
+}
+
+/// The same answer for a given `PATH` value: split from the call so the
+/// decision is testable without touching the process environment.
+fn command_resolves_in(command: &str, path_var: Option<OsString>) -> bool {
+    if command.contains('/') {
+        return Path::new(command).is_file();
+    }
+    path_var
+        .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(command).is_file()))
+        .unwrap_or(false)
 }
 
 /// Print the report as text, or as JSON for a script.
@@ -425,6 +481,54 @@ mod tests {
 
         std::fs::write(&path, "setup({ panel_tabs = true })\n").unwrap();
         assert_eq!(panel_tabs_enabled(&path.to_string_lossy()), Some(true));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_recorded_command_is_judged_by_the_resolution_that_runs_it() {
+        let dir = std::env::temp_dir().join(format!(
+            "rex-doctor-command-test-{}",
+            std::process::id() as u128 * 1_000_000 + 23
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let init = dir.join("init.lua");
+
+        // A path that exists: ok, whatever else is in the file.
+        let live = dir.join("rex-explorer");
+        std::fs::write(&live, b"#!/bin/sh\n").unwrap();
+        std::fs::write(
+            &init,
+            format!(
+                "require(\"rex-explorer\").setup({{ command = \"{}\" }})\n",
+                live.display()
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            check_configured_binary(&init.to_string_lossy()).level,
+            Level::Ok
+        );
+
+        // A path that does not exist: the failure this check exists for.
+        std::fs::write(&init, "setup({ command = \"/nowhere/rex-explorer\" })\n").unwrap();
+        assert_eq!(
+            check_configured_binary(&init.to_string_lossy()).level,
+            Level::Fail
+        );
+
+        // No command recorded: nothing to check, PATH carries the name.
+        std::fs::write(&init, "require(\"rex-explorer\").setup({})\n").unwrap();
+        assert_eq!(
+            check_configured_binary(&init.to_string_lossy()).level,
+            Level::Ok
+        );
+
+        // A bare name resolves from PATH, and only from there.
+        let path_var = std::env::join_paths([&dir]).ok();
+        assert!(command_resolves_in("rex-explorer", path_var.clone()));
+        assert!(!command_resolves_in("no-such-binary", path_var));
+        assert!(!command_resolves_in("rex-explorer", None));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
