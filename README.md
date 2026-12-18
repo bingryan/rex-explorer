@@ -35,13 +35,13 @@ Or with wget:
 wget -qO- https://raw.githubusercontent.com/bingryan/rex-explorer/main/scripts/install.sh | sh
 ```
 
-The rest of the lifecycle is one command each:
+Then wire the Rex Terminal integration:
 
 ```sh
-rex-explorer setup      # wire the Rex adapter into init.lua (idempotent, backs the file up)
-rex config reload       # Rex picks the adapter up
-rex-explorer uninstall  # undo both: the adapter block, the symlinks, the version directories
+rex-explorer setup
 ```
+
+It is idempotent and backs `init.lua` up before the first write.
 
 Re-running upgrades to the newest release; the previous version directory stays for rollback.
 Override the destination with `REX_EXPLORER_BIN_DIR` and `REX_EXPLORER_DATA_DIR` if `~/.local/bin`
@@ -53,9 +53,16 @@ If `~/.local/bin` is not on your `PATH`, add it:
 echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc   # or ~/.bashrc
 ```
 
-After `rex-explorer setup` wires the [Rex Terminal setup](#rex-terminal-setup), toggle the
-sidebar with `cmd+alt+p` on macOS (`ctrl+alt+p` on Linux); `cmd+shift+p` / `ctrl+shift+p`
-moves it left or right. Shortcuts are rebindable — see [Sidebar shortcuts](#sidebar-shortcuts).
+After `rex-explorer setup`, toggle the sidebar with `cmd+alt+p` on macOS
+(`ctrl+alt+p` on Linux); `cmd+shift+p` / `ctrl+shift+p` moves it left or right. Shortcuts are
+rebindable — see [Sidebar shortcuts](#sidebar-shortcuts).
+
+The lifecycle continues:
+
+```sh
+rex config reload       # Rex picks the adapter up
+rex-explorer uninstall  # undo both: the adapter block, the symlinks, the version directories
+```
 
 ### Build from source
 
