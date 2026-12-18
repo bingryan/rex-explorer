@@ -8,13 +8,11 @@ Rex remains the primary UI: `rex-explorer` registers command-palette actions and
 input prompts, panes, and layouts. There is no standalone TUI. The sidebar is a normal terminal pane
 managed by Rex, so Rex scrolling, zooming, and layout controls keep working.
 
-## Demo
-
 https://github.com/user-attachments/assets/6d91e0e1-ec3a-41a6-822b-4a2151b57902
 
-A 29-second walkthrough of the sidebar: live SPACES/AGENTS sections, project
-switching, and the file tree. A higher-bitrate recording is also available on
-the [v0.1.0 release assets](https://github.com/bingryan/rex-explorer/releases/tag/v0.1.0).
+A 29-second walkthrough: live SPACES/AGENTS sections, project switching, and
+the file tree. A higher-bitrate recording is on the
+[v0.1.0 release assets](https://github.com/bingryan/rex-explorer/releases/tag/v0.1.0).
 
 ## Features
 
