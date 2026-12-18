@@ -35,6 +35,14 @@ Or with wget:
 wget -qO- https://raw.githubusercontent.com/bingryan/rex-explorer/main/scripts/install.sh | sh
 ```
 
+The rest of the lifecycle is one command each:
+
+```sh
+rex-explorer setup      # wire the Rex adapter into init.lua (idempotent, backs the file up)
+rex config reload       # Rex picks the adapter up
+rex-explorer uninstall  # undo both: the adapter block, the symlinks, the version directories
+```
+
 Re-running upgrades to the newest release; the previous version directory stays for rollback.
 Override the destination with `REX_EXPLORER_BIN_DIR` and `REX_EXPLORER_DATA_DIR` if `~/.local/bin`
 is not your thing.
