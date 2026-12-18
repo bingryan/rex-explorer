@@ -72,17 +72,24 @@ rex-explorer doctor
 
 ### Uninstall
 
-The counterpart of the one-line install — removes the bin symlinks and the version
-directories, and strips the adapter block `rex-explorer setup` added to Rex's init.lua
-(backed up first):
+One command undoes the install and the Rex wiring — strips the adapter block `setup` added
+to Rex's init.lua (backed up first), removes the bin symlinks and the version directories:
+
+```sh
+rex-explorer uninstall
+```
+
+Or the one-liner, which does the same through the CLI when it is still reachable and falls
+back to manual removal when it is not:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/bingryan/rex-explorer/main/scripts/uninstall.sh | sh
 ```
 
 To only undo the Rex wiring (keep the binaries), run `rex-explorer setup --remove` instead.
-App data (`database.sqlite`, plugin manifests) is left in place; delete the platform
-application-data directory for a full purge.
+A binary not placed by install.sh (source build, `cargo install`, a copy) is left alone —
+remove it by hand. App data (`database.sqlite`, plugin manifests) is never touched; delete
+the platform application-data directory for a full purge.
 
 ### For AI coding agents
 
@@ -206,6 +213,7 @@ rex-explorer history --limit 10 --format json
 rex-explorer panel --snapshot
 rex-explorer doctor
 rex-explorer setup
+rex-explorer uninstall
 rex-explorer skill
 ```
 

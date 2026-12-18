@@ -1,10 +1,11 @@
 #!/bin/sh
 # One-line uninstaller for rex-explorer, the counterpart of install.sh.
 #
-# Removes exactly what install.sh created: the version directories under
-# ~/.local/share/rex-explorer/ and the symlinks in ~/.local/bin. First it
-# asks the still-installed CLI to strip the Lua adapter block it added to
-# Rex's init.lua (rex-explorer setup --remove backs the file up first).
+# When the rex-explorer CLI is still reachable it does everything:
+# `rex-explorer uninstall` strips the Lua adapter block it added to Rex's
+# init.lua (backed up first), removes the ~/.local/bin symlinks and the
+# version directories install.sh unpacked, and leaves app data alone.
+# This script is only the fallback for a CLI that is already gone.
 #
 # App data is NOT touched: database.sqlite and plugin manifests live in
 # the platform application-data directory (~/Library/Application Support/
@@ -24,21 +25,22 @@ DATA_DIR="${REX_EXPLORER_DATA_DIR:-$HOME/.local/share/rex-explorer}"
 
 log() { printf 'uninstall.sh: %s\n' "$*" >&2; }
 
-# 1. Undo the Rex wiring while the CLI can still run.
+# Preferred path: the CLI owns the whole uninstall, including the
+# init.lua adapter block.
 if command -v rex-explorer >/dev/null 2>&1; then
-  rex-explorer setup --remove \
-    || log "rex-explorer setup --remove failed; remove the adapter block by hand (fenced with the marker comment)"
-else
-  log "rex-explorer is not on PATH; skipping the init.lua adapter cleanup"
+  exec rex-explorer uninstall
 fi
 
-# 2. Remove the symlinks install.sh created.
+log "rex-explorer is not on PATH; falling back to manual removal"
+log "(the init.lua adapter block cannot be stripped without the CLI; remove it by hand — it is fenced with the marker comment)"
+
+# 1. Remove the symlinks install.sh created.
 for binary in rex-explorer rex-explorer-plugin-example rex-explorer-plugin-git rex-explorer-plugin-tasks; do
   rm -f "$BIN_DIR/$binary"
 done
 log "removed symlinks from $BIN_DIR"
 
-# 3. Remove the version directories install.sh unpacked. Never the whole
+# 2. Remove the version directories install.sh unpacked. Never the whole
 #    DATA_DIR: on Linux the app keeps its database in the same directory.
 removed=0
 for dir in "$DATA_DIR"/v[0-9]*; do

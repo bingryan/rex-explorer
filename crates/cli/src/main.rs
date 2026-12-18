@@ -220,6 +220,11 @@ enum Commands {
         #[arg(long)]
         remove: bool,
     },
+    /// Undo the install: strip the adapter block `setup` added to Rex's
+    /// init.lua (backed up first), and remove the symlinks and version
+    /// directories install.sh created — only when this binary is one of
+    /// those symlinks. App data is never touched.
+    Uninstall,
 }
 
 #[derive(Subcommand)]
@@ -328,6 +333,9 @@ fn main() -> Result<()> {
                 return rex_explorer_cli::setup::run_remove();
             }
             return rex_explorer_cli::setup::run(lua_dir);
+        }
+        Some(Commands::Uninstall) => {
+            return rex_explorer_cli::setup::run_uninstall();
         }
         Some(Commands::View { path, root, diff }) => {
             return rex_explorer_cli::viewer::run(&path, root.as_deref(), diff);
@@ -488,8 +496,9 @@ fn main() -> Result<()> {
         | Commands::History { .. }
         | Commands::Doctor { .. }
         | Commands::Setup { .. }
+        | Commands::Uninstall
         | Commands::View { .. } => {
-            unreachable!("config, version, doctor and setup are handled before app load")
+            unreachable!("config, version, doctor, setup and uninstall are handled before app load")
         }
         Commands::Favorite { name_or_id } => {
             let p = commands::resolve(&registry, &name_or_id)?;

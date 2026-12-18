@@ -149,6 +149,93 @@ pub fn strip_block(text: &str) -> std::result::Result<Option<String>, String> {
     Ok(Some(out))
 }
 
+/// The binaries install.sh links into the bin dir.
+const BINARIES: &[&str] = &[
+    "rex-explorer",
+    "rex-explorer-plugin-example",
+    "rex-explorer-plugin-git",
+    "rex-explorer-plugin-tasks",
+];
+
+/// The install.sh layout, when the running binary is one of its symlinks:
+/// the bin dir holding the symlinks and the data root holding `v*`
+/// version directories. `None` for a source build, `cargo install`, or
+/// a copied binary — anything we did not place ourselves.
+pub fn install_layout(exe: &Path) -> Option<(PathBuf, PathBuf)> {
+    if !std::fs::symlink_metadata(exe)
+        .ok()?
+        .file_type()
+        .is_symlink()
+    {
+        return None;
+    }
+    let target = std::fs::canonicalize(exe).ok()?;
+    let version_dir = target.parent()?.parent()?; // <root>/v0.1.0
+    let name = version_dir.file_name()?.to_str()?;
+    if !name.starts_with('v') || !version_dir.join("lua").is_dir() {
+        return None;
+    }
+    let root = version_dir.parent()?.to_path_buf();
+    Some((exe.parent()?.to_path_buf(), root))
+}
+
+/// `rex-explorer uninstall`: undo `setup` and, when the running binary is
+/// an install.sh symlink, the install itself. App data is never touched.
+pub fn run_uninstall() -> Result<()> {
+    // 1. The Rex wiring.
+    run_remove()?;
+
+    // 2. The installer's symlinks and version directories.
+    let exe = std::env::current_exe().context("cannot tell which binary is running")?;
+    let Some((bin_dir, root)) = install_layout(&exe) else {
+        println!(
+            "this binary was not placed by install.sh (source build, cargo install, or a copy)"
+        );
+        println!("remove the binaries by hand if you want them gone");
+        println!("left in place: app data (database.sqlite, plugin manifests)");
+        return Ok(());
+    };
+
+    let mut removed = 0;
+    for binary in BINARIES {
+        let path = bin_dir.join(binary);
+        // Only symlinks we recognize: a real file the user put there
+        // (cargo install, a copy) survives.
+        if std::fs::symlink_metadata(&path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            std::fs::remove_file(&path)
+                .with_context(|| format!("cannot remove {}", path.display()))?;
+            removed += 1;
+        }
+    }
+    println!("removed {removed} symlink(s) from {}", bin_dir.display());
+
+    let mut versions = 0;
+    if let Ok(entries) = std::fs::read_dir(&root) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let is_version = name.to_str().is_some_and(|n| {
+                n.starts_with('v') && n[1..].chars().next().is_some_and(char::is_numeric)
+            });
+            if is_version && entry.path().is_dir() {
+                std::fs::remove_dir_all(entry.path())
+                    .with_context(|| format!("cannot remove {}", entry.path().display()))?;
+                versions += 1;
+            }
+        }
+    }
+    println!(
+        "removed {versions} version director(y|ies) under {}",
+        root.display()
+    );
+    println!(
+        "left in place: app data (database.sqlite, plugin manifests) — delete the platform application-data directory for a full purge"
+    );
+    Ok(())
+}
+
 /// `setup --remove`: undo `run`, reporting what happened.
 pub fn run_remove() -> Result<()> {
     let init = init_lua_path()?;
@@ -276,6 +363,41 @@ mod tests {
         let combined = format!("local keep = 1\n{block}local mine = 2\n");
         let stripped = strip_block(&combined).unwrap().unwrap();
         assert_eq!(stripped, "local keep = 1\nlocal mine = 2\n");
+    }
+
+    #[test]
+    fn install_layout_recognizes_only_the_installer_symlink() {
+        let dir = std::env::temp_dir().join(format!(
+            "rex-uninstall-test-{}",
+            std::process::id() as u128 * 1_000_000 + 13
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.join("rex-explorer");
+        let version_dir = root.join("v0.1.0");
+        std::fs::create_dir_all(version_dir.join("bin")).unwrap();
+        std::fs::create_dir_all(version_dir.join("lua")).unwrap();
+        let real = version_dir.join("bin/rex-explorer");
+        std::fs::write(&real, b"#!/bin/sh\n").unwrap();
+
+        // A symlink into the version dir: the installer layout.
+        let link = dir.join("bin-link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let (bin_dir, found_root) = install_layout(&link).unwrap();
+        assert_eq!(bin_dir, dir);
+        // canonicalize resolves macOS's /var -> /private/var, so compare
+        // against the canonical form of the expected root.
+        assert_eq!(found_root, std::fs::canonicalize(&root).unwrap());
+
+        // A regular file (source build, cargo install, a copy): not ours.
+        assert!(install_layout(&real).is_none());
+        // A symlink into a non-versioned dir: not ours either.
+        let loose = dir.join("loose");
+        std::fs::write(&loose, b"x").unwrap();
+        let stray = dir.join("stray-link");
+        std::os::unix::fs::symlink(&loose, &stray).unwrap();
+        assert!(install_layout(&stray).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
