@@ -1,0 +1,26 @@
+[plugin]
+id = "git"
+name = "Git"
+version = "0.1.0"
+api_version = "1"
+description = "Git repository status and actions"
+author = "rex-explorer"
+
+[entrypoint]
+command = "rex-explorer-plugin-git"
+
+[capabilities]
+project_actions = true
+project_metadata = false
+ui_contributions = true
+lifecycle_hooks = false
+
+[plugin.contributions]
+facts = ["git.status_line", "git.repo_status"]
+sections = ["git.repositories"]
+actions = ["git.action.status", "git.action.fetch"]
+
+[permissions]
+filesystem = ["project_root"]
+process_execution = true
+network = true

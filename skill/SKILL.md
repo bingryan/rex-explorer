@@ -1,0 +1,68 @@
+---
+name: rex-explorer
+description: Query registered projects, repository health, and live Rex sessions from the rex-explorer CLI. Use for questions like which projects are registered, which repos are dirty, which Rex sessions/tabs are open, or what a project's status is.
+---
+
+# rex-explorer
+
+Read-only queries are safe to run without asking. Commands print JSON with
+`--format json` where supported; `panel --snapshot` always prints JSON.
+
+## Projects and repositories
+
+- `rex-explorer list --format json` — every registered project, with
+  availability, favorite flag, root path, open-session snapshot, and
+  repositories (branch/dirty/exists). Add `--facts` for plugin-contributed
+  subtitle/detail fragments.
+- `rex-explorer info <name-or-id> --format json` — one project record.
+- `rex-explorer status --project <name-or-id> --color=never` — the plain-text
+  project status pane: repositories, branches, dirty counts, plugin sections.
+- `rex-explorer search <term> --format json` — match project names.
+
+## Setup and discovery
+
+- `rex-explorer doctor` — verify the setup end-to-end: Rex loaded the
+  actions, running panels match the configuration, the binary is on PATH,
+  and the tab-backfill lock directory is usable. Exits 1 on failure. Run
+  this first when the sidebar or actions misbehave.
+- `rex-explorer discover` — scan configured discovery roots; prints
+  candidates only, registers nothing.
+- `rex-explorer refresh` — re-check availability of registered projects.
+- `rex-explorer config` — show the effective configuration.
+
+## Live Rex sessions
+
+- `rex-explorer panel --snapshot` — JSON snapshot of the panel's data:
+  `sessions` (labels, tabs/windows, block records, raw Program Status
+  `status` strings, titles, logos, first-seen timestamps), `agents`
+  (flattened agent blocks with `block_id`, `parent_block_id` — explicit or
+  inferred from split/tab layout — raw `status`, logo and timestamps),
+  `projects`, `selected_project`, and `selected` project details.
+- The raw `status` values are `idle`, `working`, `done`, `blocked`, `error`;
+  the UI displays `blocked` as `needs you`, `error` as `failed`, and groups
+  sessions by urgency. Unknown/absent status is preserved as-is.
+- Do not treat a cached open-session snapshot as a liveness claim; the
+  `sessions` field of `panel --snapshot` is the live Rex list.
+
+## Local session history
+
+- `rex-explorer history [--limit N] [--format json]` — recent Claude Code and
+  Codex transcript sessions found read-only under `~/.claude/projects` and
+  `~/.codex/{sessions,archived_sessions}`. Each row has `agent`, `cwd`,
+  `title` (first user prompt or custom title), `last_active` (Unix seconds),
+  and `id`. The panel's `HISTORY` preview shows five newest rows while
+  keeping at least one row for each agent with transcripts; clicking a row
+  resumes that transcript in a new Rex window (`claude --resume <id>` or
+  `codex resume <id>`) and switches/focuses it. `panel --snapshot` includes
+  a `history` array.
+  Searching history sessions is not implemented yet.
+
+## Source and docs
+
+- Repository: the directory containing this skill file.
+- Repo work guidance: `AGENTS.md` (commands, layer rules, conventions, the
+  sidebar AGENTS parent-child tree playbook).
+- Human docs: `docs/architecture.md`, `docs/right-sidebar.md`,
+  `docs/panel-mouse.md`, `docs/cli-json.md`.
+- Mutating commands (`add`, `remove`, `rename`, `favorite`, `open`, `repo`)
+  change the user's registry or Rex state; ask before running them.

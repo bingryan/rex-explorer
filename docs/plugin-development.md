@@ -1,0 +1,171 @@
+# Plugin Development Guide
+
+This guide shows how to build an external plugin for `rex-explorer`. The binding contract
+is `docs/plugin-api.md`; this document summarizes the practical workflow.
+
+## 1. Layout
+
+```text
+my-plugin/
+  plugin.toml            # manifest (validated before spawn)
+  rex-explorer-plugin-my # executable on PATH (e.g. ~/.local/bin or app-data bin dir on PATH)
+```
+
+Install explicitly with `plugin install` (it validates `plugin.toml` and copies the
+directory to `<data-dir>/plugins/<id>/`; macOS data dir is
+`~/Library/Application Support/rex-explorer/`, Linux is `~/.local/share/rex-explorer/`):
+
+```sh
+rex-explorer plugin validate <path-to-plugin.toml>
+rex-explorer plugin install <path-to-plugin-dir>
+rex-explorer plugin list
+rex-explorer plugin enable <id>
+rex-explorer plugin info <id>
+rex-explorer plugin disable <id>
+rex-explorer plugin remove <id>      # removes only user-installed plugins
+```
+
+`plugin install` refuses to overwrite an existing installation unless `--force` is passed.
+Make sure the `entrypoint.command` executable is reachable on `PATH`; `plugin remove`
+deletes the user plugin directory and its persisted plugin/settings/contribution rows.
+
+The host scans `<data-dir>/plugins/*/plugin.toml` plus bundled plugin directories at
+startup (`REX_EXPLORER_BUNDLED_PLUGINS_DIR`, or `plugins/` next to the executable; user
+installations shadow bundled plugins with the same id), validates each manifest, and starts
+only valid, enabled plugins whose `entrypoint.command` resolves on `PATH`.
+
+## 2. Manifest example
+
+```toml
+[plugin]
+id = "my-plugin"                 # ^[a-z0-9][a-z0-9._-]{0,63}$
+name = "My Plugin"
+version = "0.1.0"                # numeric major.minor.patch
+api_version = "1"                # must equal host API version
+description = "Example plugin"
+author = "You"
+
+[entrypoint]
+command = "rex-explorer-plugin-my"
+
+[capabilities]
+project_actions = true
+project_metadata = false
+ui_contributions = true
+lifecycle_hooks = false
+
+[permissions]
+filesystem = ["project_root"]    # subset of project_root, plugin_data
+process_execution = true
+network = false
+```
+
+Declared permissions are disclosed to users; capability flags are enforced by the host for
+host-mediated calls (see contract §5). Unknown top-level keys are ignored for forward
+compatibility.
+
+## 3. Process protocol
+
+The plugin is a line-oriented JSON-RPC 2.0 server on stdin/stdout:
+
+- One JSON object per line, `\n`-terminated; stdout carries JSON-RPC only.
+- stderr is for diagnostics (host logs it, bounded to 64 KiB lines).
+- Non-JSON lines or oversized (>1 MiB) lines count as strikes; three strikes mark the
+  plugin failed. The host never crashes on bad plugin output.
+- Requests have integer ids; notifications omit ids. Handlers must respond to every
+  request id.
+- `initialize` receives `{api_version, host:{name,version}}` and returns
+  `{api_version, plugin:{id,name,version}}`. Respond to `shutdown` with `null` and exit.
+
+Required methods (see contract §4 for payloads): `initialize`, `shutdown`,
+`plugin.get_info`, `plugin.get_capabilities`, and capability-gated methods:
+`ui.get_contributions`, `ui.render`, `ui.unregister_contributions`,
+`ui.register_contributions`, `command.execute`, `command.register`, `project.get`,
+`project.list`, `event.subscribe`, `event.unsubscribe`. Unknown methods return JSON-RPC
+`-32601`.
+
+## 4. Contributions (V3 active model)
+
+The host calls only the methods a plugin declares in `[plugin.contributions]`:
+
+```toml
+[plugin.contributions]
+facts    = ["my.status_line"]
+sections = ["my.summary"]
+actions  = ["my.open"]
+```
+
+- **Facts** (`get_facts`, capability `ui_contributions`): picker-row fragments.
+  Params are `{ project_id?, context: { name?, root_path? } }`. Return
+  `{ "facts": [{ "id", "subtitle_parts": [...], "detail_parts": [...], "priority": 100 }] }`.
+- **Sections** (`get_sections`, capability `ui_contributions`): status-pane
+  blocks rendered under `EXTENSIONS`. Return
+  `{ "sections": [{ "id", "title", "priority", "lines": [{ "label", "value", "status"?: "ok"|"warning"|"error" }] }] }`.
+- **Actions** (`ui.get_contributions` with `type = "action"`, then
+  `command.execute` with `command_id`): palette actions exposed as
+  `explorer_plugin_<id>` in Rex. Return
+  `{ "contributions": [{ "type": "action", "id": "my.open", "title": "My: Open", "priority": 100 }] }`,
+  and handle the id in `command.execute`.
+
+Example `get_sections` result:
+
+```json
+{
+  "sections": [
+    {
+      "id": "my.summary",
+      "title": "My Project",
+      "priority": 50,
+      "lines": [{ "label": "status", "value": "ready", "status": "ok" }]
+    }
+  ]
+}
+```
+
+Limits: each plugin gets a 2-second budget per collection call; at most 32
+facts or sections per plugin per call; each section has at most 64 lines;
+strings are at most 4096 bytes; a fact has at most 32 parts. Invalid,
+over-budget, timed-out, or crashed plugins contribute nothing without failing
+other plugins. `command.execute` params include `project_id`, `args.root_path`,
+and `command_id`; return `{ "result": { "message": "..." } }` for a status
+message.
+
+The legacy renderable contribution types (`page`, `widget`, `panel`,
+`sidebar_entry`, `project_card`, `status_indicator`, `settings_panel`) and
+`ui.render` are still accepted for API v1 compatibility (contract §6, §9–§11),
+but the current Rex-hosted UI does not render them. New plugins should use
+facts, sections, and actions.
+
+## 5. Reference implementation
+
+- **Example plugin** (`examples/plugins/example/plugin.toml`,
+  `crates/cli/src/bin/rex-explorer-plugin-example.rs`): demonstrates
+  initialization, facts/sections, action declarations, legacy contributions,
+  project metadata, command execution, and shutdown.
+- **Official plugins** (`crates/official-plugins`): shared `Plugin` spec and
+  `run_plugin` stdio server in `src/lib.rs`, plus `git.rs` and `tasks.rs`.
+  They show bounded subprocess execution via `run_bounded` (process group,
+  timeout, 64 KiB capture caps) and graceful degradation when external CLIs or
+  project config are missing. Manifests live in `plugins/git/plugin.toml` and
+  `plugins/tasks/plugin.toml`.
+
+## 6. Testing your plugin
+
+1. `rex-explorer plugin validate my-plugin/plugin.toml` — manifest rules.
+2. Test the binary directly with newline JSON-RPC requests (`initialize`,
+   `get_facts`, `get_sections`, `ui.get_contributions`, `command.execute`,
+   `shutdown`).
+3. `rex-explorer plugin install <path-to-plugin-dir>`, ensure the binary is on
+   `PATH`, and check `rex-explorer plugin list`, `plugin info <id>`, and
+   `plugin actions --format json`.
+4. `rex-explorer plugin run <action-id> --project <name>` exercises one action.
+   Disable/remove the plugin and confirm its sections/actions disappear; kill
+   its process and confirm the host isolates the failure without crashing.
+
+Environment note: the host launches plugin processes with a cleared environment
+plus the host-provided `PATH` (when an extra path is configured). Rely on
+executables resolved from `PATH`; for local development you can also run the
+plugin binary directly to set test environment variables.
+
+For full schema details, error codes, limits, and lifecycle rules, read
+`docs/plugin-api.md`.

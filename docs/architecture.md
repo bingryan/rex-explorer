@@ -1,0 +1,135 @@
+# Architecture
+
+`rex-explorer` is a workspace explorer and project manager for Rex Terminal.
+Rust owns the domain model, SQLite persistence, Git facts, plugin hosting, and
+the line-oriented sidebar/viewer renderers. A thin Lua adapter registers Rex
+palette actions and manages sidebar panes. Rex owns the surrounding UI
+(picker, input prompts, palette, tabs, layouts, and terminal panes).
+
+```text
+                         Rex Terminal
+                              |
+                 Picker · Palette · Panes · Layouts
+                              |
+                    Lua adapter (lua/rex-explorer)
+          rex.action / rex.ui.pick / rex.ui.input
+          rex.session / rex.layout / rex.block.call
+                              |
+                     CLI JSON boundary
+                              |
+                    Rust CLI (crates/cli)
+     subcommands · JSON contract · panel/viewer/status renderers
+     Rex CLI bridge (live sessions, pane sizing, actions)
+                              |
+          +-------------------+-------------------+
+          |                                       |
+   Core + Storage                         Plugin Runtime
+   projects · repositories                JSON-RPC 2.0 stdio host
+   config · discovery · git               lifecycle · capability checks
+   SQLite migrations                      facts · sections · actions
+                              |
+                  Official plugins: Git, Tasks
+```
+
+## Workspace layout
+
+```text
+crates/
+ ├─ core             domain types, config, discovery, registry, local Git probes
+ ├─ storage          SQLite persistence, append-only migrations, repositories
+ ├─ cli              rex-explorer binary, commands, sidebar/viewer/status
+ │                   renderers, Rex bridge, history scanner
+ │  └─ src/panel/     panel model, sessions, render, run loop, RexClient
+ │                    worker, input, menu, files, lifecycle, viewer bridge
+ ├─ plugin-api       manifest, capabilities, JSON-RPC protocol types
+ ├─ plugin-runtime   plugin discovery/validation, process lifecycle, RPC,
+ │                   contribution collection, permission policy
+ └─ official-plugins shared plugin server plus Git and Tasks plugins
+
+lua/rex-explorer/    Rex action adapter and sidebar lifecycle (pure Lua 5.1)
+lua/tests/           deterministic Lua adapter harness
+plugins/             official plugin manifests (Git, Tasks)
+examples/plugins/    external plugin manifest example
+skill/               embedded agent guide (`rex-explorer skill`)
+scripts/             live Rex verification helpers
+docs/                current documentation; historical notes under docs/archive
+```
+
+## Layer rules
+
+- `core` has no UI and no SQLite dependency; it owns domain types and pure logic.
+- `storage` implements the core `ProjectStore` boundary over SQLite. Migrations
+  are append-only.
+- `cli` is the host binary. Lua calls it and decodes JSON. For live Rex state
+  (panel session discovery, pane size, action dispatch, viewer placement) the
+  CLI shells out to the installed `rex` CLI; it never opens the Rex socket
+  directly.
+- The sidebar panel and file viewer are normal Rex terminal panes. They use
+  primary-screen, line-oriented rendering with no alt-screen. The panel handles
+  mouse and a small documented key set on its own tty (see
+  `docs/panel-mouse.md`).
+- Panel side effects go through the `RexClient` trait. Production uses
+  `SystemRexClient` (the installed `rex` CLI); tests inject fakes. One
+  background `ActionWorker` serializes external actions while the render loop
+  keeps processing local input; `ActionGate` blocks overlapping jobs and
+  enforces the 400 ms completion-based navigation debounce. Failed actions stay
+  visible as a five-second footer notice and on stderr.
+- Transcript history is scanned off the render loop in a background thread,
+  waking the panel through the input channel. `HistoryCache` reuses parsed
+  transcript heads by `(path, mtime)`, so periodic scans only read new or
+  changed files.
+- Plugins are separate processes speaking line-delimited JSON-RPC 2.0 over
+  stdio. They return structured data only (facts, sections, actions) and never
+  emit terminal escape sequences or access SQLite. A plugin crash or malformed
+  output is isolated from the host; interactions are bounded by timeouts,
+  message-size limits, and contribution budgets.
+- Declared plugin permissions (`filesystem`, `process_execution`, `network`) are
+  disclosed and recorded; capability flags are enforced for host-mediated
+  calls. Permissions are not an OS sandbox in API v1.
+- Stored session rows are snapshots of Rex-side facts (`external_id` = session
+  label), not liveness claims; live state is re-read from Rex when needed.
+- `plugin-api` and `plugin-runtime` do not depend on `cli`.
+
+## Rendering and data flow
+
+- **Sidebar panel:** `crates/cli/src/panel/` gathers projects, live sessions
+  and blocks, agents, history, and plugin sections into a pure `PanelModel`
+  (`model.rs`, `sessions.rs`), renders a frame plus hit regions (`render.rs`,
+  `files.rs`), and runs the refresh loop (`run.rs`) with event-driven wakeups.
+  `rex_client.rs` owns `RexClient`, `SystemRexClient`, `ActionWorker`,
+  `ActionGate`, and the action job/completion types; `menu.rs`, `input.rs`,
+  `lifecycle.rs`, and `viewer_bridge.rs` cover context menus, hit/selection
+  mapping, tab backfill, and viewer placement. Live width comes from Rex's
+  `block size` with an environment/pty fallback (`docs/right-sidebar.md`).
+- **File viewer:** `crates/cli/src/viewer.rs` renders a line-numbered,
+  syntax-highlighted viewport in a separate pane and accepts wheel scrolling.
+  For files that differ from Git `HEAD`, `crates/cli/src/diff.rs` (using
+  `similar`) builds a read-only working-tree diff that the same viewer renders
+  and toggles against the source.
+- **Status pane:** `crates/cli/src/render.rs` renders repositories and plugin
+  `EXTENSIONS` sections as plain text with optional ANSI color.
+- **CLI JSON contract:** commands accept `--format json` and emit the schema in
+  `docs/cli-json.md`. Success is exit 0 plus exactly one JSON document on stdout;
+  failure is nonzero exit plus readable stderr; optional values are `null`, never
+  omitted. Lua consumes this via `rex.json.decode`.
+- **History:** `crates/cli/src/history.rs` scans local Claude Code and Codex
+  transcript files read-only; `HistoryCache` caches parsed heads by
+  `(path, mtime)` and the live panel scans in a background thread. Clicking a
+  history row resumes it in a new Rex window.
+- **Platform:** supported on macOS and Linux. Windows is unsupported because
+  the panel/plugin runtime relies on Unix process groups, signals, and
+  executable permission bits.
+
+## Development tooling
+
+- Rust workspace uses edition 2024 with `.rustfmt.toml`.
+- `Makefile` targets: `pre`, `hooks`, `fmt`, `lint`, `test`, `check`, `build`.
+- `prek.toml` runs TOML/YAML/JSON checks, merge-conflict and large-file checks,
+  incremental `rustfmt --check` on touched Rust files
+  (`scripts/check-rustfmt.sh`), `cargo check`, Lua adapter tests, and `sh -n` on
+  shell scripts.
+- CI runs changed-file rustfmt, Clippy, workspace tests, Lua tests, shell
+  checks, `prek run --all-files`, and RustSec `cargo audit`; third-party
+  actions are pinned by commit SHA and Dependabot updates Cargo/GitHub Actions
+  dependencies weekly. Rust formatting is enforced incrementally rather than
+  reformatting legacy files in one pass.

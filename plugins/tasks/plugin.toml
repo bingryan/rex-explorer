@@ -1,0 +1,25 @@
+[plugin]
+id = "tasks"
+name = "Tasks"
+version = "0.1.0"
+api_version = "1"
+description = "Project tasks from rex-explorer.toml"
+author = "rex-explorer"
+
+[entrypoint]
+command = "rex-explorer-plugin-tasks"
+
+[capabilities]
+project_actions = true
+project_metadata = false
+ui_contributions = true
+lifecycle_hooks = false
+
+[plugin.contributions]
+sections = ["tasks.list"]
+actions = ["tasks.action.run"]
+
+[permissions]
+filesystem = ["project_root"]
+process_execution = true
+network = true

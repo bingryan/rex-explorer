@@ -1,0 +1,93 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Build release binaries
+        run: |
+          cargo build --release --locked --target "${{ matrix.target }}" \
+            -p rex-explorer-cli \
+            --bin rex-explorer \
+            --bin rex-explorer-plugin-example
+          cargo build --release --locked --target "${{ matrix.target }}" \
+            -p rex-explorer-official-plugins \
+            --bin rex-explorer-plugin-git \
+            --bin rex-explorer-plugin-tasks
+      - name: Package
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
+            VERSION="dev"
+          fi
+          NAME="rex-explorer-${VERSION}-${{ matrix.target }}"
+          DIST="dist/${NAME}"
+          BIN_DIR="target/${{ matrix.target }}/release"
+
+          mkdir -p "$DIST/bin" "$DIST/lua" "$DIST/skill"
+          for binary in \
+            rex-explorer \
+            rex-explorer-plugin-example \
+            rex-explorer-plugin-git \
+            rex-explorer-plugin-tasks; do
+            cp "$BIN_DIR/$binary" "$DIST/bin/$binary"
+          done
+          cp README.md LICENSE "$DIST/"
+          cp -R lua/rex-explorer "$DIST/lua/"
+          cp skill/SKILL.md "$DIST/skill/"
+
+          tar -C dist -czf "dist/${NAME}.tar.gz" "$NAME"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: dist
+          pattern: release-*
+          merge-multiple: true
+      - name: Generate checksums
+        run: |
+          cd dist
+          sha256sum *.tar.gz > SHA256SUMS
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          files: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
+          generate_release_notes: true

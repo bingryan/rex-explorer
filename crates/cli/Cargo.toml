@@ -1,0 +1,39 @@
+[package]
+name = "rex-explorer-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rex-explorer"
+path = "src/main.rs"
+
+[[bin]]
+name = "rex-explorer-plugin-example"
+path = "src/bin/rex-explorer-plugin-example.rs"
+
+[dependencies]
+rex-explorer-core.workspace = true
+rex-explorer-storage.workspace = true
+rex-explorer-plugin-api.workspace = true
+rex-explorer-plugin-runtime.workspace = true
+tokio.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+dirs.workspace = true
+libc.workspace = true
+syntect.workspace = true
+similar.workspace = true
+toml.workspace = true
+base64.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+uuid.workspace = true
+dirs.workspace = true
+toml.workspace = true

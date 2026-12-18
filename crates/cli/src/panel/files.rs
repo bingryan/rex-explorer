@@ -1,0 +1,254 @@
+use super::*;
+
+use std::io::Read;
+
+use crate::render::sanitize_terminal_line;
+
+/// Repository rows of one project: the directory basename, the git branch,
+/// and a modified count — read-only git queries, failures degrade to a bare
+/// row (same rule as `render::repo_line`).
+pub(crate) fn repo_rows(
+    registry: &Registry,
+    project: &Project,
+) -> rex_explorer_core::Result<Vec<PanelRepo>> {
+    let mut rows = Vec::new();
+    for repo in registry.repositories_for(project.id)? {
+        rows.push(panel_repo(&repo));
+    }
+    Ok(rows)
+}
+
+/// How deep the tree descends before it stops. A panel is ~40 columns wide,
+/// so a deep tree is unreadable long before it is slow; the cap also bounds
+/// a symlink loop that `read_dir` would otherwise follow forever.
+pub const MAX_TREE_DEPTH: usize = 12;
+
+/// Rows the tree lists per directory: enough for an ordinary folder, small
+/// enough that one huge directory cannot dominate a narrow pane.
+pub const MAX_ENTRIES: usize = 200;
+
+/// The bytes of a file the content area reads: a panel shows a screenful
+/// plus room to know it continues, not a whole file.
+pub const MAX_FILE_BYTES: u64 = 64 * 1024;
+
+/// Builds the tree for `root`, honouring `expanded`. Directories first, then
+/// files, each alphabetically — the order a file browser uses, and the one
+/// that keeps a folder's children next to its own row. Unreadable
+/// directories are skipped rather than failing the tree: a permission-denied
+/// subfolder must not cost the rows the person can see.
+pub fn build_file_tree(
+    root: std::path::PathBuf,
+    expanded: &std::collections::HashSet<String>,
+) -> FileTree {
+    let mut tree = FileTree {
+        root: Some(root.clone()),
+        expanded: expanded.clone(),
+        ..Default::default()
+    };
+    if !root.is_dir() {
+        tree.error = Some(format!("{} is not a directory", root.display()));
+        return tree;
+    }
+    tree.rows = walk(&root, "", 0, expanded, &mut Vec::new());
+    tree
+}
+
+/// Rebuilds the tree for `root`, keeping the previous good listing when the
+/// refresh fails (for example, the directory was removed and recreated
+/// between ticks). nvim.dir's rule: a failed reload leaves the rows the
+/// person was looking at in place and reports the failure, rather than
+/// blanking the sidebar to an error.
+pub fn refresh_file_tree(
+    previous: Option<&FileTree>,
+    root: std::path::PathBuf,
+    expanded: &std::collections::HashSet<String>,
+) -> FileTree {
+    let mut tree = build_file_tree(root.clone(), expanded);
+    if let (Some(error), Some(prev)) = (tree.error.as_deref(), previous)
+        && prev.root.as_ref() == Some(&root)
+        && !prev.rows.is_empty()
+    {
+        tree.rows = prev.rows.clone();
+        tree.error = Some(format!("showing last tree (refresh failed: {error})"));
+    }
+    tree
+}
+
+pub(crate) fn walk(
+    root: &std::path::Path,
+    rel: &str,
+    depth: usize,
+    expanded: &std::collections::HashSet<String>,
+    ancestors: &mut Vec<std::path::PathBuf>,
+) -> Vec<FileRow> {
+    if depth >= MAX_TREE_DEPTH {
+        return Vec::new();
+    }
+    let dir = if rel.is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(rel)
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    // A symlink may point back at one of the directories we are already
+    // descending through. Checking the canonical path of each directory on
+    // the current chain stops that loop at the link while still letting a
+    // symlink to an ordinary directory open and show its children.
+    let canonical = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+    if ancestors.iter().any(|seen| seen == &canonical) {
+        return Vec::new();
+    }
+    ancestors.push(canonical);
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        // Hidden entries stay out: a tree is for the project's own files,
+        // and `.git` alone would swamp it.
+        if name.starts_with('.') {
+            continue;
+        }
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        let is_symlink = kind.is_symlink();
+        // Follow a symlink to decide whether it points at a directory, like
+        // nvim.dir does. A broken link has no target metadata and stays a
+        // (marked) file row.
+        let target = if is_symlink {
+            std::fs::metadata(entry.path()).ok()
+        } else {
+            entry.metadata().ok()
+        };
+        let is_dir = target.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+        let executable = !is_dir && target.as_ref().map(is_executable).unwrap_or(false);
+        let child_rel = if rel.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel}/{name}")
+        };
+        let row = FileRow {
+            rel: child_rel.clone(),
+            path: entry.path(),
+            is_dir,
+            depth,
+            open: is_dir && expanded.contains(&child_rel),
+            is_symlink,
+            executable,
+        };
+        if is_dir {
+            dirs.push(row);
+        } else {
+            files.push(row);
+        }
+    }
+    dirs.sort_by(|a, b| a.rel.cmp(&b.rel));
+    files.sort_by(|a, b| a.rel.cmp(&b.rel));
+    dirs.truncate(MAX_ENTRIES);
+    files.truncate(MAX_ENTRIES);
+    let mut out = Vec::new();
+    for row in dirs.into_iter().chain(files) {
+        let open = row.open;
+        let child_rel = row.rel.clone();
+        out.push(row);
+        if open {
+            out.extend(walk(root, &child_rel, depth + 1, expanded, ancestors));
+        }
+    }
+    ancestors.pop();
+    out
+}
+
+/// Whether a file's mode has any execute bit set. On non-Unix platforms the
+/// marker is simply off.
+pub(crate) fn is_executable(meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+/// Reads a file for the content area. Binary content says so rather than
+/// spraying control bytes into the pane; an unreadable file carries its
+/// reason and still names itself, so the person sees what they clicked.
+pub fn read_shown_file(root: &std::path::Path, rel: &str) -> ShownFile {
+    let path = root.join(rel);
+    let shown = |lines: Vec<String>, error: Option<String>| ShownFile {
+        rel: rel.to_string(),
+        lines,
+        error,
+    };
+    let meta = match std::fs::metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) => return shown(Vec::new(), Some(e.to_string())),
+    };
+    if !meta.is_file() {
+        return shown(Vec::new(), Some("not a regular file".to_string()));
+    }
+    // Precheck the size from metadata, then never read more than the cap:
+    // only the displayed prefix is needed, so a huge file must not be pulled
+    // into memory whole.
+    let total_len = meta.len();
+    let file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(e) => return shown(Vec::new(), Some(e.to_string())),
+    };
+    let mut bytes = Vec::with_capacity(total_len.min(MAX_FILE_BYTES) as usize);
+    if let Err(e) = file.take(MAX_FILE_BYTES).read_to_end(&mut bytes) {
+        return shown(Vec::new(), Some(e.to_string()));
+    }
+    let cut = bytes.len();
+    let slice = &bytes[..cut];
+    // A NUL in the first block is the same test `git diff` and every editor
+    // use to call a file binary.
+    if slice.iter().take(8192).any(|b| *b == 0) {
+        return shown(Vec::new(), Some("binary file".to_string()));
+    }
+    let text = String::from_utf8_lossy(slice);
+    let mut lines: Vec<String> = text
+        .lines()
+        // Tabs become four columns and control characters are stripped: an
+        // unsized tab would push the line's end off the pane and control
+        // bytes would move the cursor and break the frame.
+        .map(sanitize_terminal_line)
+        .collect();
+    if total_len > cut as u64 {
+        lines.push(String::new());
+        lines.push(format!(
+            "… the file continues ({} bytes shown of {})",
+            cut, total_len
+        ));
+    }
+    shown(lines, None)
+}
+
+pub(crate) fn panel_repo(repo: &Repository) -> PanelRepo {
+    let root = &repo.root_path;
+    let name = root
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| root.to_string_lossy().to_string());
+    if !root.is_dir() {
+        return PanelRepo {
+            name,
+            branch: None,
+            dirty: None,
+            exists: false,
+        };
+    }
+    let status = git::repo_status(root);
+    PanelRepo {
+        name,
+        branch: status.branch,
+        dirty: status.dirty,
+        exists: true,
+    }
+}

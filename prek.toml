@@ -1,0 +1,49 @@
+minimum_prek_version = "0.6.0"
+
+[[repos]]
+repo = "builtin"
+hooks = [
+  { id = "check-toml" },
+  { id = "check-yaml" },
+  { id = "check-json" },
+  { id = "check-merge-conflict" },
+  { id = "check-added-large-files", args = ["--maxkb=1024"] },
+]
+
+[[repos]]
+repo = "local"
+hooks = [
+  {
+    id = "rustfmt",
+    name = "rustfmt check (touched Rust files)",
+    language = "system",
+    entry = "scripts/check-rustfmt.sh",
+    files = "\\.rs$",
+    pass_filenames = false,
+  },
+  {
+    id = "cargo-check",
+    name = "cargo check (workspace)",
+    language = "system",
+    entry = "cargo check --workspace --all-targets --locked",
+    files = "(\\.rs$|Cargo\\.(toml|lock)$)",
+    pass_filenames = false,
+  },
+  {
+    id = "lua-test",
+    name = "Lua adapter tests",
+    language = "system",
+    entry = "luajit lua/tests/test_rex_explorer.lua",
+    files = "^lua/.*\\.lua$",
+    pass_filenames = false,
+  },
+  {
+    id = "shell-syntax",
+    name = "sh -n shell scripts",
+    language = "system",
+    shell = "sh",
+    entry = "for f in scripts/*.sh; do sh -n \"$f\" || exit 1; done",
+    files = "^scripts/.*\\.sh$",
+    pass_filenames = false,
+  },
+]

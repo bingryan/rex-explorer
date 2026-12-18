@@ -1,0 +1,25 @@
+[plugin]
+id = "example"
+name = "Example Plugin"
+version = "0.1.0"
+api_version = "1"
+description = "Reference external plugin demonstrating the UI Contribution API"
+author = "rex-explorer"
+
+[entrypoint]
+command = "rex-explorer-plugin-example"
+
+[capabilities]
+project_actions = true
+project_metadata = true
+ui_contributions = true
+lifecycle_hooks = true
+
+[plugin.contributions]
+facts = ["example.fact"]
+sections = ["example.section"]
+
+[permissions]
+filesystem = ["project_root"]
+process_execution = true
+network = false

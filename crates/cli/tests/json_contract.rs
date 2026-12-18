@@ -1,0 +1,989 @@
+//! JSON contract tests (plan Task 0.2, spec §6.2).
+//!
+//! Every JSON-emitting subcommand is run end-to-end against the real binary:
+//! once against an empty registry and once with a fixture project (tempfile).
+//! Output is parsed with serde_json and the SHAPE is asserted — field names
+//! and JSON types — not the values. This file is the lock for the contract
+//! documented in `docs/cli-json.md`.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use serde_json::Value;
+
+fn bin() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_rex-explorer"))
+}
+
+/// Data directory that `data_dir()` resolves to in the child, given the
+/// HOME override (mirrors `plugin_cli.rs`).
+fn data_root(home: &Path) -> PathBuf {
+    if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/rex-explorer")
+    } else {
+        home.join(".local/share/rex-explorer")
+    }
+}
+
+fn db_path(home: &Path) -> PathBuf {
+    data_root(home).join("database.sqlite")
+}
+
+struct Run {
+    success: bool,
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+fn run(home: &Path, args: &[&str]) -> Run {
+    let out: Output = bin()
+        .env("HOME", home)
+        .env_remove("XDG_DATA_HOME")
+        .args(args)
+        .output()
+        .expect("binary must spawn");
+    Run {
+        success: out.status.success(),
+        code: out.status.code(),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    }
+}
+
+fn parse(run: &Run) -> Value {
+    serde_json::from_str(&run.stdout).unwrap_or_else(|e| {
+        panic!(
+            "stdout is not a single JSON document ({e})\nstdout: {:?}\nstderr: {:?}",
+            run.stdout, run.stderr
+        )
+    })
+}
+
+fn run_json(home: &Path, args: &[&str]) -> Value {
+    let out = run(home, args);
+    assert!(
+        out.success,
+        "`{}` must exit 0: stdout: {:?} stderr: {:?}",
+        args.join(" "),
+        out.stdout,
+        out.stderr
+    );
+    parse(&out)
+}
+
+/// Create a fixture project directory and register it. The project lives
+/// under `home/projects/<name>` so both tempdirs stay alive for the test.
+/// Returns (home, project dir, project json).
+fn fixture(name: &str) -> (tempfile::TempDir, PathBuf, Value) {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("projects").join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    let project = run_json(
+        home.path(),
+        &["add", dir.to_str().unwrap(), "--format", "json"],
+    );
+    (home, dir, project)
+}
+
+/// Snapshot of the `Project` record shape (docs/cli-json.md §"Project record").
+fn assert_project_shape(v: &Value) {
+    let obj = v
+        .as_object()
+        .unwrap_or_else(|| panic!("project record must be a JSON object: {v}"));
+    let mut keys: Vec<&str> = obj.keys().map(|k| k.as_str()).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "available",
+            "created_at",
+            "description",
+            "favorite",
+            "id",
+            "last_opened_at",
+            "metadata",
+            "name",
+            "root_path",
+            "updated_at",
+        ],
+        "project record key set must stay stable: {v}"
+    );
+    assert!(v["id"].is_string(), "id: string uuid, got {v}");
+    assert!(v["name"].is_string(), "name: string, got {v}");
+    assert!(
+        v["description"].is_string() || v["description"].is_null(),
+        "description: string|null, got {v}"
+    );
+    assert!(v["root_path"].is_string(), "root_path: string, got {v}");
+    assert!(v["created_at"].is_string(), "created_at: string, got {v}");
+    assert!(v["updated_at"].is_string(), "updated_at: string, got {v}");
+    assert!(
+        v["last_opened_at"].is_string() || v["last_opened_at"].is_null(),
+        "last_opened_at: string|null, got {v}"
+    );
+    assert!(v["favorite"].is_boolean(), "favorite: bool, got {v}");
+    assert!(v["available"].is_boolean(), "available: bool, got {v}");
+    assert!(
+        v["metadata"].is_object() || v["metadata"].is_null(),
+        "metadata: object|null, got {v}"
+    );
+}
+
+/// Snapshot of the `Repository` record shape (docs/cli-json.md §"Repository record").
+fn assert_repository_shape(v: &Value) {
+    let obj = v
+        .as_object()
+        .unwrap_or_else(|| panic!("repository record must be a JSON object: {v}"));
+    let mut keys: Vec<&str> = obj.keys().map(|k| k.as_str()).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "created_at",
+            "default_branch",
+            "id",
+            "remote_url",
+            "root_path",
+            "updated_at"
+        ],
+        "repository record key set must stay stable: {v}"
+    );
+    assert!(v["id"].is_string(), "id: string uuid, got {v}");
+    assert!(v["root_path"].is_string(), "root_path: string, got {v}");
+    assert!(
+        v["remote_url"].is_string() || v["remote_url"].is_null(),
+        "remote_url: string|null, got {v}"
+    );
+    assert!(
+        v["default_branch"].is_string() || v["default_branch"].is_null(),
+        "default_branch: string|null, got {v}"
+    );
+    assert!(v["created_at"].is_string(), "created_at: string, got {v}");
+    assert!(v["updated_at"].is_string(), "updated_at: string, got {v}");
+}
+
+/// Snapshot of the generic mutation record (docs/cli-json.md §"Mutation record").
+fn assert_mutation_shape(v: &Value, action: &str, id: &Value) {
+    let obj = v
+        .as_object()
+        .unwrap_or_else(|| panic!("mutation record must be a JSON object: {v}"));
+    let mut keys: Vec<&str> = obj.keys().map(|k| k.as_str()).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        ["action", "id", "ok"],
+        "mutation key set must stay stable: {v}"
+    );
+    assert_eq!(v["ok"], true, "ok is always true on success: {v}");
+    assert_eq!(v["action"], action, "action: {v}");
+    assert_eq!(&v["id"], id, "id: {v}");
+}
+
+fn assert_array_shape<'a>(v: &'a Value, mut f: impl FnMut(&'a Value)) {
+    let items = v
+        .as_array()
+        .unwrap_or_else(|| panic!("expected a JSON array: {v}"));
+    for item in items {
+        f(item);
+    }
+}
+
+// ---------------------------------------------------------------- add
+
+#[test]
+fn add_json_shape_on_empty_registry() {
+    let home = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path().join("sandx");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let v = run_json(
+        home.path(),
+        &["add", dir.to_str().unwrap(), "--format", "json"],
+    );
+    assert_project_shape(&v);
+    assert_eq!(v["name"], "sandx");
+    assert_eq!(v["favorite"], false);
+    assert!(
+        v["last_opened_at"].is_null(),
+        "fresh project never opened: {v}"
+    );
+
+    // Duplicate add is idempotent: same id, still one record.
+    let again = run_json(
+        home.path(),
+        &["add", dir.to_str().unwrap(), "--format", "json"],
+    );
+    assert_eq!(
+        again["id"], v["id"],
+        "duplicate add returns existing record"
+    );
+}
+
+// ---------------------------------------------------------------- rename
+
+#[test]
+fn rename_json_shape() {
+    let (home, _dir, project) = fixture("old-name");
+    let v = run_json(
+        home.path(),
+        &["rename", "old-name", "new-name", "--format", "json"],
+    );
+    assert_project_shape(&v);
+    assert_eq!(v["name"], "new-name");
+    assert_eq!(v["id"], project["id"], "rename keeps id stable");
+}
+
+// ---------------------------------------------------------------- remove
+
+#[test]
+fn remove_json_shape() {
+    let (home, _dir, project) = fixture("temp");
+    let id = project["id"].as_str().unwrap().to_string();
+
+    let v = run_json(home.path(), &["remove", &id, "--format", "json"]);
+    assert_mutation_shape(&v, "remove", &Value::String(id));
+
+    // Registry is empty again and still valid JSON.
+    let list = run_json(home.path(), &["list", "--format", "json"]);
+    assert_eq!(list, Value::Array(vec![]));
+}
+
+// ---------------------------------------------------------------- open
+
+#[test]
+fn open_json_shape_marks_opened() {
+    let (home, dir, _project) = fixture("openable");
+
+    let v = run_json(home.path(), &["open", "openable", "--format", "json"]);
+    assert_project_shape(&v);
+    assert!(
+        v["last_opened_at"].is_string(),
+        "open must mark the project opened: {v}"
+    );
+    // root_path is the machine-usable project path (table mode prints it bare).
+    assert_eq!(
+        v["root_path"],
+        dir.canonicalize().unwrap().display().to_string()
+    );
+}
+
+#[test]
+fn open_json_does_not_invoke_rex_by_default() {
+    // spec §10: plain `open` only prints the path and marks opened — it must
+    // never touch Rex. A `rex` binary on PATH that fails loudly if invoked.
+    let (home, _dir, _project) = fixture("no-rex");
+    let scratch = tempfile::tempdir().unwrap();
+    let rex = scratch.path().join("rex");
+    std::fs::write(&rex, "#!/bin/sh\necho 'REX WAS INVOKED' >&2\nexit 1\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&rex, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let out = run(home.path(), &["open", "no-rex", "--format", "json"]);
+    assert!(out.success, "open --format json exits 0: {}", out.stderr);
+    let v = parse(&out);
+    assert_project_shape(&v);
+    assert!(
+        !out.stderr.contains("REX WAS INVOKED"),
+        "open must not invoke rex: {:?}",
+        out.stderr
+    );
+}
+
+// ---------------------------------------------------------------- favorite
+
+#[test]
+fn favorite_json_shape_toggles() {
+    let (home, _dir, project) = fixture("favme");
+
+    let v = run_json(home.path(), &["favorite", "favme", "--format", "json"]);
+    assert_project_shape(&v);
+    assert_eq!(v["id"], project["id"]);
+    assert_eq!(
+        v["favorite"], true,
+        "first favorite call sets favorite: {v}"
+    );
+
+    let v = run_json(home.path(), &["favorite", "favme", "--format", "json"]);
+    assert_eq!(
+        v["favorite"], false,
+        "second favorite call toggles off: {v}"
+    );
+}
+
+// ---------------------------------------------------------------- refresh
+
+#[test]
+fn refresh_json_shape_on_empty_registry() {
+    let home = tempfile::tempdir().unwrap();
+    let v = run_json(home.path(), &["refresh", "--format", "json"]);
+    assert_refresh_shape(&v, 0);
+}
+
+#[test]
+fn refresh_json_shape_with_project() {
+    let (home, _dir, _project) = fixture("stale");
+    let v = run_json(home.path(), &["refresh", "--format", "json"]);
+    assert_refresh_shape(&v, 0);
+    // A project whose directory vanishes becomes unavailable but survives.
+    let _ = std::fs::remove_dir_all(home.path().join("projects").join("stale"));
+    let v = run_json(home.path(), &["refresh", "--format", "json"]);
+    assert_refresh_shape(&v, 1);
+}
+
+/// `refresh` carries the mutation fields plus the unavailable count the Lua
+/// adapter surfaces in its confirm line.
+fn assert_refresh_shape(v: &Value, unavailable: u64) {
+    assert!(v["ok"] == true, "ok: {v}");
+    assert_eq!(v["action"], "refresh", "action: {v}");
+    assert!(v["id"].is_null(), "id: null, got {v}");
+    assert!(
+        v["unavailable"].is_u64(),
+        "unavailable: number, got {v}"
+    );
+    assert_eq!(v["unavailable"], unavailable, "unavailable count: {v}");
+}
+
+// ---------------------------------------------------------------- list / search / info / discover
+
+#[test]
+fn list_json_shape_empty_and_populated() {
+    let home = tempfile::tempdir().unwrap();
+    let empty = run_json(home.path(), &["list", "--format", "json"]);
+    assert_eq!(empty, Value::Array(vec![]));
+
+    let (home, _dir, _project) = fixture("sandx");
+    let v = run_json(home.path(), &["list", "--format", "json"]);
+    assert_listed_project_shape(&v);
+    assert_eq!(v.as_array().unwrap().len(), 1);
+}
+
+/// `list` rows carry the `open` session-label snapshot (spec §6.2/§6.1):
+/// null until bookkeeping writes one, populated after `open --rex`.
+#[test]
+fn list_json_open_field_reflects_bookkeeping() {
+    let (home, dir, project) = fixture("sandx");
+
+    // Before: not open.
+    let v = run_json(home.path(), &["list", "--format", "json"]);
+    let row = &v[0];
+    assert!(
+        row.get("open").is_some(),
+        "list row must carry an explicit open key (null), got {row}"
+    );
+    assert!(row["open"].is_null(), "open: null when not open, got {row}");
+
+    // open --rex against a fake rex binary that prints a window_id.
+    let fake_rex = home.path().join("fake-rex");
+    std::fs::write(
+        &fake_rex,
+        "#!/bin/sh\necho '{\"window_id\":\"window:fake-1\"}'\n",
+    )
+    .unwrap();
+    make_executable(&fake_rex);
+    let name = project["name"].as_str().unwrap().to_string();
+    let out = bin()
+        .env("HOME", home.path())
+        .env_remove("XDG_DATA_HOME")
+        .env("REX_EXPLORER_REX_BIN", &fake_rex)
+        .args(["open", &name, "--rex", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "open --rex failed");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("\"id\""),
+        "open --rex json prints the project record"
+    );
+
+    // After: open carries the session-label snapshot (project name).
+    let v = run_json(home.path(), &["list", "--format", "json"]);
+    let row = &v[0];
+    assert!(
+        row["open"]["session_label"].is_string(),
+        "open.session_label: string after open --rex, got {row}"
+    );
+    assert_eq!(row["open"]["session_label"], name);
+    let _ = dir;
+}
+
+#[cfg(unix)]
+fn make_executable(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(not(unix))]
+fn make_executable(_path: &std::path::Path) {}
+
+/// Snapshot of a `list --format json` row: project fields + `open`.
+fn assert_listed_project_shape(v: &Value) {
+    assert_array_shape(v, |row| {
+        assert!(
+            row.get("open").is_some(),
+            "list row must carry an explicit open key, got {row}"
+        );
+        assert!(
+            row["open"].is_null() || row["open"]["session_label"].is_string(),
+            "open: null | {{session_label: string}}, got {row}"
+        );
+        let mut obj = row.clone();
+        obj.as_object_mut().unwrap().remove("open");
+        assert_project_shape(&obj);
+    });
+}
+
+// ---------------------------------------------------------------- list --facts
+
+/// Snapshot of a `list --facts --format json` row: project fields + `open`
+/// + `facts` + `repositories` (V3 spec §6.2).
+fn assert_facts_row_shape(row: &Value) {
+    let mut sorted_keys: Vec<&str> = row
+        .as_object()
+        .unwrap_or_else(|| panic!("listing row must be an object: {row}"))
+        .keys()
+        .map(String::as_str)
+        .collect();
+    sorted_keys.sort_unstable();
+    assert_eq!(
+        sorted_keys,
+        [
+            "available",
+            "created_at",
+            "description",
+            "facts",
+            "favorite",
+            "id",
+            "last_opened_at",
+            "metadata",
+            "name",
+            "open",
+            "repositories",
+            "root_path",
+            "updated_at",
+        ],
+        "--facts row key set must stay stable: {row}"
+    );
+    assert!(row["facts"]["subtitle_parts"].is_array(), "{row}");
+    assert!(row["facts"]["detail_parts"].is_array(), "{row}");
+    for part in row["facts"]["subtitle_parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(row["facts"]["detail_parts"].as_array().unwrap())
+    {
+        assert!(part.is_string(), "fact parts are strings: {row}");
+    }
+    assert!(row["repositories"].is_array(), "{row}");
+    for repository in row["repositories"].as_array().unwrap() {
+        let mut keys: Vec<&str> = repository
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            ["ahead", "behind", "branch", "dirty", "name"],
+            "repository fact key set: {repository}"
+        );
+        assert!(repository["name"].is_string(), "{repository}");
+        for field in ["branch", "dirty", "ahead", "behind"] {
+            assert!(
+                repository[field].is_null() || repository[field].is_string() || repository[field].is_u64(),
+                "{field}: null | string | number, got {repository}"
+            );
+        }
+    }
+}
+
+/// `list --format json` without `--facts` must stay byte-identical: no `facts`
+/// and no `repositories` key may appear on any row.
+#[test]
+fn list_json_without_facts_is_unchanged() {
+    let (home, _dir, _project) = fixture("plain");
+    let listed = run(home.path(), &["list", "--format", "json"]);
+    let v = parse(&listed);
+    assert_listed_project_shape(&v);
+    for row in v.as_array().unwrap() {
+        assert!(row.get("facts").is_none(), "facts key must be absent: {row}");
+        assert!(
+            row.get("repositories").is_none(),
+            "repositories key must be absent: {row}"
+        );
+        let mut keys: Vec<&str> = row.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "available",
+                "created_at",
+                "description",
+                "favorite",
+                "id",
+                "last_opened_at",
+                "metadata",
+                "name",
+                "open",
+                "root_path",
+                "updated_at",
+            ],
+            "non-facts row key set must not grow: {row}"
+        );
+    }
+}
+
+/// With no plugins installed, `--facts` still emits the fixed key set with
+/// empty parts — the Lua side never has to branch on key presence.
+#[test]
+fn list_facts_without_plugins_emits_empty_parts() {
+    let (home, _dir, _project) = fixture("no-plugins");
+    let v = run_json(
+        home.path(),
+        &["list", "--format", "json", "--facts"],
+    );
+    assert_eq!(v.as_array().unwrap().len(), 1);
+    assert_facts_row_shape(&v[0]);
+    assert_eq!(v[0]["facts"]["subtitle_parts"], Value::Array(vec![]));
+    assert_eq!(v[0]["facts"]["detail_parts"], Value::Array(vec![]));
+    assert_eq!(v[0]["repositories"], Value::Array(vec![]));
+}
+
+/// `facts` merge ordering + `repositories` presence are locked at the JSON
+/// boundary using the pure merge helper (the plugin host path is covered by
+/// `crates/plugin-runtime/tests/facts_sections.rs`).
+#[test]
+fn facts_merge_order_is_priority_then_id() {
+    use rex_explorer_plugin_api::FactContribution;
+
+    let fact = |id: &str, priority: i64, subtitle: &[&str], detail: &[&str]| FactContribution {
+        id: id.to_string(),
+        subtitle_parts: subtitle.iter().map(|s| s.to_string()).collect(),
+        detail_parts: detail.iter().map(|s| s.to_string()).collect(),
+        priority,
+    };
+    let merged = rex_explorer_cli::commands::merge_facts(&[
+        fact("z.late", 30, &["z1", "z2"], &["dz"]),
+        fact("a.first", 10, &["a1"], &[]),
+        fact("m.tie", 10, &["m1"], &["dm"]),
+    ]);
+    assert_eq!(merged.subtitle_parts, ["a1", "m1", "z1", "z2"]);
+    assert_eq!(merged.detail_parts, ["dm", "dz"]);
+
+    // Empty input merges to empty parts, never null.
+    let empty = rex_explorer_cli::commands::merge_facts(&[]);
+    assert!(empty.subtitle_parts.is_empty() && empty.detail_parts.is_empty());
+}
+
+/// A repository registered on a project shows up in `repositories`; the
+/// registry-only source leaves the git fields null.
+#[test]
+fn list_facts_repositories_comes_from_registry() {
+    let (home, _dir, _project) = fixture("host");
+    let scratch = tempfile::tempdir().unwrap();
+    let repo_dir = scratch.path().join("control-api");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    run_json(
+        home.path(),
+        &[
+            "repo",
+            "add",
+            "host",
+            repo_dir.to_str().unwrap(),
+            "--format",
+            "json",
+        ],
+    );
+
+    let v = run_json(
+        home.path(),
+        &["list", "--format", "json", "--facts"],
+    );
+    let row = &v[0];
+    assert_facts_row_shape(row);
+    let repositories = row["repositories"].as_array().unwrap();
+    assert_eq!(repositories.len(), 1);
+    assert_eq!(repositories[0]["name"], "control-api");
+    assert!(repositories[0]["branch"].is_null(), "{repositories:?}");
+}
+
+/// The structured git fact fills `repositories` entries (matched by name) and
+/// never leaks into the merged row fragments.
+#[test]
+fn merge_repositories_fills_and_appends_from_git_fact() {
+    use rex_explorer_cli::output::RepositoryFact;
+    use rex_explorer_plugin_api::FactContribution;
+
+    let registry = vec![
+        RepositoryFact::new("control-api".into(), None, None, None, None),
+        RepositoryFact::new("unprobed".into(), None, None, None, None),
+    ];
+    let record = |name: &str, branch: &str, dirty: u64, ahead: Option<u64>| {
+        serde_json::json!({
+            "name": name,
+            "branch": branch,
+            "dirty": dirty,
+            "ahead": ahead,
+            "behind": null
+        })
+        .to_string()
+    };
+    let fact = FactContribution {
+        id: rex_explorer_cli::commands::REPOSITORIES_FACT_ID.to_string(),
+        subtitle_parts: Vec::new(),
+        detail_parts: vec![
+            record("control-api", "main", 2, Some(1)),
+            record("extra", "dev", 0, None),
+        ],
+        priority: 21,
+    };
+
+    let merged = rex_explorer_cli::commands::merge_repositories(registry, std::slice::from_ref(&fact));
+    assert_eq!(merged.len(), 3, "{merged:?}");
+    assert_eq!(merged[0].name, "control-api");
+    assert_eq!(merged[0].branch.as_deref(), Some("main"));
+    assert_eq!(merged[0].dirty, Some(2));
+    assert_eq!(merged[0].ahead, Some(1));
+    assert_eq!(merged[1].name, "unprobed");
+    assert!(merged[1].branch.is_none());
+    assert_eq!(merged[2].name, "extra");
+
+    // The structured fact contributes no display fragments.
+    let row = rex_explorer_cli::commands::merge_facts(&[fact]);
+    assert!(row.subtitle_parts.is_empty());
+    assert!(row.detail_parts.is_empty());
+
+    // Malformed details are ignored, and no facts means the registry copy.
+    let broken = FactContribution {
+        id: rex_explorer_cli::commands::REPOSITORIES_FACT_ID.to_string(),
+        subtitle_parts: Vec::new(),
+        detail_parts: vec!["not json".into(), r#"{"no_name":true}"#.into()],
+        priority: 21,
+    };
+    let untouched = rex_explorer_cli::commands::merge_repositories(
+        vec![RepositoryFact::new("one".into(), None, None, None, None)],
+        &[broken],
+    );
+    assert_eq!(untouched.len(), 1);
+    assert!(untouched[0].branch.is_none());
+}
+
+#[test]
+fn search_json_shape_empty_and_populated() {
+    let home = tempfile::tempdir().unwrap();
+    let empty = run_json(home.path(), &["search", "nope", "--format", "json"]);
+    assert_eq!(empty, Value::Array(vec![]));
+
+    let (home, _dir, _project) = fixture("alpha-app");
+    let v = run_json(home.path(), &["search", "alpha", "--format", "json"]);
+    assert_array_shape(&v, assert_project_shape);
+}
+
+#[test]
+fn info_json_shape() {
+    let (home, _dir, _project) = fixture("byid");
+    let v = run_json(home.path(), &["info", "byid", "--format", "json"]);
+    assert_project_shape(&v);
+}
+
+#[test]
+fn discover_json_shape_on_empty_registry() {
+    let home = tempfile::tempdir().unwrap();
+    // Fresh home has no discovery roots configured: exit 0, empty array.
+    let v = run_json(home.path(), &["discover", "--format", "json"]);
+    assert_eq!(v, Value::Array(vec![]), "empty discovery roots -> []");
+}
+
+// ---------------------------------------------------------------- repo
+
+#[test]
+fn repo_add_and_list_json_shape() {
+    let (home, _dir, _project) = fixture("host");
+    let scratch = tempfile::tempdir().unwrap();
+    let repo_dir = scratch.path().join("control-api");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    let v = run_json(
+        home.path(),
+        &[
+            "repo",
+            "add",
+            "host",
+            repo_dir.to_str().unwrap(),
+            "--format",
+            "json",
+        ],
+    );
+    assert_repository_shape(&v);
+    assert_eq!(
+        v["root_path"],
+        repo_dir.canonicalize().unwrap().display().to_string()
+    );
+    assert!(v["remote_url"].is_null());
+    assert!(v["default_branch"].is_null());
+
+    let listed = run_json(home.path(), &["repo", "list", "host", "--format", "json"]);
+    assert_array_shape(&listed, assert_repository_shape);
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+
+    // repo list on a project without repositories: empty array, exit 0.
+    let (home2, _d, _p) = fixture("no-repos");
+    let empty = run_json(
+        home2.path(),
+        &["repo", "list", "no-repos", "--format", "json"],
+    );
+    assert_eq!(empty, Value::Array(vec![]));
+}
+
+#[test]
+fn repo_remove_json_shape() {
+    let (home, _dir, _project) = fixture("host");
+    let scratch = tempfile::tempdir().unwrap();
+    let repo_dir = scratch.path().join("legacy");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let added = run_json(
+        home.path(),
+        &[
+            "repo",
+            "add",
+            "host",
+            repo_dir.to_str().unwrap(),
+            "--format",
+            "json",
+        ],
+    );
+    let repo_id = added["id"].as_str().unwrap().to_string();
+
+    let v = run_json(
+        home.path(),
+        &["repo", "remove", "host", &repo_id, "--format", "json"],
+    );
+    assert_mutation_shape(&v, "repo-remove", &Value::String(repo_id));
+
+    let listed = run_json(home.path(), &["repo", "list", "host", "--format", "json"]);
+    assert_eq!(listed, Value::Array(vec![]));
+}
+
+// ---------------------------------------------------------------- plugin
+
+#[test]
+fn plugin_list_enable_disable_json_shape() {
+    let home = tempfile::tempdir().unwrap();
+    // Empty registry (no plugins dir): still exit 0, empty array.
+    let empty = run_json(home.path(), &["plugin", "list", "--format", "json"]);
+    assert_eq!(empty, Value::Array(vec![]));
+
+    // Fixture plugin.
+    let plugins = data_root(home.path()).join("plugins").join("docker");
+    std::fs::create_dir_all(&plugins).unwrap();
+    std::fs::write(
+        plugins.join("plugin.toml"),
+        r#"
+[plugin]
+id = "docker"
+name = "Docker Integration"
+version = "0.1.0"
+api_version = "1"
+
+[entrypoint]
+command = "rex-explorer-plugin-docker"
+"#,
+    )
+    .unwrap();
+
+    let listed = run_json(home.path(), &["plugin", "list", "--format", "json"]);
+    let entries = listed.as_array().expect("plugin list is an array");
+    assert_eq!(entries.len(), 1);
+    let entry = &entries[0];
+    let mut keys: Vec<&str> = entry
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(|k| k.as_str())
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "api_version",
+            "enabled",
+            "error",
+            "id",
+            "manifest_path",
+            "name",
+            "status",
+            "version",
+        ],
+        "plugin list entry key set must stay stable: {entry}"
+    );
+    assert!(entry["id"].is_string());
+    assert!(entry["manifest_path"].is_string());
+    assert!(entry["status"].is_string());
+    assert!(entry["enabled"].is_boolean());
+
+    let disabled = run_json(
+        home.path(),
+        &["plugin", "disable", "docker", "--format", "json"],
+    );
+    let mut keys: Vec<&str> = disabled
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(|k| k.as_str())
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["enabled", "id"], "plugin disable shape: {disabled}");
+    assert_eq!(disabled["id"], "docker");
+    assert_eq!(disabled["enabled"], false);
+
+    let enabled = run_json(
+        home.path(),
+        &["plugin", "enable", "docker", "--format", "json"],
+    );
+    assert_eq!(enabled["id"], "docker");
+    assert_eq!(enabled["enabled"], true);
+
+    // plugin list created the database as a side effect (same as plugin_cli tests).
+    assert!(db_path(home.path()).is_file());
+}
+
+/// `plugin actions` (V3 §8.1): the shape the Lua adapter registers into the
+/// palette. No plugins installed is the common case and must be `[]`.
+#[test]
+fn plugin_actions_json_shape() {
+    let home = tempfile::tempdir().unwrap();
+    let empty = run_json(home.path(), &["plugin", "actions", "--format", "json"]);
+    assert_eq!(empty, Value::Array(vec![]));
+
+    // A manifest that declares actions but whose plugin binary is missing
+    // contributes nothing: the command still exits 0.
+    let plugins = data_root(home.path()).join("plugins").join("docker");
+    std::fs::create_dir_all(&plugins).unwrap();
+    std::fs::write(
+        plugins.join("plugin.toml"),
+        r#"
+[plugin]
+id = "docker"
+name = "Docker Integration"
+version = "0.1.0"
+api_version = "1"
+
+[entrypoint]
+command = "rex-explorer-plugin-docker-does-not-exist"
+
+[plugin.contributions]
+actions = ["docker.action.ps"]
+
+[capabilities]
+ui_contributions = true
+"#,
+    )
+    .unwrap();
+
+    let listed = run_json(home.path(), &["plugin", "actions", "--format", "json"]);
+    assert_eq!(
+        listed,
+        Value::Array(vec![]),
+        "an unreachable plugin contributes no actions"
+    );
+}
+
+// ---------------------------------------------------------------- exit codes
+
+#[test]
+fn unknown_ids_exit_nonzero_with_readable_stderr() {
+    let home = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path().join("ghost-target");
+    std::fs::create_dir_all(&dir).unwrap();
+    let random_uuid = uuid::Uuid::new_v4().to_string();
+
+    let cases: &[&[&str]] = &[
+        &["rename", "ghost", "x", "--format", "json"],
+        &["remove", &random_uuid, "--format", "json"],
+        &["open", "ghost", "--format", "json"],
+        &["favorite", "ghost", "--format", "json"],
+        &["info", "ghost", "--format", "json"],
+        &[
+            "repo",
+            "add",
+            "ghost",
+            dir.to_str().unwrap(),
+            "--format",
+            "json",
+        ],
+        &["repo", "remove", "ghost", &random_uuid, "--format", "json"],
+        &["repo", "list", "ghost", "--format", "json"],
+    ];
+    for args in cases {
+        let out = run(home.path(), args);
+        assert!(
+            !out.success,
+            "`{}` must exit nonzero for unknown id: stdout {:?} stderr {:?}",
+            args.join(" "),
+            out.stdout,
+            out.stderr
+        );
+        assert_eq!(out.code, Some(1), "exit code 1: {}", args.join(" "));
+        assert!(
+            !out.stderr.trim().is_empty(),
+            "`{}` must print a readable error to stderr",
+            args.join(" ")
+        );
+        assert!(
+            out.stdout.trim().is_empty(),
+            "`{}` must not print partial JSON on stdout: {:?}",
+            args.join(" "),
+            out.stdout
+        );
+    }
+
+    // Invalid (malformed) id: readable error too, not a panic.
+    let out = run(home.path(), &["remove", "not-a-uuid", "--format", "json"]);
+    assert!(!out.success);
+    assert!(
+        out.stderr.contains("invalid project id"),
+        "stderr: {}",
+        out.stderr
+    );
+
+    // Malformed repository id on a real project: the project resolves, the
+    // repo id must not. (On an unknown project the resolve error comes first.)
+    let proj = scratch.path().join("host");
+    std::fs::create_dir_all(&proj).unwrap();
+    run(home.path(), &["add", proj.to_str().unwrap()]);
+    let out = run(
+        home.path(),
+        &["repo", "remove", "host", "not-a-uuid", "--format", "json"],
+    );
+    assert!(!out.success);
+    assert!(
+        out.stderr.contains("invalid repository id"),
+        "stderr: {}",
+        out.stderr
+    );
+}
+
+#[test]
+fn add_missing_path_exits_nonzero_with_readable_stderr() {
+    let home = tempfile::tempdir().unwrap();
+    let out = run(
+        home.path(),
+        &["add", "/definitely/not/a/dir", "--format", "json"],
+    );
+    assert!(!out.success);
+    assert!(
+        !out.stderr.trim().is_empty(),
+        "readable stderr: {}",
+        out.stderr
+    );
+    assert!(
+        out.stdout.trim().is_empty(),
+        "no partial JSON: {:?}",
+        out.stdout
+    );
+}

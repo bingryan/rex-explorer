@@ -1,0 +1,1832 @@
+use super::*;
+
+use crate::render::sanitize_terminal_text;
+
+/// Wrap `text` in an SGR code when colors are active. Control characters are
+/// stripped from `text` first: every painted label, including menu rows, is
+/// an output boundary.
+pub(crate) fn paint(active: bool, code: &str, text: &str) -> String {
+    let text = sanitize_terminal_text(text);
+    if active {
+        format!("\x1b[{code}m{text}\x1b[0m")
+    } else {
+        text
+    }
+}
+
+/// Wrap `text` in a 24-bit foreground SGR when colors are active. The tree's
+/// file icons carry frex's exact RGB, which the 16/256 palette cannot name.
+pub(crate) fn paint_rgb(active: bool, (r, g, b): (u8, u8, u8), text: &str) -> String {
+    let text = sanitize_terminal_text(text);
+    if active {
+        format!("\x1b[38;2;{r};{g};{b}m{text}\x1b[0m")
+    } else {
+        text
+    }
+}
+
+/// What a clickable panel row does. Rows the renderer does not list here are
+/// inert: a click that lands on one is a no-op, never a guess.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PanelTarget {
+    /// Toggle a session's tab list open or closed.
+    Fold { session_id: String },
+    /// Toggle an agent's helper tree open or closed.
+    FoldAgent { block_id: String },
+    /// Select a session through the Rex app (its own `session.select`).
+    SelectSession { session_id: String },
+    /// Bring this session (and its tab) to the front through the Rex app.
+    Switch {
+        session_id: String,
+        window_id: String,
+    },
+    /// Switch to an agent's session/window and focus its block.
+    FocusBlock {
+        session_id: String,
+        window_id: String,
+        block_id: String,
+    },
+    /// Resume a local Claude Code/Codex transcript in a new Rex tab.
+    OpenHistory {
+        agent: String,
+        id: String,
+        cwd: Option<String>,
+    },
+    /// Expand or collapse one project's repository rows.
+    ToggleProject { name: String },
+    /// Select a project and open or switch to its Rex session.
+    SelectProject { name: String },
+    /// Select the parent project and open or reuse the repository's tab in
+    /// that project's Rex session.
+    OpenRepo { project: String, repo: String },
+    /// One of the toolbar's icons. The action runs outside the panel, so the
+    /// click only names it (`ToolbarAction`); this process stays inert.
+    Toolbar { action: ToolbarAction },
+    /// A row of the file tree: a directory folds open/closed, a file is read
+    /// into the content area.
+    File { rel: String, is_dir: bool },
+    /// The `◂ back` row of a shown file: back to the tree.
+    FileBack,
+    /// One selectable row of an open project context menu / confirmation
+    /// dialog. The index is the item's position in that menu.
+    MenuItem { index: usize },
+}
+
+/// What a toolbar icon asks for. Kept separate from `PanelTarget` so the
+/// refresh loop can dispatch it without matching on the target variants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolbarAction {
+    /// Show the panel's terminal view (sessions, projects, status).
+    ViewTerminal,
+    /// Show the file tree of the selected project, with a clicked file's
+    /// content in place of the list.
+    ViewFiles,
+    /// Create a new session with the configured layout (`explorer_session_new`).
+    NewSession,
+    /// Hide/show the panel the way `explorer_panel` does — the process
+    /// detaches itself, so the pane stays alive to be shown again.
+    TogglePanel,
+    /// Re-read everything now instead of waiting for the next tick.
+    Refresh,
+}
+
+impl ToolbarAction {
+    /// The Rex action the click runs, when it is one. The view switches and
+    /// the refresh are the panel's own and have no action name.
+    pub fn rex_action(self) -> Option<&'static str> {
+        match self {
+            ToolbarAction::ViewTerminal | ToolbarAction::ViewFiles | ToolbarAction::Refresh => None,
+            ToolbarAction::NewSession => Some("explorer_session_new"),
+            ToolbarAction::TogglePanel => Some("explorer_panel"),
+        }
+    }
+}
+
+/// One row that accepts a click: the 0-based frame line, the columns it
+/// covers, and what it does.
+///
+/// The frame is home-anchored, so the screen row equals this index. A row
+/// whose `cols` is `None` accepts the whole line: folding and switching are
+/// row concepts, and a click anywhere on the row should mean the row. The
+/// toolbar is the exception — several targets share one line — so it always
+/// carries an explicit column span.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HitRow {
+    pub row: usize,
+    /// Inclusive start and exclusive end, in frame columns.
+    pub cols: Option<(usize, usize)>,
+    pub target: PanelTarget,
+}
+
+impl HitRow {
+    /// A target that accepts the whole row.
+    pub fn whole_row(row: usize, target: PanelTarget) -> Self {
+        Self {
+            row,
+            cols: None,
+            target,
+        }
+    }
+
+    /// A target on a span of one row, for rows that carry several.
+    pub fn span(row: usize, start: usize, end: usize, target: PanelTarget) -> Self {
+        Self {
+            row,
+            cols: Some((start, end)),
+            target,
+        }
+    }
+
+    /// Whether a click at `(row, col)` lands on this target. A whole-row
+    /// target wins over a span on the same row, since a span is only used
+    /// where nothing else on that row is clickable.
+    pub fn covers(&self, row: usize, col: usize) -> bool {
+        if self.row != row {
+            return false;
+        }
+        match self.cols {
+            None => true,
+            Some((start, end)) => col >= start && col < end,
+        }
+    }
+}
+
+/// A rendered panel frame plus the rows a click can act on and the maximum
+/// scroll offset of the workspace content viewport.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PanelFrame {
+    pub text: String,
+    pub hits: Vec<HitRow>,
+    /// Highest valid scroll offset for the workspace content region; 0 when
+    /// everything fits (or the view has no scrollable content).
+    pub max_scroll: usize,
+}
+
+/// The fold marker for a session row: `▾` open, `▸` closed, `·` when the
+/// session has no tabs to fold. Geometric shapes rather than `+`/`-` because
+/// they read as a disclosure control at a glance, the way the native sidebar's
+/// triangles do.
+pub(crate) fn fold_marker(session: &PanelSession, collapsed: bool) -> &'static str {
+    if session.tabs.is_empty() {
+        "·"
+    } else if collapsed {
+        "▸"
+    } else {
+        "▾"
+    }
+}
+
+/// A section label. Dimmed so the rows below it carry the weight — the native
+/// sidebar's group headers are quiet, not shouting.
+pub(crate) fn section_header(color: bool, text: &str) -> String {
+    paint(color, "2", text)
+}
+
+/// Compose a row whose left part is `left` and whose `meta` ends flush at
+/// column `width`. When the two would collide the meta is dropped rather
+/// than left to wrap: a wrapped line breaks the click mapping (see
+/// `docs/panel-mouse.md`).
+pub(crate) fn with_meta(color: bool, left: String, meta: &str, width: usize) -> String {
+    let meta = sanitize_terminal_text(meta);
+    if meta.is_empty() {
+        return left;
+    }
+    let left_len = crate::render::visible_len(&left);
+    let meta_len = crate::render::visible_len(&meta);
+    if left_len + 2 + meta_len > width {
+        return left;
+    }
+    let mut out = left;
+    out.push_str(&" ".repeat(width - left_len - meta_len));
+    out.push_str(&paint(color, "2", &meta));
+    out
+}
+
+/// Like `with_meta`, with the meta text's SGR code chosen by the caller
+/// (for example amber for a modified count).
+pub(crate) fn with_meta_code(
+    color: bool,
+    left: String,
+    meta: &str,
+    meta_code: &str,
+    width: usize,
+) -> String {
+    let meta = sanitize_terminal_text(meta);
+    if meta.is_empty() {
+        return left;
+    }
+    let left_len = crate::render::visible_len(&left);
+    let meta_len = crate::render::visible_len(&meta);
+    if left_len + 2 + meta_len > width {
+        return left;
+    }
+    let mut out = left;
+    out.push_str(&" ".repeat(width - left_len - meta_len));
+    out.push_str(&paint(color, meta_code, &meta));
+    out
+}
+
+/// Right-align already-painted meta segments while measuring the plain text.
+/// `meta_plain` is what decides whether the row fits; `meta_painted` carries
+/// the per-segment colours (possibly equal to `meta_plain` when colour is off).
+pub(crate) fn with_painted_meta(
+    color: bool,
+    left: String,
+    meta_plain: &str,
+    meta_painted: &str,
+    width: usize,
+) -> String {
+    let meta_plain = sanitize_terminal_text(meta_plain);
+    if meta_plain.is_empty() {
+        return left;
+    }
+    let left_len = crate::render::visible_len(&left);
+    let meta_len = crate::render::visible_len(&meta_plain);
+    if left_len + 2 + meta_len > width {
+        return left;
+    }
+    let mut out = left;
+    out.push_str(&" ".repeat(width - left_len - meta_len));
+    if color {
+        out.push_str(meta_painted);
+    } else {
+        out.push_str(&meta_plain);
+    }
+    out
+}
+
+/// The panel's toolbar: one icon per action, drawn on the first line.
+///
+/// These are Nerd Font glyphs — the visual language Rex's own sidebar uses
+/// and the one `frex` models — chosen over the geometric `▣ ▤ ◈ ↻` because a
+/// sidebar of pictograms reads as the app's own chrome rather than as
+/// punctuation in a text pane. All five are Font Awesome's solid set so
+/// their optical weight and shapes match each other (the earlier first
+/// icon came from Codicon and read lighter than the rest).
+///
+/// Each glyph was measured *in Rex's terminal* with
+/// `scripts/measure-glyph-width.py` (cursor position after printing the
+/// glyph; raw mode, CPR reply), because the click mapping is column-based: a
+/// glyph that occupied two cells would shift every icon after it and send a
+/// click to the wrong action. Every candidate — geometric shapes *and* the
+/// Private Use Area codepoints — measured 1. Rex draws Nerd Font symbols
+/// without a patched font, as `frex`'s `icons.py` also notes.
+///
+/// The row is `\u{f120}  \u{f07b}  \u{f067}  \u{f0c9}  \u{f021}` —
+/// terminal view, file tree, new session, toggle the panel, refresh — in
+/// `TOOLBAR` order. Layout copies the native sidebar's top buttons as far
+/// as terminal cells allow: a 3-column button (the 1-cell glyph with one
+/// padding column each side), a 1-column gap, 1-column leading margin, and
+/// a blank spacer row below (header height ≈ 2 cells). All five icons are
+/// neutral white like the sidebar's native window logos — bright (`1;97`) for
+/// the active view, dim (`2;97`) for the other view and the utility actions.
+/// When Kitty graphics is available (Rex), the same icons render from bundled
+/// white 2x1 PNGs so they match the native logo size; otherwise the 1-cell
+/// glyphs fall back at the same column positions. No filled box touches the
+/// selected glyph; the click target is the whole 3-column slot.
+pub const TOOLBAR: &[(&str, ToolbarAction)] = &[
+    // U+F120: terminal — the panel's own view, and the default.
+    ("\u{f120}", ToolbarAction::ViewTerminal),
+    // U+F07B: folder — the selected project's file tree.
+    ("\u{f07b}", ToolbarAction::ViewFiles),
+    // U+F067: plus — a new session with the configured layout.
+    ("\u{f067}", ToolbarAction::NewSession),
+    // U+F0C9: menu — the panel itself, shown or hidden.
+    ("\u{f0c9}", ToolbarAction::TogglePanel),
+    // U+F021: refresh — redraw now.
+    ("\u{f021}", ToolbarAction::Refresh),
+];
+
+/// Columns reserved for one toolbar button: the glyph's own cell plus one
+/// padding column on each side, so the 1-cell glyph sits in a ~24pt slot.
+/// Append the workspace overflow hint to the fixed toolbar row when the
+/// scrollable middle is taller than the viewport. The hint is display-only:
+/// toolbar hit spans cover only the icon slots, not these columns. It is
+/// omitted when the pane is too narrow to hold it beside the icons.
+pub(crate) fn with_scroll_hint(
+    color: bool,
+    toolbar: &str,
+    above: usize,
+    below: usize,
+    width: usize,
+) -> String {
+    if above == 0 && below == 0 {
+        return toolbar.to_string();
+    }
+    let mut parts = Vec::new();
+    if above > 0 {
+        parts.push(format!("↑{above}"));
+    }
+    if below > 0 {
+        parts.push(format!("↓{below}"));
+    }
+    let hint = parts.join(" ");
+    let used = crate::render::visible_len(toolbar);
+    let hint_len = crate::render::visible_len(&hint);
+    if used + 1 + hint_len > width {
+        return toolbar.to_string();
+    }
+    let pad = width - used - hint_len;
+    format!("{toolbar}{}{}", " ".repeat(pad), paint(color, "2", &hint))
+}
+
+pub(crate) const TOOLBAR_SLOT_COLS: usize = 3;
+/// Columns between button slots; with the slot this gives a 4-column
+/// (~32pt) center-to-center pitch, matching the native sidebar toolbar.
+pub(crate) const TOOLBAR_GAP_COLS: usize = 1;
+/// Quiet left margin before the first button.
+pub(crate) const TOOLBAR_LEADING_COLS: usize = 1;
+
+/// Terminal rows moved per wheel notch while scrolling the workspace content.
+pub(crate) const PANEL_SCROLL_STEP: usize = 3;
+
+/// Minimum time after a navigation click completes before another navigation
+/// click is allowed. Rapid double-clicks otherwise run `switch_session` (or
+/// resume a HISTORY transcript) several times for one intended gesture.
+pub(crate) const NAV_ACTION_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// Targets that leave the panel or switch the visible Rex session/window.
+/// Folds, menus, toolbar/view changes and file-tree clicks are local and stay
+/// immediate.
+pub(crate) fn is_debounced_navigation(target: Option<&PanelTarget>) -> bool {
+    matches!(
+        target,
+        Some(
+            PanelTarget::SelectSession { .. }
+                | PanelTarget::Switch { .. }
+                | PanelTarget::FocusBlock { .. }
+                | PanelTarget::OpenHistory { .. }
+                | PanelTarget::SelectProject { .. }
+                | PanelTarget::OpenRepo { .. }
+        )
+    )
+}
+
+/// Whether a navigation action arrived inside the debounce window after the
+/// previous one completed. Elapsed time is measured from completion, not
+/// start, so clicks queued while a slow `rex` command runs are still dropped.
+pub(crate) fn navigation_debounced(
+    last: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    last.is_some_and(|at| now.saturating_duration_since(at) < NAV_ACTION_DEBOUNCE)
+}
+
+/// Fallback logo for a window row in `SESSIONS`: the same terminal Nerd Font
+/// glyph as the toolbar's terminal view, used when the focused block's
+/// program has no specific mark (shells, the panel itself, unknown programs).
+pub(crate) const WINDOW_LOGO: &str = "\u{f120}";
+
+/// The toolbar action that stands for a view, for the selected marker.
+pub(crate) fn icon_for_view(view: PanelView) -> ToolbarAction {
+    match view {
+        PanelView::Terminal => ToolbarAction::ViewTerminal,
+        PanelView::Files => ToolbarAction::ViewFiles,
+    }
+}
+
+pub(crate) fn toolbar_row(
+    color: bool,
+    view: PanelView,
+    kitty_icons: bool,
+) -> (String, Vec<(usize, usize, ToolbarAction)>) {
+    let mut text = " ".repeat(TOOLBAR_LEADING_COLS);
+    let mut spans = Vec::new();
+    let selected = icon_for_view(view);
+    for (index, (glyph, action)) in TOOLBAR.iter().enumerate() {
+        if index > 0 {
+            text.push_str(&" ".repeat(TOOLBAR_GAP_COLS));
+        }
+        let start = crate::render::visible_len(&text);
+        let bright = *action == selected;
+        text.push(' ');
+        if kitty_icons {
+            // A 2-cell Kitty placeholder fills the glyph cell and its right
+            // padding, so the 3-column slot and every click span stay put.
+            text.push_str(&crate::kitty::toolbar_placeholder(index, bright));
+        } else {
+            // All icons use neutral white like the native window logos:
+            // bright for the active view, dim for everything else. Padding
+            // stays plain — no reversed/filled box around the icon, which
+            // read as a hover highlight.
+            let code = if bright { "1;97" } else { "2;97" };
+            text.push_str(&paint(color, code, glyph));
+            text.push(' ');
+        }
+        spans.push((start, start + TOOLBAR_SLOT_COLS, *action));
+    }
+    (text, spans)
+}
+
+/// The one-line shortcut hint kept at the bottom of Tab1. It shortens with
+/// the pane so it never wraps or crowds out the selected-project context.
+pub(crate) fn shortcut_hint_line(color: bool, width: usize) -> String {
+    const FULL: &str = "↑↓ Enter · 1-9 · n new · t/f · r · s help";
+    const MEDIUM: &str = "↑↓ Enter · s help";
+    const SHORT: &str = "s help";
+    let width = width.max(1);
+    let full_len = FULL.chars().count();
+    let medium_len = MEDIUM.chars().count();
+    let text = if width >= full_len {
+        FULL
+    } else if width >= medium_len {
+        MEDIUM
+    } else {
+        SHORT
+    };
+    paint(color, "2", &cut_to(text, width))
+}
+
+/// The full keyboard-help screen opened by `s`. It keeps the toolbar so the
+/// panel still reads as the same surface, and its footer keeps the close key
+/// visible even when the pane is short.
+pub fn render_help_frame(
+    color: bool,
+    rule_width: usize,
+    height: Option<usize>,
+    view: PanelView,
+) -> PanelFrame {
+    render_help_frame_with_logos(color, rule_width, height, view, false)
+}
+
+pub(crate) fn render_help_frame_with_logos(
+    color: bool,
+    rule_width: usize,
+    height: Option<usize>,
+    view: PanelView,
+    kitty_icons: bool,
+) -> PanelFrame {
+    let width = rule_width.max(1);
+    let mut lines: Vec<String> = Vec::new();
+    let mut hits: Vec<HitRow> = Vec::new();
+    let (toolbar, spans) = toolbar_row(color, view, kitty_icons);
+    lines.push(toolbar);
+    for (start, end, action) in spans {
+        hits.push(HitRow::span(0, start, end, PanelTarget::Toolbar { action }));
+    }
+    lines.push(String::new());
+    lines.push(paint(color, "1", &cut_to("KEYBOARD HELP", width)));
+    const ROWS: &[(&str, &str)] = &[
+        ("↑/↓, j/k", "select a row"),
+        ("Enter", "open the selected row"),
+        ("1-9", "open the nth visible row"),
+        ("PgUp/PgDn", "scroll the sessions area"),
+        ("n", "new session"),
+        ("t / f", "terminal / files view"),
+        ("r", "refresh now"),
+        ("Esc", "clear selection, else focus terminal"),
+        ("s", "close this help"),
+        ("Right-click", "project actions menu"),
+    ];
+    for (key, description) in ROWS {
+        let line = format!("  {key:<11} {description}");
+        lines.push(cut_to(&line, width));
+    }
+    lines.push(paint(
+        color,
+        "2",
+        &cut_to("  ← marks this panel's session", width),
+    ));
+    let footer = paint(color, "2", &cut_to("s or Esc closes help", width));
+    if let Some(pane_height) = height {
+        let pane_height = pane_height.max(1);
+        let body_limit = pane_height.saturating_sub(1);
+        lines.truncate(body_limit);
+        while lines.len() < body_limit {
+            lines.push(String::new());
+        }
+        lines.push(footer);
+    } else {
+        lines.push(String::new());
+        lines.push(footer);
+    }
+    PanelFrame {
+        text: lines.join("\n"),
+        hits,
+        max_scroll: 0,
+    }
+}
+
+/// Render the panel with click targets. `collapsed` names the sessions whose
+/// tabs are folded away; it is memory-only, owned by the panel process.
+pub fn render_panel_frame(
+    model: &PanelModel,
+    color: bool,
+    rule_width: usize,
+    collapsed: &HashSet<String>,
+) -> PanelFrame {
+    render_panel_frame_with(
+        model,
+        color,
+        rule_width,
+        None,
+        collapsed,
+        &HashMap::new(),
+        0,
+    )
+}
+
+/// Render the panel with an optional pane height, project expansion state
+/// and workspace scroll offset. Tab1 keeps the toolbar fixed at the top, the
+/// selected-project context at the bottom, and scrolls only the middle
+/// SESSIONS/PROJECTS content; Tab2 keeps its own full-area file view.
+pub fn render_panel_frame_with(
+    model: &PanelModel,
+    color: bool,
+    rule_width: usize,
+    height: Option<usize>,
+    collapsed: &HashSet<String>,
+    project_open: &HashMap<String, bool>,
+    scroll: usize,
+) -> PanelFrame {
+    render_panel_frame_with_logos(
+        model,
+        color,
+        rule_width,
+        height,
+        collapsed,
+        project_open,
+        scroll,
+        false,
+        &[],
+    )
+}
+
+/// Same as [`render_panel_frame_with`], with an explicit choice between Kitty
+/// image logos (true) and terminal-glyph fallback (false).
+#[allow(clippy::too_many_arguments)]
+pub fn render_panel_frame_with_logos(
+    model: &PanelModel,
+    color: bool,
+    rule_width: usize,
+    height: Option<usize>,
+    collapsed: &HashSet<String>,
+    project_open: &HashMap<String, bool>,
+    scroll: usize,
+    kitty_logos: bool,
+    history: &[crate::history::HistorySession],
+) -> PanelFrame {
+    render_panel_frame_with_logos_and_status(
+        model,
+        color,
+        rule_width,
+        height,
+        collapsed,
+        project_open,
+        scroll,
+        kitty_logos,
+        history,
+        None,
+    )
+}
+
+/// Same as [`render_panel_frame_with_logos`], with an optional transient
+/// status/error line shown in place of the shortcut footer.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_panel_frame_with_logos_and_status(
+    model: &PanelModel,
+    color: bool,
+    rule_width: usize,
+    height: Option<usize>,
+    collapsed: &HashSet<String>,
+    project_open: &HashMap<String, bool>,
+    scroll: usize,
+    kitty_logos: bool,
+    history: &[crate::history::HistorySession],
+    status: Option<&str>,
+) -> PanelFrame {
+    let rule_width = rule_width.max(1);
+    let mut lines: Vec<String> = Vec::new();
+    let mut hits: Vec<HitRow> = Vec::new();
+
+    // The toolbar is the first line, always: it is the panel's own chrome,
+    // not part of any section, so it stays put as sections come and go.
+    let (toolbar, spans) = toolbar_row(color, model.view, kitty_logos);
+    lines.push(toolbar);
+    // One blank row below gives the header native-toolbar breathing room
+    // (two terminal rows ≈ the sidebar's top button height).
+    lines.push(String::new());
+    for (start, end, action) in spans {
+        hits.push(HitRow::span(0, start, end, PanelTarget::Toolbar { action }));
+    }
+    // The file view replaces the content area: the toolbar stays (it is how
+    // the person gets back), and the sessions/projects/status sections do
+    // not render at all, so the tree gets the whole pane.
+    if model.view == PanelView::Files {
+        render_files(model, color, rule_width, &mut lines, &mut hits);
+        return PanelFrame {
+            text: lines.join("\n"),
+            hits,
+            max_scroll: 0,
+        };
+    }
+
+    let (content, content_hits) = workspace_content(
+        model,
+        color,
+        rule_width,
+        collapsed,
+        project_open,
+        kitty_logos,
+        history,
+    );
+    let footer = match status {
+        Some(message) if !message.trim().is_empty() => {
+            paint(color, "31", &cut_to(&format!(" ! {message}"), rule_width))
+        }
+        _ => shortcut_hint_line(color, rule_width),
+    };
+    let top_len = lines.len();
+
+    let Some(pane_height) = height else {
+        for line in content {
+            lines.push(line);
+        }
+        hits.extend(content_hits.into_iter().map(|mut hit| {
+            hit.row += top_len;
+            hit
+        }));
+        lines.push(footer);
+        return PanelFrame {
+            text: lines.join("\n"),
+            hits,
+            max_scroll: 0,
+        };
+    };
+
+    let footer_len = usize::from(pane_height > top_len);
+    let available = pane_height.saturating_sub(top_len + footer_len);
+    let max_scroll = content.len().saturating_sub(available);
+    let effective = scroll.min(max_scroll);
+    let end = (effective + available).min(content.len());
+    if max_scroll > 0 {
+        let above = effective;
+        let below = content.len().saturating_sub(end);
+        lines[0] = with_scroll_hint(color, &lines[0], above, below, rule_width);
+    }
+    if effective < end {
+        for line in &content[effective..end] {
+            lines.push(line.clone());
+        }
+    }
+    for mut hit in content_hits {
+        if hit.row >= effective && hit.row < end {
+            hit.row = top_len + (hit.row - effective);
+            hits.push(hit);
+        }
+    }
+    if footer_len > 0 {
+        let bottom_start = pane_height.saturating_sub(footer_len);
+        while lines.len() < bottom_start {
+            lines.push(String::new());
+        }
+        lines.push(footer);
+    }
+    PanelFrame {
+        text: lines.join("\n"),
+        hits,
+        max_scroll,
+    }
+}
+
+/// A left label with a right-aligned value, truncated rather than wrapped.
+pub(crate) fn aggregate_modified(repos: &[PanelRepo]) -> Option<u64> {
+    let mut any = false;
+    let mut sum = 0u64;
+    for repo in repos {
+        if let Some(n) = repo.dirty {
+            any = true;
+            sum += n;
+        }
+    }
+    any.then_some(sum)
+}
+
+/// The parent project's branch/status text for a repository row. Missing
+/// data is omitted rather than rendered as clean; only a missing directory
+/// or detached HEAD has a short explanatory label.
+pub(crate) fn repo_branch_text(repo: &PanelRepo) -> Option<(&str, &'static str)> {
+    if !repo.exists {
+        return Some(("(missing)", "2"));
+    }
+    match repo.branch.as_deref() {
+        Some(branch) => Some((branch, "36")),
+        None if repo.dirty.is_some() => Some(("(detached)", "2")),
+        None => None,
+    }
+}
+
+/// One agent row for the AGENTS list, flattened from a session's tabs or
+/// blocks. Windows with no block records fall back to the tab's focused-block
+/// fields so old snapshots and hand-built models keep showing their agents.
+#[derive(Debug, Clone)]
+pub(crate) struct AgentView {
+    pub(crate) session_id: String,
+    pub(crate) window_id: String,
+    pub(crate) block_id: Option<String>,
+    pub(crate) label: String,
+    pub(crate) title: Option<String>,
+    pub(crate) status: Option<String>,
+    pub(crate) logo: WindowLogo,
+    pub(crate) first_seen: Option<u64>,
+    pub(crate) parent_block_id: Option<String>,
+    pub(crate) active: bool,
+}
+
+pub(crate) fn collect_agents(sessions: &[PanelSession]) -> Vec<AgentView> {
+    let mut out = Vec::new();
+    for session in sessions {
+        for tab in &session.tabs {
+            if tab.blocks.is_empty() {
+                if tab.status.is_some() || tab.logo.label().is_some() {
+                    out.push(AgentView {
+                        session_id: session.session_id.clone(),
+                        window_id: tab.window_id.clone(),
+                        block_id: None,
+                        label: tab.label.clone(),
+                        title: tab.title.clone(),
+                        status: tab.status.clone(),
+                        logo: tab.logo,
+                        first_seen: tab.first_seen,
+                        parent_block_id: None,
+                        active: tab.active,
+                    });
+                }
+                continue;
+            }
+            for block in &tab.blocks {
+                if is_chrome_label(Some(&block.label)) {
+                    continue;
+                }
+                // Agent rule: agents are terminals that report a program
+                // state (or are recognised as a coding agent by their logo).
+                if block.status.is_none() && block.logo.label().is_none() {
+                    continue;
+                }
+                out.push(AgentView {
+                    session_id: session.session_id.clone(),
+                    window_id: tab.window_id.clone(),
+                    block_id: Some(block.block_id.clone()),
+                    label: tab.label.clone(),
+                    title: block.title.clone(),
+                    status: block.status.clone(),
+                    logo: block.logo,
+                    first_seen: block.first_seen.or(tab.first_seen),
+                    parent_block_id: block.parent_block_id.clone(),
+                    active: tab.active,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Logo prefix for a nested tab/agent row: Kitty placeholder when enabled,
+/// otherwise the text glyph padded to the same column width.
+pub(crate) fn logo_prefix(color: bool, logo: &WindowLogo, kitty_logos: bool) -> (String, usize) {
+    let text_logo = match logo.mark() {
+        Some(mark) => paint_rgb(color, mark.rgb, mark.glyph),
+        None => paint(color, "36", WINDOW_LOGO),
+    };
+    let kitty_logo = kitty_logos
+        .then(|| logo.kitty_id().map(crate::kitty::placeholder))
+        .flatten();
+    match kitty_logo {
+        Some(logo) => (format!("{logo} "), 3),
+        None => (format!("{text_logo}  "), 3),
+    }
+}
+
+/// The SPACES section: Rex sessions as containers with their windows nested.
+/// No urgency grouping or status badges here — agent state lives in AGENTS.
+pub(crate) fn render_spaces(
+    sessions: &[PanelSession],
+    color: bool,
+    width: usize,
+    collapsed: &HashSet<String>,
+    kitty_logos: bool,
+    lines: &mut Vec<String>,
+    hits: &mut Vec<HitRow>,
+) {
+    lines.push(with_meta(
+        color,
+        section_header(color, "SPACES"),
+        &sessions.len().to_string(),
+        width,
+    ));
+    if sessions.is_empty() {
+        lines.push(paint(color, "2", &cut_to("  No active sessions", width)));
+        let action_row = lines.len();
+        lines.push(paint(color, "36", &cut_to("  + New session", width)));
+        hits.push(HitRow::whole_row(
+            action_row,
+            PanelTarget::Toolbar {
+                action: ToolbarAction::NewSession,
+            },
+        ));
+        lines.push(String::new());
+        return;
+    }
+    for (session_index, session) in sessions.iter().enumerate() {
+        if session_index > 0 {
+            lines.push(String::new());
+        }
+        let folded = collapsed.contains(&session.session_id);
+        let marker = fold_marker(session, folded);
+        let row_index = lines.len();
+        let here = if session.current { "←" } else { "" };
+        let here_len = crate::render::visible_len(here);
+        let here_reserve = if !here.is_empty() && 4 + 8 + 2 + here_len <= width {
+            here_len + 2
+        } else {
+            0
+        };
+        let label = cut_to(&session.label, width.saturating_sub(4 + here_reserve));
+        let mut row = format!("  {} ", paint(color, "2", marker));
+        if session.current {
+            row.push_str(&paint(color, "1", &label));
+        } else {
+            row.push_str(&label);
+        }
+        let row = if here_reserve > 0 {
+            with_meta_code(color, row, here, "36", width)
+        } else {
+            row
+        };
+        lines.push(row);
+        if !session.tabs.is_empty() {
+            hits.push(HitRow::span(
+                row_index,
+                2,
+                4.min(width),
+                PanelTarget::Fold {
+                    session_id: session.session_id.clone(),
+                },
+            ));
+            if width > 0 {
+                hits.push(HitRow::span(
+                    row_index,
+                    0,
+                    2.min(width),
+                    PanelTarget::SelectSession {
+                        session_id: session.session_id.clone(),
+                    },
+                ));
+            }
+            if width > 4 {
+                hits.push(HitRow::span(
+                    row_index,
+                    4,
+                    width,
+                    PanelTarget::SelectSession {
+                        session_id: session.session_id.clone(),
+                    },
+                ));
+            }
+        } else {
+            hits.push(HitRow::whole_row(
+                row_index,
+                PanelTarget::SelectSession {
+                    session_id: session.session_id.clone(),
+                },
+            ));
+        }
+        if folded {
+            continue;
+        }
+        for tab in &session.tabs {
+            let (dot, code) = if tab.active {
+                ("●", "32")
+            } else {
+                ("○", "2")
+            };
+            let (logo, logo_width) = logo_prefix(color, &tab.logo, kitty_logos);
+            let prefix = format!("  {logo}");
+            let prefix_len = 2 + logo_width;
+            let marker_len = 2;
+            let title_text = space_tab_title(tab);
+            let label = cut_to(title_text, width.saturating_sub(prefix_len + marker_len));
+            let mut nested = prefix;
+            if tab.active {
+                nested.push_str(&paint(color, "1", &label));
+            } else {
+                nested.push_str(&label);
+            }
+            nested.push(' ');
+            nested.push_str(&paint(color, code, dot));
+            hits.push(HitRow::whole_row(
+                lines.len(),
+                PanelTarget::Switch {
+                    session_id: session.session_id.clone(),
+                    window_id: tab.window_id.clone(),
+                },
+            ));
+            lines.push(nested);
+        }
+    }
+    lines.push(String::new());
+}
+
+pub(crate) fn agent_rank(state: Option<&str>) -> u8 {
+    state.map(|raw| status_badge(raw).rank).unwrap_or(5)
+}
+
+/// Compute the most urgent raw state in a node's subtree (self included).
+/// `None` only when no node in the subtree reports a status.
+pub(crate) fn agent_rollups(agents: &[AgentView], children: &[Vec<usize>]) -> Vec<Option<String>> {
+    fn walk(
+        idx: usize,
+        agents: &[AgentView],
+        children: &[Vec<usize>],
+        seen: &mut HashSet<usize>,
+        out: &mut [Option<String>],
+    ) -> Option<String> {
+        if !seen.insert(idx) {
+            return None;
+        }
+        let mut best = agents[idx].status.clone();
+        let mut best_rank = agent_rank(best.as_deref());
+        for &child in &children[idx] {
+            let Some(candidate) = walk(child, agents, children, seen, out) else {
+                continue;
+            };
+            let rank = agent_rank(Some(candidate.as_str()));
+            if rank < best_rank {
+                best = Some(candidate);
+                best_rank = rank;
+            }
+        }
+        out[idx] = best.clone();
+        best
+    }
+    let mut out = vec![None; agents.len()];
+    for idx in 0..agents.len() {
+        let mut seen = HashSet::new();
+        walk(idx, agents, children, &mut seen, &mut out);
+    }
+    out
+}
+
+pub(crate) fn subtree_has_blocked(
+    idx: usize,
+    agents: &[AgentView],
+    children: &[Vec<usize>],
+    seen: &mut HashSet<usize>,
+) -> bool {
+    for &child in &children[idx] {
+        if !seen.insert(child) {
+            continue;
+        }
+        if agents[child]
+            .status
+            .as_deref()
+            .is_some_and(|state| status_badge(state).rank == 0)
+            || subtree_has_blocked(child, agents, children, seen)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) struct AgentRenderer<'a> {
+    pub(crate) agents: &'a [AgentView],
+    pub(crate) children: &'a [Vec<usize>],
+    pub(crate) rollups: &'a [Option<String>],
+    pub(crate) color: bool,
+    pub(crate) width: usize,
+    pub(crate) collapsed: &'a HashSet<String>,
+    pub(crate) kitty_logos: bool,
+    pub(crate) lines: &'a mut Vec<String>,
+    pub(crate) hits: &'a mut Vec<HitRow>,
+}
+
+impl<'a> AgentRenderer<'a> {
+    pub(crate) fn render_node(
+        &mut self,
+        idx: usize,
+        ancestors_last: &[bool],
+        connector: Option<bool>,
+        is_last_sibling: bool,
+    ) {
+        let agent = self.agents[idx].clone();
+        let kids = &self.children[idx];
+        let color = self.color;
+        let width = self.width;
+        let forced_open = !kids.is_empty()
+            && subtree_has_blocked(idx, self.agents, self.children, &mut HashSet::new());
+        let fold_key = format!(
+            "agent:{}",
+            agent.block_id.as_deref().unwrap_or(&agent.window_id)
+        );
+        let folded = !kids.is_empty() && !forced_open && self.collapsed.contains(&fold_key);
+
+        // Quiet rounded branches read as a tree instead of a stack of
+        // glyphs: the last child gets a curved elbow, middle children get a
+        // tee, and ancestor guides use a thin vertical bar. Guides stay dim
+        // so the agent title remains the brightest thing on the row.
+        let mut tree_plain = String::from("  ");
+        let mut tree_painted = String::from("  ");
+        for &last in ancestors_last {
+            let guide = if last { "  " } else { "│ " };
+            tree_plain.push_str(guide);
+            if last {
+                tree_painted.push_str(guide);
+            } else {
+                tree_painted.push_str(&paint(color, "2", guide));
+            }
+        }
+        if let Some(last) = connector {
+            let branch = if last { "╰─" } else { "├─" };
+            tree_plain.push_str(branch);
+            tree_painted.push_str(&paint(color, "2", branch));
+        }
+        let marker = if kids.is_empty() {
+            " "
+        } else if folded {
+            "▸"
+        } else {
+            "▾"
+        };
+        let marker_col = crate::render::visible_len(&tree_plain);
+        let prefix_plain_len = marker_col + 2 + 3;
+        let (logo, _logo_width) = logo_prefix(color, &agent.logo, self.kitty_logos);
+        let marker_painted = if marker == " " {
+            " ".to_string()
+        } else {
+            paint(color, "2", marker)
+        };
+        let prefix = format!("{tree_painted}{marker_painted} {logo}");
+
+        let title_text = agent
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .unwrap_or(&agent.label);
+        let title_lower = title_text.to_ascii_lowercase();
+        let agent_label = agent
+            .logo
+            .label()
+            .filter(|name| !title_lower.contains(&name.to_ascii_lowercase()));
+        let age = agent
+            .first_seen
+            .map(|seen| format_age(unix_now_secs().saturating_sub(seen)));
+        let rolled = self.rollups[idx].as_deref();
+        let badge = rolled.map(status_badge);
+        let badge_text = badge
+            .as_ref()
+            .map(|badge| format!("{} {}", badge.mark, badge.label));
+        let badge_code = badge.as_ref().map(|badge| badge.color).unwrap_or("2");
+        let hidden_children = if folded {
+            let mut seen = HashSet::new();
+            fn count_descendants(
+                idx: usize,
+                children: &[Vec<usize>],
+                seen: &mut HashSet<usize>,
+            ) -> usize {
+                let mut n = 0;
+                for &child in &children[idx] {
+                    if seen.insert(child) {
+                        n += 1 + count_descendants(child, children, seen);
+                    }
+                }
+                n
+            }
+            let count = count_descendants(idx, self.children, &mut seen);
+            Some(format!("+{count}"))
+        } else {
+            None
+        };
+
+        let make_parts = |keep_agent: bool, keep_age: bool| {
+            let mut parts: Vec<(String, &str)> = Vec::new();
+            if let Some(hidden) = &hidden_children {
+                parts.push((hidden.clone(), "2"));
+            }
+            if keep_agent && let Some(label) = agent_label {
+                parts.push((label.to_string(), "2"));
+            }
+            if keep_age && let Some(age) = &age {
+                parts.push((age.clone(), "2"));
+            }
+            if let Some(badge_text) = &badge_text {
+                parts.push((badge_text.clone(), badge_code));
+            }
+            parts
+        };
+        let candidates = [(true, true), (false, true), (true, false), (false, false)];
+        let min_title = 8usize.min(crate::render::visible_len(title_text));
+        let mut meta_parts: Vec<(String, &str)> = Vec::new();
+        for (keep_agent, keep_age) in candidates {
+            let parts = make_parts(keep_agent, keep_age);
+            let plain = parts
+                .iter()
+                .map(|(text, _)| text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let meta_len = crate::render::visible_len(&plain);
+            if !plain.is_empty() && prefix_plain_len + min_title + 2 + meta_len <= width {
+                meta_parts = parts;
+                break;
+            }
+        }
+        let meta_plain = meta_parts
+            .iter()
+            .map(|(text, _)| text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let meta_painted = meta_parts
+            .iter()
+            .map(|(text, code)| paint(color, code, text))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let meta_len = crate::render::visible_len(&meta_plain);
+        let reserve = if meta_plain.is_empty() {
+            0
+        } else {
+            meta_len + 2
+        };
+        let label = cut_to(title_text, width.saturating_sub(prefix_plain_len + reserve));
+        let mut row = prefix;
+        if agent.active {
+            row.push_str(&paint(color, "1", &label));
+        } else {
+            row.push_str(&label);
+        }
+        let row = if reserve > 0 {
+            with_painted_meta(color, row, &meta_plain, &meta_painted, width)
+        } else {
+            row
+        };
+        let row_index = self.lines.len();
+        if !kids.is_empty() {
+            self.hits.push(HitRow::span(
+                row_index,
+                marker_col,
+                (marker_col + 1).min(width.max(1)),
+                PanelTarget::FoldAgent {
+                    block_id: agent
+                        .block_id
+                        .clone()
+                        .unwrap_or_else(|| agent.window_id.clone()),
+                },
+            ));
+        }
+        let target = match &agent.block_id {
+            Some(block_id) => PanelTarget::FocusBlock {
+                session_id: agent.session_id.clone(),
+                window_id: agent.window_id.clone(),
+                block_id: block_id.clone(),
+            },
+            None => PanelTarget::Switch {
+                session_id: agent.session_id.clone(),
+                window_id: agent.window_id.clone(),
+            },
+        };
+        self.hits.push(HitRow::whole_row(row_index, target));
+        self.lines.push(row);
+        if folded {
+            return;
+        }
+        let child_ancestors: Vec<bool> = if connector.is_some() {
+            let mut next = ancestors_last.to_vec();
+            next.push(is_last_sibling);
+            next
+        } else {
+            Vec::new()
+        };
+        for (child_index, &child) in kids.iter().enumerate() {
+            let last = child_index + 1 == kids.len();
+            self.render_node(child, &child_ancestors, Some(last), last);
+        }
+    }
+}
+
+/// The AGENTS section: one row per agent block, grouped by urgency, with
+/// parent-child helper trees when Rex reports `parent_block_id`.
+pub(crate) fn render_agents(
+    sessions: &[PanelSession],
+    color: bool,
+    width: usize,
+    collapsed: &HashSet<String>,
+    kitty_logos: bool,
+    lines: &mut Vec<String>,
+    hits: &mut Vec<HitRow>,
+) {
+    let agents = collect_agents(sessions);
+    lines.push(with_meta(
+        color,
+        section_header(color, "AGENTS"),
+        &agents.len().to_string(),
+        width,
+    ));
+    if agents.is_empty() {
+        lines.push(paint(color, "2", &cut_to("  No agents", width)));
+        lines.push(String::new());
+        return;
+    }
+    let index_by_block: HashMap<&str, usize> = agents
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, agent)| agent.block_id.as_deref().map(|id| (id, idx)))
+        .collect();
+    let mut parent_of: Vec<Option<usize>> = vec![None; agents.len()];
+    for (idx, agent) in agents.iter().enumerate() {
+        if let Some(parent) = agent.parent_block_id.as_deref()
+            && let Some(&parent_idx) = index_by_block.get(parent)
+            && parent_idx != idx
+        {
+            parent_of[idx] = Some(parent_idx);
+        }
+    }
+    // Break any parent cycle inserted by bad/old data: such nodes become
+    // roots instead of disappearing or recursing forever.
+    loop {
+        let mut changed = false;
+        for idx in 0..agents.len() {
+            let mut seen = HashSet::new();
+            let mut cur = parent_of[idx];
+            while let Some(node) = cur {
+                if node == idx {
+                    parent_of[idx] = None;
+                    changed = true;
+                    break;
+                }
+                if !seen.insert(node) {
+                    break;
+                }
+                cur = parent_of[node];
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); agents.len()];
+    let mut roots = Vec::new();
+    for (idx, parent) in parent_of.iter().enumerate() {
+        match parent {
+            Some(p) => children[*p].push(idx),
+            None => roots.push(idx),
+        }
+    }
+    let rollups = agent_rollups(&agents, &children);
+    roots.sort_by_key(|&idx| status_group(rollups[idx].as_deref()).rank);
+    let show_groups = width >= SESSION_GROUP_MIN_WIDTH;
+    let mut groups: Vec<(StatusGroup, Vec<usize>)> = Vec::new();
+    for root in roots {
+        let group = status_group(rollups[root].as_deref());
+        if let Some((_, members)) = groups.last_mut().filter(|(g, _)| g.rank == group.rank) {
+            members.push(root);
+        } else {
+            groups.push((group, vec![root]));
+        }
+    }
+    let mut renderer = AgentRenderer {
+        agents: &agents,
+        children: &children,
+        rollups: &rollups,
+        color,
+        width,
+        collapsed,
+        kitty_logos,
+        lines,
+        hits,
+    };
+    for (group_index, (group, members)) in groups.iter().enumerate() {
+        if show_groups {
+            if group_index > 0 {
+                renderer.lines.push(String::new());
+            }
+            renderer
+                .lines
+                .push(paint(color, "2", &cut_to(group.title, width)));
+        } else if group_index > 0 {
+            renderer.lines.push(String::new());
+        }
+        for (member_index, &root) in members.iter().enumerate() {
+            let last = member_index + 1 == members.len();
+            renderer.render_node(root, &[], None, last);
+        }
+    }
+    lines.push(String::new());
+}
+
+/// The scrollable middle content of Tab1: SESSIONS and PROJECTS, each with
+/// row-relative hit targets.
+pub(crate) fn workspace_content(
+    model: &PanelModel,
+    color: bool,
+    width: usize,
+    collapsed: &HashSet<String>,
+    project_open: &HashMap<String, bool>,
+    kitty_logos: bool,
+    history: &[crate::history::HistorySession],
+) -> (Vec<String>, Vec<HitRow>) {
+    let width = width.max(1);
+    let mut lines: Vec<String> = Vec::new();
+    let mut hits: Vec<HitRow> = Vec::new();
+
+    if let Some(sessions) = &model.sessions {
+        render_spaces(
+            sessions,
+            color,
+            width,
+            collapsed,
+            kitty_logos,
+            &mut lines,
+            &mut hits,
+        );
+        render_agents(
+            sessions,
+            color,
+            width,
+            collapsed,
+            kitty_logos,
+            &mut lines,
+            &mut hits,
+        );
+    }
+
+    if !history.is_empty() {
+        lines.push(with_meta(
+            color,
+            section_header(color, "HISTORY"),
+            &history.len().to_string(),
+            width,
+        ));
+        let now = crate::history::now_secs();
+        let preview = history_preview(history, 5);
+        for session in preview {
+            let logo = crate::history::history_logo(session);
+            let agent = logo.label().unwrap_or("Agent");
+            let (logo, _logo_width) = logo_prefix(color, &logo, kitty_logos);
+            let prefix = format!("  {logo}");
+            let meta = format!(
+                "{} {}",
+                agent,
+                crate::history::last_active_age(session, now)
+            );
+            let meta_len = crate::render::visible_len(&meta);
+            let reserve = if 5 + 2 + meta_len <= width.saturating_sub(1) {
+                meta_len + 2
+            } else {
+                0
+            };
+            let label = cut_to(&session.title, width.saturating_sub(5 + reserve));
+            let row = format!("{prefix}{label}");
+            let row = if reserve > 0 {
+                with_meta(color, row, &meta, width)
+            } else {
+                row
+            };
+            let row_index = lines.len();
+            lines.push(row);
+            hits.push(HitRow::whole_row(
+                row_index,
+                PanelTarget::OpenHistory {
+                    agent: session.agent.clone(),
+                    id: session.id.clone(),
+                    cwd: session.cwd.clone(),
+                },
+            ));
+        }
+        if history.len() > 5 {
+            lines.push(paint(
+                color,
+                "2",
+                &cut_to(&format!("  +{} more", history.len() - 5), width),
+            ));
+        }
+        lines.push(String::new());
+    }
+
+    lines.push(with_meta(
+        color,
+        section_header(color, "PROJECTS"),
+        &model.projects.len().to_string(),
+        width,
+    ));
+    if model.projects.is_empty() {
+        lines.push(paint(
+            color,
+            "2",
+            &cut_to("  No registered projects", width),
+        ));
+    } else {
+        for project in &model.projects {
+            let selected = Some(project.name.as_str()) == model.selected_name.as_deref();
+            let has_repos = !project.repos.is_empty();
+            let open = project_open.get(&project.name).copied().unwrap_or(selected);
+            let marker = if !has_repos {
+                "·"
+            } else if open {
+                "▾"
+            } else {
+                "▸"
+            };
+            let folder = crate::icons::icon_for("folder", true, open && has_repos);
+            let row_index = lines.len();
+            let mut plain_label = project.name.clone();
+            if !project.available {
+                plain_label.push_str(" (unavailable)");
+            }
+            let meta = aggregate_modified(&project.repos)
+                .filter(|n| *n > 0)
+                .map(|n| format!("{n} modified"))
+                .unwrap_or_default();
+            let meta_len = crate::render::visible_len(&meta);
+            let reserve = if meta.is_empty() {
+                0
+            } else if 6 + 2 + meta_len <= width {
+                meta_len + 2
+            } else {
+                0
+            };
+            let label = cut_to(&plain_label, width.saturating_sub(6 + reserve));
+            let mut row = format!(
+                "  {} {} ",
+                paint(color, "2", marker),
+                paint_rgb(color, folder.rgb, folder.glyph)
+            );
+            if selected {
+                row.push_str(&paint(color, "1", &label));
+            } else {
+                row.push_str(&label);
+            }
+            let row = if reserve > 0 {
+                with_meta_code(color, row, &meta, "33", width)
+            } else {
+                row
+            };
+            lines.push(row);
+            if has_repos {
+                hits.push(HitRow::span(
+                    row_index,
+                    2,
+                    4.min(width),
+                    PanelTarget::ToggleProject {
+                        name: project.name.clone(),
+                    },
+                ));
+                if width > 0 {
+                    hits.push(HitRow::span(
+                        row_index,
+                        0,
+                        2.min(width),
+                        PanelTarget::SelectProject {
+                            name: project.name.clone(),
+                        },
+                    ));
+                }
+                if width > 4 {
+                    hits.push(HitRow::span(
+                        row_index,
+                        4,
+                        width,
+                        PanelTarget::SelectProject {
+                            name: project.name.clone(),
+                        },
+                    ));
+                }
+            } else {
+                hits.push(HitRow::whole_row(
+                    row_index,
+                    PanelTarget::SelectProject {
+                        name: project.name.clone(),
+                    },
+                ));
+            }
+            if !(open && has_repos) {
+                continue;
+            }
+            for repo in &project.repos {
+                let repo_row = lines.len();
+                let git = crate::icons::git_icon();
+                let prefix = format!("    {} ", paint_rgb(color, git.rgb, git.glyph));
+                let prefix_len = 6;
+                let meta = repo
+                    .dirty
+                    .filter(|n| *n > 0)
+                    .map(|n| format!("{n} modified"))
+                    .unwrap_or_default();
+                let meta_len = crate::render::visible_len(&meta);
+                let reserve = if meta.is_empty() {
+                    0
+                } else if prefix_len + 2 + meta_len <= width {
+                    meta_len + 2
+                } else {
+                    0
+                };
+                let room = width.saturating_sub(prefix_len + reserve);
+                let repo_name = sanitize_terminal_text(&repo.name);
+                let branch_info =
+                    repo_branch_text(repo).map(|(text, code)| (sanitize_terminal_text(text), code));
+                let name_len = crate::render::visible_len(&repo_name);
+                let branch_len = branch_info
+                    .as_ref()
+                    .map(|(text, _)| crate::render::visible_len(text))
+                    .unwrap_or(0);
+                let mut name_part = repo_name.clone();
+                let mut branch_part: Option<(String, &str)> = None;
+                if let Some((branch, branch_code)) = branch_info {
+                    if name_len + 1 + branch_len <= room {
+                        branch_part = Some((branch, branch_code));
+                    } else if room >= 1 + branch_len + 4 {
+                        name_part = cut_to(&repo_name, room - 1 - branch_len);
+                        branch_part = Some((branch, branch_code));
+                    }
+                }
+                if branch_part.is_none() {
+                    name_part = cut_to(&name_part, room);
+                }
+                let mut nested = prefix;
+                nested.push_str(&name_part);
+                if let Some((branch, branch_code)) = branch_part {
+                    nested.push(' ');
+                    nested.push_str(&paint(color, branch_code, &branch));
+                }
+                let nested = if reserve > 0 {
+                    with_meta_code(color, nested, &meta, "33", width)
+                } else {
+                    nested
+                };
+                hits.push(HitRow::whole_row(
+                    repo_row,
+                    PanelTarget::OpenRepo {
+                        project: project.name.clone(),
+                        repo: repo.name.clone(),
+                    },
+                ));
+                lines.push(nested);
+            }
+        }
+    }
+
+    (lines, hits)
+}
+
+/// Cut `text` to `width` columns, ending in `…` when it had to be cut.
+/// `text` must be unpainted: the caller paints the result, so no colour is
+/// left unterminated by the ellipsis.
+///
+/// The frame is home-anchored and the click mapping is row-based, so a line
+/// that wraps silently shifts every row below it by one and sends a click to
+/// the wrong row. The file view's rows are the ones that can be longer than
+/// the pane (a path, a source line), so they are cut here rather than left to
+/// the terminal.
+pub(crate) fn cut_to(text: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let text = sanitize_terminal_text(text);
+    if crate::render::visible_len(&text) <= width {
+        return text;
+    }
+    // The ellipsis takes one cell of the width it is added to. Stop at the
+    // last whole character that fits; a wide CJK glyph is never split in
+    // half, since half a glyph would still occupy two cells on screen and
+    // wrap the row.
+    let room = width.saturating_sub(1);
+    let mut out = String::new();
+    let mut used = 0usize;
+    for c in text.chars() {
+        let cells = crate::render::visible_len(&c.to_string());
+        if used + cells > room {
+            break;
+        }
+        out.push(c);
+        used += cells;
+    }
+    out.push('…');
+    out
+}
+
+/// The file view's header: the home-contracted path (`~/VScode/...`), cut
+/// from the middle when it is wider than the pane so the trailing file name
+/// survives and the line cannot wrap.
+pub(crate) fn file_path_header(color: bool, path: &std::path::Path, rule_width: usize) -> String {
+    let shown = crate::render::contract_home(path);
+    paint(color, "2", &fit_path(&shown, rule_width))
+}
+
+/// Fit `path` into `width` cells, keeping its leading `~/` (or root) and its
+/// tail behind an ellipsis when it has to be shortened.
+pub(crate) fn fit_path(path: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let path = sanitize_terminal_text(path);
+    let chars: Vec<char> = path.chars().collect();
+    if chars.len() <= width {
+        return path;
+    }
+    if width == 1 {
+        return "…".to_string();
+    }
+    let head_len = if path.starts_with("~/") && width >= 4 {
+        2
+    } else {
+        1
+    };
+    let tail_len = width.saturating_sub(head_len + 1);
+    let head: String = chars.iter().take(head_len).collect();
+    let tail: String = chars
+        .iter()
+        .skip(chars.len().saturating_sub(tail_len))
+        .collect();
+    format!("{head}…{tail}")
+}
+
+/// The file view's content area: the selected project's tree, or a clicked
+/// file's content in its place.
+///
+/// One row per tree entry, folders before files, each carrying its depth as
+/// indentation. A row is a click target: a directory folds, a file shows its
+/// content. While a file is shown the tree is not drawn — the pane is ~40
+/// columns, and splitting it between a list and a file would leave neither
+/// readable; the file's own header names the folder to go back to.
+pub(crate) fn render_files(
+    model: &PanelModel,
+    color: bool,
+    rule_width: usize,
+    lines: &mut Vec<String>,
+    hits: &mut Vec<HitRow>,
+) {
+    let tree = &model.files;
+    let Some(root) = &tree.root else {
+        lines.push(section_header(color, "FILES"));
+        lines.push(paint(color, "2", "  (no project selected)"));
+        return;
+    };
+    // A shown file takes the whole content area, under its own path header.
+    if let Some(shown) = &tree.shown {
+        lines.push(file_path_header(color, &root.join(&shown.rel), rule_width));
+        lines.push(paint(color, "2", "  ◂ back"));
+        hits.push(HitRow::whole_row(lines.len() - 1, PanelTarget::FileBack));
+        if let Some(error) = &shown.error {
+            lines.push(paint(color, "33", &format!("  {error}")));
+            return;
+        }
+        for (index, line) in shown.lines.iter().enumerate() {
+            // A line number in the gutter, dim: the pane has room for it and
+            // it makes a long file navigable by eye.
+            let gutter = format!("{:>4} ", index + 1);
+            let room = rule_width.saturating_sub(gutter.len());
+            lines.push(paint(color, "2", &gutter) + &cut_to(line, room));
+        }
+        if shown.lines.is_empty() {
+            lines.push(paint(color, "2", "  (empty file)"));
+        }
+        return;
+    }
+
+    lines.push(file_path_header(color, root, rule_width));
+    // A failed refresh keeps the last good rows (refresh_file_tree) and
+    // appends the reason; only a tree with no rows at all is error-only.
+    if let Some(error) = &tree.error
+        && tree.rows.is_empty()
+    {
+        lines.push(paint(
+            color,
+            "33",
+            &cut_to(&format!("  {error}"), rule_width),
+        ));
+        return;
+    }
+    if tree.rows.is_empty() {
+        lines.push(paint(color, "2", "  (empty directory)"));
+        return;
+    }
+    for row in &tree.rows {
+        let base = row.rel.rsplit('/').next().unwrap_or(&row.rel);
+        let icon = crate::icons::icon_for(base, row.is_dir, row.open);
+        // `@` marks a symlink and `*` an executable, like a shell listing.
+        // They are display-only suffixes; the click target below stays the
+        // bare relative path.
+        let suffix = match (row.is_symlink, row.executable) {
+            (true, true) => "@*",
+            (true, false) => "@",
+            (false, true) => "*",
+            (false, false) => "",
+        };
+        let suffix = if rule_width > 2 + suffix.chars().count() {
+            suffix
+        } else {
+            ""
+        };
+        // One measured display column for the Nerd Font glyph (all the
+        // glyphs in the table are PUA symbols Rex draws one cell wide, the
+        // same as the toolbar), one for the space after it, plus any
+        // suffix. Indentation is clamped so a deep row in a narrow pane
+        // still cannot wrap and shift the rows below it.
+        const ICON_CELLS: usize = 1;
+        let suffix_cells = suffix.chars().count();
+        let fixed = ICON_CELLS + 1 + suffix_cells;
+        let indent_cols = ((row.depth + 1) * 2).min(rule_width.saturating_sub(fixed));
+        let room = rule_width.saturating_sub(indent_cols + fixed);
+        let label = cut_to(base, room);
+        let indent = " ".repeat(indent_cols);
+        let icon_text = format!("{} ", paint_rgb(color, icon.rgb, icon.glyph));
+        let label_text = if row.is_dir {
+            paint(color, "36", &label)
+        } else {
+            label
+        };
+        let suffix_text = if suffix.is_empty() {
+            String::new()
+        } else {
+            paint(color, "33", suffix)
+        };
+        let text = format!("{indent}{icon_text}{label_text}{suffix_text}");
+        hits.push(HitRow::whole_row(
+            lines.len(),
+            PanelTarget::File {
+                rel: row.rel.clone(),
+                is_dir: row.is_dir,
+            },
+        ));
+        lines.push(text);
+    }
+    if let Some(error) = &tree.error {
+        lines.push(paint(
+            color,
+            "33",
+            &cut_to(&format!("  {error}"), rule_width),
+        ));
+    }
+}
+
+/// Render the panel as plain line-oriented text (no trailing newline).
+/// Mirrors `render::render_with_width` rules: the rule clamps to
+/// `rule_width`, colors are embedded only when `color` is true, and no
+/// alt-screen sequence is ever emitted. A convenience over
+/// [`render_panel_frame`] for callers that need no click targets; it folds
+/// nothing.
+pub fn render_panel(model: &PanelModel, color: bool, rule_width: usize) -> String {
+    render_panel_frame(model, color, rule_width, &Default::default()).text
+}
+
+/// Visible width of a plain rendered line once its right-alignment padding
+/// is collapsed to a minimal two-column gap and rules are ignored.
+pub(crate) fn measured_content_width(line: &str) -> usize {
+    let line = line.trim_end_matches(' ');
+    if line.trim().is_empty() || line.chars().all(|c| c == '─' || c == ' ') {
+        return 0;
+    }
+    let mut width = 0usize;
+    let mut spaces = 0usize;
+    let mut started = false;
+    for ch in line.chars() {
+        if ch == ' ' {
+            spaces += 1;
+            continue;
+        }
+        if !started {
+            width += spaces;
+            started = true;
+        } else if spaces > 0 {
+            width += spaces.min(2);
+        }
+        spaces = 0;
+        width += 1;
+    }
+    width
+}
+
+/// Bounds for the content-driven width: the widest line the panel renders,
+/// plus one column of slack. Used by `panel --columns` (a diagnostic; the
+/// live panel is sized to a share of the window by the Lua adapter, see
+/// docs/right-sidebar.md).
+pub const MIN_COLUMNS: usize = 24;
+pub const MAX_COLUMNS: usize = 40;
+
+/// The width the panel should occupy for `model`: content-driven, clamped.
+pub fn fit_columns(model: &PanelModel) -> usize {
+    // Render at a wide rule so the rule does not drive the measurement;
+    // the rule is decoration and the fit clamps anyway.
+    // Right-aligned values and full-width rules are layout, not required
+    // width: collapse alignment runs and ignore rule-only lines so the fit
+    // still reflects the actual content.
+    let widest = render_panel(model, false, MAX_COLUMNS)
+        .lines()
+        .map(measured_content_width)
+        .max()
+        .unwrap_or(0);
+    (widest + 1).clamp(MIN_COLUMNS, MAX_COLUMNS)
+}
+
+/// `panel --columns`: print the column count the content wants, and exit —
+/// a diagnostic, not part of the live sizing path (the adapter sizes the
+/// split to a share of the window; see docs/right-sidebar.md).
+pub fn print_columns(
+    registry: &Registry,
+    project_ref: Option<String>,
+    sessions: Option<Vec<PanelSession>>,
+    sections: impl Fn(&Project) -> Vec<rex_explorer_plugin_api::SectionContribution>,
+) -> anyhow::Result<()> {
+    let model = build_panel_model(registry, project_ref.as_deref(), sessions, sections)?;
+    println!("{}", fit_columns(&model));
+    Ok(())
+}

@@ -1,0 +1,578 @@
+# CLI JSON Contract
+
+Every `rex-explorer` subcommand accepts the global flag `--format json|table`
+(default `table`). The JSON output is the machine interface consumed by the
+Rex Lua adapter via `rex.json.decode` (spec §6.2) — it is the V3 contract.
+
+**Rules** (relied on by all consumers):
+
+- **Success**: exit code `0`, stdout is exactly **one parseable JSON document**.
+- **Failure**: nonzero exit code (currently `1`), human-readable error on
+  **stderr**; stdout stays empty — no partial JSON is ever emitted.
+- **Field names** are stable, lowercase `snake_case`. Programs must treat the
+  key sets as fixed: optional values are `null`, never omitted.
+- **Timestamps** are RFC 3339 strings (UTC), e.g. `"2026-12-15T10:30:00.123456Z"`.
+- **IDs** are string UUIDs (`"40abfc47-a978-40a7-a98f-2d0b2c623c10"`).
+- Table output is for humans only and carries **no** contract.
+
+---
+
+## Project record
+
+Emitted by `add`, `rename`, `open`, `favorite`, `info`, and as an array by
+`list` and `search`.
+
+| Field           | Type             | Notes                                   |
+|-----------------|------------------|-----------------------------------------|
+| `id`            | string (UUID)    | stable identifier                       |
+| `name`          | string           | unique within the registry              |
+| `description`   | string \| null   |                                         |
+| `root_path`     | string           | canonical project directory path        |
+| `created_at`    | string (RFC3339) |                                         |
+| `updated_at`    | string (RFC3339) | bumped on every mutation                |
+| `last_opened_at`| string \| null   | set by `open`                           |
+| `favorite`      | boolean          |                                         |
+| `available`     | boolean          | root path exists on disk right now      |
+| `metadata`      | object \| null   | plugin-contributed metadata             |
+
+```json
+{
+  "id": "40abfc47-a978-40a7-a98f-2d0b2c623c10",
+  "name": "sandx",
+  "description": null,
+  "root_path": "/Users/x/Projects/sandx",
+  "created_at": "2026-12-15T10:30:00.123456Z",
+  "updated_at": "2026-12-15T10:31:00.654321Z",
+  "last_opened_at": "2026-12-15T10:31:00.654321Z",
+  "favorite": true,
+  "available": true,
+  "metadata": null
+}
+```
+
+> `list --facts` adds two further fields to the listing row
+> (`repositories`, `facts`). Additions are additive; existing fields stay.
+
+## Listing row (`list`)
+
+`rex-explorer list [--format json]` emits an array of **listing rows**: the
+Project record flattened, plus one extra field:
+
+| Field  | Type                            | Notes           |
+| ----- | ------------------------------ | --------------- |
+| `open` | `null` or `{"session_label": string}` | Stored session-label snapshot (written by `open --rex`). NO liveness claim: the Lua side must cross-check live Rex sessions at query time; an expired label means "treat as closed" (spec §6.1). |
+
+```json
+[
+  {
+    "id": "40abfc47-a978-40a7-a98f-2d0b2c623c10",
+    "name": "sandx",
+    "description": null,
+    "root_path": "/Users/x/Projects/sandx",
+    "created_at": "2026-12-15T12:00:00.000000Z",
+    "updated_at": "2026-12-15T12:00:00.000000Z",
+    "last_opened_at": null,
+    "favorite": false,
+    "available": true,
+    "metadata": null,
+    "open": { "session_label": "sandx" }
+  }
+]
+```
+
+## Repository record
+
+Emitted by `repo add` and as an array by `repo list`.
+
+| Field            | Type             | Notes            |
+|------------------|------------------|------------------|
+| `id`             | string (UUID)    |                  |
+| `root_path`      | string           | canonical path   |
+| `remote_url`     | string \| null   |                  |
+| `default_branch` | string \| null   |                  |
+| `created_at`     | string (RFC3339) |                  |
+| `updated_at`     | string (RFC3339) |                  |
+
+```json
+{
+  "id": "9d1f2d3a-1111-4c22-8e6b-4a4b4b4b4b4b",
+  "root_path": "/Users/x/Projects/sandx/control-api",
+  "remote_url": null,
+  "default_branch": null,
+  "created_at": "2026-12-15T10:30:00.123456Z",
+  "updated_at": "2026-12-15T10:30:00.123456Z"
+}
+```
+
+## Mutation record
+
+Emitted by mutations that have no natural record left to print:
+`remove`, `repo remove`, `refresh`.
+
+| Field    | Type             | Notes                                              |
+|----------|------------------|----------------------------------------------------|
+| `ok`     | boolean          | always `true` on success                           |
+| `action` | string           | `"remove"` \| `"repo-remove"` \| `"refresh"`       |
+| `id`     | string \| null   | target UUID, `null` when the action has no target  |
+
+```json
+{ "ok": true, "action": "remove", "id": "40abfc47-a978-40a7-a98f-2d0b2c623c10" }
+```
+
+---
+
+## list
+
+`rex-explorer list [--format json]` — array of Project records (availability
+is refreshed before printing). Empty registry → `[]`.
+
+```json
+[]
+```
+
+### `list --facts`
+
+`rex-explorer list --format json --facts` adds:
+
+| Field          | Type   | Notes |
+|----------------|--------|-------|
+| `facts`        | object | `{ "subtitle_parts": string[], "detail_parts": string[] }` — every declared plugin fact merged in `(priority, id)` order. Lua only joins; it never computes. |
+| `repositories` | array  | One entry per repository (see below). |
+
+```json
+{
+  "name": "sandx",
+  "facts": {
+    "subtitle_parts": ["main", "2 modified", "1 ahead"],
+    "detail_parts": ["2 repos", "last commit 3f2c1a9 Fix login"]
+  },
+  "repositories": [
+    { "name": "control-api", "branch": "main", "dirty": 2, "ahead": 1, "behind": 0 }
+  ]
+}
+```
+
+`repositories` and the git facts (task 2.2 design decision):
+
+- The array starts from the **registry** (`repo add` associations). Those
+  entries carry `branch` / `dirty` / `ahead` / `behind` as `null` when the git
+  plugin is not installed, not active, or when the directory is not a Git work
+  tree.
+- The git plugin publishes a structured fact whose id — `git.repo_status`
+  (`rex_explorer_official_plugins::git::REPOSITORIES_FACT_ID`) — is honoured by
+  the CLI: each of its `detail_parts` is a JSON object
+  `{"name","branch","dirty","ahead","behind"}` (`ahead`/`behind` are `null`
+  without an upstream). The CLI fills the matching registry entry (matched by
+  `name`) and appends probed repositories the registry does not know about
+  (e.g. a project root that is itself a Git work tree, or its immediate child
+  repositories). Malformed parts are ignored.
+- That structured fact is **excluded** from `facts.subtitle_parts` /
+  `facts.detail_parts`: rows never contain raw JSON.
+- The human-readable git pieces (`main`, `2 modified`, `1 ahead`,
+  `last commit <sha> <subject>`) ride the `git.status_line` fact.
+
+Ordering of `repositories`: registry order first, then probed-only repositories
+in probe order (project root, or child directories sorted by name, capped at
+8).
+
+## search
+
+`rex-explorer search <term> [--format json]` — array of Project records whose
+name or description contains `term` (case-insensitive). No hits → `[]`.
+
+```json
+[]
+```
+
+## add
+
+`rex-explorer add <path> [--name NAME] [--format json]` — registers the
+directory and prints the Project record. Duplicate path returns the existing
+record (idempotent, exit 0). Missing path → exit 1, stderr
+`Error: path does not exist: <path>`.
+
+```json
+{
+  "id": "40abfc47-a978-40a7-a98f-2d0b2c623c10",
+  "name": "sandx",
+  "description": null,
+  "root_path": "/Users/x/Projects/sandx",
+  "created_at": "2026-12-15T10:30:00.123456Z",
+  "updated_at": "2026-12-15T10:30:00.123456Z",
+  "last_opened_at": null,
+  "favorite": false,
+  "available": true,
+  "metadata": null
+}
+```
+
+## rename
+
+`rex-explorer rename <name-or-id> <new-name> [--format json]` — renames and
+prints the updated Project record. `id` and `root_path` stay stable. Unknown
+project → exit 1, stderr `Error: project not found: <name-or-id>`. Empty new
+name → exit 1, stderr `Error: configuration error: project name must not be empty`.
+
+```json
+{ "id": "…", "name": "sandx-v3", "…": "… (Project record)" }
+```
+
+## remove
+
+`rex-explorer remove <id> [--format json]` — deletes the registration (files
+on disk are never touched) and prints a mutation record. Unknown id → exit 1,
+stderr `Error: project not found: <id>`. Malformed id → exit 1, stderr
+`Error: invalid project id: <id>`.
+
+```json
+{ "ok": true, "action": "remove", "id": "40abfc47-a978-40a7-a98f-2d0b2c623c10" }
+```
+
+## open
+
+`rex-explorer open <name-or-id> [--format json]` — marks the project opened
+(`last_opened_at` set) and prints the Project record. `root_path` is the
+machine-usable project path; in `table` mode it is the only stdout line.
+
+Plain `open` **never touches Rex** (spec §10): opening the Rex session is the
+Lua adapter's job. The legacy `--rex` flag still works; in JSON mode its
+`opened Rex window: <window-id>` notice goes to **stderr** so stdout remains a
+single JSON document.
+
+```json
+{
+  "id": "40abfc47-a978-40a7-a98f-2d0b2c623c10",
+  "name": "sandx",
+  "description": null,
+  "root_path": "/Users/x/Projects/sandx",
+  "created_at": "2026-12-15T10:30:00.123456Z",
+  "updated_at": "2026-12-15T10:31:00.654321Z",
+  "last_opened_at": "2026-12-15T10:31:00.654321Z",
+  "favorite": false,
+  "available": true,
+  "metadata": null
+}
+```
+
+## info
+
+`rex-explorer info <name-or-id> [--format json]` — prints one Project record
+without mutating anything.
+
+```json
+{ "id": "…", "name": "sandx", "…": "… (Project record)" }
+```
+
+## favorite
+
+`rex-explorer favorite <name-or-id> [--format json]` — toggles the flag and
+prints the updated Project record (`favorite` reflects the new state).
+
+```json
+{ "id": "…", "favorite": true, "…": "… (Project record)" }
+```
+
+## discover
+
+`rex-explorer discover [--format json]` — scans configured discovery roots and
+prints an array of candidates. **Never auto-registers.**
+
+| Field               | Type    | Notes                              |
+|---------------------|---------|------------------------------------|
+| `path`              | string  | canonical directory path           |
+| `name`              | string  | directory basename                 |
+| `is_git`            | boolean | contains a `.git` entry            |
+| `already_registered`| boolean | path already in the registry       |
+
+```json
+[
+  {
+    "path": "/Users/x/Projects/sandx",
+    "name": "sandx",
+    "is_git": true,
+    "already_registered": false
+  }
+]
+```
+
+## refresh
+
+`rex-explorer refresh [--format json]` — recomputes availability of every
+registered project and prints a mutation record with `id: null`, plus the
+`unavailable` count (the Lua adapter's confirm line shows it).
+
+```json
+{ "ok": true, "action": "refresh", "id": null, "unavailable": 0 }
+```
+
+## repo add
+
+`rex-explorer repo add <name-or-id> <path> [--remote-url URL] [--default-branch B] [--format json]`
+— associates the repository directory with the project and prints the
+Repository record.
+
+```json
+{
+  "id": "9d1f2d3a-1111-4c22-8e6b-4a4b4b4b4b4b",
+  "root_path": "/Users/x/Projects/sandx/control-api",
+  "remote_url": null,
+  "default_branch": null,
+  "created_at": "2026-12-15T10:30:00.123456Z",
+  "updated_at": "2026-12-15T10:30:00.123456Z"
+}
+```
+
+## repo list
+
+`rex-explorer repo list <name-or-id> [--format json]` — array of Repository
+records. None → `[]`.
+
+```json
+[]
+```
+
+## repo remove
+
+`rex-explorer repo remove <name-or-id> <repo-id> [--format json]` — removes
+the association (files untouched) and prints a mutation record. Unknown
+project → `Error: project not found: …`; unknown repo id →
+`Error: project not found: repository <repo-id> on project <project-id>`;
+malformed repo id → `Error: invalid repository id: <repo-id>`.
+
+```json
+{ "ok": true, "action": "repo-remove", "id": "9d1f2d3a-1111-4c22-8e6b-4a4b4b4b4b4b" }
+```
+
+## plugin list
+
+`rex-explorer plugin list [--format json]` — array of discovered plugins
+(user directory, shadowing bundled copies). Missing plugins dir → `[]`, exit 0.
+
+| Field           | Type             | Notes                                 |
+|-----------------|------------------|---------------------------------------|
+| `id`            | string           | manifest plugin id                    |
+| `manifest_path` | string           | absolute `plugin.toml` path           |
+| `status`        | string           | `"valid"` \| `"invalid"`              |
+| `enabled`       | boolean          | merged from the database              |
+| `name`          | string \| null   | `null` when the manifest is invalid   |
+| `version`       | string \| null   |                                       |
+| `api_version`   | string \| null   |                                       |
+| `error`         | string \| null   | validation error for invalid manifests|
+
+```json
+[
+  {
+    "id": "rex-explorer.git",
+    "manifest_path": "/Users/x/.local/share/rex-explorer/plugins/git/plugin.toml",
+    "status": "valid",
+    "enabled": true,
+    "name": "Git Integration",
+    "version": "0.2.0",
+    "api_version": "1",
+    "error": null
+  }
+]
+```
+
+## plugin info
+
+`rex-explorer plugin info <id> [--format json]` — one plugin's manifest merged
+with its enabled state. Unknown or invalid plugin → exit 1, stderr
+`Error: plugin not found: <id>`.
+
+| Field           | Type             | Notes                                   |
+|-----------------|------------------|-----------------------------------------|
+| `id`            | string           |                                         |
+| `name`          | string           |                                         |
+| `version`       | string           |                                         |
+| `api_version`   | string           |                                         |
+| `description`   | string \| null   |                                         |
+| `author`        | string \| null   |                                         |
+| `entrypoint`    | object           | `{ "command": string, "args": string[] }` |
+| `capabilities`  | object           | four boolean fields                     |
+| `permissions`   | object           | `{ filesystem: string[], process_execution: bool, network: bool }` |
+| `manifest_path` | string           |                                         |
+| `enabled`       | boolean          |                                         |
+
+```json
+{
+  "id": "rex-explorer.git",
+  "name": "Git Integration",
+  "version": "0.2.0",
+  "api_version": "1",
+  "description": "Branch and dirty-count facts",
+  "author": "rex-explorer",
+  "entrypoint": { "command": "rex-explorer-plugin-git", "args": ["--stdio"] },
+  "capabilities": {
+    "project_actions": false,
+    "project_metadata": true,
+    "ui_contributions": true,
+    "lifecycle_hooks": false
+  },
+  "permissions": {
+    "filesystem": ["project-repositories"],
+    "process_execution": false,
+    "network": false
+  },
+  "manifest_path": "/Users/x/.local/share/rex-explorer/plugins/git/plugin.toml",
+  "enabled": true
+}
+```
+
+## plugin enable / plugin disable
+
+`rex-explorer plugin (enable|disable) <id> [--format json]` — flips the
+persisted enabled state and prints the plugin status record. Unknown plugin →
+exit 1, stderr `Error: plugin not found: <id>`.
+
+| Field     | Type    | Notes             |
+|-----------|---------|-------------------|
+| `id`      | string  | plugin id         |
+| `enabled` | boolean | new state         |
+
+```json
+{ "id": "rex-explorer.git", "enabled": false }
+```
+
+## plugin install
+
+`rex-explorer plugin install <path> [--force] [--format json]` — copies a
+plugin directory into the user plugins directory and prints:
+
+| Field     | Type   | Notes                        |
+|-----------|--------|------------------------------|
+| `id`      | string |                              |
+| `name`    | string |                              |
+| `version` | string |                              |
+| `path`    | string | installed directory          |
+
+```json
+{ "id": "docker", "name": "Docker Integration", "version": "0.1.0", "path": "/Users/x/.local/share/rex-explorer/plugins/docker" }
+```
+
+## plugin remove
+
+`rex-explorer plugin remove <id> [--format json]` — deletes a user-installed
+plugin directory and its persisted state; bundled plugins are refused
+(`Error: bundled plugin cannot be removed: <id>`).
+
+| Field  | Type   | Notes               |
+|--------|--------|---------------------|
+| `id`   | string | plugin id           |
+| `path` | string | removed directory   |
+
+```json
+{ "id": "docker", "path": "/Users/x/.local/share/rex-explorer/plugins/docker" }
+```
+
+## plugin validate
+
+`rex-explorer plugin validate <path> [--format json]` — validates a manifest
+file or directory. Invalid manifests still print JSON — with exit code `1`.
+
+| Field      | Type             | Notes                          |
+|------------|------------------|--------------------------------|
+| `valid`    | boolean          |                                |
+| `manifest` | object \| null   | full manifest when valid        |
+| `error`    | string \| null   | validation error when invalid  |
+
+```json
+{ "valid": true, "manifest": { "plugin": { "id": "docker", "…": "…" } }, "error": null }
+```
+
+## plugin actions
+
+`rex-explorer plugin actions [--format json]` — the palette actions active
+plugins declare (V3 spec §8.1). One bounded collection pass over
+`ui.get_contributions`; a plugin that stalls or misbehaves contributes
+nothing and the command still exits 0. No plugins, or none declaring
+actions, yields `[]`.
+
+| Field       | Type   | Notes                                              |
+|-------------|--------|----------------------------------------------------|
+| `id`        | string | the action id, and the `command.execute` command_id |
+| `title`     | string | what the palette row shows                         |
+| `priority`  | number | ascending; ties break on `id`                      |
+| `plugin_id` | string | the declaring plugin, which routes the run         |
+
+```json
+[
+  { "id": "git.action.status", "title": "Git: Status", "priority": 30, "plugin_id": "git" }
+]
+```
+
+Only ids the manifest declares under `[plugin.contributions] actions` are
+listed — a title for an undeclared id would fail on execute, so it is
+dropped at collection time. A page is never required: the palette has none.
+
+## plugin run
+
+`rex-explorer plugin run <command_id> [--project <ID_OR_NAME>] [--args <JSON>]`
+— runs one action through its declaring plugin's `command.execute` and
+prints the plugin's result verbatim.
+
+| Input      | Effect                                                        |
+|------------|---------------------------------------------------------------|
+| `--project`| Resolved first (a typo exits 1 before any plugin runs); passed as `args.root_path` plus `project_id` |
+| `--args`   | Extra `command.execute` params, a JSON object (default `{}`)  |
+
+An id no plugin declares exits 1 with `Error: no plugin declares the action
+<id>`. The permission policy's confirmation hook still applies, exactly as
+for any other `command.execute`.
+
+```json
+{ "result": { "message": "branch main: 0 staged, 7 unstaged, 1 untracked" } }
+```
+
+---
+
+## panel --snapshot
+
+`rex-explorer panel --snapshot [--session <SESSION>] [--project <NAME_OR_ID>]`
+prints one JSON object and exits (always JSON, no `--format` flag):
+
+| Field | Type | Notes |
+|-------|------|-------|
+| `version` | number | currently `1` |
+| `generated_at` | number | Unix seconds |
+| `session_id` | string or null | the session whose panel data this is |
+| `sessions` | array or null | live `rex ls` snapshot: `label`, `session_id`, `current`, `tabs` (`label`, `title`, `window_id`, `active`, raw `status`, `logo`, optional `first_seen`, optional `blocks` with `block_id`, `label`, `title`, `status`, `logo`, `first_seen`, `parent_block_id`); `null` means Rex could not be asked. `parent_block_id` is explicit Rex provenance when supplied, otherwise inferred from the tiled split layout or the previous active tab's focused block |
+| `agents` | array | flattened agent rows from non-chrome blocks (or tab fallback): `session_id`, `window_id`, `block_id`, `label`, `title`, raw `status`, `logo`, `first_seen`, `parent_block_id` |
+| `projects` | array | registered projects with nested repositories |
+| `selected_project` | string or null | selected project name |
+| `selected` | object or null | selected project detail: `name`, `path`, `session_label`, `repositories` |
+| `history` | array | recent local Claude Code/Codex transcript sessions (same shape as `history` command, up to 20) |
+
+Raw Program Status `status` strings (`idle`, `working`, `done`, `blocked`,
+`error`, or unknown/verbatim) are preserved; the UI's marks/labels and
+urgency grouping are presentation only.
+
+## history
+
+`rex-explorer history [--limit N] [--format json]` lists recent local Claude
+Code and Codex transcript sessions read-only from `~/.claude/projects` and
+`~/.codex/{sessions,archived_sessions}` (newest first, default limit 20).
+Each JSON row has `id`, `agent` (`claude` or `codex`), `cwd` (string or
+null), `title` (custom title or cleaned first user prompt), and
+`last_active` (file mtime as Unix seconds). Injected/system prompts,
+sidechains, and Codex subagents are skipped; transcript copies are never
+created.
+
+## skill
+
+`rex-explorer skill` prints the embedded agent guide (`skill/SKILL.md`) as
+Markdown text and exits 0.
+
+## Non-JSON commands
+
+These stay text-only by design:
+
+- `rex-explorer config show` — effective configuration as TOML.
+- `rex-explorer version` — one line, `rex-explorer <semver>`.
+
+## Contract tests
+
+The shape above is locked by `crates/cli/tests/json_contract.rs`: every
+JSON-emitting subcommand is run against the real binary with an empty
+registry and with a fixture project; output is parsed with serde_json and the
+field-name/type shape is asserted. Changing a field name breaks CI on purpose.

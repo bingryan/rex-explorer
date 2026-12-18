@@ -1,0 +1,728 @@
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+use rex_explorer_plugin_api::manifest::{
+    Capabilities, Entrypoint, Manifest, Permissions, validate_manifest_file,
+};
+use rex_explorer_storage::{Database, PluginRecord};
+use serde::Serialize;
+
+use crate::{Format, PluginCommands};
+
+/// Environment override for bundled plugin directories (path-list separated).
+pub const BUNDLED_PLUGINS_DIR_ENV: &str = "REX_EXPLORER_BUNDLED_PLUGINS_DIR";
+
+/// Where a discovered plugin directory came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginOrigin {
+    User,
+    Bundled,
+}
+
+/// A scanned plugin directory with its resolved location and origin.
+#[derive(Debug, Clone)]
+pub struct ScannedPlugin {
+    pub entry: PluginListEntry,
+    pub plugin_dir: PathBuf,
+    pub origin: PluginOrigin,
+    dir_name: String,
+}
+
+/// One discovered plugin directory in `plugin list` output (locked JSON shape).
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct PluginListEntry {
+    pub id: String,
+    pub manifest_path: String,
+    pub status: String,
+    pub enabled: bool,
+    pub name: Option<String>,
+    pub version: Option<String>,
+    pub api_version: Option<String>,
+    pub error: Option<String>,
+}
+
+/// `plugin info` JSON output (locked shape).
+#[derive(Debug, Serialize)]
+pub struct PluginInfoOutput {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub api_version: String,
+    pub description: Option<String>,
+    pub author: Option<String>,
+    pub entrypoint: Entrypoint,
+    pub capabilities: Capabilities,
+    pub permissions: Permissions,
+    pub manifest_path: String,
+    pub enabled: bool,
+}
+
+/// `plugin validate` JSON output (locked shape).
+#[derive(Debug, Serialize)]
+pub struct ValidateOutput {
+    pub valid: bool,
+    pub manifest: Option<Manifest>,
+    pub error: Option<String>,
+}
+
+/// Bundled plugin directories to scan in addition to the user plugins directory.
+/// `REX_EXPLORER_BUNDLED_PLUGINS_DIR` overrides detection (split like `PATH`).
+/// Otherwise uses a `plugins` directory shipped next to the executable (and
+/// macOS app Resources/plugins when present).
+pub fn bundled_plugins_dirs() -> Vec<PathBuf> {
+    if let Ok(raw) = std::env::var(BUNDLED_PLUGINS_DIR_ENV) {
+        let dirs: Vec<PathBuf> = std::env::split_paths(&raw)
+            .filter(|path| !path.as_os_str().is_empty())
+            .collect();
+        if !dirs.is_empty() {
+            return dirs;
+        }
+    }
+    let mut dirs = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        let sibling = exe_dir.join("plugins");
+        if sibling.is_dir() {
+            dirs.push(sibling);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(parent) = exe_dir.parent() {
+            let resources = parent.join("Resources").join("plugins");
+            if resources.is_dir() {
+                dirs.push(resources);
+            }
+        }
+    }
+    dirs
+}
+
+fn scan_one_dir(plugins_dir: &Path, origin: PluginOrigin) -> Vec<ScannedPlugin> {
+    let Ok(entries) = std::fs::read_dir(plugins_dir) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<(String, PathBuf)> = entries
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            if name.starts_with('.') {
+                return None;
+            }
+            Some((name, e.path()))
+        })
+        .collect();
+    dirs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    dirs.into_iter()
+        .filter_map(|(dir_name, dir)| {
+            let manifest_path = dir.join("plugin.toml");
+            if !manifest_path.is_file() {
+                return None;
+            }
+            let manifest_path_str = manifest_path.display().to_string();
+            let entry = match validate_manifest_file(&manifest_path) {
+                Ok(manifest) => PluginListEntry {
+                    id: manifest.plugin.id,
+                    manifest_path: manifest_path_str,
+                    status: "valid".to_string(),
+                    enabled: true,
+                    name: Some(manifest.plugin.name),
+                    version: Some(manifest.plugin.version),
+                    api_version: Some(manifest.plugin.api_version),
+                    error: None,
+                },
+                Err(err) => PluginListEntry {
+                    id: dir_name.clone(),
+                    manifest_path: manifest_path_str,
+                    status: "invalid".to_string(),
+                    enabled: false,
+                    name: None,
+                    version: None,
+                    api_version: None,
+                    error: Some(err.to_string()),
+                },
+            };
+            Some(ScannedPlugin {
+                entry,
+                plugin_dir: dir,
+                origin,
+                dir_name,
+            })
+        })
+        .collect()
+}
+
+/// Scan user and bundled plugin directories. User-installed plugins shadow
+/// bundled plugins with the same plugin id; later bundled dirs shadow earlier
+/// ones. Results are sorted by immediate directory name.
+pub fn scan_catalog(plugins_dir: &Path, bundled_dirs: &[PathBuf]) -> Vec<ScannedPlugin> {
+    let mut scanned: Vec<ScannedPlugin> = Vec::new();
+    let mut sources: Vec<(&Path, PluginOrigin)> = bundled_dirs
+        .iter()
+        .map(|dir| (dir.as_path(), PluginOrigin::Bundled))
+        .collect();
+    sources.push((plugins_dir, PluginOrigin::User));
+
+    for (dir, origin) in sources {
+        for plugin in scan_one_dir(dir, origin) {
+            if let Some(existing) = scanned
+                .iter_mut()
+                .find(|existing| existing.entry.id == plugin.entry.id)
+            {
+                *existing = plugin;
+            } else {
+                scanned.push(plugin);
+            }
+        }
+    }
+    scanned.sort_by(|a, b| {
+        a.dir_name
+            .cmp(&b.dir_name)
+            .then_with(|| a.entry.id.cmp(&b.entry.id))
+            .then_with(|| match (a.origin, b.origin) {
+                (PluginOrigin::User, PluginOrigin::Bundled) => std::cmp::Ordering::Less,
+                (PluginOrigin::Bundled, PluginOrigin::User) => std::cmp::Ordering::Greater,
+                _ => std::cmp::Ordering::Equal,
+            })
+    });
+    scanned
+}
+
+fn catalog_entries(scanned: Vec<ScannedPlugin>) -> Vec<PluginListEntry> {
+    scanned.into_iter().map(|plugin| plugin.entry).collect()
+}
+
+/// Scan `<plugins_dir>/*/plugin.toml` (user directory only), sorted by immediate
+/// directory name. Missing plugins dir yields an empty list.
+pub fn scan(plugins_dir: &Path) -> Vec<PluginListEntry> {
+    catalog_entries(scan_catalog(plugins_dir, &[]))
+}
+
+fn scan_all_entries(plugins_dir: &Path) -> Vec<PluginListEntry> {
+    catalog_entries(scan_catalog(plugins_dir, &bundled_plugins_dirs()))
+}
+
+#[derive(Debug, Serialize)]
+struct ToggleOutput<'a> {
+    id: &'a str,
+    enabled: bool,
+}
+
+/// Sync valid discovered plugins into the `plugins` table, returning entries
+/// with `enabled` merged from the database.
+pub(crate) fn sync_plugins(
+    db: &Database,
+    entries: Vec<PluginListEntry>,
+) -> Result<Vec<PluginListEntry>> {
+    let now = chrono::Utc::now().to_rfc3339();
+    let repo = db.plugin_repo();
+    let mut synced = Vec::with_capacity(entries.len());
+    for mut entry in entries {
+        if entry.status != "valid" {
+            entry.enabled = false;
+            synced.push(entry);
+            continue;
+        }
+        let existing = repo.get(&entry.id)?;
+        let enabled = existing.as_ref().map(|r| r.enabled).unwrap_or(true);
+        let installed_at = existing
+            .map(|r| r.installed_at)
+            .unwrap_or_else(|| now.clone());
+        let record = PluginRecord {
+            id: entry.id.clone(),
+            name: entry.name.clone().unwrap_or_default(),
+            version: entry.version.clone().unwrap_or_default(),
+            api_version: entry.api_version.clone().unwrap_or_default(),
+            enabled,
+            installed_at,
+            updated_at: now.clone(),
+        };
+        repo.upsert(&record)?;
+        entry.enabled = enabled;
+        synced.push(entry);
+    }
+    Ok(synced)
+}
+
+fn list(db: &Database, plugins_dir: &Path, format: Format) -> Result<()> {
+    let entries = sync_plugins(db, scan_all_entries(plugins_dir))?;
+    match format {
+        Format::Json => println!("{}", serde_json::to_string_pretty(&entries)?),
+        Format::Table => {
+            for entry in &entries {
+                let version = entry.version.as_deref().unwrap_or("-");
+                let enabled = if entry.enabled { "enabled" } else { "disabled" };
+                print!("{}  {}  {}  {}", entry.id, version, entry.status, enabled);
+                if let Some(err) = &entry.error {
+                    print!("  {err}");
+                }
+                println!();
+            }
+        }
+    }
+    Ok(())
+}
+
+fn info(db: &Database, plugins_dir: &Path, id: &str, format: Format) -> Result<()> {
+    let entry = sync_plugins(db, scan_all_entries(plugins_dir))?
+        .into_iter()
+        .find(|e| e.id == id && e.status == "valid");
+    let Some(entry) = entry else {
+        anyhow::bail!("plugin not found: {id}");
+    };
+    let manifest = validate_manifest_file(Path::new(&entry.manifest_path))
+        .map_err(|e| anyhow::anyhow!("plugin not found: {id} ({e})"))?;
+
+    let output = PluginInfoOutput {
+        id: manifest.plugin.id,
+        name: manifest.plugin.name,
+        version: manifest.plugin.version,
+        api_version: manifest.plugin.api_version,
+        description: manifest.plugin.description,
+        author: manifest.plugin.author,
+        entrypoint: manifest.entrypoint,
+        capabilities: manifest.capabilities,
+        permissions: manifest.permissions,
+        manifest_path: entry.manifest_path,
+        enabled: entry.enabled,
+    };
+
+    match format {
+        Format::Json => println!("{}", serde_json::to_string_pretty(&output)?),
+        Format::Table => {
+            println!("id:           {}", output.id);
+            println!("name:         {}", output.name);
+            println!("version:      {}", output.version);
+            println!("api_version:  {}", output.api_version);
+            println!(
+                "description:  {}",
+                output.description.as_deref().unwrap_or("-")
+            );
+            println!("author:       {}", output.author.as_deref().unwrap_or("-"));
+            println!("manifest:     {}", output.manifest_path);
+            println!("enabled:      {}", output.enabled);
+            let command = if output.entrypoint.args.is_empty() {
+                output.entrypoint.command.clone()
+            } else {
+                format!(
+                    "{} {}",
+                    output.entrypoint.command,
+                    output.entrypoint.args.join(" ")
+                )
+            };
+            println!("entrypoint:   {command}");
+            println!(
+                "capabilities: project_actions={} project_metadata={} ui_contributions={} lifecycle_hooks={}",
+                output.capabilities.project_actions,
+                output.capabilities.project_metadata,
+                output.capabilities.ui_contributions,
+                output.capabilities.lifecycle_hooks,
+            );
+            println!(
+                "permissions:  filesystem=[{}] process_execution={} network={}",
+                output.permissions.filesystem.join(", "),
+                output.permissions.process_execution,
+                output.permissions.network,
+            );
+        }
+    }
+    Ok(())
+}
+
+fn validate(path: &Path, format: Format) -> Result<i32> {
+    let manifest_path = if path.is_dir() {
+        path.join("plugin.toml")
+    } else {
+        path.to_path_buf()
+    };
+
+    match validate_manifest_file(&manifest_path) {
+        Ok(manifest) => {
+            match format {
+                Format::Json => {
+                    let output = ValidateOutput {
+                        valid: true,
+                        manifest: Some(manifest),
+                        error: None,
+                    };
+                    println!("{}", serde_json::to_string_pretty(&output)?);
+                }
+                Format::Table => {
+                    println!("valid: {} {}", manifest.plugin.id, manifest.plugin.version);
+                }
+            }
+            Ok(0)
+        }
+        Err(err) => {
+            let message = err.to_string();
+            match format {
+                Format::Json => {
+                    let output = ValidateOutput {
+                        valid: false,
+                        manifest: None,
+                        error: Some(message),
+                    };
+                    println!("{}", serde_json::to_string_pretty(&output)?);
+                }
+                Format::Table => {
+                    eprintln!("invalid: {message}");
+                }
+            }
+            Ok(1)
+        }
+    }
+}
+
+fn set_enabled(
+    db: &Database,
+    plugins_dir: &Path,
+    id: &str,
+    enabled: bool,
+    format: Format,
+) -> Result<()> {
+    let entries = sync_plugins(db, scan_all_entries(plugins_dir))?;
+    if !entries.iter().any(|e| e.id == id && e.status == "valid") {
+        anyhow::bail!("plugin not found: {id}");
+    }
+    if !db.plugin_repo().set_enabled(id, enabled)? {
+        anyhow::bail!("plugin not found: {id}");
+    }
+    match format {
+        Format::Json => println!("{}", serde_json::to_string(&ToggleOutput { id, enabled })?),
+        Format::Table => {
+            if enabled {
+                println!("enabled: {id}");
+            } else {
+                println!("disabled: {id}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+struct InstallOutput {
+    id: String,
+    name: String,
+    version: String,
+    path: String,
+}
+
+#[derive(Debug, Serialize)]
+struct RemoveOutput {
+    id: String,
+    path: String,
+}
+
+fn unique_staging_name(prefix: &str, id: &str) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    format!(".{prefix}-{id}-{}-{nanos}", std::process::id())
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else if file_type.is_file() {
+            std::fs::copy(&from, &to)?;
+        } else {
+            anyhow::bail!("unsupported entry in plugin directory: {}", from.display());
+        }
+    }
+    Ok(())
+}
+
+fn resolve_install_source(path: &Path) -> Result<(PathBuf, PathBuf)> {
+    if path.is_dir() {
+        return Ok((path.to_path_buf(), path.join("plugin.toml")));
+    }
+    if path.is_file() {
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        return Ok((parent, path.to_path_buf()));
+    }
+    anyhow::bail!("plugin path not found: {}", path.display());
+}
+
+fn install(
+    db: &Database,
+    plugins_dir: &Path,
+    path: &Path,
+    force: bool,
+    format: Format,
+) -> Result<()> {
+    let (source_dir, manifest_path) = resolve_install_source(path)?;
+    let manifest = validate_manifest_file(&manifest_path).map_err(|error| {
+        anyhow::anyhow!(
+            "invalid plugin manifest at {}: {error}",
+            manifest_path.display()
+        )
+    })?;
+    let id = manifest.plugin.id.clone();
+
+    std::fs::create_dir_all(plugins_dir)?;
+    let canonical_plugins = std::fs::canonicalize(plugins_dir)?;
+    let source_canon = std::fs::canonicalize(&source_dir)?;
+    let destination = plugins_dir.join(&id);
+    let canonical_destination = canonical_plugins.join(&id);
+
+    if source_canon == canonical_destination || source_canon.starts_with(&canonical_destination) {
+        anyhow::bail!("plugin already installed from the same path: {id}");
+    }
+    if canonical_destination.starts_with(&source_canon) {
+        anyhow::bail!(
+            "source directory must not contain the plugins directory: {}",
+            source_dir.display()
+        );
+    }
+    if destination.exists() && !force {
+        anyhow::bail!("plugin already installed: {id} (use --force to reinstall)");
+    }
+
+    let staging = canonical_plugins.join(unique_staging_name("installing", &id));
+    let copy_result = copy_dir_recursive(&source_canon, &staging);
+    if let Err(error) = copy_result {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(error);
+    }
+    if destination.exists()
+        && let Err(error) = std::fs::remove_dir_all(&destination)
+    {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(error.into());
+    }
+    if let Err(error) = std::fs::rename(&staging, &destination) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(error.into());
+    }
+
+    sync_plugins(db, scan_all_entries(plugins_dir))?;
+
+    let output = InstallOutput {
+        id: id.clone(),
+        name: manifest.plugin.name,
+        version: manifest.plugin.version,
+        path: destination.display().to_string(),
+    };
+    match format {
+        Format::Json => println!("{}", serde_json::to_string_pretty(&output)?),
+        Format::Table => println!(
+            "installed: {} {} ({})",
+            output.id, output.version, output.path
+        ),
+    }
+    Ok(())
+}
+
+fn remove(db: &Database, plugins_dir: &Path, id: &str, format: Format) -> Result<()> {
+    let user_plugins = scan_one_dir(plugins_dir, PluginOrigin::User);
+    let Some(scanned) = user_plugins
+        .into_iter()
+        .find(|plugin| plugin.entry.id == id)
+    else {
+        let bundled = scan_catalog(plugins_dir, &bundled_plugins_dirs())
+            .into_iter()
+            .any(|plugin| plugin.entry.id == id && plugin.origin == PluginOrigin::Bundled);
+        if bundled {
+            anyhow::bail!("bundled plugin cannot be removed: {id}");
+        }
+        anyhow::bail!("plugin not found: {id}");
+    };
+
+    let canonical_plugins = std::fs::canonicalize(plugins_dir)?;
+    let canonical_target = std::fs::canonicalize(&scanned.plugin_dir)?;
+    if canonical_target.parent() != Some(canonical_plugins.as_path())
+        || canonical_target == canonical_plugins
+    {
+        anyhow::bail!(
+            "refusing to remove plugin path outside plugins directory: {}",
+            scanned.plugin_dir.display()
+        );
+    }
+
+    let bundled_fallback = bundled_plugins_dirs().iter().any(|dir| {
+        scan_one_dir(dir, PluginOrigin::Bundled)
+            .iter()
+            .any(|plugin| plugin.entry.id == scanned.entry.id && plugin.entry.status == "valid")
+    });
+    let removed_path = scanned.plugin_dir.display().to_string();
+    let trash = canonical_plugins.join(unique_staging_name("removing", &scanned.entry.id));
+    std::fs::rename(&canonical_target, &trash)?;
+    let db_result = (|| -> Result<()> {
+        db.contribution_repo().remove_owner(&scanned.entry.id)?;
+        if !bundled_fallback {
+            db.plugin_repo().remove(&scanned.entry.id)?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = db_result {
+        let _ = std::fs::rename(&trash, &canonical_target);
+        return Err(error);
+    }
+    std::fs::remove_dir_all(&trash)?;
+    // Sync remaining plugins so a user-installed override that shadowed a
+    // bundled plugin reveals the bundled entry again (if present).
+    sync_plugins(db, scan_all_entries(plugins_dir))?;
+
+    let output = RemoveOutput {
+        id: scanned.entry.id,
+        path: removed_path,
+    };
+    match format {
+        Format::Json => println!("{}", serde_json::to_string_pretty(&output)?),
+        Format::Table => println!("removed: {} ({})", output.id, output.path),
+    }
+    Ok(())
+}
+
+/// Run a plugin subcommand; returns the process exit code.
+pub fn run(cmd: PluginCommands, plugins_dir: &Path, db: &Database, format: Format) -> Result<i32> {
+    match cmd {
+        PluginCommands::List => {
+            list(db, plugins_dir, format)?;
+            Ok(0)
+        }
+        PluginCommands::Info { id } => {
+            info(db, plugins_dir, &id, format)?;
+            Ok(0)
+        }
+        PluginCommands::Validate { path } => validate(&path, format),
+        PluginCommands::Enable { id } => {
+            set_enabled(db, plugins_dir, &id, true, format)?;
+            Ok(0)
+        }
+        PluginCommands::Disable { id } => {
+            set_enabled(db, plugins_dir, &id, false, format)?;
+            Ok(0)
+        }
+        PluginCommands::Install { path, force } => {
+            install(db, plugins_dir, &path, force, format)?;
+            Ok(0)
+        }
+        PluginCommands::Remove { id } => {
+            remove(db, plugins_dir, &id, format)?;
+            Ok(0)
+        }
+        PluginCommands::Actions => {
+            actions(plugins_dir, db, format)?;
+            Ok(0)
+        }
+        PluginCommands::Run {
+            command_id,
+            project,
+            args,
+        } => run_action(plugins_dir, db, &command_id, project.as_deref(), &args),
+    }
+}
+
+/// `plugin actions`: the palette actions active plugins declare (V3 §8.1).
+///
+/// One bounded collection pass, same rules as `list --facts`: a plugin that
+/// stalls or misbehaves contributes nothing and the command still exits 0.
+fn actions(plugins_dir: &Path, _db: &Database, format: Format) -> Result<()> {
+    let data_dir = plugins_dir.parent().unwrap_or(plugins_dir).to_path_buf();
+    let db_path = data_dir.join("database.sqlite");
+    let collected = block_on(crate::collect::collect_actions(&data_dir, &db_path));
+    match format {
+        Format::Json => println!("{}", serde_json::to_string_pretty(&collected)?),
+        Format::Table => {
+            if collected.is_empty() {
+                println!("(no plugin actions)");
+            }
+            for action in &collected {
+                println!("{}\t{}\t{}", action.id, action.title, action.plugin_id);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `plugin run`: dispatch one action to the plugin that declares it.
+///
+/// The action's own `command.execute` still passes the permission policy's
+/// confirmation hook, exactly as any other call would.
+fn run_action(
+    plugins_dir: &Path,
+    _db: &Database,
+    command_id: &str,
+    project: Option<&str>,
+    args: &str,
+) -> Result<i32> {
+    let data_dir = plugins_dir.parent().unwrap_or(plugins_dir).to_path_buf();
+    let db_path = data_dir.join("database.sqlite");
+    let mut params: serde_json::Value = serde_json::from_str(args)
+        .map_err(|e| anyhow::anyhow!("--args is not a JSON object: {e}"))?;
+    if !params.is_object() {
+        anyhow::bail!("--args must be a JSON object");
+    }
+    if let Some(project) = project {
+        // Resolve first, so a typo is an error rather than a plugin call with
+        // a path that does not exist.
+        let registry = registry_at(&data_dir)?;
+        let resolved = crate::commands::resolve(&registry, project)?;
+        let object = params.as_object_mut().expect("checked object above");
+        object.insert(
+            "project_id".to_string(),
+            serde_json::Value::String(resolved.id.to_string()),
+        );
+        let action_args = object
+            .entry("args")
+            .or_insert_with(|| serde_json::json!({}));
+        if !action_args.is_object() {
+            anyhow::bail!("--args.args must be a JSON object");
+        }
+        action_args
+            .as_object_mut()
+            .expect("checked object above")
+            .insert(
+                "root_path".to_string(),
+                serde_json::Value::String(resolved.root_path.display().to_string()),
+            );
+    }
+    match block_on(crate::collect::run_action(
+        &data_dir, &db_path, command_id, params,
+    )) {
+        Ok(result) => {
+            println!("{}", serde_json::to_string_pretty(&result)?);
+            Ok(0)
+        }
+        Err(error) => {
+            eprintln!("Error: {error}");
+            Ok(1)
+        }
+    }
+}
+
+/// A single-threaded runtime for one bounded plugin pass. Built per call so
+/// `plugin actions` / `plugin run` keep the same shape as the other
+/// collection commands.
+fn block_on<F: std::future::Future>(future: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a tokio runtime can always be built")
+        .block_on(future)
+}
+
+/// A registry over the data directory's database, opened and migrated on the
+/// spot (`plugin run --project` needs to resolve a name to a root path).
+fn registry_at(data_dir: &Path) -> Result<rex_explorer_core::registry::Registry> {
+    use rex_explorer_storage::store_impl::SqliteStore;
+    let mut store_db = Database::open(&data_dir.join("database.sqlite"))?;
+    store_db.migrate()?;
+    Ok(rex_explorer_core::registry::Registry::new(Box::new(
+        SqliteStore::new(store_db),
+    )))
+}

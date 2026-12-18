@@ -1,0 +1,790 @@
+//! Mouse input for the right-sidebar panel (see `docs/panel-mouse.md`).
+//!
+//! Deliberately tiny and dependency-free. It does three things, and nothing
+//! else:
+//!
+//! 1. Turns mouse reporting on for the pane's own tty (`DECSET 1003`, all
+//!    motion plus button events, and `DECSET 1006`, SGR coordinates) and
+//!    turns it off again on drop. A pane left in mouse mode swallows the
+//!    wheel and the app's click-to-focus, so the restore is `Drop`-guaranteed.
+//! 2. Reads stdin bytes and picks out SGR mouse reports
+//!    (`ESC [ < b ; x ; y M`): left presses, motion for the hand pointer,
+//!    wheel up/down for content scrolling. A small set of keys (arrows,
+//!    j/k, digits, n/t/f/r, Enter, PageUp/PageDown) is also recognized so
+//!    the focused panel works without a mouse.
+//! 3. Converts 1-based terminal coordinates to 0-based frame rows/columns.
+//!
+//! No `crossterm`, no alt-screen: the sequences are the standard DECSET ones
+//! a shell writes, and the pane's tty is the only place they go.
+
+use std::io::{Read, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// `DECSET` with `1006, 1003, 1000` (SGR coordinates, all motion, button
+/// events) plus `?25l` hiding the terminal cursor: a live panel is painted
+/// output, not a prompt, and the visible cursor box under the frame looked
+/// like an input.
+const MOUSE_ON: &[u8] = b"\x1b[?1006h\x1b[?1003h\x1b[?1000h\x1b[?25l";
+/// The same modes off, the hand pointer reset, and the cursor visible again
+/// on exit.
+const MOUSE_OFF: &[u8] = b"\x1b[?25h\x1b]22;default\x1b\\\x1b[?1003l\x1b[?1000l\x1b[?1006l";
+
+/// A mouse press at a 0-based terminal cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Click {
+    /// 0-based row from the top of the screen — the frame line, because the
+    /// panel's redraw is home-anchored.
+    pub row: usize,
+    /// 0-based column.
+    pub col: usize,
+}
+
+/// A wheel notch. The viewer scrolls its viewport by one step per notch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scroll {
+    Up,
+    Down,
+}
+
+/// A key the focused panel recognizes. Kept small on purpose: navigation,
+/// row jump, and the panel's own view/refresh actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Key {
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Enter,
+    Escape,
+    Backspace,
+    Char(char),
+}
+
+/// One recognized panel/viewer input. The panel takes left presses, motion
+/// for the pointer, wheel notches, and a few keys; the viewer takes wheel
+/// notches only. One reader feeds both so stdin has a single owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelInput {
+    Click(Click),
+    /// A right-button press at a 0-based cell. Opens the project context menu.
+    RightClick(Click),
+    /// Pointer motion at a 0-based cell. Used only for the hand pointer.
+    Hover(Click),
+    Scroll(Scroll),
+    Key(Key),
+    /// A Rex event said the panel's data changed; redraw without waiting
+    /// for the next timed tick. Carries no action of its own.
+    Wake,
+}
+
+/// The SGR mouse press a parser recognized. `M` is a press, `m` a release;
+/// only presses matter to these readers (wheel events are sent as presses
+/// only by xterm-style terminals).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SgrEvent {
+    LeftPress { x: usize, y: usize },
+    RightPress { x: usize, y: usize },
+    Move { x: usize, y: usize },
+    Wheel(Scroll),
+}
+
+/// Parse one SGR mouse report of the form `ESC [ < b ; x ; y M|m`.
+///
+/// `b` is the button/mods bitfield. The low two bits are the button (0 is
+/// left), bit 2 is shift, bit 3 is meta, bit 4 is ctrl, and 64/65 are wheel
+/// up/down (with the modifier bits in the low byte). Only plain or modified
+/// *left* and *right* presses become clicks and only wheel up/down becomes a
+/// scroll; middle, horizontal wheel, extra buttons, and every release are
+/// discarded.
+fn parse_sgr(payload: &[u8], final_byte: u8) -> Option<SgrEvent> {
+    if final_byte != b'M' {
+        return None;
+    }
+    let text = std::str::from_utf8(payload).ok()?;
+    let mut fields = text.split(';');
+    let button: u16 = fields.next()?.parse().ok()?;
+    let x: usize = fields.next()?.parse().ok()?;
+    let y: usize = fields.next()?.parse().ok()?;
+    if fields.next().is_some() {
+        return None;
+    }
+    if x == 0 || y == 0 {
+        // SGR coordinates are 1-based; a 0 means a malformed report.
+        return None;
+    }
+    // Modifier bits are 4 (shift), 8 (meta), 16 (ctrl); strip them and
+    // look at the remaining button code. 64 is wheel up, 65 wheel down.
+    let base = button & !0b11100;
+    match base {
+        64 => return Some(SgrEvent::Wheel(Scroll::Up)),
+        65 => return Some(SgrEvent::Wheel(Scroll::Down)),
+        _ => {}
+    }
+    if base & 32 != 0 {
+        // Motion report (1003): 35 is no-button motion; 32..34 are drags.
+        return Some(SgrEvent::Move { x, y });
+    }
+    match base {
+        0 => Some(SgrEvent::LeftPress { x, y }),
+        2 => Some(SgrEvent::RightPress { x, y }),
+        _ => {
+            // Middle/extra buttons and horizontal wheel (66/67).
+            None
+        }
+    }
+}
+
+/// Pull mouse presses out of an arbitrary byte stream, tolerating
+/// everything else.
+///
+/// Built as a small state machine rather than a "find ESC [" scan so a
+/// truncated sequence cannot desynchronise the stream: bytes that do not
+/// begin `ESC [ <` are dropped one at a time. A report split across two
+/// reads is kept in `pending` and completed by the next call, so a fast
+/// wheel burst never loses notches at read boundaries.
+#[derive(Default)]
+pub struct SgrReader {
+    pending: Vec<u8>,
+}
+
+/// One parsed input before it is narrowed to clicks, scrolls, or panel
+/// inputs. Keys share the stream with SGR reports so a panel reader never
+/// needs two stdin owners.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RawEvent {
+    LeftPress { x: usize, y: usize },
+    RightPress { x: usize, y: usize },
+    Move { x: usize, y: usize },
+    Wheel(Scroll),
+    Key(Key),
+}
+
+impl SgrReader {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn parse_pending(&mut self) -> Vec<RawEvent> {
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        {
+            let bytes = &self.pending;
+            while i < bytes.len() {
+                let byte = bytes[i];
+                if byte == 0x1b {
+                    // SGR mouse report: ESC [ < ...
+                    if bytes.get(i + 1) == Some(&b'[') && bytes.get(i + 2) == Some(&b'<') {
+                        let start = i + 3;
+                        let mut end = start;
+                        while end < bytes.len() && bytes[end] != b'M' && bytes[end] != b'm' {
+                            if !bytes[end].is_ascii_digit() && bytes[end] != b';' {
+                                break;
+                            }
+                            end += 1;
+                        }
+                        if end == bytes.len() {
+                            if end - start <= 32 {
+                                break;
+                            }
+                            i += 1;
+                            continue;
+                        }
+                        let final_byte = bytes[end];
+                        if final_byte == b'M' || final_byte == b'm' {
+                            if let Some(event) = parse_sgr(&bytes[start..end], final_byte) {
+                                out.push(match event {
+                                    SgrEvent::LeftPress { x, y } => RawEvent::LeftPress { x, y },
+                                    SgrEvent::RightPress { x, y } => RawEvent::RightPress { x, y },
+                                    SgrEvent::Move { x, y } => RawEvent::Move { x, y },
+                                    SgrEvent::Wheel(scroll) => RawEvent::Wheel(scroll),
+                                });
+                            }
+                            i = end + 1;
+                            continue;
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    // CSI / SS3 key sequence (arrows, page keys).
+                    if bytes.get(i + 1) == Some(&b'[') || bytes.get(i + 1) == Some(&b'O') {
+                        let intro = bytes[i + 1];
+                        if intro == b'O' {
+                            if i + 2 >= bytes.len() {
+                                break;
+                            }
+                            let key = match bytes[i + 2] {
+                                b'A' => Some(Key::Up),
+                                b'B' => Some(Key::Down),
+                                _ => None,
+                            };
+                            if let Some(key) = key {
+                                out.push(RawEvent::Key(key));
+                            }
+                            i += 3;
+                            continue;
+                        }
+                        let mut j = i + 2;
+                        while j < bytes.len() && !(0x40..=0x7e).contains(&bytes[j]) {
+                            j += 1;
+                        }
+                        if j >= bytes.len() {
+                            if bytes.len() - i <= 16 {
+                                break;
+                            }
+                            i += 1;
+                            continue;
+                        }
+                        let key = match &bytes[i..=j] {
+                            b"\x1b[A" => Some(Key::Up),
+                            b"\x1b[B" => Some(Key::Down),
+                            b"\x1b[5~" => Some(Key::PageUp),
+                            b"\x1b[6~" => Some(Key::PageDown),
+                            _ => None,
+                        };
+                        if let Some(key) = key {
+                            out.push(RawEvent::Key(key));
+                        }
+                        i = j + 1;
+                        continue;
+                    }
+                    // A trailing ESC may be the start of a sequence split
+                    // across reads. A lone ESC with a following byte is the
+                    // Escape key; the following byte is parsed next.
+                    if i + 1 >= bytes.len() {
+                        break;
+                    }
+                    out.push(RawEvent::Key(Key::Escape));
+                    i += 1;
+                    continue;
+                }
+                if byte == b'\r' || byte == b'\n' {
+                    out.push(RawEvent::Key(Key::Enter));
+                    i += 1;
+                    continue;
+                }
+                if byte == 0x7f || byte == 0x08 {
+                    out.push(RawEvent::Key(Key::Backspace));
+                    i += 1;
+                    continue;
+                }
+                if byte.is_ascii_graphic() || byte == b' ' {
+                    out.push(RawEvent::Key(Key::Char(byte as char)));
+                    i += 1;
+                    continue;
+                }
+                i += 1;
+            }
+        }
+        self.pending.drain(..i);
+        out
+    }
+
+    fn feed(&mut self, bytes: &[u8]) -> Vec<SgrEvent> {
+        self.pending.extend_from_slice(bytes);
+        self.parse_pending()
+            .into_iter()
+            .filter_map(|event| match event {
+                RawEvent::LeftPress { x, y } => Some(SgrEvent::LeftPress { x, y }),
+                RawEvent::RightPress { x, y } => Some(SgrEvent::RightPress { x, y }),
+                RawEvent::Move { x, y } => Some(SgrEvent::Move { x, y }),
+                RawEvent::Wheel(scroll) => Some(SgrEvent::Wheel(scroll)),
+                RawEvent::Key(_) => None,
+            })
+            .collect()
+    }
+
+    fn feed_raw(&mut self, bytes: &[u8]) -> Vec<RawEvent> {
+        self.pending.extend_from_slice(bytes);
+        self.parse_pending()
+    }
+
+    /// Feed bytes read from the tty and return every left press completed
+    /// by this chunk, in order.
+    pub fn feed_clicks(&mut self, bytes: &[u8]) -> Vec<Click> {
+        self.feed(bytes)
+            .into_iter()
+            .filter_map(|event| match event {
+                SgrEvent::LeftPress { x, y } => Some(Click {
+                    row: y - 1,
+                    col: x - 1,
+                }),
+                SgrEvent::RightPress { .. } | SgrEvent::Move { .. } | SgrEvent::Wheel(_) => None,
+            })
+            .collect()
+    }
+
+    /// Feed bytes read from the tty and return every wheel notch completed
+    /// by this chunk, in order.
+    pub fn feed_scrolls(&mut self, bytes: &[u8]) -> Vec<Scroll> {
+        self.feed(bytes)
+            .into_iter()
+            .filter_map(|event| match event {
+                SgrEvent::Wheel(scroll) => Some(scroll),
+                SgrEvent::LeftPress { .. }
+                | SgrEvent::RightPress { .. }
+                | SgrEvent::Move { .. } => None,
+            })
+            .collect()
+    }
+
+    /// True when the only pending byte is a lone ESC, which may be the start
+    /// of a split sequence or the Escape key itself. The reader waits a short
+    /// moment for a second byte before treating it as Escape.
+    fn has_lone_escape(&self) -> bool {
+        self.pending == [0x1b]
+    }
+
+    /// Emit the pending lone ESC as the Escape key and clear it.
+    fn take_lone_escape(&mut self) -> Option<PanelInput> {
+        if self.has_lone_escape() {
+            self.pending.clear();
+            Some(PanelInput::Key(Key::Escape))
+        } else {
+            None
+        }
+    }
+
+    /// Feed bytes from the tty and return both left presses and wheel
+    /// notches, in arrival order. Used by the panel, which takes clicks on
+    /// its rows and the wheel on its scrollable workspace content.
+    pub fn feed_inputs(&mut self, bytes: &[u8]) -> Vec<PanelInput> {
+        self.feed_raw(bytes)
+            .into_iter()
+            .map(|event| match event {
+                RawEvent::LeftPress { x, y } => PanelInput::Click(Click {
+                    row: y - 1,
+                    col: x - 1,
+                }),
+                RawEvent::RightPress { x, y } => PanelInput::RightClick(Click {
+                    row: y - 1,
+                    col: x - 1,
+                }),
+                RawEvent::Move { x, y } => PanelInput::Hover(Click {
+                    row: y - 1,
+                    col: x - 1,
+                }),
+                RawEvent::Wheel(scroll) => PanelInput::Scroll(scroll),
+                RawEvent::Key(key) => PanelInput::Key(key),
+            })
+            .collect()
+    }
+
+    /// Every complete left-press in `bytes`, in order. Incomplete trailing
+    /// sequences are ignored (the next read brings the rest).
+    pub fn clicks(bytes: &[u8]) -> Vec<Click> {
+        Self::new().feed_clicks(bytes)
+    }
+
+    /// Every complete wheel notch in `bytes`, in order.
+    pub fn scrolls(bytes: &[u8]) -> Vec<Scroll> {
+        Self::new().feed_scrolls(bytes)
+    }
+}
+
+/// Puts the terminal into the mode the panel needs: mouse reporting on, the
+/// terminal cursor hidden (the frame is output, not a prompt), and the tty
+/// in non-canonical ("cbreak") mode so a mouse report — which has no
+/// trailing newline — reaches the reader immediately instead of sitting in
+/// the line discipline until one arrives. Echo is off too, so the raw
+/// `ESC[<…M` bytes are never printed over the frame.
+///
+/// `Drop` restores the original termios, the mouse modes and the visible
+/// cursor, including on panic unwinds.
+pub struct MouseMode {
+    original: Option<libc::termios>,
+}
+
+impl MouseMode {
+    pub fn enable() -> std::io::Result<Self> {
+        let original = raw_termios()?;
+        // VMIN=1/VTIME=0: read returns as soon as one byte is available.
+        // ICANON would hold the ESC [ < … report back, and ECHO would paint
+        // it on screen — both were what a first live click hit.
+        let mut raw = original;
+        raw.c_lflag &= !(libc::ICANON | libc::ECHO);
+        raw.c_cc[libc::VMIN] = 1;
+        raw.c_cc[libc::VTIME] = 0;
+        set_termios(&raw)?;
+        let mut out = std::io::stdout();
+        out.write_all(MOUSE_ON)?;
+        out.flush()?;
+        Ok(Self {
+            original: Some(original),
+        })
+    }
+}
+
+impl Drop for MouseMode {
+    fn drop(&mut self) {
+        let mut out = std::io::stdout();
+        let _ = out.write_all(MOUSE_OFF);
+        let _ = out.flush();
+        if let Some(original) = self.original.take() {
+            let _ = set_termios(&original);
+        }
+    }
+}
+
+/// The tty's current settings, or an error when stdin is not a terminal.
+fn raw_termios() -> std::io::Result<libc::termios> {
+    // SAFETY: `tcgetattr` only writes into the provided struct, and the fd
+    // is the process's own stdin, which the caller checked is a tty.
+    let mut termios = std::mem::MaybeUninit::<libc::termios>::uninit();
+    let rc = unsafe { libc::tcgetattr(libc::STDIN_FILENO, termios.as_mut_ptr()) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { termios.assume_init() })
+}
+
+fn set_termios(termios: &libc::termios) -> std::io::Result<()> {
+    // SAFETY: `tcsetattr` reads the struct it is given; `TCSANOW` applies
+    // immediately and does not touch anything else about the terminal.
+    let rc = unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, termios) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Spawn a thread that reads stdin and sends each click through `sink`.
+///
+/// The channel is the wake-up: the panel's refresh loop waits on it with a
+/// timeout, so a click is acted on the moment it arrives instead of sitting
+/// in a queue until the next tick — a click that only worked `--refresh`
+/// seconds later read as a dead button.
+///
+/// Returns nothing the caller can join; the reader checks `stop` between
+/// reads, so a Ctrl-C exit does not hang on a blocked read (the process also
+/// exits without joining it — stdin reads do not survive exit, and the
+/// `MouseMode` drop has already restored the pane).
+pub fn spawn_reader(stop: Arc<AtomicBool>, sink: std::sync::mpsc::Sender<Click>) {
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        let mut lock = stdin.lock();
+        let mut buf = [0u8; 256];
+        let mut parser = SgrReader::new();
+        while !stop.load(Ordering::Relaxed) {
+            match lock.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    for click in parser.feed_clicks(&buf[..n]) {
+                        if sink.send(click).is_err() {
+                            // The loop is gone; nothing left to read for.
+                            return;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+}
+
+/// Spawn a thread that reads stdin and sends clicks and wheel notches
+/// through `sink`, for the panel's workspace content. Same reader loop as
+/// [`spawn_reader`], with one channel carrying both event kinds.
+pub fn spawn_input_reader(stop: Arc<AtomicBool>, sink: std::sync::mpsc::Sender<PanelInput>) {
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 256];
+        let mut parser = SgrReader::new();
+        while !stop.load(Ordering::Relaxed) {
+            // A lone ESC could be the Escape key or the first byte of a split
+            // arrow/report sequence. Give the rest 40 ms to arrive, then emit
+            // it instead of leaving it stuck until some unrelated key.
+            if parser.has_lone_escape() {
+                let mut pfd = libc::pollfd {
+                    fd: libc::STDIN_FILENO,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: `poll` only reads the one descriptor in `pfd` and
+                // writes its `revents`; `pfd` is a valid local for the call.
+                let ready = unsafe { libc::poll(&mut pfd, 1, 40) };
+                if ready == 0 {
+                    if let Some(escape) = parser.take_lone_escape()
+                        && sink.send(escape).is_err()
+                    {
+                        return;
+                    }
+                    continue;
+                }
+                if ready < 0 {
+                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+            }
+            // SAFETY: `read` writes at most `buf.len()` bytes into `buf`, a
+            // valid mutable buffer, and reads from our own stdin descriptor.
+            let n = unsafe { libc::read(libc::STDIN_FILENO, buf.as_mut_ptr().cast(), buf.len()) };
+            if n < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if n == 0 {
+                break;
+            }
+            for input in parser.feed_inputs(&buf[..n as usize]) {
+                if sink.send(input).is_err() {
+                    return;
+                }
+            }
+        }
+    });
+}
+
+/// Spawn a thread that reads stdin and sends each wheel notch through
+/// `sink`. Same shape as [`spawn_reader`], for the content-area viewer's
+/// scroll viewport.
+pub fn spawn_scroll_reader(stop: Arc<AtomicBool>, sink: std::sync::mpsc::Sender<Scroll>) {
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        let mut lock = stdin.lock();
+        let mut buf = [0u8; 256];
+        let mut parser = SgrReader::new();
+        while !stop.load(Ordering::Relaxed) {
+            match lock.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    for scroll in parser.feed_scrolls(&buf[..n]) {
+                        if sink.send(scroll).is_err() {
+                            return;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_a_left_press_as_zero_based() {
+        // \x1b[<0;6;4M is (col 6, row 4) 1-based — the sequence the live
+        // probe recorded for a click at the 0-based cell (5, 3).
+        let clicks = SgrReader::clicks(b"\x1b[<0;6;4M");
+        assert_eq!(
+            clicks,
+            vec![Click { row: 3, col: 5 }],
+            "coordinates arrive 1-based and are converted"
+        );
+    }
+
+    #[test]
+    fn modified_left_press_still_counts() {
+        // Ctrl-left is button 16+0: the panel's rows do not care which
+        // modifier was held, only that the left button went down.
+        assert_eq!(SgrReader::clicks(b"\x1b[<16;2;2M").len(), 1);
+    }
+
+    #[test]
+    fn a_right_press_is_a_right_click_input_but_not_a_left_click() {
+        let mut parser = SgrReader::new();
+        assert_eq!(
+            parser.feed_inputs(b"\x1b[<2;6;4M"),
+            vec![PanelInput::RightClick(Click { row: 3, col: 5 })]
+        );
+        assert!(SgrReader::clicks(b"\x1b[<2;6;4M").is_empty());
+        assert!(SgrReader::scrolls(b"\x1b[<2;6;4M").is_empty());
+    }
+
+    #[test]
+    fn backspace_is_recognized_for_inline_project_rename() {
+        let mut parser = SgrReader::new();
+        assert_eq!(
+            parser.feed_inputs(b"ab\x7fc"),
+            vec![
+                PanelInput::Key(Key::Char('a')),
+                PanelInput::Key(Key::Char('b')),
+                PanelInput::Key(Key::Backspace),
+                PanelInput::Key(Key::Char('c')),
+            ]
+        );
+    }
+
+    #[test]
+    fn releases_wheel_and_other_buttons_are_ignored() {
+        // Release (m final byte) and wheel (64) must not become clicks;
+        // otherwise the wheel would switch sessions while scrolling.
+        assert!(SgrReader::clicks(b"\x1b[<0;6;4m").is_empty(), "release");
+        assert!(SgrReader::clicks(b"\x1b[<64;6;4M").is_empty(), "wheel up");
+        assert!(SgrReader::clicks(b"\x1b[<65;6;4M").is_empty(), "wheel down");
+        assert!(SgrReader::clicks(b"\x1b[<2;6;4M").is_empty(), "right");
+        assert!(SgrReader::clicks(b"\x1b[<1;6;4M").is_empty(), "middle");
+    }
+
+    #[test]
+    fn wheel_notches_become_scrolls_not_clicks() {
+        // SGR button 64 = wheel up, 65 = wheel down. A release (`m`) and
+        // horizontal wheel (66/67) are ignored so one notch never double
+        // scrolls and sideways gestures do nothing.
+        assert_eq!(
+            SgrReader::scrolls(b"\x1b[<64;6;4M\x1b[<65;6;4M"),
+            vec![Scroll::Up, Scroll::Down]
+        );
+        assert!(
+            SgrReader::scrolls(b"\x1b[<64;6;4m").is_empty(),
+            "release form"
+        );
+        assert!(
+            SgrReader::scrolls(b"\x1b[<66;6;4M").is_empty(),
+            "wheel left"
+        );
+        assert!(
+            SgrReader::scrolls(b"\x1b[<67;6;4M").is_empty(),
+            "wheel right"
+        );
+        // Modifier bits (shift=4) do not change the wheel direction.
+        assert_eq!(SgrReader::scrolls(b"\x1b[<68;6;4M"), vec![Scroll::Up]);
+        // A left press stays a click and produces no scroll.
+        assert!(SgrReader::scrolls(b"\x1b[<0;6;4M").is_empty());
+        assert_eq!(
+            SgrReader::clicks(b"\x1b[<0;6;4M\x1b[<65;7;5M"),
+            vec![Click { row: 3, col: 5 }]
+        );
+    }
+
+    #[test]
+    fn key_sequences_are_not_clicks() {
+        // The panel takes no keys: an arrow key, a plain letter, and a
+        // truncated mouse report all produce nothing and do not disturb a
+        // later real click in the same buffer.
+        let bytes = b"\x1b[Aq\x1b[<0;6\x1b[<0;9;2M";
+        let clicks = SgrReader::clicks(bytes);
+        assert_eq!(clicks, vec![Click { row: 1, col: 8 }]);
+    }
+
+    #[test]
+    fn a_report_split_across_reads_is_kept_pending() {
+        // A sustained wheel burst arrives in 256-byte reads that can end in
+        // the middle of an SGR report. Feeding the stream in small chunks
+        // must still yield every notch, in order.
+        let stream = b"\x1b[<65;10;10M\x1b[<65;11;10M\x1b[<64;12;10M";
+        let mut parser = SgrReader::new();
+        let mut scrolls = Vec::new();
+        for chunk in stream.chunks(5) {
+            scrolls.extend(parser.feed_scrolls(chunk));
+        }
+        assert_eq!(
+            scrolls,
+            vec![Scroll::Down, Scroll::Down, Scroll::Up],
+            "no notch lost at a chunk boundary"
+        );
+        assert_eq!(scrolls.len(), 3);
+    }
+
+    #[test]
+    fn malformed_reports_are_dropped() {
+        assert!(SgrReader::clicks(b"\x1b[<0;0;4M").is_empty(), "x=0");
+        assert!(SgrReader::clicks(b"\x1b[<0;6;0M").is_empty(), "y=0");
+        assert!(
+            SgrReader::clicks(b"\x1b[<0;6;4;1M").is_empty(),
+            "extra field"
+        );
+        assert!(SgrReader::clicks(b"\x1b[<a;b;cM").is_empty(), "not numeric");
+    }
+
+    #[test]
+    fn the_live_cursor_is_hidden_and_restored_on_exit() {
+        assert!(MOUSE_ON.ends_with(b"\x1b[?25l"));
+        assert!(MOUSE_OFF.starts_with(b"\x1b[?25h"));
+    }
+
+    #[test]
+    fn feed_inputs_preserves_clicks_and_wheel_order() {
+        let mut parser = SgrReader::new();
+        let inputs = parser.feed_inputs(b"\x1b[<0;6;4M\x1b[<65;6;4M\x1b[<64;6;4M");
+        assert_eq!(
+            inputs,
+            vec![
+                PanelInput::Click(Click { row: 3, col: 5 }),
+                PanelInput::Scroll(Scroll::Down),
+                PanelInput::Scroll(Scroll::Up),
+            ]
+        );
+    }
+
+    #[test]
+    fn motion_becomes_hover_not_click_or_scroll() {
+        // 1003 motion with no button is SGR button 35.
+        let mut parser = SgrReader::new();
+        assert_eq!(
+            parser.feed_inputs(b"\x1b[<35;7;5M"),
+            vec![PanelInput::Hover(Click { row: 4, col: 6 })]
+        );
+        assert!(SgrReader::clicks(b"\x1b[<35;7;5M").is_empty());
+        assert!(SgrReader::scrolls(b"\x1b[<35;7;5M").is_empty());
+        // A drag (motion + left button, 32) also updates the pointer and is
+        // not a new press.
+        assert_eq!(
+            parser.feed_inputs(b"\x1b[<32;8;5M"),
+            vec![PanelInput::Hover(Click { row: 4, col: 7 })]
+        );
+    }
+
+    #[test]
+    fn panel_keys_share_the_input_stream_with_mouse_reports() {
+        let mut parser = SgrReader::new();
+        let inputs = parser.feed_inputs(b"\x1b[A\x1b[B\x1bOA\x1b[5~\x1b[6~\x1b[<35;3;2M\r1nq");
+        assert_eq!(
+            inputs,
+            vec![
+                PanelInput::Key(Key::Up),
+                PanelInput::Key(Key::Down),
+                PanelInput::Key(Key::Up),
+                PanelInput::Key(Key::PageUp),
+                PanelInput::Key(Key::PageDown),
+                PanelInput::Hover(Click { row: 1, col: 2 }),
+                PanelInput::Key(Key::Enter),
+                PanelInput::Key(Key::Char('1')),
+                PanelInput::Key(Key::Char('n')),
+                PanelInput::Key(Key::Char('q')),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_key_sequence_split_across_reads_is_kept_pending() {
+        let mut parser = SgrReader::new();
+        assert!(parser.feed_inputs(b"\x1b[").is_empty());
+        assert_eq!(parser.feed_inputs(b"A"), vec![PanelInput::Key(Key::Up)]);
+    }
+
+    #[test]
+    fn a_lone_escape_flushes_as_escape_without_waiting_for_another_key() {
+        let mut parser = SgrReader::new();
+        assert!(parser.feed_inputs(b"\x1b").is_empty());
+        assert!(parser.has_lone_escape());
+        assert_eq!(
+            parser.take_lone_escape(),
+            Some(PanelInput::Key(Key::Escape))
+        );
+        assert!(!parser.has_lone_escape());
+        assert_eq!(parser.take_lone_escape(), None);
+        // A pending escape followed by a report byte is still a key + input,
+        // and a split CSI sequence is never mistaken for a lone escape.
+        assert!(parser.feed_inputs(b"\x1b[").is_empty());
+        assert!(!parser.has_lone_escape());
+        assert_eq!(parser.feed_inputs(b"A"), vec![PanelInput::Key(Key::Up)]);
+    }
+
+    #[test]
+    fn mouse_mode_tracks_motion_and_resets_the_pointer() {
+        assert!(MOUSE_ON.windows(7).any(|w| w == b"\x1b[?1003"));
+        assert!(
+            MOUSE_OFF
+                .windows(b"\x1b]22;default\x1b\\".len())
+                .any(|w| w == b"\x1b]22;default\x1b\\"),
+            "leaving the panel must not leave a hand pointer behind"
+        );
+    }
+}

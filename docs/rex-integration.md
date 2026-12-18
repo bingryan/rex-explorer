@@ -1,0 +1,128 @@
+# Rex Terminal Integration
+
+Rex integration is the primary interface of rex-explorer. The CLI works
+standalone, while the Lua adapter (`lua/rex-explorer/`) registers palette
+actions and manages sidebar panes so the same features are available inside
+Rex. The adapter is pure Lua 5.1 (runs under LuaJIT), has no dependencies, and
+loads without a Rex server: outside Rex, `setup` is a no-op and actions return
+`{ ok = false, error = ... }`.
+
+## Setup
+
+Add the adapter to `~/.config/rex/init.lua`:
+
+```lua
+package.path = "/path/to/rex-explorer/lua/?.lua;/path/to/rex-explorer/lua/?/init.lua;" .. package.path
+
+require("rex-explorer").setup({
+  command = "rex-explorer", -- CLI binary; use an absolute path if not on PATH
+  panel = true,             -- create a sidebar for new sessions
+  panel_side = "right",     -- "right" (default) or "left"
+  panel_tabs = true,        -- ensure every tab in a session has a sidebar
+  panel_ratio = 0.28,       -- sidebar share of the window width
+  panel_refresh = 5,        -- redraw interval in seconds
+  -- panel_key = "cmd+alt+p",        -- default on macOS; ctrl+alt+p elsewhere
+  -- panel_menu_key = "cmd+shift+p", -- default on macOS; ctrl+shift+p elsewhere
+  -- layout = ...,                  -- optional custom Rex layout builder
+})
+```
+
+`panel_key` binds `explorer_panel`; `panel_menu_key` binds
+`explorer_panel_menu` (`Sidebar: Actions…`, with toggle / move left / move
+right). `false` or `""` disables a default binding. After changing the config,
+run `rex config reload`; use `rex-explorer doctor` to check actions, running
+panels, binary presence, and the backfill lock.
+
+## Lua action adapter
+
+Source: `lua/rex-explorer/` (`init.lua`, `cli.lua`, `items.lua`, `sessions.lua`,
+`panel.lua`, `layout.lua`). `setup` reads installed plugin actions once at load
+time via `rex-explorer plugin actions --format json` and registers an
+`explorer_plugin_<id>` action for each.
+
+### Verified Rex APIs
+
+The adapter uses APIs probed against the installed Rex server (historical probe
+notes are in `docs/archive/research/`):
+
+- `rex.action{ name, title, description, keywords, category, args, run }`
+- `rex.bind(key, action[, args])`, `rex.mode(name, opts)`
+- `rex.ui.pick{ title, placeholder, allow_other, items }`
+- picker item fields: `id / title / subtitle / icon / detail`
+- `rex.ui.input{ title, placeholder, value, confirm }`
+- `rex.json.decode`
+- `rex.layout.block{ flavor, options }`, `rex.layout.horizontal(ratio, a, b)`
+- `rex.session.new_window{ layout, session_id?, window_label?, keep_open? }`
+- `rex.block.call("com.superlogical.terminal", "process", { block_id? })`
+- `rex.client.queue("session.select")` / `client.perform` for switching the app
+
+If an API is missing or behaves differently on your Rex version, record the
+evidence and adapt instead of guessing.
+
+### Action catalog
+
+| Action | Interaction | Behavior |
+|---|---|---|
+| `explorer_open` | picker | Pick project → find-or-create its session → foreground it |
+| `explorer_open_repo` | picker | Pick repo in project → tab in project session |
+| `explorer_new` | input chain | Name → path → register → offer open |
+| `explorer_add_repo` | picker + input | Pick project → repo path → `repo add` |
+| `explorer_remove` | picker + confirm | Pick project → confirm → unregister (files untouched) |
+| `explorer_rename` | picker + input | Pick project → new name |
+| `explorer_favorite` | picker | Toggle favorite; favorites sort first |
+| `explorer_discover` | picker | Discovery candidates → register → offer open |
+| `explorer_refresh` | none | `rex-explorer refresh`, confirm line on completion |
+| `explorer_status` | none | Split a status pane: `rex-explorer status --project <id>` |
+| `explorer_layout` | picker | Pick project → open or compose its configured layout |
+| `explorer_panel` | none | Toggle the sidebar in the active window |
+| `explorer_panel_select` | picker | Pick the selected project for a live panel |
+| `explorer_panel_menu` | picker | Toggle sidebar or move it left/right |
+| `explorer_session_switch` | picker / arg | Switch to a live session (optional `args.session_id`) |
+| `explorer_session_new` | input | Create a new named session and foreground it |
+| `explorer_plugin_<id>` | none | Run a plugin-declared action through `plugin run <id>` |
+
+The sidebar shortcuts have default bindings (`panel_key` and `panel_menu_key`);
+other actions use user-chosen bindings, for example:
+
+```lua
+rex.bind("cmd+shift+p", "explorer_open")
+rex.bind("cmd+p", "explorer_open_repo")
+```
+
+On Linux use `ctrl+...` modifiers. Defaults can be overridden or
+disabled through `setup`.
+
+### Data flow
+
+1. Lua invokes the CLI through a login shell (the Rex server may not inherit
+   the user's `PATH`).
+2. Output is decoded with `rex.json.decode` (contract: `docs/cli-json.md`).
+3. Picker rows are assembled from CLI JSON plus live Rex session/block state.
+4. Selecting a project finds an existing live session or creates one using the
+   configured layout. Existing sessions are not rearranged unless
+   `explorer_layout` is invoked explicitly.
+5. `list` rows carry `open: { session_label } | null` as a stored snapshot, not
+   a liveness claim.
+
+### Sidebar and status panes
+
+The sidebar is a normal Rex terminal pane (`rex-explorer panel --refresh N`)
+managed by Rex. It supports Tab1 Workspace Explorer (`SPACES`, `AGENTS`,
+`HISTORY`, `PROJECTS`) and Tab2 Files plus a separate viewer pane. See
+`docs/right-sidebar.md` and `docs/panel-mouse.md` for layout, input, and
+lifecycle details.
+
+`rex-explorer status --project <id> [--refresh N] [--color auto|always|never]`
+renders a primary-screen status pane: header (name, path, session),
+`REPOSITORIES` (branch, dirty, ahead/behind), and plugin `EXTENSIONS` sections
+(for example Git and Tasks). No alt-screen is used, so Rex native scroll, search,
+and zoom keep working.
+
+## Plugins
+
+Bundled official plugins are installed separately with
+`rex-explorer plugin install plugins/git` and
+`rex-explorer plugin install plugins/tasks` (use `--force` to replace). They
+contribute picker facts, status sections, and palette actions through the
+JSON-RPC plugin runtime. See `docs/plugin-api.md` and
+`docs/plugin-development.md`.

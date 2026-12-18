@@ -1,0 +1,836 @@
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use serde_json::Value;
+
+fn bin() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_rex-explorer"))
+}
+
+/// Data directory that `data_dir()` resolves to in the child, given HOME override.
+fn data_root(home: &Path) -> PathBuf {
+    if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/rex-explorer")
+    } else {
+        home.join(".local/share/rex-explorer")
+    }
+}
+
+fn plugins_root(home: &Path) -> PathBuf {
+    data_root(home).join("plugins")
+}
+
+fn db_path(home: &Path) -> PathBuf {
+    data_root(home).join("database.sqlite")
+}
+
+struct Run {
+    success: bool,
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+fn run(home: &Path, args: &[&str]) -> Run {
+    run_with_env(home, args, &[])
+}
+
+fn run_with_env(home: &Path, args: &[&str], envs: &[(&str, &str)]) -> Run {
+    let out: Output = bin()
+        .env("HOME", home)
+        .env_remove("XDG_DATA_HOME")
+        .envs(envs.iter().copied())
+        .args(args)
+        .output()
+        .expect("binary must spawn");
+    Run {
+        success: out.status.success(),
+        code: out.status.code(),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    }
+}
+
+fn write_plugin(home: &Path, dir: &str, toml: &str) -> PathBuf {
+    let dir = plugins_root(home).join(dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("plugin.toml");
+    std::fs::write(&path, toml).unwrap();
+    path
+}
+
+fn valid_manifest(id: &str) -> String {
+    format!(
+        r#"
+[plugin]
+id = "{id}"
+name = "Docker Integration"
+version = "0.1.0"
+api_version = "1"
+description = "Docker project integration"
+author = "Community"
+
+[entrypoint]
+command = "rex-explorer-plugin-docker"
+args = ["--stdio"]
+
+[capabilities]
+project_actions = true
+project_metadata = true
+ui_contributions = true
+lifecycle_hooks = true
+
+[permissions]
+filesystem = ["project_root"]
+process_execution = true
+network = false
+"#
+    )
+}
+
+fn incompatible_manifest(id: &str) -> String {
+    format!(
+        r#"
+[plugin]
+id = "{id}"
+name = "Broken Integration"
+version = "0.1.0"
+api_version = "2"
+
+[entrypoint]
+command = "rex-explorer-plugin-broken"
+"#
+    )
+}
+
+fn parse_json(run: &Run) -> Value {
+    serde_json::from_str(&run.stdout)
+        .unwrap_or_else(|e| panic!("stdout is not JSON ({e}): {:?} / stderr: {:?}", run.stdout, run.stderr))
+}
+
+fn list_json(home: &Path) -> Value {
+    let out = run(home, &["plugin", "list", "--format", "json"]);
+    assert!(out.success, "list exits 0: {}", out.stderr);
+    parse_json(&out)
+}
+
+fn find_entry<'a>(list: &'a Value, id: &str) -> &'a Value {
+    list.as_array()
+        .expect("list json must be an array")
+        .iter()
+        .find(|e| e["id"] == id)
+        .unwrap_or_else(|| panic!("missing plugin {id}: {list}"))
+}
+
+#[test]
+fn list_empty() {
+    let home = tempfile::tempdir().unwrap();
+
+    let json = run(home.path(), &["plugin", "list", "--format", "json"]);
+    assert!(json.success, "list must exit 0 when plugins dir missing: {}", json.stderr);
+    assert_eq!(parse_json(&json), Value::Array(vec![]));
+
+    let table = run(home.path(), &["plugin", "list", "--format", "table"]);
+    assert!(table.success, "table list must exit 0: {}", table.stderr);
+    assert_eq!(table.stdout, "", "empty table list prints nothing");
+}
+
+#[test]
+fn list_valid_and_invalid_json() {
+    let home = tempfile::tempdir().unwrap();
+    let valid_path = write_plugin(home.path(), "docker", &valid_manifest("docker"));
+    let invalid_path = write_plugin(home.path(), "broken", &incompatible_manifest("broken"));
+    // A subdirectory without plugin.toml is skipped.
+    std::fs::create_dir_all(plugins_root(home.path()).join("empty")).unwrap();
+    // A file where a plugin dir would be is skipped too.
+    std::fs::write(plugins_root(home.path()).join("stray.txt"), "x").unwrap();
+
+    let out = run(home.path(), &["plugin", "list", "--format", "json"]);
+    assert!(out.success, "list exits 0 even with invalid manifests: {}", out.stderr);
+    let value = parse_json(&out);
+    let entries = value.as_array().expect("list json must be an array");
+    assert_eq!(entries.len(), 2, "only plugin dirs with plugin.toml listed: {value}");
+
+    // Sorted by directory name: broken before docker.
+    let broken = &entries[0];
+    assert_eq!(broken["id"], "broken");
+    assert_eq!(broken["manifest_path"], invalid_path.display().to_string());
+    assert_eq!(broken["status"], "invalid");
+    assert_eq!(broken["enabled"], false);
+    assert!(broken["name"].is_null());
+    assert!(broken["version"].is_null());
+    assert!(broken["api_version"].is_null());
+    let err = broken["error"].as_str().expect("invalid entry has error string");
+    assert!(err.contains("incompatible api_version"), "error: {err}");
+
+    let docker = &entries[1];
+    assert_eq!(docker["id"], "docker");
+    assert_eq!(docker["manifest_path"], valid_path.display().to_string());
+    assert_eq!(docker["status"], "valid");
+    assert_eq!(docker["enabled"], true);
+    assert_eq!(docker["name"], "Docker Integration");
+    assert_eq!(docker["version"], "0.1.0");
+    assert_eq!(docker["api_version"], "1");
+    assert!(docker["error"].is_null());
+}
+
+#[test]
+fn info_valid_json() {
+    let home = tempfile::tempdir().unwrap();
+    let manifest_path = write_plugin(home.path(), "docker", &valid_manifest("docker"));
+
+    let out = run(home.path(), &["plugin", "info", "docker", "--format", "json"]);
+    assert!(out.success, "info for valid plugin exits 0: {}", out.stderr);
+    let v = parse_json(&out);
+    assert_eq!(v["id"], "docker");
+    assert_eq!(v["name"], "Docker Integration");
+    assert_eq!(v["version"], "0.1.0");
+    assert_eq!(v["api_version"], "1");
+    assert_eq!(v["description"], "Docker project integration");
+    assert_eq!(v["author"], "Community");
+    assert_eq!(v["entrypoint"]["command"], "rex-explorer-plugin-docker");
+    assert_eq!(v["entrypoint"]["args"], serde_json::json!(["--stdio"]));
+    assert_eq!(v["capabilities"]["project_actions"], true);
+    assert_eq!(v["capabilities"]["project_metadata"], true);
+    assert_eq!(v["capabilities"]["ui_contributions"], true);
+    assert_eq!(v["capabilities"]["lifecycle_hooks"], true);
+    assert_eq!(v["permissions"]["filesystem"], serde_json::json!(["project_root"]));
+    assert_eq!(v["permissions"]["process_execution"], true);
+    assert_eq!(v["permissions"]["network"], false);
+    assert_eq!(v["manifest_path"], manifest_path.display().to_string());
+    assert_eq!(v["enabled"], true);
+}
+
+#[test]
+fn info_minimal_manifest_nulls_optionals() {
+    let home = tempfile::tempdir().unwrap();
+    write_plugin(
+        home.path(),
+        "minimal",
+        r#"
+[plugin]
+id = "minimal"
+name = "Minimal"
+version = "1.2.3"
+api_version = "1"
+
+[entrypoint]
+command = "minimal-plugin"
+"#,
+    );
+
+    let out = run(home.path(), &["plugin", "info", "minimal", "--format", "json"]);
+    assert!(out.success, "info minimal exits 0: {}", out.stderr);
+    let v = parse_json(&out);
+    assert!(v["description"].is_null());
+    assert!(v["author"].is_null());
+    assert_eq!(v["entrypoint"]["args"], serde_json::json!([]));
+    assert_eq!(v["capabilities"]["project_actions"], false);
+    assert_eq!(v["permissions"]["filesystem"], serde_json::json!([]));
+}
+
+#[test]
+fn info_unknown_nonzero() {
+    let home = tempfile::tempdir().unwrap();
+    write_plugin(home.path(), "docker", &valid_manifest("docker"));
+
+    let out = run(home.path(), &["plugin", "info", "missing", "--format", "json"]);
+    assert!(!out.success, "unknown plugin must exit non-zero");
+    assert_eq!(out.code, Some(1));
+    assert!(
+        out.stderr.contains("plugin not found: missing"),
+        "stderr: {}",
+        out.stderr
+    );
+}
+
+#[test]
+fn info_invalid_manifest_dir_is_not_found() {
+    let home = tempfile::tempdir().unwrap();
+    write_plugin(home.path(), "broken", &incompatible_manifest("broken"));
+
+    let out = run(home.path(), &["plugin", "info", "broken", "--format", "json"]);
+    assert!(!out.success, "invalid manifest must not be reported by info");
+    assert!(
+        out.stderr.contains("plugin not found: broken"),
+        "stderr: {}",
+        out.stderr
+    );
+}
+
+#[test]
+fn validate_valid_file_json_and_table() {
+    let home = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("custom.toml");
+    std::fs::write(&path, valid_manifest("docker")).unwrap();
+
+    let json = run(
+        home.path(),
+        &["plugin", "validate", path.to_str().unwrap(), "--format", "json"],
+    );
+    assert!(json.success, "valid file exits 0: {}", json.stderr);
+    let v = parse_json(&json);
+    assert_eq!(v["valid"], true);
+    assert!(v["error"].is_null());
+    assert_eq!(v["manifest"]["plugin"]["id"], "docker");
+    assert_eq!(v["manifest"]["plugin"]["name"], "Docker Integration");
+    assert_eq!(v["manifest"]["plugin"]["version"], "0.1.0");
+    assert_eq!(v["manifest"]["plugin"]["api_version"], "1");
+    assert_eq!(v["manifest"]["entrypoint"]["command"], "rex-explorer-plugin-docker");
+    assert_eq!(v["manifest"]["capabilities"]["project_actions"], true);
+    assert_eq!(v["manifest"]["permissions"]["filesystem"], serde_json::json!(["project_root"]));
+
+    let table = run(home.path(), &["plugin", "validate", path.to_str().unwrap()]);
+    assert!(table.success, "valid file table exits 0: {}", table.stderr);
+    assert!(
+        table.stdout.trim() == "valid: docker 0.1.0",
+        "table stdout: {:?}",
+        table.stdout
+    );
+}
+
+#[test]
+fn validate_valid_directory() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = plugins_root(home.path()).join("docker");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("plugin.toml"), valid_manifest("docker")).unwrap();
+
+    let out = run(
+        home.path(),
+        &["plugin", "validate", dir.to_str().unwrap(), "--format", "json"],
+    );
+    assert!(out.success, "valid directory exits 0: {}", out.stderr);
+    let v = parse_json(&out);
+    assert_eq!(v["valid"], true);
+    assert_eq!(v["manifest"]["plugin"]["id"], "docker");
+    assert!(v["error"].is_null());
+}
+
+#[test]
+fn validate_invalid_file_exits_nonzero_with_json_error() {
+    let home = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("plugin.toml");
+    std::fs::write(&path, incompatible_manifest("broken")).unwrap();
+
+    let out = run(
+        home.path(),
+        &["plugin", "validate", path.to_str().unwrap(), "--format", "json"],
+    );
+    assert!(!out.success, "invalid manifest exits non-zero");
+    assert_eq!(out.code, Some(1));
+    let v = parse_json(&out);
+    assert_eq!(v["valid"], false);
+    assert!(v["manifest"].is_null());
+    let err = v["error"].as_str().expect("error string");
+    assert!(err.contains("incompatible api_version"), "error: {err}");
+}
+
+#[test]
+fn validate_missing_path_exits_nonzero() {
+    let home = tempfile::tempdir().unwrap();
+    let missing = home.path().join("does-not-exist");
+    let out = run(
+        home.path(),
+        &["plugin", "validate", missing.to_str().unwrap(), "--format", "json"],
+    );
+    assert!(!out.success, "missing path exits non-zero");
+    let v = parse_json(&out);
+    assert_eq!(v["valid"], false);
+    assert!(v["manifest"].is_null());
+    assert!(v["error"].is_string());
+}
+
+#[test]
+fn table_output_smoke() {
+    let home = tempfile::tempdir().unwrap();
+    write_plugin(home.path(), "docker", &valid_manifest("docker"));
+    write_plugin(home.path(), "broken", &incompatible_manifest("broken"));
+
+    let list = run(home.path(), &["plugin", "list"]);
+    assert!(list.success, "table list exits 0: {}", list.stderr);
+    let lines: Vec<&str> = list.stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "one line per plugin: {:?}", list.stdout);
+    assert!(
+        lines[0].starts_with("broken  -  invalid  disabled") && lines[0].contains("incompatible api_version"),
+        "invalid line: {:?}",
+        lines[0]
+    );
+    assert_eq!(lines[1], "docker  0.1.0  valid  enabled");
+
+    let info = run(home.path(), &["plugin", "info", "docker"]);
+    assert!(info.success, "table info exits 0: {}", info.stderr);
+    assert!(info.stdout.contains("id:"), "info table: {:?}", info.stdout);
+    assert!(info.stdout.contains("Docker Integration"), "info table: {:?}", info.stdout);
+    assert!(info.stdout.contains("rex-explorer-plugin-docker"), "info table: {:?}", info.stdout);
+
+    let scratch = tempfile::tempdir().unwrap();
+    let bad = scratch.path().join("plugin.toml");
+    std::fs::write(&bad, incompatible_manifest("broken")).unwrap();
+    let validate = run(home.path(), &["plugin", "validate", bad.to_str().unwrap()]);
+    assert!(!validate.success, "invalid table validate exits non-zero");
+    assert!(
+        validate.stderr.contains("incompatible api_version"),
+        "table error stderr: {}",
+        validate.stderr
+    );
+}
+#[test]
+fn disable_keeps_plugin_listed_and_persists() {
+    let home = tempfile::tempdir().unwrap();
+    write_plugin(home.path(), "docker", &valid_manifest("docker"));
+
+    let initial = list_json(home.path());
+    let docker = find_entry(&initial, "docker");
+    assert_eq!(docker["enabled"], true);
+    assert_eq!(docker["status"], "valid");
+
+    {
+        let db = rex_explorer_storage::Database::open(&db_path(home.path())).unwrap();
+        db.plugin_settings_repo()
+            .set("docker", "theme", "dark")
+            .unwrap();
+    }
+
+    let disabled = run(home.path(), &["plugin", "disable", "docker"]);
+    assert!(disabled.success, "disable exits 0: {}", disabled.stderr);
+    assert_eq!(disabled.stdout.trim(), "disabled: docker");
+
+    let after_disable = list_json(home.path());
+    let docker = find_entry(&after_disable, "docker");
+    assert_eq!(docker["enabled"], false);
+    assert_eq!(docker["status"], "valid");
+
+    {
+        let db = rex_explorer_storage::Database::open(&db_path(home.path())).unwrap();
+        assert_eq!(
+            db.plugin_settings_repo()
+                .get("docker", "theme")
+                .unwrap()
+                .as_deref(),
+            Some("dark"),
+            "disable must not touch plugin settings"
+        );
+    }
+
+    let enabled = run(home.path(), &["plugin", "enable", "docker"]);
+    assert!(enabled.success, "enable exits 0: {}", enabled.stderr);
+    assert_eq!(enabled.stdout.trim(), "enabled: docker");
+
+    let after_enable = list_json(home.path());
+    assert_eq!(find_entry(&after_enable, "docker")["enabled"], true);
+}
+
+#[test]
+fn disable_then_info_shows_enabled_false() {
+    let home = tempfile::tempdir().unwrap();
+    write_plugin(home.path(), "docker", &valid_manifest("docker"));
+
+    let before = run(home.path(), &["plugin", "info", "docker", "--format", "json"]);
+    assert!(before.success, "info exits 0: {}", before.stderr);
+    assert_eq!(parse_json(&before)["enabled"], true);
+
+    let disabled = run(home.path(), &["plugin", "disable", "docker"]);
+    assert!(disabled.success, "disable exits 0: {}", disabled.stderr);
+
+    let out = run(home.path(), &["plugin", "info", "docker", "--format", "json"]);
+    assert!(out.success, "info exits 0: {}", out.stderr);
+    assert_eq!(parse_json(&out)["enabled"], false);
+
+    let table = run(home.path(), &["plugin", "info", "docker"]);
+    assert!(table.success, "table info exits 0: {}", table.stderr);
+    assert!(
+        table
+            .stdout
+            .lines()
+            .any(|l| l.trim_start().starts_with("enabled:") && l.contains("false")),
+        "table info must show enabled false: {:?}",
+        table.stdout
+    );
+}
+
+#[test]
+fn enable_unknown_plugin_errors_nonzero() {
+    let home = tempfile::tempdir().unwrap();
+    write_plugin(home.path(), "docker", &valid_manifest("docker"));
+
+    for sub in ["enable", "disable"] {
+        let out = run(home.path(), &["plugin", sub, "missing"]);
+        assert!(!out.success, "{sub} unknown plugin must exit non-zero");
+        assert_eq!(out.code, Some(1));
+        assert!(
+            out.stderr.contains("plugin not found: missing"),
+            "{sub} stderr: {}",
+            out.stderr
+        );
+    }
+}
+
+#[test]
+fn list_creates_db_and_v2_migration_applied() {
+    let home = tempfile::tempdir().unwrap();
+    write_plugin(home.path(), "docker", &valid_manifest("docker"));
+
+    let out = run(home.path(), &["plugin", "list", "--format", "json"]);
+    assert!(out.success, "list exits 0: {}", out.stderr);
+    assert!(
+        db_path(home.path()).is_file(),
+        "plugin list must create {:?}",
+        db_path(home.path())
+    );
+
+    let db = rex_explorer_storage::Database::open(&db_path(home.path())).unwrap();
+    assert_eq!(
+        db.query_scalar("SELECT COUNT(*) FROM schema_migrations WHERE version = 1")
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        db.query_scalar("SELECT COUNT(*) FROM schema_migrations WHERE version = 2")
+            .unwrap(),
+        1
+    );
+
+    let record = db.plugin_repo().get("docker").unwrap().expect("docker synced");
+    assert_eq!(record.id, "docker");
+    assert_eq!(record.name, "Docker Integration");
+    assert_eq!(record.version, "0.1.0");
+    assert_eq!(record.api_version, "1");
+    assert!(record.enabled);
+    assert!(!record.installed_at.is_empty());
+    assert!(!record.updated_at.is_empty());
+}
+
+#[test]
+fn invalid_manifest_not_synced_into_db() {
+    let home = tempfile::tempdir().unwrap();
+    write_plugin(home.path(), "docker", &valid_manifest("docker"));
+    write_plugin(home.path(), "broken", &incompatible_manifest("broken"));
+
+    let list = list_json(home.path());
+    let broken = find_entry(&list, "broken");
+    assert_eq!(broken["status"], "invalid");
+    assert_eq!(broken["enabled"], false);
+
+    let db = rex_explorer_storage::Database::open(&db_path(home.path())).unwrap();
+    assert!(
+        db.plugin_repo().get("broken").unwrap().is_none(),
+        "invalid manifest must not be synced"
+    );
+    assert!(db.plugin_repo().get("docker").unwrap().is_some());
+}
+
+#[test]
+fn disable_json_output_shape() {
+    let home = tempfile::tempdir().unwrap();
+    write_plugin(home.path(), "docker", &valid_manifest("docker"));
+
+    let disabled = run(
+        home.path(),
+        &["plugin", "disable", "docker", "--format", "json"],
+    );
+    assert!(disabled.success, "disable json exits 0: {}", disabled.stderr);
+    assert_eq!(
+        parse_json(&disabled),
+        serde_json::json!({"id": "docker", "enabled": false})
+    );
+
+    let enabled = run(
+        home.path(),
+        &["plugin", "enable", "docker", "--format", "json"],
+    );
+    assert!(enabled.success, "enable json exits 0: {}", enabled.stderr);
+    assert_eq!(
+        parse_json(&enabled),
+        serde_json::json!({"id": "docker", "enabled": true})
+    );
+}
+
+
+fn write_plugin_source(base: &Path, dir: &str, toml: &str) -> PathBuf {
+    let dir = base.join(dir);
+    std::fs::create_dir_all(dir.join("assets")).unwrap();
+    std::fs::write(dir.join("plugin.toml"), toml).unwrap();
+    std::fs::write(dir.join("assets/help.txt"), "plugin asset").unwrap();
+    dir
+}
+
+#[test]
+fn install_copies_plugin_directory_and_syncs_db() {
+    let home = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    let src = write_plugin_source(source.path(), "docker-src", &valid_manifest("docker"));
+
+    let out = run(
+        home.path(),
+        &["plugin", "install", src.to_str().unwrap(), "--format", "json"],
+    );
+    assert!(out.success, "install exits 0: {}", out.stderr);
+    let v = parse_json(&out);
+    let dest = plugins_root(home.path()).join("docker");
+    assert_eq!(v["id"], "docker");
+    assert_eq!(v["name"], "Docker Integration");
+    assert_eq!(v["version"], "0.1.0");
+    assert_eq!(v["path"], dest.display().to_string());
+    assert!(dest.join("plugin.toml").is_file());
+    assert_eq!(
+        std::fs::read_to_string(dest.join("assets/help.txt")).unwrap(),
+        "plugin asset"
+    );
+
+    let list = list_json(home.path());
+    let docker = find_entry(&list, "docker");
+    assert_eq!(docker["status"], "valid");
+    assert_eq!(docker["enabled"], true);
+    assert_eq!(
+        docker["manifest_path"],
+        dest.join("plugin.toml").display().to_string()
+    );
+    let db = rex_explorer_storage::Database::open(&db_path(home.path())).unwrap();
+    let record = db.plugin_repo().get("docker").unwrap().expect("installed row");
+    assert_eq!(record.name, "Docker Integration");
+}
+
+#[test]
+fn install_requires_force_to_replace_and_preserves_disabled_state() {
+    let home = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    let src = write_plugin_source(source.path(), "docker-src", &valid_manifest("docker"));
+
+    let first = run(home.path(), &["plugin", "install", src.to_str().unwrap()]);
+    assert!(first.success, "first install: {}", first.stderr);
+    let disabled = run(home.path(), &["plugin", "disable", "docker"]);
+    assert!(disabled.success, "disable: {}", disabled.stderr);
+
+    let updated = valid_manifest("docker")
+        .replace("version = \"0.1.0\"", "version = \"0.2.0\"");
+    std::fs::write(src.join("plugin.toml"), updated).unwrap();
+    std::fs::write(src.join("assets/help.txt"), "updated asset").unwrap();
+
+    let refused = run(home.path(), &["plugin", "install", src.to_str().unwrap()]);
+    assert!(!refused.success, "existing install must require --force");
+    assert_eq!(refused.code, Some(1));
+    assert!(
+        refused.stderr.contains("already installed: docker"),
+        "stderr: {}",
+        refused.stderr
+    );
+
+    let forced = run(
+        home.path(),
+        &["plugin", "install", src.to_str().unwrap(), "--force"],
+    );
+    assert!(forced.success, "force install: {}", forced.stderr);
+    let dest = plugins_root(home.path()).join("docker");
+    assert!(std::fs::read_to_string(dest.join("plugin.toml"))
+        .unwrap()
+        .contains("0.2.0"));
+    assert_eq!(
+        std::fs::read_to_string(dest.join("assets/help.txt")).unwrap(),
+        "updated asset"
+    );
+    let list = list_json(home.path());
+    let docker = find_entry(&list, "docker");
+    assert_eq!(docker["version"], "0.2.0");
+    assert_eq!(docker["enabled"], false, "force reinstall must preserve disabled state");
+}
+
+#[test]
+fn install_rejects_invalid_and_missing_sources() {
+    let home = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+
+    let missing = run(
+        home.path(),
+        &["plugin", "install", source.path().join("nope").to_str().unwrap()],
+    );
+    assert!(!missing.success);
+    assert!(
+        missing.stderr.contains("plugin path not found"),
+        "stderr: {}",
+        missing.stderr
+    );
+
+    let broken = write_plugin_source(
+        source.path(),
+        "broken-src",
+        &incompatible_manifest("broken"),
+    );
+    let invalid = run(
+        home.path(),
+        &["plugin", "install", broken.to_str().unwrap()],
+    );
+    assert!(!invalid.success);
+    assert_eq!(invalid.code, Some(1));
+    assert!(
+        invalid.stderr.contains("incompatible api_version"),
+        "stderr: {}",
+        invalid.stderr
+    );
+    assert!(
+        !plugins_root(home.path()).exists(),
+        "invalid install must not copy or create the plugin directory"
+    );
+}
+
+#[test]
+fn remove_deletes_plugin_directory_and_cleans_db() {
+    let home = tempfile::tempdir().unwrap();
+    write_plugin(home.path(), "docker", &valid_manifest("docker"));
+    write_plugin(home.path(), "other", &valid_manifest("other"));
+    let list = list_json(home.path());
+    assert_eq!(list.as_array().unwrap().len(), 2);
+
+    {
+        let db = rex_explorer_storage::Database::open(&db_path(home.path())).unwrap();
+        db.plugin_settings_repo()
+            .set("docker", "theme", "dark")
+            .unwrap();
+        db.plugin_settings_repo()
+            .set("other", "theme", "light")
+            .unwrap();
+        db.contribution_repo()
+            .replace_for_plugin(
+                "docker",
+                &[rex_explorer_storage::StoredContribution {
+                    plugin_id: "docker".into(),
+                    contribution_id: "docker.panel".into(),
+                    kind: "panel".into(),
+                    title: "Docker".into(),
+                    placement_page: Some("project.detail".into()),
+                    placement_region: None,
+                    priority: 10,
+                    definition: "{}".into(),
+                    lifecycle: "active".into(),
+                    updated_at: "2026-01-01T00:00:00Z".into(),
+                }],
+            )
+            .unwrap();
+    }
+
+    let docker_dir = plugins_root(home.path()).join("docker");
+    let out = run(
+        home.path(),
+        &["plugin", "remove", "docker", "--format", "json"],
+    );
+    assert!(out.success, "remove exits 0: {}", out.stderr);
+    let v = parse_json(&out);
+    assert_eq!(v["id"], "docker");
+    assert_eq!(v["path"], docker_dir.display().to_string());
+    assert!(!docker_dir.exists(), "plugin directory must be removed");
+
+    let list = list_json(home.path());
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["id"], "other");
+    let db = rex_explorer_storage::Database::open(&db_path(home.path())).unwrap();
+    assert!(db.plugin_repo().get("docker").unwrap().is_none());
+    assert!(db.plugin_settings_repo().list("docker").unwrap().is_empty());
+    assert!(db.contribution_repo().list_for_plugin("docker").unwrap().is_empty());
+    assert_eq!(
+        db.plugin_settings_repo().list("other").unwrap(),
+        vec![("theme".to_string(), "light".to_string())]
+    );
+
+    let missing = run(home.path(), &["plugin", "remove", "missing"]);
+    assert!(!missing.success);
+    assert_eq!(missing.code, Some(1));
+    assert!(
+        missing.stderr.contains("plugin not found: missing"),
+        "stderr: {}",
+        missing.stderr
+    );
+}
+
+#[test]
+fn remove_rejects_bundled_plugin() {
+    let home = tempfile::tempdir().unwrap();
+    let bundled = tempfile::tempdir().unwrap();
+    let bundled_dir = bundled.path().join("shared");
+    std::fs::create_dir_all(&bundled_dir).unwrap();
+    std::fs::write(bundled_dir.join("plugin.toml"), valid_manifest("shared")).unwrap();
+    let env = [("REX_EXPLORER_BUNDLED_PLUGINS_DIR", bundled.path().to_str().unwrap())];
+
+    let out = run_with_env(home.path(), &["plugin", "remove", "shared"], &env);
+    assert!(!out.success, "bundled plugins cannot be removed");
+    assert_eq!(out.code, Some(1));
+    assert!(
+        out.stderr.contains("bundled plugin cannot be removed: shared"),
+        "stderr: {}",
+        out.stderr
+    );
+    assert!(bundled_dir.is_dir(), "bundled plugin must remain untouched");
+}
+
+#[test]
+fn bundled_plugins_are_discovered_and_user_install_shadows_them() {
+    let home = tempfile::tempdir().unwrap();
+    let bundled = tempfile::tempdir().unwrap();
+    let bundled_shared = bundled.path().join("shared");
+    std::fs::create_dir_all(&bundled_shared).unwrap();
+    std::fs::write(
+        bundled_shared.join("plugin.toml"),
+        valid_manifest("shared").replace("Docker Integration", "Bundled Shared"),
+    )
+    .unwrap();
+    let env = [("REX_EXPLORER_BUNDLED_PLUGINS_DIR", bundled.path().to_str().unwrap())];
+
+    let list = run_with_env(home.path(), &["plugin", "list", "--format", "json"], &env);
+    assert!(list.success, "bundled list exits 0: {}", list.stderr);
+    let value = parse_json(&list);
+    let shared = find_entry(&value, "shared");
+    assert_eq!(shared["status"], "valid");
+    assert_eq!(shared["enabled"], true);
+    assert_eq!(shared["name"], "Bundled Shared");
+    assert_eq!(
+        shared["manifest_path"],
+        bundled_shared.join("plugin.toml").display().to_string()
+    );
+
+    let disabled = run_with_env(home.path(), &["plugin", "disable", "shared"], &env);
+    assert!(disabled.success, "disable bundled: {}", disabled.stderr);
+    let list = run_with_env(home.path(), &["plugin", "list", "--format", "json"], &env);
+    assert_eq!(find_entry(&parse_json(&list), "shared")["enabled"], false);
+
+    // Installing a user copy with the same id shadows the bundled manifest,
+    // while preserving the plugin's disabled state.
+    let user_dir = plugins_root(home.path()).join("shared-user");
+    std::fs::create_dir_all(&user_dir).unwrap();
+    std::fs::write(
+        user_dir.join("plugin.toml"),
+        valid_manifest("shared")
+            .replace("version = \"0.1.0\"", "version = \"0.9.0\"")
+            .replace("Docker Integration", "User Shared"),
+    )
+    .unwrap();
+    let list = run_with_env(home.path(), &["plugin", "list", "--format", "json"], &env);
+    assert!(list.success, "list with override: {}", list.stderr);
+    let value = parse_json(&list);
+    assert_eq!(
+        value.as_array().unwrap().len(),
+        1,
+        "user copy shadows bundled entry: {value}"
+    );
+    let shared = find_entry(&value, "shared");
+    assert_eq!(shared["name"], "User Shared");
+    assert_eq!(shared["version"], "0.9.0");
+    assert_eq!(
+        shared["manifest_path"],
+        user_dir.join("plugin.toml").display().to_string()
+    );
+    assert_eq!(shared["enabled"], false);
+
+    // Removing the user copy reveals the bundled plugin again.
+    let removed = run_with_env(home.path(), &["plugin", "remove", "shared"], &env);
+    assert!(removed.success, "remove override: {}", removed.stderr);
+    let list = run_with_env(home.path(), &["plugin", "list", "--format", "json"], &env);
+    let value = parse_json(&list);
+    let shared = find_entry(&value, "shared");
+    assert_eq!(shared["name"], "Bundled Shared");
+    assert_eq!(shared["status"], "valid");
+    assert_eq!(
+        shared["enabled"], false,
+        "removing a user override preserves the plugin's disabled state for the bundled fallback"
+    );
+}

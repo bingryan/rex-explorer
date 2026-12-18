@@ -1,0 +1,60 @@
+%YAML 1.2
+---
+name: TOML
+file_extensions: [toml, lock]
+scope: source.toml
+
+contexts:
+  main:
+    - match: '#.*$'
+      scope: comment.line.number-sign.toml
+    - match: '^\s*(\[\[?)([^\[\]]+)(\]\]?)'
+      captures:
+        1: punctuation.definition.table.begin.toml
+        2: entity.name.section.toml
+        3: punctuation.definition.table.end.toml
+    - match: '^\s*([A-Za-z0-9_.-]+)(\s*)(=)'
+      captures:
+        1: variable.other.key.toml
+        2: punctuation.separator.key-value.toml
+        3: keyword.operator.assignment.toml
+    - match: '"""'
+      scope: punctuation.definition.string.begin.toml
+      push:
+        - meta_scope: string.quoted.triple.toml
+        - match: '\\.'
+          scope: constant.character.escape.toml
+        - match: '"""'
+          scope: punctuation.definition.string.end.toml
+          pop: true
+    - match: "'''"
+      scope: punctuation.definition.string.begin.toml
+      push:
+        - meta_scope: string.quoted.triple.literal.toml
+        - match: "'''"
+          scope: punctuation.definition.string.end.toml
+          pop: true
+    - match: '"'
+      scope: punctuation.definition.string.begin.toml
+      push:
+        - meta_scope: string.quoted.double.toml
+        - match: '\\.'
+          scope: constant.character.escape.toml
+        - match: '"'
+          scope: punctuation.definition.string.end.toml
+          pop: true
+    - match: "'"
+      scope: punctuation.definition.string.begin.toml
+      push:
+        - meta_scope: string.quoted.single.toml
+        - match: "'"
+          scope: punctuation.definition.string.end.toml
+          pop: true
+    - match: '\b(true|false)\b'
+      scope: constant.language.boolean.toml
+    - match: '\b\d{4}-\d{2}-\d{2}([Tt ]\d{2}:\d{2}:\d{2}(\.\d+)?([Zz]|[+-]\d{2}:\d{2})?)?\b'
+      scope: constant.other.date.toml
+    - match: '\b[+-]?(0x[0-9A-Fa-f_]+|0o[0-7_]+|0b[01_]+|\d[\d_]*(\.\d[\d_]*)?([eE][+-]?\d+)?)\b'
+      scope: constant.numeric.toml
+    - match: '[=\[\]{},.]'
+      scope: punctuation.separator.toml

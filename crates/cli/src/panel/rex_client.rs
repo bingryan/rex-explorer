@@ -1,0 +1,409 @@
+use super::*;
+use std::sync::Arc;
+
+/// External Rex operations the panel performs. Kept as a trait so the panel
+/// loop can be tested with a fake client and so every side effect goes through
+/// one place instead of scattered `Command::new` calls.
+pub(crate) trait RexClient: Send + Sync {
+    fn switch_session(&self, session_id: &str, window_id: Option<&str>) -> anyhow::Result<()>;
+    fn focus_terminal(&self, session_id: &str, window_id: Option<&str>) -> bool;
+    fn focus_block(&self, session_id: &str, block_id: &str) -> bool;
+    fn open_project(
+        &self,
+        project: &str,
+        repo: Option<&str>,
+        panel_session: Option<&str>,
+    ) -> anyhow::Result<()>;
+    fn open_history(
+        &self,
+        agent: &str,
+        id: &str,
+        cwd: Option<&str>,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<()>;
+    fn run_toolbar(&self, action: ToolbarAction, session_id: Option<&str>) -> anyhow::Result<()>;
+    fn focus_own_terminal(&self, session_id: Option<&str>) -> bool;
+    fn restore_terminal(
+        &self,
+        session_id: Option<&str>,
+        hidden_terminal: &mut Option<String>,
+        side: PanelSide,
+    ) -> bool;
+    fn open_in_viewer(
+        &self,
+        root: &std::path::Path,
+        rel: &str,
+        session_id: Option<&str>,
+        hidden_terminal: &mut Option<String>,
+        side: PanelSide,
+    ) -> bool;
+}
+
+/// Production implementation backed by the Rex CLI.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct SystemRexClient;
+
+impl RexClient for SystemRexClient {
+    fn switch_session(&self, session_id: &str, window_id: Option<&str>) -> anyhow::Result<()> {
+        switch_session(session_id, window_id)
+    }
+
+    fn focus_terminal(&self, session_id: &str, window_id: Option<&str>) -> bool {
+        focus_terminal_in_window(session_id, window_id)
+    }
+
+    fn focus_block(&self, session_id: &str, block_id: &str) -> bool {
+        focus_block_in_session(session_id, block_id)
+    }
+
+    fn open_project(
+        &self,
+        project: &str,
+        repo: Option<&str>,
+        panel_session: Option<&str>,
+    ) -> anyhow::Result<()> {
+        open_project_session(project, repo, panel_session)
+    }
+
+    fn open_history(
+        &self,
+        agent: &str,
+        id: &str,
+        cwd: Option<&str>,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<()> {
+        open_history_session(agent, id, cwd, session_id)
+    }
+
+    fn run_toolbar(&self, action: ToolbarAction, session_id: Option<&str>) -> anyhow::Result<()> {
+        run_toolbar_action(action, session_id)
+    }
+
+    fn focus_own_terminal(&self, session_id: Option<&str>) -> bool {
+        focus_own_terminal(session_id)
+    }
+
+    fn restore_terminal(
+        &self,
+        session_id: Option<&str>,
+        hidden_terminal: &mut Option<String>,
+        side: PanelSide,
+    ) -> bool {
+        restore_terminal_content(session_id, hidden_terminal, side)
+    }
+
+    fn open_in_viewer(
+        &self,
+        root: &std::path::Path,
+        rel: &str,
+        session_id: Option<&str>,
+        hidden_terminal: &mut Option<String>,
+        side: PanelSide,
+    ) -> bool {
+        open_in_viewer(root, rel, session_id, hidden_terminal, side)
+    }
+}
+
+/// One external action handed to the worker thread.
+pub(crate) enum ActionJob {
+    SelectSession {
+        session_id: String,
+    },
+    Switch {
+        session_id: String,
+        window_id: String,
+    },
+    FocusBlock {
+        session_id: String,
+        window_id: String,
+        block_id: String,
+    },
+    OpenHistory {
+        agent: String,
+        id: String,
+        cwd: Option<String>,
+        session_id: Option<String>,
+    },
+    SelectProject {
+        project: String,
+        session_id: Option<String>,
+    },
+    OpenRepo {
+        project: String,
+        repo: String,
+        session_id: Option<String>,
+    },
+    Toolbar {
+        action: ToolbarAction,
+        session_id: Option<String>,
+    },
+    RestoreTerminal {
+        session_id: Option<String>,
+        hidden_terminal: Option<String>,
+        side: PanelSide,
+    },
+    OpenInViewer {
+        root: std::path::PathBuf,
+        rel: String,
+        session_id: Option<String>,
+        hidden_terminal: Option<String>,
+        side: PanelSide,
+    },
+    FocusOwnTerminal {
+        session_id: Option<String>,
+    },
+}
+
+impl ActionJob {
+    /// Jobs that change the visible Rex session/window and therefore share
+    /// the navigation debounce window.
+    pub(crate) fn is_navigation(&self) -> bool {
+        matches!(
+            self,
+            ActionJob::SelectSession { .. }
+                | ActionJob::Switch { .. }
+                | ActionJob::FocusBlock { .. }
+                | ActionJob::OpenHistory { .. }
+                | ActionJob::SelectProject { .. }
+                | ActionJob::OpenRepo { .. }
+        )
+    }
+
+    pub(crate) fn label(&self) -> &'static str {
+        match self {
+            ActionJob::SelectSession { .. } => "switch session",
+            ActionJob::Switch { .. } => "switch window",
+            ActionJob::FocusBlock { .. } => "focus agent",
+            ActionJob::OpenHistory { .. } => "resume history",
+            ActionJob::SelectProject { .. } => "open project",
+            ActionJob::OpenRepo { .. } => "open repository",
+            ActionJob::Toolbar { .. } => "toolbar action",
+            ActionJob::RestoreTerminal { .. } => "restore terminal",
+            ActionJob::OpenInViewer { .. } => "open viewer",
+            ActionJob::FocusOwnTerminal { .. } => "focus terminal",
+        }
+    }
+}
+
+pub(crate) enum ActionResult {
+    Done {
+        error: Option<String>,
+    },
+    RestoreTerminal {
+        hidden_terminal: Option<String>,
+        placed: bool,
+    },
+    OpenInViewer {
+        root: std::path::PathBuf,
+        rel: String,
+        hidden_terminal: Option<String>,
+        opened: bool,
+    },
+}
+
+pub(crate) struct ActionCompletion {
+    pub(crate) label: &'static str,
+    pub(crate) navigation: bool,
+    pub(crate) result: ActionResult,
+}
+
+pub(crate) struct ActionWorker {
+    tasks: std::sync::mpsc::Sender<ActionJob>,
+    results: std::sync::mpsc::Receiver<ActionCompletion>,
+}
+
+impl ActionWorker {
+    /// Start the single worker thread. It owns all blocking Rex calls, so
+    /// input handling and frame repainting stay responsive.
+    pub(crate) fn spawn(
+        client: Arc<dyn RexClient>,
+        wake: std::sync::mpsc::Sender<crate::mouse::PanelInput>,
+    ) -> Self {
+        let (task_tx, task_rx) = std::sync::mpsc::channel::<ActionJob>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<ActionCompletion>();
+        std::thread::spawn(move || {
+            while let Ok(job) = task_rx.recv() {
+                let navigation = job.is_navigation();
+                let label = job.label();
+                let result = run_job(client.as_ref(), job);
+                if done_tx
+                    .send(ActionCompletion {
+                        label,
+                        navigation,
+                        result,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                let _ = wake.send(crate::mouse::PanelInput::Wake);
+            }
+        });
+        Self {
+            tasks: task_tx,
+            results: done_rx,
+        }
+    }
+
+    pub(crate) fn submit(&self, job: ActionJob) -> bool {
+        self.tasks.send(job).is_ok()
+    }
+
+    pub(crate) fn try_recv(&self) -> Option<ActionCompletion> {
+        self.results.try_recv().ok()
+    }
+}
+
+fn result_error(result: anyhow::Result<()>) -> Option<String> {
+    result.err().map(|error| error.to_string())
+}
+
+fn run_job(client: &dyn RexClient, job: ActionJob) -> ActionResult {
+    match job {
+        ActionJob::SelectSession { session_id } => {
+            let result = client.switch_session(&session_id, None);
+            if result.is_ok() {
+                let _ = client.focus_terminal(&session_id, None);
+            }
+            ActionResult::Done {
+                error: result_error(result),
+            }
+        }
+        ActionJob::Switch {
+            session_id,
+            window_id,
+        } => {
+            let result = client.switch_session(&session_id, Some(&window_id));
+            if result.is_ok() {
+                let _ = client.focus_terminal(&session_id, Some(&window_id));
+            }
+            ActionResult::Done {
+                error: result_error(result),
+            }
+        }
+        ActionJob::FocusBlock {
+            session_id,
+            window_id,
+            block_id,
+        } => {
+            let result = client.switch_session(&session_id, Some(&window_id));
+            if result.is_ok() {
+                let _ = client.focus_block(&session_id, &block_id);
+            }
+            ActionResult::Done {
+                error: result_error(result),
+            }
+        }
+        ActionJob::OpenHistory {
+            agent,
+            id,
+            cwd,
+            session_id,
+        } => ActionResult::Done {
+            error: result_error(client.open_history(
+                &agent,
+                &id,
+                cwd.as_deref(),
+                session_id.as_deref(),
+            )),
+        },
+        ActionJob::SelectProject {
+            project,
+            session_id,
+        } => ActionResult::Done {
+            error: result_error(client.open_project(&project, None, session_id.as_deref())),
+        },
+        ActionJob::OpenRepo {
+            project,
+            repo,
+            session_id,
+        } => ActionResult::Done {
+            error: result_error(client.open_project(&project, Some(&repo), session_id.as_deref())),
+        },
+        ActionJob::Toolbar { action, session_id } => ActionResult::Done {
+            error: result_error(client.run_toolbar(action, session_id.as_deref())),
+        },
+        ActionJob::RestoreTerminal {
+            session_id,
+            hidden_terminal,
+            side,
+        } => {
+            let mut hidden = hidden_terminal;
+            let placed = client.restore_terminal(session_id.as_deref(), &mut hidden, side);
+            ActionResult::RestoreTerminal {
+                hidden_terminal: hidden,
+                placed,
+            }
+        }
+        ActionJob::OpenInViewer {
+            root,
+            rel,
+            session_id,
+            hidden_terminal,
+            side,
+        } => {
+            let mut hidden = hidden_terminal;
+            let opened =
+                client.open_in_viewer(&root, &rel, session_id.as_deref(), &mut hidden, side);
+            ActionResult::OpenInViewer {
+                root,
+                rel,
+                hidden_terminal: hidden,
+                opened,
+            }
+        }
+        ActionJob::FocusOwnTerminal { session_id } => {
+            let _ = client.focus_own_terminal(session_id.as_deref());
+            ActionResult::Done { error: None }
+        }
+    }
+}
+
+/// Tracks the single in-flight external action and the navigation debounce
+/// window. Kept separate from the render loop so input timing can be tested
+/// deterministically.
+pub(crate) struct ActionGate {
+    in_flight: bool,
+    last_navigation_at: Option<std::time::Instant>,
+}
+
+impl ActionGate {
+    pub(crate) fn new() -> Self {
+        Self {
+            in_flight: false,
+            last_navigation_at: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn in_flight(&self) -> bool {
+        self.in_flight
+    }
+
+    /// Whether a navigation action may start at `now`.
+    pub(crate) fn can_navigate(&self, now: std::time::Instant) -> bool {
+        !self.in_flight && !navigation_debounced(self.last_navigation_at, now)
+    }
+
+    /// Submit `job` unless another external action is still running.
+    pub(crate) fn submit(&mut self, worker: &ActionWorker, job: ActionJob) -> bool {
+        if self.in_flight {
+            return false;
+        }
+        if worker.submit(job) {
+            self.in_flight = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Record a finished job. Navigation debounce is measured from completion,
+    /// so clicks that arrived while the Rex call ran are dropped too.
+    pub(crate) fn complete(&mut self, completion: &ActionCompletion, now: std::time::Instant) {
+        self.in_flight = false;
+        if completion.navigation {
+            self.last_navigation_at = Some(now);
+        }
+    }
+}

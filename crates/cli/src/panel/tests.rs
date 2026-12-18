@@ -1,0 +1,1743 @@
+use super::*;
+
+fn windows() -> Vec<(String, Vec<String>)> {
+    vec![
+        ("window:a".to_string(), vec!["block:a-shell".to_string()]),
+        ("window:b".to_string(), vec!["block:b-shell".to_string()]),
+    ]
+}
+
+fn blocks() -> HashMap<String, BlockRecord> {
+    parse_block_records(
+        r#"{"blocks":[
+            {"block_id":"block:a-shell","label":"shell","placement":"placed"},
+            {"block_id":"block:b-shell","label":"shell","placement":"placed"},
+            {"block_id":"block:a-panel","label":"rex-explorer panel","placement":"detached"}
+        ]}"#,
+    )
+    .unwrap()
+}
+
+#[test]
+fn panel_side_roundtrips_through_the_session_file() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(read_panel_side(dir.path(), Some("session:x")), None);
+    write_panel_side(dir.path(), "session:x", PanelSide::Left).unwrap();
+    assert_eq!(
+        read_panel_side(dir.path(), Some("session:x")),
+        Some(PanelSide::Left)
+    );
+    write_panel_side(dir.path(), "session:x", PanelSide::Right).unwrap();
+    assert_eq!(
+        read_panel_side(dir.path(), Some("session:x")),
+        Some(PanelSide::Right)
+    );
+    assert_eq!(read_panel_side(dir.path(), None), None);
+    assert_eq!(PanelSide::parse(" LEFT "), Some(PanelSide::Left));
+    assert_eq!(PanelSide::parse("middle"), None);
+}
+
+#[test]
+fn block_size_parse_reads_columns() {
+    assert_eq!(
+        parse_block_columns(r#"{"columns":47,"rows":50,"owner":"client:x"}"#),
+        Some(47)
+    );
+    assert_eq!(parse_block_columns(r#"{"columns":0}"#), None);
+    assert_eq!(parse_block_columns(r#"{"rows":50}"#), None);
+    assert_eq!(parse_block_columns("not json"), None);
+}
+
+#[test]
+fn panel_side_flips_backfill_and_viewer_ratios() {
+    assert_eq!(
+        fit_pane_parts("panel", "term", 0.28, PanelSide::Right),
+        ("term", "panel", 0.72)
+    );
+    assert_eq!(
+        fit_pane_parts("panel", "term", 0.28, PanelSide::Left),
+        ("panel", "term", 0.28)
+    );
+    assert_eq!(
+        content_panes(PanelSide::Right, "panel", "term"),
+        ("term", "panel")
+    );
+    assert_eq!(
+        content_panes(PanelSide::Left, "panel", "term"),
+        ("panel", "term")
+    );
+    assert_eq!(content_ratio(PanelSide::Right), 0.72);
+    assert_eq!(content_ratio(PanelSide::Left), 0.28);
+    assert_eq!(PanelSide::Right.cli_split(), "right");
+    assert_eq!(PanelSide::Left.cli_split(), "left");
+    assert_eq!(PanelSide::Right.content_split_side(), "before");
+    assert_eq!(PanelSide::Left.content_split_side(), "after");
+}
+
+#[test]
+fn a_hidden_marker_keeps_that_tab_out_of_the_backfill() {
+    let dir = tempfile::tempdir().unwrap();
+    write_hidden_block(dir.path(), "session:x", "window:a", "block:a-panel").unwrap();
+    let hidden = hidden_windows_for(dir.path(), "session:x", &windows(), &blocks())
+        .expect("the detached panel is accounted for");
+    assert!(hidden.contains("window:a"));
+    assert!(!hidden.contains("window:b"));
+
+    let mut focused = HashMap::new();
+    focused.insert("window:a".to_string(), "block:a-shell".to_string());
+    focused.insert("window:b".to_string(), "block:b-shell".to_string());
+    let labels = HashMap::from([
+        ("block:a-shell".to_string(), "shell".to_string()),
+        ("block:b-shell".to_string(), "shell".to_string()),
+        ("block:a-panel".to_string(), PANEL_LABEL.to_string()),
+    ]);
+    let missing = missing_from_with_hidden(&focused, &windows(), &labels, PANEL_LABEL, &hidden);
+    assert_eq!(
+        missing,
+        vec![MissingPanel {
+            window_id: "window:b".to_string(),
+            anchor_block_id: "block:b-shell".to_string(),
+        }]
+    );
+}
+
+#[test]
+fn an_unmarked_detached_panel_stops_all_backfill() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(hidden_windows_for(dir.path(), "session:x", &windows(), &blocks()).is_none());
+}
+
+#[test]
+fn a_marker_for_a_placed_block_is_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    let placed_only = parse_block_records(
+        r#"{"blocks":[
+            {"block_id":"block:a-shell","label":"shell","placement":"placed"}
+        ]}"#,
+    )
+    .unwrap();
+    write_hidden_block(dir.path(), "session:x", "window:a", "block:a-shell").unwrap();
+    let hidden = hidden_windows_for(dir.path(), "session:x", &windows()[..1], &placed_only)
+        .expect("no detached panel");
+    assert!(hidden.is_empty());
+}
+
+#[test]
+fn ages_read_as_now_minutes_hours_and_days() {
+    assert_eq!(format_age(0), "now");
+    assert_eq!(format_age(59), "now");
+    assert_eq!(format_age(60), "1m");
+    assert_eq!(format_age(3599), "59m");
+    assert_eq!(format_age(3600), "1h");
+    assert_eq!(format_age(86_399), "23h");
+    assert_eq!(format_age(86_400), "1d");
+    assert_eq!(format_age(250_000), "2d");
+}
+
+#[test]
+fn first_seen_survives_polls_and_starts_at_now_for_new_tabs() {
+    let tab = |session: &str, window: &str, first_seen| PanelSession {
+        label: session.to_string(),
+        session_id: session.to_string(),
+        current: false,
+        tabs: vec![PanelTab {
+            label: window.to_string(),
+            title: None,
+            window_id: window.to_string(),
+            active: false,
+            status: None,
+            logo: WindowLogo::Terminal,
+            first_seen,
+            blocks: vec![PanelBlock {
+                block_id: "block:a".to_string(),
+                label: "shell".to_string(),
+                title: None,
+                status: None,
+                logo: WindowLogo::Terminal,
+                first_seen,
+                parent_block_id: None,
+            }],
+        }],
+    };
+    let previous = vec![
+        tab("session:a", "window:1", Some(100)),
+        tab("session:a", "window:old", Some(50)),
+    ];
+    let mut current = vec![
+        tab("session:a", "window:1", None),
+        tab("session:a", "window:2", None),
+        tab("session:b", "window:1", None),
+    ];
+    preserve_first_seen(&mut current, Some(&previous), 1_000);
+    assert_eq!(current[0].tabs[0].first_seen, Some(100));
+    assert_eq!(current[1].tabs[0].first_seen, Some(1_000));
+    assert_eq!(
+        current[2].tabs[0].first_seen,
+        Some(1_000),
+        "same window id in another session is a different tab"
+    );
+    assert_eq!(
+        current[0].tabs[0].blocks[0].first_seen,
+        Some(100),
+        "block first_seen survives polls like the tab's"
+    );
+    assert_eq!(
+        current[1].tabs[0].blocks[0].first_seen,
+        Some(1_000),
+        "new block starts at now"
+    );
+    // An explicit timestamp is never overwritten by a poll.
+    current[1].tabs[0].first_seen = Some(777);
+    preserve_first_seen(&mut current, Some(&previous), 2_000);
+    assert_eq!(current[1].tabs[0].first_seen, Some(777));
+}
+
+#[test]
+fn status_groups_order_sessions_by_their_most_urgent_tab() {
+    assert_eq!(status_group(Some("blocked")).title, "NEEDS YOU");
+    assert_eq!(status_group(Some("error")).title, "FAILED");
+    assert_eq!(status_group(Some("done")).title, "DONE, NOT READ YET");
+    assert_eq!(status_group(Some("working")).title, "WORKING");
+    assert_eq!(status_group(Some("idle")).title, "IDLE");
+    assert_eq!(status_group(None).title, "IDLE");
+    assert_eq!(status_group(Some("paused")).rank, 4);
+    let session = PanelSession {
+        label: "s".to_string(),
+        session_id: "session:s".to_string(),
+        current: false,
+        tabs: vec![
+            PanelTab {
+                label: "a".to_string(),
+                title: None,
+                window_id: "window:a".to_string(),
+                active: false,
+                status: Some("idle".to_string()),
+                logo: WindowLogo::Terminal,
+                first_seen: None,
+                blocks: Vec::new(),
+            },
+            PanelTab {
+                label: "b".to_string(),
+                title: None,
+                window_id: "window:b".to_string(),
+                active: false,
+                status: Some("error".to_string()),
+                logo: WindowLogo::Terminal,
+                first_seen: None,
+                blocks: Vec::new(),
+            },
+        ],
+    };
+    assert_eq!(session_status_group(&session).title, "FAILED");
+    assert_eq!(
+        session_status_group(&PanelSession {
+            tabs: Vec::new(),
+            ..session.clone()
+        })
+        .title,
+        "IDLE"
+    );
+}
+
+#[test]
+fn terminal_block_picker_skips_chrome_and_honours_the_requested_window() {
+    let json = r#"{
+        "active_window_id": "window:a",
+        "windows": [
+            {"window_id": "window:a", "focused_block_id": "block:panel", "layers": [
+                {"blocks": [
+                    {"block_id": "block:shell", "label": "shell"},
+                    {"block_id": "block:panel", "label": "rex-explorer panel"}
+                ]}
+            ]},
+            {"window_id": "window:b", "focused_block_id": "block:viewer", "layers": [
+                {"blocks": [
+                    {"block_id": "block:viewer", "label": "rex-explorer viewer"},
+                    {"block_id": "block:other", "label": "shell"}
+                ]}
+            ]},
+            {"window_id": "window:c", "focused_block_id": "block:term", "layers": [
+                {"blocks": [
+                    {"block_id": "block:term", "label": "shell"},
+                    {"block_id": "block:panel2", "label": "rex-explorer panel"}
+                ]}
+            ]}
+        ]
+    }"#;
+    assert_eq!(
+        terminal_block_from_window_json(json, None).as_deref(),
+        Some("block:shell"),
+        "active window's focused block is the panel, so use its sibling"
+    );
+    assert_eq!(
+        terminal_block_from_window_json(json, Some("window:b")).as_deref(),
+        Some("block:other")
+    );
+    assert_eq!(
+        terminal_block_from_window_json(json, Some("window:c")).as_deref(),
+        Some("block:term"),
+        "a focused terminal block is kept"
+    );
+    assert_eq!(
+        terminal_block_from_window_json(json, Some("window:missing")).as_deref(),
+        Some("block:shell"),
+        "unknown window falls back to the active window"
+    );
+    let unlabeled = r#"{"windows":[{"window_id":"window:a","focused_block_id":"block:x","layers":[{"blocks":[{"block_id":"block:x"}]}]}]}"#;
+    assert_eq!(
+        terminal_block_from_window_json(unlabeled, None).as_deref(),
+        Some("block:x"),
+        "without label metadata the focused block is trusted"
+    );
+    let only_chrome = r#"{"windows":[{"window_id":"window:a","focused_block_id":"block:p","layers":[{"blocks":[{"block_id":"block:p","label":"rex-explorer panel"}]}]}]}"#;
+    assert_eq!(terminal_block_from_window_json(only_chrome, None), None);
+    assert_eq!(terminal_block_from_window_json("not json", None), None);
+}
+
+#[test]
+fn history_preview_keeps_both_agents_visible() {
+    let row = |agent: &str, id: &str, last_active: u64| crate::history::HistorySession {
+        id: id.to_string(),
+        agent: agent.to_string(),
+        cwd: None,
+        title: id.to_string(),
+        last_active,
+    };
+    let rows = vec![
+        row("claude", "c1", 100),
+        row("claude", "c2", 90),
+        row("claude", "c3", 80),
+        row("claude", "c4", 70),
+        row("claude", "c5", 60),
+        row("codex", "x1", 50),
+        row("claude", "c6", 40),
+        row("codex", "x2", 30),
+    ];
+    let preview: Vec<&str> = history_preview(&rows, 5)
+        .into_iter()
+        .map(|session| session.id.as_str())
+        .collect();
+    assert_eq!(preview, vec!["c1", "c2", "c3", "c4", "x1"]);
+    assert_eq!(
+        history_preview(&rows[..5], 5)
+            .into_iter()
+            .map(|session| session.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["c1", "c2", "c3", "c4", "c5"],
+        "one-agent history is left alone"
+    );
+}
+
+#[test]
+fn history_resume_commands_cover_claude_and_codex_only() {
+    assert_eq!(
+        history_resume_command("claude", "abc-123"),
+        Some(
+            vec!["claude", "--resume", "abc-123"]
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        )
+    );
+    assert_eq!(
+        history_resume_command("codex", "def-456"),
+        Some(
+            vec!["codex", "resume", "def-456"]
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        )
+    );
+    assert_eq!(history_resume_command("omp", "x"), None);
+}
+
+#[test]
+fn agent_tree_uses_rounded_branches_and_dim_guides() {
+    let block = |id: &str, status: &str, parent: Option<&str>| PanelBlock {
+        block_id: id.to_string(),
+        label: "shell".to_string(),
+        title: Some(id.to_string()),
+        status: Some(status.to_string()),
+        logo: WindowLogo::Omp,
+        first_seen: Some(100),
+        parent_block_id: parent.map(str::to_string),
+    };
+    let model = PanelModel {
+        sessions: Some(vec![PanelSession {
+            label: "alpha".to_string(),
+            session_id: "session:a".to_string(),
+            current: true,
+            tabs: vec![PanelTab {
+                label: "Window 1".to_string(),
+                title: None,
+                window_id: "window:1".to_string(),
+                active: true,
+                status: None,
+                logo: WindowLogo::Omp,
+                first_seen: Some(100),
+                blocks: vec![
+                    block("block:parent", "done", None),
+                    block("block:child-a", "done", Some("block:parent")),
+                    block("block:grandchild", "done", Some("block:child-a")),
+                    block("block:child-b", "done", Some("block:parent")),
+                ],
+            }],
+        }]),
+        projects: Vec::new(),
+        selected_name: None,
+        selected: None,
+        view: PanelView::Terminal,
+        files: FileTree::default(),
+    };
+    let frame = render_panel_frame(&model, false, 72, &HashSet::new());
+    let agents = frame
+        .text
+        .split("AGENTS")
+        .nth(1)
+        .expect("agents section renders");
+    assert!(agents.contains("  ├─▾"), "{agents}");
+    assert!(agents.contains("  │ ╰─"), "{agents}");
+    assert!(agents.contains("  ╰─"), "{agents}");
+    assert!(!agents.contains('└'), "old square elbow is gone: {agents}");
+
+    let colored = render_panel_frame(&model, true, 72, &HashSet::new()).text;
+    assert!(
+        colored.contains("\x1b[2m├─\x1b[0m"),
+        "branch guides render dim when colour is on"
+    );
+}
+
+#[test]
+fn custom_window_label_wins_over_terminal_title_in_spaces() {
+    let model = PanelModel {
+        sessions: Some(vec![PanelSession {
+            label: "alpha".to_string(),
+            session_id: "session:a".to_string(),
+            current: true,
+            tabs: vec![
+                PanelTab {
+                    label: "jx".to_string(),
+                    title: Some("legotime@MacBook-Pro:~/work".to_string()),
+                    window_id: "window:01a2-712c71".to_string(),
+                    active: false,
+                    status: None,
+                    logo: WindowLogo::Terminal,
+                    first_seen: None,
+                    blocks: Vec::new(),
+                },
+                PanelTab {
+                    label: "Window 71b92f59".to_string(),
+                    title: Some("Claude Code".to_string()),
+                    window_id: "window:01a2-87390c".to_string(),
+                    active: true,
+                    status: None,
+                    logo: WindowLogo::ClaudeCode,
+                    first_seen: None,
+                    blocks: Vec::new(),
+                },
+            ],
+        }]),
+        projects: Vec::new(),
+        selected_name: None,
+        selected: None,
+        view: PanelView::Terminal,
+        files: FileTree::default(),
+    };
+    let frame = render_panel_frame(&model, false, 56, &HashSet::new()).text;
+    let spaces = frame.split("AGENTS").next().expect("spaces section");
+    assert!(spaces.contains("jx ○"), "renamed tab shown: {spaces}");
+    assert!(
+        !spaces.contains("legotime@"),
+        "terminal title hidden: {spaces}"
+    );
+    assert!(
+        spaces.contains("Claude Code ●"),
+        "default label uses title: {spaces}"
+    );
+}
+
+#[test]
+fn snapshot_keeps_raw_statuses_and_project_details() {
+    let model = crate::panel::PanelModel {
+        sessions: Some(vec![PanelSession {
+            label: "alpha".to_string(),
+            session_id: "session:a".to_string(),
+            current: true,
+            tabs: vec![PanelTab {
+                label: "Window 1".to_string(),
+                title: Some("Claude Code".to_string()),
+                window_id: "window:1".to_string(),
+                active: true,
+                status: Some("blocked".to_string()),
+                logo: WindowLogo::ClaudeCode,
+                first_seen: Some(123),
+                blocks: Vec::new(),
+            }],
+        }]),
+        projects: vec![PanelProject {
+            name: "demo".to_string(),
+            favorite: false,
+            available: true,
+            open: Some("projects".to_string()),
+            repos: vec![PanelRepo {
+                name: "demo".to_string(),
+                branch: Some("main".to_string()),
+                dirty: Some(2),
+                exists: true,
+            }],
+        }],
+        selected_name: Some("demo".to_string()),
+        selected: Some(StatusModel {
+            name: "demo".to_string(),
+            path: "/tmp/demo".to_string(),
+            session_label: Some("projects".to_string()),
+            repositories: vec![crate::render::RepoLine {
+                name: "demo".to_string(),
+                branch: Some("main".to_string()),
+                dirty: Some(2),
+                ahead: Some(1),
+                behind: None,
+                exists: true,
+            }],
+            sections: Vec::new(),
+        }),
+        view: PanelView::default(),
+        files: FileTree::default(),
+    };
+    let snapshot = panel_snapshot(&model, Some("session:a"));
+    assert_eq!(snapshot["version"], 1);
+    assert_eq!(snapshot["session_id"], "session:a");
+    assert_eq!(
+        snapshot["sessions"][0]["tabs"][0]["status"], "blocked",
+        "raw Rex status stays raw in the snapshot"
+    );
+    assert_eq!(snapshot["sessions"][0]["tabs"][0]["first_seen"], 123);
+    assert_eq!(snapshot["selected_project"], "demo");
+    assert_eq!(snapshot["projects"][0]["repos"][0]["dirty"], 2);
+    assert_eq!(snapshot["selected"]["repositories"][0]["branch"], "main");
+}
+
+#[test]
+fn help_frame_keeps_the_toolbar_and_footer_within_the_pane_height() {
+    let frame = render_help_frame(false, 40, Some(12), PanelView::Terminal);
+    let lines: Vec<&str> = frame.text.lines().collect();
+    assert_eq!(lines.len(), 12);
+    assert!(lines[0].contains("\u{f120}"));
+    assert!(lines.iter().any(|line| line.contains("KEYBOARD HELP")));
+    assert!(lines[2].contains("KEYBOARD HELP"));
+    assert_eq!(lines[11], "s or Esc closes help");
+    assert_eq!(frame.hits.len(), 5);
+    assert_eq!(frame.max_scroll, 0);
+    // A short pane still shows the footer and never overflows its height.
+    let short = render_help_frame(false, 20, Some(4), PanelView::Terminal);
+    assert_eq!(short.text.lines().count(), 4);
+    assert_eq!(short.text.lines().last(), Some("s or Esc closes help"));
+    let unbounded = render_help_frame(false, 20, None, PanelView::Terminal);
+    assert!(unbounded.text.ends_with("s or Esc closes help"));
+}
+
+#[test]
+fn status_badges_name_rank_and_colour_the_program_states() {
+    let blocked = status_badge("blocked");
+    assert_eq!(blocked.mark, "▲");
+    assert_eq!(blocked.label, "needs you");
+    assert_eq!(blocked.color, "1;33");
+    assert_eq!(blocked.rank, 0);
+    let error = status_badge("error");
+    assert_eq!((error.mark, error.label.as_str()), ("✖", "failed"));
+    assert_eq!(error.rank, 1);
+    let done = status_badge("done");
+    assert_eq!(
+        (done.mark, done.label.as_str(), done.color),
+        ("✔", "done", "32")
+    );
+    assert_eq!(status_badge("working").rank, 3);
+    assert_eq!(status_badge("idle").rank, 4);
+    // Unknown states stay visible verbatim instead of being hidden.
+    let unknown = status_badge("paused");
+    assert_eq!(unknown.mark, "?");
+    assert_eq!(unknown.label, "paused");
+    assert_eq!(unknown.rank, 5);
+}
+
+#[test]
+fn session_cache_round_trips_and_rejects_a_bad_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let rows = vec![PanelSession {
+        label: "alpha".to_string(),
+        session_id: "session:a".to_string(),
+        current: true,
+        tabs: vec![PanelTab {
+            label: "Window a".to_string(),
+            title: Some("Claude Code".to_string()),
+            window_id: "window:a".to_string(),
+            active: true,
+            status: Some("blocked".to_string()),
+            logo: WindowLogo::ClaudeCode,
+            first_seen: None,
+            blocks: Vec::new(),
+        }],
+    }];
+    write_session_cache(dir.path(), "session:a", &rows).unwrap();
+    assert_eq!(read_session_cache(dir.path(), "session:a"), Some(rows));
+    // A truncated cache is an absent cache, never an empty session list.
+    let path = session_cache_path(dir.path(), "session:a").unwrap();
+    std::fs::write(&path, "{not json").unwrap();
+    assert_eq!(read_session_cache(dir.path(), "session:a"), None);
+    assert_eq!(read_session_cache(dir.path(), "session:b"), None);
+}
+
+#[test]
+fn keyboard_entries_pick_select_over_fold_and_skip_the_toolbar() {
+    let frame = PanelFrame {
+        text: "toolbar\n  session\n  tab".to_string(),
+        hits: vec![
+            HitRow::span(
+                0,
+                1,
+                4,
+                PanelTarget::Toolbar {
+                    action: ToolbarAction::ViewTerminal,
+                },
+            ),
+            HitRow::span(
+                1,
+                0,
+                2,
+                PanelTarget::SelectSession {
+                    session_id: "session:a".to_string(),
+                },
+            ),
+            HitRow::span(
+                1,
+                2,
+                4,
+                PanelTarget::Fold {
+                    session_id: "session:a".to_string(),
+                },
+            ),
+            HitRow::whole_row(
+                2,
+                PanelTarget::Switch {
+                    session_id: "session:a".to_string(),
+                    window_id: "window:a".to_string(),
+                },
+            ),
+        ],
+        max_scroll: 0,
+    };
+    let entries = selectable_entries(&frame);
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].0, 1);
+    assert!(matches!(entries[0].2, PanelTarget::SelectSession { .. }));
+    assert_eq!(entries[1].0, 2);
+    let click = click_for_target(&frame, &entries[0].2).unwrap();
+    assert_eq!((click.row, click.col), (1, 0));
+}
+
+#[test]
+fn cut_to_measures_cells_so_cjk_rows_never_wrap_the_pane() {
+    let cut = cut_to("套餐升级后剩余 requests", 20);
+    assert!(crate::render::visible_len(&cut) <= 20, "{cut:?}");
+    assert!(cut.ends_with('…'), "{cut:?}");
+    assert_eq!(cut_to("项目工程改进建议", 10), "项目工程…");
+    assert_eq!(cut_to("abc", 3), "abc");
+}
+
+#[test]
+fn selected_row_marker_replaces_only_the_leading_space() {
+    let mut frame = PanelFrame {
+        text: "  alpha\n  beta".to_string(),
+        hits: Vec::new(),
+        max_scroll: 0,
+    };
+    mark_selected_row(&mut frame, 0, false);
+    assert_eq!(frame.text, "› alpha\n  beta");
+    assert_eq!(
+        crate::render::visible_len(frame.text.lines().next().unwrap()),
+        7
+    );
+}
+
+fn test_session(session_id: &str, tabs: Vec<PanelTab>) -> PanelSession {
+    PanelSession {
+        label: session_id.to_string(),
+        session_id: session_id.to_string(),
+        current: true,
+        tabs,
+    }
+}
+
+fn test_block(block_id: &str, parent: Option<&str>) -> PanelBlock {
+    PanelBlock {
+        block_id: block_id.to_string(),
+        label: "shell".to_string(),
+        title: None,
+        status: None,
+        logo: WindowLogo::Terminal,
+        first_seen: None,
+        parent_block_id: parent.map(str::to_string),
+    }
+}
+
+#[test]
+fn layout_geometry_finds_each_blocks_lowest_split_siblings() {
+    let json = r#"{
+      "active_window_id": "window:a",
+      "windows": [{
+        "window_id": "window:a",
+        "focused_block_id": "block:03",
+        "layers": [{"layout": {"split": {
+          "before": {"block_id": "block:01"},
+          "after": {"layout": {"split": {
+            "before": {"block_id": "block:02"},
+            "after": {"block_id": "block:03"}
+          }}}
+        }}}]
+      }]
+    }"#;
+    let (_, _, geometry) = parse_tabs_with_geometry(json).unwrap();
+    assert_eq!(geometry.active_window_id.as_deref(), Some("window:a"));
+    assert_eq!(
+        geometry.focused_blocks.get("window:a").map(String::as_str),
+        Some("block:03")
+    );
+    assert_eq!(
+        geometry.parent_candidates.get("block:02"),
+        Some(&vec!["block:03".to_string()])
+    );
+    assert_eq!(
+        geometry.parent_candidates.get("block:03"),
+        Some(&vec!["block:02".to_string()])
+    );
+    assert_eq!(
+        geometry.parent_candidates.get("block:01"),
+        Some(&vec!["block:02".to_string(), "block:03".to_string()])
+    );
+}
+
+#[test]
+fn new_split_block_is_linked_to_its_source_pane() {
+    let previous = vec![test_session(
+        "session:a",
+        vec![PanelTab {
+            label: "Window a".to_string(),
+            title: None,
+            window_id: "window:a".to_string(),
+            active: true,
+            status: None,
+            logo: WindowLogo::Terminal,
+            first_seen: None,
+            blocks: vec![test_block("block:01", None)],
+        }],
+    )];
+    let lineage = LineageState {
+        active_windows: [("session:a".to_string(), "window:a".to_string())]
+            .into_iter()
+            .collect(),
+        focused_blocks: [(
+            "session:a".to_string(),
+            [("window:a".to_string(), "block:01".to_string())]
+                .into_iter()
+                .collect(),
+        )]
+        .into_iter()
+        .collect(),
+    };
+    let json = r#"{
+      "active_window_id": "window:a",
+      "windows": [{
+        "window_id": "window:a",
+        "focused_block_id": "block:02",
+        "layers": [{"layout": {"split": {
+          "before": {"block_id": "block:01"},
+          "after": {"block_id": "block:02"}
+        }}}]
+      }]
+    }"#;
+    let (tabs, _, geometry) = parse_tabs_with_geometry(json).unwrap();
+    let mut geometry_map = HashMap::new();
+    geometry_map.insert("session:a".to_string(), geometry);
+    let mut current = vec![test_session("session:a", tabs)];
+    reconcile_parent_links(&mut current, Some(&previous), Some(&lineage), &geometry_map);
+    assert_eq!(current[0].tabs[0].blocks[0].parent_block_id, None);
+    assert_eq!(
+        current[0].tabs[0].blocks[1].parent_block_id.as_deref(),
+        Some("block:01")
+    );
+}
+
+#[test]
+fn new_window_block_is_linked_to_previous_active_tabs_focus() {
+    let previous = vec![test_session(
+        "session:a",
+        vec![PanelTab {
+            label: "Window a".to_string(),
+            title: None,
+            window_id: "window:a".to_string(),
+            active: true,
+            status: None,
+            logo: WindowLogo::Terminal,
+            first_seen: None,
+            blocks: vec![test_block("block:01", None)],
+        }],
+    )];
+    let lineage = LineageState {
+        active_windows: [("session:a".to_string(), "window:a".to_string())]
+            .into_iter()
+            .collect(),
+        focused_blocks: [(
+            "session:a".to_string(),
+            [("window:a".to_string(), "block:01".to_string())]
+                .into_iter()
+                .collect(),
+        )]
+        .into_iter()
+        .collect(),
+    };
+    let json = r#"{
+      "active_window_id": "window:b",
+      "windows": [
+        {"window_id":"window:a","focused_block_id":"block:01","layers":[{"blocks":[{"block_id":"block:01"}]}]},
+        {"window_id":"window:b","focused_block_id":"block:02","layers":[{"blocks":[{"block_id":"block:02"}]}]}
+      ]
+    }"#;
+    let (tabs, _, geometry) = parse_tabs_with_geometry(json).unwrap();
+    let mut geometry_map = HashMap::new();
+    geometry_map.insert("session:a".to_string(), geometry);
+    let mut current = vec![test_session("session:a", tabs)];
+    reconcile_parent_links(&mut current, Some(&previous), Some(&lineage), &geometry_map);
+    assert_eq!(
+        current[0].tabs[1].blocks[0].parent_block_id.as_deref(),
+        Some("block:01")
+    );
+}
+
+#[test]
+fn chrome_focus_does_not_break_new_window_parent_inference() {
+    let previous = vec![test_session(
+        "session:a",
+        vec![PanelTab {
+            label: "Window a".to_string(),
+            title: None,
+            window_id: "window:a".to_string(),
+            active: true,
+            status: None,
+            logo: WindowLogo::Terminal,
+            first_seen: None,
+            blocks: vec![test_block("block:01", None)],
+        }],
+    )];
+    let previous_lineage = LineageState {
+        active_windows: [("session:a".to_string(), "window:a".to_string())]
+            .into_iter()
+            .collect(),
+        focused_blocks: [(
+            "session:a".to_string(),
+            [("window:a".to_string(), "block:01".to_string())]
+                .into_iter()
+                .collect(),
+        )]
+        .into_iter()
+        .collect(),
+    };
+    let focused_panel = r#"{
+      "active_window_id": "window:a",
+      "windows": [{
+        "window_id": "window:a",
+        "focused_block_id": "block:panel",
+        "layers": [{
+          "layout": {"split": {
+            "before": {"block_id": "block:01"},
+            "after": {"block_id": "block:panel"}
+          }},
+          "blocks": [
+            {"block_id": "block:01", "label": "shell"},
+            {"block_id": "block:panel", "label": "rex-explorer panel"}
+          ]
+        }]
+      }]
+    }"#;
+    let (_, _, geometry1) = parse_tabs_with_geometry(focused_panel).unwrap();
+    assert!(
+        !geometry1.focused_blocks.contains_key("window:a"),
+        "panel chrome must not be recorded as a source pane"
+    );
+    let mut geometry_map = HashMap::new();
+    geometry_map.insert("session:a".to_string(), geometry1);
+    let lineage = lineage_from_geometry(Some(&previous_lineage), &geometry_map);
+    assert_eq!(
+        lineage.active_windows.get("session:a").map(String::as_str),
+        Some("window:a")
+    );
+    assert_eq!(
+        lineage
+            .focused_blocks
+            .get("session:a")
+            .and_then(|f| f.get("window:a"))
+            .map(String::as_str),
+        Some("block:01")
+    );
+
+    let new_window = r#"{
+      "active_window_id": "window:b",
+      "windows": [
+        {
+          "window_id": "window:a",
+          "focused_block_id": "block:panel",
+          "layers": [{
+            "layout": {"split": {
+              "before": {"block_id": "block:01"},
+              "after": {"block_id": "block:panel"}
+            }},
+            "blocks": [
+              {"block_id": "block:01", "label": "shell"},
+              {"block_id": "block:panel", "label": "rex-explorer panel"}
+            ]
+          }]
+        },
+        {
+          "window_id": "window:b",
+          "focused_block_id": "block:02",
+          "layers": [{"blocks": [{"block_id": "block:02", "label": "shell"}]}]
+        }
+      ]
+    }"#;
+    let (tabs, _, geometry2) = parse_tabs_with_geometry(new_window).unwrap();
+    let mut geometry_map = HashMap::new();
+    geometry_map.insert("session:a".to_string(), geometry2);
+    let mut current = vec![test_session("session:a", tabs)];
+    reconcile_parent_links(&mut current, Some(&previous), Some(&lineage), &geometry_map);
+    assert_eq!(
+        current[0].tabs[1].blocks[0].parent_block_id.as_deref(),
+        Some("block:01"),
+        "child in new window keeps the last non-chrome parent"
+    );
+}
+
+#[test]
+fn chrome_focus_keeps_window_summary_on_an_agent_pane() {
+    let mut panel = test_block("block:panel", None);
+    panel.label = PANEL_LABEL.to_string();
+    let mut plain = test_block("block:plain", None);
+    plain.label = "shell".to_string();
+    plain.status = Some("idle".to_string());
+    let mut agent = test_block("block:agent", None);
+    agent.label = "shell".to_string();
+    agent.title = Some("OMP work".to_string());
+    agent.status = Some("working".to_string());
+    agent.logo = WindowLogo::Omp;
+    let blocks = vec![panel, plain, agent];
+    let summary = tab_summary_block(&blocks).expect("non-chrome summary");
+    assert_eq!(summary.block_id, "block:agent");
+    assert_eq!(summary.title.as_deref(), Some("OMP work"));
+
+    let mut plain_only = test_block("block:plain", None);
+    plain_only.label = "shell".to_string();
+    plain_only.title = Some("bash".to_string());
+    let mut panel = test_block("block:panel", None);
+    panel.label = PANEL_LABEL.to_string();
+    assert_eq!(
+        tab_summary_block(&[panel, plain_only]).map(|block| block.block_id.as_str()),
+        Some("block:plain")
+    );
+}
+
+#[test]
+fn startup_infers_split_parent_from_block_creation_order() {
+    let json = r#"{
+      "active_window_id": "window:a",
+      "windows": [{
+        "window_id": "window:a",
+        "focused_block_id": "block:02",
+        "layers": [{"layout": {"split": {
+          "before": {"block_id": "block:01"},
+          "after": {"block_id": "block:02"}
+        }}}]
+      }]
+    }"#;
+    let (tabs, _, geometry) = parse_tabs_with_geometry(json).unwrap();
+    let mut geometry_map = HashMap::new();
+    geometry_map.insert("session:a".to_string(), geometry);
+    let mut current = vec![test_session("session:a", tabs)];
+    reconcile_parent_links(&mut current, None, None, &geometry_map);
+    assert_eq!(current[0].tabs[0].blocks[0].parent_block_id, None);
+    assert_eq!(
+        current[0].tabs[0].blocks[1].parent_block_id.as_deref(),
+        Some("block:01")
+    );
+}
+
+#[test]
+fn parent_links_survive_polls_and_explicit_links_win() {
+    let previous = vec![test_session(
+        "session:a",
+        vec![PanelTab {
+            label: "Window a".to_string(),
+            title: None,
+            window_id: "window:a".to_string(),
+            active: true,
+            status: None,
+            logo: WindowLogo::Terminal,
+            first_seen: None,
+            blocks: vec![
+                test_block("block:01", None),
+                test_block("block:02", Some("block:01")),
+            ],
+        }],
+    )];
+    let current_blocks = vec![
+        test_block("block:01", None),
+        test_block("block:02", None),
+        test_block("block:03", Some("block:99")),
+    ];
+    let mut current = vec![test_session(
+        "session:a",
+        vec![PanelTab {
+            label: "Window a".to_string(),
+            title: None,
+            window_id: "window:a".to_string(),
+            active: true,
+            status: None,
+            logo: WindowLogo::Terminal,
+            first_seen: None,
+            blocks: current_blocks,
+        }],
+    )];
+    reconcile_parent_links(&mut current, Some(&previous), None, &HashMap::new());
+    assert_eq!(
+        current[0].tabs[0].blocks[1].parent_block_id.as_deref(),
+        Some("block:01"),
+        "preserved from previous snapshot"
+    );
+    assert_eq!(
+        current[0].tabs[0].blocks[2].parent_block_id.as_deref(),
+        Some("block:99"),
+        "current explicit provenance wins"
+    );
+}
+
+fn menu_test_frame() -> PanelFrame {
+    let text = (0..30)
+        .map(|row| format!("row {row:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    PanelFrame {
+        text,
+        hits: vec![HitRow::whole_row(
+            10,
+            PanelTarget::SelectProject {
+                name: "demo".to_string(),
+            },
+        )],
+        max_scroll: 0,
+    }
+}
+
+#[test]
+fn project_context_menu_overlays_the_frame_and_replaces_covered_hits() {
+    let menu = ProjectMenu {
+        mode: ProjectMenuMode::Actions {
+            project: "demo".to_string(),
+            favorite: false,
+            selected: 0,
+        },
+        anchor: crate::mouse::Click { row: 10, col: 5 },
+    };
+    let mut frame = menu_test_frame();
+    apply_project_menu_overlay(&mut frame, &menu, false, 40);
+    let text = &frame.text;
+    assert!(text.contains("Actions · demo"), "{text}");
+    assert!(text.contains("Open in Files View"), "{text}");
+    assert!(text.contains("Add to Favorites"), "{text}");
+    assert!(text.contains("Rename…"), "{text}");
+    assert!(text.contains("Remove Registration…"), "{text}");
+    assert!(text.contains("Cancel"), "{text}");
+    assert!(text.contains("› Open"), "first item is selected: {text}");
+    // Every menu row fits exactly in the pane width.
+    let lines: Vec<&str> = text.lines().collect();
+    for line in &lines[10..18] {
+        assert_eq!(crate::render::visible_len(line), 40, "{line:?}");
+    }
+    assert!(
+        !frame
+            .hits
+            .iter()
+            .any(|hit| matches!(hit.target, PanelTarget::SelectProject { .. })),
+        "the covered row's click target is removed"
+    );
+    let indexes: Vec<usize> = frame
+        .hits
+        .iter()
+        .filter_map(|hit| match hit.target {
+            PanelTarget::MenuItem { index } => Some(index),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(indexes, vec![0, 1, 2, 3, 4, 5]);
+}
+
+#[test]
+fn remove_confirmation_menu_warns_that_files_are_untouched() {
+    let menu = ProjectMenu {
+        mode: ProjectMenuMode::ConfirmRemove {
+            project: "demo".to_string(),
+            selected: 0,
+        },
+        anchor: crate::mouse::Click { row: 10, col: 5 },
+    };
+    let mut frame = menu_test_frame();
+    apply_project_menu_overlay(&mut frame, &menu, false, 44);
+    assert!(frame.text.contains("Remove \"demo\"?"), "{}", frame.text);
+    assert!(
+        frame.text.contains("Files on disk are NOT deleted."),
+        "{}",
+        frame.text
+    );
+    let indexes: Vec<usize> = frame
+        .hits
+        .iter()
+        .filter_map(|hit| match hit.target {
+            PanelTarget::MenuItem { index } => Some(index),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(indexes, vec![0, 1]);
+}
+
+#[test]
+fn project_menu_keys_cycle_activate_and_confirm_removal() {
+    let frame = PanelFrame {
+        text: String::new(),
+        hits: Vec::new(),
+        max_scroll: 0,
+    };
+    let mut menu = Some(ProjectMenu {
+        mode: ProjectMenuMode::Actions {
+            project: "demo".to_string(),
+            favorite: false,
+            selected: 0,
+        },
+        anchor: crate::mouse::Click { row: 10, col: 5 },
+    });
+    let mut mouse_at = None;
+    let mut redraw = false;
+    let down = handle_project_menu_input(
+        &mut menu,
+        &frame,
+        crate::mouse::PanelInput::Key(crate::mouse::Key::Down),
+        &mut mouse_at,
+        &mut redraw,
+    );
+    assert!(down.is_none());
+    assert!(redraw);
+    let open_files = handle_project_menu_input(
+        &mut menu,
+        &frame,
+        crate::mouse::PanelInput::Key(crate::mouse::Key::Enter),
+        &mut mouse_at,
+        &mut redraw,
+    );
+    assert_eq!(
+        open_files,
+        Some(ProjectMenuEffect::OpenFiles("demo".to_string()))
+    );
+    assert!(menu.is_none(), "an action closes the menu");
+
+    // Remove asks for confirmation first.
+    menu = Some(ProjectMenu {
+        mode: ProjectMenuMode::Actions {
+            project: "demo".to_string(),
+            favorite: true,
+            selected: 4,
+        },
+        anchor: crate::mouse::Click { row: 10, col: 5 },
+    });
+    let confirm = handle_project_menu_input(
+        &mut menu,
+        &frame,
+        crate::mouse::PanelInput::Key(crate::mouse::Key::Enter),
+        &mut mouse_at,
+        &mut redraw,
+    );
+    assert!(confirm.is_none());
+    assert!(matches!(
+        menu.as_ref().map(|m| &m.mode),
+        Some(ProjectMenuMode::ConfirmRemove { selected: 0, .. })
+    ));
+    handle_project_menu_input(
+        &mut menu,
+        &frame,
+        crate::mouse::PanelInput::Key(crate::mouse::Key::Down),
+        &mut mouse_at,
+        &mut redraw,
+    );
+    let remove = handle_project_menu_input(
+        &mut menu,
+        &frame,
+        crate::mouse::PanelInput::Key(crate::mouse::Key::Enter),
+        &mut mouse_at,
+        &mut redraw,
+    );
+    assert_eq!(remove, Some(ProjectMenuEffect::Remove("demo".to_string())));
+    assert!(menu.is_none());
+}
+
+#[test]
+fn project_menu_rename_edits_inline_and_returns_the_new_name() {
+    let frame = PanelFrame {
+        text: String::new(),
+        hits: Vec::new(),
+        max_scroll: 0,
+    };
+    let mut menu = Some(ProjectMenu {
+        mode: ProjectMenuMode::Actions {
+            project: "demo".to_string(),
+            favorite: false,
+            selected: 3,
+        },
+        anchor: crate::mouse::Click { row: 10, col: 5 },
+    });
+    let mut mouse_at = None;
+    let mut redraw = false;
+    assert!(
+        handle_project_menu_input(
+            &mut menu,
+            &frame,
+            crate::mouse::PanelInput::Key(crate::mouse::Key::Enter),
+            &mut mouse_at,
+            &mut redraw,
+        )
+        .is_none()
+    );
+    assert!(matches!(
+        menu.as_ref().map(|m| &m.mode),
+        Some(ProjectMenuMode::Rename { input, .. }) if input == "demo"
+    ));
+    for key in [
+        crate::mouse::Key::Char('2'),
+        crate::mouse::Key::Backspace,
+        crate::mouse::Key::Char('3'),
+    ] {
+        handle_project_menu_input(
+            &mut menu,
+            &frame,
+            crate::mouse::PanelInput::Key(key),
+            &mut mouse_at,
+            &mut redraw,
+        );
+    }
+    let effect = handle_project_menu_input(
+        &mut menu,
+        &frame,
+        crate::mouse::PanelInput::Key(crate::mouse::Key::Enter),
+        &mut mouse_at,
+        &mut redraw,
+    );
+    assert_eq!(
+        effect,
+        Some(ProjectMenuEffect::Rename {
+            project: "demo".to_string(),
+            to: "demo3".to_string(),
+        })
+    );
+    assert!(menu.is_none());
+}
+
+#[test]
+fn navigation_clicks_are_debounced_without_throttling_local_rows() {
+    let base = std::time::Instant::now();
+    assert!(!navigation_debounced(None, base));
+    assert!(navigation_debounced(
+        Some(base),
+        base + std::time::Duration::from_millis(399)
+    ));
+    assert!(!navigation_debounced(
+        Some(base),
+        base + NAV_ACTION_DEBOUNCE
+    ));
+
+    let navigation_targets = [
+        PanelTarget::SelectSession {
+            session_id: "session:a".to_string(),
+        },
+        PanelTarget::Switch {
+            session_id: "session:a".to_string(),
+            window_id: "window:a".to_string(),
+        },
+        PanelTarget::FocusBlock {
+            session_id: "session:a".to_string(),
+            window_id: "window:a".to_string(),
+            block_id: "block:a".to_string(),
+        },
+        PanelTarget::OpenHistory {
+            agent: "claude".to_string(),
+            id: "abc".to_string(),
+            cwd: None,
+        },
+        PanelTarget::SelectProject {
+            name: "demo".to_string(),
+        },
+        PanelTarget::OpenRepo {
+            project: "demo".to_string(),
+            repo: "origin".to_string(),
+        },
+    ];
+    for target in &navigation_targets {
+        assert!(
+            is_debounced_navigation(Some(target)),
+            "expected navigation debounce for {target:?}"
+        );
+    }
+    assert!(!is_debounced_navigation(Some(&PanelTarget::Fold {
+        session_id: "session:a".to_string(),
+    })));
+    assert!(!is_debounced_navigation(Some(&PanelTarget::Toolbar {
+        action: ToolbarAction::Refresh,
+    })));
+    assert!(!is_debounced_navigation(None));
+}
+
+#[derive(Default)]
+struct FakeRex {
+    calls: std::sync::Mutex<Vec<String>>,
+    switch_error: std::sync::Mutex<Option<String>>,
+    viewer_opened: std::sync::atomic::AtomicBool,
+}
+
+impl FakeRex {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    fn fail_switch(&self, message: &str) {
+        *self.switch_error.lock().unwrap() = Some(message.to_string());
+    }
+
+    fn log(&self, entry: String) {
+        self.calls.lock().unwrap().push(entry);
+    }
+}
+
+impl RexClient for FakeRex {
+    fn switch_session(&self, session_id: &str, window_id: Option<&str>) -> anyhow::Result<()> {
+        self.log(format!("switch {session_id} {window_id:?}"));
+        if let Some(message) = self.switch_error.lock().unwrap().clone() {
+            anyhow::bail!("{message}");
+        }
+        Ok(())
+    }
+
+    fn focus_terminal(&self, session_id: &str, window_id: Option<&str>) -> bool {
+        self.log(format!("focus {session_id} {window_id:?}"));
+        true
+    }
+
+    fn focus_block(&self, session_id: &str, block_id: &str) -> bool {
+        self.log(format!("focus-block {session_id} {block_id}"));
+        true
+    }
+
+    fn open_project(
+        &self,
+        project: &str,
+        repo: Option<&str>,
+        panel_session: Option<&str>,
+    ) -> anyhow::Result<()> {
+        self.log(format!("open-project {project} {repo:?} {panel_session:?}"));
+        Ok(())
+    }
+
+    fn open_history(
+        &self,
+        agent: &str,
+        id: &str,
+        cwd: Option<&str>,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<()> {
+        self.log(format!("open-history {agent} {id} {cwd:?} {session_id:?}"));
+        Ok(())
+    }
+
+    fn run_toolbar(&self, action: ToolbarAction, session_id: Option<&str>) -> anyhow::Result<()> {
+        self.log(format!("toolbar {action:?} {session_id:?}"));
+        Ok(())
+    }
+
+    fn focus_own_terminal(&self, session_id: Option<&str>) -> bool {
+        self.log(format!("focus-own {session_id:?}"));
+        true
+    }
+
+    fn restore_terminal(
+        &self,
+        session_id: Option<&str>,
+        hidden_terminal: &mut Option<String>,
+        side: PanelSide,
+    ) -> bool {
+        self.log(format!("restore {session_id:?} {side:?}"));
+        *hidden_terminal = None;
+        true
+    }
+
+    fn open_in_viewer(
+        &self,
+        root: &std::path::Path,
+        rel: &str,
+        session_id: Option<&str>,
+        hidden_terminal: &mut Option<String>,
+        side: PanelSide,
+    ) -> bool {
+        self.log(format!(
+            "viewer {} {rel} {session_id:?} {side:?}",
+            root.display()
+        ));
+        if self
+            .viewer_opened
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            *hidden_terminal = Some(format!("viewer:{rel}"));
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn wait_completion(
+    worker: &ActionWorker,
+    wake_rx: &std::sync::mpsc::Receiver<crate::mouse::PanelInput>,
+) -> ActionCompletion {
+    match wake_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+        Ok(crate::mouse::PanelInput::Wake) => {}
+        other => panic!("expected wake input, got {other:?}"),
+    }
+    worker.try_recv().expect("completion follows wake")
+}
+
+#[test]
+fn fake_client_rejects_second_navigation_while_in_flight_then_debounces_from_completion() {
+    let fake = std::sync::Arc::new(FakeRex::new());
+    let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+    let worker = ActionWorker::spawn(fake.clone(), wake_tx);
+    let started = std::time::Instant::now();
+    let mut gate = ActionGate::new();
+    assert!(gate.can_navigate(started));
+    assert!(gate.submit(
+        &worker,
+        ActionJob::SelectSession {
+            session_id: "session:a".to_string(),
+        }
+    ));
+    assert!(gate.in_flight());
+    assert!(!gate.can_navigate(started + std::time::Duration::from_secs(5)));
+    assert!(!gate.submit(
+        &worker,
+        ActionJob::SelectSession {
+            session_id: "session:b".to_string(),
+        }
+    ));
+    let done = wait_completion(&worker, &wake_rx);
+    assert!(done.navigation);
+    gate.complete(&done, started);
+    assert_eq!(
+        fake.calls(),
+        vec![
+            "switch session:a None".to_string(),
+            "focus session:a None".to_string()
+        ]
+    );
+    assert!(!gate.can_navigate(started + std::time::Duration::from_millis(399)));
+    assert!(gate.can_navigate(started + NAV_ACTION_DEBOUNCE));
+    assert!(gate.submit(
+        &worker,
+        ActionJob::SelectSession {
+            session_id: "session:b".to_string(),
+        }
+    ));
+    let done = wait_completion(&worker, &wake_rx);
+    gate.complete(&done, started + NAV_ACTION_DEBOUNCE);
+    assert_eq!(
+        fake.calls(),
+        vec![
+            "switch session:a None".to_string(),
+            "focus session:a None".to_string(),
+            "switch session:b None".to_string(),
+            "focus session:b None".to_string()
+        ]
+    );
+}
+
+#[test]
+fn failed_navigation_reports_error_without_focus_and_still_debounces() {
+    let fake = std::sync::Arc::new(FakeRex::new());
+    fake.fail_switch("remote control is off");
+    let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+    let worker = ActionWorker::spawn(fake.clone(), wake_tx);
+    let started = std::time::Instant::now();
+    let mut gate = ActionGate::new();
+    assert!(gate.submit(
+        &worker,
+        ActionJob::Switch {
+            session_id: "session:a".to_string(),
+            window_id: "window:a".to_string(),
+        }
+    ));
+    let done = wait_completion(&worker, &wake_rx);
+    gate.complete(&done, started);
+    match &done.result {
+        ActionResult::Done { error } => {
+            assert_eq!(error.as_deref(), Some("remote control is off"));
+        }
+        _ => panic!("expected Done result"),
+    }
+    assert_eq!(
+        fake.calls(),
+        vec!["switch session:a Some(\"window:a\")".to_string()]
+    );
+    assert!(!gate.can_navigate(started + std::time::Duration::from_millis(100)));
+    assert!(!gate.in_flight());
+}
+
+#[test]
+fn worker_jobs_dispatch_switch_focus_viewer_and_terminal_restore() {
+    let fake = std::sync::Arc::new(FakeRex::new());
+    let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+    let worker = ActionWorker::spawn(fake.clone(), wake_tx);
+    let mut gate = ActionGate::new();
+
+    assert!(gate.submit(
+        &worker,
+        ActionJob::FocusBlock {
+            session_id: "session:a".to_string(),
+            window_id: "window:b".to_string(),
+            block_id: "block:agent".to_string(),
+        }
+    ));
+    let done = wait_completion(&worker, &wake_rx);
+    gate.complete(&done, std::time::Instant::now());
+    assert!(done.navigation);
+
+    assert!(gate.submit(
+        &worker,
+        ActionJob::RestoreTerminal {
+            session_id: Some("session:a".to_string()),
+            hidden_terminal: Some("block:viewer".to_string()),
+            side: PanelSide::Right,
+        }
+    ));
+    let done = wait_completion(&worker, &wake_rx);
+    gate.complete(&done, std::time::Instant::now());
+    assert!(!done.navigation);
+    match done.result {
+        ActionResult::RestoreTerminal {
+            hidden_terminal,
+            placed,
+        } => {
+            assert_eq!(hidden_terminal, None);
+            assert!(placed);
+        }
+        _ => panic!("expected RestoreTerminal result"),
+    }
+
+    fake.viewer_opened
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(gate.submit(
+        &worker,
+        ActionJob::OpenInViewer {
+            root: std::path::PathBuf::from("/tmp/project"),
+            rel: "src/main.rs".to_string(),
+            session_id: Some("session:a".to_string()),
+            hidden_terminal: None,
+            side: PanelSide::Left,
+        }
+    ));
+    let done = wait_completion(&worker, &wake_rx);
+    match done.result {
+        ActionResult::OpenInViewer {
+            rel,
+            hidden_terminal,
+            opened,
+            ..
+        } => {
+            assert_eq!(rel, "src/main.rs");
+            assert_eq!(hidden_terminal.as_deref(), Some("viewer:src/main.rs"));
+            assert!(opened);
+        }
+        _ => panic!("expected OpenInViewer result"),
+    }
+    assert_eq!(
+        fake.calls(),
+        vec![
+            "switch session:a Some(\"window:b\")".to_string(),
+            "focus-block session:a block:agent".to_string(),
+            "restore Some(\"session:a\") Right".to_string(),
+            "viewer /tmp/project src/main.rs Some(\"session:a\") Left".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn project_menu_click_outside_closes_without_activating_underlying_row() {
+    let mut frame = menu_test_frame();
+    let mut menu = Some(ProjectMenu {
+        mode: ProjectMenuMode::Actions {
+            project: "demo".to_string(),
+            favorite: false,
+            selected: 0,
+        },
+        anchor: crate::mouse::Click { row: 10, col: 5 },
+    });
+    apply_project_menu_overlay(&mut frame, menu.as_ref().unwrap(), false, 40);
+    let mut mouse_at = None;
+    let mut redraw = false;
+    // Row 0 still carries no menu item; clicking it must not reach the
+    // project row selected by the anchor before the overlay.
+    let effect = handle_project_menu_input(
+        &mut menu,
+        &frame,
+        crate::mouse::PanelInput::Click(crate::mouse::Click { row: 0, col: 0 }),
+        &mut mouse_at,
+        &mut redraw,
+    );
+    assert!(effect.is_none());
+    assert!(menu.is_none());
+    assert!(redraw);
+
+    let mut menu = Some(ProjectMenu {
+        mode: ProjectMenuMode::Actions {
+            project: "demo".to_string(),
+            favorite: false,
+            selected: 0,
+        },
+        anchor: crate::mouse::Click { row: 10, col: 5 },
+    });
+    apply_project_menu_overlay(&mut frame, menu.as_ref().unwrap(), false, 40);
+    let hit = frame
+        .hits
+        .iter()
+        .find(|hit| hit.target == PanelTarget::MenuItem { index: 0 })
+        .expect("open item hit");
+    let anchor_click = crate::mouse::Click {
+        row: hit.row,
+        col: hit.cols.map(|(start, _)| start).unwrap_or(0),
+    };
+    let click_anchor = handle_project_menu_input(
+        &mut menu,
+        &frame,
+        crate::mouse::PanelInput::Click(anchor_click),
+        &mut mouse_at,
+        &mut redraw,
+    );
+    assert_eq!(
+        click_anchor,
+        Some(ProjectMenuEffect::Open("demo".to_string()))
+    );
+}
+
+#[test]
+fn action_job_navigation_classification_matches_debounced_targets() {
+    let navigation = [
+        ActionJob::SelectSession {
+            session_id: String::new(),
+        },
+        ActionJob::Switch {
+            session_id: String::new(),
+            window_id: String::new(),
+        },
+        ActionJob::FocusBlock {
+            session_id: String::new(),
+            window_id: String::new(),
+            block_id: String::new(),
+        },
+        ActionJob::OpenHistory {
+            agent: String::new(),
+            id: String::new(),
+            cwd: None,
+            session_id: None,
+        },
+        ActionJob::SelectProject {
+            project: String::new(),
+            session_id: None,
+        },
+        ActionJob::OpenRepo {
+            project: String::new(),
+            repo: String::new(),
+            session_id: None,
+        },
+    ];
+    assert!(navigation.iter().all(ActionJob::is_navigation));
+    assert!(
+        !ActionJob::Toolbar {
+            action: ToolbarAction::Refresh,
+            session_id: None
+        }
+        .is_navigation()
+    );
+    assert!(
+        !ActionJob::RestoreTerminal {
+            session_id: None,
+            hidden_terminal: None,
+            side: PanelSide::Right
+        }
+        .is_navigation()
+    );
+    assert!(
+        !ActionJob::OpenInViewer {
+            root: std::path::PathBuf::new(),
+            rel: String::new(),
+            session_id: None,
+            hidden_terminal: None,
+            side: PanelSide::Right,
+        }
+        .is_navigation()
+    );
+    assert!(!ActionJob::FocusOwnTerminal { session_id: None }.is_navigation());
+}
+
+#[test]
+fn transient_action_notice_replaces_the_footer_line() {
+    let model = PanelModel {
+        sessions: Some(Vec::new()),
+        projects: Vec::new(),
+        selected_name: None,
+        selected: None,
+        view: PanelView::Terminal,
+        files: FileTree::default(),
+    };
+    let frame = render_panel_frame_with_logos_and_status(
+        &model,
+        false,
+        50,
+        Some(24),
+        &HashSet::new(),
+        &HashMap::new(),
+        0,
+        false,
+        &[],
+        Some("switch window: remote control is off"),
+    );
+    let last = frame.text.lines().last().unwrap_or_default();
+    assert!(
+        last.contains("switch window: remote control is off"),
+        "{last:?}"
+    );
+    let plain = render_panel_frame_with_logos_and_status(
+        &model,
+        false,
+        50,
+        Some(24),
+        &HashSet::new(),
+        &HashMap::new(),
+        0,
+        false,
+        &[],
+        None,
+    );
+    let plain_last = plain.text.lines().last().unwrap_or_default();
+    assert!(!plain_last.contains("switch window"), "{plain_last:?}");
+}
