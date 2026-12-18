@@ -10,11 +10,11 @@ managed by Rex, so Rex scrolling, zooming, and layout controls keep working.
 
 ## Demo
 
-![rex-explorer demo](docs/assets/rex-demo.gif)
+https://github.com/user-attachments/assets/6d91e0e1-ec3a-41a6-822b-4a2151b57902
 
 A 29-second walkthrough of the sidebar: live SPACES/AGENTS sections, project
-switching, and the file tree. For the sharp version with sound, see the
-[`rex.mp4` recording on the v0.1.0 release](https://github.com/bingryan/rex-explorer/releases/download/v0.1.0/rex.mp4).
+switching, and the file tree. A higher-bitrate recording is also available on
+the [v0.1.0 release assets](https://github.com/bingryan/rex-explorer/releases/tag/v0.1.0).
 
 ## Features
 
