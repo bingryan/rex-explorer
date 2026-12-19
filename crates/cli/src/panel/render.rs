@@ -1396,11 +1396,6 @@ pub(crate) fn workspace_content(
                 agent,
                 crate::history::last_active_age(session, now)
             );
-            if let Some(cost) = session.cost {
-                meta.push_str(&format!(" · {}", format_cost(cost)));
-            } else if session.tokens > 0 {
-                meta.push_str(&format!(" · {} tok", format_tokens(session.tokens)));
-            }
             if let Some(model) = session
                 .model
                 .as_deref()
@@ -1439,26 +1434,6 @@ pub(crate) fn workspace_content(
                 "2",
                 &cut_to(&format!("  +{} more", history.rows.len() - 5), width),
             ));
-        }
-        if history.today.sessions > 0 {
-            let agents = history.today.agents;
-            let agent_label = if agents == 1 { "agent" } else { "agents" };
-            let mut text = format!(
-                "  today · {agents} {agent_label} · {} tok",
-                format_tokens(history.today.tokens)
-            );
-            // Magpie gateway credits are real billing across routed providers;
-            // when present today, prefer them over the native-only cost sum
-            // (never add both: routed requests would be counted twice).
-            let today_cost = history
-                .today
-                .magpie_credits
-                .filter(|credits| *credits > 0.0)
-                .or(history.today.cost);
-            if let Some(cost) = today_cost {
-                text.push_str(&format!(" · {}", format_cost(cost)));
-            }
-            lines.push(paint(color, "2", &cut_to(&text, width)));
         }
         lines.push(String::new());
     }
@@ -1625,7 +1600,73 @@ pub(crate) fn workspace_content(
         }
     }
 
+    if history.today.sessions > 0 || !history.today.per_agent.is_empty() {
+        lines.push(String::new());
+        render_usage(&history.today, color, width, kitty_logos, &mut lines);
+    }
+
     (lines, hits)
+}
+
+fn render_usage(
+    today: &crate::history::TodaySummary,
+    color: bool,
+    width: usize,
+    kitty_logos: bool,
+    lines: &mut Vec<String>,
+) {
+    lines.push(with_meta(
+        color,
+        section_header(color, "USAGE"),
+        &today.per_agent.len().to_string(),
+        width,
+    ));
+    if today.sessions > 0 {
+        let agents = today.agents;
+        let agent_label = if agents == 1 { "agent" } else { "agents" };
+        let mut text = format!(
+            "  today · {agents} {agent_label} · {} tok",
+            format_tokens(today.tokens)
+        );
+        // Magpie gateway credits are real billing across routed providers;
+        // when present today, prefer them over the native-only cost sum
+        // (never add both: routed requests would be counted twice).
+        let today_cost = today
+            .magpie_credits
+            .filter(|credits| *credits > 0.0)
+            .or(today.cost);
+        if let Some(cost) = today_cost {
+            text.push_str(&format!(" · {}", format_cost(cost)));
+        }
+        lines.push(paint(color, "2", &cut_to(&text, width)));
+    }
+    for usage in &today.per_agent {
+        let logo = crate::history::history_logo_for_agent(&usage.agent);
+        let label = logo.label().unwrap_or(usage.agent.as_str());
+        let (logo, _logo_width) = logo_prefix(color, &logo, kitty_logos);
+        let mut parts: Vec<String> = Vec::new();
+        if usage.tokens > 0 {
+            parts.push(format!("{} tok", format_tokens(usage.tokens)));
+        }
+        if usage.cost > 0.0 {
+            parts.push(format_cost(usage.cost));
+        }
+        let meta = parts.join(" · ");
+        let meta_len = crate::render::visible_len(&meta);
+        let reserve = if !meta.is_empty() && 5 + 2 + meta_len <= width.saturating_sub(1) {
+            meta_len + 2
+        } else {
+            0
+        };
+        let label = cut_to(label, width.saturating_sub(5 + reserve));
+        let row = format!("  {logo}{label}");
+        let row = if reserve > 0 {
+            with_meta(color, row, &meta, width)
+        } else {
+            row
+        };
+        lines.push(row);
+    }
 }
 
 /// Cut `text` to `width` columns, ending in `…` when it had to be cut.

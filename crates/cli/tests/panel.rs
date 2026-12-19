@@ -3221,19 +3221,18 @@ fn parse_run_target_reads_window_and_block_from_rex_run_json() {
 
 #[test]
 fn history_rows_show_usage_and_today_summary_line() {
+    use rex_explorer_cli::history::{AgentUsageToday, HistoryFeed, HistorySession, TodaySummary};
     use std::collections::{HashMap, HashSet};
     let now = panel::unix_now_secs();
-    let row = |agent: &str, id: &str, age: u64, tokens: u64, cost: Option<f64>| {
-        rex_explorer_cli::history::HistorySession {
-            id: id.to_string(),
-            agent: agent.to_string(),
-            cwd: None,
-            title: format!("Task {id}"),
-            last_active: now.saturating_sub(age),
-            tokens,
-            cost,
-            model: None,
-        }
+    let row = |agent: &str, id: &str, age: u64, tokens: u64, cost: Option<f64>| HistorySession {
+        id: id.to_string(),
+        agent: agent.to_string(),
+        cwd: None,
+        title: format!("Task {id}"),
+        last_active: now.saturating_sub(age),
+        tokens,
+        cost,
+        model: None,
     };
     let mut history = vec![
         row("omp", "a", 60, 5000, Some(0.09)),
@@ -3244,73 +3243,161 @@ fn history_rows_show_usage_and_today_summary_line() {
         row("claude", "f", 360, 1000, None),
     ];
     history[0].model = Some("glm-5.3".to_string());
-    let feed = rex_explorer_cli::history::HistoryFeed {
+    let feed = HistoryFeed {
         rows: history,
-        today: rex_explorer_cli::history::TodaySummary {
+        today: TodaySummary {
             sessions: 6,
             tokens: 99000,
             cost: Some(0.21),
             magpie_credits: None,
             agents: 2,
+            per_agent: vec![
+                AgentUsageToday {
+                    agent: "claude".to_string(),
+                    tokens: 45200,
+                    cost: 0.15,
+                },
+                AgentUsageToday {
+                    agent: "omp".to_string(),
+                    tokens: 5000,
+                    cost: 0.09,
+                },
+                AgentUsageToday {
+                    agent: "codex".to_string(),
+                    tokens: 22000,
+                    cost: 0.0,
+                },
+                AgentUsageToday {
+                    agent: "goose".to_string(),
+                    tokens: 0,
+                    cost: 0.05,
+                },
+            ],
         },
     };
-    let frame = panel::render_panel_frame_with_logos(
-        &clickable_model(),
-        false,
-        80,
-        None,
-        &HashSet::new(),
-        &HashMap::new(),
-        0,
-        false,
-        &feed,
+    let render = |feed: &HistoryFeed, width: usize, color: bool| {
+        panel::render_panel_frame_with_logos(
+            &clickable_model(),
+            color,
+            width,
+            None,
+            &HashSet::new(),
+            &HashMap::new(),
+            0,
+            false,
+            feed,
+        )
+    };
+    let frame = render(&feed, 80, false);
+
+    let history_lines: Vec<&str> = frame
+        .text
+        .lines()
+        .filter(|line| line.contains("Task "))
+        .collect();
+    assert_eq!(history_lines.len(), 5, "{:?}", frame.text);
+    assert!(
+        history_lines
+            .iter()
+            .all(|line| !line.contains('$') && !line.contains(" tok")),
+        "HISTORY rows must not carry usage suffixes: {history_lines:?}"
     );
-    assert!(frame.text.contains("· $0.09"), "{:?}", frame.text);
-    assert!(frame.text.contains("· 45.2k tok"), "{:?}", frame.text);
     let omp_line = frame
         .text
         .lines()
         .find(|line| line.contains("Task a"))
         .expect("omp row");
     assert!(
-        omp_line.contains("· $0.09 · glm-5.3"),
-        "served model follows the usage suffix: {omp_line:?}"
+        omp_line.contains("· glm-5.3"),
+        "served model chip still renders on HISTORY: {omp_line:?}"
     );
-    let codex_line = frame
+
+    let projects = frame.text.find("PROJECTS").expect("projects header");
+    let usage = frame.text.find("USAGE").expect("usage header");
+    assert!(
+        usage > projects,
+        "USAGE must follow PROJECTS: {:?}",
+        frame.text
+    );
+    let usage_header = frame
         .text
         .lines()
-        .find(|line| line.contains("Task c"))
-        .expect("codex row");
-    assert!(!codex_line.contains(" tok"), "{codex_line:?}");
-    assert!(!codex_line.contains('$'), "{codex_line:?}");
-    let more_row = frame
-        .text
-        .lines()
-        .position(|line| line.contains("+1 more"))
-        .expect("+N more row");
+        .position(|line| line.trim_start().starts_with("USAGE"))
+        .expect("usage header row");
+    assert!(
+        frame
+            .text
+            .lines()
+            .nth(usage_header)
+            .unwrap()
+            .trim_end()
+            .ends_with('4'),
+        "USAGE header carries the agent-row count: {:?}",
+        frame.text.lines().nth(usage_header)
+    );
     let today_row = frame
         .text
         .lines()
         .position(|line| line.contains("today · 2 agents · 99k tok · $0.21"))
         .expect("today line");
-    assert!(today_row > more_row, "{:?}", frame.text);
+    let more_row = frame
+        .text
+        .lines()
+        .position(|line| line.contains("+1 more"))
+        .expect("+N more row");
     assert!(
-        frame.hits.iter().all(|hit| hit.row != today_row),
-        "the today line is not clickable"
+        today_row > more_row,
+        "today line moved out of HISTORY: {:?}",
+        frame.text
     );
-    let narrow = panel::render_panel_frame_with_logos(
-        &clickable_model(),
-        false,
-        12,
-        None,
-        &HashSet::new(),
-        &HashMap::new(),
-        0,
-        false,
-        &feed,
+    assert!(frame.text.contains("45.2k tok · $0.15"), "{:?}", frame.text);
+    assert!(frame.text.contains("5k tok · $0.09"), "{:?}", frame.text);
+    assert!(frame.text.contains("22k tok"), "{:?}", frame.text);
+    assert!(frame.text.contains("$0.05"), "{:?}", frame.text);
+    let usage_meta_lines: Vec<usize> = frame
+        .text
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| {
+            line.contains("45.2k tok · $0.15")
+                || line.contains("5k tok · $0.09")
+                || line.contains("22k tok")
+                || line.contains("$0.05")
+        })
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(usage_meta_lines.len(), 4, "{:?}", frame.text);
+    for index in std::iter::once(usage_header)
+        .chain(std::iter::once(today_row))
+        .chain(usage_meta_lines)
+    {
+        assert!(
+            frame.hits.iter().all(|hit| hit.row != index),
+            "USAGE row {index} must not be clickable"
+        );
+    }
+    assert!(
+        frame.hits.iter().any(|hit| hit.row
+            == frame
+                .text
+                .lines()
+                .position(|l| l.contains("Task a"))
+                .unwrap()),
+        "HISTORY rows remain clickable"
     );
-    assert!(!narrow.text.contains("$0.09"), "{:?}", narrow.text);
-    assert!(!narrow.text.contains("tok"), "{:?}", narrow.text);
+
+    let narrow = render(&feed, 12, false);
+    let all_lines: Vec<&str> = narrow.text.lines().collect();
+    let content = &all_lines[1..all_lines.len().saturating_sub(1)];
+    for line in content {
+        assert!(
+            rex_explorer_cli::render::visible_len(line) <= 12,
+            "narrow line overflowed: {line:?}\n{:?}",
+            narrow.text
+        );
+    }
+    assert!(!narrow.text.contains("$0.15"), "{:?}", narrow.text);
+    assert!(!narrow.text.contains("45.2k"), "{:?}", narrow.text);
     assert!(!narrow.text.contains("glm-5.3"), "{:?}", narrow.text);
     let today_line = narrow
         .text
@@ -3323,44 +3410,25 @@ fn history_rows_show_usage_and_today_summary_line() {
         today_line
     );
 
-    let colored = panel::render_panel_frame_with_logos(
-        &clickable_model(),
-        true,
-        80,
-        None,
-        &HashSet::new(),
-        &HashMap::new(),
-        0,
-        false,
-        &feed,
-    );
+    let colored = render(&feed, 80, true);
     assert!(
         colored.text.contains("\x1b[2m  today"),
         "{:?}",
         colored.text
     );
 
-    let magpie_feed = rex_explorer_cli::history::HistoryFeed {
+    let magpie_feed = HistoryFeed {
         rows: vec![row("omp", "m", 60, 5000, Some(0.5))],
-        today: rex_explorer_cli::history::TodaySummary {
+        today: TodaySummary {
             sessions: 6,
             tokens: 99000,
             cost: Some(0.21),
             magpie_credits: Some(171.07),
             agents: 2,
+            per_agent: Vec::new(),
         },
     };
-    let magpie = panel::render_panel_frame_with_logos(
-        &clickable_model(),
-        false,
-        80,
-        None,
-        &HashSet::new(),
-        &HashMap::new(),
-        0,
-        false,
-        &magpie_feed,
-    );
+    let magpie = render(&magpie_feed, 80, false);
     assert!(
         magpie.text.contains("today · 2 agents · 99k tok · $171.07"),
         "{:?}",
@@ -3368,54 +3436,36 @@ fn history_rows_show_usage_and_today_summary_line() {
     );
     assert!(!magpie.text.contains("$0.21"), "{:?}", magpie.text);
 
-    let zero_magpie = rex_explorer_cli::history::HistoryFeed {
+    let zero_magpie = HistoryFeed {
         rows: vec![row("omp", "m", 60, 5000, Some(0.5))],
-        today: rex_explorer_cli::history::TodaySummary {
+        today: TodaySummary {
             sessions: 6,
             tokens: 99000,
             cost: Some(0.21),
             magpie_credits: Some(0.0),
             agents: 2,
+            per_agent: Vec::new(),
         },
     };
-    let zero = panel::render_panel_frame_with_logos(
-        &clickable_model(),
-        false,
-        80,
-        None,
-        &HashSet::new(),
-        &HashMap::new(),
-        0,
-        false,
-        &zero_magpie,
-    );
+    let zero = render(&zero_magpie, 80, false);
     assert!(
         zero.text.contains("today · 2 agents · 99k tok · $0.21"),
         "{:?}",
         zero.text
     );
 
-    let no_cost = rex_explorer_cli::history::HistoryFeed {
+    let no_cost = HistoryFeed {
         rows: vec![row("claude", "x", 60, 1234, None)],
-        today: rex_explorer_cli::history::TodaySummary {
+        today: TodaySummary {
             sessions: 1,
             tokens: 1234,
             cost: None,
             magpie_credits: None,
             agents: 1,
+            per_agent: Vec::new(),
         },
     };
-    let plain = panel::render_panel_frame_with_logos(
-        &clickable_model(),
-        false,
-        80,
-        None,
-        &HashSet::new(),
-        &HashMap::new(),
-        0,
-        false,
-        &no_cost,
-    );
+    let plain = render(&no_cost, 80, false);
     assert!(
         plain.text.contains("today · 1 agent · 1.2k tok"),
         "{:?}",
@@ -3426,21 +3476,34 @@ fn history_rows_show_usage_and_today_summary_line() {
         "{:?}",
         plain.text
     );
+    let header_line = plain
+        .text
+        .lines()
+        .find(|line| line.trim_start().starts_with("USAGE"))
+        .expect("USAGE renders with today data but no agent rows");
+    assert!(header_line.trim_end().ends_with('0'), "{header_line:?}");
 
-    let empty_today = rex_explorer_cli::history::HistoryFeed {
+    let empty_today = HistoryFeed {
         rows: vec![row("claude", "x", 60, 1234, None)],
         today: Default::default(),
     };
-    let plain = panel::render_panel_frame_with_logos(
-        &clickable_model(),
-        false,
-        80,
-        None,
-        &HashSet::new(),
-        &HashMap::new(),
-        0,
-        false,
-        &empty_today,
-    );
-    assert!(!plain.text.contains("today ·"), "{:?}", plain.text);
+    let no_usage = render(&empty_today, 80, false);
+    assert!(!no_usage.text.contains("today ·"), "{:?}", no_usage.text);
+    assert!(!no_usage.text.contains("USAGE"), "{:?}", no_usage.text);
+
+    let usage_only = HistoryFeed {
+        rows: Vec::new(),
+        today: TodaySummary {
+            per_agent: vec![AgentUsageToday {
+                agent: "omp".to_string(),
+                tokens: 1234,
+                cost: 0.0,
+            }],
+            ..TodaySummary::default()
+        },
+    };
+    let only = render(&usage_only, 80, false);
+    assert!(only.text.contains("USAGE"), "{:?}", only.text);
+    assert!(!only.text.contains("today ·"), "{:?}", only.text);
+    assert!(only.text.contains("1.2k tok"), "{:?}", only.text);
 }

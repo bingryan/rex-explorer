@@ -47,6 +47,17 @@ pub struct HistorySession {
     pub model: Option<String>,
 }
 
+/// One agent's today usage with per-session costs already priority-resolved.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AgentUsageToday {
+    #[serde(default)]
+    pub agent: String,
+    #[serde(default)]
+    pub tokens: u64,
+    #[serde(default)]
+    pub cost: f64,
+}
+
 /// Aggregate usage over all of today's sessions across every source.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TodaySummary {
@@ -61,6 +72,9 @@ pub struct TodaySummary {
     pub magpie_credits: Option<f64>,
     #[serde(default)]
     pub agents: usize,
+    /// Per-agent today usage, sorted by cost then tokens, zero rows dropped.
+    #[serde(default)]
+    pub per_agent: Vec<AgentUsageToday>,
 }
 
 /// The displayed rows together with the today summary.
@@ -228,6 +242,7 @@ impl HistoryCache {
         self.magpie
             .update(&roots.magpie_usage, magpie_mtime, magpie_size);
         let magpie_credits = self.magpie.credits_on_day(today_start);
+        let magpie_agent_credits = self.magpie.credits_on_day_by_agent(today_start);
         let today = self.today_summary(
             &files,
             &omp_today,
@@ -235,6 +250,7 @@ impl HistoryCache {
             &opencode_today,
             &cline_today,
             magpie_credits,
+            &magpie_agent_credits,
             today_start,
         );
         let mut rows = self.select_rows(
@@ -353,19 +369,24 @@ impl HistoryCache {
         opencode_today: &OpenCodeToday,
         cline_today: &ClineToday,
         magpie_credits: f64,
+        magpie_agent_credits: &HashMap<String, f64>,
         today_start: u64,
     ) -> TodaySummary {
         let mut agents: HashSet<String> = HashSet::new();
         let mut sessions = 0usize;
         let mut tokens = 0u64;
+        let mut agent_tokens: HashMap<String, u64> = HashMap::new();
+        let mut agent_native_cost: HashMap<String, f64> = HashMap::new();
         for (path, agent, modified, size) in files {
             if modified / 1_000_000_000 < today_start {
                 continue;
             }
             sessions += 1;
             agents.insert(agent.clone());
-            tokens =
-                tokens.saturating_add(self.file_tokens(agent, path, *modified, *size).unwrap_or(0));
+            let file_tokens = self.file_tokens(agent, path, *modified, *size).unwrap_or(0);
+            tokens = tokens.saturating_add(file_tokens);
+            let entry = agent_tokens.entry(agent.clone()).or_default();
+            *entry = entry.saturating_add(file_tokens);
         }
         let mut cost_total = 0.0;
         let mut cost_seen = false;
@@ -373,6 +394,9 @@ impl HistoryCache {
             sessions += omp_today.sessions;
             tokens = tokens.saturating_add(omp_today.tokens);
             agents.insert("omp".to_string());
+            let entry = agent_tokens.entry("omp".to_string()).or_default();
+            *entry = entry.saturating_add(omp_today.tokens);
+            *agent_native_cost.entry("omp".to_string()).or_default() += omp_today.cost;
             cost_total += omp_today.cost;
             cost_seen = true;
         }
@@ -380,12 +404,18 @@ impl HistoryCache {
             sessions += goose_today.sessions;
             tokens = tokens.saturating_add(goose_today.tokens);
             agents.insert("goose".to_string());
+            let entry = agent_tokens.entry("goose".to_string()).or_default();
+            *entry = entry.saturating_add(goose_today.tokens);
         }
         if opencode_today.sessions > 0 {
             sessions += opencode_today.sessions;
             tokens = tokens.saturating_add(opencode_today.tokens);
             agents.insert("opencode".to_string());
+            let entry = agent_tokens.entry("opencode".to_string()).or_default();
+            *entry = entry.saturating_add(opencode_today.tokens);
             if opencode_today.cost > 0.0 {
+                *agent_native_cost.entry("opencode".to_string()).or_default() +=
+                    opencode_today.cost;
                 cost_total += opencode_today.cost;
                 cost_seen = true;
             }
@@ -400,6 +430,7 @@ impl HistoryCache {
             cost: cost_seen.then_some(cost_total),
             magpie_credits: (magpie_credits > 0.0).then_some(magpie_credits),
             agents: agents.len(),
+            per_agent: per_agent_usage(&agent_tokens, &agent_native_cost, magpie_agent_credits),
         }
     }
 
@@ -807,6 +838,44 @@ fn magpie_key(id: &str) -> &str {
         }
     }
     id
+}
+
+fn per_agent_usage(
+    tokens: &HashMap<String, u64>,
+    native_cost: &HashMap<String, f64>,
+    magpie_credits: &HashMap<String, f64>,
+) -> Vec<AgentUsageToday> {
+    let mut agents: HashSet<&str> = tokens.keys().map(String::as_str).collect();
+    agents.extend(native_cost.keys().map(String::as_str));
+    for (agent, credits) in magpie_credits {
+        if *credits > 0.0 {
+            agents.insert(agent);
+        }
+    }
+    let mut rows: Vec<AgentUsageToday> = agents
+        .into_iter()
+        .filter_map(|agent| {
+            let tokens = tokens.get(agent).copied().unwrap_or(0);
+            let native = native_cost.get(agent).copied().unwrap_or(0.0);
+            let cost = magpie_credits
+                .get(agent)
+                .copied()
+                .filter(|credits| *credits > 0.0)
+                .unwrap_or(native);
+            (tokens > 0 || cost > 0.0).then_some(AgentUsageToday {
+                agent: agent.to_string(),
+                tokens,
+                cost,
+            })
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        b.cost
+            .total_cmp(&a.cost)
+            .then_with(|| b.tokens.cmp(&a.tokens))
+            .then_with(|| a.agent.cmp(&b.agent))
+    });
+    rows
 }
 
 fn apply_magpie_usage(row: &mut HistorySession, magpie: &MagpieUsageState) {
@@ -1284,9 +1353,9 @@ pub fn last_active_age(session: &HistorySession, now: u64) -> String {
     crate::panel::format_age(now.saturating_sub(session.last_active))
 }
 
-/// Logo/agent label for a history row.
-pub fn history_logo(session: &HistorySession) -> crate::icons::WindowLogo {
-    match session.agent.as_str() {
+/// Logo/agent label for an agent key.
+pub fn history_logo_for_agent(agent: &str) -> crate::icons::WindowLogo {
+    match agent {
         "claude" => crate::icons::WindowLogo::ClaudeCode,
         "codex" => crate::icons::WindowLogo::Codex,
         "omp" => crate::icons::WindowLogo::Omp,
@@ -1296,6 +1365,11 @@ pub fn history_logo(session: &HistorySession) -> crate::icons::WindowLogo {
         "opencode" => crate::icons::WindowLogo::OpenCode,
         _ => crate::icons::WindowLogo::Terminal,
     }
+}
+
+/// Logo/agent label for a history row.
+pub fn history_logo(session: &HistorySession) -> crate::icons::WindowLogo {
+    history_logo_for_agent(&session.agent)
 }
 
 /// Current wall clock seconds, exposed for callers formatting ages.
@@ -1724,6 +1798,14 @@ mod tests {
         assert_eq!(feed.today.tokens, 1342);
         assert_eq!(feed.today.cost, Some(0.5));
         assert_eq!(feed.today.agents, 1);
+        assert_eq!(
+            feed.today.per_agent,
+            vec![AgentUsageToday {
+                agent: "opencode".to_string(),
+                tokens: 1342,
+                cost: 0.5,
+            }]
+        );
 
         let mut cache = HistoryCache::new();
         let first = cache.history_in(&roots, 10, today_start);
@@ -2226,6 +2308,27 @@ mod tests {
         assert_eq!(feed.today.tokens, 22_000 + 50_000 + 5_000);
         assert_eq!(feed.today.cost, Some(0.25));
         assert_eq!(feed.today.agents, 4);
+        assert_eq!(
+            feed.today.per_agent,
+            vec![
+                AgentUsageToday {
+                    agent: "omp".to_string(),
+                    tokens: 50_000,
+                    cost: 0.25,
+                },
+                AgentUsageToday {
+                    agent: "codex".to_string(),
+                    tokens: 22_000,
+                    cost: 0.0,
+                },
+                AgentUsageToday {
+                    agent: "goose".to_string(),
+                    tokens: 5_000,
+                    cost: 0.0,
+                },
+            ],
+            "zero-usage claude row is dropped"
+        );
         // limit only trims rows, never the today summary
         let limited = history_in(&roots, 1, today_start);
         assert_eq!(limited.rows.len(), 1);
@@ -2313,8 +2416,8 @@ mod tests {
         write(
             &roots.magpie_usage,
             &format!(
-                "{{\"session\":\"{claude_id}\",\"in\":2000,\"out\":100,\"cache_read\":5000,\"cache_write\":0,\"credits\":0.11,\"served\":\"glm-5.3\",\"t\":\"2026-12-19T12:00:00+08:00\"}}\n\
-                 {{\"session\":\"{cline_id}\",\"in\":3000,\"credits\":0.02,\"served\":\"deepseek-v4.1-flash\",\"t\":\"2026-12-19T12:05:00+08:00\"}}\n"
+                "{{\"session\":\"{claude_id}\",\"agent\":\"claude\",\"in\":2000,\"out\":100,\"cache_read\":5000,\"cache_write\":0,\"credits\":0.11,\"served\":\"glm-5.3\",\"t\":\"2026-12-19T12:00:00+08:00\"}}\n\
+                 {{\"session\":\"{cline_id}\",\"agent\":\"cline\",\"in\":3000,\"credits\":0.02,\"served\":\"deepseek-v4.1-flash\",\"t\":\"2026-12-19T12:05:00+08:00\"}}\n"
             ),
         );
         let fixed_ts = chrono::DateTime::parse_from_rfc3339("2026-12-19T12:00:00+08:00")
@@ -2341,6 +2444,60 @@ mod tests {
 
         assert_eq!(feed.today.magpie_credits, Some(0.13));
         assert_eq!(feed.today.cost, None);
+        assert_eq!(
+            feed.today.per_agent,
+            vec![
+                AgentUsageToday {
+                    agent: "claude".to_string(),
+                    tokens: 1250,
+                    cost: 0.11,
+                },
+                AgentUsageToday {
+                    agent: "cline".to_string(),
+                    tokens: 0,
+                    cost: 0.02,
+                },
+            ],
+            "per-agent rows use today's magpie credits per agent"
+        );
+    }
+
+    #[test]
+    fn per_agent_usage_sorts_and_drops_zero_rows() {
+        let tokens = HashMap::from([
+            ("a".to_string(), 100),
+            ("b".to_string(), 900),
+            ("c".to_string(), 50),
+            ("d".to_string(), 0),
+        ]);
+        let native_cost = HashMap::from([("b".to_string(), 0.10), ("e".to_string(), 0.05)]);
+        let magpie_credits = HashMap::from([("a".to_string(), 0.20), ("c".to_string(), 0.20)]);
+        let rows = per_agent_usage(&tokens, &native_cost, &magpie_credits);
+        assert_eq!(
+            rows,
+            vec![
+                AgentUsageToday {
+                    agent: "a".to_string(),
+                    tokens: 100,
+                    cost: 0.20,
+                },
+                AgentUsageToday {
+                    agent: "c".to_string(),
+                    tokens: 50,
+                    cost: 0.20,
+                },
+                AgentUsageToday {
+                    agent: "b".to_string(),
+                    tokens: 900,
+                    cost: 0.10,
+                },
+                AgentUsageToday {
+                    agent: "e".to_string(),
+                    tokens: 0,
+                    cost: 0.05,
+                },
+            ]
+        );
     }
 
     #[test]

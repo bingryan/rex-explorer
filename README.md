@@ -144,11 +144,13 @@ everything else is configured through the CLI and Rex pickers at runtime.
   - **AGENTS** — agent blocks grouped by urgency (`needs you`, `failed`, `done`, `working`, `idle`)
     with logos, ages, and inferred or explicit parent-child trees.
   - **HISTORY** — recent local Claude Code, Codex, omp, Goose, grok, droid, opencode, and cline
-    sessions with per-session usage where recorded (tokens and recorded cost when available) and a dim
-    `today` summary line; clicking resumes and switches to a new Rex window.
+    sessions with agent, approximate age, and served model chip; clicking resumes and switches to a
+    new Rex window.
   - **PROJECTS** — registered projects and repositories with branch and modified-file counts; rows
     open or switch to the corresponding session/tab, and right-click opens a menu for open, files
     view, favorites, rename, and remove registration.
+  - **USAGE** — a dim, informational numeric table at the bottom of Tab1: today's summary and
+    per-agent tokens plus recorded real cost (magpie-enhanced); no click targets.
 - **Files view** (`Tab2`): file tree plus a line-numbered viewer with mouse-wheel scrolling,
   `q`/Esc close (with a dim `q or esc to close` footer hint in live Rex panes), and side-by-side
   terminal placement. Modified Git files open a read-only full-file working-tree diff
@@ -174,8 +176,9 @@ everything else is configured through the CLI and Rex pickers at runtime.
 ### History usage data
 
 Per-session usage comes from what each agent (or the magpie gateway) records locally; tokens are
-never estimated and there are no price tables. The `today` line sums every session from the local
-day across these sources (not just the five displayed rows):
+never estimated and there are no price tables. The `USAGE` section's `today` line sums every
+session from the local day across these sources (not just the five displayed HISTORY rows), and its
+per-agent rows roll up today's tokens and real cost per agent:
 
 - **omp** — tokens and recorded cost from `~/.omp/stats.db` (`session_rollup`).
 - **goose** — tokens from `~/.local/share/goose/sessions/sessions.db` when recorded (sessions with
@@ -186,11 +189,11 @@ day across these sources (not just the five displayed rows):
 - **opencode** — tokens and recorded cost from `~/.local/share/opencode/opencode.db` (`session_v2`)
   when present.
 - **magpie** — when installed (`~/.config/magpie/usage.jsonl` exists), per-request gateway records
-  joined by native session id: a served model chip (`· <model>`), real gateway credits as the row
-  cost when > 0 (else native cost), token fallback for sources with none, and today's gateway
-  credit total when > 0 (replaces the native-only today cost). Missing file or unmatched ids leave
-  rows unchanged. Magpie's `credits-daily.json` and `quotas.json` are not read; quota display is
-  not implemented.
+  joined by native session id: a served model chip (`· <model>`) on HISTORY rows, token fallback
+  for sources with none, and today's gateway credits attributed per agent as the USAGE row cost
+  when > 0 (else native cost). Today's gateway credit total replaces the native-only today cost
+  when > 0. Missing file or unmatched ids leave rows unchanged. Magpie's `credits-daily.json` and
+  `quotas.json` are not read; quota display is not implemented.
 - **grok, droid, cline** — listed as rows only; their local stores have no token fields.
 - **gemini, qwen, aider, gh-copilot** — store nothing usable locally, so they are not listed.
 
