@@ -245,8 +245,96 @@ fn do_upgrade(
         "previous version directories under {} are kept for rollback",
         root.display()
     );
+    rewire_adapter(root, current, latest);
     println!("check the result with `rex-explorer doctor`");
     Ok(())
+}
+
+/// Point the Rex adapter's version-directory wiring at the new release.
+///
+/// `setup` prefers recording the stable `~/.local/bin` symlink, which
+/// `relink` already re-points; but a config may instead name the version
+/// directory directly (an older install, a hand-written block). Those lines
+/// survive an upgrade still naming `v<current>`, and because the old
+/// directory is kept for rollback the path stays alive — so `setup` reports
+/// "another binary" and every panel Rex spawns keeps running the old
+/// release. Rewrite only occurrences of the old version directory under
+/// our own install root, adapter block or hand-written: a line naming
+/// `<root>/v<current>/` is wiring this tool owns. A failure is reported,
+/// not fatal: the binaries are already upgraded, and the wiring is one
+/// `rex config reload` away once the user fixes it.
+fn rewire_adapter(root: &Path, current: &str, latest: &str) {
+    let rewired = (|| -> Result<bool> {
+        let init = setup::init_lua_path()?;
+        if !init.is_file() {
+            return Ok(false);
+        }
+        let text = std::fs::read_to_string(&init)
+            .with_context(|| format!("cannot read {}", init.display()))?;
+        if !setup::adapter_present(&text) {
+            return Ok(false);
+        }
+        let old_dir = format!("{}/v{current}", root.display());
+        let new_dir = format!("{}/v{latest}", root.display());
+        let Some(rewritten) = rewire_text(&text, &old_dir, &new_dir) else {
+            return Ok(false);
+        };
+        let backup = setup::backup_file(&init)?;
+        std::fs::write(&init, rewritten)
+            .with_context(|| format!("cannot write {}", init.display()))?;
+        println!(
+            "rewired the Rex adapter in {}: v{current} -> v{latest}",
+            init.display()
+        );
+        println!("backup: {}", backup.display());
+        Ok(true)
+    })();
+    match rewired {
+        Ok(true) => {
+            println!(
+                "reload Rex with `rex config reload`, then toggle `explorer_panel` so panels respawn on the new binary"
+            );
+        }
+        Ok(false) => {
+            println!(
+                "the Rex adapter wiring was left alone (it does not name v{current} directly)"
+            );
+        }
+        Err(e) => {
+            println!(
+                "warning: the binaries are upgraded but the Rex adapter was not rewired: {e:#}"
+            );
+            println!(
+                "reload picks the new version only after the wiring names it — see `rex-explorer doctor`"
+            );
+        }
+    }
+}
+
+/// Replace every whole-path occurrence of the old version directory with
+/// the new one. `None` when the text never names it. A boundary check
+/// keeps a longer version (`v0.2.9` inside `v0.2.91`) from being mangled.
+fn rewire_text(text: &str, old_dir: &str, new_dir: &str) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut found = false;
+    let mut rest = text;
+    while let Some(at) = rest.find(old_dir) {
+        let after = &rest[at + old_dir.len()..];
+        let whole = after
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric() && c != '.' && c != '-');
+        out.push_str(&rest[..at]);
+        if whole {
+            out.push_str(new_dir);
+            found = true;
+        } else {
+            out.push_str(old_dir);
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    found.then_some(out)
 }
 
 #[cfg(test)]
@@ -338,5 +426,35 @@ mod tests {
         std::os::unix::fs::symlink(dir.join("empty/bin/rex-explorer"), &link).unwrap();
         assert!(relink(&dir, &dir.join("empty")).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rewire_text_swaps_whole_version_paths_and_keeps_longer_versions() {
+        let old = "/root/rex-explorer/v0.2.9";
+        let text = concat!(
+            "package.path = \"/root/rex-explorer/v0.2.9/lua/?.lua;\" .. package.path\n",
+            "command = \"/root/rex-explorer/v0.2.9/bin/rex-explorer\",\n",
+            "-- unrelated: /root/rex-explorer/v0.2.91/bin/x\n",
+        );
+        assert_eq!(
+            rewire_text(text, old, "/root/rex-explorer/v0.2.11").as_deref(),
+            Some(concat!(
+                "package.path = \"/root/rex-explorer/v0.2.11/lua/?.lua;\" .. package.path\n",
+                "command = \"/root/rex-explorer/v0.2.11/bin/rex-explorer\",\n",
+                "-- unrelated: /root/rex-explorer/v0.2.91/bin/x\n",
+            ))
+        );
+    }
+
+    #[test]
+    fn rewire_text_rejects_partial_and_absent_matches() {
+        // A longer version shares the prefix; it must not be rewritten.
+        let text = "command = \"/root/rex-explorer/v0.2.93/bin/rex-explorer\"";
+        assert_eq!(rewire_text(text, "/root/rex-explorer/v0.2.9", "/n"), None);
+        // Never named at all.
+        assert_eq!(
+            rewire_text("plain config", "/root/rex-explorer/v0.2.9", "/n"),
+            None
+        );
     }
 }
