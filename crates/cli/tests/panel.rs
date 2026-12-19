@@ -3235,7 +3235,7 @@ fn history_rows_show_usage_and_today_summary_line() {
             model: None,
         }
     };
-    let history = vec![
+    let mut history = vec![
         row("omp", "a", 60, 5000, Some(0.09)),
         row("claude", "b", 120, 45200, None),
         row("codex", "c", 180, 0, None),
@@ -3243,6 +3243,7 @@ fn history_rows_show_usage_and_today_summary_line() {
         row("claude", "e", 300, 1000, None),
         row("claude", "f", 360, 1000, None),
     ];
+    history[0].model = Some("glm-5.3".to_string());
     let feed = rex_explorer_cli::history::HistoryFeed {
         rows: history,
         today: rex_explorer_cli::history::TodaySummary {
@@ -3266,6 +3267,15 @@ fn history_rows_show_usage_and_today_summary_line() {
     );
     assert!(frame.text.contains("· $0.09"), "{:?}", frame.text);
     assert!(frame.text.contains("· 45.2k tok"), "{:?}", frame.text);
+    let omp_line = frame
+        .text
+        .lines()
+        .find(|line| line.contains("Task a"))
+        .expect("omp row");
+    assert!(
+        omp_line.contains("· $0.09 · glm-5.3"),
+        "served model follows the usage suffix: {omp_line:?}"
+    );
     let codex_line = frame
         .text
         .lines()
@@ -3301,6 +3311,7 @@ fn history_rows_show_usage_and_today_summary_line() {
     );
     assert!(!narrow.text.contains("$0.09"), "{:?}", narrow.text);
     assert!(!narrow.text.contains("tok"), "{:?}", narrow.text);
+    assert!(!narrow.text.contains("glm-5.3"), "{:?}", narrow.text);
     let today_line = narrow
         .text
         .lines()
@@ -3327,6 +3338,61 @@ fn history_rows_show_usage_and_today_summary_line() {
         colored.text.contains("\x1b[2m  today"),
         "{:?}",
         colored.text
+    );
+
+    let magpie_feed = rex_explorer_cli::history::HistoryFeed {
+        rows: vec![row("omp", "m", 60, 5000, Some(0.5))],
+        today: rex_explorer_cli::history::TodaySummary {
+            sessions: 6,
+            tokens: 99000,
+            cost: Some(0.21),
+            magpie_credits: Some(171.07),
+            agents: 2,
+        },
+    };
+    let magpie = panel::render_panel_frame_with_logos(
+        &clickable_model(),
+        false,
+        80,
+        None,
+        &HashSet::new(),
+        &HashMap::new(),
+        0,
+        false,
+        &magpie_feed,
+    );
+    assert!(
+        magpie.text.contains("today · 2 agents · 99k tok · $171.07"),
+        "{:?}",
+        magpie.text
+    );
+    assert!(!magpie.text.contains("$0.21"), "{:?}", magpie.text);
+
+    let zero_magpie = rex_explorer_cli::history::HistoryFeed {
+        rows: vec![row("omp", "m", 60, 5000, Some(0.5))],
+        today: rex_explorer_cli::history::TodaySummary {
+            sessions: 6,
+            tokens: 99000,
+            cost: Some(0.21),
+            magpie_credits: Some(0.0),
+            agents: 2,
+        },
+    };
+    let zero = panel::render_panel_frame_with_logos(
+        &clickable_model(),
+        false,
+        80,
+        None,
+        &HashSet::new(),
+        &HashMap::new(),
+        0,
+        false,
+        &zero_magpie,
+    );
+    assert!(
+        zero.text.contains("today · 2 agents · 99k tok · $0.21"),
+        "{:?}",
+        zero.text
     );
 
     let no_cost = rex_explorer_cli::history::HistoryFeed {

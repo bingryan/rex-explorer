@@ -1401,6 +1401,14 @@ pub(crate) fn workspace_content(
             } else if session.tokens > 0 {
                 meta.push_str(&format!(" · {} tok", format_tokens(session.tokens)));
             }
+            if let Some(model) = session
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|model| !model.is_empty())
+            {
+                meta.push_str(&format!(" · {model}"));
+            }
             let meta_len = crate::render::visible_len(&meta);
             let reserve = if 5 + 2 + meta_len <= width.saturating_sub(1) {
                 meta_len + 2
@@ -1439,7 +1447,15 @@ pub(crate) fn workspace_content(
                 "  today · {agents} {agent_label} · {} tok",
                 format_tokens(history.today.tokens)
             );
-            if let Some(cost) = history.today.cost {
+            // Magpie gateway credits are real billing across routed providers;
+            // when present today, prefer them over the native-only cost sum
+            // (never add both: routed requests would be counted twice).
+            let today_cost = history
+                .today
+                .magpie_credits
+                .filter(|credits| *credits > 0.0)
+                .or(history.today.cost);
+            if let Some(cost) = today_cost {
                 text.push_str(&format!(" · {}", format_cost(cost)));
             }
             lines.push(paint(color, "2", &cut_to(&text, width)));
