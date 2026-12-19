@@ -213,10 +213,11 @@ Workspace Explorer (Tab1)
   and the parent's fold marker (`▾`/`▸`) hides helpers and shows their count
   (`+N`). Clicking an agent row switches to its session/window and focuses
   that specific block.
-- **Per-block collection:** `rex window ls --json` supplies every placed
+- **Per-block collection:**   `rex window ls --json` supplies every placed
   block in a window (flat labels and layout-tree fallback, plus optional
-  `parent_block_id`); each non-chrome block's title, Program Status and
-  process are queried best-effort, and the per-session leader preserves
+  `parent_block_id`); each non-chrome block's title, Program Status, process
+  and working directory are queried best-effort (the cwd only for
+  history-backed agents), and the per-session leader preserves
   each block's `first_seen` and parent link across polls. The leader also
   reads the tiled split tree and active/focused window state from the same
   listing to infer parent links when Rex has no provenance; direct
@@ -406,6 +407,11 @@ Reading the marks:
 | `NEEDS YOU` / `FAILED` / `DONE, NOT READ YET` / `WORKING` / `IDLE` | dim session-group headings; sessions group by their most urgent tab and sort most urgent first (headings hidden below 30 columns) |
 | `←` | right-aligned cyan arrow marking the panel's own session row |
 | `Codex 2m` | optional right-aligned agent label and approximate first-seen age on a tab row; dropped in stages when the pane is narrow, and the agent label is omitted when the title already names it |
+
+A live agent row may be followed by a dim, non-clickable sub-row indented one
+tree level deeper, showing `<model> · <cost>` from the newest HISTORY-feed
+session for the same agent and working directory; it is omitted when the pane
+has no resolved working directory, no matching session, or neither value.
 
 Sessions in the same group are separated by one blank row, and groups by a
 blank row plus their heading, so each session reads as its own block. A

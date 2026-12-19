@@ -142,7 +142,9 @@ everything else is configured through the CLI and Rex pickers at runtime.
   - **SPACES** — live Rex sessions and their windows/tabs, with active markers and custom title
     precedence.
   - **AGENTS** — agent blocks grouped by urgency (`needs you`, `failed`, `done`, `working`, `idle`)
-    with logos, ages, and inferred or explicit parent-child trees.
+    with logos, ages, and inferred or explicit parent-child trees. Live rows may show a dim sub-row
+    with the served model and session cost resolved from the pane's working directory via the
+    history feed; hidden when unknown.
   - **HISTORY** — recent local Claude Code, Codex, omp, Goose, grok, droid, opencode, and cline
     sessions with agent, approximate age, and served model chip; clicking resumes and switches to a
     new Rex window.
