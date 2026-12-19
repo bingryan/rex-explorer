@@ -246,7 +246,7 @@ fn do_upgrade(
         root.display()
     );
     rewire_adapter(root, current, latest);
-    respawn_panels();
+    respawn_panels(root);
     println!("check the result with `rex-explorer doctor`");
     Ok(())
 }
@@ -255,35 +255,49 @@ fn do_upgrade(
 /// at least one panel block. Pure for tests.
 pub fn sessions_to_respawn(
     session_ids: &[String],
-    blocks_by_session: &std::collections::HashMap<String, Vec<crate::doctor::PanelBlock>>,
+    panels_by_session: &std::collections::HashSet<String>,
 ) -> Vec<String> {
     session_ids
         .iter()
-        .filter(|sid| {
-            blocks_by_session
-                .get(*sid)
-                .is_some_and(|blocks| !blocks.is_empty())
-        })
+        .filter(|sid| panels_by_session.contains(*sid))
         .cloned()
         .collect()
 }
 
+/// A pid's argv names an installed binary (or does not): a dev build or a
+/// hand-copied panel is not ours to kill — the respawn has no way to
+/// recreate it, and a `target/debug` pane left dead would strand the
+/// session's own debugging. Pure for tests.
+pub fn is_installed_panel_argv(argv: &str, root: &Path) -> bool {
+    let words: Vec<&str> = argv.split_whitespace().collect();
+    let Some(binary) = words.first() else {
+        return false;
+    };
+    std::path::Path::new(binary).starts_with(root)
+}
+
 /// Restart the panels the relink just orphaned so they run the new binary.
 ///
-/// Every `rex-explorer panel` process alive at this moment was started
-/// before the relink, so it runs a pre-upgrade release. Killing the process
-/// lets Rex close the pane (live-verified: the block disappears, nothing
-/// is orphaned), which puts each affected session on the toggle's
-/// no-panel → create path; `rex do explorer_panel -s <session>` then
-/// recreates it with the adapter's recorded command — which
-/// `rewire_adapter` just pointed at the new version directory, and the
-/// `config reload` makes the running server re-read.
+/// Scope discipline — only what the respawn can put back gets taken down:
 ///
-/// Needs Rex reachable the whole way: without it there is no respawn, so
-/// the panels are left running and the manual hint stands. Best effort —
-/// the binaries are already swapped, so every failure here prints instead
-/// of failing the upgrade.
-fn respawn_panels() {
+/// - A pid is killed only when its argv names a binary under the install
+///   root (a dev build or a copy is left running, with a line saying so)
+///   *and* its session's block list could be read and names a panel block.
+///   A session whose block list could not be read is skipped whole: the
+///   respawn cannot know what it would be killing.
+/// - One `rex do explorer_panel` per affected session recreates one panel;
+///   with `panel_tabs` the running `--ensure-tabs` backfill fills the rest,
+///   without it the toggle's find-first semantics only ever want one.
+/// - Waiting for a killed panel's pane to close is bounded per session: a
+///   pane that never closes gets the manual fallback, not a toggle that
+///   would hide or move the half-dead block instead of creating.
+///
+/// The reload must precede the recreate: the config the server just
+/// re-read is what the new panel runs, and `rewire_adapter` just pointed
+/// it at the new version directory. Needs Rex reachable the whole way;
+/// every failure prints and keeps the panels running instead of failing
+/// the upgrade — the binaries are already swapped.
+fn respawn_panels(root: &Path) {
     let panels = match crate::doctor::panel_processes() {
         Ok(panels) if panels.is_empty() => return,
         Ok(panels) => panels,
@@ -301,16 +315,46 @@ fn respawn_panels() {
         );
         return;
     };
-    let mut blocks_by_session = std::collections::HashMap::new();
+    let mut panels_by_session = std::collections::HashSet::new();
+    let mut unreadable: Vec<String> = Vec::new();
     for session_id in &sessions {
-        if let Ok(text) = crate::doctor::rex_stdout(&["block", "ls", "-s", session_id, "--json"]) {
-            let blocks = crate::doctor::parse_panel_blocks(&text, session_id);
-            if !blocks.is_empty() {
-                blocks_by_session.insert(session_id.clone(), blocks);
+        match crate::doctor::rex_stdout(&["block", "ls", "-s", session_id, "--json"]) {
+            Ok(text) if !crate::doctor::parse_panel_blocks(&text, session_id).is_empty() => {
+                panels_by_session.insert(session_id.clone());
             }
+            Ok(_) => {}
+            Err(e) => unreadable.push(format!("{session_id} ({e})")),
         }
     }
-    let affected = sessions_to_respawn(&sessions, &blocks_by_session);
+    if !unreadable.is_empty() {
+        println!(
+            "can't read the block list for: {} — panels there are left running; toggle `explorer_panel` in those sessions after the upgrade",
+            unreadable.join(", ")
+        );
+    }
+    let affected = sessions_to_respawn(&sessions, &panels_by_session);
+    let kill: Vec<&crate::doctor::PanelProcess> = panels
+        .iter()
+        .filter(|p| {
+            if !is_installed_panel_argv(&p.argv, root) {
+                println!(
+                    "left alone (not a binary under {}): pid {} {}",
+                    root.display(),
+                    p.pid,
+                    p.argv
+                );
+                return false;
+            }
+            true
+        })
+        .collect();
+    if affected.is_empty() {
+        println!(
+            "no session with a panel block to restart; {} installed panel process(es) left running",
+            kill.len()
+        );
+        return;
+    }
     // The reload has to work for the recreated panels to run the new
     // binary when the config names the version directory; without it the
     // respawn would only reproduce the old release, so keep the panels
@@ -321,23 +365,31 @@ fn respawn_panels() {
         );
         return;
     }
-    let pids: Vec<String> = panels.iter().map(|p| p.pid.to_string()).collect();
+    let pids: Vec<String> = kill.iter().map(|p| p.pid.to_string()).collect();
     let _ = Command::new("kill").args(&pids).status();
-    // Panes close asynchronously; wait for the blocks to vanish so the
-    // toggle takes create, not hide/move on a half-dead block.
-    for _ in 0..30 {
-        let panels_left = affected.iter().any(|session_id| {
-            crate::doctor::rex_stdout(&["block", "ls", "-s", session_id, "--json"])
-                .map(|text| !crate::doctor::parse_panel_blocks(&text, session_id).is_empty())
-                .unwrap_or(true)
-        });
-        if !panels_left {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
     let mut respawned = 0usize;
     for session_id in &affected {
+        // Panes close asynchronously; wait for this session's blocks to
+        // vanish so the toggle takes create, not hide/move on a half-dead
+        // block. A pane that does not close in time gets the fallback,
+        // never a blind toggle.
+        let mut closed = false;
+        for _ in 0..30 {
+            let left = crate::doctor::rex_stdout(&["block", "ls", "-s", session_id, "--json"])
+                .map(|text| !crate::doctor::parse_panel_blocks(&text, session_id).is_empty())
+                .unwrap_or(true);
+            if !left {
+                closed = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        if !closed {
+            println!(
+                "a panel pane in {session_id} did not close in time — toggle `explorer_panel` in that session"
+            );
+            continue;
+        }
         let mut done = false;
         for attempt in 0..2 {
             match crate::doctor::rex_stdout(&["do", "explorer_panel", "-s", session_id]) {
@@ -357,8 +409,8 @@ fn respawn_panels() {
         respawned += done as usize;
     }
     println!(
-        "restarted {respawned} of {} panel(s) across {} session(s) on the new binary",
-        panels.len(),
+        "restarted {respawned} of {} killed panel(s) across {} session(s) on the new binary",
+        kill.len(),
         affected.len()
     );
 }
@@ -466,22 +518,33 @@ mod tests {
         let session_a = "session:a".to_string();
         let session_b = "session:b".to_string();
         let session_c = "session:c".to_string();
-        let block = |sid: &str| crate::doctor::PanelBlock {
-            block_id: "block:1".to_string(),
-            session_id: sid.to_string(),
-            label: "rex-explorer panel".to_string(),
-        };
-        let mut blocks = std::collections::HashMap::new();
-        blocks.insert(session_a.clone(), vec![block(&session_a)]);
-        blocks.insert(session_b.clone(), Vec::new());
+        let mut panels_by_session = std::collections::HashSet::new();
+        panels_by_session.insert(session_a.clone());
         let sessions = vec![session_a.clone(), session_b, session_c];
-        // Only A has a panel block; an empty list (B) and an absent entry
-        // (C) are both "never had one" — guessing otherwise would spawn
-        // panels into sessions the user left bare.
+        // Only A has a panel block; an absent entry (B, C) is "never had
+        // one" — guessing otherwise would spawn panels into sessions the
+        // user left bare.
         assert_eq!(
-            sessions_to_respawn(&sessions, &blocks),
+            sessions_to_respawn(&sessions, &panels_by_session),
             vec![session_a.clone()]
         );
+    }
+
+    #[test]
+    fn only_binaries_under_the_install_root_get_killed() {
+        let root = std::path::Path::new("/Users/x/.local/share/rex-explorer");
+        let installed =
+            "/Users/x/.local/share/rex-explorer/v0.2.14/bin/rex-explorer panel --refresh 5";
+        let dev = "/Users/x/VScode/rex-workspace/rex-explorer/target/debug/rex-explorer panel --refresh 1";
+        let symlinked = "rex-explorer panel --refresh 5";
+        assert!(is_installed_panel_argv(installed, root));
+        // A dev build is the user's own pane to manage; killing it would
+        // strand a debugging session the respawn cannot put back.
+        assert!(!is_installed_panel_argv(dev, root));
+        // A bare argv means `ps` gave no path — cannot prove it is ours,
+        // so it stays running.
+        assert!(!is_installed_panel_argv(symlinked, root));
+        assert!(!is_installed_panel_argv("", root));
     }
 
     #[test]
