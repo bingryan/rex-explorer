@@ -3252,6 +3252,7 @@ fn history_rows_show_usage_and_today_summary_line() {
             cost: Some(0.21),
             magpie_credits: None,
             agents: 2,
+            per_agent: Vec::new(),
         },
     };
     let frame = panel::render_panel_frame_with_logos(
@@ -3348,6 +3349,7 @@ fn history_rows_show_usage_and_today_summary_line() {
             cost: Some(0.21),
             magpie_credits: Some(171.07),
             agents: 2,
+            per_agent: Vec::new(),
         },
     };
     let magpie = panel::render_panel_frame_with_logos(
@@ -3376,6 +3378,7 @@ fn history_rows_show_usage_and_today_summary_line() {
             cost: Some(0.21),
             magpie_credits: Some(0.0),
             agents: 2,
+            per_agent: Vec::new(),
         },
     };
     let zero = panel::render_panel_frame_with_logos(
@@ -3403,6 +3406,7 @@ fn history_rows_show_usage_and_today_summary_line() {
             cost: None,
             magpie_credits: None,
             agents: 1,
+            per_agent: Vec::new(),
         },
     };
     let plain = panel::render_panel_frame_with_logos(
