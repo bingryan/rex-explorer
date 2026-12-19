@@ -732,6 +732,71 @@ fn agents_live_session_subrow_keeps_the_tree_connected() {
 }
 
 #[test]
+fn history_more_row_toggles_the_preview() {
+    let rows: Vec<crate::history::HistorySession> = (0..7)
+        .map(|i| {
+            history_row(
+                "claude",
+                Some("/work/a"),
+                &format!("r{i}"),
+                100 + i,
+                None,
+                None,
+            )
+        })
+        .collect();
+    let feed = crate::history::HistoryFeed {
+        rows,
+        today: Default::default(),
+    };
+    let model = live_model(vec![live_block(
+        "block:claude",
+        "Claude Code",
+        WindowLogo::ClaudeCode,
+        "claude",
+        Some("/work/a"),
+        None,
+    )]);
+
+    // Collapsed (the default): five rows plus a clickable +N more.
+    let frame = render_live(&model, &feed, 56, false, &HashSet::new());
+    let text = frame.text.clone();
+    let more = text
+        .lines()
+        .position(|line| line.contains("+2 more"))
+        .expect("+2 more row");
+    assert_eq!(
+        hit_at(&frame, more, 4).cloned(),
+        Some(PanelTarget::MoreHistory),
+        "the more row is the toggle's click target"
+    );
+    assert_eq!(
+        text.lines().filter(|line| line.contains("Task r")).count(),
+        5,
+        "only the preview rows render: {text:?}"
+    );
+
+    // Expanded: every feed row, and the row becomes the collapse toggle.
+    let expanded: HashSet<String> = HashSet::from(["history".to_string()]);
+    let frame = render_live(&model, &feed, 56, false, &expanded);
+    let text = frame.text.clone();
+    assert!(!text.contains("more"), "no hidden rows remain: {text:?}");
+    let fewer = text
+        .lines()
+        .position(|line| line.contains("show fewer"))
+        .expect("show fewer row");
+    assert_eq!(
+        hit_at(&frame, fewer, 4).cloned(),
+        Some(PanelTarget::MoreHistory)
+    );
+    assert_eq!(
+        text.lines().filter(|line| line.contains("Task r")).count(),
+        7,
+        "every feed row renders: {text:?}"
+    );
+}
+
+#[test]
 fn agents_live_session_subrow_hidden_without_match_detail_or_room() {
     let matching = history_row(
         "claude",
