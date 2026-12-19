@@ -178,7 +178,7 @@ everything else is configured through the CLI and Rex pickers at runtime.
 Per-session usage comes from what each agent (or the magpie gateway) records locally; tokens are
 never estimated and there are no price tables. The `USAGE` section's `today` line sums every
 session from the local day across these sources (not just the five displayed HISTORY rows), and its
-per-agent rows roll up resolved tokens and cost per agent:
+per-agent rows roll up today's tokens and real cost per agent:
 
 - **omp** — tokens and recorded cost from `~/.omp/stats.db` (`session_rollup`).
 - **goose** — tokens from `~/.local/share/goose/sessions/sessions.db` when recorded (sessions with
@@ -189,11 +189,11 @@ per-agent rows roll up resolved tokens and cost per agent:
 - **opencode** — tokens and recorded cost from `~/.local/share/opencode/opencode.db` (`session_v2`)
   when present.
 - **magpie** — when installed (`~/.config/magpie/usage.jsonl` exists), per-request gateway records
-  joined by native session id: a served model chip (`· <model>`) on HISTORY rows, real gateway
-  credits as the USAGE row cost when > 0 (else native cost), token fallback for sources with none,
-  and today's gateway credit total when > 0 (replaces the native-only today cost). Missing file or
-  unmatched ids leave rows unchanged. Magpie's `credits-daily.json` and `quotas.json` are not read;
-  quota display is not implemented.
+  joined by native session id: a served model chip (`· <model>`) on HISTORY rows, token fallback
+  for sources with none, and today's gateway credits attributed per agent as the USAGE row cost
+  when > 0 (else native cost). Today's gateway credit total replaces the native-only today cost
+  when > 0. Missing file or unmatched ids leave rows unchanged. Magpie's `credits-daily.json` and
+  `quotas.json` are not read; quota display is not implemented.
 - **grok, droid, cline** — listed as rows only; their local stores have no token fields.
 - **gemini, qwen, aider, gh-copilot** — store nothing usable locally, so they are not listed.
 

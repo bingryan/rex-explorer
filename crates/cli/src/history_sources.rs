@@ -715,6 +715,8 @@ pub struct MagpieUsageState {
     sessions: HashMap<String, MagpieSessionUsage>,
     /// Credits keyed by local-day-start Unix seconds.
     daily_credits: BTreeMap<u64, f64>,
+    /// Credits keyed by local-day-start Unix seconds and agent name.
+    daily_agent_credits: BTreeMap<(u64, String), f64>,
 }
 
 impl MagpieUsageState {
@@ -724,6 +726,16 @@ impl MagpieUsageState {
 
     pub fn credits_on_day(&self, day_start: u64) -> f64 {
         self.daily_credits.get(&day_start).copied().unwrap_or(0.0)
+    }
+
+    pub fn credits_on_day_by_agent(&self, day_start: u64) -> HashMap<String, f64> {
+        let mut out = HashMap::new();
+        for ((day, agent), credits) in &self.daily_agent_credits {
+            if *day == day_start {
+                *out.entry(agent.clone()).or_insert(0.0) += credits;
+            }
+        }
+        out
     }
 
     /// Update from the file's current metadata, parsing only newly readable
@@ -759,6 +771,7 @@ impl MagpieUsageState {
                         &String::from_utf8_lossy(&buf[..n - 1]),
                         &mut self.sessions,
                         &mut self.daily_credits,
+                        &mut self.daily_agent_credits,
                     );
                     self.offset = self.offset.saturating_add(n as u64);
                 }
@@ -785,6 +798,7 @@ fn parse_magpie_line(
     line: &str,
     sessions: &mut HashMap<String, MagpieSessionUsage>,
     daily_credits: &mut BTreeMap<u64, f64>,
+    daily_agent_credits: &mut BTreeMap<(u64, String), f64>,
 ) {
     let trimmed = line.trim();
     if trimmed.is_empty() {
@@ -793,6 +807,12 @@ fn parse_magpie_line(
     let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
         return;
     };
+    let agent = value
+        .get("agent")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let credits = value
         .get("credits")
         .and_then(|v| v.as_f64())
@@ -805,6 +825,11 @@ fn parse_magpie_line(
             .and_then(|t| local_day_start_secs(t.timestamp()))
     {
         *daily_credits.entry(day).or_insert(0.0) += credits;
+        if let Some(agent) = &agent {
+            *daily_agent_credits
+                .entry((day, agent.clone()))
+                .or_insert(0.0) += credits;
+        }
     }
     let key = value
         .get("session")
@@ -1297,9 +1322,9 @@ mod tests {
         let day2 = local_day_start_secs(day2_ts).unwrap();
         assert_ne!(day1, day2);
         let content = concat!(
-            "{\"session\":\"s1\",\"credits\":0.5,\"t\":\"2026-12-19T12:00:00+08:00\"}\n",
-            "{\"session\":\"s1\",\"credits\":0.25,\"t\":\"2026-12-19T13:00:00+08:00\"}\n",
-            "{\"credits\":0.75,\"t\":\"2026-12-18T09:00:00+08:00\"}\n",
+            "{\"session\":\"s1\",\"agent\":\"claude\",\"credits\":0.5,\"t\":\"2026-12-19T12:00:00+08:00\"}\n",
+            "{\"session\":\"s1\",\"agent\":\"claude\",\"credits\":0.25,\"t\":\"2026-12-19T13:00:00+08:00\"}\n",
+            "{\"agent\":\"omp\",\"credits\":0.75,\"t\":\"2026-12-18T09:00:00+08:00\"}\n",
             "{\"session\":\"s1\",\"credits\":0.1,\"t\":\"garbage\"}\n",
         );
         write(&path, content);
@@ -1312,6 +1337,12 @@ mod tests {
             "credits on a session-less line still count for the day"
         );
         assert_eq!(state.credits_on_day(0), 0.0);
+        let day1_agents = state.credits_on_day_by_agent(day1);
+        assert!((day1_agents["claude"] - 0.75).abs() < 1e-9);
+        assert_eq!(day1_agents.len(), 1);
+        let day2_agents = state.credits_on_day_by_agent(day2);
+        assert!((day2_agents["omp"] - 0.75).abs() < 1e-9);
+        assert_eq!(day2_agents.len(), 1);
         let s1 = state.session("s1").unwrap();
         assert!(
             (s1.credits - 0.85).abs() < 1e-9,

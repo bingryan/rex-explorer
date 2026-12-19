@@ -368,11 +368,12 @@ today's sessions across the sources, plus ` · $Y` when a cost-bearing source
 contributed; when magpie recorded credits today, their total replaces the
 native-only cost sum. Below it, one informational row per active agent shows
 the agent logo and label and a right-aligned `X tok · $Y` meta string (only
-tokens when cost is zero, only cost when tokens are zero). Costs are the
-resolved per-session values, with positive magpie credits winning over native
-cost and magpie tokens filling sources that record none. Long names and metas
-shrink or drop the meta rather than wrap. The block has no click targets and
-is hidden entirely when there are no today sessions and no agent rows.
+tokens when cost is zero, only cost when tokens are zero). Tokens are today's
+source-recorded totals per agent; costs use that agent's positive magpie
+credits for today when present (replacing native cost), otherwise the native
+recorded cost. Long names and metas shrink or drop the meta rather than wrap.
+The block has no click targets and is hidden entirely when there are no today
+sessions and no agent rows.
 
 ## The SPACES and AGENTS blocks
 
