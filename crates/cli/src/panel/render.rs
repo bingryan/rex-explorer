@@ -759,6 +759,39 @@ pub(crate) struct AgentView {
     pub(crate) first_seen: Option<u64>,
     pub(crate) parent_block_id: Option<String>,
     pub(crate) active: bool,
+    pub(crate) cwd: Option<String>,
+    pub(crate) history_agent: Option<String>,
+}
+
+/// Model/cost sub-row for a live agent, matched from the newest HistoryFeed
+/// row for the same agent and working directory. Multiple live panes in the
+/// same cwd with the same agent share that row; accepted for this
+/// informational sub-row.
+fn live_session_detail(agent: &AgentView, history: &crate::history::HistoryFeed) -> Option<String> {
+    let key = agent.history_agent.as_deref()?;
+    let cwd = agent.cwd.as_deref()?;
+    let row = history
+        .rows
+        .iter()
+        .filter(|row| row.agent.as_str() == key && row.cwd.as_deref() == Some(cwd))
+        .max_by(|a, b| {
+            a.last_active
+                .cmp(&b.last_active)
+                .then_with(|| b.id.cmp(&a.id))
+        })?;
+    let mut parts = Vec::new();
+    if let Some(model) = row
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+    {
+        parts.push(model.to_string());
+    }
+    if let Some(cost) = row.cost.filter(|cost| cost.is_finite() && *cost > 0.0) {
+        parts.push(format_cost(cost));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 pub(crate) fn collect_agents(sessions: &[PanelSession]) -> Vec<AgentView> {
@@ -778,6 +811,8 @@ pub(crate) fn collect_agents(sessions: &[PanelSession]) -> Vec<AgentView> {
                         first_seen: tab.first_seen,
                         parent_block_id: None,
                         active: tab.active,
+                        cwd: None,
+                        history_agent: None,
                     });
                 }
                 continue;
@@ -802,6 +837,8 @@ pub(crate) fn collect_agents(sessions: &[PanelSession]) -> Vec<AgentView> {
                     first_seen: block.first_seen.or(tab.first_seen),
                     parent_block_id: block.parent_block_id.clone(),
                     active: tab.active,
+                    cwd: block.cwd.clone(),
+                    history_agent: block.history_agent.clone(),
                 });
             }
         }
@@ -1021,6 +1058,7 @@ pub(crate) struct AgentRenderer<'a> {
     pub(crate) agents: &'a [AgentView],
     pub(crate) children: &'a [Vec<usize>],
     pub(crate) rollups: &'a [Option<String>],
+    pub(crate) details: &'a [Option<String>],
     pub(crate) color: bool,
     pub(crate) width: usize,
     pub(crate) collapsed: &'a HashSet<String>,
@@ -1214,6 +1252,18 @@ impl<'a> AgentRenderer<'a> {
         };
         self.hits.push(HitRow::whole_row(row_index, target));
         self.lines.push(row);
+        if let Some(detail) = self.details[idx].as_deref() {
+            let indent_cols = crate::render::visible_len(&tree_plain) + 4;
+            let available = width.saturating_sub(indent_cols);
+            if available > 0 {
+                let text = cut_to(detail, available);
+                self.lines.push(format!(
+                    "{}{}",
+                    " ".repeat(indent_cols),
+                    paint(color, "2", &text)
+                ));
+            }
+        }
         if folded {
             return;
         }
@@ -1233,8 +1283,10 @@ impl<'a> AgentRenderer<'a> {
 
 /// The AGENTS section: one row per agent block, grouped by urgency, with
 /// parent-child helper trees when Rex reports `parent_block_id`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_agents(
     sessions: &[PanelSession],
+    history: &crate::history::HistoryFeed,
     color: bool,
     width: usize,
     collapsed: &HashSet<String>,
@@ -1311,10 +1363,15 @@ pub(crate) fn render_agents(
             groups.push((group, vec![root]));
         }
     }
+    let details: Vec<Option<String>> = agents
+        .iter()
+        .map(|agent| live_session_detail(agent, history))
+        .collect();
     let mut renderer = AgentRenderer {
         agents: &agents,
         children: &children,
         rollups: &rollups,
+        details: &details,
         color,
         width,
         collapsed,
@@ -1368,6 +1425,7 @@ pub(crate) fn workspace_content(
         );
         render_agents(
             sessions,
+            history,
             color,
             width,
             collapsed,

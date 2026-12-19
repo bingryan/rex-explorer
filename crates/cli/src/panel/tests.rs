@@ -468,6 +468,351 @@ fn agent_tree_uses_rounded_branches_and_dim_guides() {
     );
 }
 
+fn live_block(
+    id: &str,
+    title: &str,
+    logo: WindowLogo,
+    history_agent: &str,
+    cwd: Option<&str>,
+    parent: Option<&str>,
+) -> PanelBlock {
+    PanelBlock {
+        block_id: id.to_string(),
+        label: "shell".to_string(),
+        title: Some(title.to_string()),
+        status: Some("working".to_string()),
+        logo,
+        first_seen: Some(unix_now_secs()),
+        parent_block_id: parent.map(str::to_string),
+        history_agent: Some(history_agent.to_string()),
+        cwd: cwd.map(str::to_string),
+    }
+}
+
+fn agents_text(frame: &PanelFrame) -> &str {
+    frame
+        .text
+        .split("AGENTS")
+        .nth(1)
+        .and_then(|rest| rest.split("\nHISTORY").next())
+        .unwrap_or("")
+}
+
+fn live_model(blocks: Vec<PanelBlock>) -> PanelModel {
+    PanelModel {
+        sessions: Some(vec![PanelSession {
+            label: "alpha".to_string(),
+            session_id: "session:a".to_string(),
+            current: true,
+            tabs: vec![PanelTab {
+                label: "Window 1".to_string(),
+                title: None,
+                window_id: "window:1".to_string(),
+                active: true,
+                status: None,
+                logo: WindowLogo::ClaudeCode,
+                first_seen: Some(unix_now_secs()),
+                blocks,
+            }],
+        }]),
+        projects: Vec::new(),
+        selected_name: None,
+        selected: None,
+        view: PanelView::Terminal,
+        files: FileTree::default(),
+    }
+}
+
+fn history_row(
+    agent: &str,
+    cwd: Option<&str>,
+    id: &str,
+    last_active: u64,
+    model: Option<&str>,
+    cost: Option<f64>,
+) -> crate::history::HistorySession {
+    crate::history::HistorySession {
+        id: id.to_string(),
+        agent: agent.to_string(),
+        cwd: cwd.map(str::to_string),
+        title: format!("Task {id}"),
+        last_active,
+        tokens: 0,
+        cost,
+        model: model.map(str::to_string),
+    }
+}
+
+fn render_live(
+    model: &PanelModel,
+    feed: &crate::history::HistoryFeed,
+    width: usize,
+    color: bool,
+    collapsed: &HashSet<String>,
+) -> PanelFrame {
+    render_panel_frame_with_logos(
+        model,
+        color,
+        width,
+        None,
+        collapsed,
+        &HashMap::new(),
+        0,
+        false,
+        feed,
+    )
+}
+
+#[test]
+fn agents_live_session_subrow_matches_newest_row_and_is_inert() {
+    let model = live_model(vec![live_block(
+        "block:claude",
+        "Claude Code",
+        WindowLogo::ClaudeCode,
+        "claude",
+        Some("/work/a"),
+        None,
+    )]);
+    let feed = crate::history::HistoryFeed {
+        rows: vec![
+            history_row(
+                "claude",
+                Some("/work/a"),
+                "old",
+                100,
+                Some("old-model"),
+                Some(1.0),
+            ),
+            history_row(
+                "claude",
+                Some("/work/a"),
+                "new",
+                200,
+                Some(" glm-5.3 "),
+                Some(2.31),
+            ),
+            history_row(
+                "claude",
+                Some("/work/other"),
+                "other",
+                300,
+                Some("other"),
+                Some(9.0),
+            ),
+        ],
+        today: Default::default(),
+    };
+    let frame = render_live(&model, &feed, 56, false, &HashSet::new());
+    let lines: Vec<&str> = frame.text.lines().collect();
+    let agent_row = lines
+        .iter()
+        .position(|line| line.contains("Claude Code"))
+        .expect("agent row");
+    assert_eq!(lines[agent_row + 1], "      glm-5.3 · $2.31");
+    assert!(
+        hit_at(&frame, agent_row + 1, 8).is_none(),
+        "sub-row is informational, not a click target"
+    );
+
+    let colored = render_live(&model, &feed, 56, true, &HashSet::new());
+    assert!(
+        colored.text.contains("      \x1b[2mglm-5.3 · $2.31\x1b[0m"),
+        "sub-row renders dim when colour is on: {:?}",
+        colored.text
+    );
+}
+
+#[test]
+fn agents_live_session_subrow_indents_under_child_and_survives_fold() {
+    let model = live_model(vec![
+        live_block(
+            "block:parent",
+            "Parent",
+            WindowLogo::ClaudeCode,
+            "claude",
+            Some("/work/a"),
+            None,
+        ),
+        live_block(
+            "block:child",
+            "Child",
+            WindowLogo::Goose,
+            "goose",
+            Some("/work/b"),
+            Some("block:parent"),
+        ),
+    ]);
+    let feed = crate::history::HistoryFeed {
+        rows: vec![
+            history_row(
+                "claude",
+                Some("/work/a"),
+                "a",
+                200,
+                Some("glm-5.3"),
+                Some(2.31),
+            ),
+            history_row("goose", Some("/work/b"), "b", 200, None, Some(0.40)),
+        ],
+        today: Default::default(),
+    };
+    let frame = render_live(&model, &feed, 56, false, &HashSet::new());
+    let lines: Vec<&str> = frame.text.lines().collect();
+    let parent = lines
+        .iter()
+        .position(|line| line.contains("Parent"))
+        .unwrap();
+    let child = lines
+        .iter()
+        .position(|line| line.contains("Child"))
+        .unwrap();
+    assert_eq!(lines[parent + 1], "      glm-5.3 · $2.31");
+    assert_eq!(lines[child + 1], "        $0.40");
+
+    let folded: HashSet<String> = HashSet::from(["agent:block:parent".to_string()]);
+    let frame = render_live(&model, &feed, 56, false, &folded);
+    let lines: Vec<&str> = frame.text.lines().collect();
+    let parent = lines
+        .iter()
+        .position(|line| line.contains("Parent"))
+        .unwrap();
+    assert_eq!(lines[parent + 1], "      glm-5.3 · $2.31");
+    assert!(
+        !frame.text.contains("Child"),
+        "folded child hidden: {:?}",
+        frame.text
+    );
+}
+
+#[test]
+fn agents_live_session_subrow_hidden_without_match_detail_or_room() {
+    let matching = history_row(
+        "claude",
+        Some("/work/a"),
+        "a",
+        200,
+        Some("glm-5.3"),
+        Some(2.31),
+    );
+    let block = |cwd: Option<&str>| {
+        live_model(vec![live_block(
+            "block:claude",
+            "Claude Code",
+            WindowLogo::ClaudeCode,
+            "claude",
+            cwd,
+            None,
+        )])
+    };
+    let feed = |rows: Vec<crate::history::HistorySession>| crate::history::HistoryFeed {
+        rows,
+        today: Default::default(),
+    };
+
+    let no_cwd = render_live(
+        &block(None),
+        &feed(vec![matching.clone()]),
+        56,
+        false,
+        &HashSet::new(),
+    );
+    assert!(
+        !agents_text(&no_cwd).contains("glm-5.3"),
+        "{:?}",
+        no_cwd.text
+    );
+
+    let no_match = render_live(
+        &block(Some("/work/a")),
+        &feed(vec![history_row(
+            "claude",
+            Some("/work/elsewhere"),
+            "a",
+            200,
+            Some("glm-5.3"),
+            Some(2.31),
+        )]),
+        56,
+        false,
+        &HashSet::new(),
+    );
+    assert!(
+        !agents_text(&no_match).contains("glm-5.3"),
+        "{:?}",
+        no_match.text
+    );
+
+    let no_detail = render_live(
+        &block(Some("/work/a")),
+        &feed(vec![history_row(
+            "claude",
+            Some("/work/a"),
+            "a",
+            200,
+            Some("   "),
+            Some(0.0),
+        )]),
+        56,
+        false,
+        &HashSet::new(),
+    );
+    assert!(
+        !agents_text(&no_detail).contains("$0"),
+        "{:?}",
+        no_detail.text
+    );
+
+    let model_only = render_live(
+        &block(Some("/work/a")),
+        &feed(vec![history_row(
+            "claude",
+            Some("/work/a"),
+            "a",
+            200,
+            Some("glm-5.3"),
+            None,
+        )]),
+        56,
+        false,
+        &HashSet::new(),
+    );
+    assert!(
+        agents_text(&model_only)
+            .lines()
+            .any(|line| line == "      glm-5.3"),
+        "{:?}",
+        model_only.text
+    );
+
+    let too_narrow = render_live(
+        &block(Some("/work/a")),
+        &feed(vec![matching.clone()]),
+        6,
+        false,
+        &HashSet::new(),
+    );
+    assert!(
+        !agents_text(&too_narrow).contains("glm-5.3"),
+        "{:?}",
+        too_narrow.text
+    );
+
+    let narrow = render_live(
+        &block(Some("/work/a")),
+        &feed(vec![matching]),
+        10,
+        false,
+        &HashSet::new(),
+    );
+    assert!(
+        agents_text(&narrow)
+            .lines()
+            .any(|line| line == "      glm…"),
+        "{:?}",
+        narrow.text
+    );
+}
+
 #[test]
 fn custom_window_label_wins_over_terminal_title_in_spaces() {
     let model = PanelModel {
