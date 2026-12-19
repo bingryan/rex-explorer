@@ -262,6 +262,24 @@ type GooseCacheEntry = (UsageDbKey, (Vec<GooseSession>, GooseToday));
 type OpenCodeCacheEntry = (UsageDbKey, (Vec<OpenCodeSession>, OpenCodeToday));
 type ClineCacheEntry = (UsageDbKey, (Vec<ClineSession>, ClineToday));
 
+/// One usage-database source's contribution to a scan: rows already shaped
+/// as `HistorySession`s, plus its own today totals.
+///
+/// `cost` is `None` when the source does not record native cost at all
+/// (goose, cline), `Some(0.0)` when it records cost but today's is zero —
+/// `TodaySummary::cost` distinguishes the two.
+struct SourceScan {
+    rows: Vec<HistorySession>,
+    today: SourceToday,
+}
+
+struct SourceToday {
+    sessions: usize,
+    tokens: u64,
+    /// Some(cost) when the source records native cost, else None.
+    cost: Option<f64>,
+}
+
 #[derive(Default)]
 pub struct HistoryCache {
     parsed: HashMap<(PathBuf, u64, u64), Option<HistorySession>>,
@@ -368,14 +386,7 @@ impl HistoryCache {
         today_start: u64,
     ) -> HistoryFeed {
         self.retain_files(&files);
-        let (omp_data, omp_today) = self.omp_data(roots, today_start);
-        // A live omp session has no rollup row yet (omp writes the rollup
-        // when a session ends), so without this scan the panel shows no
-        // HISTORY row — and no model sub-row — for an agent still running.
-        let omp_live = omp_live_transcripts(&roots.omp_home, &omp_data);
-        let (goose_data, goose_today) = self.goose_data(roots, today_start);
-        let (opencode_data, opencode_today) = self.opencode_data(roots, today_start);
-        let (cline_data, cline_today) = self.cline_data(roots, today_start);
+        let scans = self.scan_sources(roots, today_start);
         let (magpie_mtime, magpie_size) = meta_stats(&roots.magpie_usage);
         self.magpie
             .update(&roots.magpie_usage, magpie_mtime, magpie_size);
@@ -383,27 +394,28 @@ impl HistoryCache {
         let magpie_agent_credits = self.magpie.credits_on_day_by_agent(today_start);
         let today = self.today_summary(
             &files,
-            &omp_today,
-            &goose_today,
-            &opencode_today,
-            &cline_today,
+            &scans,
             magpie_credits,
             &magpie_agent_credits,
             today_start,
         );
-        let mut rows = self.select_rows(
-            files,
-            &omp_data,
-            &omp_live,
-            &goose_data,
-            &opencode_data,
-            &cline_data,
-            limit,
-        );
+        let mut rows = self.select_rows(files, &scans, limit);
         for row in &mut rows {
             apply_magpie_usage(row, &self.magpie);
         }
         HistoryFeed { rows, today }
+    }
+
+    /// Scan every usage-database source once. Each source folds into the
+    /// shared `SourceScan` shape: ready rows plus a today usage summary.
+    /// Transcript-file sources are handled through `files`/`parse_head`.
+    fn scan_sources(&mut self, roots: &HistoryRoots, today_start: u64) -> Vec<SourceScan> {
+        vec![
+            self.scan_omp(roots, today_start),
+            self.scan_goose(roots, today_start),
+            self.scan_opencode(roots, today_start),
+            self.scan_cline(roots, today_start),
+        ]
     }
 
     fn retain_files(&mut self, files: &[FileCandidate]) {
@@ -480,6 +492,117 @@ impl HistoryCache {
         value
     }
 
+    /// omp rollup rows plus live sessions the rollup has not landed yet (omp
+    /// writes the rollup when a session ends, so without this the panel
+    /// shows no HISTORY row — and no model sub-row — for a running agent).
+    fn scan_omp(&mut self, roots: &HistoryRoots, today_start: u64) -> SourceScan {
+        let (data, today) = self.omp_data(roots, today_start);
+        let mut rows: Vec<HistorySession> = data
+            .iter()
+            .map(|row| {
+                let head = read_omp_head(Path::new(&row.session_file));
+                let title = head
+                    .title
+                    .unwrap_or_else(|| omp_fallback_title(&row.session_file));
+                HistorySession {
+                    id: row.session_file.clone(),
+                    agent: AgentKind::Omp.as_str().to_string(),
+                    cwd: head.cwd,
+                    title,
+                    last_active: row.last_active,
+                    tokens: row.tokens,
+                    cost: Some(row.cost),
+                    model: row.models.as_deref().and_then(omp_model),
+                }
+            })
+            .collect();
+        rows.extend(omp_live_transcripts(&roots.omp_home, &data));
+        SourceScan {
+            rows,
+            today: SourceToday {
+                sessions: today.sessions,
+                tokens: today.tokens,
+                // omp always records cost; a zero is real, not absent.
+                cost: Some(today.cost),
+            },
+        }
+    }
+
+    fn scan_goose(&mut self, roots: &HistoryRoots, today_start: u64) -> SourceScan {
+        let (data, today) = self.goose_data(roots, today_start);
+        let rows: Vec<HistorySession> = data
+            .iter()
+            .map(|row| HistorySession {
+                id: row.id.clone(),
+                agent: AgentKind::Goose.as_str().to_string(),
+                cwd: row.cwd.clone(),
+                title: row.title.clone(),
+                last_active: row.last_active,
+                tokens: row.tokens,
+                cost: None,
+                model: row.model.as_deref().and_then(clean_model),
+            })
+            .collect();
+        SourceScan {
+            rows,
+            today: SourceToday {
+                sessions: today.sessions,
+                tokens: today.tokens,
+                cost: None,
+            },
+        }
+    }
+
+    fn scan_opencode(&mut self, roots: &HistoryRoots, today_start: u64) -> SourceScan {
+        let (data, today) = self.opencode_data(roots, today_start);
+        let rows: Vec<HistorySession> = data
+            .iter()
+            .map(|row| HistorySession {
+                id: row.id.clone(),
+                agent: AgentKind::OpenCode.as_str().to_string(),
+                cwd: row.cwd.clone(),
+                title: row.title.clone(),
+                last_active: row.last_active,
+                tokens: row.tokens,
+                cost: row.cost,
+                model: row.model.as_deref().and_then(clean_model),
+            })
+            .collect();
+        SourceScan {
+            rows,
+            today: SourceToday {
+                sessions: today.sessions,
+                tokens: today.tokens,
+                cost: Some(today.cost),
+            },
+        }
+    }
+
+    fn scan_cline(&mut self, roots: &HistoryRoots, today_start: u64) -> SourceScan {
+        let (data, today) = self.cline_data(roots, today_start);
+        let rows: Vec<HistorySession> = data
+            .iter()
+            .map(|row| HistorySession {
+                id: row.id.clone(),
+                agent: AgentKind::Cline.as_str().to_string(),
+                cwd: row.cwd.clone(),
+                title: row.title.clone(),
+                last_active: row.last_active,
+                tokens: 0,
+                cost: None,
+                model: row.model.as_deref().and_then(clean_model),
+            })
+            .collect();
+        SourceScan {
+            rows,
+            today: SourceToday {
+                sessions: today.sessions,
+                tokens: 0,
+                cost: None,
+            },
+        }
+    }
+
     fn file_tokens(&mut self, agent: &str, path: &Path, modified: u64, size: u64) -> Option<u64> {
         match AgentKind::from_key(agent)? {
             AgentKind::Codex => {
@@ -506,14 +629,10 @@ impl HistoryCache {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn today_summary(
         &mut self,
         files: &[FileCandidate],
-        omp_today: &OmpToday,
-        goose_today: &GooseToday,
-        opencode_today: &OpenCodeToday,
-        cline_today: &ClineToday,
+        scans: &[SourceScan],
         magpie_credits: f64,
         magpie_agent_credits: &HashMap<String, f64>,
         today_start: u64,
@@ -536,39 +655,27 @@ impl HistoryCache {
         }
         let mut cost_total = 0.0;
         let mut cost_seen = false;
-        if omp_today.sessions > 0 {
-            sessions += omp_today.sessions;
-            tokens = tokens.saturating_add(omp_today.tokens);
-            agents.insert(AgentKind::Omp.as_str().to_string());
-            let entry = agent_tokens.entry("omp".to_string()).or_default();
-            *entry = entry.saturating_add(omp_today.tokens);
-            *agent_native_cost.entry("omp".to_string()).or_default() += omp_today.cost;
-            cost_total += omp_today.cost;
-            cost_seen = true;
-        }
-        if goose_today.sessions > 0 {
-            sessions += goose_today.sessions;
-            tokens = tokens.saturating_add(goose_today.tokens);
-            agents.insert(AgentKind::Goose.as_str().to_string());
-            let entry = agent_tokens.entry("goose".to_string()).or_default();
-            *entry = entry.saturating_add(goose_today.tokens);
-        }
-        if opencode_today.sessions > 0 {
-            sessions += opencode_today.sessions;
-            tokens = tokens.saturating_add(opencode_today.tokens);
-            agents.insert(AgentKind::OpenCode.as_str().to_string());
-            let entry = agent_tokens.entry("opencode".to_string()).or_default();
-            *entry = entry.saturating_add(opencode_today.tokens);
-            if opencode_today.cost > 0.0 {
-                *agent_native_cost.entry("opencode".to_string()).or_default() +=
-                    opencode_today.cost;
-                cost_total += opencode_today.cost;
-                cost_seen = true;
+        for scan in scans {
+            let today = &scan.today;
+            if today.sessions == 0 {
+                continue;
             }
-        }
-        if cline_today.sessions > 0 {
-            sessions += cline_today.sessions;
-            agents.insert(AgentKind::Cline.as_str().to_string());
+            sessions += today.sessions;
+            tokens = tokens.saturating_add(today.tokens);
+            // All rows of one scan share the scan's agent key.
+            if let Some(agent) = scan.rows.first().map(|row| row.agent.clone()) {
+                agents.insert(agent.clone());
+                let entry = agent_tokens.entry(agent.clone()).or_default();
+                *entry = entry.saturating_add(today.tokens);
+                if let Some(cost) = today.cost {
+                    // The source records native cost: today's total is
+                    // present even at 0.0 (omp writes a real zero, unlike
+                    // goose/cline which never record cost).
+                    *agent_native_cost.entry(agent).or_default() += cost;
+                    cost_total += cost;
+                    cost_seen = true;
+                }
+            }
         }
         TodaySummary {
             sessions,
@@ -580,15 +687,10 @@ impl HistoryCache {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn select_rows(
         &mut self,
         files: Vec<FileCandidate>,
-        omp_data: &[OmpSession],
-        omp_live: &[HistorySession],
-        goose_data: &[GooseSession],
-        opencode_data: &[OpenCodeSession],
-        cline_data: &[ClineSession],
+        scans: &[SourceScan],
         limit: usize,
     ) -> Vec<HistorySession> {
         let mut entries: Vec<Entry> = files
@@ -600,75 +702,13 @@ impl HistoryCache {
                 size,
             })
             .collect();
-        for row in omp_data {
-            let head = read_omp_head(Path::new(&row.session_file));
-            let title = head
-                .title
-                .unwrap_or_else(|| omp_fallback_title(&row.session_file));
-            entries.push(Entry::Ready {
-                session: HistorySession {
-                    id: row.session_file.clone(),
-                    agent: AgentKind::Omp.as_str().to_string(),
-                    cwd: head.cwd,
-                    title,
-                    last_active: row.last_active,
-                    tokens: row.tokens,
-                    cost: Some(row.cost),
-                    model: row.models.as_deref().and_then(omp_model),
-                },
-                sort_nanos: row.last_active.saturating_mul(1_000_000_000),
-            });
-        }
-        for session in omp_live {
-            entries.push(Entry::Ready {
-                session: session.clone(),
-                sort_nanos: session.last_active.saturating_mul(1_000_000_000),
-            });
-        }
-        for row in goose_data {
-            entries.push(Entry::Ready {
-                session: HistorySession {
-                    id: row.id.clone(),
-                    agent: AgentKind::Goose.as_str().to_string(),
-                    cwd: row.cwd.clone(),
-                    title: row.title.clone(),
-                    last_active: row.last_active,
-                    tokens: row.tokens,
-                    cost: None,
-                    model: row.model.as_deref().and_then(clean_model),
-                },
-                sort_nanos: row.last_active.saturating_mul(1_000_000_000),
-            });
-        }
-        for row in opencode_data {
-            entries.push(Entry::Ready {
-                session: HistorySession {
-                    id: row.id.clone(),
-                    agent: AgentKind::OpenCode.as_str().to_string(),
-                    cwd: row.cwd.clone(),
-                    title: row.title.clone(),
-                    last_active: row.last_active,
-                    tokens: row.tokens,
-                    cost: row.cost,
-                    model: row.model.as_deref().and_then(clean_model),
-                },
-                sort_nanos: row.last_active.saturating_mul(1_000_000_000),
-            });
-        }
-        for row in cline_data {
-            entries.push(Entry::Ready {
-                session: HistorySession {
-                    id: row.id.clone(),
-                    agent: AgentKind::Cline.as_str().to_string(),
-                    cwd: row.cwd.clone(),
-                    title: row.title.clone(),
-                    last_active: row.last_active,
-                    tokens: 0,
-                    cost: None,
-                    model: row.model.as_deref().and_then(clean_model),
-                },
-                sort_nanos: row.last_active.saturating_mul(1_000_000_000),
-            });
+        for scan in scans {
+            for session in &scan.rows {
+                entries.push(Entry::Ready {
+                    session: session.clone(),
+                    sort_nanos: session.last_active.saturating_mul(1_000_000_000),
+                });
+            }
         }
         entries.sort_by(|a, b| {
             b.sort_nanos()
@@ -2920,6 +2960,26 @@ mod tests {
         let updated = cache.history_in(&roots, 10, today_start);
         assert_eq!(updated.rows[0].tokens, 1850);
         assert_eq!(updated.today.tokens, 1850);
+    }
+
+    #[test]
+    fn zero_cost_omp_today_still_reports_a_cost_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join("claude");
+        let codex = dir.path().join("codex");
+        let roots = roots_for(dir.path(), &claude, &codex);
+        let now = now_secs();
+        let now_ms = (now as i64) * 1000;
+        let session = dir.path().join("omp/sessions/free.jsonl");
+        write(&session, "{\"type\":\"session\",\"cwd\":\"/work/omp\"}\n");
+        create_omp_db(
+            &roots.omp_home.join("stats.db"),
+            &[(session.to_str().unwrap(), now_ms, now_ms, 1_000, 0.0)],
+        );
+        let feed = history_in(&roots, 10, now.saturating_sub(60));
+        // omp records cost natively, so today.cost is present even at zero —
+        // it is not the same as no source reporting cost.
+        assert_eq!(feed.today.cost, Some(0.0));
     }
 
     #[test]
