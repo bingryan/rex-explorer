@@ -122,14 +122,7 @@ impl WindowLogo {
     /// executable names both pass through here; comparison lowercases, keeps
     /// the basename, and normalizes spaces/underscores to hyphens.
     pub fn from_program(program: &str) -> Self {
-        let base = program
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or(program)
-            .trim()
-            .to_ascii_lowercase();
-        let name = base.trim_end_matches(".exe").replace(['_', ' '], "-");
-        match name.as_str() {
+        match normalized_program_name(program).as_str() {
             "claude" | "claude-code" | "claudecode" => Self::ClaudeCode,
             "omp" | "oh-my-pi" | "ohmy-pi" | "oh-my-pi-cli" => Self::Omp,
             "pi" | "pi-cli" | "pi-coding-agent" | "pi-coding-agent-cli" => Self::Pi,
@@ -237,6 +230,18 @@ impl WindowLogo {
             _ => return None,
         })
     }
+}
+
+/// Normalize a Program Status app id or process name the same way the logo
+/// mapping does: basename, lowercase, `_`/space to `-`.
+pub(crate) fn normalized_program_name(program: &str) -> String {
+    let base = program
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(program)
+        .trim()
+        .to_ascii_lowercase();
+    base.trim_end_matches(".exe").replace(['_', ' '], "-")
 }
 
 /// The icon for a file or directory name, following frex's rule: directory

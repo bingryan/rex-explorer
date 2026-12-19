@@ -790,11 +790,12 @@ pub(crate) fn tabs_for(
                     if is_chrome_label(Some(&block.label)) {
                         continue;
                     }
-                    let (logo, status, title) =
-                        detect_window_logo_status_and_title(session_id, &block.block_id);
-                    block.logo = logo;
-                    block.status = status;
-                    block.title = title;
+                    let detected = detect_block(session_id, &block.block_id);
+                    block.logo = detected.logo;
+                    block.status = detected.status;
+                    block.title = detected.title;
+                    block.cwd = detected.cwd;
+                    block.history_agent = detected.history_agent;
                 }
                 if let Some(block) = focused {
                     if let Some(entry) = tab
@@ -817,11 +818,12 @@ pub(crate) fn tabs_for(
                     } else {
                         // Older replies had no block records: ask about the
                         // focused block directly so the tab keeps its state.
-                        let (logo, status, title) =
-                            detect_window_logo_status_and_title(session_id, &block);
-                        tab.logo = logo;
-                        tab.status = status;
-                        tab.title = title;
+                        // A tab-only fallback has no block row to carry cwd or
+                        // history_agent, so it renders no sub-row.
+                        let detected = detect_block(session_id, &block);
+                        tab.logo = detected.logo;
+                        tab.status = detected.status;
+                        tab.title = detected.title;
                     }
                 }
             }
@@ -923,6 +925,8 @@ pub(crate) fn parse_tabs_with_geometry(
                 logo: WindowLogo::default(),
                 first_seen: None,
                 parent_block_id,
+                history_agent: None,
+                cwd: None,
             })
             .collect();
         tabs.push(PanelTab {
@@ -1061,30 +1065,55 @@ pub(crate) fn is_chrome_label(label: Option<&str>) -> bool {
     label == Some(PANEL_LABEL) || label == Some(crate::viewer::VIEWER_LABEL)
 }
 
-/// Detect a window's program logo from its focused block. Program Status is
-/// asked first because agents like omp report `app=omp` even though the OS
-/// foreground process is `bun`; the foreground process is the fallback.
-/// Best effort: a failed lookup keeps the terminal fallback.
-pub(crate) fn detect_window_logo_status_and_title(
-    session_id: &str,
-    block_id: &str,
-) -> (WindowLogo, Option<String>, Option<String>) {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DetectedBlock {
+    pub logo: WindowLogo,
+    pub status: Option<String>,
+    pub title: Option<String>,
+    pub cwd: Option<String>,
+    pub history_agent: Option<String>,
+}
+
+/// Detect a block's program logo, status, title, history agent key and cwd.
+/// Program Status is asked first because agents like omp report `app=omp`
+/// even though the OS foreground process is `bun`; the foreground process is
+/// the fallback. The process reply supplies cwd via `parse_process_cwd` only
+/// for history-backed agents. Best effort: failed lookups degrade to None.
+pub(crate) fn detect_block(session_id: &str, block_id: &str) -> DetectedBlock {
     let rex = resolve_rex_bin();
     let title = block_title(&rex, session_id, block_id);
     let info = block_program_status(&rex, session_id, block_id);
-    if let Some(info) = &info
-        && let Some(app) = &info.app
-    {
-        let logo = window_logo_for_program(app);
-        if logo != WindowLogo::Terminal {
-            return (logo, info.state.clone(), title);
-        }
-    }
-    let logo = match block_process_name(&rex, session_id, block_id) {
-        Some(name) => window_logo_for_program(&name),
-        None => WindowLogo::Terminal,
+    let status = info.as_ref().and_then(|info| info.state.clone());
+    let app = info.as_ref().and_then(|info| info.app.as_deref());
+    let app_logo = app.map(window_logo_for_program);
+    let app_agent = app.and_then(crate::history::history_agent_for_program);
+    let app_has_logo = app_logo.is_some_and(|logo| logo != WindowLogo::Terminal);
+    let need_process = !app_has_logo || app_agent.is_some();
+    let process = need_process
+        .then(|| block_process_info(&rex, session_id, block_id))
+        .flatten();
+    let (logo, program) = if app_has_logo {
+        (app_logo.unwrap_or(WindowLogo::Terminal), app)
+    } else if app_agent.is_some() {
+        (WindowLogo::Terminal, app)
+    } else if let Some(name) = process.as_ref().and_then(|info| info.name.as_deref()) {
+        (window_logo_for_program(name), Some(name))
+    } else {
+        (WindowLogo::Terminal, app)
     };
-    (logo, info.and_then(|info| info.state), title)
+    let history_agent = program
+        .and_then(crate::history::history_agent_for_program)
+        .map(str::to_string);
+    let cwd = history_agent
+        .as_ref()
+        .and_then(|_| process.as_ref().and_then(|info| info.cwd.as_ref()).cloned());
+    DetectedBlock {
+        logo,
+        status,
+        title,
+        cwd,
+        history_agent,
+    }
 }
 
 pub(crate) fn block_title(rex: &str, session_id: &str, block_id: &str) -> Option<String> {

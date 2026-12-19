@@ -156,6 +156,8 @@ fn first_seen_survives_polls_and_starts_at_now_for_new_tabs() {
                 logo: WindowLogo::Terminal,
                 first_seen,
                 parent_block_id: None,
+                history_agent: None,
+                cwd: None,
             }],
         }],
     };
@@ -418,6 +420,8 @@ fn agent_tree_uses_rounded_branches_and_dim_guides() {
         logo: WindowLogo::Omp,
         first_seen: Some(100),
         parent_block_id: parent.map(str::to_string),
+        history_agent: None,
+        cwd: None,
     };
     let model = PanelModel {
         sessions: Some(vec![PanelSession {
@@ -734,6 +738,8 @@ fn test_block(block_id: &str, parent: Option<&str>) -> PanelBlock {
         logo: WindowLogo::Terminal,
         first_seen: None,
         parent_block_id: parent.map(str::to_string),
+        history_agent: None,
+        cwd: None,
     }
 }
 
