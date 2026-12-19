@@ -3,10 +3,12 @@
 //! Each parser reads one agent's on-disk data read-only and never panics on
 //! missing or drifted files: any failure yields no data for that source.
 
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::Duration;
 
+use chrono::{Local, TimeZone};
 use rusqlite::{Connection, OpenFlags};
 
 use crate::history::{clean_text, clip_title};
@@ -690,6 +692,158 @@ pub fn claude_line_tokens(line: &str) -> u64 {
     .fold(0u64, u64::saturating_add)
 }
 
+/// Aggregated gateway usage for one native agent session.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MagpieSessionUsage {
+    pub tokens: u64,
+    pub credits: f64,
+    pub served_model: Option<String>,
+    pub requests: u64,
+}
+
+/// Incremental accounting for the magpie gateway's append-only request log.
+///
+/// `offset` is the byte position just past the last newline-terminated line
+/// folded into `sessions` and `daily_credits`. A trailing line without a
+/// newline leaves `offset` at its start and is re-read (and only parsed once
+/// the newline lands) on the next update, so it never double-counts.
+#[derive(Debug, Clone, Default)]
+pub struct MagpieUsageState {
+    offset: u64,
+    mtime_nanos: u64,
+    size: u64,
+    sessions: HashMap<String, MagpieSessionUsage>,
+    /// Credits keyed by local-day-start Unix seconds.
+    daily_credits: BTreeMap<u64, f64>,
+}
+
+impl MagpieUsageState {
+    pub fn session(&self, key: &str) -> Option<&MagpieSessionUsage> {
+        self.sessions.get(key)
+    }
+
+    pub fn credits_on_day(&self, day_start: u64) -> f64 {
+        self.daily_credits.get(&day_start).copied().unwrap_or(0.0)
+    }
+
+    /// Update from the file's current metadata, parsing only newly readable
+    /// bytes unless the file shrank or was rewritten in place.
+    pub fn update(&mut self, path: &Path, mtime_nanos: u64, size: u64) {
+        if size == self.size && mtime_nanos == self.mtime_nanos {
+            return;
+        }
+        let rewritten = size < self.size
+            || (size == self.size && mtime_nanos != self.mtime_nanos)
+            || size < self.offset;
+        if rewritten {
+            *self = Self::default();
+        }
+        if size == 0 {
+            return;
+        }
+        let Ok(mut file) = std::fs::File::open(path) else {
+            return;
+        };
+        if file.seek(SeekFrom::Start(self.offset)).is_err() {
+            return;
+        }
+        let remaining = size.saturating_sub(self.offset);
+        let mut reader = BufReader::with_capacity(64 * 1024, (&mut file).take(remaining));
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) => break,
+                Ok(n) if buf.last() == Some(&b'\n') => {
+                    parse_magpie_line(
+                        &String::from_utf8_lossy(&buf[..n - 1]),
+                        &mut self.sessions,
+                        &mut self.daily_credits,
+                    );
+                    self.offset = self.offset.saturating_add(n as u64);
+                }
+                Ok(_) => break,
+                Err(_) => return,
+            }
+        }
+        self.mtime_nanos = mtime_nanos;
+        self.size = size;
+    }
+}
+
+/// Local midnight of the day containing `timestamp`, as Unix seconds.
+pub(crate) fn local_day_start_secs(timestamp: i64) -> Option<u64> {
+    let dt = Local.timestamp_opt(timestamp, 0).earliest()?;
+    let midnight = dt.date_naive().and_hms_opt(0, 0, 0)?;
+    Local
+        .from_local_datetime(&midnight)
+        .earliest()
+        .map(|day| day.timestamp().max(0) as u64)
+}
+
+fn parse_magpie_line(
+    line: &str,
+    sessions: &mut HashMap<String, MagpieSessionUsage>,
+    daily_credits: &mut BTreeMap<u64, f64>,
+) {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return;
+    };
+    let credits = value
+        .get("credits")
+        .and_then(|v| v.as_f64())
+        .filter(|c| c.is_finite());
+    if let Some(credits) = credits
+        && let Some(day) = value
+            .get("t")
+            .and_then(|v| v.as_str())
+            .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+            .and_then(|t| local_day_start_secs(t.timestamp()))
+    {
+        *daily_credits.entry(day).or_insert(0.0) += credits;
+    }
+    let key = value
+        .get("session")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            value
+                .get("native_session")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    let Some(key) = key else {
+        return;
+    };
+    let field = |name: &str| value.get(name).and_then(|v| v.as_u64()).unwrap_or(0);
+    let tokens = field("in")
+        .saturating_add(field("out"))
+        .saturating_add(field("cache_read"))
+        .saturating_add(field("cache_write"));
+    let usage = sessions.entry(key.to_string()).or_default();
+    usage.tokens = usage.tokens.saturating_add(tokens);
+    if let Some(credits) = credits {
+        usage.credits += credits;
+    }
+    usage.requests = usage.requests.saturating_add(1);
+    let model = ["served", "model"].iter().find_map(|name| {
+        value
+            .get(*name)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|m| !m.is_empty() && *m != "auto")
+    });
+    if let Some(model) = model {
+        usage.served_model = Some(model.to_string());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1033,5 +1187,146 @@ mod tests {
         write(&none, "{\"type\":\"session_meta\",\"payload\":{}}\n");
         assert_eq!(codex_usage(&none), None);
         assert_eq!(codex_usage(&dir.path().join("missing.jsonl")), None);
+    }
+
+    #[test]
+    fn magpie_state_aggregates_sessions_and_newest_served_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usage.jsonl");
+        let content = concat!(
+            "{\"session\":\"s1\",\"in\":100,\"out\":20,\"cache_read\":300,\"cache_write\":5,\"credits\":0.11,\"served\":\"glm-5.3\",\"t\":\"2026-12-19T10:00:00+08:00\"}\n",
+            "{\"session\":\"s1\",\"in\":10,\"credits\":0.04,\"served\":\"auto\",\"model\":\"auto\"}\n",
+            "{\"native_session\":\"s2\",\"in\":7,\"out\":3}\n",
+            "not json\n",
+            "{\"agent\":\"magpie\",\"in\":50}\n",
+            "{\"session\":\"s1\",\"model\":\"deepseek-v4.1-flash\",\"served\":null}\n",
+        );
+        write(&path, content);
+        let mut state = MagpieUsageState::default();
+        state.update(&path, 1, content.len() as u64);
+
+        let s1 = state.session("s1").unwrap();
+        assert_eq!(s1.tokens, 425 + 10);
+        assert_eq!(s1.requests, 3);
+        assert!((s1.credits - 0.15).abs() < 1e-9);
+        assert_eq!(
+            s1.served_model.as_deref(),
+            Some("deepseek-v4.1-flash"),
+            "auto values are ignored and a null served falls back to model"
+        );
+        let s2 = state.session("s2").unwrap();
+        assert_eq!(s2.tokens, 10);
+        assert_eq!(s2.requests, 1);
+        assert_eq!(s2.credits, 0.0);
+        assert_eq!(s2.served_model, None);
+        assert!(state.session("magpie").is_none());
+    }
+
+    #[test]
+    fn magpie_state_increments_and_handles_partial_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usage.jsonl");
+        let a = "{\"session\":\"s1\",\"in\":10}\n";
+        let b = "{\"session\":\"s1\",\"in\":5}\n";
+        let first = format!("{a}{b}");
+        write(&path, &first);
+        let mut state = MagpieUsageState::default();
+        state.update(&path, 1, first.len() as u64);
+        assert_eq!(state.session("s1").unwrap().tokens, 15);
+        assert_eq!(state.session("s1").unwrap().requests, 2);
+
+        let c = "{\"session\":\"s1\",\"in\":7}";
+        let with_partial = format!("{first}{c}");
+        write(&path, &with_partial);
+        state.update(&path, 2, with_partial.len() as u64);
+        assert_eq!(
+            state.session("s1").unwrap().tokens,
+            15,
+            "a trailing line without a newline is not committed yet"
+        );
+
+        let completed = format!("{with_partial}\n");
+        write(&path, &completed);
+        state.update(&path, 3, completed.len() as u64);
+        assert_eq!(state.session("s1").unwrap().tokens, 22);
+        assert_eq!(state.session("s1").unwrap().requests, 3);
+
+        let d = "{\"session\":\"s1\",\"in\":3}\n";
+        let grown = format!("{completed}{d}");
+        write(&path, &grown);
+        state.update(&path, 4, grown.len() as u64);
+        assert_eq!(state.session("s1").unwrap().tokens, 25);
+        assert_eq!(state.session("s1").unwrap().requests, 4);
+    }
+
+    #[test]
+    fn magpie_state_resets_on_shrink_and_same_size_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usage.jsonl");
+        let first = "{\"session\":\"old\",\"in\":100}\n";
+        write(&path, first);
+        let mut state = MagpieUsageState::default();
+        state.update(&path, 1, first.len() as u64);
+        assert_eq!(state.session("old").unwrap().tokens, 100);
+
+        let shorter = "{\"session\":\"new\",\"in\":4}\n";
+        write(&path, shorter);
+        state.update(&path, 2, shorter.len() as u64);
+        assert!(state.session("old").is_none());
+        assert_eq!(state.session("new").unwrap().tokens, 4);
+
+        let same_size = "{\"session\":\"zzz\",\"in\":9}\n";
+        assert_eq!(same_size.len(), shorter.len());
+        write(&path, same_size);
+        state.update(&path, 3, same_size.len() as u64);
+        assert!(state.session("new").is_none());
+        assert_eq!(state.session("zzz").unwrap().tokens, 9);
+    }
+
+    #[test]
+    fn magpie_state_buckets_daily_credits_by_local_day() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usage.jsonl");
+        let day1_ts = chrono::DateTime::parse_from_rfc3339("2026-12-19T12:00:00+08:00")
+            .unwrap()
+            .timestamp();
+        let day2_ts = chrono::DateTime::parse_from_rfc3339("2026-12-18T12:00:00+08:00")
+            .unwrap()
+            .timestamp();
+        let day1 = local_day_start_secs(day1_ts).unwrap();
+        let day2 = local_day_start_secs(day2_ts).unwrap();
+        assert_ne!(day1, day2);
+        let content = concat!(
+            "{\"session\":\"s1\",\"credits\":0.5,\"t\":\"2026-12-19T12:00:00+08:00\"}\n",
+            "{\"session\":\"s1\",\"credits\":0.25,\"t\":\"2026-12-19T13:00:00+08:00\"}\n",
+            "{\"credits\":0.75,\"t\":\"2026-12-18T09:00:00+08:00\"}\n",
+            "{\"session\":\"s1\",\"credits\":0.1,\"t\":\"garbage\"}\n",
+        );
+        write(&path, content);
+        let mut state = MagpieUsageState::default();
+        state.update(&path, 1, content.len() as u64);
+
+        assert!((state.credits_on_day(day1) - 0.75).abs() < 1e-9);
+        assert!(
+            (state.credits_on_day(day2) - 0.75).abs() < 1e-9,
+            "credits on a session-less line still count for the day"
+        );
+        assert_eq!(state.credits_on_day(0), 0.0);
+        let s1 = state.session("s1").unwrap();
+        assert!(
+            (s1.credits - 0.85).abs() < 1e-9,
+            "unparseable timestamps still count toward the session"
+        );
+        assert_eq!(s1.requests, 3);
+    }
+
+    #[test]
+    fn magpie_state_handles_missing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.jsonl");
+        let mut state = MagpieUsageState::default();
+        state.update(&missing, 1, 100);
+        assert!(state.session("s1").is_none());
+        assert_eq!(state.credits_on_day(0), 0.0);
     }
 }

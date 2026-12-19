@@ -12,7 +12,7 @@ use std::io::{BufRead, BufReader, Read as _};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use chrono::{Local, TimeZone};
+use chrono::Local;
 use serde::{Deserialize, Serialize};
 
 use crate::history_sources::{
@@ -750,15 +750,7 @@ fn codex_home(home: &Path) -> PathBuf {
 
 /// Local midnight of today as Unix seconds, for the `today` summary.
 pub(crate) fn today_start_secs() -> u64 {
-    let now = Local::now();
-    let Some(midnight) = now.date_naive().and_hms_opt(0, 0, 0) else {
-        return 0;
-    };
-    Local
-        .from_local_datetime(&midnight)
-        .earliest()
-        .map(|dt| dt.timestamp().max(0) as u64)
-        .unwrap_or(0)
+    crate::history_sources::local_day_start_secs(Local::now().timestamp()).unwrap_or(0)
 }
 
 fn collect_files(
