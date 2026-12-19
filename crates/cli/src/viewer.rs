@@ -2,10 +2,10 @@
 //! here, in a pane split above the terminal — the same shape frex's Viewer
 //! pane uses — instead of squeezing the file into the ~40-column sidebar.
 //!
-//! The pane is a plain terminal output area (no alt-screen, no key reading).
-//! A line-numbered viewport of the file is printed; the mouse wheel scrolls
-//! it through every line (SGR wheel events on stdin, no keyboard). A small
-//! Unix socket named after the viewer's own block lets the panel hand it
+//! The pane is a plain terminal output area (no alt-screen). A line-numbered
+//! viewport of the file is printed; the mouse wheel scrolls it through every
+//! line, and plain `q` or Esc closes the live pane. A small Unix socket named
+//! after the viewer's own block lets the panel hand it
 //! another file, which clears the screen, resets the scroll to line 1, and
 //! paints the new one.
 
@@ -416,7 +416,7 @@ pub fn render_file_at(
     rows: Option<usize>,
     offset: usize,
 ) -> String {
-    render_view(shown, color, rows, None, offset)
+    render_view(shown, color, rows, None, offset, false)
 }
 
 /// Like [`render_file_at`], clipped to a pane `cols` wide when known.
@@ -430,6 +430,7 @@ fn render_view(
     rows: Option<usize>,
     cols: Option<usize>,
     offset: usize,
+    quit_hint: bool,
 ) -> String {
     let dim = |s: &str| {
         if color {
@@ -439,6 +440,7 @@ fn render_view(
         }
     };
     let mut lines: Vec<String> = Vec::new();
+    let mut footer_parts: Vec<String> = Vec::new();
     if let Some(error) = &shown.error {
         if color {
             lines.push(format!("\x1b[1m{}\x1b[0m", shown.rel));
@@ -494,22 +496,26 @@ fn render_view(
         if rows.is_some() && (offset > 0 || end < count) {
             let above = offset;
             let below = count.saturating_sub(end);
-            let mut parts = Vec::new();
             if above > 0 {
-                parts.push(format!("↑ {above} above"));
+                footer_parts.push(format!("↑ {above} above"));
             }
             if below > 0 {
-                parts.push(format!("↓ {below} below"));
+                footer_parts.push(format!("↓ {below} below"));
             }
-            parts.push(format!("lines {}-{} of {count}", offset + 1, end));
+            footer_parts.push(format!("lines {}-{} of {count}", offset + 1, end));
             if below > 0 {
-                parts.push("wheel ↓ to scroll".to_string());
+                footer_parts.push("wheel ↓ to scroll".to_string());
             }
-            lines.push(dim(&parts.join(" · ")));
         }
         if shown.lines.is_empty() {
             lines.push(dim("(empty file)"));
         }
+    }
+    if quit_hint {
+        footer_parts.push("q or esc to close".to_string());
+    }
+    if !footer_parts.is_empty() {
+        lines.push(dim(&footer_parts.join(" · ")));
     }
     finish_frame(&lines, rows, cols)
 }
@@ -547,6 +553,7 @@ fn render_diff_view(
     rows: Option<usize>,
     cols: Option<usize>,
     offset: usize,
+    quit_hint: bool,
 ) -> String {
     let dim = |s: &str| {
         if color {
@@ -634,21 +641,26 @@ fn render_diff_view(
             body
         ));
     }
+    let mut footer_parts = Vec::new();
     if rows.is_some() && (offset > 0 || end < count) {
         let above = offset;
         let below = count.saturating_sub(end);
-        let mut parts = Vec::new();
         if above > 0 {
-            parts.push(format!("↑ {above} above"));
+            footer_parts.push(format!("↑ {above} above"));
         }
         if below > 0 {
-            parts.push(format!("↓ {below} below"));
+            footer_parts.push(format!("↓ {below} below"));
         }
-        parts.push(format!("lines {}-{} of {count}", offset + 1, end));
+        footer_parts.push(format!("lines {}-{} of {count}", offset + 1, end));
         if below > 0 {
-            parts.push("wheel ↓ to scroll".to_string());
+            footer_parts.push("wheel ↓ to scroll".to_string());
         }
-        lines.push(dim(&parts.join(" · ")));
+    }
+    if quit_hint {
+        footer_parts.push("q or esc to close".to_string());
+    }
+    if !footer_parts.is_empty() {
+        lines.push(dim(&footer_parts.join(" · ")));
     }
     finish_frame(&lines, rows, cols)
 }
@@ -786,17 +798,17 @@ impl Drop for EchoOff {
 
 fn paint(request: &ViewRequest) {
     let watched = WatchedFile::open(request.clone());
-    paint_watched(&watched);
+    paint_watched(&watched, false);
 }
 
-fn paint_watched(watched: &WatchedFile) {
+fn paint_watched(watched: &WatchedFile, quit_hint: bool) {
     // SAFETY: isatty only asks about the fd.
     let color = unsafe { libc::isatty(libc::STDOUT_FILENO) } == 1;
     let sync = crate::render::synchronized_output(color);
     let size = terminal_size();
     let rows = size.map(|(rows, _)| rows);
     let cols = size.map(|(_, cols)| cols);
-    let frame = render_watched(watched, color, rows, cols);
+    let frame = render_watched(watched, color, rows, cols, quit_hint);
     let mut out = std::io::stdout();
     let _ = crate::render::begin_synchronized(&mut out, sync);
     let _ = out.write_all(frame.as_bytes());
@@ -808,21 +820,30 @@ fn render_watched(
     color: bool,
     rows: Option<usize>,
     cols: Option<usize>,
+    quit_hint: bool,
 ) -> String {
     if watched.show_diff
         && let Some(diff) = &watched.diff
     {
-        return render_diff_view(diff, &watched.shown.rel, color, rows, cols, watched.offset);
+        return render_diff_view(
+            diff,
+            &watched.shown.rel,
+            color,
+            rows,
+            cols,
+            watched.offset,
+            quit_hint,
+        );
     }
-    render_view(&watched.shown, color, rows, cols, watched.offset)
+    render_view(&watched.shown, color, rows, cols, watched.offset, quit_hint)
 }
 
 /// Entry point for `rex-explorer view <PATH> --root <ROOT> [--diff]`.
 ///
 /// With `REX_BLOCK` set (always true under `rex run`) it binds the socket,
-/// paints the first file, handles mouse-wheel scrolling, and serves further
-/// requests until killed. Without it (a person running the command by hand)
-/// it prints the file and exits.
+/// paints the first file, handles mouse-wheel scrolling and `q`/Esc quit, and
+/// serves further requests until closed. Without it (a person running the
+/// command by hand) it prints the file and exits.
 pub fn run(path: &Path, root: Option<&Path>, diff: bool) -> anyhow::Result<()> {
     let request = ViewRequest {
         path: path.to_path_buf(),
@@ -840,11 +861,12 @@ pub fn run(path: &Path, root: Option<&Path>, diff: bool) -> anyhow::Result<()> {
     // Mouse reporting + cbreak so wheel reports reach the reader immediately;
     // fall back to echo-only when stdin is not a tty.
     let mouse = crate::mouse::MouseMode::enable().ok();
+    let interactive = mouse.is_some();
     let _echo_off = mouse.is_none().then(EchoOff::enable).flatten();
     let scroll_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (scroll_tx, scroll_rx) = std::sync::mpsc::channel::<crate::mouse::Scroll>();
-    if mouse.is_some() {
-        crate::mouse::spawn_scroll_reader(scroll_stop.clone(), scroll_tx);
+    let (input_tx, input_rx) = std::sync::mpsc::channel::<crate::mouse::ViewerInput>();
+    if interactive {
+        crate::mouse::spawn_viewer_reader(scroll_stop.clone(), input_tx);
     }
     let sock = socket_path(&block);
     let _ = std::fs::remove_file(&sock);
@@ -865,11 +887,11 @@ pub fn run(path: &Path, root: Option<&Path>, diff: bool) -> anyhow::Result<()> {
     RESIZED.swap(false, std::sync::atomic::Ordering::Relaxed);
     let mut watched = WatchedFile::open(request);
     let mut last_stat = std::time::Instant::now();
-    paint_watched(&watched);
-    loop {
+    paint_watched(&watched, interactive);
+    'serve: loop {
         if RESIZED.swap(false, std::sync::atomic::Ordering::Relaxed) {
             watched.clamp(terminal_rows());
-            paint_watched(&watched);
+            paint_watched(&watched, interactive);
         }
         match listener.accept() {
             Ok((mut stream, _)) => {
@@ -883,7 +905,7 @@ pub fn run(path: &Path, root: Option<&Path>, diff: bool) -> anyhow::Result<()> {
                     if let Some(next) = ViewRequest::from_json(&line) {
                         watched.switch(next);
                         last_stat = std::time::Instant::now();
-                        paint_watched(&watched);
+                        paint_watched(&watched, interactive);
                     }
                     if stream.write_all(b"ok\n").is_err() {
                         break;
@@ -896,20 +918,29 @@ pub fn run(path: &Path, root: Option<&Path>, diff: bool) -> anyhow::Result<()> {
                 // handled at the top of the loop, so keep serving.
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                if mouse.is_some() {
-                    // Wake immediately for a wheel notch; otherwise poll
-                    // again after a short pause so a socket request is not
-                    // delayed.
-                    if let Ok(first) = scroll_rx.recv_timeout(std::time::Duration::from_millis(50))
-                    {
-                        let rows = terminal_rows();
-                        let mut moved = watched.scroll(rows, first);
-                        while let Ok(more) = scroll_rx.try_recv() {
-                            moved |= watched.scroll(rows, more);
+                if interactive {
+                    // Wake immediately for a wheel notch or quit key;
+                    // otherwise poll again after a short pause so a socket
+                    // request is not delayed.
+                    match input_rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                        Ok(crate::mouse::ViewerInput::Quit) => break 'serve,
+                        Ok(crate::mouse::ViewerInput::Scroll(first)) => {
+                            let rows = terminal_rows();
+                            let mut moved = watched.scroll(rows, first);
+                            loop {
+                                match input_rx.try_recv() {
+                                    Ok(crate::mouse::ViewerInput::Scroll(more)) => {
+                                        moved |= watched.scroll(rows, more);
+                                    }
+                                    Ok(crate::mouse::ViewerInput::Quit) => break 'serve,
+                                    Err(_) => break,
+                                }
+                            }
+                            if moved {
+                                paint_watched(&watched, interactive);
+                            }
                         }
-                        if moved {
-                            paint_watched(&watched);
-                        }
+                        Err(_) => {}
                     }
                 } else {
                     std::thread::sleep(std::time::Duration::from_millis(50));
@@ -923,7 +954,7 @@ pub fn run(path: &Path, root: Option<&Path>, diff: bool) -> anyhow::Result<()> {
         if last_stat.elapsed() >= WATCH_POLL {
             last_stat = std::time::Instant::now();
             if watched.poll(std::time::Instant::now(), terminal_rows()) {
-                paint_watched(&watched);
+                paint_watched(&watched, interactive);
             }
         }
     }
@@ -1146,7 +1177,7 @@ mod tests {
             lines: vec!["a".repeat(200), format!("\t{}", "b".repeat(200))],
             error: None,
         };
-        let frame = render_view(&shown, false, Some(8), Some(30), 0);
+        let frame = render_view(&shown, false, Some(8), Some(30), 0, false);
         for line in frame.lines() {
             assert!(
                 visible_columns(line) <= 29,
@@ -1157,11 +1188,50 @@ mod tests {
         let first = frame.lines().nth(2).unwrap();
         assert!(first.ends_with('…'), "{first}");
         // Colored output keeps its escapes and still closes the highlight.
-        let colored = render_view(&shown, true, Some(8), Some(30), 0);
+        let colored = render_view(&shown, true, Some(8), Some(30), 0, false);
         let painted = colored.lines().nth(2).unwrap();
         assert!(painted.contains('\u{1b}'), "{painted}");
         assert!(visible_columns(painted) <= 29);
         assert!(painted.ends_with("\x1b[0m"), "{painted}");
+    }
+
+    #[test]
+    fn a_live_frame_appends_the_quit_hint_to_its_footer() {
+        let shown = ShownFile {
+            rel: "big.txt".to_string(),
+            lines: (1..=20).map(|n| format!("line {n}")).collect(),
+            error: None,
+        };
+        let hinted = render_view(&shown, false, Some(8), None, 0, true);
+        assert!(
+            strip_ansi(&hinted)
+                .contains("↓ 15 below · lines 1-5 of 20 · wheel ↓ to scroll · q or esc to close"),
+            "{hinted}"
+        );
+        let short = ShownFile {
+            rel: "short.txt".to_string(),
+            lines: vec!["one".to_string(), "two".to_string()],
+            error: None,
+        };
+        let short_hinted = render_view(&short, false, Some(8), None, 0, true);
+        assert!(
+            strip_ansi(&short_hinted).ends_with("q or esc to close"),
+            "{short_hinted}"
+        );
+        assert!(
+            !render_file(&short, false, Some(8)).contains("q or esc to close"),
+            "piped/non-interactive render must not carry the hint"
+        );
+        assert!(
+            !render_file(&shown, false, None).contains("q or esc to close"),
+            "one-shot output must not carry the hint"
+        );
+        let diff = crate::diff::diff_text("a.txt", "one\n", "one\ntwo\n").expect("diff expected");
+        let diff_hinted = render_diff_view(&diff, "a.txt", false, Some(8), Some(40), 0, true);
+        assert!(
+            strip_ansi(&diff_hinted).contains("q or esc to close"),
+            "{diff_hinted}"
+        );
     }
 
     #[test]
@@ -1245,7 +1315,7 @@ mod tests {
             stamp: None,
             pending: None,
         };
-        let plain = render_watched(&watched, false, None, None);
+        let plain = render_watched(&watched, false, None, None, false);
         assert!(plain.contains("a.txt"), "{plain}");
         assert!(plain.contains("diff vs HEAD · +2 -1"), "{plain}");
         assert!(
@@ -1256,20 +1326,20 @@ mod tests {
         assert!(plain.contains("     - two"), "{plain}");
         assert!(plain.contains("   2 + TWO"), "{plain}");
         assert!(plain.contains("   3 + three"), "{plain}");
-        let colored = render_watched(&watched, true, None, None);
+        let colored = render_watched(&watched, true, None, None, false);
         assert!(colored.contains("\x1b[38;2;248;113;113m"), "{colored}");
         assert!(colored.contains("\x1b[38;2;126;231;135m"), "{colored}");
         assert!(colored.contains("48;2;66;30;35"), "{colored}");
         assert!(colored.contains("48;2;24;58;35"), "{colored}");
         assert_eq!(strip_ansi(&colored), strip_ansi(&plain));
-        let live = render_watched(&watched, true, Some(6), Some(24));
+        let live = render_watched(&watched, true, Some(6), Some(24), false);
         for line in live.lines() {
             assert!(
                 visible_columns(line) <= 23,
                 "line wider than pane: {line:?}"
             );
         }
-        let live_plain = render_watched(&watched, false, Some(6), Some(24));
+        let live_plain = render_watched(&watched, false, Some(6), Some(24), false);
         for line in live_plain.lines() {
             assert!(
                 visible_columns(line) <= 23,
@@ -1304,7 +1374,7 @@ mod tests {
             stamp: None,
             pending: None,
         };
-        let colored = render_watched(&watched, true, None, None);
+        let colored = render_watched(&watched, true, None, None, false);
         // Syntax colours from syntect, not just flat green/red text.
         assert!(colored.contains("48;2;66;30;35"), "{colored}");
         assert!(colored.contains("48;2;24;58;35"), "{colored}");
@@ -1327,7 +1397,7 @@ mod tests {
         assert!(fn_line.contains("\x1b[2m"), "{fn_line}");
         assert_eq!(
             strip_ansi(&colored),
-            strip_ansi(&render_watched(&watched, false, None, None))
+            strip_ansi(&render_watched(&watched, false, None, None, false))
         );
     }
 
@@ -1365,11 +1435,11 @@ mod tests {
         };
         let mut watched = WatchedFile::open(request.clone());
         assert!(watched.show_diff);
-        let diff_text = render_watched(&watched, false, None, None);
+        let diff_text = render_watched(&watched, false, None, None, false);
         assert!(diff_text.contains("diff vs HEAD · +2 -1"), "{diff_text}");
         watched.switch(request.clone());
         assert!(!watched.show_diff, "second click shows source");
-        let source_text = render_watched(&watched, false, None, None);
+        let source_text = render_watched(&watched, false, None, None, false);
         assert!(source_text.contains("TWO"), "{source_text}");
         assert!(!source_text.contains("diff vs HEAD"), "{source_text}");
         watched.switch(request);

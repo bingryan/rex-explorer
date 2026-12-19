@@ -147,8 +147,9 @@ everything else is configured through the CLI and Rex pickers at runtime.
   - **PROJECTS** — registered projects and repositories with branch and modified-file counts; rows
     open or switch to the corresponding session/tab, and right-click opens a menu for open, files
     view, favorites, rename, and remove registration.
-- **Files view** (`Tab2`): file tree plus a line-numbered viewer with mouse-wheel scrolling and
-  side-by-side terminal placement. Modified Git files open a read-only full-file working-tree diff
+- **Files view** (`Tab2`): file tree plus a line-numbered viewer with mouse-wheel scrolling,
+  `q`/Esc close (with a dim `q or esc to close` footer hint in live Rex panes), and side-by-side
+  terminal placement. Modified Git files open a read-only full-file working-tree diff
   against `HEAD` (changed lines marked green/red via `similar`); clicking the same file toggles
   diff/source.
 - **Mouse + keyboard panel controls**: clicks, wheel scrolling, disclosure/fold toggles, and panel
