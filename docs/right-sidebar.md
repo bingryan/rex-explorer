@@ -579,13 +579,20 @@ error. `rex-explorer doctor` checks the facts that explain that state:
 Exits `1` on a failure, `0` otherwise (`--json` for a script). A panel runs
 the command it was created with, so after adding `panel_tabs = true` the
 existing panels must be closed and opened again — `doctor` says exactly that,
-naming their pids. The same applies after an upgrade: `rex-explorer upgrade`
-rewires a config that names the old version directory directly (backing
-`init.lua` up first), reloads the Rex config, kills the panel processes the
-relink just orphaned, and recreates each affected session's panel through
-`rex do explorer_panel` — so the running panels land on the new binary with
-no manual toggle. When Rex is unreachable the panels are left running and
-the output names the manual fallback instead.
+naming their pids. After an upgrade, `rex-explorer upgrade` hands the
+post-relink steps to the freshly installed binary by exec'ing it with the
+hidden `upgrade --post-install <from>`: that binary rewires a config that
+names the old version directory directly (backing `init.lua` up first),
+reloads the Rex config, kills only the panel processes the relink just
+orphaned (a dev-build or copied panel is left running, and a session whose
+block list cannot be read is skipped whole), and recreates each affected
+session's panel through `rex do explorer_panel` — so the running panels
+land on the new binary with no manual toggle. Running the post-install in
+the *new* binary is the point: the rewire and respawn logic is the new
+release's, so a first crossing exercises the features the release adds
+instead of the old binary's versions of them (the failures that motivated
+this). When Rex is unreachable the panels are left running and the output
+names the manual fallback instead.
 
 `rex-explorer doctor --fix` closes every stale `rex-explorer panel` block and
 reports the after-state; it does not recreate panels (the next `explorer_panel`

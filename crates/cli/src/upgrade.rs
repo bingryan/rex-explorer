@@ -116,6 +116,65 @@ pub fn expected_checksum(sums: &str, file: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Verify the tarball's build-provenance attestation with `gh`.
+///
+/// SHA256SUMS proves the bytes match what the release carries — but the
+/// sums download from the same release, so anyone who can swap the
+/// tarball can swap both. The attestation is signed by GitHub's workflow
+/// identity over the artifact's digest, so it survives a tampered
+/// release: it proves this tarball came out of this repo's release
+/// workflow. `gh attestation verify` needs `gh` on PATH (the CLI gains
+/// no HTTP dependency).
+///
+/// Degrades, never blocks, except on rejection: no `gh`, or a verifier
+/// that cannot be reached (network, rate limit, auth) means one printed
+/// line and the checksum stands. But a working verifier that *rejects*
+/// the artifact is fatal — "no attestation matches this digest" outranks
+/// a checksum both the tarball and its sums could have been crafted to
+/// pass.
+fn verify_attestation(tarball: &Path) -> Result<()> {
+    let out = match Command::new("gh")
+        .args([
+            "attestation",
+            "verify",
+            &tarball.display().to_string(),
+            "--repo",
+            REPO,
+        ])
+        .output()
+    {
+        Ok(out) => out,
+        Err(_) => {
+            println!("no `gh` on PATH: skipping the release-attestation check (checksum verified)");
+            return Ok(());
+        }
+    };
+    if out.status.success() {
+        println!("release attestation verified");
+        return Ok(());
+    }
+    let detail = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if attestation_rejected(&detail) {
+        bail!(
+            "the release attestation for {} was rejected: {detail} — \
+             the artifact may have been tampered with; re-run the install one-liner instead",
+            tarball.display()
+        );
+    }
+    println!(
+        "warning: could not verify the release attestation ({detail}) — checksum verified; continuing"
+    );
+    Ok(())
+}
+
+/// Whether a failed `gh attestation verify` rejected the artifact (no
+/// attestation matches its digest) or merely could not be asked (network,
+/// rate limit, auth). Only the first is the upgrade's business. Pure.
+pub fn attestation_rejected(detail: &str) -> bool {
+    let detail = detail.to_ascii_lowercase();
+    detail.contains("not found") || detail.contains("no attestations")
+}
+
 /// Point the bin-dir symlinks at a freshly unpacked version directory.
 /// Only symlinks are replaced — a real file the user put in the bin dir
 /// (cargo install, a copy) survives, same rule as uninstall.
@@ -147,9 +206,20 @@ fn relink(bin_dir: &Path, version_dir: &Path) -> Result<usize> {
 
 /// Run the upgrade: check the latest release, and when it is newer,
 /// download, verify, unpack, and relink. Old version directories stay.
-pub fn run() -> Result<()> {
+/// With `from_post_install` set this is the freshly installed binary
+/// completing an upgrade the pre-upgrade one started — only the
+/// post-relink steps run (see `do_upgrade`'s exec handoff).
+pub fn run(from_post_install: Option<&str>) -> Result<()> {
     let exe = std::env::current_exe().context("cannot tell which binary is running")?;
     let Some((bin_dir, root)) = setup::install_layout(&exe) else {
+        // A dev build or a copy cannot upgrade itself — but it can be the
+        // exec target of an upgrade, and the freshly installed binary
+        // resolves through its own symlink. The post-install steps below
+        // need neither the bin dir nor the layout check.
+        if let Some(from) = from_post_install {
+            let current = env!("CARGO_PKG_VERSION");
+            return run_post_install(Path::new(""), from, current);
+        }
         bail!(
             "this binary was not placed by install.sh (source build, cargo install, or a copy) \
 — upgrade by re-running the install one-liner"
@@ -157,6 +227,9 @@ pub fn run() -> Result<()> {
     };
 
     let current = env!("CARGO_PKG_VERSION");
+    if let Some(from) = from_post_install {
+        return run_post_install(&root, from, current);
+    }
     let os = cmd_out(Command::new("uname").arg("-s")).context("cannot detect the OS")?;
     let arch = cmd_out(Command::new("uname").arg("-m")).context("cannot detect the CPU")?;
     let Some(triple) = target_triple(&os, &arch) else {
@@ -215,6 +288,7 @@ fn do_upgrade(
         bail!("checksum mismatch for {tarball} (want {expected}, got {actual})");
     }
     println!("checksum ok");
+    verify_attestation(&tmp.join(tarball))?;
 
     // Unpack flattened into the new version directory (the tarball's
     // root is one level of rex-explorer-<version>-<target>/).
@@ -245,7 +319,44 @@ fn do_upgrade(
         "previous version directories under {} are kept for rollback",
         root.display()
     );
-    rewire_adapter(root, current, latest);
+    // Hand the post-relink steps to the new binary: it runs with the
+    // rewire and respawn of *its* release, not this one — the old binary's
+    // versions of those steps are exactly what made first crossings need
+    // manual fixes. When it cannot run at all, fall back to this binary's
+    // steps with the manual hints; either way the binaries are swapped.
+    let new_binary = dest.join("bin").join("rex-explorer");
+    match Command::new(&new_binary)
+        .args(["upgrade", "--post-install", current])
+        .status()
+    {
+        Ok(status) if status.success() => {}
+        Ok(status) => println!(
+            "warning: the new binary exited with {status} during post-install — run `rex-explorer doctor`"
+        ),
+        Err(e) => {
+            println!(
+                "warning: cannot exec the new binary for post-install ({e}) — completing the post-install with this binary"
+            );
+            rewire_adapter(root, current, latest);
+            respawn_panels(root);
+        }
+    }
+    println!("check the result with `rex-explorer doctor`");
+    Ok(())
+}
+
+/// The post-relink half of an upgrade, run by the freshly installed binary
+/// (see `do_upgrade`'s handoff). `from` is the version being upgraded
+/// from; the rewire rewrites `v<from>` wiring to this release, and the
+/// respawn restarts the panels on it. `from == current` means this
+/// binary already handled everything (or the handoff raced a second
+/// upgrade) — a no-op, not an error.
+fn run_post_install(root: &Path, from: &str, current: &str) -> Result<()> {
+    if from == current {
+        return Ok(());
+    }
+    println!("completing the upgrade to {current} in the new binary");
+    rewire_adapter(root, from, current);
     respawn_panels(root);
     println!("check the result with `rex-explorer doctor`");
     Ok(())
@@ -358,8 +469,9 @@ fn respawn_panels(root: &Path) {
     // The reload has to work for the recreated panels to run the new
     // binary when the config names the version directory; without it the
     // respawn would only reproduce the old release, so keep the panels
-    // running and tell the user.
-    if let Err(e) = crate::doctor::rex_stdout(&["config", "reload"]) {
+    // running and tell the user. `--json`: rex_stdout parses a JSON reply,
+    // and the plain form prints bare `generation: N`.
+    if let Err(e) = crate::doctor::rex_stdout(&["config", "reload", "--json"]) {
         println!(
             "can't reload Rex config ({e}); panels left running — run `rex config reload`, then toggle `explorer_panel`"
         );
@@ -545,6 +657,21 @@ mod tests {
         // so it stays running.
         assert!(!is_installed_panel_argv(symlinked, root));
         assert!(!is_installed_panel_argv("", root));
+    }
+
+    #[test]
+    fn attestation_rejection_is_only_a_missing_digest() {
+        // The live 404 gh prints for a digest with no attestation.
+        assert!(attestation_rejected(
+            "Error: HTTP 404: Not Found (https://api.github.com/.../attestations/sha256:...)"
+        ));
+        assert!(attestation_rejected(
+            "no attestations found for the artifact"
+        ));
+        // A verifier that could not be asked is a warning, not a rejection.
+        assert!(!attestation_rejected("Error: rate limit exceeded"));
+        assert!(!attestation_rejected("connection refused"));
+        assert!(!attestation_rejected(""));
     }
 
     #[test]

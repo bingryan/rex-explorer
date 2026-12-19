@@ -13,6 +13,11 @@ jobs:
   build:
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
+    # The attestation step needs the OIDC identity; contents:write is
+    # already granted workflow-wide.
+    permissions:
+      contents: read
+      id-token: write
     # A release cross-build is heavier than CI's debug build, and the
     # macos-15-intel runners are the slowest of the fleet; the platform
     # default 360 turns a stalled runner into an hour of silence.
@@ -68,6 +73,14 @@ jobs:
           cp skill/SKILL.md "$DIST/skill/"
 
           tar -C dist -czf "dist/${NAME}.tar.gz" "$NAME"
+      # Attest each platform's tarball: SHA256SUMS only proves the download
+      # matches what the release carries, while the attestation proves the
+      # artifact came from this workflow's build (GitHub's signed provenance
+      # over the digest). `rex-explorer upgrade` verifies it with
+      # `gh attestation verify` when `gh` is available.
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*.tar.gz
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ matrix.target }}
