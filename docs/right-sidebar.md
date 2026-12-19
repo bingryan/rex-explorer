@@ -664,8 +664,19 @@ filled/reversed hover box).
   tree is rebuilt every refresh tick, so a file written by the shell appears
   on its own; the expanded-folder set is kept across ticks, each frame's
   hit rows are re-derived from the row's `rel` (so a click follows a moved
-  row), and if a refresh fails the last good rows stay on screen with a
+   row), and if a refresh fails the last good rows stay on screen with a
   `showing last tree` note instead of blanking to an error.
+- **Quick-open (`explorer_file_open`) shares the viewer.** The palette action
+  uses the session's stored panel selection (or `args.project_id`); when
+  neither exists it opens the project picker. It asks `rex-explorer files` for
+  the project root's relative paths (hidden entries excluded, depth 12, at
+  most 2,000 rows; larger projects first prompt for a path filter), then
+  filters/picks in Rex's picker. The chosen file goes through
+  `rex-explorer open-file`, which reuses the viewer socket/pane when open or
+  opens it beside the action's window panel; with no panel it splits beside
+  the action block without detaching it. Quick-open's root is the project's
+  registered root, not the terminal's cwd, so it never changes the panel
+  file tree's root.
 - **Inline view is the fallback.** When Rex cannot be asked (a piped
   `panel --view files`, no `REX_BLOCK`), a clicked file is shown in the
   sidebar in place of the tree, with a line-number gutter and a `◂ back` row

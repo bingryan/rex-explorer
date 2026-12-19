@@ -257,7 +257,7 @@ Built-in palette actions:
 
 - Projects: `explorer_open`, `explorer_open_repo`, `explorer_new`, `explorer_add_repo`,
   `explorer_remove`, `explorer_rename`, `explorer_favorite`, `explorer_discover`,
-  `explorer_refresh`, `explorer_status`, `explorer_layout`.
+  `explorer_refresh`, `explorer_status`, `explorer_file_open`, `explorer_layout`.
 - Sidebar: `explorer_panel`, `explorer_panel_select`, `explorer_panel_menu`.
 - Sessions: `explorer_session_switch`, `explorer_session_new`.
 - Plugins: `explorer_plugin_<id>` for every action declared by an installed plugin.

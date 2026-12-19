@@ -65,6 +65,7 @@ evidence and adapt instead of guessing.
 |---|---|---|
 | `explorer_open` | picker | Pick project → find-or-create its session → foreground it |
 | `explorer_open_repo` | picker | Pick repo in project → tab in project session |
+| `explorer_file_open` | picker + input (over 2,000) | Use session selection or `args.project_id`, else pick project → filter relative paths → open in viewer |
 | `explorer_new` | input chain | Name → path → register → offer open |
 | `explorer_add_repo` | picker + input | Pick project → repo path → `repo add` |
 | `explorer_remove` | picker + confirm | Pick project → confirm → unregister (files untouched) |
@@ -86,7 +87,8 @@ other actions use user-chosen bindings, for example:
 
 ```lua
 rex.bind("cmd+shift+p", "explorer_open")
-rex.bind("cmd+p", "explorer_open_repo")
+rex.bind("cmd+p", "explorer_file_open")
+rex.bind("cmd+shift+o", "explorer_open_repo")
 ```
 
 On Linux use `ctrl+...` modifiers. Defaults can be overridden or

@@ -254,6 +254,38 @@ single JSON document.
 }
 ```
 
+## open-file
+
+`rex-explorer open-file --project <name-or-id> --path <rel> --session <session>
+[--anchor <block>] [--side left|right] [--format json]` — opens a regular file
+relative to the project root in the content-area viewer for the action's
+session. The viewer pane is reused when it is already open in the target
+window; otherwise it is created beside the panel (or beside `--anchor` when
+there is no panel). `--side` is the panel side used when no per-session stored
+side exists. Paths with `.` or `..` components, or an absolute path, are
+refused before Rex is contacted. Exit 1 with a stderr message on any failure;
+stdout stays empty.
+
+| Field | Type | Notes |
+|---|---|---|
+| `ok` | boolean | always `true` on success |
+| `project_id` | string | resolved project UUID |
+| `root_path` | string | resolved project root |
+| `path` | string | the relative path opened |
+| `viewer_block_id` | string | the Rex block running the viewer |
+| `reused` | boolean | `true` when an existing viewer accepted the request |
+
+```json
+{
+  "ok": true,
+  "project_id": "40abfc47-a978-40a7-a98f-2d0b2c623c10",
+  "root_path": "/Users/x/Projects/sandx",
+  "path": "src/lib.rs",
+  "viewer_block_id": "block:01a2…",
+  "reused": false
+}
+```
+
 ## info
 
 `rex-explorer info <name-or-id> [--format json]` — prints one Project record
@@ -271,6 +303,43 @@ prints the updated Project record (`favorite` reflects the new state).
 ```json
 { "id": "…", "favorite": true, "…": "… (Project record)" }
 ```
+
+## files
+
+`rex-explorer files (--project <name-or-id> | --session <session>)
+[--query <text>] [--format json]` — lists a project's regular files as sorted
+relative paths for quick-open. `--project` wins; without it, `--session`
+resolves the stored panel selection, and a missing or stale selection is a
+successful answer with null project fields and no files. Hidden entries are
+skipped, directory symlinks are cycle-checked, descent stops at depth 12, and
+the list is capped at 2,000 paths (`total` remains the full match count).
+`--query` is a case-insensitive substring filter applied before capping.
+Table output prints one path per line, or `no selected project`.
+
+| Field | Type | Notes |
+|---|---|---|
+| `project_id` | string \| null | `null` when no project was selected/resolved |
+| `project_name` | string \| null | `null` with `project_id` |
+| `root_path` | string \| null | project root, `null` with `project_id` |
+| `query` | string \| null | echoed filter or `null` |
+| `files` | array of strings | sorted relative paths, capped at 2,000 |
+| `total` | number | all matching paths before the cap |
+| `truncated` | boolean | `true` when `total > files.length` |
+
+```json
+{
+  "project_id": "40abfc47-a978-40a7-a98f-2d0b2c623c10",
+  "project_name": "sandx",
+  "root_path": "/Users/x/Projects/sandx",
+  "query": null,
+  "files": ["README.md", "src/lib.rs"],
+  "total": 2,
+  "truncated": false
+}
+```
+
+An unavailable project path, unknown explicit project, or invocation with
+neither `--project` nor `--session` exits 1 with a stderr message and no JSON.
 
 ## discover
 
