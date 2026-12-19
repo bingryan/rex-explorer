@@ -47,6 +47,14 @@ pub enum Scroll {
     Down,
 }
 
+/// One input the content-area viewer acts on: a wheel notch or a request to
+/// close (plain `q` or Escape).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewerInput {
+    Scroll(Scroll),
+    Quit,
+}
+
 /// A key the focused panel recognizes. Kept small on purpose: navigation,
 /// row jump, and the panel's own view/refresh actions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,7 +71,8 @@ pub enum Key {
 
 /// One recognized panel/viewer input. The panel takes left presses, motion
 /// for the pointer, wheel notches, and a few keys; the viewer takes wheel
-/// notches only. One reader feeds both so stdin has a single owner.
+/// notches and quits on `q`/Escape. One reader feeds both so stdin has a
+/// single owner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PanelInput {
     Click(Click),
@@ -328,6 +337,24 @@ impl SgrReader {
             .collect()
     }
 
+    /// Feed bytes from the tty and return viewer actions completed by this
+    /// chunk. Plain `q` and Escape quit; mouse strings and CSI/SS3 sequences
+    /// are parsed first so their leading ESC never counts as a quit. A lone
+    /// ESC stays pending until [`Self::flush_lone_escape`] resolves the
+    /// timeout.
+    pub fn feed_viewer(&mut self, bytes: &[u8]) -> Vec<ViewerInput> {
+        self.feed_raw(bytes)
+            .into_iter()
+            .filter_map(|event| match event {
+                RawEvent::Wheel(scroll) => Some(ViewerInput::Scroll(scroll)),
+                RawEvent::Key(Key::Char('q')) | RawEvent::Key(Key::Escape) => {
+                    Some(ViewerInput::Quit)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     /// True when the only pending byte is a lone ESC, which may be the start
     /// of a split sequence or the Escape key itself. The reader waits a short
     /// moment for a second byte before treating it as Escape.
@@ -342,6 +369,15 @@ impl SgrReader {
             Some(PanelInput::Key(Key::Escape))
         } else {
             None
+        }
+    }
+
+    /// Resolve a pending lone ESC as the viewer's quit key once the split-
+    /// sequence timeout has elapsed.
+    fn flush_lone_escape(&mut self) -> Option<ViewerInput> {
+        match self.take_lone_escape()? {
+            PanelInput::Key(Key::Escape) => Some(ViewerInput::Quit),
+            _ => None,
         }
     }
 
@@ -538,26 +574,58 @@ pub fn spawn_input_reader(stop: Arc<AtomicBool>, sink: std::sync::mpsc::Sender<P
     });
 }
 
-/// Spawn a thread that reads stdin and sends each wheel notch through
-/// `sink`. Same shape as [`spawn_reader`], for the content-area viewer's
-/// scroll viewport.
-pub fn spawn_scroll_reader(stop: Arc<AtomicBool>, sink: std::sync::mpsc::Sender<Scroll>) {
+/// Spawn a thread that reads stdin and sends viewer wheel notches and quit
+/// requests through `sink`. A lone ESC gets the same 40 ms wait as the panel
+/// reader so Escape quits immediately while a split mouse report is still
+/// parsed as a report.
+pub fn spawn_viewer_reader(stop: Arc<AtomicBool>, sink: std::sync::mpsc::Sender<ViewerInput>) {
     std::thread::spawn(move || {
-        let stdin = std::io::stdin();
-        let mut lock = stdin.lock();
         let mut buf = [0u8; 256];
         let mut parser = SgrReader::new();
         while !stop.load(Ordering::Relaxed) {
-            match lock.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    for scroll in parser.feed_scrolls(&buf[..n]) {
-                        if sink.send(scroll).is_err() {
-                            return;
-                        }
+            // A lone ESC could be the Escape key or the first byte of a split
+            // SGR report or CSI sequence. Give the rest 40 ms to arrive,
+            // then treat it as the quit key.
+            if parser.has_lone_escape() {
+                let mut pfd = libc::pollfd {
+                    fd: libc::STDIN_FILENO,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: `poll` only reads the one descriptor in `pfd` and
+                // writes its `revents`; `pfd` is a valid local for the call.
+                let ready = unsafe { libc::poll(&mut pfd, 1, 40) };
+                if ready == 0 {
+                    if let Some(quit) = parser.flush_lone_escape()
+                        && sink.send(quit).is_err()
+                    {
+                        return;
                     }
+                    continue;
                 }
-                Err(_) => break,
+                if ready < 0 {
+                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+            }
+            // SAFETY: `read` writes at most `buf.len()` bytes into `buf`, a
+            // valid mutable buffer, and reads from our own stdin descriptor.
+            let n = unsafe { libc::read(libc::STDIN_FILENO, buf.as_mut_ptr().cast(), buf.len()) };
+            if n < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if n == 0 {
+                break;
+            }
+            for input in parser.feed_viewer(&buf[..n as usize]) {
+                if sink.send(input).is_err() {
+                    return;
+                }
             }
         }
     });
@@ -650,6 +718,44 @@ mod tests {
         assert_eq!(
             SgrReader::clicks(b"\x1b[<0;6;4M\x1b[<65;7;5M"),
             vec![Click { row: 3, col: 5 }]
+        );
+    }
+
+    #[test]
+    fn viewer_quits_on_lowercase_q_but_not_uppercase() {
+        let mut parser = SgrReader::new();
+        assert_eq!(parser.feed_viewer(b"q"), vec![ViewerInput::Quit]);
+        assert!(parser.feed_viewer(b"Q").is_empty());
+    }
+
+    #[test]
+    fn viewer_ignores_mouse_and_csi_sequences_instead_of_quitting() {
+        let mut parser = SgrReader::new();
+        assert_eq!(
+            parser.feed_viewer(b"\x1b[<65;4;4M\x1b[<64;5;4M"),
+            vec![
+                ViewerInput::Scroll(Scroll::Down),
+                ViewerInput::Scroll(Scroll::Up)
+            ]
+        );
+        assert!(parser.feed_viewer(b"\x1b[A").is_empty());
+        assert!(parser.feed_viewer(b"\x1b[5~").is_empty());
+    }
+
+    #[test]
+    fn viewer_resolves_a_lone_escape_as_quit_but_keeps_split_reports() {
+        let mut parser = SgrReader::new();
+        assert!(parser.feed_viewer(b"\x1b").is_empty());
+        assert!(parser.has_lone_escape());
+        assert_eq!(parser.flush_lone_escape(), Some(ViewerInput::Quit));
+        assert!(parser.flush_lone_escape().is_none());
+
+        let mut split = SgrReader::new();
+        assert!(split.feed_viewer(b"\x1b").is_empty());
+        assert_eq!(
+            split.feed_viewer(b"[<65;4;4M"),
+            vec![ViewerInput::Scroll(Scroll::Down)],
+            "a split wheel report is not mistaken for Escape"
         );
     }
 

@@ -650,7 +650,10 @@ filled/reversed hover box).
   scrolls the viewport three lines per notch through every line of the
   file or diff; the footer reports `↑ N above`, `↓ M below`,
   `lines A-B of C` and `wheel ↓ to scroll` when there is more above/below,
-  and the scroll offset clamps at the top and at the last full page.
+  and the scroll offset clamps at the top and at the last full page. In a
+  live Rex pane the footer also carries the dim `q or esc to close` hint;
+  plain `q` or Esc exits the viewer and closes the pane. The non-Rex
+  one-shot `view <file>` print path has no hint and no key reader.
   Switching files over the socket resets the scroll to line 1; a resize
   repaints and clamps the offset. It also watches the open file: a cheap stat
   every 120 ms notices a changed size, mtime or inode, waits 100 ms for the

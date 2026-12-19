@@ -32,9 +32,9 @@ The panel keeps all three bans:
   Enter opens it, `1`–`9` jump to a visible row, PageUp/PageDown scroll the
   workspace, `n` starts a new session, `t`/`f` switch views, `r` refreshes,
   Esc clears the selection, and Backspace deletes a character while renaming
-  from the project context menu. The viewer keeps wheel-only behavior. This
-  is a deliberate, dated extension of the rule 3 exception; no `crossterm`
-  or alt-screen is introduced.
+  from the project context menu. The viewer scrolls on the wheel and closes
+  on plain `q` or Esc. This is a deliberate, dated extension of the rule 3
+  exception; no `crossterm` or alt-screen is introduced.
 
 What rule 3's *spirit* warned against — "a second notion of selected beside
 the palette's" — is accepted deliberately here, by the user's decision. The
@@ -237,12 +237,14 @@ labelled `rex-explorer viewer` with `rex run --focus=false --label
 with `session.resize_pane` (72/28) — `--ratio` alone landed at 50/50. The
 viewer paints the file into a line-numbered viewport (lines clipped to the
 pane width and never wrapped, footer `↑ N above · ↓ M below · lines A-B of C
-· wheel ↓ to scroll` while more lines remain above/below; repaints on
-SIGWINCH, no alt-screen, no keys), and turns on the same SGR mouse mode on
-its own stdin to scroll: wheel up (button 64) and wheel down (65) move the
-offset by `SCROLL_STEP` = 3 lines per notch, clamped between line 1 and the
-last full page; releases, horizontal wheel (66/67), right/middle buttons and
-every non-mouse byte are ignored, and a report split across reads is kept
+· wheel ↓ to scroll` while more lines remain above/below, plus the dim
+`q or esc to close` hint; repaints on SIGWINCH, no alt-screen), and turns on
+the same SGR mouse mode on its own stdin to scroll: wheel up (button 64) and
+wheel down (65) move the offset by `SCROLL_STEP` = 3 lines per notch, clamped
+between line 1 and the last full page; plain `q` or Esc quits (a lone Esc
+waits 40 ms so a split mouse report still parses as a report), while
+releases, horizontal wheel (66/67), right/middle buttons and every other
+non-mouse byte are ignored, and a report split across reads is kept
 pending. Live verified 2026-12-17: wheel down 100 notches moved the range
 from `lines 1-47` to `301-347`, a 650-notch burst clamped at `1711-1757`,
 wheel up stepped back by 3, a short file ignored the wheel, and switching
@@ -266,7 +268,8 @@ the pane cannot be reached.
 - The panel does not handle drag: input is left/right press, motion for the
   hand pointer, wheel for the Tab1 workspace content, and the small keyboard
   set above. The viewer (a separate pane) handles only the mouse wheel for
-  scrolling; it ignores clicks, drag, horizontal wheel, and keyboard.
+  scrolling and plain `q`/Esc to close; it ignores clicks, drag, horizontal
+  wheel, and every other key.
 - It does not change the JSON contract or the plugin API.
 
 ## Verification plan
@@ -312,16 +315,16 @@ the V3 §16 rule against input in the pane is theirs to change.
 Extended by the user on 2026-12-17: "要显示全部, 行数过多,可以选择往下滚动" —
 the file viewer must show every line and let the mouse wheel scroll down
 when there are more rows than the pane. Same rule-3 boundary: no alt-screen,
-no `crossterm`, no key handling in the viewer; wheel only in the viewer pane at that time
-(the Tab1 workspace wheel was added by the extension below).
+no `crossterm`, no key handling in the viewer at that time; wheel only in the
+viewer pane then (plain `q`/Esc quit was added later, noted above).
 
 Extended by the user on 2026-12-17 with the **Workspace Explorer Tab1**
 specification: Tab1 owns sessions/windows/projects/nested repositories; Tab2
 exclusively owns filesystem browsing; the toolbar and one-line footer stay
 fixed while the middle content scrolls with the mouse wheel. Same rule-3
-boundary in the viewer: no
-alt-screen, no `crossterm`, no keys — the viewer stays wheel-only; the panel
-itself now also accepts the keyboard set above and motion for its pointer.
+boundary in the viewer: no alt-screen, no `crossterm`; the viewer scrolls on
+the wheel and quits on `q`/Esc, while the panel itself also accepts the
+keyboard set above and motion for its pointer.
 
 Extended by the user on 2026-12-17 after reviewing `rex-agent`: add the
 panel's pointer motion (hand cursor only), small keyboard navigation set,
