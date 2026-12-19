@@ -20,6 +20,16 @@ pub mod viewer;
 
 use clap::{Subcommand, ValueEnum};
 
+/// The app's data directory: per-user state (selection files, the persisted
+/// history scan cache, panel side). Falls back to a relative path when the
+/// platform has no data-dir answer — every consumer tolerates a missing
+/// directory.
+pub fn data_dir() -> std::path::PathBuf {
+    dirs::data_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join("rex-explorer")
+}
+
 #[derive(ValueEnum, Clone, Copy)]
 pub enum Format {
     Json,
