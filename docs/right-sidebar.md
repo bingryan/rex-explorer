@@ -41,11 +41,13 @@ the configured side of the active window (right by default; left via
   user-approved exception for this input surface (extended 2026-12-17 to
   the small key set and pointer motion).
 - **Data:** Tab1 is the **Workspace Explorer**: fixed toolbar, scrollable
-  `SPACES`/`AGENTS`/`HISTORY`/`PROJECTS` content, and a one-line shortcut
-  footer anchored at the bottom. `SPACES` lists Rex sessions with their
-  windows as containers; `AGENTS` lists agent blocks with status urgency
-  groups and parent-child helper trees; projects list their nested
-  repositories with branch and aggregated modified counts.
+  `SPACES`/`AGENTS`/`HISTORY`/`PROJECTS`/`USAGE` content, and a one-line
+  shortcut footer anchored at the bottom. `SPACES` lists Rex sessions with
+  their windows as containers; `AGENTS` lists agent blocks with status
+  urgency groups and parent-child helper trees; projects list their nested
+  repositories with branch and aggregated modified counts; `USAGE` shows
+  today's per-agent tokens and real recorded cost (magpie-enhanced,
+  informational, non-clickable).
   **Strict boundary:** Tab1 owns logical workspace state only — it never
   renders a filesystem tree, filenames, previews, file navigation or
   individual modified filenames, and does not enumerate project directories.
@@ -141,8 +143,8 @@ home-anchored redraw means a wrong width report can never stack frames.
   `explorer_panel_select` action stored for this session; else the most
   recently opened project (recency); else the first listed.
 - **Tab1 three-region layout:** the toolbar (plus its one-row spacer) is
-  fixed at the top; `SPACES`, `AGENTS`, `HISTORY` and `PROJECTS` share one
-  scrollable middle viewport clipped to the pane height; a one-line shortcut
+  fixed at the top; `SPACES`, `AGENTS`, `HISTORY`, `PROJECTS` and `USAGE`
+  share one scrollable middle viewport clipped to the pane height; a one-line shortcut
   footer is anchored at the bottom and never scrolls. Pane height comes from
   `terminal_size()` each frame, so no row count is hardcoded. The frame is
   painted without a trailing newline on a full-height pane so home-anchored
@@ -172,8 +174,10 @@ Workspace Explorer (Tab1)
 │   │   └── Agent block → helper sub-agent tree
 │   ├── HISTORY
 │   │   └── Recent local Claude Code / Codex transcripts
-│   └── PROJECTS
-│       └── Project → Repository → Branch / Modified
+│   ├── PROJECTS
+│   │   └── Project → Repository → Branch / Modified
+│   └── USAGE
+│       └── Today's per-agent tokens + recorded cost (informational)
 └── Shortcut hint (fixed bottom)
 ```
 
@@ -242,8 +246,10 @@ Workspace Explorer (Tab1)
 - **Empty states:** `SPACES` with an empty live list shows
   `No active sessions` plus a clickable `+ New session` row (runs the
   existing `explorer_session_new` action); `AGENTS` with no agent blocks
-  shows `No agents`; `PROJECTS` with no rows shows `No registered projects`. Unreadable session/tab/git data degrades without
-  inventing rows or zero counts.
+  shows `No agents`; `PROJECTS` with no rows shows `No registered projects`;
+  `USAGE` is hidden entirely when there are no today sessions and no agent
+  rows. Unreadable session/tab/git data degrades without inventing rows or
+  zero counts.
 - **Scrolling:** mouse wheel notches move the middle workspace viewport three
   rows per notch (clamped to `frame.max_scroll`); the toolbar and footer
   stay fixed. While the content overflows, the fixed toolbar shows a
@@ -337,15 +343,9 @@ Below `SPACES`/`AGENTS`, when local Claude Code, Codex, omp, or Goose
 transcripts exist, Tab1 adds a dim `HISTORY <n>` heading with a five-row
 transcript preview that keeps at least one row for each agent with
 transcripts (agent logo, cleaned first-prompt/custom title, agent name,
-approximate age, and a usage suffix: `· $x.xx` for omp's recorded cost or
-`· NNk tok` when only tokens are known, followed by ` · <model>` when the
-magpie gateway (`~/.config/magpie/usage.jsonl`) recorded a served model,
-drawn with the same Kitty image / glyph fallback as the agent rows). When any
-sessions ran today, a dim, non-clickable line below the rows (after any
-`+N more` row) summarizes all of today's sessions across the sources:
-`  today · N agents · X tok` plus ` · $Y` when a cost-bearing source
-contributed; when magpie recorded credits today, their total replaces the
-native-only cost sum. Clicking
+approximate age, and a ` · <model>` chip when the magpie gateway
+(`~/.config/magpie/usage.jsonl`) recorded a served model, drawn with the
+same Kitty image / glyph fallback as the agent rows). Clicking
 a history row resumes that transcript in a new Rex
 window of the current session (`claude --resume <id>` or `codex resume <id>`)
 through `rex run`, starting in its recorded working directory when that
@@ -358,6 +358,21 @@ sessions is not implemented.
 background thread off the render loop and reuse `HistoryCache` entries keyed
 by `(path, mtime)`, so periodic rescans only parse new or updated transcripts;
 one-shot `panel --snapshot` still performs a direct scan.
+
+## The USAGE block
+
+At the bottom of Tab1, after `PROJECTS`, a dim `USAGE <n>` heading (where
+`<n>` is the number of active agent rows) introduces today's usage table. A
+dim, non-clickable `  today · N agents · X tok` line summarizes all of
+today's sessions across the sources, plus ` · $Y` when a cost-bearing source
+contributed; when magpie recorded credits today, their total replaces the
+native-only cost sum. Below it, one informational row per active agent shows
+the agent logo and label and a right-aligned `X tok · $Y` meta string (only
+tokens when cost is zero, only cost when tokens are zero). Costs are the
+resolved per-session values, with positive magpie credits winning over native
+cost and magpie tokens filling sources that record none. Long names and metas
+shrink or drop the meta rather than wrap. The block has no click targets and
+is hidden entirely when there are no today sessions and no agent rows.
 
 ## The SPACES and AGENTS blocks
 
