@@ -185,7 +185,7 @@ pub fn parse_config_check(stdout: &str) -> std::result::Result<(String, Vec<Stri
 }
 
 /// This user's running `rex-explorer panel` processes, from `ps -axo`.
-fn panel_processes() -> Result<Vec<PanelProcess>, String> {
+pub(crate) fn panel_processes() -> Result<Vec<PanelProcess>, String> {
     let out = std::process::Command::new("ps")
         .args(["-axo", "pid=,args="])
         .output()
@@ -379,7 +379,7 @@ pub fn is_stale(
 
 /// Run `rex` for a JSON report and return the JSON slice, skipping any Lua
 /// `print` lines before it.
-fn rex_stdout(args: &[&str]) -> std::result::Result<String, String> {
+pub(crate) fn rex_stdout(args: &[&str]) -> std::result::Result<String, String> {
     let out = std::process::Command::new(rex_bin())
         .args(args)
         .output()
