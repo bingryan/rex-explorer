@@ -504,6 +504,10 @@ pub fn panel_tabs_enabled(init_path: &str) -> Option<bool> {
 
 /// Every check, in the order a person reads them.
 pub fn run() -> Vec<Check> {
+    collect_checks().0
+}
+
+fn collect_checks() -> (Vec<Check>, std::result::Result<Vec<StalePanel>, String>) {
     let mut checks = Vec::new();
 
     // One `rex config check` answers checks 1, 2, and 4: the file Rex
@@ -638,7 +642,7 @@ pub fn run() -> Vec<Check> {
         )),
     }
 
-    checks
+    (checks, stale)
 }
 
 /// The running binary against the one `setup({ command = ... })` names.
@@ -704,6 +708,130 @@ fn command_resolves_in(command: &str, path_var: Option<OsString>) -> bool {
     path_var
         .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(command).is_file()))
         .unwrap_or(false)
+}
+
+/// One close target derived from a stale panel. Kept free of display text so
+/// the live shell builds argv directly and tests can assert the plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FixTarget {
+    pub session_id: String,
+    pub block_id: String,
+}
+
+/// What `--fix` did to one stale panel; `error` keeps a failed close in the
+/// report so the after-state check and exit code stay honest.
+#[derive(Debug, Clone, Serialize)]
+pub struct FixOutcome {
+    pub block_id: String,
+    pub session_id: String,
+    pub command_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// The close calls for a stale-panel list, in input order.
+pub fn plan_fix(stale: &[StalePanel]) -> Vec<FixTarget> {
+    stale
+        .iter()
+        .map(|panel| FixTarget {
+            session_id: panel.session_id.clone(),
+            block_id: panel.block_id.clone(),
+        })
+        .collect()
+}
+
+/// Run a close for every stale panel, keeping going after a failure.
+pub fn execute_fix(
+    stale: &[StalePanel],
+    mut close: impl FnMut(&FixTarget) -> std::result::Result<(), String>,
+) -> Vec<FixOutcome> {
+    plan_fix(stale)
+        .iter()
+        .zip(stale)
+        .map(|(target, panel)| FixOutcome {
+            block_id: panel.block_id.clone(),
+            session_id: panel.session_id.clone(),
+            command_path: panel.command_path.clone(),
+            error: close(target).err(),
+        })
+        .collect()
+}
+
+fn close_panel(target: &FixTarget) -> std::result::Result<(), String> {
+    let out = std::process::Command::new(rex_bin())
+        .args(["block", "close", "-s", &target.session_id, &target.block_id])
+        .output()
+        .map_err(|e| format!("can't run `rex block close`: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let detail = String::from_utf8_lossy(&out.stderr);
+    let line = detail.trim().lines().next().unwrap_or("");
+    Err(if line.is_empty() {
+        format!("`rex block close` exited with {}", out.status)
+    } else {
+        line.to_string()
+    })
+}
+
+fn print_fix_json(checks: &[Check], outcomes: &[FixOutcome]) -> Result<()> {
+    let value = serde_json::json!({
+        "ok": !failed(checks),
+        "checks": checks,
+        "fixed": outcomes,
+    });
+    println!("{}", serde_json::to_string_pretty(&value)?);
+    Ok(())
+}
+
+/// Run the checks, close every stale panel, then re-check the stale row.
+/// Everything `--fix` changes is reported; other checks stay report-only.
+pub fn run_fix(json: bool) -> Result<Vec<Check>> {
+    let (mut checks, stale) = collect_checks();
+    let stale_list = match stale {
+        Ok(stale) => stale,
+        Err(_) => {
+            print(&checks, json)?;
+            return Ok(checks);
+        }
+    };
+    if stale_list.is_empty() {
+        if json {
+            print_fix_json(&checks, &[])?;
+        } else {
+            print(&checks, false)?;
+            println!("nothing to fix");
+        }
+        return Ok(checks);
+    }
+    if !json {
+        print(&checks, false)?;
+    }
+    let outcomes = execute_fix(&stale_list, close_panel);
+    if !json {
+        for outcome in &outcomes {
+            match &outcome.error {
+                None => println!(
+                    "closed stale panel {} (was running {})",
+                    outcome.block_id, outcome.command_path
+                ),
+                Some(error) => {
+                    println!("could not close stale panel {}: {error}", outcome.block_id)
+                }
+            }
+        }
+        println!("after fix:");
+    }
+    let after = stale_panels();
+    checks.retain(|check| check.name != STALE_CHECK);
+    let after_check = check_stale_panels(&after);
+    checks.push(after_check.clone());
+    if json {
+        print_fix_json(&checks, &outcomes)?;
+    } else {
+        print(&[after_check], false)?;
+    }
+    Ok(checks)
 }
 
 /// Print the report as text, or as JSON for a script.
@@ -1020,6 +1148,71 @@ mod tests {
         assert_eq!(is_stale_in(&other, &ProcessState::Exited, None, None), None);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_fix_keeps_order_and_maps_session_and_block() {
+        let stale = vec![
+            StalePanel {
+                block_id: "block:a".to_string(),
+                session_id: "session:1".to_string(),
+                label: "rex-explorer panel".to_string(),
+                command_path: "/dead/a".to_string(),
+            },
+            StalePanel {
+                block_id: "block:b".to_string(),
+                session_id: "session:2".to_string(),
+                label: "rex-explorer panel".to_string(),
+                command_path: "/dead/b".to_string(),
+            },
+        ];
+        assert_eq!(
+            plan_fix(&stale),
+            vec![
+                FixTarget {
+                    session_id: "session:1".to_string(),
+                    block_id: "block:a".to_string(),
+                },
+                FixTarget {
+                    session_id: "session:2".to_string(),
+                    block_id: "block:b".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn execute_fix_keeps_going_after_a_failed_close() {
+        let stale = vec![
+            StalePanel {
+                block_id: "block:a".to_string(),
+                session_id: "session:1".to_string(),
+                label: "rex-explorer panel".to_string(),
+                command_path: "/dead/a".to_string(),
+            },
+            StalePanel {
+                block_id: "block:b".to_string(),
+                session_id: "session:2".to_string(),
+                label: "rex-explorer panel".to_string(),
+                command_path: "/dead/b".to_string(),
+            },
+        ];
+        let mut seen = Vec::new();
+        let outcomes = execute_fix(&stale, |target| {
+            seen.push(target.block_id.clone());
+            if target.block_id == "block:a" {
+                Err("close refused".to_string())
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(seen, vec!["block:a", "block:b"]);
+        assert_eq!(outcomes.len(), 2);
+        assert_eq!(outcomes[0].block_id, "block:a");
+        assert_eq!(outcomes[0].error.as_deref(), Some("close refused"));
+        assert_eq!(outcomes[1].block_id, "block:b");
+        assert_eq!(outcomes[1].error, None);
+        assert_eq!(outcomes[1].command_path, "/dead/b");
     }
 
     #[test]

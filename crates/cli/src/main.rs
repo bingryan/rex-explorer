@@ -200,12 +200,16 @@ enum Commands {
         diff: bool,
     },
     /// Check that the setup does what it says: Rex loaded the actions, the
-    /// running panels match the configuration, the binary exists, and the
-    /// tab backfill's lock directory is usable. Exits 1 on a failure.
+    /// running panels match the configuration, the binary exists, the
+    /// running panel panes' commands resolve, and the tab backfill's lock
+    /// directory is usable. Exits 1 on a failure.
     Doctor {
         /// Output the report as JSON
         #[arg(long)]
         json: bool,
+        /// Close stale rex-explorer panel panes (then report the after-state)
+        #[arg(long)]
+        fix: bool,
     },
     /// Wire the Lua adapter into Rex's init.lua: idempotent, backs the
     /// file up before the first write, and reports the reload step. With
@@ -325,9 +329,14 @@ fn main() -> Result<()> {
             }
             return Ok(());
         }
-        Some(Commands::Doctor { json }) => {
-            let checks = rex_explorer_cli::doctor::run();
-            rex_explorer_cli::doctor::print(&checks, json)?;
+        Some(Commands::Doctor { json, fix }) => {
+            let checks = if fix {
+                rex_explorer_cli::doctor::run_fix(json)?
+            } else {
+                let checks = rex_explorer_cli::doctor::run();
+                rex_explorer_cli::doctor::print(&checks, json)?;
+                checks
+            };
             if rex_explorer_cli::doctor::failed(&checks) {
                 std::process::exit(1);
             }
