@@ -86,6 +86,37 @@ fn kill_pid(pid: u32) {
 #[cfg(not(unix))]
 fn kill_pid(_pid: u32) {}
 
+/// Spawning a freshly written (or just-replaced) binary can transiently fail
+/// with ETXTBSY (`Text file busy`, errno 26) on Linux: a writer still holds
+/// the file while exec opens it. Retry a few times with a short backoff so
+/// installing a plugin and starting it in quick succession never fails.
+const TXTBSY_ATTEMPTS: u32 = 8;
+const TXTBSY_DELAY_MS: u64 = 25;
+
+async fn spawn_with_txtbsy_retry(command: &mut Command) -> std::io::Result<Child> {
+    let mut attempt = 0;
+    loop {
+        match command.spawn() {
+            Ok(child) => return Ok(child),
+            Err(error) if is_txtbsy(&error) && attempt < TXTBSY_ATTEMPTS => {
+                attempt += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(TXTBSY_DELAY_MS)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn is_txtbsy(error: &std::io::Error) -> bool {
+    error.raw_os_error() == Some(26)
+}
+
+#[cfg(not(unix))]
+fn is_txtbsy(_error: &std::io::Error) -> bool {
+    false
+}
+
 pub struct ProcessHost {
     child: Child,
     rpc: RpcConnection,
@@ -114,12 +145,15 @@ impl ProcessHost {
             command.current_dir(cwd);
         }
 
-        let mut child = command.spawn().map_err(|error| {
-            RuntimeError::Spawn(format!(
-                "failed to spawn plugin `{}`: {error}",
-                config.program
-            ))
-        })?;
+        let mut child = match spawn_with_txtbsy_retry(&mut command).await {
+            Ok(child) => child,
+            Err(error) => {
+                return Err(RuntimeError::Spawn(format!(
+                    "failed to spawn plugin `{}`: {error}",
+                    config.program
+                )));
+            }
+        };
 
         let stdin = child
             .stdin
