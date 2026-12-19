@@ -13,11 +13,14 @@ jobs:
   build:
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
-    # The attestation step needs the OIDC identity; contents:write is
-    # already granted workflow-wide.
+    # The attestation step needs the OIDC identity and the attestations
+    # write scope (id-token alone gets "Resource not accessible by
+    # integration" when persisting). contents:write is granted
+    # workflow-wide but a job-level block replaces it.
     permissions:
       contents: read
       id-token: write
+      attestations: write
     # A release cross-build is heavier than CI's debug build, and the
     # macos-15-intel runners are the slowest of the fleet; the platform
     # default 360 turns a stalled runner into an hour of silence.
