@@ -66,6 +66,18 @@ enum Commands {
     Info { name_or_id: String },
     /// Toggle favorite flag on a project
     Favorite { name_or_id: String },
+    /// List a project's files (relative paths) for quick-open
+    Files {
+        /// Project name or id; omitted means the session's selected project
+        #[arg(long)]
+        project: Option<String>,
+        /// Rex session whose stored panel selection is used when --project is absent
+        #[arg(long, value_name = "SESSION")]
+        session: Option<String>,
+        /// Case-insensitive substring filter on relative paths
+        #[arg(long)]
+        query: Option<String>,
+    },
     /// Scan configured discovery roots; candidates NOT auto-registered
     Discover,
     /// Refresh availability of registered projects
@@ -198,6 +210,25 @@ enum Commands {
         /// the same file again toggles between diff and source.
         #[arg(long)]
         diff: bool,
+    },
+    /// Open a project file in the content-area viewer pane, reusing/reopening
+    /// the viewer for the action's session
+    OpenFile {
+        /// Project name or id
+        #[arg(long)]
+        project: String,
+        /// File path relative to the project root
+        #[arg(long)]
+        path: String,
+        /// Rex session whose window receives the viewer (the action's session)
+        #[arg(long, value_name = "SESSION")]
+        session: String,
+        /// The block the action ran in; anchors the viewer when needed
+        #[arg(long, value_name = "BLOCK")]
+        anchor: Option<String>,
+        /// Side of the window the panel occupies when no stored side exists
+        #[arg(long, value_enum, default_value = "right")]
+        side: rex_explorer_cli::panel::PanelSide,
     },
     /// Check that the setup does what it says: Rex loaded the actions, the
     /// running panels match the configuration, the binary exists, the
@@ -532,6 +563,129 @@ fn main() -> Result<()> {
                     p.name,
                     p.id
                 ),
+            }
+        }
+        Commands::Files {
+            project,
+            session,
+            query,
+        } => {
+            let dir = data_dir();
+            let selected = match project {
+                Some(reference) => Some(commands::resolve(&registry, &reference)?),
+                None => {
+                    let session_id = session
+                        .ok_or_else(|| anyhow::anyhow!("files needs --project or --session"))?;
+                    let stored =
+                        rex_explorer_cli::panel::read_selection(&dir, Some(session_id.as_str()));
+                    match stored {
+                        Some(reference) => match commands::resolve(&registry, &reference) {
+                            Ok(project) => Some(project),
+                            Err(rex_explorer_core::Error::NotFound(_)) => None,
+                            Err(error) => return Err(error.into()),
+                        },
+                        None => None,
+                    }
+                }
+            };
+            let listing = match &selected {
+                Some(project) => {
+                    if !project.root_path.is_dir() {
+                        anyhow::bail!(
+                            "project path is not a directory: {}",
+                            project.root_path.display()
+                        );
+                    }
+                    Some(rex_explorer_cli::panel::list_project_files(
+                        &project.root_path,
+                        query.as_deref(),
+                    ))
+                }
+                None => None,
+            };
+            match format {
+                Format::Json => {
+                    let value = match (&selected, &listing) {
+                        (Some(project), Some(listing)) => serde_json::json!({
+                            "project_id": project.id.to_string(),
+                            "project_name": project.name,
+                            "root_path": project.root_path.display().to_string(),
+                            "query": query,
+                            "files": listing.files,
+                            "total": listing.total,
+                            "truncated": listing.truncated,
+                        }),
+                        _ => serde_json::json!({
+                            "project_id": serde_json::Value::Null,
+                            "project_name": serde_json::Value::Null,
+                            "root_path": serde_json::Value::Null,
+                            "query": query,
+                            "files": Vec::<String>::new(),
+                            "total": 0,
+                            "truncated": false,
+                        }),
+                    };
+                    println!("{}", serde_json::to_string_pretty(&value)?);
+                }
+                Format::Table => match (&selected, &listing) {
+                    (Some(_), Some(listing)) => {
+                        for rel in &listing.files {
+                            println!("{rel}");
+                        }
+                        if listing.truncated {
+                            println!(
+                                "... and {} more (use --query to narrow)",
+                                listing.total - listing.files.len()
+                            );
+                        }
+                    }
+                    _ => println!("no selected project"),
+                },
+            }
+        }
+        Commands::OpenFile {
+            project,
+            path,
+            session,
+            anchor,
+            side,
+        } => {
+            let project = commands::resolve(&registry, &project)?;
+            if !project.root_path.is_dir() {
+                anyhow::bail!(
+                    "project path is not a directory: {}",
+                    project.root_path.display()
+                );
+            }
+            rex_explorer_cli::panel::resolve_project_file(&project.root_path, &path)?;
+            let dir = data_dir();
+            let side =
+                rex_explorer_cli::panel::read_panel_side(&dir, Some(&session)).unwrap_or(side);
+            let opened = rex_explorer_cli::panel::open_file_in_viewer(
+                &project.root_path,
+                &path,
+                &session,
+                anchor.as_deref(),
+                side,
+            )?;
+            let viewer_block_id = opened
+                .viewer_block_id
+                .ok_or_else(|| anyhow::anyhow!("the viewer pane did not open"))?;
+            match format {
+                Format::Json => {
+                    let value = serde_json::json!({
+                        "ok": true,
+                        "project_id": project.id.to_string(),
+                        "root_path": project.root_path.display().to_string(),
+                        "path": path,
+                        "viewer_block_id": viewer_block_id,
+                        "reused": opened.reused,
+                    });
+                    println!("{}", serde_json::to_string_pretty(&value)?);
+                }
+                Format::Table => {
+                    println!("opened {path} in viewer {viewer_block_id}");
+                }
             }
         }
         Commands::Discover => {

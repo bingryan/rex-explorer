@@ -1855,3 +1855,165 @@ fn generation_increments_without_mtime_change() {
     write_session_snapshot(dir.path(), &sid, None).unwrap();
     assert_eq!(cache_generation(dir.path(), &sid), Some(2));
 }
+
+#[test]
+fn project_file_listing_sorts_recursively_and_skips_hidden_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(root.join("zeta.txt"), "z").unwrap();
+    std::fs::write(root.join("alpha.rs"), "a").unwrap();
+    std::fs::write(root.join("src/lib.rs"), "l").unwrap();
+    std::fs::write(root.join(".hidden"), "h").unwrap();
+    std::fs::create_dir(root.join(".git")).unwrap();
+    std::fs::write(root.join(".git/config"), "c").unwrap();
+
+    let listing = super::files::list_project_files(root, None);
+    assert_eq!(
+        listing.files,
+        vec!["alpha.rs", "src/lib.rs", "zeta.txt"],
+        "sorted relative paths, hidden files and hidden directories excluded"
+    );
+    assert_eq!(listing.total, 3);
+    assert!(!listing.truncated);
+}
+
+#[test]
+fn project_file_listing_filters_case_insensitively() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(root.join("README.md"), "readme").unwrap();
+    std::fs::write(root.join("src/lib.rs"), "lib").unwrap();
+
+    let listing = super::files::list_project_files(root, Some("LIB"));
+    assert_eq!(listing.files, vec!["src/lib.rs"]);
+    assert_eq!(listing.total, 1);
+
+    let empty = super::files::list_project_files(root, Some("  "));
+    assert_eq!(empty.files.len(), 2, "blank query means no filter");
+}
+
+#[test]
+fn project_file_listing_caps_results_and_reports_total() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        std::fs::write(root.join(name), "x").unwrap();
+    }
+    let listing = super::files::list_project_files_limited(root, None, 2);
+    assert_eq!(listing.files, vec!["a.txt", "b.txt"]);
+    assert_eq!(listing.total, 3);
+    assert!(listing.truncated);
+}
+
+#[cfg(unix)]
+#[test]
+fn project_file_listing_stops_at_a_directory_symlink_cycle() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("a.txt"), "a").unwrap();
+    symlink(root, root.join("loop")).unwrap();
+
+    let listing = super::files::list_project_files(root, None);
+    assert_eq!(listing.files, vec!["a.txt"]);
+}
+
+#[test]
+fn block_entries_find_placed_blocks_in_their_window() {
+    let json = r#"{"blocks":[
+        {"block_id":"b-panel","window_id":"w1","label":"rex-explorer panel","placement":"placed"},
+        {"block_id":"b-viewer","window_id":"w1","label":"rex-explorer viewer","placement":"placed"},
+        {"block_id":"b-detached","window_id":"w2","label":"rex-explorer viewer","placement":"detached"},
+        {"block_id":"b-default","window_id":"w1","label":"shell"}
+    ]}"#;
+    let entries = parse_block_entries(json).unwrap();
+    assert_eq!(
+        find_block_window(&entries, "b-panel").as_deref(),
+        Some("w1")
+    );
+    assert_eq!(
+        find_block_window(&entries, "b-default").as_deref(),
+        Some("w1"),
+        "a missing placement defaults to placed"
+    );
+    assert_eq!(find_block_window(&entries, "b-detached"), None);
+    assert_eq!(find_block_window(&entries, "missing"), None);
+    assert_eq!(
+        find_placed_label_in_window(&entries, "w1", crate::viewer::VIEWER_LABEL).as_deref(),
+        Some("b-viewer")
+    );
+    assert_eq!(
+        find_placed_label_in_window(&entries, "w2", crate::viewer::VIEWER_LABEL),
+        None,
+        "a detached viewer is not reused"
+    );
+    assert_eq!(
+        find_placed_label_in_window(&entries, "w3", crate::viewer::VIEWER_LABEL),
+        None
+    );
+    assert!(parse_block_entries("not json").is_none());
+}
+
+#[test]
+fn window_parsers_return_window_focus_and_blocks() {
+    let json = r#"{
+        "active_window_id": "w2",
+        "windows": [
+            {"window_id":"w1","focused_block_id":"b1","layers":[
+                {"blocks":[{"block_id":"b1"},{"block_id":"b2"}]}
+            ]},
+            {"window_id":"w2","focused_block_id":"b3","layers":[
+                {"blocks":[{"block_id":"b3"}]}
+            ]}
+        ]
+    }"#;
+    assert_eq!(
+        parse_window_for_block(json, "b2"),
+        Some((
+            "w1".to_string(),
+            Some("b1".to_string()),
+            vec!["b1".to_string()]
+        )),
+        "the window containing the block, its focus, and its siblings"
+    );
+    assert_eq!(
+        parse_active_window(json),
+        Some((
+            "w2".to_string(),
+            Some("b3".to_string()),
+            vec!["b3".to_string()]
+        )),
+        "the active window's own blocks"
+    );
+    let fallback = r#"{"windows":[{"window_id":"w1","layers":[
+        {"blocks":[{"block_id":"b1"}]}
+    ]}]}"#;
+    assert_eq!(
+        parse_active_window(fallback),
+        Some(("w1".to_string(), None, vec!["b1".to_string()])),
+        "a missing active id uses the first window"
+    );
+    assert!(parse_window_for_block(json, "missing").is_none());
+    assert!(parse_active_window("not json").is_none());
+}
+
+#[test]
+fn resolve_project_file_accepts_relative_files_and_rejects_escapes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(root.join("src/lib.rs"), "lib").unwrap();
+
+    let resolved = super::files::resolve_project_file(root, "src/lib.rs").unwrap();
+    assert_eq!(resolved, root.join("src/lib.rs"));
+
+    for bad in ["", "../x", "/abs", ".", "src", "src/..", "src/../x"] {
+        assert!(
+            super::files::resolve_project_file(root, bad).is_err(),
+            "{bad:?} must be rejected"
+        );
+    }
+}

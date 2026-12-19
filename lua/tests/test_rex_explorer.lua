@@ -764,6 +764,25 @@ test("items.ordered_project_items keeps the CLI order on ties", function()
   eq(#items.ordered_project_items(nil), 0, "no rows gives no items")
 end)
 
+ local FILES = {
+  project_id = "prj-a",
+  project_name = "sandx",
+  root_path = "/Users/x/Projects/sandx",
+  query = nil,
+  files = { "src/lib.rs", "README.md" },
+  total = 2,
+  truncated = false,
+}
+
+local OPEN_FILE = {
+  ok = true,
+  project_id = "prj-a",
+  root_path = "/Users/x/Projects/sandx",
+  path = "src/lib.rs",
+  viewer_block_id = "block:viewer",
+  reused = false,
+}
+
 local REPOS = {
   {
     id = "repo-1",
@@ -846,19 +865,23 @@ local function load_actions(overrides)
     remove = overrides.remove or { ok = true, action = "remove", id = "prj-a" },
     rename = overrides.rename or {
       id = "prj-a", name = "sandx-v3", root_path = "/Users/x/Projects/sandx", favorite = false },
-    favorite = overrides.favorite or {
-      id = "prj-a", name = "sandx", root_path = "/Users/x/Projects/sandx", favorite = true },
-  }
+     favorite = overrides.favorite or {
+       id = "prj-a", name = "sandx", root_path = "/Users/x/Projects/sandx", favorite = true },
+     files = overrides.files or FILES,
+     open_file = overrides.open_file or OPEN_FILE,
+   }
   local outputs = {
     list = "LIST",
     repos = "REPOS",
     add = "ADD",
     open = "OPEN",
     repo_add = "REPO_ADD",
-    remove = "REMOVE",
-    rename = "RENAME",
-    favorite = "FAVORITE",
-  }
+     remove = "REMOVE",
+     rename = "RENAME",
+     favorite = "FAVORITE",
+     files = "FILES",
+     open_file = "OPEN_FILE",
+   }
   calls.json_results = {}
   for key, text in pairs(outputs) do calls.json_results[text] = text_for[key] end
   local route_default = function(argv)
@@ -867,9 +890,11 @@ local function load_actions(overrides)
     -- carries both words.
     if joined:find("'repo' 'list'", 1, true) then return outputs.repos end
     if joined:find("'repo' 'add'", 1, true) then return outputs.repo_add end
-    -- setup's own pass over the plugins' palette actions (V3 §8.1).
-    if joined:find("'plugin' 'actions'", 1, true) then return "[]" end
-    if joined:find("'remove'", 1, true) then return outputs.remove end
+     -- setup's own pass over the plugins' palette actions (V3 §8.1).
+     if joined:find("'plugin' 'actions'", 1, true) then return "[]" end
+     if joined:find("'open-file'", 1, true) then return outputs.open_file end
+     if joined:find("'files'", 1, true) then return outputs.files end
+     if joined:find("'remove'", 1, true) then return outputs.remove end
     if joined:find("'rename'", 1, true) then return outputs.rename end
     if joined:find("'favorite'", 1, true) then return outputs.favorite end
     if joined:find("'list'", 1, true) then return outputs.list end
@@ -984,17 +1009,17 @@ test("setup without rex.bind registers actions but skips the shortcut", function
   local M = reload()
   M.setup({})
   eq(#calls.bindings, 0, "no binding without rex.bind")
-  eq(#calls.actions, 16, "actions still registered")
+  eq(#calls.actions, 17, "actions still registered")
   eq(M.degraded, false, "not degraded by the missing binding")
 end)
 
 test("setup registers the V3 action catalog", function()
   local M, calls = load_actions()
-  eq(#calls.actions, 16, "sixteen actions registered")
+  eq(#calls.actions, 17, "seventeen actions registered")
   local names = {}
   for i, a in ipairs(calls.actions) do names[i] = a.name end
   eq(table.concat(names, ","),
-    "explorer_open,explorer_open_repo,explorer_new,explorer_add_repo,explorer_remove,explorer_rename,explorer_favorite,explorer_panel,explorer_panel_select,explorer_panel_menu,explorer_status,explorer_layout,explorer_discover,explorer_refresh,explorer_session_switch,explorer_session_new",
+    "explorer_open,explorer_open_repo,explorer_new,explorer_add_repo,explorer_remove,explorer_rename,explorer_favorite,explorer_panel,explorer_panel_select,explorer_panel_menu,explorer_status,explorer_file_open,explorer_layout,explorer_discover,explorer_refresh,explorer_session_switch,explorer_session_new",
     "the V3 action names")
   eq(calls.actions[1].title, "Projects: Open…", "open title")
   eq(calls.actions[2].title, "Projects: Open Repository…", "open repo title")
@@ -1007,18 +1032,20 @@ test("setup registers the V3 action catalog", function()
   eq(calls.actions[9].title, "Projects: Select Panel Project…", "panel select title")
   eq(calls.actions[10].title, "Sidebar: Actions…", "sidebar menu title")
   eq(calls.actions[11].title, "Projects: Status", "status title")
-  eq(calls.actions[12].title, "Projects: Apply Layout…", "layout title")
-  eq(calls.actions[13].title, "Projects: Discover…", "discover title")
-  eq(calls.actions[14].title, "Projects: Refresh", "refresh title")
-  eq(calls.actions[15].title, "Projects: Switch Session…", "session switch title")
-  eq(calls.actions[15].args.session_id, "string?",
+  eq(calls.actions[12].title, "Projects: Open File…", "file open title")
+  eq(calls.actions[13].title, "Projects: Apply Layout…", "layout title")
+  eq(calls.actions[14].title, "Projects: Discover…", "discover title")
+  eq(calls.actions[15].title, "Projects: Refresh", "refresh title")
+  eq(calls.actions[16].title, "Projects: Switch Session…", "session switch title")
+  eq(calls.actions[16].args.session_id, "string?",
     "the switch declares an optional session id, so a key can name one")
-  eq(calls.actions[16].title, "Projects: New Session…", "session new title")
+  eq(calls.actions[17].title, "Projects: New Session…", "session new title")
   eq(calls.actions[1].args.project_id, "string?", "open declares its optional project id")
   eq(calls.actions[2].args.project_id, "string?", "open repo declares its optional project id")
   eq(calls.actions[2].args.repo, "string?", "open repo declares its optional repository")
   eq(calls.actions[11].args.project_id, "string?", "status declares its optional project id")
-  eq(calls.actions[12].args.project_id, "string?", "layout declares its optional project id")
+  eq(calls.actions[12].args.project_id, "string?", "file open declares its optional project id")
+  eq(calls.actions[13].args.project_id, "string?", "layout declares its optional project id")
   for _, a in ipairs(calls.actions) do
     check(type(a.run) == "function", a.name .. " has run")
     check(tostring(a.name) ~= "projects.open", "legacy action is gone")
@@ -2848,7 +2875,7 @@ test("setup: plugin actions are registered in the palette", function()
       end
     end,
   })
-  eq(#calls.actions, 18, "sixteen built-ins plus two plugin actions")
+  eq(#calls.actions, 19, "seventeen built-ins plus two plugin actions")
 
   local by_name = {}
   for _, a in ipairs(calls.actions) do by_name[a.name] = a end
@@ -2873,13 +2900,13 @@ test("setup: a failing action listing never blocks the built-in catalog", functi
       end
     end,
   })
-  eq(#calls.actions, 16, "the built-in catalog still registers")
+  eq(#calls.actions, 17, "the built-in catalog still registers")
   check(M.plugin_actions_error ~= nil, "the reason is kept for inspection")
 end)
 
 test("setup: no plugin actions is the normal case", function()
   local M, calls = load_actions()  -- the default router answers []
-  eq(#calls.actions, 16, "only the built-in catalog")
+  eq(#calls.actions, 17, "only the built-in catalog")
   eq(M.plugin_actions_error, nil, "an empty list is not an error")
 end)
 
@@ -3160,6 +3187,197 @@ test("new_session: cancel creates nothing", function()
   eq(res, nil, "cancel returns nil")
   eq(#calls.rex_calls, 0, "no session.create")
   eq(#calls.client_queues, 0, "no session.select")
+end)
+
+-- ---------------------------------------------------------------------------
+-- explorer_file_open: quick-open a project file in the viewer.
+-- ---------------------------------------------------------------------------
+
+test("explorer_file_open: stored selection lists files and opens the pick", function()
+  local M, calls, o = load_actions()
+  calls.pick_results = { { value = "src/lib.rs" } }
+  local res = M.open_file(o.ctx, {}, o.opts)
+  eq(res.ok, true, "ok")
+  eq(res.project_id, "prj-a", "selected project")
+  eq(res.name, "sandx", "project name")
+  eq(res.path, "src/lib.rs", "picked path")
+  eq(res.viewer_block_id, "block:viewer", "viewer block")
+  eq(res.reused, false, "fresh viewer")
+
+  eq(#calls.ui_picks, 1, "only the file picker opened")
+  local picker = calls.ui_picks[1]
+  eq(picker.title, "sandx: files", "file picker title")
+  eq(picker.placeholder, "Filter files", "filter placeholder")
+  eq(#picker.items, 2, "one row per file")
+  eq(picker.items[1].id, "src/lib.rs", "relative path is the id")
+  eq(picker.items[1].title, "src/lib.rs", "relative path is the title")
+  eq(picker.items[1].icon, "document", "document icon")
+
+  local joined = exec_joined(calls)
+  check(joined:find("'files' '--session' 'session:here' '--format' 'json'", 1, true) ~= nil,
+    "stored selection listing asked for the session")
+  check(joined:find(
+    "'open-file' '--project' 'prj-a' '--path' 'src/lib.rs' '--session' 'session:here' '--side' 'right' '--format' 'json' '--anchor' 'block:here'",
+    1, true) ~= nil, "open-file called with the picked values")
+  eq(#calls.ui_inputs, 0, "no confirm on success")
+end)
+
+test("explorer_file_open: no stored selection opens the project picker first", function()
+  local M, calls, o = load_actions()
+  calls.json_results["FILES_NULL"] = {
+    project_id = nil, project_name = nil, root_path = nil,
+    query = nil, files = {}, total = 0, truncated = false,
+  }
+  local base = calls.exec_for
+  calls.exec_for = function(argv)
+    local joined = table.concat(argv, " ")
+    if joined:find("'files' '--session'", 1, true) then return "FILES_NULL" end
+    return base(argv)
+  end
+  calls.pick_results = { { value = "prj-a" }, { value = "README.md" } }
+  local res = M.open_file(o.ctx, {}, o.opts)
+  eq(res.ok, true, "ok")
+  eq(res.path, "README.md", "picked path")
+  eq(#calls.ui_picks, 2, "project picker then file picker")
+  eq(calls.ui_picks[1].title, "Projects", "project picker")
+  eq(calls.ui_picks[2].title, "sandx: files", "file picker")
+
+  local joined = exec_joined(calls)
+  check(joined:find("'files' '--session' 'session:here'", 1, true) ~= nil,
+    "stored selection was checked")
+  check(joined:find("'files' '--project' 'prj-a' '--format' 'json'", 1, true) ~= nil,
+    "picked project's files were listed")
+end)
+
+test("explorer_file_open: args.project_id skips the selection lookup and picker", function()
+  local M, calls, o = load_actions({
+    files = {
+      project_id = "prj-b", project_name = "other",
+      root_path = "/Users/x/Projects/other", query = nil,
+      files = { "README.md" }, total = 1, truncated = false,
+    },
+    open_file = {
+      ok = true, project_id = "prj-b",
+      root_path = "/Users/x/Projects/other", path = "README.md",
+      viewer_block_id = "block:viewer", reused = false,
+    },
+  })
+  calls.pick_results = { { value = "README.md" } }
+  local res = M.open_file(o.ctx, { project_id = "prj-b" }, o.opts)
+  eq(res.ok, true, "ok")
+  eq(res.project_id, "prj-b", "named project")
+  eq(#calls.ui_picks, 1, "only the file picker opened")
+  local joined = exec_joined(calls)
+  check(joined:find("'files' '--project' 'prj-b' '--format' 'json'", 1, true) ~= nil,
+    "named project's files were listed")
+  check(joined:find("'files' '--session'", 1, true) == nil,
+    "no stored-selection lookup")
+end)
+
+test("explorer_file_open: cancelling either picker opens nothing", function()
+  local M, calls, o = load_actions()
+  calls.json_results["FILES_NULL"] = {
+    project_id = nil, project_name = nil, root_path = nil,
+    query = nil, files = {}, total = 0, truncated = false,
+  }
+  local base = calls.exec_for
+  calls.exec_for = function(argv)
+    local joined = table.concat(argv, " ")
+    if joined:find("'files' '--session'", 1, true) then return "FILES_NULL" end
+    return base(argv)
+  end
+  calls.pick_results = { { cancelled = true } }
+  local res = M.open_file(o.ctx, {}, o.opts)
+  eq(res, nil, "project picker cancel returns nil")
+  eq(#calls.ui_picks, 1, "only the project picker")
+  check(exec_joined(calls):find("'open-file'", 1, true) == nil, "no viewer open")
+
+  local M2, calls2, o2 = load_actions()
+  calls2.pick_results = { { cancelled = true } }
+  local res2 = M2.open_file(o2.ctx, {}, o2.opts)
+  eq(res2, nil, "file picker cancel returns nil")
+  eq(#calls2.ui_inputs, 0, "no error shown")
+  check(exec_joined(calls2):find("'open-file'", 1, true) == nil, "no viewer open")
+end)
+
+test("explorer_file_open: CLI failures are surfaced through the confirm line", function()
+  local M, calls, o = load_actions()
+  local base = calls.exec_for
+  calls.exec_for = function(argv)
+    local joined = table.concat(argv, " ")
+    if joined:find("'files'", 1, true) then
+      return { ok = false, stdout = "", stderr = "Error: database is locked", code = 1 }
+    end
+    return base(argv)
+  end
+  local res = M.open_file(o.ctx, {}, o.opts)
+  eq(res.ok, false, "files failure reported")
+  check(tostring(res.error):find("database is locked", 1, true) ~= nil, "the CLI reason")
+  eq(#calls.ui_inputs, 1, "shown on the confirm line")
+
+  local M2, calls2, o2 = load_actions()
+  calls2.pick_results = { { value = "README.md" } }
+  local base2 = calls2.exec_for
+  calls2.exec_for = function(argv)
+    local joined = table.concat(argv, " ")
+    if joined:find("'open-file'", 1, true) then
+      return { ok = false, stdout = "", stderr = "Error: no viewer", code = 1 }
+    end
+    return base2(argv)
+  end
+  local res2 = M2.open_file(o2.ctx, {}, o2.opts)
+  eq(res2.ok, false, "open-file failure reported")
+  check(tostring(res2.error):find("no viewer", 1, true) ~= nil, "the CLI reason")
+  eq(#calls2.ui_inputs, 1, "shown on the confirm line")
+end)
+
+test("explorer_file_open: a truncated list asks for a narrowing filter first", function()
+  local M, calls, o = load_actions()
+  calls.json_results["FILES_TRUNC"] = {
+    project_id = "prj-a", project_name = "sandx",
+    root_path = "/Users/x/Projects/sandx", query = nil,
+    files = { "a.txt", "b.txt" }, total = 2005, truncated = true,
+  }
+  calls.json_results["FILES_NARROW"] = {
+    project_id = "prj-a", project_name = "sandx",
+    root_path = "/Users/x/Projects/sandx", query = "lib",
+    files = { "src/lib.rs" }, total = 1, truncated = false,
+  }
+  local base = calls.exec_for
+  calls.exec_for = function(argv)
+    local joined = table.concat(argv, " ")
+    if joined:find("'files'", 1, true) then
+      if joined:find("'--query'", 1, true) then return "FILES_NARROW" end
+      return "FILES_TRUNC"
+    end
+    return base(argv)
+  end
+  calls.input_results = { { value = " lib " } }
+  calls.pick_results = { { value = "src/lib.rs" } }
+  local res = M.open_file(o.ctx, {}, o.opts)
+  eq(res.ok, true, "ok")
+  eq(#calls.ui_inputs, 1, "one filter prompt")
+  eq(calls.ui_inputs[1].title, "sandx: narrow files", "filter title")
+  check(exec_joined(calls):find(
+    "'files' '--project' 'prj-a' '--query' 'lib' '--format' 'json'", 1, true) ~= nil,
+    "narrowed listing used the trimmed query")
+  eq(#calls.ui_picks, 1, "only the file picker opened")
+  eq(calls.ui_picks[1].items[1].id, "src/lib.rs", "narrowed path")
+end)
+
+test("explorer_file_open: an empty listing reports why and opens no picker", function()
+  local M, calls, o = load_actions({
+    files = {
+      project_id = "prj-a", project_name = "sandx",
+      root_path = "/Users/x/Projects/sandx", query = nil,
+      files = {}, total = 0, truncated = false,
+    },
+  })
+  local res = M.open_file(o.ctx, {}, o.opts)
+  eq(res.ok, false, "reported")
+  check(tostring(res.error):find("no files found in sandx", 1, true) ~= nil, "the reason")
+  eq(#calls.ui_picks, 0, "no file picker")
+  eq(#calls.ui_inputs, 1, "shown on the confirm line")
 end)
 
 _G.rex = nil

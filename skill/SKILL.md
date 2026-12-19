@@ -18,6 +18,11 @@ Read-only queries are safe to run without asking. Commands print JSON with
 - `rex-explorer status --project <name-or-id> --color=never` — the plain-text
   project status pane: repositories, branches, dirty counts, plugin sections.
 - `rex-explorer search <term> --format json` — match project names.
+- `rex-explorer files --project <name-or-id> --format json` (or `--session
+  <session>` for the stored panel selection; optional `--query <text>`) —
+  read-only list of the project root's relative file paths for quick-open,
+  capped at 2,000 with `total`/`truncated`. Hidden entries stay out and
+  `.gitignore` is not applied.
 
 ## Setup and discovery
 
@@ -64,5 +69,6 @@ Read-only queries are safe to run without asking. Commands print JSON with
   sidebar AGENTS parent-child tree playbook).
 - Human docs: `docs/architecture.md`, `docs/right-sidebar.md`,
   `docs/panel-mouse.md`, `docs/cli-json.md`.
-- Mutating commands (`add`, `remove`, `rename`, `favorite`, `open`, `repo`)
-  change the user's registry or Rex state; ask before running them.
+- Mutating commands (`add`, `remove`, `rename`, `favorite`, `open`, `open-file`,
+  `repo`) change the user's registry or Rex state; ask before running them.
+  `open-file` opens a project file in the session's viewer pane.
