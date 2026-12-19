@@ -16,8 +16,8 @@ use chrono::{Local, TimeZone};
 use serde::{Deserialize, Serialize};
 
 use crate::history_sources::{
-    GooseSession, GooseToday, OmpSession, OmpToday, codex_usage, goose_rows, omp_rows,
-    read_omp_head,
+    ClaudeUsageState, GooseSession, GooseToday, OmpSession, OmpToday, codex_usage, goose_rows,
+    omp_rows, read_omp_head,
 };
 use crate::render::sanitize_terminal_text;
 
@@ -139,6 +139,7 @@ type GooseCacheEntry = (UsageDbKey, (Vec<GooseSession>, GooseToday));
 pub struct HistoryCache {
     parsed: HashMap<(PathBuf, u64, u64), Option<HistorySession>>,
     codex_tokens: HashMap<(PathBuf, u64, u64), Option<u64>>,
+    claude_usage: HashMap<PathBuf, ClaudeUsageState>,
     omp_cache: Option<OmpCacheEntry>,
     goose_cache: Option<GooseCacheEntry>,
 }
@@ -187,6 +188,10 @@ impl HistoryCache {
             .collect();
         self.parsed.retain(|key, _| live.contains(key));
         self.codex_tokens.retain(|key, _| live.contains(key));
+        let live_paths: HashSet<PathBuf> =
+            files.iter().map(|(path, _, _, _)| path.clone()).collect();
+        self.claude_usage
+            .retain(|path, _| live_paths.contains(path));
     }
 
     fn omp_data(&mut self, roots: &HistoryRoots, today_start: u64) -> (Vec<OmpSession>, OmpToday) {
@@ -228,6 +233,10 @@ impl HistoryCache {
                 let value = codex_usage(path);
                 self.codex_tokens.insert(key, value);
                 value
+            }
+            "claude" => {
+                let state = self.claude_usage.entry(path.to_path_buf()).or_default();
+                Some(state.update(path, modified, size))
             }
             _ => None,
         }
@@ -1362,5 +1371,38 @@ mod tests {
         let limited = history_in(&roots, 1, today_start);
         assert_eq!(limited.rows.len(), 1);
         assert_eq!(limited.today, feed.today);
+    }
+
+    #[test]
+    fn claude_usage_is_summed_in_cache_and_today() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join("claude");
+        let codex = dir.path().join("codex");
+        let roots = roots_for(dir.path(), &claude, &codex);
+        let path = claude.join("p").join("claude.jsonl");
+        let first = concat!(
+            "{\"type\":\"user\",\"cwd\":\"/work/claude\",\"message\":{\"content\":\"work\"}}\n",
+            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"usage\":{\"input_tokens\":1000,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":200,\"output_tokens\":50}}}\n",
+        );
+        write(&path, first);
+        let today_start = now_secs().saturating_sub(60);
+        let mut cache = HistoryCache::new();
+        let feed = cache.history_in(&roots, 10, today_start);
+        assert_eq!(feed.rows.len(), 1);
+        assert_eq!(feed.rows[0].agent, "claude");
+        assert_eq!(feed.rows[0].tokens, 1250);
+        assert_eq!(feed.rows[0].cost, None);
+        assert_eq!(feed.today.sessions, 1);
+        assert_eq!(feed.today.tokens, 1250);
+        assert_eq!(feed.today.cost, None);
+        assert_eq!(feed.today.agents, 1);
+
+        let grown = format!(
+            "{first}{{\"type\":\"assistant\",\"message\":{{\"role\":\"assistant\",\"usage\":{{\"input_tokens\":500,\"output_tokens\":100}}}}}}\n"
+        );
+        write(&path, &grown);
+        let updated = cache.history_in(&roots, 10, today_start);
+        assert_eq!(updated.rows[0].tokens, 1850);
+        assert_eq!(updated.today.tokens, 1850);
     }
 }

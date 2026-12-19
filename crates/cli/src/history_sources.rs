@@ -15,6 +15,10 @@ const OMP_HEAD_BYTES: u64 = 16 * 1024;
 const OMP_HEAD_LINES: usize = 32;
 const CODEX_TAIL_BYTES: u64 = 64 * 1024;
 
+/// Claude transcripts larger than this are skipped instead of reading their
+/// whole body for usage.
+pub const CLAUDE_USAGE_FILE_CAP: u64 = 32 * 1024 * 1024;
+
 /// One omp session rollup row.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OmpSession {
@@ -324,6 +328,115 @@ pub fn codex_usage(rollout_path: &Path) -> Option<u64> {
     None
 }
 
+/// Incremental token accounting for one Claude Code transcript.
+///
+/// `offset` is where the unparsed tail begins and `partial` holds the bytes
+/// from `offset` to EOF. Complete newline-terminated lines are parsed once
+/// and folded into `committed`; a trailing partial line is re-parsed on every
+/// update (so a static final line still counts) but never committed until a
+/// newline arrives.
+#[derive(Debug, Clone, Default)]
+pub struct ClaudeUsageState {
+    offset: u64,
+    committed: u64,
+    partial: Vec<u8>,
+    mtime_nanos: u64,
+    size: u64,
+}
+
+impl ClaudeUsageState {
+    /// Tokens parsed so far, including any parseable trailing partial line.
+    pub fn tokens(&self) -> u64 {
+        self.committed
+            .saturating_add(claude_line_tokens(&String::from_utf8_lossy(&self.partial)))
+    }
+
+    /// Update from the file's current metadata, parsing only newly readable
+    /// bytes unless the file shrank or was rewritten in place.
+    pub fn update(&mut self, path: &Path, mtime_nanos: u64, size: u64) -> u64 {
+        if size > CLAUDE_USAGE_FILE_CAP {
+            *self = Self::default();
+            return 0;
+        }
+        let rewritten = size < self.size
+            || (size == self.size && mtime_nanos != self.mtime_nanos)
+            || size < self.offset;
+        if rewritten {
+            self.offset = 0;
+            self.committed = 0;
+            self.partial.clear();
+        }
+        let Ok(mut file) = std::fs::File::open(path) else {
+            return self.tokens();
+        };
+        if file.seek(SeekFrom::Start(self.offset)).is_err() {
+            return self.tokens();
+        }
+        let remaining = size.saturating_sub(self.offset);
+        let mut buf = Vec::new();
+        if (&mut file).take(remaining).read_to_end(&mut buf).is_err() {
+            return self.tokens();
+        }
+        self.partial = buf;
+        let mut consumed = 0usize;
+        let mut line_start = 0usize;
+        let mut added = 0u64;
+        for (index, byte) in self.partial.iter().enumerate() {
+            if *byte == b'\n' {
+                added = added.saturating_add(claude_line_tokens(&String::from_utf8_lossy(
+                    &self.partial[line_start..index],
+                )));
+                line_start = index + 1;
+                consumed = index + 1;
+            }
+        }
+        if consumed > 0 {
+            self.committed = self.committed.saturating_add(added);
+            self.offset = self.offset.saturating_add(consumed as u64);
+            self.partial.drain(..consumed);
+        }
+        self.mtime_nanos = mtime_nanos;
+        self.size = size;
+        self.tokens()
+    }
+}
+
+/// Tokens carried by one Claude Code JSONL line: an assistant message's
+/// per-request usage fields summed, or 0 for any other line.
+pub fn claude_line_tokens(line: &str) -> u64 {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return 0;
+    };
+    let kind = value.get("type").and_then(|v| v.as_str());
+    let role = value
+        .get("message")
+        .and_then(|message| message.get("role"))
+        .and_then(|role| role.as_str());
+    let assistant = kind == Some("assistant") || (kind.is_none() && role == Some("assistant"));
+    if !assistant {
+        return 0;
+    }
+    let Some(usage) = value
+        .get("message")
+        .and_then(|message| message.get("usage"))
+    else {
+        return 0;
+    };
+    [
+        "input_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+        "output_tokens",
+    ]
+    .iter()
+    .filter_map(|field| usage.get(*field).and_then(|value| value.as_u64()))
+    .fold(0u64, u64::saturating_add)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -528,6 +641,112 @@ mod tests {
         assert_eq!(
             goose_rows(&dir.path().join("absent.db"), 0),
             (Vec::new(), GooseToday::default())
+        );
+    }
+
+    fn assistant_line(input: u64, creation: u64, read: u64, output: u64) -> String {
+        format!(
+            "{{\"type\":\"assistant\",\"message\":{{\"role\":\"assistant\",\"usage\":{{\"input_tokens\":{input},\"cache_creation_input_tokens\":{creation},\"cache_read_input_tokens\":{read},\"output_tokens\":{output}}}}}}}\n"
+        )
+    }
+
+    #[test]
+    fn claude_state_sums_assistant_usage_and_ignores_other_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let content = format!(
+            "{}{}{}{}",
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n",
+            assistant_line(100, 10, 20, 5),
+            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\"}}\n",
+            assistant_line(50, 0, 0, 7),
+        );
+        write(&path, &content);
+        let size = content.len() as u64;
+        let mut state = ClaudeUsageState::default();
+        assert_eq!(state.update(&path, 1, size), 192);
+        assert_eq!(state.tokens(), 192);
+    }
+
+    #[test]
+    fn claude_state_parses_only_grown_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("grow.jsonl");
+        let first = assistant_line(100, 0, 0, 5);
+        write(&path, &first);
+        let mut state = ClaudeUsageState::default();
+        assert_eq!(state.update(&path, 1, first.len() as u64), 105);
+
+        let second = assistant_line(10, 0, 0, 1);
+        let content = format!("{first}{second}");
+        write(&path, &content);
+        assert_eq!(state.update(&path, 2, content.len() as u64), 116);
+    }
+
+    #[test]
+    fn claude_state_handles_partial_lines_without_double_counting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("partial.jsonl");
+        let first = assistant_line(100, 0, 0, 5);
+        write(&path, &first);
+        let mut state = ClaudeUsageState::default();
+        assert_eq!(state.update(&path, 1, first.len() as u64), 105);
+
+        let partial = "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"usage\":{\"input_tokens\":7,\"output_tokens\":3}}}";
+        let with_partial = format!("{first}{partial}");
+        write(&path, &with_partial);
+        assert_eq!(
+            state.update(&path, 2, with_partial.len() as u64),
+            115,
+            "the trailing partial line still counts once parseable"
+        );
+
+        let completed = format!("{with_partial}\n");
+        write(&path, &completed);
+        assert_eq!(
+            state.update(&path, 3, completed.len() as u64),
+            115,
+            "completing the line must not double-count it"
+        );
+
+        let extra = assistant_line(2, 0, 0, 1);
+        let with_extra = format!("{completed}{extra}");
+        write(&path, &with_extra);
+        assert_eq!(state.update(&path, 4, with_extra.len() as u64), 118);
+    }
+
+    #[test]
+    fn claude_state_resets_on_shrink_and_same_size_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rewrite.jsonl");
+        let first = assistant_line(100, 0, 0, 5);
+        write(&path, &first);
+        let mut state = ClaudeUsageState::default();
+        assert_eq!(state.update(&path, 1, first.len() as u64), 105);
+
+        // Shrink to a shorter file: reparse from zero.
+        let shorter = assistant_line(4, 0, 0, 0);
+        write(&path, &shorter);
+        assert_eq!(state.update(&path, 2, shorter.len() as u64), 4);
+
+        // Same byte size, changed mtime: also a rewrite.
+        let same_size = assistant_line(9, 0, 0, 0);
+        assert_eq!(same_size.len(), shorter.len());
+        write(&path, &same_size);
+        assert_eq!(state.update(&path, 3, same_size.len() as u64), 9);
+    }
+
+    #[test]
+    fn claude_state_skips_files_over_the_cap_and_missing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("big.jsonl");
+        let file = std::fs::File::create(&big).unwrap();
+        file.set_len(CLAUDE_USAGE_FILE_CAP + 1).unwrap();
+        let mut state = ClaudeUsageState::default();
+        assert_eq!(state.update(&big, 1, CLAUDE_USAGE_FILE_CAP + 1), 0);
+        assert_eq!(
+            ClaudeUsageState::default().update(&dir.path().join("missing.jsonl"), 1, 100),
+            0
         );
     }
 
