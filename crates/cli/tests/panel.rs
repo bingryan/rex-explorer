@@ -448,8 +448,8 @@ fn sessions_render_above_projects_with_the_current_one_marked() {
 SPACES                                                 2\n\
 \x20\x20· work\n\n\
 \x20\x20▾ projects-right-sidebar                             ←\n\
-\x20\x20\u{f120}  Claude Code ●\n\
-\x20\x20\u{f120}  Window 2551360b ○\n\n\
+\x20\x20├─ \u{f120}  Claude Code ●\n\
+\x20\x20╰─ \u{f120}  Window 2551360b ○\n\n\
 AGENTS                                                 2\n\
 WORKING\n\
 \x20\x20\x20\x20\u{f120}  Claude Code                             ● working\n\n\
@@ -1962,8 +1962,13 @@ fn workspace_sessions_show_active_markers_and_pane_counts_in_color() {
     );
     let plain = panel::render_panel_frame(&model, false, 56, &Default::default());
     assert!(
-        plain.text.contains("  \u{273b}  one ●"),
-        "Claude Code logo sits at the left and the active dot after the title: {:?}",
+        plain.text.contains("  ├─ \u{273b}  one ●"),
+        "Claude Code logo sits after the tee branch with the active dot after the title: {:?}",
+        plain.text
+    );
+    assert!(
+        plain.text.contains("  ╰─ \u{f120}  two ○"),
+        "last tab hangs off an elbow: {:?}",
         plain.text
     );
     let mut with_omp = clickable_model();

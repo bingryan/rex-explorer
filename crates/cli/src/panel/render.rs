@@ -962,18 +962,27 @@ pub(crate) fn render_spaces(
         if folded {
             continue;
         }
-        for tab in &session.tabs {
+        for (tab_index, tab) in session.tabs.iter().enumerate() {
             let (dot, code) = if tab.active {
                 ("●", "32")
             } else {
                 ("○", "2")
             };
+            // Same quiet tree branches as AGENTS: a tee for middle tabs, a
+            // curved elbow for the last one, hanging off the session's fold
+            // marker column.
+            let branch = if tab_index + 1 == session.tabs.len() {
+                "╰─"
+            } else {
+                "├─"
+            };
             let (logo, logo_width) = logo_prefix(color, &tab.logo, kitty_logos);
-            let prefix = format!("  {logo}");
-            let prefix_len = 2 + logo_width;
-            let marker_len = 2;
+            let prefix = format!("  {} {logo}", paint(color, "2", branch));
+            let prefix_len = 5 + logo_width;
+            // Reserve the trailing " ●" active-dot on the cut budget.
+            let dot_reserve = 2usize;
             let title_text = space_tab_title(tab);
-            let label = cut_to(title_text, width.saturating_sub(prefix_len + marker_len));
+            let label = cut_to(title_text, width.saturating_sub(prefix_len + dot_reserve));
             let mut nested = prefix;
             if tab.active {
                 nested.push_str(&paint(color, "1", &label));

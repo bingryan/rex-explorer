@@ -398,8 +398,8 @@ SPACES                                               2
   · switch-target
 
   ▾ projects-right-sidebar                             ←
-  <logo>  fix parser ●
-    Window 2551360b ○
+  ├─ <logo>  fix parser ●
+  ╰─ <logo>  Window 2551360b ○
 
 AGENTS                                               2
 NEEDS YOU
@@ -413,6 +413,7 @@ Reading the marks:
 |---|---|
 | `▾` / `▸` | the session's tabs are shown / folded away |
 | `·` | the session has no tabs, so there is nothing to fold |
+| `├─` / `╰─` | dim tree branches hanging tabs off their session, same quiet connectors as the AGENTS tree |
 | native logo / `✻` / `π` / `` | left program logo: Kitty-rendered native PNG for all supported agents, otherwise verified brand glyphs (Claude Code, omp, Pi, GitHub Copilot) or cyan terminal fallback |
 | `●` (green) / `○` (dim) | that tab is / is not the session's active window, shown after the title |
 | `▲ needs you` / `✖ failed` / `✔ done` / `● working` / `○ idle` | right-aligned Program Status badge; tabs sort by urgency within the session |

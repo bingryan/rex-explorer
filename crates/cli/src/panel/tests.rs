@@ -975,6 +975,64 @@ fn custom_window_label_wins_over_terminal_title_in_spaces() {
 }
 
 #[test]
+fn spaces_tabs_hang_off_the_session_with_tree_branches() {
+    let model = PanelModel {
+        sessions: Some(vec![PanelSession {
+            label: "alpha".to_string(),
+            session_id: "session:a".to_string(),
+            current: false,
+            tabs: vec![
+                PanelTab {
+                    label: "jx".to_string(),
+                    title: None,
+                    window_id: "window:01a2-712c71".to_string(),
+                    active: false,
+                    status: None,
+                    logo: WindowLogo::Terminal,
+                    first_seen: None,
+                    blocks: Vec::new(),
+                },
+                PanelTab {
+                    label: "Claude Code".to_string(),
+                    title: None,
+                    window_id: "window:01a2-87390c".to_string(),
+                    active: true,
+                    status: None,
+                    logo: WindowLogo::ClaudeCode,
+                    first_seen: None,
+                    blocks: Vec::new(),
+                },
+            ],
+        }]),
+        projects: Vec::new(),
+        selected_name: None,
+        selected: None,
+        view: PanelView::Terminal,
+        files: FileTree::default(),
+    };
+    let frame = render_panel_frame(&model, false, 56, &HashSet::new()).text;
+    let spaces = frame.split("AGENTS").next().expect("spaces section");
+    assert!(spaces.contains("├─"), "middle tab has a tee: {spaces}");
+    assert!(spaces.contains("╰─"), "last tab has an elbow: {spaces}");
+    // The branches hang off the session's fold-marker column.
+    let lines: Vec<&str> = spaces.lines().collect();
+    let session_row = lines
+        .iter()
+        .position(|line| line.contains("▾ alpha"))
+        .expect("session row");
+    assert!(
+        lines[session_row + 1].starts_with("  ├─"),
+        "tee directly under the session: {:?}",
+        &lines[session_row..session_row + 3]
+    );
+    assert!(
+        lines[session_row + 2].starts_with("  ╰─"),
+        "elbow under the tee: {:?}",
+        &lines[session_row..session_row + 3]
+    );
+}
+
+#[test]
 fn snapshot_keeps_raw_statuses_and_project_details() {
     let model = crate::panel::PanelModel {
         sessions: Some(vec![PanelSession {
