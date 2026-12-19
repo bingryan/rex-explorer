@@ -131,6 +131,12 @@ home-anchored redraw means a wrong width report can never stack frames.
   `REX_EXPLORER_SYNC_OUTPUT=0|1` overrides detection for other terminals or
   to turn it off; piped output never carries escape sequences. The panel
   still never enters alt-screen.
+- **Kitty image retransmission:** window logos and toolbar icons are uploaded
+  on the first frame, again whenever the pane’s `(rows, cols)` changes, and
+  every 6 painted frames as a catch-all (about 30 s when idle at the default
+  5 s refresh; the period scales with `--refresh` and is shorter when events
+  wake the panel). Retransmissions reuse the same image ids, so the
+  placeholder cells keep working.
 - Selected project: `--project <id-or-name>` wins; else the selection the
   `explorer_panel_select` action stored for this session; else the most
   recently opened project (recency); else the first listed.

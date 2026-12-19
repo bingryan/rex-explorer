@@ -207,7 +207,12 @@ pub(crate) fn run_panel_with_client(
             // missing tab per pass; a tab that appears with a panel already is
             // left alone.
             let share = 0.28f64;
-            let mut kitty_uploaded = false;
+            // Last pane geometry the images were uploaded for, and the number
+            // of painted frames since that upload. Initialized at the period so
+            // the first frame always uploads even if `terminal_size()` returns
+            // None.
+            let mut kitty_size: Option<(usize, usize)> = None;
+            let mut kitty_ticks_since_upload = crate::kitty::PERIOD_TICKS;
             // One leader per Rex session polls the live session list; the
             // other panels read its snapshot (written after every poll).
             let mut leader: Option<crate::lock::LockGuard> = None;
@@ -338,7 +343,8 @@ pub(crate) fn run_panel_with_client(
                         },
                     };
                 }
-                let pane_height = crate::viewer::terminal_size().map(|(rows, _)| rows);
+                let pane_size = crate::viewer::terminal_size();
+                let pane_height = pane_size.map(|(rows, _)| rows);
                 let mut frame = if help_open {
                     render_help_frame_with_logos(
                         colorize,
@@ -885,9 +891,15 @@ pub(crate) fn run_panel_with_client(
                 }
                 last_hits = frame.hits.clone();
                 crate::render::begin_synchronized(&mut out, synchronized)?;
-                if kitty_logos && !kitty_uploaded {
+                let size_changed = pane_size != kitty_size;
+                if kitty_logos
+                    && crate::kitty::should_reupload(size_changed, kitty_ticks_since_upload)
+                {
                     write!(out, "{}", crate::kitty::upload_commands())?;
-                    kitty_uploaded = true;
+                    kitty_size = pane_size;
+                    kitty_ticks_since_upload = 0;
+                } else if kitty_logos {
+                    kitty_ticks_since_upload = kitty_ticks_since_upload.saturating_add(1);
                 }
                 match paint_plan(prev_lines, 0, rule_width) {
                     PaintPlan::Fresh => {
