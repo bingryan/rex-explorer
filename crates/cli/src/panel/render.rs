@@ -1253,13 +1253,57 @@ impl<'a> AgentRenderer<'a> {
         self.hits.push(HitRow::whole_row(row_index, target));
         self.lines.push(row);
         if let Some(detail) = self.details[idx].as_deref() {
-            let indent_cols = crate::render::visible_len(&tree_plain) + 4;
+            // The sub-row sits between this row and whatever renders below
+            // it — this agent's children, or its next sibling — so it
+            // repeats the tree guides those rows draw at the same columns:
+            // the ancestor bars, this agent's own branch bar when a
+            // sibling follows, and the marker-column bar its children hang
+            // from. Without them the elbow on the row below floats
+            // detached from the tree.
+            let mut guide_plain = String::from("  ");
+            let mut guide_painted = String::from("  ");
+            for &last in ancestors_last {
+                let guide = if last { "  " } else { "│ " };
+                guide_plain.push_str(guide);
+                if last {
+                    guide_painted.push_str(guide);
+                } else {
+                    guide_painted.push_str(&paint(color, "2", guide));
+                }
+            }
+            match connector {
+                // Siblings below hang from this agent's branch: keep the
+                // bar so their elbows stay attached to it.
+                Some(false) => {
+                    guide_plain.push_str("│ ");
+                    guide_painted.push_str(&paint(color, "2", "│ "));
+                }
+                Some(true) => {
+                    guide_plain.push_str("  ");
+                    guide_painted.push_str("  ");
+                }
+                None => {}
+            }
+            // Children hang from the marker column; a next root hangs its
+            // branch there too, since a root's marker column is also the
+            // column the next root's elbow starts from.
+            let children_below = !kids.is_empty() && !folded;
+            let next_root_below = connector.is_none() && !is_last_sibling;
+            if children_below || next_root_below {
+                guide_plain.push_str("│ ");
+                guide_painted.push_str(&paint(color, "2", "│ "));
+            }
+            // Same text column as before the guides existed: the detail
+            // stays one tree level deeper than the agent's marker.
+            let indent_cols = marker_col + 4;
+            let pad = indent_cols.saturating_sub(crate::render::visible_len(&guide_plain));
             let available = width.saturating_sub(indent_cols);
             if available > 0 {
                 let text = cut_to(detail, available);
                 self.lines.push(format!(
-                    "{}{}",
-                    " ".repeat(indent_cols),
+                    "{}{}{}",
+                    guide_painted,
+                    " ".repeat(pad),
                     paint(color, "2", &text)
                 ));
             }
