@@ -211,6 +211,25 @@ enum Commands {
         #[arg(long)]
         diff: bool,
     },
+    /// Open a project file in the content-area viewer pane, reusing/reopening
+    /// the viewer for the action's session
+    OpenFile {
+        /// Project name or id
+        #[arg(long)]
+        project: String,
+        /// File path relative to the project root
+        #[arg(long)]
+        path: String,
+        /// Rex session whose window receives the viewer (the action's session)
+        #[arg(long, value_name = "SESSION")]
+        session: String,
+        /// The block the action ran in; anchors the viewer when needed
+        #[arg(long, value_name = "BLOCK")]
+        anchor: Option<String>,
+        /// Side of the window the panel occupies when no stored side exists
+        #[arg(long, value_enum, default_value = "right")]
+        side: rex_explorer_cli::panel::PanelSide,
+    },
     /// Check that the setup does what it says: Rex loaded the actions, the
     /// running panels match the configuration, the binary exists, the
     /// running panel panes' commands resolve, and the tab backfill's lock
@@ -622,6 +641,51 @@ fn main() -> Result<()> {
                     }
                     _ => println!("no selected project"),
                 },
+            }
+        }
+        Commands::OpenFile {
+            project,
+            path,
+            session,
+            anchor,
+            side,
+        } => {
+            let project = commands::resolve(&registry, &project)?;
+            if !project.root_path.is_dir() {
+                anyhow::bail!(
+                    "project path is not a directory: {}",
+                    project.root_path.display()
+                );
+            }
+            rex_explorer_cli::panel::resolve_project_file(&project.root_path, &path)?;
+            let dir = data_dir();
+            let side =
+                rex_explorer_cli::panel::read_panel_side(&dir, Some(&session)).unwrap_or(side);
+            let opened = rex_explorer_cli::panel::open_file_in_viewer(
+                &project.root_path,
+                &path,
+                &session,
+                anchor.as_deref(),
+                side,
+            )?;
+            let viewer_block_id = opened
+                .viewer_block_id
+                .ok_or_else(|| anyhow::anyhow!("the viewer pane did not open"))?;
+            match format {
+                Format::Json => {
+                    let value = serde_json::json!({
+                        "ok": true,
+                        "project_id": project.id.to_string(),
+                        "root_path": project.root_path.display().to_string(),
+                        "path": path,
+                        "viewer_block_id": viewer_block_id,
+                        "reused": opened.reused,
+                    });
+                    println!("{}", serde_json::to_string_pretty(&value)?);
+                }
+                Format::Table => {
+                    println!("opened {path} in viewer {viewer_block_id}");
+                }
             }
         }
         Commands::Discover => {

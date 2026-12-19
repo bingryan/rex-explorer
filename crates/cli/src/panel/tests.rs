@@ -1922,6 +1922,85 @@ fn project_file_listing_stops_at_a_directory_symlink_cycle() {
 }
 
 #[test]
+fn block_entries_find_placed_blocks_in_their_window() {
+    let json = r#"{"blocks":[
+        {"block_id":"b-panel","window_id":"w1","label":"rex-explorer panel","placement":"placed"},
+        {"block_id":"b-viewer","window_id":"w1","label":"rex-explorer viewer","placement":"placed"},
+        {"block_id":"b-detached","window_id":"w2","label":"rex-explorer viewer","placement":"detached"},
+        {"block_id":"b-default","window_id":"w1","label":"shell"}
+    ]}"#;
+    let entries = parse_block_entries(json).unwrap();
+    assert_eq!(
+        find_block_window(&entries, "b-panel").as_deref(),
+        Some("w1")
+    );
+    assert_eq!(
+        find_block_window(&entries, "b-default").as_deref(),
+        Some("w1"),
+        "a missing placement defaults to placed"
+    );
+    assert_eq!(find_block_window(&entries, "b-detached"), None);
+    assert_eq!(find_block_window(&entries, "missing"), None);
+    assert_eq!(
+        find_placed_label_in_window(&entries, "w1", crate::viewer::VIEWER_LABEL).as_deref(),
+        Some("b-viewer")
+    );
+    assert_eq!(
+        find_placed_label_in_window(&entries, "w2", crate::viewer::VIEWER_LABEL),
+        None,
+        "a detached viewer is not reused"
+    );
+    assert_eq!(
+        find_placed_label_in_window(&entries, "w3", crate::viewer::VIEWER_LABEL),
+        None
+    );
+    assert!(parse_block_entries("not json").is_none());
+}
+
+#[test]
+fn window_parsers_return_window_focus_and_blocks() {
+    let json = r#"{
+        "active_window_id": "w2",
+        "windows": [
+            {"window_id":"w1","focused_block_id":"b1","layers":[
+                {"blocks":[{"block_id":"b1"},{"block_id":"b2"}]}
+            ]},
+            {"window_id":"w2","focused_block_id":"b3","layers":[
+                {"blocks":[{"block_id":"b3"}]}
+            ]}
+        ]
+    }"#;
+    assert_eq!(
+        parse_window_for_block(json, "b2"),
+        Some((
+            "w1".to_string(),
+            Some("b1".to_string()),
+            vec!["b1".to_string()]
+        )),
+        "the window containing the block, its focus, and its siblings"
+    );
+    assert_eq!(
+        parse_active_window(json),
+        Some((
+            "w2".to_string(),
+            Some("b3".to_string()),
+            vec!["b3".to_string()]
+        )),
+        "the active window's own blocks"
+    );
+    let fallback = r#"{"windows":[{"window_id":"w1","layers":[
+        {"blocks":[{"block_id":"b1"}]}
+    ]}]}"#;
+    assert_eq!(
+        parse_active_window(fallback),
+        Some(("w1".to_string(), None, vec!["b1".to_string()])),
+        "a missing active id uses the first window"
+    );
+    assert!(parse_window_for_block(json, "missing").is_none());
+    assert!(parse_active_window("not json").is_none());
+}
+
+#[test]
 fn resolve_project_file_accepts_relative_files_and_rejects_escapes() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

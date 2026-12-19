@@ -771,6 +771,152 @@ function M.status_project(ctx, args, opts)
   }
 end
 
+--- `explorer_file_open`: quick-open a project file in the content-area
+--- viewer. Uses the session's stored panel selection (or args.project_id),
+--- otherwise opens the project picker; lists the project's relative paths
+--- with `rex-explorer files`, narrows via input above the picker's 2,000-item
+--- cap, then asks `rex-explorer open-file` to reuse or create the viewer.
+--- Returns { ok, project_id, name, path, session_id, viewer_block_id, reused }
+--- or nil when cancelled. Never raises.
+function M.open_file(ctx, args, opts)
+  ctx, args, opts = ctx or {}, args or {}, opts or {}
+  if not ui_available() then
+    return { ok = false, error = "Rex's picker is not available; rex-explorer Lua adapter is degraded" }
+  end
+  if type(ctx.session_id) ~= "string" or ctx.session_id == "" then
+    return cli.fail("explorer_file_open needs a Rex session; run it from a Rex window")
+  end
+
+  local function fetch_listing(argv)
+    local out, err = cli.run(argv, run_opts(opts))
+    if out == nil then return nil, cli.fail(err) end
+    if type(out) ~= "table" or type(out.files) ~= "table" then
+      return nil, cli.fail({
+        kind = "decode",
+        detail = "the rex-explorer CLI did not return a file listing",
+      })
+    end
+    return out, nil
+  end
+
+  local listing, failure
+  local project_id, project_name
+  if args.project_id ~= nil and args.project_id ~= "" then
+    listing, failure = fetch_listing(
+      { "files", "--project", tostring(args.project_id), "--format", "json" })
+    if listing == nil then return failure end
+    if listing.project_id == nil then
+      return cli.fail("no project has the id or name " .. tostring(args.project_id))
+    end
+    project_id, project_name = listing.project_id, listing.project_name
+  else
+    listing, failure = fetch_listing(
+      { "files", "--session", tostring(ctx.session_id), "--format", "json" })
+    if listing == nil then return failure end
+    if listing.project_id == nil then
+      local row, _, pick_failure = target_project(ctx, {}, opts)
+      if row == nil then return pick_failure end
+      project_id, project_name = row.id, row.name
+      listing, failure = fetch_listing(
+        { "files", "--project", tostring(project_id), "--format", "json" })
+      if listing == nil then return failure end
+      if listing.project_id == nil then
+        return cli.fail("no project has the id or name " .. tostring(project_id))
+      end
+      project_id, project_name = listing.project_id, listing.project_name
+    else
+      project_id, project_name = listing.project_id, listing.project_name
+    end
+  end
+
+  local query = nil
+  while listing.truncated == true do
+    if not input_available() then
+      return cli.fail("Rex's input is not available; rex-explorer Lua adapter is degraded")
+    end
+    local typed, why = rex.ui.input({
+      title = tostring(project_name) .. ": narrow files",
+      placeholder = "Type part of a path",
+      value = query or "",
+      confirm = "Filter",
+    })
+    if typed == nil then
+      if why == "cancelled" then return nil end
+      return cli.fail("can't ask for a file filter: " .. tostring(why))
+    end
+    query = tostring(typed):match("^%s*(.-)%s*$")
+    if query == "" then
+      return cli.fail("more than 2000 files match; type part of a path to narrow the list")
+    end
+    listing, failure = fetch_listing({
+      "files", "--project", tostring(project_id),
+      "--query", query, "--format", "json",
+    })
+    if listing == nil then return failure end
+  end
+
+  local files = listing.files
+  if #files == 0 then
+    if query ~= nil then
+      return cli.fail('no files match "' .. query .. '"')
+    end
+    return cli.fail("no files found in " .. tostring(project_name))
+  end
+
+  local items = {}
+  for i, rel in ipairs(files) do
+    items[i] = { id = rel, title = rel, icon = "document" }
+  end
+  local answer, why = rex.ui.pick({
+    title = tostring(project_name) .. ": files",
+    placeholder = "Filter files",
+    items = items,
+  })
+  if answer == nil then
+    if why == "cancelled" then return nil end
+    return cli.fail("can't ask for a file: " .. tostring(why))
+  end
+  local rel = first_id(answer)
+  local known = false
+  for _, candidate in ipairs(files) do
+    if candidate == rel then known = true; break end
+  end
+  if not known then
+    return cli.fail("no file has the path " .. tostring(rel))
+  end
+
+  local argv = {
+    "open-file",
+    "--project", tostring(project_id),
+    "--path", rel,
+    "--session", tostring(ctx.session_id),
+    "--side", panel.side(opts),
+    "--format", "json",
+  }
+  if type(ctx.block_id) == "string" and ctx.block_id ~= "" then
+    argv[#argv + 1] = "--anchor"
+    argv[#argv + 1] = ctx.block_id
+  end
+  local opened, open_err = cli.run(argv, run_opts(opts))
+  if opened == nil then return cli.fail(open_err) end
+  if type(opened) ~= "table" or opened.ok ~= true
+    or type(opened.viewer_block_id) ~= "string" or opened.viewer_block_id == "" then
+    return cli.fail({
+      kind = "decode",
+      detail = "the rex-explorer CLI did not return a viewer block",
+    })
+  end
+  return {
+    ok = true,
+    project_id = opened.project_id or project_id,
+    name = project_name,
+    path = rel,
+    session_id = ctx.session_id,
+    viewer_block_id = opened.viewer_block_id,
+    reused = opened.reused == true,
+  }
+end
+
 --- `explorer_layout` (spec §4.1/§4.4): pick a project, find or make its
 --- session, and open the configured layout (shell left, status right) in a
 --- new window of it -- existing windows are left exactly as they are.
@@ -1423,9 +1569,20 @@ function M.setup(opts)
       return M.status_project(ctx, args, opts)
     end,
   })
-  rex.action({
-    name = "explorer_layout",
-    title = "Projects: Apply Layout…",
+   rex.action({
+     name = "explorer_file_open",
+     title = "Projects: Open File…",
+     description = "Pick a project and a file, then open it in the content-area viewer",
+     keywords = "project file open quick fuzzy rex-explorer",
+     category = opts.category,
+     args = { project_id = "string?" },
+     run = function(ctx, args)
+       return M.open_file(ctx, args, opts)
+     end,
+   })
+   rex.action({
+     name = "explorer_layout",
+     title = "Projects: Apply Layout…",
     description = "Pick a project and open its configured layout (shell + status) in a new window",
     keywords = "project layout pane split rex-explorer",
     category = opts.category,
