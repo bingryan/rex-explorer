@@ -136,4 +136,7 @@ case ":$PATH:" in
   *) log "note: $BIN_DIR is not in your PATH; add it with: export PATH=\"$BIN_DIR:\$PATH\"" ;;
 esac
 
-log "next steps: run 'rex-explorer doctor' to check your setup"
+log "next steps:"
+log "  1. run 'rex-explorer setup' to wire the Lua adapter into ~/.config/rex/init.lua"
+log "  2. reload Rex with 'rex config reload'"
+log "  3. verify with 'rex-explorer doctor'"
