@@ -1,9 +1,11 @@
 //! Kitty graphics support for the right-sidebar window logos.
 //!
 //! Rex's terminal speaks the Kitty graphics protocol, including Unicode
-//! placeholders. The panel draws the native logo PNGs by uploading them once
-//! as virtual 2x1 placements and emitting two `U+10EEEE` placeholder cells
-//! per window row. Placeholders are ordinary text, so they scroll and clip
+//! placeholders. The panel draws the native logo PNGs by uploading them as
+//! virtual 2x1 placements and emitting two `U+10EEEE` placeholder cells per
+//! window row. The same image ids are retransmitted when the pane geometry
+//! changes or periodically, because terminals drop image state on pane
+//! lifecycle events. Placeholders are ordinary text, so they scroll and clip
 //! with the panel frame. Terminals without this support keep the old glyph
 //! fallback.
 
@@ -14,6 +16,19 @@ use crate::icons::WindowLogo;
 
 /// Kitty's placeholder code point for virtual image placements.
 pub const PLACEHOLDER: char = '\u{10EEEE}';
+
+/// Frames between unconditional retransmissions. One tick is one painted
+/// frame, so the wall-clock period scales with `--refresh` (6 ticks is
+/// about 30 s when idle at the default 5 s refresh).
+pub const PERIOD_TICKS: u32 = 6;
+
+/// Whether the image payloads must be retransmitted before this frame:
+/// immediately when the pane geometry changed, or after `PERIOD_TICKS`
+/// frames since the last upload as a catch-all for losses the panel cannot
+/// observe (pane re-attach, terminal screen reset).
+pub fn should_reupload(size_changed: bool, ticks_since_upload: u32) -> bool {
+    size_changed || ticks_since_upload >= PERIOD_TICKS
+}
 
 /// Row/column combining diacritics for the first two cells of the 2x1 logo
 /// placement: (row 0, col 0) and (row 0, col 1).
@@ -132,8 +147,9 @@ fn upload_image(out: &mut String, id: u32, png: &[u8]) {
 
 /// Transmit every bundled logo PNG as a virtual 2x1 placement. The output
 /// uses quiet mode (`q=2`) so terminals do not reply into the panel's input.
-/// Each image is transmitted once per panel process; placeholders then refer
-/// to the image id in their foreground color.
+/// Callers retransmit the same image ids on the first frame, on geometry
+/// changes, and every `PERIOD_TICKS` frames; placeholders then refer to the
+/// image id in their foreground color.
 pub fn upload_commands() -> String {
     let mut out = String::new();
     for logo in WindowLogo::ALL {
@@ -212,6 +228,17 @@ mod tests {
         assert!(supported_from(Some("on"), Some("Apple_Terminal"), None));
         assert!(!supported_from(Some("off"), Some("rex"), Some("xterm-rex")));
         assert!(!supported_from(Some(""), None, None));
+    }
+
+    #[test]
+    fn reupload_policy_respects_resize_and_period() {
+        assert!(should_reupload(true, 0));
+        assert!(should_reupload(true, PERIOD_TICKS - 1));
+        assert!(!should_reupload(false, 0));
+        assert!(!should_reupload(false, PERIOD_TICKS - 1));
+        assert!(should_reupload(false, PERIOD_TICKS));
+        assert!(should_reupload(false, PERIOD_TICKS + 1));
+        assert!(should_reupload(false, u32::MAX));
     }
 
     #[test]
