@@ -414,6 +414,8 @@ impl HistoryCache {
             let entry = agent_tokens.entry("opencode".to_string()).or_default();
             *entry = entry.saturating_add(opencode_today.tokens);
             if opencode_today.cost > 0.0 {
+                *agent_native_cost.entry("opencode".to_string()).or_default() +=
+                    opencode_today.cost;
                 cost_total += opencode_today.cost;
                 cost_seen = true;
             }
