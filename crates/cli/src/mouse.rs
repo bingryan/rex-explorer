@@ -76,10 +76,6 @@ pub enum PanelInput {
     /// A Rex event said the panel's data changed; redraw without waiting
     /// for the next timed tick. Carries no action of its own.
     Wake,
-    /// A Rex event arrived. The leader will poll and publish a snapshot; a
-    /// follower polls live once instead of repainting from the leader's old
-    /// snapshot.
-    EventWake,
 }
 
 /// The SGR mouse press a parser recognized. `M` is a press, `m` a release;

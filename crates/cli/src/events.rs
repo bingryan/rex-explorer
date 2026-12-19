@@ -1,14 +1,18 @@
 //! Optional event-driven wakeups for the right-sidebar panel.
 //!
-//! The panel still ticks on its `--refresh` interval as a fallback, but a
-//! live panel also follows the server's Rex event stream (`events --all`),
-//! because the panel lists every live session. A title change, Program
-//! Status update, process change or layout change arrives as a line of
-//! JSON; the watcher turns it into one wake-up on the panel's existing input
-//! channel, so the frame refreshes in the debounce window instead of waiting
-//! out the tick. Output/streaming and client join/leave events are filtered
-//! out: the panel's own `rex` CLI polls produce client noise, and repainting
-//! for either would defeat the purpose (or feed back into a loop).
+//! Only the per-session leader panel runs the event watcher. Followers read
+//! the leader's session snapshot and wake when its generation changes (polled
+//! every 250ms), so N panels in one Rex session share one watcher and one
+//! Rex poller. When the leader exits, a follower takes over the lock and
+//! starts its own watcher; the old watcher's `Drop` kills its child.
+//!
+//! The stream is `rex events --all --json`: the panel lists every live
+//! session, and `rex events --help` says `--session` follows only that one
+//! session (including its blocks), while `--all` follows every server event.
+//! A session-scoped watcher would miss title/status/layout changes in other
+//! sessions. Client join/leave noise from `--all` is filtered out by
+//! `is_relevant_event`; pure output/streaming events are ignored so redraws
+//! neither churn nor feed back into a loop.
 //!
 //! This borrows Neovim's shape — an event source feeding one coalesced
 //! redraw, with the timed fallback still alive if the source is unavailable.
@@ -35,10 +39,10 @@ pub struct RexEvents {
 }
 
 impl RexEvents {
-    /// Start following the server's event stream and send
-    /// [`PanelInput::Wake`] to `sink` for each relevant event. Returns
-    /// `None` when Rex cannot be spawned, in which case the panel simply
-    /// keeps its timed refresh.
+    /// Start following the server's event stream for the per-session leader
+    /// and send [`PanelInput::Wake`] to `sink` for each relevant event.
+    /// Returns `None` when Rex cannot be spawned, in which case the panel
+    /// simply keeps its timed refresh.
     pub fn spawn(rex: &str, sink: mpsc::Sender<PanelInput>) -> Option<Self> {
         // The panel lists every live session, so follow the whole server.
         // Client join/leave noise from our own `rex` CLI calls is filtered
@@ -71,7 +75,7 @@ impl RexEvents {
                     continue;
                 }
                 last_wake = Some(now);
-                if sink.send(PanelInput::EventWake).is_err() {
+                if sink.send(PanelInput::Wake).is_err() {
                     break;
                 }
             }
@@ -90,6 +94,46 @@ impl Drop for RexEvents {
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+}
+
+/// Owns the per-session watcher process. The leader starts it once; losing
+/// leadership drops it (and its child), and a later takeover starts a fresh
+/// one. A failed spawn is not retried every frame for the same leader term.
+pub(crate) struct EventWatch<W> {
+    running: Option<W>,
+    attempted: bool,
+}
+
+impl<W> EventWatch<W> {
+    pub(crate) fn new() -> Self {
+        Self {
+            running: None,
+            attempted: false,
+        }
+    }
+
+    pub(crate) fn sync(&mut self, should_run: bool, spawn: impl FnOnce() -> Option<W>) {
+        if !should_run {
+            self.running = None;
+            self.attempted = false;
+            return;
+        }
+        if !self.attempted {
+            self.attempted = true;
+            self.running = spawn();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_running(&self) -> bool {
+        self.running.is_some()
+    }
+}
+
+impl<W> Default for EventWatch<W> {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -202,5 +246,62 @@ mod tests {
     fn a_missing_rex_binary_degrades_to_no_watcher() {
         let (tx, _rx) = mpsc::channel();
         assert!(RexEvents::spawn("/definitely/not/a/rex", tx).is_none());
+    }
+
+    #[test]
+    fn event_watch_starts_only_for_leader_and_restarts_after_takeover() {
+        let mut watch: EventWatch<u32> = EventWatch::new();
+        let mut spawns = 0;
+        watch.sync(false, || {
+            spawns += 1;
+            Some(1)
+        });
+        assert_eq!(spawns, 0);
+        assert!(!watch.is_running());
+
+        watch.sync(true, || {
+            spawns += 1;
+            Some(1)
+        });
+        assert_eq!(spawns, 1);
+        assert!(watch.is_running());
+        watch.sync(true, || {
+            spawns += 1;
+            Some(2)
+        });
+        assert_eq!(spawns, 1, "the same leader term keeps one watcher");
+
+        watch.sync(false, || {
+            spawns += 1;
+            Some(3)
+        });
+        assert!(!watch.is_running());
+        assert_eq!(spawns, 1, "losing leadership only drops the watcher");
+        watch.sync(true, || {
+            spawns += 1;
+            Some(4)
+        });
+        assert_eq!(spawns, 2, "a takeover starts a fresh watcher");
+        assert!(watch.is_running());
+
+        let mut failed: EventWatch<u32> = EventWatch::new();
+        let mut attempts = 0;
+        failed.sync(true, || {
+            attempts += 1;
+            None
+        });
+        assert_eq!(attempts, 1);
+        assert!(!failed.is_running());
+        failed.sync(true, || {
+            attempts += 1;
+            Some(1)
+        });
+        assert_eq!(attempts, 1, "a failed spawn is not retried every frame");
+        failed.sync(false, || unreachable!());
+        failed.sync(true, || {
+            attempts += 1;
+            Some(1)
+        });
+        assert_eq!(attempts, 2);
     }
 }

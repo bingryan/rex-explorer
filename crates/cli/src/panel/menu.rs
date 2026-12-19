@@ -296,7 +296,7 @@ pub(crate) fn handle_project_menu_input(
             *mouse_at = Some(click);
         }
         crate::mouse::PanelInput::Scroll(_) => {}
-        crate::mouse::PanelInput::Wake | crate::mouse::PanelInput::EventWake => {
+        crate::mouse::PanelInput::Wake => {
             *needs_redraw = true;
         }
         crate::mouse::PanelInput::Key(key) => match &mut current.mode {

@@ -136,15 +136,6 @@ pub(crate) fn run_panel_with_client(
             if mouse.is_some() {
                 crate::mouse::spawn_input_reader(stop.clone(), input_tx.clone());
             }
-            // A live panel follows its session's Rex events and wakes on a
-            // relevant change (title/status/tabs/layout), with the timed tick
-            // still the fallback. Piped runs and panels without a session id
-            // have nothing to follow.
-            let _event_watch = if io::stdout().is_terminal() {
-                crate::events::RexEvents::spawn(&resolve_rex_bin(), input_tx.clone())
-            } else {
-                None
-            };
             // Transcript history is scanned off the render loop. The worker
             // reuses its per-file cache and wakes the panel when fresh rows
             // are ready, so a cold or large transcript directory never blocks
@@ -225,7 +216,8 @@ pub(crate) fn run_panel_with_client(
             // One leader per Rex session polls the live session list; the
             // other panels read its snapshot (written after every poll).
             let mut session_refresh = SessionRefresh::new();
-            let mut force_live = false;
+            let mut event_watch: crate::events::EventWatch<crate::events::RexEvents> =
+                crate::events::EventWatch::new();
             // Keyboard selection (a target from the last frame) and the last
             // pointer position, used for the hand pointer and arrow keys.
             let mut selected: Option<PanelTarget> = None;
@@ -308,10 +300,15 @@ pub(crate) fn run_panel_with_client(
                 let rule_width = panel_rule_width().unwrap_or(DIVIDER_WIDTH);
                 let project_ref = effective(&explicit_ref);
                 let sessions = if io::stdout().is_terminal() {
-                    session_refresh.sessions(session_id, data_dir, std::mem::take(&mut force_live))
+                    session_refresh.sessions(session_id, data_dir)
                 } else {
                     list_sessions(session_id)
                 };
+                if io::stdout().is_terminal() {
+                    event_watch.sync(session_refresh.is_leader(), || {
+                        crate::events::RexEvents::spawn(&resolve_rex_bin(), input_tx.clone())
+                    });
+                }
                 let mut model =
                     build_panel_model(registry, project_ref.as_deref(), sessions, &sections)?;
                 // The root this frame's tree is built from; a file click
@@ -557,10 +554,6 @@ pub(crate) fn run_panel_with_client(
                         }
                         crate::mouse::PanelInput::Wake => {
                             actions.push(crate::mouse::PanelInput::Wake);
-                            needs_redraw = true;
-                        }
-                        crate::mouse::PanelInput::EventWake => {
-                            force_live = true;
                             needs_redraw = true;
                         }
                         other => {
