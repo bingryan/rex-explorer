@@ -2,7 +2,7 @@
 
 A workspace explorer and project manager for [Rex Terminal](https://www.superlogical.com/rex/), written in Rust.
 It tracks projects in SQLite, exposes a scriptable JSON CLI, and renders a sidebar panel inside Rex
-that shows live sessions, agents, recent Claude Code / Codex history, projects, and files.
+that shows live sessions, agents, recent Claude Code / Codex / omp / Goose history, projects, and files.
 
 Rex remains the primary UI: `rex-explorer` registers command-palette actions and uses Rex's picker,
 input prompts, panes, and layouts. There is no standalone TUI. The sidebar is a normal terminal pane
@@ -142,8 +142,9 @@ everything else is configured through the CLI and Rex pickers at runtime.
     precedence.
   - **AGENTS** — agent blocks grouped by urgency (`needs you`, `failed`, `done`, `working`, `idle`)
     with logos, ages, and inferred or explicit parent-child trees.
-  - **HISTORY** — recent local Claude Code and Codex transcripts; clicking resumes and switches to a
-    new Rex window.
+  - **HISTORY** — recent local Claude Code, Codex, omp, and Goose transcripts with per-session usage
+    (tokens and recorded cost when available) and a dim `today` summary line; clicking resumes and
+    switches to a new Rex window.
   - **PROJECTS** — registered projects and repositories with branch and modified-file counts; rows
     open or switch to the corresponding session/tab, and right-click opens a menu for open, files
     view, favorites, rename, and remove registration.
@@ -159,14 +160,29 @@ everything else is configured through the CLI and Rex pickers at runtime.
   shortcuts, and a live `Sidebar: Actions…` picker.
 - **Project registry**: discovery, search, favorites, availability, repositories, rename, and
   open-session bookkeeping. Git is optional.
-- **History**: read-only scanning of local Claude Code and Codex transcript files, run in the
-  background with an mtime-keyed per-file cache.
+- **History**: read-only scanning of local Claude Code, Codex, omp, and Goose transcripts, run in
+  the background with an mtime/size-keyed per-file cache and incremental Claude usage accounting.
 - **Plugin runtime**: process-isolated JSON-RPC 2.0 plugins with manifest validation, capability
   checks, crash isolation, and declarative facts/sections/actions.
 - **Bundled official plugins** (source in this repo, installed separately with `plugin install`):
   Git and project Tasks (`<project>/rex-explorer.toml`).
 - **Rex Lua adapter**: palette actions for projects, sessions, layouts, and the sidebar, plus one
   `explorer_plugin_<id>` action per plugin action.
+
+### History usage data
+
+Per-session usage comes only from what each agent records locally; tokens are never estimated and
+there are no price tables. The `today` line sums every session from the local day across these
+sources (not just the five displayed rows):
+
+- **omp** — tokens and recorded cost from `~/.omp/stats.db` (`session_rollup`).
+- **goose** — tokens from `~/.local/share/goose/sessions/sessions.db` when recorded (sessions with
+  no stored token count show no suffix).
+- **codex** — cumulative tokens from the last `token_count` event in the rollout transcript.
+- **claude** — summed per-assistant-message usage from `~/.claude/projects` transcripts, parsed
+  incrementally as files grow.
+- **grok, droid, gemini, qwen, aider, gh-copilot** — store no local usage data, so they are not
+  shown.
 
 ## Rex Terminal setup
 
