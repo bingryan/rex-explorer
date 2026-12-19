@@ -162,8 +162,8 @@ everything else is configured through the CLI and Rex pickers at runtime.
 - **Project registry**: discovery, search, favorites, availability, repositories, rename, and
   open-session bookkeeping. Git is optional.
 - **History**: read-only scanning of local Claude Code, Codex, omp, Goose, grok, droid, opencode, and
-  cline sessions, run in the background with mtime/size-keyed per-file and per-database caches and
-  incremental Claude usage accounting.
+  cline sessions, run in the background with mtime/size-keyed per-file and per-database caches,
+  incremental Claude usage accounting, and incremental magpie gateway usage when installed.
 - **Plugin runtime**: process-isolated JSON-RPC 2.0 plugins with manifest validation, capability
   checks, crash isolation, and declarative facts/sections/actions.
 - **Bundled official plugins** (source in this repo, installed separately with `plugin install`):
@@ -173,9 +173,9 @@ everything else is configured through the CLI and Rex pickers at runtime.
 
 ### History usage data
 
-Per-session usage comes only from what each agent records locally; tokens are never estimated and
-there are no price tables. The `today` line sums every session from the local day across these
-sources (not just the five displayed rows):
+Per-session usage comes from what each agent (or the magpie gateway) records locally; tokens are
+never estimated and there are no price tables. The `today` line sums every session from the local
+day across these sources (not just the five displayed rows):
 
 - **omp** — tokens and recorded cost from `~/.omp/stats.db` (`session_rollup`).
 - **goose** — tokens from `~/.local/share/goose/sessions/sessions.db` when recorded (sessions with
@@ -185,6 +185,12 @@ sources (not just the five displayed rows):
   incrementally as files grow.
 - **opencode** — tokens and recorded cost from `~/.local/share/opencode/opencode.db` (`session_v2`)
   when present.
+- **magpie** — when installed (`~/.config/magpie/usage.jsonl` exists), per-request gateway records
+  joined by native session id: a served model chip (`· <model>`), real gateway credits as the row
+  cost when > 0 (else native cost), token fallback for sources with none, and today's gateway
+  credit total when > 0 (replaces the native-only today cost). Missing file or unmatched ids leave
+  rows unchanged. Magpie's `credits-daily.json` and `quotas.json` are not read; quota display is
+  not implemented.
 - **grok, droid, cline** — listed as rows only; their local stores have no token fields.
 - **gemini, qwen, aider, gh-copilot** — store nothing usable locally, so they are not listed.
 
