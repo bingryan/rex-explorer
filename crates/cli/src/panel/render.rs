@@ -182,6 +182,34 @@ pub(crate) fn section_header(color: bool, text: &str) -> String {
     paint(color, "2", text)
 }
 
+/// Human token count for HISTORY usage: raw below 1000, then `NN.Nk` / `NN.NM`
+/// with a trailing `.0` stripped.
+pub(crate) fn format_tokens(tokens: u64) -> String {
+    if tokens < 1000 {
+        return tokens.to_string();
+    }
+    if tokens < 999_950 {
+        let text = format!("{:.1}", tokens as f64 / 1000.0);
+        let trimmed = text.strip_suffix(".0").unwrap_or(text.as_str());
+        return format!("{trimmed}k");
+    }
+    let text = format!("{:.1}", tokens as f64 / 1_000_000.0);
+    let trimmed = text.strip_suffix(".0").unwrap_or(text.as_str());
+    format!("{trimmed}M")
+}
+
+/// Dollar amount for HISTORY usage: two decimals, `$0` for sub-cent positive
+/// amounts, `$0.00` for zero/non-finite/negative.
+pub(crate) fn format_cost(cost: f64) -> String {
+    if !cost.is_finite() || cost <= 0.0 {
+        return "$0.00".to_string();
+    }
+    if cost < 0.01 {
+        return "$0".to_string();
+    }
+    format!("${cost:.2}")
+}
+
 /// Compose a row whose left part is `left` and whose `meta` ends flush at
 /// column `width`. When the two would collide the meta is dropped rather
 /// than left to wrap: a wrapped line breaks the click mapping (see
@@ -548,7 +576,7 @@ pub fn render_panel_frame_with(
         project_open,
         scroll,
         false,
-        &[],
+        &crate::history::HistoryFeed::default(),
     )
 }
 
@@ -564,7 +592,7 @@ pub fn render_panel_frame_with_logos(
     project_open: &HashMap<String, bool>,
     scroll: usize,
     kitty_logos: bool,
-    history: &[crate::history::HistorySession],
+    history: &crate::history::HistoryFeed,
 ) -> PanelFrame {
     render_panel_frame_with_logos_and_status(
         model,
@@ -592,7 +620,7 @@ pub(crate) fn render_panel_frame_with_logos_and_status(
     project_open: &HashMap<String, bool>,
     scroll: usize,
     kitty_logos: bool,
-    history: &[crate::history::HistorySession],
+    history: &crate::history::HistoryFeed,
     status: Option<&str>,
 ) -> PanelFrame {
     let rule_width = rule_width.max(1);
@@ -1322,7 +1350,7 @@ pub(crate) fn workspace_content(
     collapsed: &HashSet<String>,
     project_open: &HashMap<String, bool>,
     kitty_logos: bool,
-    history: &[crate::history::HistorySession],
+    history: &crate::history::HistoryFeed,
 ) -> (Vec<String>, Vec<HitRow>) {
     let width = width.max(1);
     let mut lines: Vec<String> = Vec::new();
@@ -1349,25 +1377,30 @@ pub(crate) fn workspace_content(
         );
     }
 
-    if !history.is_empty() {
+    if !history.rows.is_empty() {
         lines.push(with_meta(
             color,
             section_header(color, "HISTORY"),
-            &history.len().to_string(),
+            &history.rows.len().to_string(),
             width,
         ));
         let now = crate::history::now_secs();
-        let preview = history_preview(history, 5);
+        let preview = history_preview(&history.rows, 5);
         for session in preview {
             let logo = crate::history::history_logo(session);
             let agent = logo.label().unwrap_or("Agent");
             let (logo, _logo_width) = logo_prefix(color, &logo, kitty_logos);
             let prefix = format!("  {logo}");
-            let meta = format!(
+            let mut meta = format!(
                 "{} {}",
                 agent,
                 crate::history::last_active_age(session, now)
             );
+            if let Some(cost) = session.cost {
+                meta.push_str(&format!(" · {}", format_cost(cost)));
+            } else if session.tokens > 0 {
+                meta.push_str(&format!(" · {} tok", format_tokens(session.tokens)));
+            }
             let meta_len = crate::render::visible_len(&meta);
             let reserve = if 5 + 2 + meta_len <= width.saturating_sub(1) {
                 meta_len + 2
@@ -1392,12 +1425,24 @@ pub(crate) fn workspace_content(
                 },
             ));
         }
-        if history.len() > 5 {
+        if history.rows.len() > 5 {
             lines.push(paint(
                 color,
                 "2",
-                &cut_to(&format!("  +{} more", history.len() - 5), width),
+                &cut_to(&format!("  +{} more", history.rows.len() - 5), width),
             ));
+        }
+        if history.today.sessions > 0 {
+            let agents = history.today.agents;
+            let agent_label = if agents == 1 { "agent" } else { "agents" };
+            let mut text = format!(
+                "  today · {agents} {agent_label} · {} tok",
+                format_tokens(history.today.tokens)
+            );
+            if let Some(cost) = history.today.cost {
+                text.push_str(&format!(" · {}", format_cost(cost)));
+            }
+            lines.push(paint(color, "2", &cut_to(&text, width)));
         }
         lines.push(String::new());
     }

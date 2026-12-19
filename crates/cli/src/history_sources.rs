@@ -1,0 +1,784 @@
+//! Local usage parsers for HISTORY sources.
+//!
+//! Each parser reads one agent's on-disk data read-only and never panics on
+//! missing or drifted files: any failure yields no data for that source.
+
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::path::Path;
+use std::time::Duration;
+
+use rusqlite::{Connection, OpenFlags};
+
+use crate::history::{clean_text, clip_title};
+
+const OMP_HEAD_BYTES: u64 = 16 * 1024;
+const OMP_HEAD_LINES: usize = 32;
+const CODEX_TAIL_BYTES: u64 = 64 * 1024;
+
+/// Claude transcripts larger than this are skipped instead of reading their
+/// whole body for usage.
+pub const CLAUDE_USAGE_FILE_CAP: u64 = 32 * 1024 * 1024;
+
+/// One omp session rollup row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OmpSession {
+    pub session_file: String,
+    /// Unix seconds.
+    pub started_at: u64,
+    /// Unix seconds: max(started_at, ended_at).
+    pub last_active: u64,
+    pub tokens: u64,
+    pub cost: f64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct OmpToday {
+    pub sessions: usize,
+    pub tokens: u64,
+    pub cost: f64,
+}
+
+/// One goose session row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GooseSession {
+    pub id: String,
+    pub title: String,
+    pub cwd: Option<String>,
+    /// `updated_at` as Unix seconds.
+    pub last_active: u64,
+    pub tokens: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct GooseToday {
+    pub sessions: usize,
+    pub tokens: u64,
+}
+
+fn open_read_only(db_path: &Path) -> Option<Connection> {
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let _ = conn.busy_timeout(Duration::from_millis(5000));
+    Some(conn)
+}
+
+fn non_negative(value: Option<i64>) -> u64 {
+    value.unwrap_or(0).max(0) as u64
+}
+
+/// Read the title and cwd from an omp session transcript's head.
+pub fn read_omp_head(path: &Path) -> (Option<String>, Option<String>) {
+    let Ok(file) = std::fs::File::open(path) else {
+        return (None, None);
+    };
+    let mut reader = BufReader::new(file.take(OMP_HEAD_BYTES));
+    let mut title: Option<String> = None;
+    let mut cwd: Option<String> = None;
+    let mut line = String::new();
+    for _ in 0..OMP_HEAD_LINES {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        match value.get("type").and_then(|v| v.as_str()) {
+            Some("title") if title.is_none() => {
+                if let Some(text) = value.get("title").and_then(|v| v.as_str())
+                    && !text.trim().is_empty()
+                {
+                    let text = clean_text(text);
+                    if !text.is_empty() {
+                        title = Some(clip_title(&text));
+                    }
+                }
+            }
+            Some("session") if cwd.is_none() => {
+                if let Some(dir) = value.get("cwd").and_then(|v| v.as_str())
+                    && !dir.trim().is_empty()
+                {
+                    cwd = Some(dir.to_string());
+                }
+            }
+            _ => {}
+        }
+        if title.is_some() && cwd.is_some() {
+            break;
+        }
+    }
+    (title, cwd)
+}
+
+/// Read omp session usage from `~/.omp/stats.db` (`session_rollup`).
+///
+/// Returns the newest 200 rows for display plus today's full-table totals.
+pub fn omp_rows(db_path: &Path, today_start: u64) -> (Vec<OmpSession>, OmpToday) {
+    let Some(conn) = open_read_only(db_path) else {
+        return (Vec::new(), OmpToday::default());
+    };
+    let mut sessions = Vec::new();
+    let query = "SELECT session_file, CAST(started_at AS INTEGER), \
+                 CAST(ended_at AS INTEGER), CAST(COALESCE(total_tokens,0) AS INTEGER), \
+                 CAST(COALESCE(cost_total,0) AS REAL) \
+                 FROM session_rollup ORDER BY started_at DESC LIMIT 200";
+    let rows = {
+        let Ok(mut stmt) = conn.prepare(query) else {
+            return (Vec::new(), OmpToday::default());
+        };
+        let mapped = stmt.query_map([], |row| {
+            let session_file: Option<String> = row.get(0)?;
+            let started_at: Option<i64> = row.get(1)?;
+            let ended_at: Option<i64> = row.get(2)?;
+            let total_tokens: Option<i64> = row.get(3)?;
+            let cost_total: Option<f64> = row.get(4)?;
+            Ok((session_file, started_at, ended_at, total_tokens, cost_total))
+        });
+        let Ok(mapped) = mapped else {
+            return (Vec::new(), OmpToday::default());
+        };
+        let mut collected = Vec::new();
+        for row in mapped {
+            let Ok(value) = row else {
+                return (Vec::new(), OmpToday::default());
+            };
+            collected.push(value);
+        }
+        collected
+    };
+    for (session_file, started_at, ended_at, total_tokens, cost_total) in rows {
+        let Some(session_file) = session_file else {
+            continue;
+        };
+        let started = non_negative(started_at) / 1000;
+        let ended = non_negative(ended_at) / 1000;
+        let cost = cost_total.filter(|c| c.is_finite()).unwrap_or(0.0).max(0.0);
+        sessions.push(OmpSession {
+            session_file,
+            started_at: started,
+            last_active: started.max(ended),
+            tokens: non_negative(total_tokens),
+            cost,
+        });
+    }
+    let today_threshold = (today_start as i64).saturating_mul(1000);
+    let today = conn
+        .query_row(
+            "SELECT COUNT(*), \
+             COALESCE(SUM(CAST(total_tokens AS INTEGER)),0), \
+             COALESCE(SUM(CAST(cost_total AS REAL)),0) \
+             FROM session_rollup WHERE started_at >= ?1",
+            [today_threshold],
+            |row| {
+                let sessions: i64 = row.get(0)?;
+                let tokens: i64 = row.get(1)?;
+                let cost: f64 = row.get(2)?;
+                Ok(OmpToday {
+                    sessions: sessions.max(0) as usize,
+                    tokens: tokens.max(0) as u64,
+                    cost: if cost.is_finite() { cost.max(0.0) } else { 0.0 },
+                })
+            },
+        )
+        .unwrap_or_default();
+    (sessions, today)
+}
+
+const GOOSE_TOKEN_EXPR: &str = "CAST(CASE WHEN total_tokens IS NOT NULL THEN total_tokens \
+     WHEN accumulated_total_tokens IS NOT NULL THEN accumulated_total_tokens \
+     ELSE COALESCE(input_tokens,0) + COALESCE(output_tokens,0) END AS INTEGER)";
+
+/// Read goose session usage from its sessions SQLite database.
+///
+/// Returns the newest 200 rows for display plus today's full-table totals.
+pub fn goose_rows(db_path: &Path, today_start: u64) -> (Vec<GooseSession>, GooseToday) {
+    let Some(conn) = open_read_only(db_path) else {
+        return (Vec::new(), GooseToday::default());
+    };
+    let query = format!(
+        "SELECT id, name, description, working_dir, \
+         CAST(COALESCE(strftime('%s', updated_at), '0') AS INTEGER), {GOOSE_TOKEN_EXPR} \
+         FROM sessions ORDER BY updated_at DESC LIMIT 200"
+    );
+    let rows = {
+        let Ok(mut stmt) = conn.prepare(&query) else {
+            return (Vec::new(), GooseToday::default());
+        };
+        let mapped = stmt.query_map([], |row| {
+            let id: Option<String> = row.get(0)?;
+            let name: Option<String> = row.get(1)?;
+            let description: Option<String> = row.get(2)?;
+            let working_dir: Option<String> = row.get(3)?;
+            let updated_at: Option<i64> = row.get(4)?;
+            let tokens: Option<i64> = row.get(5)?;
+            Ok((id, name, description, working_dir, updated_at, tokens))
+        });
+        let Ok(mapped) = mapped else {
+            return (Vec::new(), GooseToday::default());
+        };
+        let mut collected = Vec::new();
+        for row in mapped {
+            let Ok(value) = row else {
+                return (Vec::new(), GooseToday::default());
+            };
+            collected.push(value);
+        }
+        collected
+    };
+    let mut sessions = Vec::new();
+    for (id, name, description, working_dir, updated_at, tokens) in rows {
+        let Some(id) = id else {
+            continue;
+        };
+        let working_dir = working_dir.unwrap_or_default();
+        let cwd = if working_dir.trim().is_empty() {
+            None
+        } else {
+            Some(working_dir.clone())
+        };
+        let raw_title = [name.as_deref(), description.as_deref()]
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .find(|text| !text.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                Path::new(&working_dir)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| id.clone());
+        let title = clip_title(&clean_text(&raw_title));
+        sessions.push(GooseSession {
+            id,
+            title,
+            cwd,
+            last_active: non_negative(updated_at),
+            tokens: non_negative(tokens),
+        });
+    }
+    let today = conn
+        .query_row(
+            &format!(
+                "SELECT COUNT(*), COALESCE(SUM({GOOSE_TOKEN_EXPR}),0) FROM sessions \
+                 WHERE CAST(strftime('%s', updated_at) AS INTEGER) >= ?1"
+            ),
+            [today_start as i64],
+            |row| {
+                let sessions: i64 = row.get(0)?;
+                let tokens: i64 = row.get(1)?;
+                Ok(GooseToday {
+                    sessions: sessions.max(0) as usize,
+                    tokens: tokens.max(0) as u64,
+                })
+            },
+        )
+        .unwrap_or_default();
+    (sessions, today)
+}
+
+/// Cumulative token usage of a Codex rollout, read from the last `token_count`
+/// event in the final 64 KiB of the file.
+pub fn codex_usage(rollout_path: &Path) -> Option<u64> {
+    let meta = std::fs::metadata(rollout_path).ok()?;
+    let size = meta.len();
+    if size == 0 {
+        return None;
+    }
+    let mut file = std::fs::File::open(rollout_path).ok()?;
+    let start = size.saturating_sub(CODEX_TAIL_BYTES);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    for line in text.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        if value.get("type").and_then(|v| v.as_str()) != Some("event_msg") {
+            continue;
+        }
+        let Some(payload) = value.get("payload") else {
+            continue;
+        };
+        if payload.get("type").and_then(|v| v.as_str()) != Some("token_count") {
+            continue;
+        }
+        return payload
+            .get("info")
+            .and_then(|info| info.get("total_token_usage"))
+            .and_then(|usage| usage.get("total_tokens"))
+            .and_then(|total| total.as_u64());
+    }
+    None
+}
+
+/// Incremental token accounting for one Claude Code transcript.
+///
+/// `offset` is where the unparsed tail begins and `partial` holds the bytes
+/// from `offset` to EOF. Complete newline-terminated lines are parsed once
+/// and folded into `committed`; a trailing partial line is re-parsed on every
+/// update (so a static final line still counts) but never committed until a
+/// newline arrives.
+#[derive(Debug, Clone, Default)]
+pub struct ClaudeUsageState {
+    offset: u64,
+    committed: u64,
+    partial: Vec<u8>,
+    mtime_nanos: u64,
+    size: u64,
+}
+
+impl ClaudeUsageState {
+    /// Tokens parsed so far, including any parseable trailing partial line.
+    pub fn tokens(&self) -> u64 {
+        self.committed
+            .saturating_add(claude_line_tokens(&String::from_utf8_lossy(&self.partial)))
+    }
+
+    /// Update from the file's current metadata, parsing only newly readable
+    /// bytes unless the file shrank or was rewritten in place.
+    pub fn update(&mut self, path: &Path, mtime_nanos: u64, size: u64) -> u64 {
+        if size > CLAUDE_USAGE_FILE_CAP {
+            *self = Self::default();
+            return 0;
+        }
+        let rewritten = size < self.size
+            || (size == self.size && mtime_nanos != self.mtime_nanos)
+            || size < self.offset;
+        if rewritten {
+            self.offset = 0;
+            self.committed = 0;
+            self.partial.clear();
+        }
+        let Ok(mut file) = std::fs::File::open(path) else {
+            return self.tokens();
+        };
+        if file.seek(SeekFrom::Start(self.offset)).is_err() {
+            return self.tokens();
+        }
+        let remaining = size.saturating_sub(self.offset);
+        let mut buf = Vec::new();
+        if (&mut file).take(remaining).read_to_end(&mut buf).is_err() {
+            return self.tokens();
+        }
+        self.partial = buf;
+        let mut consumed = 0usize;
+        let mut line_start = 0usize;
+        let mut added = 0u64;
+        for (index, byte) in self.partial.iter().enumerate() {
+            if *byte == b'\n' {
+                added = added.saturating_add(claude_line_tokens(&String::from_utf8_lossy(
+                    &self.partial[line_start..index],
+                )));
+                line_start = index + 1;
+                consumed = index + 1;
+            }
+        }
+        if consumed > 0 {
+            self.committed = self.committed.saturating_add(added);
+            self.offset = self.offset.saturating_add(consumed as u64);
+            self.partial.drain(..consumed);
+        }
+        self.mtime_nanos = mtime_nanos;
+        self.size = size;
+        self.tokens()
+    }
+}
+
+/// Tokens carried by one Claude Code JSONL line: an assistant message's
+/// per-request usage fields summed, or 0 for any other line.
+pub fn claude_line_tokens(line: &str) -> u64 {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return 0;
+    };
+    let kind = value.get("type").and_then(|v| v.as_str());
+    let role = value
+        .get("message")
+        .and_then(|message| message.get("role"))
+        .and_then(|role| role.as_str());
+    let assistant = kind == Some("assistant") || (kind.is_none() && role == Some("assistant"));
+    if !assistant {
+        return 0;
+    }
+    let Some(usage) = value
+        .get("message")
+        .and_then(|message| message.get("usage"))
+    else {
+        return 0;
+    };
+    [
+        "input_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+        "output_tokens",
+    ]
+    .iter()
+    .filter_map(|field| usage.get(*field).and_then(|value| value.as_u64()))
+    .fold(0u64, u64::saturating_add)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(path: &Path, contents: &str) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, contents).unwrap();
+    }
+
+    fn create_omp_db(path: &Path, rows: &[(&str, i64, i64, i64, f64)]) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session_rollup (
+                session_file TEXT PRIMARY KEY,
+                requests INTEGER NOT NULL,
+                started_at INTEGER NOT NULL,
+                ended_at INTEGER NOT NULL,
+                total_tokens INTEGER NOT NULL,
+                cost_total REAL NOT NULL,
+                unpriced INTEGER NOT NULL,
+                models TEXT,
+                tool_calls INTEGER NOT NULL
+            ) WITHOUT ROWID;",
+        )
+        .unwrap();
+        for (file, started, ended, tokens, cost) in rows {
+            conn.execute(
+                "INSERT INTO session_rollup (session_file, requests, started_at, ended_at, total_tokens, cost_total, unpriced, models, tool_calls) \
+                 VALUES (?1, 1, ?2, ?3, ?4, ?5, 0, NULL, 0)",
+                rusqlite::params![file, started, ended, tokens, cost],
+            )
+            .unwrap();
+        }
+    }
+
+    type GooseFixtureRow<'a> = (&'a str, &'a str, &'a str, &'a str, &'a str, Option<i64>);
+
+    fn create_goose_db(path: &Path, rows: &[GooseFixtureRow<'_>]) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL DEFAULT '',
+                description TEXT NOT NULL DEFAULT '',
+                working_dir TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                total_tokens INTEGER,
+                input_tokens INTEGER,
+                output_tokens INTEGER,
+                accumulated_total_tokens INTEGER
+            );",
+        )
+        .unwrap();
+        for (id, name, description, working_dir, updated_at, tokens) in rows {
+            conn.execute(
+                "INSERT INTO sessions (id, name, description, working_dir, updated_at, total_tokens) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                rusqlite::params![id, name, description, working_dir, updated_at, tokens],
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn omp_rows_read_tokens_cost_and_today_totals() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("stats.db");
+        let session_a = dir.path().join("sessions/proj/session-a.jsonl");
+        let session_b = dir.path().join("sessions/proj/session-b.jsonl");
+        write(
+            &session_a,
+            concat!(
+                "{\"type\":\"title\",\"title\":\"Fix the parser\"}\n",
+                "{\"type\":\"session\",\"cwd\":\"/work/a\"}\n",
+            ),
+        );
+        write(&session_b, "{\"type\":\"session\"}\n");
+        create_omp_db(
+            &db,
+            &[
+                (
+                    session_a.to_str().unwrap(),
+                    1_800_000_000_000,
+                    1_800_000_060_000,
+                    42_000,
+                    0.1234,
+                ),
+                (
+                    session_b.to_str().unwrap(),
+                    1_700_000_000_000,
+                    1_700_000_000_000,
+                    9_000,
+                    0.01,
+                ),
+            ],
+        );
+        let conn = Connection::open(&db).unwrap();
+        conn.execute(
+            "UPDATE session_rollup SET ended_at = 1800000060000.5 WHERE session_file = ?1",
+            [session_a.to_str().unwrap()],
+        )
+        .unwrap();
+        let today_start = 1_799_000_000;
+        let (rows, today) = omp_rows(&db, today_start);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].session_file, session_a.to_str().unwrap());
+        assert_eq!(rows[0].started_at, 1_800_000_000);
+        assert_eq!(rows[0].last_active, 1_800_000_060);
+        assert_eq!(rows[0].tokens, 42_000);
+        assert_eq!(rows[0].cost, 0.1234);
+        assert_eq!(rows[1].last_active, 1_700_000_000);
+        assert_eq!(
+            today,
+            OmpToday {
+                sessions: 1,
+                tokens: 42_000,
+                cost: 0.1234
+            }
+        );
+
+        let (title, cwd) = read_omp_head(&session_a);
+        assert_eq!(title.as_deref(), Some("Fix the parser"));
+        assert_eq!(cwd.as_deref(), Some("/work/a"));
+        let (title, cwd) = read_omp_head(&session_b);
+        assert_eq!(title, None);
+        assert_eq!(cwd, None);
+    }
+
+    #[test]
+    fn omp_missing_or_corrupt_db_yields_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("absent.db");
+        assert_eq!(omp_rows(&missing, 0), (Vec::new(), OmpToday::default()));
+        let corrupt = dir.path().join("corrupt.db");
+        std::fs::write(&corrupt, "not a database").unwrap();
+        assert_eq!(omp_rows(&corrupt, 0), (Vec::new(), OmpToday::default()));
+    }
+
+    #[test]
+    fn goose_rows_read_titles_tokens_and_null_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("sessions.db");
+        create_goose_db(
+            &db,
+            &[
+                (
+                    "g1",
+                    "Named session",
+                    "",
+                    "/work/one",
+                    "2026-12-19 10:00:00",
+                    Some(12_345),
+                ),
+                (
+                    "g2",
+                    "",
+                    "",
+                    "/work/project-dir",
+                    "2026-12-18 10:00:00",
+                    None,
+                ),
+                ("g3", "", "A description", "", "2026-12-17 10:00:00", None),
+            ],
+        );
+        let today_start = chrono::DateTime::parse_from_rfc3339("2026-12-19T00:00:00Z")
+            .unwrap()
+            .timestamp() as u64;
+        let (rows, today) = goose_rows(&db, today_start);
+        assert_eq!(rows.len(), 3);
+        let g1 = rows.iter().find(|r| r.id == "g1").unwrap();
+        assert_eq!(g1.title, "Named session");
+        assert_eq!(g1.cwd.as_deref(), Some("/work/one"));
+        assert_eq!(g1.tokens, 12_345);
+        assert_eq!(g1.last_active, today_start + 10 * 3600);
+        let g2 = rows.iter().find(|r| r.id == "g2").unwrap();
+        assert_eq!(g2.title, "project-dir");
+        assert_eq!(g2.tokens, 0);
+        let g3 = rows.iter().find(|r| r.id == "g3").unwrap();
+        assert_eq!(g3.title, "A description");
+        assert_eq!(g3.cwd, None);
+        assert_eq!(
+            today,
+            GooseToday {
+                sessions: 1,
+                tokens: 12_345
+            }
+        );
+    }
+
+    #[test]
+    fn goose_missing_db_yields_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            goose_rows(&dir.path().join("absent.db"), 0),
+            (Vec::new(), GooseToday::default())
+        );
+    }
+
+    fn assistant_line(input: u64, creation: u64, read: u64, output: u64) -> String {
+        format!(
+            "{{\"type\":\"assistant\",\"message\":{{\"role\":\"assistant\",\"usage\":{{\"input_tokens\":{input},\"cache_creation_input_tokens\":{creation},\"cache_read_input_tokens\":{read},\"output_tokens\":{output}}}}}}}\n"
+        )
+    }
+
+    #[test]
+    fn claude_state_sums_assistant_usage_and_ignores_other_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let content = format!(
+            "{}{}{}{}",
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n",
+            assistant_line(100, 10, 20, 5),
+            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\"}}\n",
+            assistant_line(50, 0, 0, 7),
+        );
+        write(&path, &content);
+        let size = content.len() as u64;
+        let mut state = ClaudeUsageState::default();
+        assert_eq!(state.update(&path, 1, size), 192);
+        assert_eq!(state.tokens(), 192);
+    }
+
+    #[test]
+    fn claude_state_parses_only_grown_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("grow.jsonl");
+        let first = assistant_line(100, 0, 0, 5);
+        write(&path, &first);
+        let mut state = ClaudeUsageState::default();
+        assert_eq!(state.update(&path, 1, first.len() as u64), 105);
+
+        let second = assistant_line(10, 0, 0, 1);
+        let content = format!("{first}{second}");
+        write(&path, &content);
+        assert_eq!(state.update(&path, 2, content.len() as u64), 116);
+    }
+
+    #[test]
+    fn claude_state_handles_partial_lines_without_double_counting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("partial.jsonl");
+        let first = assistant_line(100, 0, 0, 5);
+        write(&path, &first);
+        let mut state = ClaudeUsageState::default();
+        assert_eq!(state.update(&path, 1, first.len() as u64), 105);
+
+        let partial = "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"usage\":{\"input_tokens\":7,\"output_tokens\":3}}}";
+        let with_partial = format!("{first}{partial}");
+        write(&path, &with_partial);
+        assert_eq!(
+            state.update(&path, 2, with_partial.len() as u64),
+            115,
+            "the trailing partial line still counts once parseable"
+        );
+
+        let completed = format!("{with_partial}\n");
+        write(&path, &completed);
+        assert_eq!(
+            state.update(&path, 3, completed.len() as u64),
+            115,
+            "completing the line must not double-count it"
+        );
+
+        let extra = assistant_line(2, 0, 0, 1);
+        let with_extra = format!("{completed}{extra}");
+        write(&path, &with_extra);
+        assert_eq!(state.update(&path, 4, with_extra.len() as u64), 118);
+    }
+
+    #[test]
+    fn claude_state_resets_on_shrink_and_same_size_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rewrite.jsonl");
+        let first = assistant_line(100, 0, 0, 5);
+        write(&path, &first);
+        let mut state = ClaudeUsageState::default();
+        assert_eq!(state.update(&path, 1, first.len() as u64), 105);
+
+        // Shrink to a shorter file: reparse from zero.
+        let shorter = assistant_line(4, 0, 0, 0);
+        write(&path, &shorter);
+        assert_eq!(state.update(&path, 2, shorter.len() as u64), 4);
+
+        // Same byte size, changed mtime: also a rewrite.
+        let same_size = assistant_line(9, 0, 0, 0);
+        assert_eq!(same_size.len(), shorter.len());
+        write(&path, &same_size);
+        assert_eq!(state.update(&path, 3, same_size.len() as u64), 9);
+    }
+
+    #[test]
+    fn claude_state_skips_files_over_the_cap_and_missing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("big.jsonl");
+        let file = std::fs::File::create(&big).unwrap();
+        file.set_len(CLAUDE_USAGE_FILE_CAP + 1).unwrap();
+        let mut state = ClaudeUsageState::default();
+        assert_eq!(state.update(&big, 1, CLAUDE_USAGE_FILE_CAP + 1), 0);
+        assert_eq!(
+            ClaudeUsageState::default().update(&dir.path().join("missing.jsonl"), 1, 100),
+            0
+        );
+    }
+
+    #[test]
+    fn codex_usage_reads_the_last_token_count_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout-1.jsonl");
+        write(
+            &path,
+            concat!(
+                "{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"total_tokens\":111}}}}\n",
+                "{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"total_tokens\":222}}}}\n",
+            ),
+        );
+        assert_eq!(codex_usage(&path), Some(222));
+
+        let head_only = dir.path().join("rollout-head.jsonl");
+        let mut content = String::from(
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"total_tokens\":111}}}}\n",
+        );
+        content.push_str(&"x".repeat(70 * 1024));
+        content.push('\n');
+        write(&head_only, &content);
+        assert_eq!(
+            codex_usage(&head_only),
+            None,
+            "only the final 64 KiB is scanned"
+        );
+
+        let none = dir.path().join("rollout-none.jsonl");
+        write(&none, "{\"type\":\"session_meta\",\"payload\":{}}\n");
+        assert_eq!(codex_usage(&none), None);
+        assert_eq!(codex_usage(&dir.path().join("missing.jsonl")), None);
+    }
+}

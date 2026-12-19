@@ -302,6 +302,8 @@ fn history_preview_keeps_both_agents_visible() {
         cwd: None,
         title: id.to_string(),
         last_active,
+        tokens: 0,
+        cost: None,
     };
     let rows = vec![
         row("claude", "c1", 100),
@@ -329,7 +331,7 @@ fn history_preview_keeps_both_agents_visible() {
 }
 
 #[test]
-fn history_resume_commands_cover_claude_and_codex_only() {
+fn history_resume_commands_cover_all_known_agents() {
     assert_eq!(
         history_resume_command("claude", "abc-123"),
         Some(
@@ -348,7 +350,25 @@ fn history_resume_commands_cover_claude_and_codex_only() {
                 .collect()
         )
     );
-    assert_eq!(history_resume_command("omp", "x"), None);
+    assert_eq!(
+        history_resume_command("omp", "/tmp/session.jsonl"),
+        Some(
+            vec!["omp", "--resume", "/tmp/session.jsonl"]
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        )
+    );
+    assert_eq!(
+        history_resume_command("goose", "g-1"),
+        Some(
+            vec!["goose", "session", "--resume", "--session-id", "g-1"]
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        )
+    );
+    assert_eq!(history_resume_command("unknown", "x"), None);
 }
 
 #[test]
@@ -1718,7 +1738,7 @@ fn transient_action_notice_replaces_the_footer_line() {
         &HashMap::new(),
         0,
         false,
-        &[],
+        &crate::history::HistoryFeed::default(),
         Some("switch window: remote control is off"),
     );
     let last = frame.text.lines().last().unwrap_or_default();
@@ -1735,7 +1755,7 @@ fn transient_action_notice_replaces_the_footer_line() {
         &HashMap::new(),
         0,
         false,
-        &[],
+        &crate::history::HistoryFeed::default(),
         None,
     );
     let plain_last = plain.text.lines().last().unwrap_or_default();
@@ -2016,4 +2036,25 @@ fn resolve_project_file_accepts_relative_files_and_rejects_escapes() {
             "{bad:?} must be rejected"
         );
     }
+}
+
+#[test]
+fn history_usage_formatters_cover_edges() {
+    assert_eq!(format_tokens(0), "0");
+    assert_eq!(format_tokens(999), "999");
+    assert_eq!(format_tokens(1000), "1k");
+    assert_eq!(format_tokens(45200), "45.2k");
+    assert_eq!(format_tokens(99000), "99k");
+    assert_eq!(format_tokens(999_949), "999.9k");
+    assert_eq!(format_tokens(999_950), "1M");
+    assert_eq!(format_tokens(1_000_000), "1M");
+    assert_eq!(format_tokens(146_330_848), "146.3M");
+    assert_eq!(format_cost(0.0), "$0.00");
+    assert_eq!(format_cost(-1.0), "$0.00");
+    assert_eq!(format_cost(f64::NAN), "$0.00");
+    assert_eq!(format_cost(f64::INFINITY), "$0.00");
+    assert_eq!(format_cost(0.0034), "$0");
+    assert_eq!(format_cost(0.01), "$0.01");
+    assert_eq!(format_cost(0.0165), "$0.02");
+    assert_eq!(format_cost(4.214), "$4.21");
 }

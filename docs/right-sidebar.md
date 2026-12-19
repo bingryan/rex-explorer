@@ -333,11 +333,16 @@ Workspace Explorer (Tab1)
 
 ## The HISTORY block
 
-Below `SPACES`/`AGENTS`, when local Claude Code or Codex transcripts exist,
-Tab1 adds a dim `HISTORY <n>` heading with a five-row transcript preview
-that keeps at least one row for each agent with transcripts (agent logo,
-cleaned first-prompt/custom title, agent name and approximate age, drawn with the same Kitty image / glyph fallback as the
-agent rows). Clicking
+Below `SPACES`/`AGENTS`, when local Claude Code, Codex, omp, or Goose
+transcripts exist, Tab1 adds a dim `HISTORY <n>` heading with a five-row
+transcript preview that keeps at least one row for each agent with
+transcripts (agent logo, cleaned first-prompt/custom title, agent name,
+approximate age, and a usage suffix: `· $x.xx` for omp's recorded cost or
+`· NNk tok` when only tokens are known, drawn with the same Kitty image /
+glyph fallback as the agent rows). When any sessions ran today, a dim,
+non-clickable line below the rows (after any `+N more` row) summarizes all
+of today's sessions across the four sources: `  today · N agents · X tok`
+plus ` · $Y` when a cost-bearing source contributed. Clicking
 a history row resumes that transcript in a new Rex
 window of the current session (`claude --resume <id>` or `codex resume <id>`)
 through `rex run`, starting in its recorded working directory when that

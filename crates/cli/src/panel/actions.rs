@@ -137,6 +137,18 @@ pub(crate) fn history_resume_command(agent: &str, id: &str) -> Option<Vec<String
             "resume".to_string(),
             id.to_string(),
         ]),
+        "omp" => Some(vec![
+            "omp".to_string(),
+            "--resume".to_string(),
+            id.to_string(),
+        ]),
+        "goose" => Some(vec![
+            "goose".to_string(),
+            "session".to_string(),
+            "--resume".to_string(),
+            "--session-id".to_string(),
+            id.to_string(),
+        ]),
         _ => None,
     }
 }

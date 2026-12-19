@@ -1,24 +1,33 @@
-//! Local agent transcript history (Claude Code and Codex).
+//! Local agent transcript history.
 //!
-//! Read-only scan of the transcript files the agents already write under
-//! `~/.claude/projects` and `~/.codex/{sessions,archived_sessions}`. Only
-//! the head of each file is read: enough for the session title, working
-//! directory and metadata. Nothing is copied or modified.
+//! Read-only scan of the transcript files and usage databases the agents
+//! already write: `~/.claude/projects`, `~/.codex/{sessions,archived_sessions}`,
+//! `~/.omp/stats.db`, and `~/.local/share/goose/sessions/sessions.db`. Only
+//! the head of each transcript is read for the session title, working
+//! directory and metadata; usage is read from each source's own store. Nothing
+//! is copied or modified.
 
-use std::io::{BufRead, BufReader};
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, Read as _};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use chrono::{Local, TimeZone};
 use serde::{Deserialize, Serialize};
 
+use crate::history_sources::{
+    ClaudeUsageState, GooseSession, GooseToday, OmpSession, OmpToday, codex_usage, goose_rows,
+    omp_rows, read_omp_head,
+};
 use crate::render::sanitize_terminal_text;
 
 /// One earlier agent session found on disk.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HistorySession {
-    /// Transcript session id (file stem or Codex meta id).
+    /// Transcript session id (file stem, Codex meta id, omp session path, or
+    /// goose session id).
     pub id: String,
-    /// `claude` or `codex`.
+    /// `claude`, `codex`, `omp`, or `goose`.
     pub agent: String,
     /// Working directory recorded in the transcript, when available.
     pub cwd: Option<String>,
@@ -26,23 +35,113 @@ pub struct HistorySession {
     pub title: String,
     /// File modification time as Unix seconds.
     pub last_active: u64,
+    /// Total tokens used by the session when the source records usage.
+    #[serde(default)]
+    pub tokens: u64,
+    /// Real recorded cost in dollars when the source records it (omp only).
+    #[serde(default)]
+    pub cost: Option<f64>,
+}
+
+/// Aggregate usage over all of today's sessions across every source.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TodaySummary {
+    #[serde(default)]
+    pub sessions: usize,
+    #[serde(default)]
+    pub tokens: u64,
+    #[serde(default)]
+    pub cost: Option<f64>,
+    #[serde(default)]
+    pub agents: usize,
+}
+
+/// The displayed rows together with the today summary.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct HistoryFeed {
+    #[serde(default)]
+    pub rows: Vec<HistorySession>,
+    #[serde(default)]
+    pub today: TodaySummary,
+}
+
+/// Explicit roots for one scan, so tests never touch the real home directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryRoots {
+    pub claude_projects: PathBuf,
+    pub codex_home: PathBuf,
+    /// Directory containing `stats.db`.
+    pub omp_home: PathBuf,
+    /// Full path to the goose sessions database.
+    pub goose_db: PathBuf,
+}
+
+impl HistoryRoots {
+    pub fn new(
+        claude_projects: PathBuf,
+        codex_home: PathBuf,
+        omp_home: PathBuf,
+        goose_db: PathBuf,
+    ) -> Self {
+        Self {
+            claude_projects,
+            codex_home,
+            omp_home,
+            goose_db,
+        }
+    }
+
+    pub fn default_roots() -> Self {
+        let home = home_dir();
+        Self {
+            claude_projects: claude_projects_dir(&home),
+            codex_home: codex_home(&home),
+            omp_home: home.join(".omp"),
+            goose_db: home
+                .join(".local")
+                .join("share")
+                .join("goose")
+                .join("sessions")
+                .join("sessions.db"),
+        }
+    }
 }
 
 const TITLE_LIMIT: usize = 160;
 const HEAD_BYTES: usize = 512 * 1024;
 const HEAD_LINES: usize = 600;
 
-/// Recent Claude Code and Codex transcripts, newest first.
+type FileCandidate = (PathBuf, String, u64, u64);
+
+/// Recent Claude Code, Codex, omp, and Goose transcripts, newest first.
 pub fn recent_sessions(limit: usize) -> Vec<HistorySession> {
-    HistoryCache::new().recent_sessions(limit)
+    recent_history(limit).rows
 }
 
-/// Per-file cache for repeated background scans. Transcript heads are parsed
-/// once and reused until the file's (path, mtime) key changes, so a periodic
-/// rescan only reads new or updated transcripts.
+/// Recent sessions plus today's aggregate usage.
+pub fn recent_history(limit: usize) -> HistoryFeed {
+    history_in(&HistoryRoots::default_roots(), limit, today_start_secs())
+}
+
+/// Testable form: scan explicit roots with a caller-supplied local-day start.
+pub fn history_in(roots: &HistoryRoots, limit: usize, today_start: u64) -> HistoryFeed {
+    HistoryCache::new().history_in(roots, limit, today_start)
+}
+
+/// Per-file and per-database cache for repeated background scans. Transcript
+/// heads are parsed once and reused until `(path, mtime, size)` changes;
+/// usage parsers are only run for changed files/databases.
+type UsageDbKey = (u64, u64, u64);
+type OmpCacheEntry = (UsageDbKey, (Vec<OmpSession>, OmpToday));
+type GooseCacheEntry = (UsageDbKey, (Vec<GooseSession>, GooseToday));
+
 #[derive(Default)]
 pub struct HistoryCache {
-    parsed: std::collections::HashMap<(PathBuf, u64), Option<HistorySession>>,
+    parsed: HashMap<(PathBuf, u64, u64), Option<HistorySession>>,
+    codex_tokens: HashMap<(PathBuf, u64, u64), Option<u64>>,
+    claude_usage: HashMap<PathBuf, ClaudeUsageState>,
+    omp_cache: Option<OmpCacheEntry>,
+    goose_cache: Option<GooseCacheEntry>,
 }
 
 impl HistoryCache {
@@ -50,49 +149,199 @@ impl HistoryCache {
         Self::default()
     }
 
-    /// Scan the default Claude and Codex transcript directories.
-    pub fn recent_sessions(&mut self, limit: usize) -> Vec<HistorySession> {
-        let claude = claude_projects_dir();
-        let codex = codex_home();
-        self.recent_sessions_in(&claude, &codex, limit)
+    /// Scan the default roots.
+    pub fn recent_history(&mut self, limit: usize) -> HistoryFeed {
+        let roots = HistoryRoots::default_roots();
+        self.history_in(&roots, limit, today_start_secs())
     }
 
-    /// Testable form: scan explicit Claude projects and Codex home directories.
-    pub fn recent_sessions_in(
+    /// Scan explicit roots with a caller-supplied day boundary.
+    pub fn history_in(
         &mut self,
-        claude_projects: &Path,
-        codex_home: &Path,
+        roots: &HistoryRoots,
         limit: usize,
-    ) -> Vec<HistorySession> {
-        if limit == 0 {
-            return Vec::new();
-        }
-        self.scan_candidates(candidate_files(claude_projects, codex_home), limit)
+        today_start: u64,
+    ) -> HistoryFeed {
+        let files = candidate_files(roots);
+        self.history_with_files(roots, files, limit, today_start)
     }
 
-    fn scan_candidates(
+    fn history_with_files(
         &mut self,
-        mut candidates: Vec<(PathBuf, String, u64)>,
+        roots: &HistoryRoots,
+        files: Vec<FileCandidate>,
         limit: usize,
-    ) -> Vec<HistorySession> {
-        candidates.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
-        let live: std::collections::HashSet<(PathBuf, u64)> = candidates
+        today_start: u64,
+    ) -> HistoryFeed {
+        self.retain_files(&files);
+        let (omp_data, omp_today) = self.omp_data(roots, today_start);
+        let (goose_data, goose_today) = self.goose_data(roots, today_start);
+        let today = self.today_summary(&files, &omp_today, &goose_today, today_start);
+        let rows = self.select_rows(files, &omp_data, &goose_data, limit);
+        HistoryFeed { rows, today }
+    }
+
+    fn retain_files(&mut self, files: &[FileCandidate]) {
+        let live: HashSet<(PathBuf, u64, u64)> = files
             .iter()
-            .map(|(path, _, modified)| (path.clone(), *modified))
+            .map(|(path, _, modified, size)| (path.clone(), *modified, *size))
             .collect();
         self.parsed.retain(|key, _| live.contains(key));
-        // Do not let one very active agent crowd every other agent out of the
-        // list: once `limit` rows are parsed, keep scanning only until a missing
-        // agent's newest valid transcript is found.
-        let agents_present: std::collections::HashSet<String> = candidates
-            .iter()
-            .map(|(_, agent, _)| agent.clone())
+        self.codex_tokens.retain(|key, _| live.contains(key));
+        let live_paths: HashSet<PathBuf> =
+            files.iter().map(|(path, _, _, _)| path.clone()).collect();
+        self.claude_usage
+            .retain(|path, _| live_paths.contains(path));
+    }
+
+    fn omp_data(&mut self, roots: &HistoryRoots, today_start: u64) -> (Vec<OmpSession>, OmpToday) {
+        let db_path = roots.omp_home.join("stats.db");
+        let key = db_key(&db_path, today_start);
+        if let Some((cached_key, value)) = &self.omp_cache
+            && *cached_key == key
+        {
+            return value.clone();
+        }
+        let value = omp_rows(&db_path, today_start);
+        self.omp_cache = Some((key, value.clone()));
+        value
+    }
+
+    fn goose_data(
+        &mut self,
+        roots: &HistoryRoots,
+        today_start: u64,
+    ) -> (Vec<GooseSession>, GooseToday) {
+        let key = db_key(&roots.goose_db, today_start);
+        if let Some((cached_key, value)) = &self.goose_cache
+            && *cached_key == key
+        {
+            return value.clone();
+        }
+        let value = goose_rows(&roots.goose_db, today_start);
+        self.goose_cache = Some((key, value.clone()));
+        value
+    }
+
+    fn file_tokens(&mut self, agent: &str, path: &Path, modified: u64, size: u64) -> Option<u64> {
+        match agent {
+            "codex" => {
+                let key = (path.to_path_buf(), modified, size);
+                if let Some(value) = self.codex_tokens.get(&key) {
+                    return *value;
+                }
+                let value = codex_usage(path);
+                self.codex_tokens.insert(key, value);
+                value
+            }
+            "claude" => {
+                let state = self.claude_usage.entry(path.to_path_buf()).or_default();
+                Some(state.update(path, modified, size))
+            }
+            _ => None,
+        }
+    }
+
+    fn today_summary(
+        &mut self,
+        files: &[FileCandidate],
+        omp_today: &OmpToday,
+        goose_today: &GooseToday,
+        today_start: u64,
+    ) -> TodaySummary {
+        let mut agents: HashSet<String> = HashSet::new();
+        let mut sessions = 0usize;
+        let mut tokens = 0u64;
+        for (path, agent, modified, size) in files {
+            if modified / 1_000_000_000 < today_start {
+                continue;
+            }
+            sessions += 1;
+            agents.insert(agent.clone());
+            tokens =
+                tokens.saturating_add(self.file_tokens(agent, path, *modified, *size).unwrap_or(0));
+        }
+        let mut cost_total = 0.0;
+        let mut cost_seen = false;
+        if omp_today.sessions > 0 {
+            sessions += omp_today.sessions;
+            tokens = tokens.saturating_add(omp_today.tokens);
+            agents.insert("omp".to_string());
+            cost_total += omp_today.cost;
+            cost_seen = true;
+        }
+        if goose_today.sessions > 0 {
+            sessions += goose_today.sessions;
+            tokens = tokens.saturating_add(goose_today.tokens);
+            agents.insert("goose".to_string());
+        }
+        TodaySummary {
+            sessions,
+            tokens,
+            cost: cost_seen.then_some(cost_total),
+            agents: agents.len(),
+        }
+    }
+
+    fn select_rows(
+        &mut self,
+        files: Vec<FileCandidate>,
+        omp_data: &[OmpSession],
+        goose_data: &[GooseSession],
+        limit: usize,
+    ) -> Vec<HistorySession> {
+        let mut entries: Vec<Entry> = files
+            .into_iter()
+            .map(|(path, agent, modified, size)| Entry::File {
+                path,
+                agent,
+                modified,
+                size,
+            })
             .collect();
-        let mut seen: std::collections::HashSet<(String, String)> =
-            std::collections::HashSet::new();
-        let mut found_agents: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for row in omp_data {
+            let (title, cwd) = read_omp_head(Path::new(&row.session_file));
+            let title = title.unwrap_or_else(|| omp_fallback_title(&row.session_file));
+            entries.push(Entry::Ready {
+                session: HistorySession {
+                    id: row.session_file.clone(),
+                    agent: "omp".to_string(),
+                    cwd,
+                    title,
+                    last_active: row.last_active,
+                    tokens: row.tokens,
+                    cost: Some(row.cost),
+                },
+                sort_nanos: row.last_active.saturating_mul(1_000_000_000),
+            });
+        }
+        for row in goose_data {
+            entries.push(Entry::Ready {
+                session: HistorySession {
+                    id: row.id.clone(),
+                    agent: "goose".to_string(),
+                    cwd: row.cwd.clone(),
+                    title: row.title.clone(),
+                    last_active: row.last_active,
+                    tokens: row.tokens,
+                    cost: None,
+                },
+                sort_nanos: row.last_active.saturating_mul(1_000_000_000),
+            });
+        }
+        entries.sort_by(|a, b| {
+            b.sort_nanos()
+                .cmp(&a.sort_nanos())
+                .then_with(|| a.sort_id().cmp(&b.sort_id()))
+        });
+        let agents_present: HashSet<String> = entries
+            .iter()
+            .map(|entry| entry.agent().to_string())
+            .collect();
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+        let mut found_agents: HashSet<String> = HashSet::new();
         let mut parsed: Vec<HistorySession> = Vec::new();
-        for (path, agent, modified) in candidates {
+        for entry in entries {
             if parsed.len() >= limit
                 && agents_present
                     .iter()
@@ -100,12 +349,29 @@ impl HistoryCache {
             {
                 break;
             }
-            let entry = self
-                .parsed
-                .entry((path.clone(), modified))
-                .or_insert_with(|| parse_head(&path, &agent, modified));
-            let Some(mut session) = entry.clone() else {
-                continue;
+            let mut session = match entry {
+                Entry::File {
+                    path,
+                    agent,
+                    modified,
+                    size,
+                } => {
+                    let key = (path.clone(), modified, size);
+                    let stored = {
+                        let entry = self
+                            .parsed
+                            .entry(key)
+                            .or_insert_with(|| parse_head(&path, &agent, modified));
+                        entry.clone()
+                    };
+                    let Some(mut session) = stored else {
+                        continue;
+                    };
+                    session.tokens = self.file_tokens(&agent, &path, modified, size).unwrap_or(0);
+                    session.cost = None;
+                    session
+                }
+                Entry::Ready { session, .. } => session,
             };
             if !seen.insert((session.agent.clone(), session.id.clone())) {
                 continue;
@@ -142,26 +408,80 @@ impl HistoryCache {
     }
 }
 
-/// Testable form: scan explicit Claude projects and Codex home directories.
-pub fn recent_sessions_in(
-    claude_projects: &Path,
-    codex_home: &Path,
-    limit: usize,
-) -> Vec<HistorySession> {
-    HistoryCache::new().recent_sessions_in(claude_projects, codex_home, limit)
+enum Entry {
+    File {
+        path: PathBuf,
+        agent: String,
+        modified: u64,
+        size: u64,
+    },
+    Ready {
+        session: HistorySession,
+        sort_nanos: u64,
+    },
 }
 
-fn candidate_files(claude_projects: &Path, codex_home: &Path) -> Vec<(PathBuf, String, u64)> {
+impl Entry {
+    fn sort_nanos(&self) -> u64 {
+        match self {
+            Entry::File { modified, .. } => *modified,
+            Entry::Ready { sort_nanos, .. } => *sort_nanos,
+        }
+    }
+
+    fn sort_id(&self) -> String {
+        match self {
+            Entry::File { path, .. } => path.to_string_lossy().to_string(),
+            Entry::Ready { session, .. } => session.id.clone(),
+        }
+    }
+
+    fn agent(&self) -> &str {
+        match self {
+            Entry::File { agent, .. } => agent,
+            Entry::Ready { session, .. } => &session.agent,
+        }
+    }
+}
+
+fn omp_fallback_title(session_file: &str) -> String {
+    let stem = Path::new(session_file)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .filter(|stem| !stem.is_empty())
+        .unwrap_or(session_file);
+    clip_title(&clean_text(stem))
+}
+
+fn db_key(db_path: &Path, today_start: u64) -> (u64, u64, u64) {
+    let (mtime_nanos, size) = meta_stats(db_path);
+    (mtime_nanos, size, today_start)
+}
+
+fn meta_stats(path: &Path) -> (u64, u64) {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return (0, 0);
+    };
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0);
+    (modified, meta.len())
+}
+
+fn candidate_files(roots: &HistoryRoots) -> Vec<FileCandidate> {
     let mut candidates = Vec::new();
     collect_files(
-        claude_projects,
+        &roots.claude_projects,
         &mut candidates,
         &|name| name.ends_with(".jsonl") && !name.ends_with(".part"),
         "claude",
     );
     for folder in ["sessions", "archived_sessions"] {
         collect_files(
-            &codex_home.join(folder),
+            &roots.codex_home.join(folder),
             &mut candidates,
             &|name| name.starts_with("rollout-") && name.ends_with(".jsonl"),
             "codex",
@@ -175,19 +495,39 @@ struct HistoryFingerprint {
     files: u64,
     max_modified_nanos: u64,
     sum_modified_nanos: u64,
+    sum_sizes: u64,
+    omp_mtime_nanos: u64,
+    omp_size: u64,
+    goose_mtime_nanos: u64,
+    goose_size: u64,
+    today_start: u64,
 }
 
-fn history_fingerprint(candidates: &[(PathBuf, String, u64)]) -> HistoryFingerprint {
+fn history_fingerprint(
+    candidates: &[FileCandidate],
+    roots: &HistoryRoots,
+    today_start: u64,
+) -> HistoryFingerprint {
     let mut fingerprint = HistoryFingerprint {
         files: 0,
         max_modified_nanos: 0,
         sum_modified_nanos: 0,
+        sum_sizes: 0,
+        omp_mtime_nanos: 0,
+        omp_size: 0,
+        goose_mtime_nanos: 0,
+        goose_size: 0,
+        today_start,
     };
-    for (_, _, modified) in candidates {
+    for (_, _, modified, size) in candidates {
         fingerprint.files += 1;
         fingerprint.max_modified_nanos = fingerprint.max_modified_nanos.max(*modified);
         fingerprint.sum_modified_nanos = fingerprint.sum_modified_nanos.wrapping_add(*modified);
+        fingerprint.sum_sizes = fingerprint.sum_sizes.wrapping_add(*size);
     }
+    let omp_path = roots.omp_home.join("stats.db");
+    (fingerprint.omp_mtime_nanos, fingerprint.omp_size) = meta_stats(&omp_path);
+    (fingerprint.goose_mtime_nanos, fingerprint.goose_size) = meta_stats(&roots.goose_db);
     fingerprint
 }
 
@@ -197,7 +537,7 @@ fn history_fingerprint(candidates: &[(PathBuf, String, u64)]) -> HistoryFingerpr
 pub struct HistoryScanner {
     cache: HistoryCache,
     last_fingerprint: Option<HistoryFingerprint>,
-    last_scan: Option<std::time::Instant>,
+    last_scan: Option<Instant>,
 }
 
 impl HistoryScanner {
@@ -205,64 +545,76 @@ impl HistoryScanner {
         Self::default()
     }
 
-    /// Scan the default roots when the transcript fingerprint changed or 60
-    /// seconds have elapsed since the last scan. Returns `None` when no scan
-    /// ran.
-    pub fn recent_sessions(&mut self, limit: usize) -> Option<Vec<HistorySession>> {
-        let claude = claude_projects_dir();
-        let codex = codex_home();
-        let now = std::time::Instant::now();
+    /// Scan the default roots when the fingerprint changed or 60 seconds have
+    /// elapsed since the last scan. Returns `None` when no scan ran.
+    pub fn recent_history(&mut self, limit: usize) -> Option<HistoryFeed> {
+        let roots = HistoryRoots::default_roots();
+        let now = Instant::now();
         let force = self
             .last_scan
             .is_none_or(|last| now.duration_since(last) >= std::time::Duration::from_secs(60));
-        self.scan_in(&claude, &codex, limit, now, force)
+        self.scan_in(&roots, limit, now, today_start_secs(), force)
     }
 
     fn scan_in(
         &mut self,
-        claude_projects: &Path,
-        codex_home: &Path,
+        roots: &HistoryRoots,
         limit: usize,
-        now: std::time::Instant,
+        now: Instant,
+        today_start: u64,
         force: bool,
-    ) -> Option<Vec<HistorySession>> {
-        let candidates = candidate_files(claude_projects, codex_home);
-        let fingerprint = history_fingerprint(&candidates);
+    ) -> Option<HistoryFeed> {
+        let files = candidate_files(roots);
+        let fingerprint = history_fingerprint(&files, roots, today_start);
         if !force && self.last_fingerprint == Some(fingerprint) {
             return None;
         }
-        let rows = self.cache.scan_candidates(candidates, limit);
+        let feed = self
+            .cache
+            .history_with_files(roots, files, limit, today_start);
         self.last_fingerprint = Some(fingerprint);
         self.last_scan = Some(now);
-        Some(rows)
+        Some(feed)
     }
 }
 
-fn claude_projects_dir() -> PathBuf {
-    let home = std::env::var_os("HOME")
+fn home_dir() -> PathBuf {
+    std::env::var_os("HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+fn claude_projects_dir(home: &Path) -> PathBuf {
     let base = std::env::var_os("CLAUDE_CONFIG_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".claude"));
     base.join("projects")
 }
 
-fn codex_home() -> PathBuf {
+fn codex_home(home: &Path) -> PathBuf {
     if let Some(dir) = std::env::var_os("CODEX_HOME") {
         return PathBuf::from(dir);
     }
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
-        .unwrap_or_default();
     home.join(".codex")
+}
+
+/// Local midnight of today as Unix seconds, for the `today` summary.
+pub(crate) fn today_start_secs() -> u64 {
+    let now = Local::now();
+    let Some(midnight) = now.date_naive().and_hms_opt(0, 0, 0) else {
+        return 0;
+    };
+    Local
+        .from_local_datetime(&midnight)
+        .earliest()
+        .map(|dt| dt.timestamp().max(0) as u64)
+        .unwrap_or(0)
 }
 
 fn collect_files(
     root: &Path,
-    out: &mut Vec<(PathBuf, String, u64)>,
+    out: &mut Vec<FileCandidate>,
     keep: &dyn Fn(&str) -> bool,
     agent: &str,
 ) {
@@ -292,7 +644,7 @@ fn collect_files(
                     .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                     .map(|d| d.as_nanos() as u64)
                     .unwrap_or(0);
-                out.push((path, agent.to_string(), modified));
+                out.push((path, agent.to_string(), modified, meta.len()));
             }
         }
     }
@@ -435,6 +787,8 @@ fn parse_head(path: &Path, agent: &str, modified_nanos: u64) -> Option<HistorySe
         cwd,
         title,
         last_active: modified_nanos / 1_000_000_000,
+        tokens: 0,
+        cost: None,
     })
 }
 
@@ -465,7 +819,7 @@ fn content_text(content: &serde_json::Value) -> String {
     }
 }
 
-fn clean_text(raw: &str) -> String {
+pub(crate) fn clean_text(raw: &str) -> String {
     let mut text = raw.to_string();
     while let Some(start) = text.find("<system-reminder") {
         let Some(rel_end) = text[start..].find("</system-reminder>") else {
@@ -485,7 +839,7 @@ fn usable_prompt(text: &str) -> bool {
         && !text.starts_with("# AGENTS.md")
 }
 
-fn clip_title(text: &str) -> String {
+pub(crate) fn clip_title(text: &str) -> String {
     let text = sanitize_terminal_text(text);
     if text.chars().count() <= TITLE_LIMIT {
         return text;
@@ -505,6 +859,8 @@ pub fn history_logo(session: &HistorySession) -> crate::icons::WindowLogo {
     match session.agent.as_str() {
         "claude" => crate::icons::WindowLogo::ClaudeCode,
         "codex" => crate::icons::WindowLogo::Codex,
+        "omp" => crate::icons::WindowLogo::Omp,
+        "goose" => crate::icons::WindowLogo::Goose,
         _ => crate::icons::WindowLogo::Terminal,
     }
 }
@@ -517,8 +873,6 @@ pub fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-use std::io::Read as _;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -528,6 +882,80 @@ mod tests {
             std::fs::create_dir_all(parent).unwrap();
         }
         std::fs::write(path, contents).unwrap();
+    }
+
+    fn roots_for(dir: &Path, claude: &Path, codex: &Path) -> HistoryRoots {
+        HistoryRoots::new(
+            claude.to_path_buf(),
+            codex.to_path_buf(),
+            dir.join("omp"),
+            dir.join("goose").join("sessions.db"),
+        )
+    }
+
+    fn recent_rows(roots: &HistoryRoots, limit: usize) -> Vec<HistorySession> {
+        history_in(roots, limit, 0).rows
+    }
+
+    fn create_omp_db(path: &Path, rows: &[(&str, i64, i64, i64, f64)]) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS session_rollup;
+             CREATE TABLE session_rollup (
+                session_file TEXT PRIMARY KEY,
+                requests INTEGER NOT NULL,
+                started_at INTEGER NOT NULL,
+                ended_at INTEGER NOT NULL,
+                total_tokens INTEGER NOT NULL,
+                cost_total REAL NOT NULL,
+                unpriced INTEGER NOT NULL,
+                models TEXT,
+                tool_calls INTEGER NOT NULL
+            ) WITHOUT ROWID;",
+        )
+        .unwrap();
+        for (file, started, ended, tokens, cost) in rows {
+            conn.execute(
+                "INSERT INTO session_rollup (session_file, requests, started_at, ended_at, total_tokens, cost_total, unpriced, models, tool_calls) \
+                 VALUES (?1, 1, ?2, ?3, ?4, ?5, 0, NULL, 0)",
+                rusqlite::params![file, started, ended, tokens, cost],
+            )
+            .unwrap();
+        }
+    }
+
+    type GooseFixtureRow<'a> = (&'a str, &'a str, &'a str, &'a str, &'a str, Option<i64>);
+
+    fn create_goose_db(path: &Path, rows: &[GooseFixtureRow<'_>]) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL DEFAULT '',
+                description TEXT NOT NULL DEFAULT '',
+                working_dir TEXT NOT NULL,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                total_tokens INTEGER,
+                input_tokens INTEGER,
+                output_tokens INTEGER,
+                accumulated_total_tokens INTEGER
+            );",
+        )
+        .unwrap();
+        for (id, name, description, working_dir, updated_at, tokens) in rows {
+            conn.execute(
+                "INSERT INTO sessions (id, name, description, working_dir, updated_at, total_tokens) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                rusqlite::params![id, name, description, working_dir, updated_at, tokens],
+            )
+            .unwrap();
+        }
     }
 
     #[test]
@@ -543,6 +971,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let claude = dir.path().join("claude");
         let codex = dir.path().join("codex");
+        let roots = roots_for(dir.path(), &claude, &codex);
         write(
             &claude.join("proj").join("claude-session-1.jsonl"),
             concat!(
@@ -578,7 +1007,7 @@ mod tests {
                 "\n"
             ),
         );
-        let rows = recent_sessions_in(&claude, &codex, 10);
+        let rows = recent_rows(&roots, 10);
         assert_eq!(rows.len(), 2, "{rows:?}");
         assert_eq!(rows[0].agent, "codex");
         assert_eq!(rows[0].id, "codex-session-1");
@@ -589,8 +1018,8 @@ mod tests {
         assert_eq!(rows[1].cwd.as_deref(), Some("/work/alpha"));
         assert_eq!(rows[1].title, "fix the parser bug");
         assert!(rows[0].last_active >= rows[1].last_active);
-        assert_eq!(recent_sessions_in(&claude, &codex, 1).len(), 1);
-        assert!(recent_sessions_in(&claude, &codex, 0).is_empty());
+        assert_eq!(recent_rows(&roots, 1).len(), 1);
+        assert!(recent_rows(&roots, 0).is_empty());
     }
 
     #[test]
@@ -598,6 +1027,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let claude = dir.path().join("claude");
         let codex = dir.path().join("codex");
+        let roots = roots_for(dir.path(), &claude, &codex);
         let claude_file = |name: &str| {
             format!(
                 "{{\"type\":\"user\",\"cwd\":\"/work\",\"message\":{{\"content\":\"{name}\"}}}}\n"
@@ -620,12 +1050,12 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        let rows = recent_sessions_in(&claude, &codex, 2);
+        let rows = recent_rows(&roots, 2);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].id, "c3");
         assert_eq!(rows[1].agent, "codex");
         assert_eq!(rows[1].id, "codex-old");
-        let one = recent_sessions_in(&claude, &codex, 1);
+        let one = recent_rows(&roots, 1);
         assert_eq!(one.len(), 1);
         assert_eq!(one[0].id, "c3", "a single slot stays with the newest row");
     }
@@ -635,6 +1065,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let claude = dir.path().join("claude");
         let codex = dir.path().join("codex");
+        let roots = roots_for(dir.path(), &claude, &codex);
         write(
             &claude.join("p").join("only-noise.jsonl"),
             concat!(
@@ -644,8 +1075,9 @@ mod tests {
                 "\n"
             ),
         );
-        assert!(recent_sessions_in(&claude, &codex, 10).is_empty());
-        assert!(recent_sessions_in(&dir.path().join("absent"), &codex, 10).is_empty());
+        assert!(recent_rows(&roots, 10).is_empty());
+        let absent = roots_for(dir.path(), &dir.path().join("absent"), &codex);
+        assert!(recent_rows(&absent, 10).is_empty());
     }
 
     #[test]
@@ -653,6 +1085,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let claude = dir.path().join("claude");
         let codex = dir.path().join("codex");
+        let roots = roots_for(dir.path(), &claude, &codex);
         let long = "x".repeat(TITLE_LIMIT + 20);
         write(
             &claude.join("p").join("a.jsonl"),
@@ -660,14 +1093,14 @@ mod tests {
                 "{{\"type\":\"custom-title\",\"customTitle\":\"Named session\"}}\n{{\"type\":\"user\",\"message\":{{\"content\":\"{long}\"}}}}\n"
             ),
         );
-        let rows = recent_sessions_in(&claude, &codex, 10);
+        let rows = recent_rows(&roots, 10);
         assert_eq!(rows[0].title, "Named session");
 
         write(
             &claude.join("p").join("b.jsonl"),
             &format!("{{\"type\":\"user\",\"message\":{{\"content\":\"{long}\"}}}}\n"),
         );
-        let rows = recent_sessions_in(&claude, &codex, 10);
+        let rows = recent_rows(&roots, 10);
         let clipped = rows.iter().find(|r| r.id == "b").unwrap();
         assert_eq!(clipped.title.chars().count(), TITLE_LIMIT);
         assert!(clipped.title.ends_with('…'));
@@ -678,23 +1111,24 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let claude = dir.path().join("claude");
         let codex = dir.path().join("codex");
+        let roots = roots_for(dir.path(), &claude, &codex);
         let path = claude.join("p").join("cached.jsonl");
         write(
             &path,
             "{\"type\":\"user\",\"cwd\":\"/work\",\"message\":{\"content\":\"first title\"}}\n",
         );
         let mut cache = HistoryCache::new();
-        let first = cache.recent_sessions_in(&claude, &codex, 10);
+        let first = cache.history_in(&roots, 10, 0).rows;
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].title, "first title");
-        let cached = cache.recent_sessions_in(&claude, &codex, 10);
+        let cached = cache.history_in(&roots, 10, 0).rows;
         assert_eq!(cached, first);
         std::thread::sleep(std::time::Duration::from_millis(20));
         write(
             &path,
             "{\"type\":\"user\",\"cwd\":\"/work\",\"message\":{\"content\":\"second title\"}}\n",
         );
-        let updated = cache.recent_sessions_in(&claude, &codex, 10);
+        let updated = cache.history_in(&roots, 10, 0).rows;
         assert_eq!(updated.len(), 1);
         assert_eq!(updated[0].title, "second title");
     }
@@ -704,21 +1138,22 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let claude = dir.path().join("claude");
         let codex = dir.path().join("codex");
+        let roots = roots_for(dir.path(), &claude, &codex);
         write(
             &claude.join("p").join("one.jsonl"),
             "{\"type\":\"user\",\"message\":{\"content\":\"one\"}}\n",
         );
         let now = std::time::Instant::now();
         let mut scanner = HistoryScanner::new();
-        let first = scanner.scan_in(&claude, &codex, 10, now, false).unwrap();
+        let first = scanner.scan_in(&roots, 10, now, 0, false).unwrap().rows;
         assert_eq!(first.len(), 1);
         assert!(
             scanner
                 .scan_in(
-                    &claude,
-                    &codex,
+                    &roots,
                     10,
                     now + std::time::Duration::from_secs(2),
+                    0,
                     false,
                 )
                 .is_none()
@@ -729,13 +1164,14 @@ mod tests {
         );
         let second = scanner
             .scan_in(
-                &claude,
-                &codex,
+                &roots,
                 10,
                 now + std::time::Duration::from_secs(4),
+                0,
                 false,
             )
-            .unwrap();
+            .unwrap()
+            .rows;
         assert_eq!(second.len(), 2);
     }
 
@@ -744,14 +1180,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let claude = dir.path().join("claude");
         let codex = dir.path().join("codex");
+        let roots = roots_for(dir.path(), &claude, &codex);
         write(
             &claude.join("p").join("one.jsonl"),
             "{\"type\":\"user\",\"message\":{\"content\":\"one\"}}\n",
         );
         let now = std::time::Instant::now();
         let mut scanner = HistoryScanner::new();
-        let first = scanner.scan_in(&claude, &codex, 10, now, false).unwrap();
-        let again = scanner.scan_in(&claude, &codex, 10, now, true).unwrap();
+        let first = scanner.scan_in(&roots, 10, now, 0, false).unwrap().rows;
+        let again = scanner.scan_in(&roots, 10, now, 0, true).unwrap().rows;
         assert_eq!(again, first);
     }
 
@@ -760,6 +1197,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let claude = dir.path().join("claude");
         let codex = dir.path().join("codex");
+        let roots = roots_for(dir.path(), &claude, &codex);
         let path = claude.join("p").join("one.jsonl");
         write(
             &path,
@@ -767,7 +1205,7 @@ mod tests {
         );
         let now = std::time::Instant::now();
         let mut scanner = HistoryScanner::new();
-        let first = scanner.scan_in(&claude, &codex, 10, now, false).unwrap();
+        let first = scanner.scan_in(&roots, 10, now, 0, false).unwrap().rows;
         assert_eq!(first[0].title, "first title");
         std::thread::sleep(std::time::Duration::from_millis(20));
         write(
@@ -776,13 +1214,195 @@ mod tests {
         );
         let updated = scanner
             .scan_in(
-                &claude,
-                &codex,
+                &roots,
                 10,
                 now + std::time::Duration::from_secs(2),
+                0,
                 false,
             )
-            .unwrap();
+            .unwrap()
+            .rows;
         assert_eq!(updated[0].title, "second title");
+    }
+
+    #[test]
+    fn cache_invalidates_when_usage_db_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join("claude");
+        let codex = dir.path().join("codex");
+        let roots = roots_for(dir.path(), &claude, &codex);
+        let db = roots.omp_home.join("stats.db");
+        let now = now_secs();
+        let session_file = dir.path().join("omp/session.jsonl");
+        write(
+            &session_file,
+            "{\"type\":\"title\",\"title\":\"Omp session\"}\n{\"type\":\"session\",\"cwd\":\"/work/omp\"}\n",
+        );
+        create_omp_db(
+            &db,
+            &[(
+                session_file.to_str().unwrap(),
+                (now as i64) * 1000,
+                (now as i64) * 1000,
+                12_000,
+                0.04,
+            )],
+        );
+        let today_start = now.saturating_sub(60);
+        let mut cache = HistoryCache::new();
+        let first = cache.history_in(&roots, 10, today_start);
+        assert_eq!(first.rows.len(), 1);
+        assert_eq!(first.rows[0].agent, "omp");
+        assert_eq!(first.rows[0].tokens, 12_000);
+        assert_eq!(first.rows[0].cost, Some(0.04));
+        assert_eq!(first.rows[0].title, "Omp session");
+        assert_eq!(first.rows[0].cwd.as_deref(), Some("/work/omp"));
+        assert_eq!(first.today.sessions, 1);
+        assert_eq!(first.today.tokens, 12_000);
+        assert_eq!(first.today.cost, Some(0.04));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        create_omp_db(
+            &db,
+            &[(
+                session_file.to_str().unwrap(),
+                (now as i64) * 1000,
+                (now as i64) * 1000,
+                30_000,
+                0.09,
+            )],
+        );
+        let updated = cache.history_in(&roots, 10, today_start);
+        assert_eq!(updated.rows[0].tokens, 30_000);
+        assert_eq!(updated.today.tokens, 30_000);
+    }
+
+    #[test]
+    fn merges_all_sources_and_sums_today_beyond_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join("claude");
+        let codex = dir.path().join("codex");
+        let roots = roots_for(dir.path(), &claude, &codex);
+        let now = now_secs();
+        let now_ms = (now as i64) * 1000;
+        let yesterday_ms = ((now.saturating_sub(7200)) as i64) * 1000;
+        // claude session today (no usage yet)
+        write(
+            &claude.join("p").join("claude-1.jsonl"),
+            "{\"type\":\"user\",\"cwd\":\"/work/claude\",\"message\":{\"content\":\"claude task\"}}\n",
+        );
+        // codex session today with a token_count event
+        write(
+            &codex.join("sessions").join("rollout-1.jsonl"),
+            concat!(
+                "{\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-1\",\"cwd\":\"/work/codex\"}}\n",
+                "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"codex task\"}]}}\n",
+                "{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"total_tokens\":22000}}}}\n",
+            ),
+        );
+        // omp sessions: one today, one two hours ago
+        let omp_today = dir.path().join("omp/sessions/today.jsonl");
+        let omp_old = dir.path().join("omp/sessions/old.jsonl");
+        write(
+            &omp_today,
+            "{\"type\":\"title\",\"title\":\"omp today\"}\n{\"type\":\"session\",\"cwd\":\"/work/omp\"}\n",
+        );
+        write(&omp_old, "{\"type\":\"session\",\"cwd\":\"/work/omp\"}\n");
+        create_omp_db(
+            &roots.omp_home.join("stats.db"),
+            &[
+                (omp_today.to_str().unwrap(), now_ms, now_ms, 50_000, 0.25),
+                (
+                    omp_old.to_str().unwrap(),
+                    yesterday_ms,
+                    yesterday_ms,
+                    1_000,
+                    0.01,
+                ),
+            ],
+        );
+        // goose session today
+        let today_stamp = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        create_goose_db(
+            &roots.goose_db,
+            &[
+                (
+                    "g1",
+                    "Goose today",
+                    "",
+                    "/work/goose",
+                    &today_stamp,
+                    Some(5_000),
+                ),
+                (
+                    "g2",
+                    "Goose old",
+                    "",
+                    "/work/goose",
+                    "2020-01-01 00:00:00",
+                    Some(700),
+                ),
+            ],
+        );
+        let today_start = now.saturating_sub(60);
+        let feed = history_in(&roots, 10, today_start);
+        assert_eq!(feed.rows.len(), 6, "{:?}", feed.rows);
+        let agents: HashSet<&str> = feed.rows.iter().map(|r| r.agent.as_str()).collect();
+        assert_eq!(agents, HashSet::from(["claude", "codex", "omp", "goose"]));
+        let omp_row = feed
+            .rows
+            .iter()
+            .find(|r| r.agent == "omp" && r.id == omp_today.to_str().unwrap())
+            .unwrap();
+        assert_eq!(omp_row.tokens, 50_000);
+        assert_eq!(omp_row.cost, Some(0.25));
+        assert_eq!(omp_row.title, "omp today");
+        let codex_row = feed.rows.iter().find(|r| r.agent == "codex").unwrap();
+        assert_eq!(codex_row.tokens, 22_000);
+        assert_eq!(codex_row.cost, None);
+        let goose_row = feed.rows.iter().find(|r| r.agent == "goose").unwrap();
+        assert_eq!(goose_row.tokens, 5_000);
+        assert_eq!(goose_row.cost, None);
+        // today: claude + codex files (2) + omp today (1) + goose today (1)
+        assert_eq!(feed.today.sessions, 4);
+        assert_eq!(feed.today.tokens, 22_000 + 50_000 + 5_000);
+        assert_eq!(feed.today.cost, Some(0.25));
+        assert_eq!(feed.today.agents, 4);
+        // limit only trims rows, never the today summary
+        let limited = history_in(&roots, 1, today_start);
+        assert_eq!(limited.rows.len(), 1);
+        assert_eq!(limited.today, feed.today);
+    }
+
+    #[test]
+    fn claude_usage_is_summed_in_cache_and_today() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join("claude");
+        let codex = dir.path().join("codex");
+        let roots = roots_for(dir.path(), &claude, &codex);
+        let path = claude.join("p").join("claude.jsonl");
+        let first = concat!(
+            "{\"type\":\"user\",\"cwd\":\"/work/claude\",\"message\":{\"content\":\"work\"}}\n",
+            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"usage\":{\"input_tokens\":1000,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":200,\"output_tokens\":50}}}\n",
+        );
+        write(&path, first);
+        let today_start = now_secs().saturating_sub(60);
+        let mut cache = HistoryCache::new();
+        let feed = cache.history_in(&roots, 10, today_start);
+        assert_eq!(feed.rows.len(), 1);
+        assert_eq!(feed.rows[0].agent, "claude");
+        assert_eq!(feed.rows[0].tokens, 1250);
+        assert_eq!(feed.rows[0].cost, None);
+        assert_eq!(feed.today.sessions, 1);
+        assert_eq!(feed.today.tokens, 1250);
+        assert_eq!(feed.today.cost, None);
+        assert_eq!(feed.today.agents, 1);
+
+        let grown = format!(
+            "{first}{{\"type\":\"assistant\",\"message\":{{\"role\":\"assistant\",\"usage\":{{\"input_tokens\":500,\"output_tokens\":100}}}}}}\n"
+        );
+        write(&path, &grown);
+        let updated = cache.history_in(&roots, 10, today_start);
+        assert_eq!(updated.rows[0].tokens, 1850);
+        assert_eq!(updated.today.tokens, 1850);
     }
 }
