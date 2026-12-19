@@ -1000,6 +1000,63 @@ fn collect_files(
     }
 }
 
+/// Read one newline-terminated line, copying at most `max` bytes of it.
+///
+/// Transcript heads are full of attachment and api-request-blob lines that
+/// can dwarf the whole head window; `read_line` would copy every one of
+/// them into memory before the caller could skip it. This reads from the
+/// BufReader's internal buffer and accumulates only until the line is
+/// known to exceed `max` — from there the rest of the line is consumed
+/// without storing. `bytes` is cleared per call and holds the full line
+/// (newline included) when it fit; a skipped line leaves it empty. The
+/// byte count returned is the line's full length either way, and a line
+/// cut short by EOF is returned like `read_line` returns it.
+fn read_line_bounded<R: BufRead>(
+    reader: &mut R,
+    bytes: &mut Vec<u8>,
+    max: usize,
+) -> std::io::Result<usize> {
+    bytes.clear();
+    let mut consumed = 0usize;
+    loop {
+        let chunk = match reader.fill_buf() {
+            Ok(chunk) => chunk,
+            // A line cut short by an error keeps what it read; a line cut
+            // by EOF the same. The byte count says how much of the line
+            // was seen either way.
+            Err(_) if consumed > 0 => return Ok(consumed),
+            Err(e) => return Err(e),
+        };
+        if chunk.is_empty() {
+            return Ok(consumed);
+        }
+        // Copy inside the borrow; consume only after it ends.
+        let (advance, end_of_line) = match chunk.iter().position(|byte| *byte == b'\n') {
+            Some(pos) => {
+                if consumed + pos < max {
+                    bytes.extend_from_slice(&chunk[..pos + 1]);
+                } else {
+                    bytes.clear();
+                }
+                (pos + 1, true)
+            }
+            None => {
+                if consumed + chunk.len() > max {
+                    bytes.clear();
+                } else {
+                    bytes.extend_from_slice(chunk);
+                }
+                (chunk.len(), false)
+            }
+        };
+        reader.consume(advance);
+        consumed += advance;
+        if end_of_line {
+            return Ok(consumed);
+        }
+    }
+}
+
 fn parse_head(path: &Path, agent: &str, modified_nanos: u64) -> Option<HistorySession> {
     if agent == "grok" {
         return parse_grok_head(path, modified_nanos);
@@ -1009,7 +1066,6 @@ fn parse_head(path: &Path, agent: &str, modified_nanos: u64) -> Option<HistorySe
     }
     let file = std::fs::File::open(path).ok()?;
     let mut reader = BufReader::new(file.take(HEAD_BYTES as u64));
-    let mut line = String::new();
     let stem = path.file_stem()?.to_string_lossy().to_string();
     let mut id = if agent == "claude" {
         stem
@@ -1023,9 +1079,9 @@ fn parse_head(path: &Path, agent: &str, modified_nanos: u64) -> Option<HistorySe
     let mut codex_subagent = false;
     let is_claude = agent == "claude";
     let mut lines = 0usize;
+    let mut line_bytes: Vec<u8> = Vec::new();
     loop {
-        line.clear();
-        let n = reader.read_line(&mut line).ok()?;
+        let n = read_line_bounded(&mut reader, &mut line_bytes, HEAD_LINE_SKIP).ok()?;
         if n == 0 {
             break;
         }
@@ -1033,11 +1089,13 @@ fn parse_head(path: &Path, agent: &str, modified_nanos: u64) -> Option<HistorySe
         if lines > HEAD_LINES {
             break;
         }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+        if line_bytes.is_empty() {
+            // A blob line over the copy limit: consumed, never stored.
             continue;
         }
-        if line.len() > HEAD_LINE_SKIP {
+        let line = String::from_utf8_lossy(&line_bytes);
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
             continue;
         }
         let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
@@ -1905,6 +1963,51 @@ mod tests {
         assert_eq!(rows[0].cwd.as_deref(), Some("/work/sandx"));
         assert_eq!(rows[0].title, "sandx VM boot time");
         assert_eq!(rows[0].model.as_deref(), Some("glm-5.3"));
+    }
+
+    #[test]
+    fn bounded_reader_copies_blobs_only_up_to_the_limit() {
+        let max = 64;
+        let blob: String = "y".repeat(max * 3);
+        let raw = format!("a\n{blob}\nb\npartial-no-newline");
+        let mut reader = BufReader::new(std::io::Cursor::new(raw.into_bytes()));
+        let mut bytes: Vec<u8> = Vec::new();
+
+        // Short line: stored whole, newline included.
+        assert_eq!(read_line_bounded(&mut reader, &mut bytes, max).unwrap(), 2);
+        assert_eq!(bytes, b"a\n");
+
+        // A line three times the limit: fully consumed, nothing stored.
+        assert_eq!(
+            read_line_bounded(&mut reader, &mut bytes, max).unwrap(),
+            blob.len() + 1
+        );
+        assert!(bytes.is_empty(), "blob not copied: {:?}", bytes.len());
+
+        // The line after the blob is intact — the reader did not lose its
+        // place consuming what it never stored.
+        assert_eq!(read_line_bounded(&mut reader, &mut bytes, max).unwrap(), 2);
+        assert_eq!(bytes, b"b\n");
+
+        // EOF without a newline returns the partial line, like read_line.
+        assert_eq!(
+            read_line_bounded(&mut reader, &mut bytes, max).unwrap(),
+            "partial-no-newline".len()
+        );
+        assert_eq!(bytes, b"partial-no-newline");
+        assert_eq!(read_line_bounded(&mut reader, &mut bytes, max).unwrap(), 0);
+
+        // A line exactly at the limit is a real line, not a blob: the
+        // boundary is exclusive on the skip side.
+        let edge: String = "z".repeat(max - 1); // + newline = max bytes
+        let mut edge_reader =
+            BufReader::new(std::io::Cursor::new(format!("{edge}\n").into_bytes()));
+        let mut edge_bytes: Vec<u8> = Vec::new();
+        assert_eq!(
+            read_line_bounded(&mut edge_reader, &mut edge_bytes, max).unwrap(),
+            max
+        );
+        assert_eq!(edge_bytes.len(), max);
     }
 
     #[test]
