@@ -686,6 +686,74 @@ fn search_json_shape_empty_and_populated() {
 }
 
 #[test]
+fn files_json_shape_query_and_missing_selection() {
+    let (home, dir, project) = fixture("file-host");
+    std::fs::create_dir(dir.join("src")).unwrap();
+    std::fs::write(dir.join("zeta.txt"), "z\n").unwrap();
+    std::fs::write(dir.join("alpha.rs"), "a\n").unwrap();
+    std::fs::write(dir.join("src").join("lib.rs"), "l\n").unwrap();
+    std::fs::write(dir.join(".hidden"), "h\n").unwrap();
+    let id = project["id"].as_str().unwrap();
+
+    let v = run_json(home.path(), &["files", "--project", id, "--format", "json"]);
+    let obj = v.as_object().expect("files JSON must be an object");
+    let mut keys: Vec<&str> = obj.keys().map(|k| k.as_str()).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "files",
+            "project_id",
+            "project_name",
+            "query",
+            "root_path",
+            "total",
+            "truncated",
+        ],
+        "files JSON key set must stay stable: {v}"
+    );
+    assert_eq!(v["project_id"], project["id"]);
+    assert_eq!(v["project_name"], project["name"]);
+    assert_eq!(v["root_path"], project["root_path"]);
+    assert_eq!(
+        v["files"],
+        serde_json::json!(["alpha.rs", "src/lib.rs", "zeta.txt"])
+    );
+    assert!(v["query"].is_null());
+    assert_eq!(v["total"], 3);
+    assert_eq!(v["truncated"], false);
+
+    let filtered = run_json(
+        home.path(),
+        &[
+            "files",
+            "--project",
+            id,
+            "--query",
+            "LIB",
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(filtered["files"], serde_json::json!(["src/lib.rs"]));
+    assert_eq!(filtered["total"], 1);
+    assert_eq!(filtered["query"], "LIB");
+
+    let empty_home = tempfile::tempdir().unwrap();
+    let none = run_json(
+        empty_home.path(),
+        &["files", "--session", "session:missing", "--format", "json"],
+    );
+    assert!(none["project_id"].is_null());
+    assert!(none["project_name"].is_null());
+    assert!(none["root_path"].is_null());
+    assert!(none["query"].is_null());
+    assert_eq!(none["files"], serde_json::json!([]));
+    assert_eq!(none["total"], 0);
+    assert_eq!(none["truncated"], false);
+}
+
+#[test]
 fn info_json_shape() {
     let (home, _dir, _project) = fixture("byid");
     let v = run_json(home.path(), &["info", "byid", "--format", "json"]);

@@ -31,6 +31,139 @@ pub const MAX_ENTRIES: usize = 200;
 /// plus room to know it continues, not a whole file.
 pub const MAX_FILE_BYTES: u64 = 64 * 1024;
 
+/// Rex's picker accepts at most 2,000 items. Quick-open lists at most this
+/// many paths at a time; the Lua action narrows larger projects with a query.
+pub const MAX_QUICK_OPEN_FILES: usize = 2000;
+
+/// The relative file paths found under one project root, with the uncapped
+/// match count so the caller can tell when it needs to narrow the list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileListing {
+    pub files: Vec<String>,
+    pub total: usize,
+    pub truncated: bool,
+}
+
+/// Lists a project's files for quick-open, capped at
+/// [`MAX_QUICK_OPEN_FILES`]. Hidden entries stay out, directory symlinks are
+/// followed only when they do not loop back to an ancestor, and the descent
+/// stops at [`MAX_TREE_DEPTH`], matching the panel tree's rules.
+pub fn list_project_files(root: &std::path::Path, query: Option<&str>) -> FileListing {
+    list_project_files_limited(root, query, MAX_QUICK_OPEN_FILES)
+}
+
+pub(crate) fn list_project_files_limited(
+    root: &std::path::Path,
+    query: Option<&str>,
+    limit: usize,
+) -> FileListing {
+    let query = query
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .map(str::to_lowercase);
+    let mut files = Vec::new();
+    let mut ancestors = Vec::new();
+    collect_project_files(root, "", 0, query.as_deref(), &mut ancestors, &mut files);
+    files.sort();
+    let total = files.len();
+    let truncated = total > limit;
+    files.truncate(limit);
+    FileListing {
+        files,
+        total,
+        truncated,
+    }
+}
+
+fn collect_project_files(
+    root: &std::path::Path,
+    rel: &str,
+    depth: usize,
+    query: Option<&str>,
+    ancestors: &mut Vec<std::path::PathBuf>,
+    out: &mut Vec<String>,
+) {
+    if depth >= MAX_TREE_DEPTH {
+        return;
+    }
+    let dir = if rel.is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(rel)
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    let canonical = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+    if ancestors.iter().any(|seen| seen == &canonical) {
+        return;
+    }
+    ancestors.push(canonical);
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        let target = if kind.is_symlink() {
+            std::fs::metadata(entry.path()).ok()
+        } else {
+            entry.metadata().ok()
+        };
+        let Some(target) = target else {
+            continue;
+        };
+        let child_rel = if rel.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel}/{name}")
+        };
+        if target.is_dir() {
+            collect_project_files(root, &child_rel, depth + 1, query, ancestors, out);
+        } else if target.is_file() {
+            if let Some(q) = query
+                && !child_rel.to_lowercase().contains(q)
+            {
+                continue;
+            }
+            out.push(child_rel);
+        }
+    }
+    ancestors.pop();
+}
+
+/// Resolves a quick-open path against a project root. Only plain relative
+/// components are accepted, so `.`/`..`/absolute paths cannot escape the
+/// root; the target must be an existing regular file. Symlinks inside the
+/// root are allowed, matching the panel tree's own listings.
+pub fn resolve_project_file(
+    root: &std::path::Path,
+    rel: &str,
+) -> anyhow::Result<std::path::PathBuf> {
+    use std::path::{Component, Path};
+
+    let path = Path::new(rel);
+    if rel.is_empty()
+        || path.is_absolute()
+        || path
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        anyhow::bail!(
+            "path must be relative to the project root with no '.' or '..' components: {rel}"
+        );
+    }
+    let joined = root.join(path);
+    let metadata = std::fs::metadata(&joined)
+        .map_err(|error| anyhow::anyhow!("file not found: {rel} ({error})"))?;
+    if !metadata.is_file() {
+        anyhow::bail!("not a regular file: {rel}");
+    }
+    Ok(joined)
+}
+
 /// Builds the tree for `root`, honouring `expanded`. Directories first, then
 /// files, each alphabetically — the order a file browser uses, and the one
 /// that keeps a folder's children next to its own row. Unreadable

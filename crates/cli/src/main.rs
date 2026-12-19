@@ -66,6 +66,18 @@ enum Commands {
     Info { name_or_id: String },
     /// Toggle favorite flag on a project
     Favorite { name_or_id: String },
+    /// List a project's files (relative paths) for quick-open
+    Files {
+        /// Project name or id; omitted means the session's selected project
+        #[arg(long)]
+        project: Option<String>,
+        /// Rex session whose stored panel selection is used when --project is absent
+        #[arg(long, value_name = "SESSION")]
+        session: Option<String>,
+        /// Case-insensitive substring filter on relative paths
+        #[arg(long)]
+        query: Option<String>,
+    },
     /// Scan configured discovery roots; candidates NOT auto-registered
     Discover,
     /// Refresh availability of registered projects
@@ -532,6 +544,84 @@ fn main() -> Result<()> {
                     p.name,
                     p.id
                 ),
+            }
+        }
+        Commands::Files {
+            project,
+            session,
+            query,
+        } => {
+            let dir = data_dir();
+            let selected = match project {
+                Some(reference) => Some(commands::resolve(&registry, &reference)?),
+                None => {
+                    let session_id = session
+                        .ok_or_else(|| anyhow::anyhow!("files needs --project or --session"))?;
+                    let stored =
+                        rex_explorer_cli::panel::read_selection(&dir, Some(session_id.as_str()));
+                    match stored {
+                        Some(reference) => match commands::resolve(&registry, &reference) {
+                            Ok(project) => Some(project),
+                            Err(rex_explorer_core::Error::NotFound(_)) => None,
+                            Err(error) => return Err(error.into()),
+                        },
+                        None => None,
+                    }
+                }
+            };
+            let listing = match &selected {
+                Some(project) => {
+                    if !project.root_path.is_dir() {
+                        anyhow::bail!(
+                            "project path is not a directory: {}",
+                            project.root_path.display()
+                        );
+                    }
+                    Some(rex_explorer_cli::panel::list_project_files(
+                        &project.root_path,
+                        query.as_deref(),
+                    ))
+                }
+                None => None,
+            };
+            match format {
+                Format::Json => {
+                    let value = match (&selected, &listing) {
+                        (Some(project), Some(listing)) => serde_json::json!({
+                            "project_id": project.id.to_string(),
+                            "project_name": project.name,
+                            "root_path": project.root_path.display().to_string(),
+                            "query": query,
+                            "files": listing.files,
+                            "total": listing.total,
+                            "truncated": listing.truncated,
+                        }),
+                        _ => serde_json::json!({
+                            "project_id": serde_json::Value::Null,
+                            "project_name": serde_json::Value::Null,
+                            "root_path": serde_json::Value::Null,
+                            "query": query,
+                            "files": Vec::<String>::new(),
+                            "total": 0,
+                            "truncated": false,
+                        }),
+                    };
+                    println!("{}", serde_json::to_string_pretty(&value)?);
+                }
+                Format::Table => match (&selected, &listing) {
+                    (Some(_), Some(listing)) => {
+                        for rel in &listing.files {
+                            println!("{rel}");
+                        }
+                        if listing.truncated {
+                            println!(
+                                "... and {} more (use --query to narrow)",
+                                listing.total - listing.files.len()
+                            );
+                        }
+                    }
+                    _ => println!("no selected project"),
+                },
             }
         }
         Commands::Discover => {

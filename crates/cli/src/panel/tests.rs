@@ -1855,3 +1855,86 @@ fn generation_increments_without_mtime_change() {
     write_session_snapshot(dir.path(), &sid, None).unwrap();
     assert_eq!(cache_generation(dir.path(), &sid), Some(2));
 }
+
+#[test]
+fn project_file_listing_sorts_recursively_and_skips_hidden_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(root.join("zeta.txt"), "z").unwrap();
+    std::fs::write(root.join("alpha.rs"), "a").unwrap();
+    std::fs::write(root.join("src/lib.rs"), "l").unwrap();
+    std::fs::write(root.join(".hidden"), "h").unwrap();
+    std::fs::create_dir(root.join(".git")).unwrap();
+    std::fs::write(root.join(".git/config"), "c").unwrap();
+
+    let listing = super::files::list_project_files(root, None);
+    assert_eq!(
+        listing.files,
+        vec!["alpha.rs", "src/lib.rs", "zeta.txt"],
+        "sorted relative paths, hidden files and hidden directories excluded"
+    );
+    assert_eq!(listing.total, 3);
+    assert!(!listing.truncated);
+}
+
+#[test]
+fn project_file_listing_filters_case_insensitively() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(root.join("README.md"), "readme").unwrap();
+    std::fs::write(root.join("src/lib.rs"), "lib").unwrap();
+
+    let listing = super::files::list_project_files(root, Some("LIB"));
+    assert_eq!(listing.files, vec!["src/lib.rs"]);
+    assert_eq!(listing.total, 1);
+
+    let empty = super::files::list_project_files(root, Some("  "));
+    assert_eq!(empty.files.len(), 2, "blank query means no filter");
+}
+
+#[test]
+fn project_file_listing_caps_results_and_reports_total() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        std::fs::write(root.join(name), "x").unwrap();
+    }
+    let listing = super::files::list_project_files_limited(root, None, 2);
+    assert_eq!(listing.files, vec!["a.txt", "b.txt"]);
+    assert_eq!(listing.total, 3);
+    assert!(listing.truncated);
+}
+
+#[cfg(unix)]
+#[test]
+fn project_file_listing_stops_at_a_directory_symlink_cycle() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("a.txt"), "a").unwrap();
+    symlink(root, root.join("loop")).unwrap();
+
+    let listing = super::files::list_project_files(root, None);
+    assert_eq!(listing.files, vec!["a.txt"]);
+}
+
+#[test]
+fn resolve_project_file_accepts_relative_files_and_rejects_escapes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(root.join("src/lib.rs"), "lib").unwrap();
+
+    let resolved = super::files::resolve_project_file(root, "src/lib.rs").unwrap();
+    assert_eq!(resolved, root.join("src/lib.rs"));
+
+    for bad in ["", "../x", "/abs", ".", "src", "src/..", "src/../x"] {
+        assert!(
+            super::files::resolve_project_file(root, bad).is_err(),
+            "{bad:?} must be rejected"
+        );
+    }
+}
