@@ -75,7 +75,14 @@ impl RexEvents {
                     continue;
                 }
                 last_wake = Some(now);
-                if sink.send(PanelInput::Wake).is_err() {
+                // A structural event doubles as the ensure-tabs backfill
+                // trigger; everything else is just a redraw wake.
+                let input = if is_structural_event(&line) {
+                    PanelInput::StructuralWake
+                } else {
+                    PanelInput::Wake
+                };
+                if sink.send(input).is_err() {
                     break;
                 }
             }
@@ -142,13 +149,42 @@ impl<W> Default for EventWatch<W> {
 /// status, processes, working directories or layout matters. Pure output
 /// streaming events do not.
 pub(crate) fn is_relevant_event(line: &str) -> bool {
-    let line = line.trim();
-    if line.is_empty() {
-        return false;
-    }
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+    event_kind(line).is_some()
+}
+
+/// Whether one event line is a window/tab layout change: the signal the
+/// `--ensure-tabs` backfill runs on immediately. A bare "New Tab" makes a
+/// window with no panel, and only this event says one exists — the timed
+/// poll alone leaves the new tab sidebar-less until the fallback interval.
+pub(crate) fn is_structural_event(line: &str) -> bool {
+    let Some(kind) = event_kind(line) else {
         return false;
     };
+    const STRUCTURAL: &[&str] = &[
+        "window_created",
+        "window_removed",
+        "window_closed",
+        "window_renamed",
+        "block_created",
+        "block_removed",
+        "block_closed",
+        "block_exited",
+        "layout_changed",
+        "active_window_changed",
+    ];
+    STRUCTURAL.iter().any(|needle| kind == *needle)
+}
+
+/// The unwrapped, lowercased event kind of one stream line, or `None` when
+/// the line is malformed, empty, or a pure output event. Unwraps the
+/// session/block envelopes first so client join/leave noise never looks
+/// like a session event.
+fn event_kind(line: &str) -> Option<String> {
+    let line = line.trim();
+    if line.is_empty() {
+        return None;
+    }
+    let value = serde_json::from_str::<serde_json::Value>(line).ok()?;
     let top = value.get("type").and_then(|v| v.as_str()).unwrap_or("");
     // Session events arrive wrapped: `{type:"session_event", payload:{event:
     // {...}}}`. Block events are wrapped one more time and carry the real
@@ -156,9 +192,7 @@ pub(crate) fn is_relevant_event(line: &str) -> bool {
     // matching so client join/leave noise never looks like a session event.
     let raw_kind = match top {
         "session_event" => {
-            let Some(inner) = value.pointer("/payload/event") else {
-                return false;
-            };
+            let inner = value.pointer("/payload/event")?;
             let inner_type = inner.get("type").and_then(|v| v.as_str()).unwrap_or("");
             if inner_type == "block_event" {
                 inner
@@ -177,20 +211,23 @@ pub(crate) fn is_relevant_event(line: &str) -> bool {
     };
     let kind = raw_kind.to_ascii_lowercase();
     if kind.is_empty() {
-        return false;
+        return None;
     }
     if kind.contains("output")
         || kind.contains("scrollback")
         || kind.contains("stream")
         || kind.contains("data")
     {
-        return false;
+        return None;
     }
     const RELEVANT: &[&str] = &[
         "session", "window", "tab", "block", "title", "status", "process", "pwd", "layout",
         "focus", "rename", "create", "close", "remove", "attach", "detach", "exit", "start",
     ];
-    RELEVANT.iter().any(|needle| kind.contains(needle))
+    RELEVANT
+        .iter()
+        .any(|needle| kind.contains(needle))
+        .then_some(kind)
 }
 
 #[cfg(test)]
@@ -240,6 +277,34 @@ mod tests {
         assert!(!is_relevant_event("not json"));
         assert!(!is_relevant_event(""));
         assert!(!is_relevant_event("{}"));
+    }
+
+    #[test]
+    fn structural_events_flag_the_tab_backfill_signal() {
+        // A bare "New Tab": the event the ensure-tabs backfill must react to
+        // within one wakeup, not one fallback interval.
+        assert!(is_structural_event(
+            r#"{"type":"window_created","payload":{"window_id":"window:new"}}"#
+        ));
+        assert!(is_structural_event(
+            r#"{"type":"session_event","payload":{"session_id":"session:x","event":{"type":"active_window_changed","payload":{"window_id":"window:y"}}}}"#
+        ));
+        assert!(is_structural_event(
+            r#"{"type":"session_event","payload":{"event":{"type":"block_event","payload":{"name":"block_created","payload":{}}}}}"#
+        ));
+        // State and status changes matter for the redraw but not for the
+        // backfill: they must not spend the structural signal.
+        assert!(!is_structural_event(
+            r#"{"type":"title_changed","title":"x"}"#
+        ));
+        assert!(!is_structural_event(r#"{"type":"program_status_changed"}"#));
+        assert!(!is_structural_event(
+            r#"{"type":"session_event","payload":{"event":{"type":"block_event","payload":{"name":"process_changed","payload":{}}}}}"#
+        ));
+        assert!(!is_structural_event(
+            r#"{"type":"session_event","payload":{"event":{"type":"block_event","payload":{"name":"output","payload":{}}}}}"#
+        ));
+        assert!(!is_structural_event("not json"));
     }
 
     #[test]

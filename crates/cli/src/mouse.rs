@@ -85,6 +85,12 @@ pub enum PanelInput {
     /// A Rex event said the panel's data changed; redraw without waiting
     /// for the next timed tick. Carries no action of its own.
     Wake,
+    /// A Rex event said the session's window/tab layout changed (a window
+    /// or block was created, closed, or removed). In addition to waking the
+    /// redraw like `Wake`, this is the signal the `--ensure-tabs` backfill
+    /// runs on immediately instead of waiting for its fallback interval —
+    /// a new tab gets its sidebar within one wakeup, not one poll later.
+    StructuralWake,
 }
 
 /// The SGR mouse press a parser recognized. `M` is a press, `m` a release;
