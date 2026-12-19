@@ -1741,3 +1741,117 @@ fn transient_action_notice_replaces_the_footer_line() {
     let plain_last = plain.text.lines().last().unwrap_or_default();
     assert!(!plain_last.contains("switch window"), "{plain_last:?}");
 }
+
+struct RexBinGuard {
+    previous: Option<std::ffi::OsString>,
+}
+
+impl RexBinGuard {
+    fn set(path: &std::path::Path) -> Self {
+        let previous = std::env::var_os("REX_EXPLORER_REX_BIN");
+        // The workspace test suite runs with --test-threads=1.
+        unsafe { std::env::set_var("REX_EXPLORER_REX_BIN", path) };
+        Self { previous }
+    }
+}
+
+impl Drop for RexBinGuard {
+    fn drop(&mut self) {
+        match &self.previous {
+            Some(value) => unsafe { std::env::set_var("REX_EXPLORER_REX_BIN", value) },
+            None => unsafe { std::env::remove_var("REX_EXPLORER_REX_BIN") },
+        }
+    }
+}
+
+fn fake_rex(root: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let script = root.join("fake-rex");
+    let ls = root.join("ls.json");
+    let windows = root.join("windows.json");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\ndir=$(dirname \"$0\")\ncase \"$1 $2\" in\n  \"ls --json\") cat \"$dir/ls.json\" ;;\n  \"window ls\") cat \"$dir/windows.json\" ;;\n  *) exit 1 ;;\nesac\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(&windows, r#"{"active_window_id":null,"windows":[]}"#).unwrap();
+    (script, ls)
+}
+
+fn session_row(id: &str, label: &str) -> PanelSession {
+    PanelSession {
+        label: label.to_string(),
+        session_id: id.to_string(),
+        current: false,
+        tabs: Vec::new(),
+    }
+}
+
+#[test]
+fn leader_wake_polls_and_writes_snapshot_before_returning() {
+    let dir = tempfile::tempdir().unwrap();
+    let (script, ls) = fake_rex(dir.path());
+    let _guard = RexBinGuard::set(&script);
+    let sid = format!("session:leader-test-{}", std::process::id());
+    std::fs::write(
+        &ls,
+        r#"{"sessions":[{"session_id":"session:a","label":"Alpha"}]}"#,
+    )
+    .unwrap();
+    let mut refresh = SessionRefresh::new();
+    let first = refresh.sessions(Some(&sid), dir.path()).unwrap();
+    assert!(refresh.is_leader());
+    assert_eq!(first[0].label, "Alpha");
+    assert_eq!(cache_generation(dir.path(), &sid), Some(1));
+
+    std::fs::write(
+        &ls,
+        r#"{"sessions":[{"session_id":"session:a","label":"Alpha"},{"session_id":"session:b","label":"Beta"}]}"#,
+    )
+    .unwrap();
+    let second = refresh.sessions(Some(&sid), dir.path()).unwrap();
+    assert_eq!(second.len(), 2);
+    assert_eq!(second[1].label, "Beta");
+    assert_eq!(cache_generation(dir.path(), &sid), Some(2));
+    let snapshot = read_session_snapshot_struct(dir.path(), &sid).unwrap();
+    assert_eq!(snapshot.generation, 2);
+    assert!(
+        snapshot
+            .sessions
+            .unwrap()
+            .iter()
+            .any(|session| session.label == "Beta")
+    );
+}
+
+#[test]
+fn follower_reads_new_generation_after_leader_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let sid = format!("session:follower-test-{}", std::process::id());
+    let lock_path = session_leader_lock_path(&sid).unwrap();
+    let _leader = crate::lock::acquire(&lock_path, std::time::Duration::ZERO).unwrap();
+    write_session_snapshot(dir.path(), &sid, Some(vec![session_row("session:a", "A")])).unwrap();
+    assert_eq!(cache_generation(dir.path(), &sid), Some(1));
+
+    let mut refresh = SessionRefresh::new();
+    let first = refresh.sessions(Some(&sid), dir.path()).unwrap();
+    assert!(!refresh.is_leader());
+    assert_eq!(first[0].label, "A");
+
+    write_session_snapshot(dir.path(), &sid, Some(vec![session_row("session:b", "B")])).unwrap();
+    assert_eq!(cache_generation(dir.path(), &sid), Some(2));
+    assert!(refresh.poll(Some(&sid), dir.path()));
+    let second = refresh.sessions(Some(&sid), dir.path()).unwrap();
+    assert_eq!(second[0].label, "B");
+}
+
+#[test]
+fn generation_increments_without_mtime_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let sid = format!("session:generation-test-{}", std::process::id());
+    write_session_snapshot(dir.path(), &sid, None).unwrap();
+    assert_eq!(cache_generation(dir.path(), &sid), Some(1));
+    write_session_snapshot(dir.path(), &sid, None).unwrap();
+    assert_eq!(cache_generation(dir.path(), &sid), Some(2));
+}

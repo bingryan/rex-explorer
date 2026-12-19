@@ -215,8 +215,7 @@ pub(crate) fn run_panel_with_client(
             let mut kitty_ticks_since_upload = crate::kitty::PERIOD_TICKS;
             // One leader per Rex session polls the live session list; the
             // other panels read its snapshot (written after every poll).
-            let mut leader: Option<crate::lock::LockGuard> = None;
-            let mut last_cache_mtime: Option<std::time::SystemTime> = None;
+            let mut session_refresh = SessionRefresh::new();
             // Keyboard selection (a target from the last frame) and the last
             // pointer position, used for the hand pointer and arrow keys.
             let mut selected: Option<PanelTarget> = None;
@@ -298,22 +297,11 @@ pub(crate) fn run_panel_with_client(
                 // disagrees with its real rendering width.
                 let rule_width = panel_rule_width().unwrap_or(DIVIDER_WIDTH);
                 let project_ref = effective(&explicit_ref);
-                // Remember the cache timestamp from before the read: if the
-                // leader writes while this frame is building, the wait loop
-                // below sees a newer mtime and wakes for that snapshot.
-                let cache_before = if io::stdout().is_terminal() && leader.is_none() {
-                    session_id.and_then(|sid| cache_mtime(data_dir, sid))
-                } else {
-                    None
-                };
                 let sessions = if io::stdout().is_terminal() {
-                    shared_sessions(session_id, data_dir, &mut leader)
+                    session_refresh.sessions(session_id, data_dir)
                 } else {
                     list_sessions(session_id)
                 };
-                if leader.is_none() {
-                    last_cache_mtime = cache_before;
-                }
                 let mut model =
                     build_panel_model(registry, project_ref.as_deref(), sessions, &sections)?;
                 // The root this frame's tree is built from; a file click
@@ -961,28 +949,9 @@ pub(crate) fn run_panel_with_client(
                             break;
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                            if leader.is_none() {
-                                let mut woken = false;
-                                if let Some(sid) = session_id {
-                                    if let Some(path) = session_leader_lock_path(sid)
-                                        && let Ok(guard) =
-                                            crate::lock::acquire(&path, std::time::Duration::ZERO)
-                                    {
-                                        leader = Some(guard);
-                                        woken = true;
-                                    }
-                                    if !woken {
-                                        let now_mtime = cache_mtime(data_dir, sid);
-                                        if now_mtime.is_some() && now_mtime != last_cache_mtime {
-                                            last_cache_mtime = now_mtime;
-                                            woken = true;
-                                        }
-                                    }
-                                }
-                                if woken {
-                                    carried.push(crate::mouse::PanelInput::Wake);
-                                    break;
-                                }
+                            if session_refresh.poll(session_id, data_dir) {
+                                carried.push(crate::mouse::PanelInput::Wake);
+                                break;
                             }
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {

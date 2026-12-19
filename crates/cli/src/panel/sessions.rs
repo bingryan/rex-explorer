@@ -46,6 +46,10 @@ pub fn selection_path(
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct SessionSnapshot {
     pub(crate) version: u8,
+    /// Monotonic write counter used by followers to notice a new snapshot
+    /// without relying on filesystem mtime granularity.
+    #[serde(default)]
+    pub(crate) generation: u64,
     /// `None` means the leader asked Rex and the listing failed: followers
     /// drop the SESSIONS block rather than showing a stale snapshot.
     pub(crate) sessions: Option<Vec<PanelSession>>,
@@ -142,16 +146,30 @@ pub(crate) fn write_session_snapshot_with_lineage(
     let path = session_cache_path(data_dir, session_id)
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "bad session id"))?;
     std::fs::create_dir_all(data_dir)?;
+    let previous = cache_generation(data_dir, session_id)
+        .or_else(|| read_session_snapshot_struct(data_dir, session_id).map(|s| s.generation))
+        .unwrap_or(0);
+    let generation = previous.wrapping_add(1);
     let snapshot = SessionSnapshot {
         version: 1,
+        generation,
         sessions,
         lineage,
     };
     let text = serde_json::to_string(&snapshot)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    write_atomic(&path, &text)?;
+    // The stamp is the follower's wake signal; the snapshot is already
+    // published, so a stamp failure costs latency, never correctness.
+    let stamp = path.with_extension("stamp");
+    let _ = write_atomic(&stamp, &generation.to_string());
+    Ok(())
+}
+
+fn write_atomic(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     std::fs::write(&tmp, text)?;
-    let result = std::fs::rename(&tmp, &path);
+    let result = std::fs::rename(&tmp, path);
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
@@ -167,12 +185,9 @@ pub fn write_session_cache(
     write_session_snapshot(data_dir, session_id, Some(sessions.to_vec()))
 }
 
-pub(crate) fn cache_mtime(
-    data_dir: &std::path::Path,
-    session_id: &str,
-) -> Option<std::time::SystemTime> {
-    let path = session_cache_path(data_dir, session_id)?;
-    std::fs::metadata(path).ok()?.modified().ok()
+pub(crate) fn cache_generation(data_dir: &std::path::Path, session_id: &str) -> Option<u64> {
+    let path = session_cache_path(data_dir, session_id)?.with_extension("stamp");
+    std::fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
 /// Unix seconds now, used for the first-seen age on rows and snapshots.
@@ -413,41 +428,97 @@ pub(crate) fn session_leader_lock_path(session_id: &str) -> Option<std::path::Pa
 /// the shared snapshot, followers read it. A follower that finds no leader
 /// lock takes over. Best effort: the leader's own failed listing is not
 /// cached over a good older snapshot.
-pub(crate) fn shared_sessions(
-    session_id: Option<&str>,
-    data_dir: &std::path::Path,
-    leader: &mut Option<crate::lock::LockGuard>,
-) -> Option<Vec<PanelSession>> {
-    let Some(sid) = session_id else {
-        return list_sessions(None);
-    };
-    if leader.is_none()
-        && let Some(path) = session_leader_lock_path(sid)
-        && let Ok(guard) = crate::lock::acquire(&path, std::time::Duration::ZERO)
-    {
-        *leader = Some(guard);
+pub(crate) struct SessionRefresh {
+    leader: Option<crate::lock::LockGuard>,
+    last_generation: Option<u64>,
+}
+
+impl SessionRefresh {
+    pub(crate) fn new() -> Self {
+        Self {
+            leader: None,
+            last_generation: None,
+        }
     }
-    if leader.is_some() {
-        let mut geometry = HashMap::new();
-        let mut live = list_sessions_with_geometry(Some(sid), &mut geometry);
-        let previous_snapshot = read_session_snapshot_struct(data_dir, sid);
-        let previous_sessions = previous_snapshot
-            .as_ref()
-            .and_then(|snapshot| snapshot.sessions.as_deref());
-        let previous_lineage = previous_snapshot.as_ref().map(|snapshot| &snapshot.lineage);
-        let mut lineage = previous_lineage.cloned().unwrap_or_default();
-        if let Some(rows) = live.as_mut() {
-            preserve_first_seen(rows, previous_sessions, unix_now_secs());
-            reconcile_parent_links(rows, previous_sessions, previous_lineage, &geometry);
-            lineage = lineage_from_geometry(previous_lineage, &geometry);
+
+    pub(crate) fn is_leader(&self) -> bool {
+        self.leader.is_some()
+    }
+
+    fn ensure_leader(&mut self, session_id: &str) -> bool {
+        if self.leader.is_some() {
+            return true;
         }
-        let _ = write_session_snapshot_with_lineage(data_dir, sid, live.clone(), lineage);
-        live
-    } else {
-        match read_session_snapshot(data_dir, sid) {
-            Some(rows) => rows,
-            None => list_sessions(Some(sid)),
+        let Some(path) = session_leader_lock_path(session_id) else {
+            return false;
+        };
+        match crate::lock::acquire(&path, std::time::Duration::ZERO) {
+            Ok(guard) => {
+                self.leader = Some(guard);
+                true
+            }
+            Err(_) => false,
         }
+    }
+
+    /// One frame's session list. The leader polls Rex and writes the shared
+    /// snapshot; a follower reads it, falling back to one direct query only
+    /// when no readable snapshot exists.
+    pub(crate) fn sessions(
+        &mut self,
+        session_id: Option<&str>,
+        data_dir: &std::path::Path,
+    ) -> Option<Vec<PanelSession>> {
+        let Some(sid) = session_id else {
+            return list_sessions(None);
+        };
+        self.ensure_leader(sid);
+        if self.is_leader() {
+            let mut geometry = HashMap::new();
+            let mut live = list_sessions_with_geometry(Some(sid), &mut geometry);
+            let previous_snapshot = read_session_snapshot_struct(data_dir, sid);
+            let previous_sessions = previous_snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.sessions.as_deref());
+            let previous_lineage = previous_snapshot.as_ref().map(|snapshot| &snapshot.lineage);
+            let mut lineage = previous_lineage.cloned().unwrap_or_default();
+            if let Some(rows) = live.as_mut() {
+                preserve_first_seen(rows, previous_sessions, unix_now_secs());
+                reconcile_parent_links(rows, previous_sessions, previous_lineage, &geometry);
+                lineage = lineage_from_geometry(previous_lineage, &geometry);
+            }
+            let _ = write_session_snapshot_with_lineage(data_dir, sid, live.clone(), lineage);
+            live
+        } else {
+            let before = cache_generation(data_dir, sid);
+            let rows = match read_session_snapshot(data_dir, sid) {
+                Some(rows) => rows,
+                None => list_sessions(Some(sid)),
+            };
+            self.last_generation = before;
+            rows
+        }
+    }
+
+    /// Wait-loop poll for a follower. Returns true when this panel acquired
+    /// the leader lock or the snapshot generation changed since the last
+    /// frame.
+    pub(crate) fn poll(&mut self, session_id: Option<&str>, data_dir: &std::path::Path) -> bool {
+        if self.is_leader() {
+            return false;
+        }
+        let Some(sid) = session_id else {
+            return false;
+        };
+        if self.ensure_leader(sid) {
+            return true;
+        }
+        let now = cache_generation(data_dir, sid);
+        if now.is_some() && now != self.last_generation {
+            self.last_generation = now;
+            return true;
+        }
+        false
     }
 }
 
