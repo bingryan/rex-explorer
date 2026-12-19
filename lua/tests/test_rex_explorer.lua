@@ -960,11 +960,11 @@ local function exec_joined(calls)
   return table.concat(parts, " || ")
 end
 
-test("panel shortcut defaults per platform: Cmd+Option+P on macOS, Ctrl+Alt+P elsewhere", function()
+test("panel shortcut defaults per platform: Cmd+Shift+E on macOS, Ctrl+Shift+E elsewhere", function()
   local M = load_with_rex()
-  eq(M.default_panel_key("macos"), "cmd+alt+p", "macOS uses Rex's alt spelling for Option")
-  eq(M.default_panel_key("windows"), "ctrl+alt+p", "Windows has no Cmd")
-  eq(M.default_panel_key("linux"), "ctrl+alt+p", "Linux takes the Ctrl+Alt default")
+  eq(M.default_panel_key("macos"), "cmd+shift+e", "macOS takes VS Code's Focus on Explorer chord")
+  eq(M.default_panel_key("windows"), "ctrl+shift+e", "Windows keeps the same chord with Ctrl")
+  eq(M.default_panel_key("linux"), "ctrl+shift+e", "Linux takes the Ctrl+Shift+E default")
 end)
 
 test("setup binds only explorer_panel by default; the sidebar menu has no default shortcut", function()

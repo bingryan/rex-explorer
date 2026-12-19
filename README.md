@@ -57,8 +57,9 @@ If `~/.local/bin` is not on your `PATH`, add it:
 echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc   # or ~/.bashrc
 ```
 
-After `rex-explorer setup`, toggle the sidebar with `cmd+alt+p` on macOS
-(`ctrl+alt+p` on Linux). The sidebar quick menu has no shortcut by default because
+After `rex-explorer setup`, toggle the sidebar with `cmd+shift+e` on macOS
+(`ctrl+shift+e` on Linux) — VS Code's Focus on Explorer view chord, so it lands under
+the same fingers. The sidebar quick menu has no shortcut by default because
 `cmd+shift+p` / `ctrl+shift+p` is Rex's command palette; use `Sidebar: Actions…` from the palette
 or opt in with `panel_menu_key`. Shortcuts are rebindable — see
 [Sidebar shortcuts](#sidebar-shortcuts).
@@ -205,7 +206,7 @@ require("rex-explorer").setup({
   command = "rex-explorer", -- or an absolute path to the release binary
   panel_tabs = true,        -- ensure every tab in a session has a sidebar
   panel_side = "right",     -- "right" (default) or "left"
-  -- panel_key = "cmd+alt+p",           -- default on macOS; ctrl+alt+p elsewhere; false disables
+  -- panel_key = "cmd+shift+e",           -- default on macOS; ctrl+shift+e elsewhere; false disables
   -- panel_menu_key = "alt+m",         -- opt-in quick menu; no default (never claims Rex's palette key)
 })
 ```
@@ -219,7 +220,7 @@ Reload Rex's config with `rex config reload`.
 
 | Action | macOS default | Linux default |
 |---|---|---|
-| `explorer_panel` — toggle sidebar | `cmd+alt+p` | `ctrl+alt+p` |
+| `explorer_panel` — toggle sidebar | `cmd+shift+e` | `ctrl+shift+e` |
 | `explorer_panel_menu` — toggle / move left / move right | none | none |
 
 The sidebar quick menu has no default shortcut: `cmd+shift+p` / `ctrl+shift+p` is Rex's command

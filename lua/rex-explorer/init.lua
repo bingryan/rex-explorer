@@ -65,7 +65,7 @@ end
 -- The host OS, used only to choose a platform-native default for the panel
 -- toggle shortcut. Lua 5.1 has no portable uname, so Windows is detected by
 -- its path separator / OS variable and macOS by a system marker file; every
--- other host (Linux/BSD) takes the Ctrl+Alt+P default.
+-- other host (Linux/BSD) takes the Ctrl+Shift+E default.
 local function host_os()
   if type(package) == "table" and type(package.config) == "string"
     and package.config:sub(1, 1) == "\\" then
@@ -85,14 +85,15 @@ local function host_os()
   return "linux"
 end
 
---- The default toggle-panel key for a host: Cmd+Option+P on macOS (Rex's
---- key syntax spells Option `alt`) and Ctrl+Alt+P on Windows/Linux, where
---- Cmd does not exist. Exposed so tests and setup options can use the same
---- mapping; `setup({ panel_key = false })` disables it, and any non-empty
---- string overrides it (for example on a remote host with a different OS).
+--- The default toggle-panel key for a host: Cmd+Shift+E on macOS and
+--- Ctrl+Shift+E on Windows/Linux — VS Code's Focus on Explorer view chord,
+--- so the sidebar lands under the muscle memory of VS Code users. Exposed
+--- so tests and setup options can use the same mapping;
+--- `setup({ panel_key = false })` disables it, and any non-empty string
+--- overrides it (for example on a remote host with a different OS).
 function M.default_panel_key(platform)
-  if platform == "macos" then return "cmd+alt+p" end
-  return "ctrl+alt+p"
+  if platform == "macos" then return "cmd+shift+e" end
+  return "ctrl+shift+e"
 end
 
 -- The sidebar quick menu (`explorer_panel_menu`) has no platform default:
@@ -1629,8 +1630,10 @@ function M.setup(opts)
       return M.new_session(ctx, args, opts)
     end,
   })
-  -- Default toggle shortcut (user-requested 2026-12-17): Cmd+Option+P on
-  -- macOS, Ctrl+Alt+P on Windows/Linux. `panel_key = false` (or "") opts
+  -- Default toggle shortcut: Cmd+Shift+E on macOS, Ctrl+Shift+E on
+  -- Windows/Linux — VS Code's Focus on Explorer view chord (changed
+  -- 2026-12-19 from Cmd+Option+P, which collided with nothing but carried
+  -- no muscle memory). `panel_key = false` (or "") opts
   -- out, and a string overrides the key. Binding failures are reported on
   -- the module instead of hiding the action catalog.
   M.panel_bind_error = nil
