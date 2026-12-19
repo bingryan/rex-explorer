@@ -135,14 +135,24 @@ fn model_map(conn: &Connection, query: &str) -> HashMap<String, String> {
     out
 }
 
-/// Read the title and cwd from an omp session transcript's head.
-pub fn read_omp_head(path: &Path) -> (Option<String>, Option<String>) {
+/// The head facts of an omp session transcript.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct OmpHead {
+    pub title: Option<String>,
+    pub cwd: Option<String>,
+    /// The model from the transcript's first `model_change` / `model_usage`
+    /// event, with a leading `magpie/` routing alias stripped. Raw text:
+    /// the caller sanitizes it for display.
+    pub model: Option<String>,
+}
+
+/// Read the title, cwd and model from an omp session transcript's head.
+pub fn read_omp_head(path: &Path) -> OmpHead {
+    let mut head = OmpHead::default();
     let Ok(file) = std::fs::File::open(path) else {
-        return (None, None);
+        return head;
     };
     let mut reader = BufReader::new(file.take(OMP_HEAD_BYTES));
-    let mut title: Option<String> = None;
-    let mut cwd: Option<String> = None;
     let mut line = String::new();
     for _ in 0..OMP_HEAD_LINES {
         line.clear();
@@ -158,30 +168,38 @@ pub fn read_omp_head(path: &Path) -> (Option<String>, Option<String>) {
             continue;
         };
         match value.get("type").and_then(|v| v.as_str()) {
-            Some("title") if title.is_none() => {
+            Some("title") if head.title.is_none() => {
                 if let Some(text) = value.get("title").and_then(|v| v.as_str())
                     && !text.trim().is_empty()
                 {
                     let text = clean_text(text);
                     if !text.is_empty() {
-                        title = Some(clip_title(&text));
+                        head.title = Some(clip_title(&text));
                     }
                 }
             }
-            Some("session") if cwd.is_none() => {
+            Some("session") if head.cwd.is_none() => {
                 if let Some(dir) = value.get("cwd").and_then(|v| v.as_str())
                     && !dir.trim().is_empty()
                 {
-                    cwd = Some(dir.to_string());
+                    head.cwd = Some(dir.to_string());
+                }
+            }
+            Some("model_change") | Some("model_usage") if head.model.is_none() => {
+                if let Some(raw) = value.get("model").and_then(|v| v.as_str()) {
+                    let raw = raw.strip_prefix("magpie/").unwrap_or(raw).trim();
+                    if !raw.is_empty() {
+                        head.model = Some(raw.to_string());
+                    }
                 }
             }
             _ => {}
         }
-        if title.is_some() && cwd.is_some() {
+        if head.title.is_some() && head.cwd.is_some() && head.model.is_some() {
             break;
         }
     }
-    (title, cwd)
+    head
 }
 
 /// Read omp session usage from `~/.omp/stats.db` (`session_rollup`).
@@ -379,6 +397,20 @@ const OPENCODE_TOKEN_EXPR: &str = "CAST(COALESCE(tokens_input,0) + COALESCE(toke
      + COALESCE(tokens_reasoning,0) + COALESCE(tokens_cache_read,0) \
      + COALESCE(tokens_cache_write,0) AS INTEGER)";
 
+/// opencode's `model` column holds either a plain id or a JSON object
+/// (`{"id":"beam-free","providerID":…}`); the id is the display label.
+fn opencode_model_label(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') {
+        return serde_json::from_str::<serde_json::Value>(trimmed)
+            .ok()?
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+    }
+    Some(raw.to_string())
+}
+
 /// Read opencode sessions from its SQLite database (`session_v2`).
 ///
 /// Current opencode keeps sessions in `session_v2`, a superset of the older
@@ -457,7 +489,10 @@ fn opencode_rows_from_table(
             .filter(|value| value.is_finite())
             .unwrap_or(0.0)
             .max(0.0);
-        let model = models.get(id.as_str()).cloned();
+        let model = models
+            .get(id.as_str())
+            .cloned()
+            .and_then(|raw| opencode_model_label(&raw));
         sessions.push(OpenCodeSession {
             id,
             title,
@@ -1064,12 +1099,34 @@ mod tests {
             }
         );
 
-        let (title, cwd) = read_omp_head(&session_a);
-        assert_eq!(title.as_deref(), Some("Fix the parser"));
-        assert_eq!(cwd.as_deref(), Some("/work/a"));
-        let (title, cwd) = read_omp_head(&session_b);
-        assert_eq!(title, None);
-        assert_eq!(cwd, None);
+        let head = read_omp_head(&session_a);
+        assert_eq!(head.title.as_deref(), Some("Fix the parser"));
+        assert_eq!(head.cwd.as_deref(), Some("/work/a"));
+        let head = read_omp_head(&session_b);
+        assert_eq!(head.title, None);
+        assert_eq!(head.cwd, None);
+    }
+
+    #[test]
+    fn omp_head_reads_the_model_from_model_change_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("live.jsonl");
+        write(
+            &session,
+            concat!(
+                "{\"type\":\"title\",\"title\":\"Live omp task\"}\n",
+                "{\"type\":\"session\",\"version\":3,\"cwd\":\"/work/a\"}\n",
+                "{\"type\":\"model_change\",\"model\":\"magpie/auto/deepseek-v4.1-flash-1214\"}\n",
+            ),
+        );
+        let head = read_omp_head(&session);
+        assert_eq!(head.title.as_deref(), Some("Live omp task"));
+        assert_eq!(head.cwd.as_deref(), Some("/work/a"));
+        assert_eq!(
+            head.model.as_deref(),
+            Some("auto/deepseek-v4.1-flash-1214"),
+            "the magpie routing alias is stripped"
+        );
     }
 
     #[test]
@@ -1188,6 +1245,20 @@ mod tests {
         );
         assert_eq!(rows.iter().find(|r| r.id == "g2").unwrap().model, None);
         assert_eq!(rows.iter().find(|r| r.id == "g3").unwrap().model, None);
+    }
+
+    #[test]
+    fn opencode_model_column_accepts_plain_and_json_values() {
+        assert_eq!(
+            opencode_model_label("claude-sonnet-5").as_deref(),
+            Some("claude-sonnet-5")
+        );
+        assert_eq!(
+            opencode_model_label(r#"{"id":"beam-free","providerID":"opencode-go"}"#).as_deref(),
+            Some("beam-free")
+        );
+        assert_eq!(opencode_model_label("{broken"), None);
+        assert_eq!(opencode_model_label(r#"{"providerID":"x"}"#), None);
     }
 
     #[test]

@@ -2,7 +2,9 @@
 //!
 //! Read-only scan of the transcript files and usage databases the agents
 //! already write: `~/.claude/projects`, `~/.codex/{sessions,archived_sessions}`,
-//! `~/.omp/stats.db`, and `~/.local/share/goose/sessions/sessions.db`. Only
+//! `~/.omp/stats.db` plus `~/.omp/agent/sessions` for omp sessions the
+//! rollup has not landed yet, and
+//! `~/.local/share/goose/sessions/sessions.db`. Only
 //! the head of each transcript is read for the session title, working
 //! directory and metadata; usage is read from each source's own store. Nothing
 //! is copied or modified.
@@ -236,6 +238,10 @@ impl HistoryCache {
     ) -> HistoryFeed {
         self.retain_files(&files);
         let (omp_data, omp_today) = self.omp_data(roots, today_start);
+        // A live omp session has no rollup row yet (omp writes the rollup
+        // when a session ends), so without this scan the panel shows no
+        // HISTORY row — and no model sub-row — for an agent still running.
+        let omp_live = omp_live_transcripts(&roots.omp_home, &omp_data);
         let (goose_data, goose_today) = self.goose_data(roots, today_start);
         let (opencode_data, opencode_today) = self.opencode_data(roots, today_start);
         let (cline_data, cline_today) = self.cline_data(roots, today_start);
@@ -257,6 +263,7 @@ impl HistoryCache {
         let mut rows = self.select_rows(
             files,
             &omp_data,
+            &omp_live,
             &goose_data,
             &opencode_data,
             &cline_data,
@@ -435,10 +442,12 @@ impl HistoryCache {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn select_rows(
         &mut self,
         files: Vec<FileCandidate>,
         omp_data: &[OmpSession],
+        omp_live: &[HistorySession],
         goose_data: &[GooseSession],
         opencode_data: &[OpenCodeSession],
         cline_data: &[ClineSession],
@@ -454,13 +463,15 @@ impl HistoryCache {
             })
             .collect();
         for row in omp_data {
-            let (title, cwd) = read_omp_head(Path::new(&row.session_file));
-            let title = title.unwrap_or_else(|| omp_fallback_title(&row.session_file));
+            let head = read_omp_head(Path::new(&row.session_file));
+            let title = head
+                .title
+                .unwrap_or_else(|| omp_fallback_title(&row.session_file));
             entries.push(Entry::Ready {
                 session: HistorySession {
                     id: row.session_file.clone(),
                     agent: "omp".to_string(),
-                    cwd,
+                    cwd: head.cwd,
                     title,
                     last_active: row.last_active,
                     tokens: row.tokens,
@@ -468,6 +479,12 @@ impl HistoryCache {
                     model: row.models.as_deref().and_then(omp_model),
                 },
                 sort_nanos: row.last_active.saturating_mul(1_000_000_000),
+            });
+        }
+        for session in omp_live {
+            entries.push(Entry::Ready {
+                session: session.clone(),
+                sort_nanos: session.last_active.saturating_mul(1_000_000_000),
             });
         }
         for row in goose_data {
@@ -877,6 +894,51 @@ fn per_agent_usage(
             .then_with(|| a.agent.cmp(&b.agent))
     });
     rows
+}
+
+/// omp sessions whose transcript is not in the rollup yet. omp writes its
+/// `session_rollup` row when a session ends, so a live omp pane has no
+/// rollup row at all — the transcript's own head carries the title, cwd
+/// and current model instead, and usage stays zero until the rollup lands.
+/// Newest 200 transcripts by mtime; already-rolled-up files are skipped so
+/// the rollup row (with tokens and cost) always wins.
+fn omp_live_transcripts(omp_home: &Path, rollup: &[OmpSession]) -> Vec<HistorySession> {
+    let sessions_dir = omp_home.join("agent").join("sessions");
+    if !sessions_dir.is_dir() {
+        return Vec::new();
+    }
+    let mut files: Vec<FileCandidate> = Vec::new();
+    collect_files(
+        &sessions_dir,
+        &mut files,
+        &|name: &str| name.ends_with(".jsonl"),
+        "omp",
+    );
+    files.sort_by_key(|file| std::cmp::Reverse(file.2));
+    files.truncate(200);
+    let rolled_up: HashSet<&str> = rollup.iter().map(|row| row.session_file.as_str()).collect();
+    let mut out = Vec::new();
+    for (path, _, modified, _) in files {
+        let Some(path_str) = path.to_str() else {
+            continue;
+        };
+        if rolled_up.contains(path_str) {
+            continue;
+        }
+        let head = read_omp_head(&path);
+        let title = head.title.unwrap_or_else(|| omp_fallback_title(path_str));
+        out.push(HistorySession {
+            id: path_str.to_string(),
+            agent: "omp".to_string(),
+            cwd: head.cwd,
+            title,
+            last_active: modified / 1_000_000_000,
+            tokens: 0,
+            cost: None,
+            model: head.model.as_deref().and_then(clean_model),
+        });
+    }
+    out
 }
 
 fn apply_magpie_usage(row: &mut HistorySession, magpie: &MagpieUsageState) {
@@ -1675,6 +1737,71 @@ mod tests {
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!(rows[0].agent, "omp");
         assert_eq!(rows[0].model.as_deref(), Some("glm-5.3"));
+    }
+
+    #[test]
+    fn omp_live_transcripts_list_before_the_rollup_lands() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join("claude");
+        let codex = dir.path().join("codex");
+        let roots = roots_for(dir.path(), &claude, &codex);
+        let sessions = roots.omp_home.join("agent").join("sessions").join("-work");
+        let done = sessions.join("done.jsonl");
+        write(&done, "{\"type\":\"session\",\"cwd\":\"/work/b\"}\n");
+        create_omp_db(
+            &roots.omp_home.join("stats.db"),
+            &[(
+                done.to_str().unwrap(),
+                1_700_000_000_000,
+                1_700_000_000_000,
+                42_000,
+                0.5,
+            )],
+        );
+        // Written last so its mtime is newer than the rolled-up session's.
+        let live = sessions.join("live.jsonl");
+        write(
+            &live,
+            concat!(
+                "{\"type\":\"title\",\"title\":\"Live omp task\"}\n",
+                "{\"type\":\"session\",\"cwd\":\"/work/a\"}\n",
+                "{\"type\":\"model_change\",\"model\":\"magpie/auto/deepseek-v4.1-flash-1214\"}\n",
+            ),
+        );
+        let rows = recent_rows(&roots, 10);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+
+        // The live transcript appears with the head's model and no usage.
+        let live_row = rows
+            .iter()
+            .find(|row| row.id.ends_with("live.jsonl"))
+            .expect("the live session is listed");
+        assert_eq!(live_row.agent, "omp");
+        assert_eq!(live_row.title, "Live omp task");
+        assert_eq!(live_row.cwd.as_deref(), Some("/work/a"));
+        assert_eq!(
+            live_row.model.as_deref(),
+            Some("auto/deepseek-v4.1-flash-1214")
+        );
+        assert_eq!(live_row.tokens, 0);
+        assert_eq!(live_row.cost, None);
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.id.ends_with("live.jsonl"))
+                .count(),
+            1,
+            "no duplicate row for the live session"
+        );
+
+        // The rolled-up session keeps its usage and is not re-listed from
+        // the transcript scan.
+        let done_row = rows
+            .iter()
+            .find(|row| row.id.ends_with("done.jsonl"))
+            .expect("the rolled-up session is listed");
+        assert_eq!(done_row.tokens, 42_000);
+        assert_eq!(done_row.cost, Some(0.5));
+        assert_eq!(done_row.model, None);
     }
 
     #[test]
