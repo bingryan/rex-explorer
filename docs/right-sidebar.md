@@ -346,7 +346,10 @@ transcript preview that keeps at least one row for each agent with
 transcripts (agent logo, cleaned first-prompt/custom title, agent name,
 approximate age, and a ` · <model>` chip when a model is known — the
 agent's own recorded model (Claude Code assistant transcripts, Codex
-`turn_context`, the omp `session_rollup.models` list's newest entry,
+`turn_context`, the omp `session_rollup.models` list's newest entry
+(and, while a session is still running — omp writes the rollup only
+when a session ends — the model from the live transcript's
+`model_change` head event, stripped of its `magpie/` routing alias),
 OpenCode/Cline `model` columns, Goose `model_config_json`, or the Grok
 session summary), or the one the magpie gateway
 (`~/.config/magpie/usage.jsonl`) recorded as served, which wins when
