@@ -88,7 +88,12 @@ Check the local setup with:
 
 ```sh
 rex-explorer doctor
+rex-explorer doctor --fix
 ```
+
+Checks include running `rex-explorer panel` panes whose recorded command no longer resolves
+(`stale-panels`). `--fix` closes only those stale panes; it does not recreate them — the next
+`explorer_panel` creates fresh ones from the healthy config.
 
 ### Uninstall
 
