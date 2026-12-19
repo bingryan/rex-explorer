@@ -136,15 +136,6 @@ pub(crate) fn run_panel_with_client(
             if mouse.is_some() {
                 crate::mouse::spawn_input_reader(stop.clone(), input_tx.clone());
             }
-            // A live panel follows its session's Rex events and wakes on a
-            // relevant change (title/status/tabs/layout), with the timed tick
-            // still the fallback. Piped runs and panels without a session id
-            // have nothing to follow.
-            let _event_watch = if io::stdout().is_terminal() {
-                crate::events::RexEvents::spawn(&resolve_rex_bin(), input_tx.clone())
-            } else {
-                None
-            };
             // Transcript history is scanned off the render loop. The worker
             // reuses its per-file cache and wakes the panel when fresh rows
             // are ready, so a cold or large transcript directory never blocks
@@ -157,16 +148,25 @@ pub(crate) fn run_panel_with_client(
                 let stop_bg = stop.clone();
                 let wake = input_tx.clone();
                 std::thread::spawn(move || {
-                    let mut cache = crate::history::HistoryCache::new();
+                    let mut scanner = crate::history::HistoryScanner::new();
+                    let mut last_rows: Option<Vec<crate::history::HistorySession>> = None;
                     loop {
-                        let rows = cache.recent_sessions(20);
-                        if let Ok(mut guard) = slot.lock() {
-                            *guard = Some(rows);
+                        if stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                            return;
                         }
-                        if wake.send(crate::mouse::PanelInput::Wake).is_err() {
-                            break;
+                        if let Some(rows) = scanner.recent_sessions(20) {
+                            let changed = last_rows.as_ref() != Some(&rows);
+                            last_rows = Some(rows.clone());
+                            if changed {
+                                if let Ok(mut guard) = slot.lock() {
+                                    *guard = Some(rows);
+                                }
+                                if wake.send(crate::mouse::PanelInput::Wake).is_err() {
+                                    break;
+                                }
+                            }
                         }
-                        for _ in 0..240 {
+                        for _ in 0..8 {
                             if stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
                                 return;
                             }
@@ -215,8 +215,9 @@ pub(crate) fn run_panel_with_client(
             let mut kitty_ticks_since_upload = crate::kitty::PERIOD_TICKS;
             // One leader per Rex session polls the live session list; the
             // other panels read its snapshot (written after every poll).
-            let mut leader: Option<crate::lock::LockGuard> = None;
-            let mut last_cache_mtime: Option<std::time::SystemTime> = None;
+            let mut session_refresh = SessionRefresh::new();
+            let mut event_watch: crate::events::EventWatch<crate::events::RexEvents> =
+                crate::events::EventWatch::new();
             // Keyboard selection (a target from the last frame) and the last
             // pointer position, used for the hand pointer and arrow keys.
             let mut selected: Option<PanelTarget> = None;
@@ -298,21 +299,15 @@ pub(crate) fn run_panel_with_client(
                 // disagrees with its real rendering width.
                 let rule_width = panel_rule_width().unwrap_or(DIVIDER_WIDTH);
                 let project_ref = effective(&explicit_ref);
-                // Remember the cache timestamp from before the read: if the
-                // leader writes while this frame is building, the wait loop
-                // below sees a newer mtime and wakes for that snapshot.
-                let cache_before = if io::stdout().is_terminal() && leader.is_none() {
-                    session_id.and_then(|sid| cache_mtime(data_dir, sid))
-                } else {
-                    None
-                };
                 let sessions = if io::stdout().is_terminal() {
-                    shared_sessions(session_id, data_dir, &mut leader)
+                    session_refresh.sessions(session_id, data_dir)
                 } else {
                     list_sessions(session_id)
                 };
-                if leader.is_none() {
-                    last_cache_mtime = cache_before;
+                if io::stdout().is_terminal() {
+                    event_watch.sync(session_refresh.is_leader(), || {
+                        crate::events::RexEvents::spawn(&resolve_rex_bin(), input_tx.clone())
+                    });
                 }
                 let mut model =
                     build_panel_model(registry, project_ref.as_deref(), sessions, &sections)?;
@@ -961,28 +956,9 @@ pub(crate) fn run_panel_with_client(
                             break;
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                            if leader.is_none() {
-                                let mut woken = false;
-                                if let Some(sid) = session_id {
-                                    if let Some(path) = session_leader_lock_path(sid)
-                                        && let Ok(guard) =
-                                            crate::lock::acquire(&path, std::time::Duration::ZERO)
-                                    {
-                                        leader = Some(guard);
-                                        woken = true;
-                                    }
-                                    if !woken {
-                                        let now_mtime = cache_mtime(data_dir, sid);
-                                        if now_mtime.is_some() && now_mtime != last_cache_mtime {
-                                            last_cache_mtime = now_mtime;
-                                            woken = true;
-                                        }
-                                    }
-                                }
-                                if woken {
-                                    carried.push(crate::mouse::PanelInput::Wake);
-                                    break;
-                                }
+                            if session_refresh.poll(session_id, data_dir) {
+                                carried.push(crate::mouse::PanelInput::Wake);
+                                break;
                             }
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
