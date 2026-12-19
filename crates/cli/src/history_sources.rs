@@ -38,6 +38,25 @@ pub struct OmpToday {
     pub cost: f64,
 }
 
+/// One opencode session row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpenCodeSession {
+    pub id: String,
+    pub title: String,
+    pub cwd: Option<String>,
+    /// `time_updated` converted from milliseconds to Unix seconds.
+    pub last_active: u64,
+    pub tokens: u64,
+    pub cost: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct OpenCodeToday {
+    pub sessions: usize,
+    pub tokens: u64,
+    pub cost: f64,
+}
+
 /// One goose session row.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GooseSession {
@@ -286,6 +305,114 @@ pub fn goose_rows(db_path: &Path, today_start: u64) -> (Vec<GooseSession>, Goose
         )
         .unwrap_or_default();
     (sessions, today)
+}
+
+const OPENCODE_TOKEN_EXPR: &str = "CAST(COALESCE(tokens_input,0) + COALESCE(tokens_output,0) \
+     + COALESCE(tokens_reasoning,0) + COALESCE(tokens_cache_read,0) \
+     + COALESCE(tokens_cache_write,0) AS INTEGER)";
+
+/// Read opencode sessions from its SQLite database (`session_v2`).
+///
+/// Current opencode keeps sessions in `session_v2`, a superset of the older
+/// `session` table; the `event` table is not a complete session list. Query
+/// `session_v2` and fall back to `session` only when the newer table is
+/// missing or unqueryable. Any failure yields empty defaults.
+///
+/// Returns the newest 200 rows for display plus today's full-table totals.
+pub fn opencode_rows(db_path: &Path, today_start: u64) -> (Vec<OpenCodeSession>, OpenCodeToday) {
+    let Some(conn) = open_read_only(db_path) else {
+        return (Vec::new(), OpenCodeToday::default());
+    };
+    for table in ["session_v2", "session"] {
+        if let Some(result) = opencode_rows_from_table(&conn, table, today_start) {
+            return result;
+        }
+    }
+    (Vec::new(), OpenCodeToday::default())
+}
+
+fn opencode_rows_from_table(
+    conn: &Connection,
+    table: &str,
+    today_start: u64,
+) -> Option<(Vec<OpenCodeSession>, OpenCodeToday)> {
+    let query = format!(
+        "SELECT id, directory, title, slug, \
+         CAST(COALESCE(cost,0) AS REAL), {OPENCODE_TOKEN_EXPR}, \
+         CAST(COALESCE(time_updated,0) AS INTEGER) \
+         FROM {table} ORDER BY time_updated DESC LIMIT 200"
+    );
+    let rows = {
+        let mut stmt = conn.prepare(&query).ok()?;
+        let mapped = stmt
+            .query_map([], |row| {
+                let id: Option<String> = row.get(0)?;
+                let directory: Option<String> = row.get(1)?;
+                let title: Option<String> = row.get(2)?;
+                let slug: Option<String> = row.get(3)?;
+                let cost: Option<f64> = row.get(4)?;
+                let tokens: Option<i64> = row.get(5)?;
+                let updated_ms: Option<i64> = row.get(6)?;
+                Ok((id, directory, title, slug, cost, tokens, updated_ms))
+            })
+            .ok()?;
+        let mut collected = Vec::new();
+        for row in mapped {
+            collected.push(row.ok()?);
+        }
+        collected
+    };
+    let mut sessions = Vec::new();
+    for (id, directory, title, slug, cost, tokens, updated_ms) in rows {
+        let Some(id) = id else {
+            continue;
+        };
+        let raw_title = title
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .or_else(|| {
+                slug.as_deref()
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+            })
+            .unwrap_or(id.as_str());
+        let title = clip_title(&clean_text(raw_title));
+        let cwd = directory
+            .map(|dir| dir.trim().to_string())
+            .filter(|dir| !dir.is_empty());
+        let cost = cost
+            .filter(|value| value.is_finite())
+            .unwrap_or(0.0)
+            .max(0.0);
+        sessions.push(OpenCodeSession {
+            id,
+            title,
+            cwd,
+            last_active: non_negative(updated_ms) / 1000,
+            tokens: non_negative(tokens),
+            cost: (cost > 0.0).then_some(cost),
+        });
+    }
+    let threshold = (today_start as i64).saturating_mul(1000);
+    let today_query = format!(
+        "SELECT COUNT(*), COALESCE(SUM({OPENCODE_TOKEN_EXPR}),0), \
+         COALESCE(SUM(CAST(COALESCE(cost,0) AS REAL)),0) \
+         FROM {table} WHERE CAST(COALESCE(time_updated,0) AS INTEGER) >= ?1"
+    );
+    let today = conn
+        .query_row(&today_query, [threshold], |row| {
+            let sessions: i64 = row.get(0)?;
+            let tokens: i64 = row.get(1)?;
+            let cost: f64 = row.get(2)?;
+            Ok(OpenCodeToday {
+                sessions: sessions.max(0) as usize,
+                tokens: tokens.max(0) as u64,
+                cost: if cost.is_finite() { cost.max(0.0) } else { 0.0 },
+            })
+        })
+        .ok()?;
+    Some((sessions, today))
 }
 
 /// Cumulative token usage of a Codex rollout, read from the last `token_count`

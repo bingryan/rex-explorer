@@ -16,8 +16,8 @@ use chrono::{Local, TimeZone};
 use serde::{Deserialize, Serialize};
 
 use crate::history_sources::{
-    ClaudeUsageState, GooseSession, GooseToday, OmpSession, OmpToday, codex_usage, goose_rows,
-    omp_rows, read_omp_head,
+    ClaudeUsageState, GooseSession, GooseToday, OmpSession, OmpToday, OpenCodeSession,
+    OpenCodeToday, codex_usage, goose_rows, omp_rows, opencode_rows, read_omp_head,
 };
 use crate::render::sanitize_terminal_text;
 
@@ -78,6 +78,8 @@ pub struct HistoryRoots {
     pub grok_sessions: PathBuf,
     /// Directory containing droid transcript files.
     pub droid_sessions: PathBuf,
+    /// Full path to the opencode sessions database.
+    pub opencode_db: PathBuf,
 }
 
 impl HistoryRoots {
@@ -88,6 +90,7 @@ impl HistoryRoots {
         goose_db: PathBuf,
         grok_sessions: PathBuf,
         droid_sessions: PathBuf,
+        opencode_db: PathBuf,
     ) -> Self {
         Self {
             claude_projects,
@@ -96,6 +99,7 @@ impl HistoryRoots {
             goose_db,
             grok_sessions,
             droid_sessions,
+            opencode_db,
         }
     }
 
@@ -113,6 +117,11 @@ impl HistoryRoots {
                 .join("sessions.db"),
             grok_sessions: home.join(".grok").join("sessions"),
             droid_sessions: home.join(".factory").join("sessions"),
+            opencode_db: home
+                .join(".local")
+                .join("share")
+                .join("opencode")
+                .join("opencode.db"),
         }
     }
 }
@@ -144,6 +153,7 @@ pub fn history_in(roots: &HistoryRoots, limit: usize, today_start: u64) -> Histo
 type UsageDbKey = (u64, u64, u64);
 type OmpCacheEntry = (UsageDbKey, (Vec<OmpSession>, OmpToday));
 type GooseCacheEntry = (UsageDbKey, (Vec<GooseSession>, GooseToday));
+type OpenCodeCacheEntry = (UsageDbKey, (Vec<OpenCodeSession>, OpenCodeToday));
 
 #[derive(Default)]
 pub struct HistoryCache {
@@ -152,6 +162,7 @@ pub struct HistoryCache {
     claude_usage: HashMap<PathBuf, ClaudeUsageState>,
     omp_cache: Option<OmpCacheEntry>,
     goose_cache: Option<GooseCacheEntry>,
+    opencode_cache: Option<OpenCodeCacheEntry>,
 }
 
 impl HistoryCache {
@@ -186,8 +197,15 @@ impl HistoryCache {
         self.retain_files(&files);
         let (omp_data, omp_today) = self.omp_data(roots, today_start);
         let (goose_data, goose_today) = self.goose_data(roots, today_start);
-        let today = self.today_summary(&files, &omp_today, &goose_today, today_start);
-        let rows = self.select_rows(files, &omp_data, &goose_data, limit);
+        let (opencode_data, opencode_today) = self.opencode_data(roots, today_start);
+        let today = self.today_summary(
+            &files,
+            &omp_today,
+            &goose_today,
+            &opencode_today,
+            today_start,
+        );
+        let rows = self.select_rows(files, &omp_data, &goose_data, &opencode_data, limit);
         HistoryFeed { rows, today }
     }
 
@@ -233,6 +251,22 @@ impl HistoryCache {
         value
     }
 
+    fn opencode_data(
+        &mut self,
+        roots: &HistoryRoots,
+        today_start: u64,
+    ) -> (Vec<OpenCodeSession>, OpenCodeToday) {
+        let key = db_key(&roots.opencode_db, today_start);
+        if let Some((cached_key, value)) = &self.opencode_cache
+            && *cached_key == key
+        {
+            return value.clone();
+        }
+        let value = opencode_rows(&roots.opencode_db, today_start);
+        self.opencode_cache = Some((key, value.clone()));
+        value
+    }
+
     fn file_tokens(&mut self, agent: &str, path: &Path, modified: u64, size: u64) -> Option<u64> {
         match agent {
             "codex" => {
@@ -257,6 +291,7 @@ impl HistoryCache {
         files: &[FileCandidate],
         omp_today: &OmpToday,
         goose_today: &GooseToday,
+        opencode_today: &OpenCodeToday,
         today_start: u64,
     ) -> TodaySummary {
         let mut agents: HashSet<String> = HashSet::new();
@@ -285,6 +320,15 @@ impl HistoryCache {
             tokens = tokens.saturating_add(goose_today.tokens);
             agents.insert("goose".to_string());
         }
+        if opencode_today.sessions > 0 {
+            sessions += opencode_today.sessions;
+            tokens = tokens.saturating_add(opencode_today.tokens);
+            agents.insert("opencode".to_string());
+            if opencode_today.cost > 0.0 {
+                cost_total += opencode_today.cost;
+                cost_seen = true;
+            }
+        }
         TodaySummary {
             sessions,
             tokens,
@@ -298,6 +342,7 @@ impl HistoryCache {
         files: Vec<FileCandidate>,
         omp_data: &[OmpSession],
         goose_data: &[GooseSession],
+        opencode_data: &[OpenCodeSession],
         limit: usize,
     ) -> Vec<HistorySession> {
         let mut entries: Vec<Entry> = files
@@ -335,6 +380,20 @@ impl HistoryCache {
                     last_active: row.last_active,
                     tokens: row.tokens,
                     cost: None,
+                },
+                sort_nanos: row.last_active.saturating_mul(1_000_000_000),
+            });
+        }
+        for row in opencode_data {
+            entries.push(Entry::Ready {
+                session: HistorySession {
+                    id: row.id.clone(),
+                    agent: "opencode".to_string(),
+                    cwd: row.cwd.clone(),
+                    title: row.title.clone(),
+                    last_active: row.last_active,
+                    tokens: row.tokens,
+                    cost: row.cost,
                 },
                 sort_nanos: row.last_active.saturating_mul(1_000_000_000),
             });
@@ -522,6 +581,8 @@ struct HistoryFingerprint {
     omp_size: u64,
     goose_mtime_nanos: u64,
     goose_size: u64,
+    opencode_mtime_nanos: u64,
+    opencode_size: u64,
     today_start: u64,
 }
 
@@ -539,6 +600,8 @@ fn history_fingerprint(
         omp_size: 0,
         goose_mtime_nanos: 0,
         goose_size: 0,
+        opencode_mtime_nanos: 0,
+        opencode_size: 0,
         today_start,
     };
     for (_, _, modified, size) in candidates {
@@ -550,6 +613,7 @@ fn history_fingerprint(
     let omp_path = roots.omp_home.join("stats.db");
     (fingerprint.omp_mtime_nanos, fingerprint.omp_size) = meta_stats(&omp_path);
     (fingerprint.goose_mtime_nanos, fingerprint.goose_size) = meta_stats(&roots.goose_db);
+    (fingerprint.opencode_mtime_nanos, fingerprint.opencode_size) = meta_stats(&roots.opencode_db);
     fingerprint
 }
 
@@ -1100,6 +1164,7 @@ pub fn history_logo(session: &HistorySession) -> crate::icons::WindowLogo {
         "goose" => crate::icons::WindowLogo::Goose,
         "grok" => crate::icons::WindowLogo::Grok,
         "droid" => crate::icons::WindowLogo::Droid,
+        "opencode" => crate::icons::WindowLogo::OpenCode,
         _ => crate::icons::WindowLogo::Terminal,
     }
 }
@@ -1131,6 +1196,7 @@ mod tests {
             dir.join("goose").join("sessions.db"),
             dir.join("grok"),
             dir.join("droid"),
+            dir.join("opencode.db"),
         )
     }
 
@@ -1169,6 +1235,52 @@ mod tests {
     }
 
     type GooseFixtureRow<'a> = (&'a str, &'a str, &'a str, &'a str, &'a str, Option<i64>);
+
+    type OpenCodeFixtureRow<'a> = (
+        &'a str,
+        &'a str,
+        Option<&'a str>,
+        &'a str,
+        f64,
+        (i64, i64, i64, i64, i64),
+        i64,
+    );
+
+    fn create_opencode_db(path: &Path, rows: &[OpenCodeFixtureRow<'_>]) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS session_v2;
+             CREATE TABLE session_v2 (
+                id TEXT PRIMARY KEY,
+                directory TEXT NOT NULL,
+                title TEXT,
+                slug TEXT NOT NULL,
+                cost REAL NOT NULL DEFAULT 0,
+                tokens_input INTEGER NOT NULL DEFAULT 0,
+                tokens_output INTEGER NOT NULL DEFAULT 0,
+                tokens_reasoning INTEGER NOT NULL DEFAULT 0,
+                tokens_cache_read INTEGER NOT NULL DEFAULT 0,
+                tokens_cache_write INTEGER NOT NULL DEFAULT 0,
+                time_updated INTEGER NOT NULL
+            );",
+        )
+        .unwrap();
+        for (id, directory, title, slug, cost, tokens, updated) in rows {
+            conn.execute(
+                "INSERT INTO session_v2 (id, directory, title, slug, cost, tokens_input, \
+                 tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write, \
+                 time_updated) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                rusqlite::params![
+                    id, directory, title, slug, cost, tokens.0, tokens.1, tokens.2, tokens.3,
+                    tokens.4, updated
+                ],
+            )
+            .unwrap();
+        }
+    }
 
     fn create_goose_db(path: &Path, rows: &[GooseFixtureRow<'_>]) {
         if let Some(parent) = path.parent() {
@@ -1381,6 +1493,152 @@ mod tests {
         assert_eq!(droid2.title, "droid fallback");
         assert_eq!(history_logo(grok1), crate::icons::WindowLogo::Grok);
         assert_eq!(history_logo(droid1), crate::icons::WindowLogo::Droid);
+    }
+
+    #[test]
+    fn reads_opencode_sessions_and_today_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join("claude");
+        let codex = dir.path().join("codex");
+        let roots = roots_for(dir.path(), &claude, &codex);
+        let now = now_secs();
+        let now_ms = (now as i64) * 1000;
+        let old_ms = ((now.saturating_sub(7200)) as i64) * 1000;
+        create_opencode_db(
+            &roots.opencode_db,
+            &[
+                (
+                    "ses_1",
+                    "/work/opencode",
+                    Some("OpenCode task"),
+                    "open-task",
+                    0.5,
+                    (1000, 200, 50, 40, 10),
+                    now_ms,
+                ),
+                (
+                    "ses_2",
+                    "/work/two",
+                    None,
+                    "quiet-wolf",
+                    0.0,
+                    (42, 0, 0, 0, 0),
+                    now_ms,
+                ),
+                (
+                    "ses_old",
+                    "/work/old",
+                    Some("Old task"),
+                    "old-task",
+                    0.0,
+                    (7, 0, 0, 0, 0),
+                    old_ms,
+                ),
+            ],
+        );
+        let today_start = now.saturating_sub(60);
+        let feed = history_in(&roots, 10, today_start);
+        assert_eq!(feed.rows.len(), 3, "{:?}", feed.rows);
+        let row = feed.rows.iter().find(|r| r.id == "ses_1").unwrap();
+        assert_eq!(row.agent, "opencode");
+        assert_eq!(row.title, "OpenCode task");
+        assert_eq!(row.cwd.as_deref(), Some("/work/opencode"));
+        assert_eq!(row.tokens, 1300);
+        assert_eq!(row.cost, Some(0.5));
+        assert_eq!(row.last_active, now);
+        let fallback = feed.rows.iter().find(|r| r.id == "ses_2").unwrap();
+        assert_eq!(fallback.title, "quiet-wolf");
+        assert_eq!(fallback.tokens, 42);
+        assert_eq!(fallback.cost, None);
+        assert_eq!(history_logo(row), crate::icons::WindowLogo::OpenCode);
+        assert_eq!(feed.today.sessions, 2);
+        assert_eq!(feed.today.tokens, 1342);
+        assert_eq!(feed.today.cost, Some(0.5));
+        assert_eq!(feed.today.agents, 1);
+
+        let mut cache = HistoryCache::new();
+        let first = cache.history_in(&roots, 10, today_start);
+        assert_eq!(first.rows.len(), 3);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        create_opencode_db(
+            &roots.opencode_db,
+            &[(
+                "ses_1",
+                "/work/opencode",
+                Some("OpenCode updated"),
+                "open-task",
+                0.75,
+                (2000, 200, 50, 40, 10),
+                now_ms,
+            )],
+        );
+        let updated = cache.history_in(&roots, 10, today_start);
+        assert_eq!(updated.rows.len(), 1);
+        assert_eq!(updated.rows[0].title, "OpenCode updated");
+        assert_eq!(updated.rows[0].tokens, 2300);
+        assert_eq!(updated.rows[0].cost, Some(0.75));
+
+        let corrupt = dir.path().join("corrupt-opencode.db");
+        std::fs::write(&corrupt, "not a database").unwrap();
+        let mut corrupt_roots = roots.clone();
+        corrupt_roots.opencode_db = corrupt;
+        assert!(recent_rows(&corrupt_roots, 10).is_empty());
+        let absent_dir = tempfile::tempdir().unwrap();
+        let absent = roots_for(
+            absent_dir.path(),
+            &absent_dir.path().join("absent-claude"),
+            &absent_dir.path().join("absent-codex"),
+        );
+        assert!(recent_rows(&absent, 10).is_empty());
+    }
+
+    #[test]
+    fn keeps_new_agents_in_the_limited_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join("claude");
+        let codex = dir.path().join("codex");
+        let roots = roots_for(dir.path(), &claude, &codex);
+        let now = now_secs();
+        let now_ms = (now as i64) * 1000;
+        create_opencode_db(
+            &roots.opencode_db,
+            &[(
+                "ses_old",
+                "/work/opencode",
+                Some("Old opencode"),
+                "old",
+                0.0,
+                (1, 0, 0, 0, 0),
+                now_ms.saturating_sub(60_000),
+            )],
+        );
+        write(
+            &roots
+                .grok_sessions
+                .join("%2Fwork%2Fgrok")
+                .join("grok-old")
+                .join("summary.json"),
+            r#"{"info":{"id":"grok-old","cwd":"/work/grok"},"generated_title":"Old grok"}"#,
+        );
+        write(
+            &roots.droid_sessions.join("p").join("droid-old.jsonl"),
+            r#"{"type":"session_start","id":"droid-old","title":"Old droid","cwd":"/work/droid"}"#,
+        );
+        for index in 0..5 {
+            write(
+                &claude.join("p").join(format!("c{index}.jsonl")),
+                &format!(
+                    "{{\"type\":\"user\",\"cwd\":\"/work\",\"message\":{{\"content\":\"claude {index}\"}}}}\n"
+                ),
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let rows = recent_rows(&roots, 4);
+        let agents: HashSet<&str> = rows.iter().map(|r| r.agent.as_str()).collect();
+        assert_eq!(
+            agents,
+            HashSet::from(["claude", "grok", "droid", "opencode"])
+        );
     }
 
     #[test]

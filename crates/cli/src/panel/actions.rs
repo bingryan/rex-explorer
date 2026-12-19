@@ -155,6 +155,11 @@ pub(crate) fn history_resume_command(agent: &str, id: &str) -> Option<Vec<String
             id.to_string(),
         ]),
         "droid" => Some(vec!["droid".to_string(), "-r".to_string(), id.to_string()]),
+        "opencode" => Some(vec![
+            "opencode".to_string(),
+            "--session".to_string(),
+            id.to_string(),
+        ]),
         _ => None,
     }
 }

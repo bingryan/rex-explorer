@@ -386,6 +386,15 @@ fn history_resume_commands_cover_all_known_agents() {
                 .collect()
         )
     );
+    assert_eq!(
+        history_resume_command("opencode", "ses-1"),
+        Some(
+            vec!["opencode", "--session", "ses-1"]
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        )
+    );
     assert_eq!(history_resume_command("unknown", "x"), None);
 }
 
