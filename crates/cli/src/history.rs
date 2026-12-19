@@ -16,9 +16,9 @@ use chrono::Local;
 use serde::{Deserialize, Serialize};
 
 use crate::history_sources::{
-    ClaudeUsageState, ClineSession, ClineToday, GooseSession, GooseToday, OmpSession, OmpToday,
-    OpenCodeSession, OpenCodeToday, cline_rows, codex_usage, goose_rows, omp_rows, opencode_rows,
-    read_omp_head,
+    ClaudeUsageState, ClineSession, ClineToday, GooseSession, GooseToday, MagpieUsageState,
+    OmpSession, OmpToday, OpenCodeSession, OpenCodeToday, cline_rows, codex_usage, goose_rows,
+    omp_rows, opencode_rows, read_omp_head,
 };
 use crate::render::sanitize_terminal_text;
 
@@ -42,6 +42,9 @@ pub struct HistorySession {
     /// Real recorded cost in dollars when the source records it (omp only).
     #[serde(default)]
     pub cost: Option<f64>,
+    /// Served model recorded by the magpie gateway for this session.
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 /// Aggregate usage over all of today's sessions across every source.
@@ -53,6 +56,9 @@ pub struct TodaySummary {
     pub tokens: u64,
     #[serde(default)]
     pub cost: Option<f64>,
+    /// Magpie gateway credits spent today, when any were recorded.
+    #[serde(default)]
+    pub magpie_credits: Option<f64>,
     #[serde(default)]
     pub agents: usize,
 }
@@ -83,6 +89,8 @@ pub struct HistoryRoots {
     pub opencode_db: PathBuf,
     /// Full path to the cline sessions database.
     pub cline_db: PathBuf,
+    /// Full path to the magpie gateway request log.
+    pub magpie_usage: PathBuf,
 }
 
 impl HistoryRoots {
@@ -96,6 +104,7 @@ impl HistoryRoots {
         droid_sessions: PathBuf,
         opencode_db: PathBuf,
         cline_db: PathBuf,
+        magpie_usage: PathBuf,
     ) -> Self {
         Self {
             claude_projects,
@@ -106,6 +115,7 @@ impl HistoryRoots {
             droid_sessions,
             opencode_db,
             cline_db,
+            magpie_usage,
         }
     }
 
@@ -133,6 +143,7 @@ impl HistoryRoots {
                 .join("data")
                 .join("db")
                 .join("sessions.db"),
+            magpie_usage: home.join(".config").join("magpie").join("usage.jsonl"),
         }
     }
 }
@@ -176,6 +187,7 @@ pub struct HistoryCache {
     goose_cache: Option<GooseCacheEntry>,
     opencode_cache: Option<OpenCodeCacheEntry>,
     cline_cache: Option<ClineCacheEntry>,
+    magpie: MagpieUsageState,
 }
 
 impl HistoryCache {
@@ -212,15 +224,20 @@ impl HistoryCache {
         let (goose_data, goose_today) = self.goose_data(roots, today_start);
         let (opencode_data, opencode_today) = self.opencode_data(roots, today_start);
         let (cline_data, cline_today) = self.cline_data(roots, today_start);
+        let (magpie_mtime, magpie_size) = meta_stats(&roots.magpie_usage);
+        self.magpie
+            .update(&roots.magpie_usage, magpie_mtime, magpie_size);
+        let magpie_credits = self.magpie.credits_on_day(today_start);
         let today = self.today_summary(
             &files,
             &omp_today,
             &goose_today,
             &opencode_today,
             &cline_today,
+            magpie_credits,
             today_start,
         );
-        let rows = self.select_rows(
+        let mut rows = self.select_rows(
             files,
             &omp_data,
             &goose_data,
@@ -228,6 +245,9 @@ impl HistoryCache {
             &cline_data,
             limit,
         );
+        for row in &mut rows {
+            apply_magpie_usage(row, &self.magpie);
+        }
         HistoryFeed { rows, today }
     }
 
@@ -324,6 +344,7 @@ impl HistoryCache {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn today_summary(
         &mut self,
         files: &[FileCandidate],
@@ -331,6 +352,7 @@ impl HistoryCache {
         goose_today: &GooseToday,
         opencode_today: &OpenCodeToday,
         cline_today: &ClineToday,
+        magpie_credits: f64,
         today_start: u64,
     ) -> TodaySummary {
         let mut agents: HashSet<String> = HashSet::new();
@@ -376,6 +398,7 @@ impl HistoryCache {
             sessions,
             tokens,
             cost: cost_seen.then_some(cost_total),
+            magpie_credits: (magpie_credits > 0.0).then_some(magpie_credits),
             agents: agents.len(),
         }
     }
@@ -410,6 +433,7 @@ impl HistoryCache {
                     last_active: row.last_active,
                     tokens: row.tokens,
                     cost: Some(row.cost),
+                    model: None,
                 },
                 sort_nanos: row.last_active.saturating_mul(1_000_000_000),
             });
@@ -424,6 +448,7 @@ impl HistoryCache {
                     last_active: row.last_active,
                     tokens: row.tokens,
                     cost: None,
+                    model: None,
                 },
                 sort_nanos: row.last_active.saturating_mul(1_000_000_000),
             });
@@ -438,6 +463,7 @@ impl HistoryCache {
                     last_active: row.last_active,
                     tokens: row.tokens,
                     cost: row.cost,
+                    model: None,
                 },
                 sort_nanos: row.last_active.saturating_mul(1_000_000_000),
             });
@@ -452,6 +478,7 @@ impl HistoryCache {
                     last_active: row.last_active,
                     tokens: 0,
                     cost: None,
+                    model: None,
                 },
                 sort_nanos: row.last_active.saturating_mul(1_000_000_000),
             });
@@ -643,6 +670,8 @@ struct HistoryFingerprint {
     opencode_size: u64,
     cline_mtime_nanos: u64,
     cline_size: u64,
+    magpie_mtime_nanos: u64,
+    magpie_size: u64,
     today_start: u64,
 }
 
@@ -664,6 +693,8 @@ fn history_fingerprint(
         opencode_size: 0,
         cline_mtime_nanos: 0,
         cline_size: 0,
+        magpie_mtime_nanos: 0,
+        magpie_size: 0,
         today_start,
     };
     for (_, _, modified, size) in candidates {
@@ -677,6 +708,7 @@ fn history_fingerprint(
     (fingerprint.goose_mtime_nanos, fingerprint.goose_size) = meta_stats(&roots.goose_db);
     (fingerprint.opencode_mtime_nanos, fingerprint.opencode_size) = meta_stats(&roots.opencode_db);
     (fingerprint.cline_mtime_nanos, fingerprint.cline_size) = meta_stats(&roots.cline_db);
+    (fingerprint.magpie_mtime_nanos, fingerprint.magpie_size) = meta_stats(&roots.magpie_usage);
     fingerprint
 }
 
@@ -751,6 +783,45 @@ fn codex_home(home: &Path) -> PathBuf {
 /// Local midnight of today as Unix seconds, for the `today` summary.
 pub(crate) fn today_start_secs() -> u64 {
     crate::history_sources::local_day_start_secs(Local::now().timestamp()).unwrap_or(0)
+}
+
+/// Session key for joining a history row to the magpie gateway log: the last
+/// UUID embedded in the row id, or the id itself when it has none. omp rows
+/// carry the session file path, whose file or directory name embeds the
+/// native session UUID.
+fn magpie_key(id: &str) -> &str {
+    let bytes = id.as_bytes();
+    if bytes.len() >= 36 {
+        for start in (0..=bytes.len() - 36).rev() {
+            let candidate = &bytes[start..start + 36];
+            let is_uuid = candidate
+                .iter()
+                .enumerate()
+                .all(|(index, byte)| match index {
+                    8 | 13 | 18 | 23 => *byte == b'-',
+                    _ => byte.is_ascii_hexdigit(),
+                });
+            if is_uuid {
+                return &id[start..start + 36];
+            }
+        }
+    }
+    id
+}
+
+fn apply_magpie_usage(row: &mut HistorySession, magpie: &MagpieUsageState) {
+    let Some(usage) = magpie.session(magpie_key(&row.id)) else {
+        return;
+    };
+    if row.tokens == 0 {
+        row.tokens = usage.tokens;
+    }
+    if usage.credits > 0.0 {
+        row.cost = Some(usage.credits);
+    }
+    if let Some(model) = &usage.served_model {
+        row.model = Some(model.clone());
+    }
 }
 
 fn collect_files(
@@ -936,6 +1007,7 @@ fn parse_head(path: &Path, agent: &str, modified_nanos: u64) -> Option<HistorySe
         last_active: modified_nanos / 1_000_000_000,
         tokens: 0,
         cost: None,
+        model: None,
     })
 }
 
@@ -1006,6 +1078,7 @@ fn parse_grok_head(summary_path: &Path, modified_nanos: u64) -> Option<HistorySe
         last_active,
         tokens: 0,
         cost: None,
+        model: None,
     })
 }
 
@@ -1123,6 +1196,7 @@ fn parse_droid_head(path: &Path, modified_nanos: u64) -> Option<HistorySession> 
         last_active: modified_nanos / 1_000_000_000,
         tokens: 0,
         cost: None,
+        model: None,
     })
 }
 
@@ -1253,6 +1327,7 @@ mod tests {
             dir.join("droid"),
             dir.join("opencode.db"),
             dir.join("cline.db"),
+            dir.join("magpie").join("usage.jsonl"),
         )
     }
 
@@ -2188,5 +2263,182 @@ mod tests {
         let updated = cache.history_in(&roots, 10, today_start);
         assert_eq!(updated.rows[0].tokens, 1850);
         assert_eq!(updated.today.tokens, 1850);
+    }
+
+    #[test]
+    fn magpie_key_extracts_the_native_session_uuid() {
+        let uuid = "01a33333-3333-7333-8333-333333333333";
+        assert_eq!(magpie_key(uuid), uuid);
+        assert_eq!(
+            magpie_key(&format!(
+                "/tmp/sessions/2026-12-17T13-55-49-267Z_{uuid}.jsonl"
+            )),
+            uuid
+        );
+        assert_eq!(
+            magpie_key(&format!("/tmp/sessions/{uuid}/RexUiTest.jsonl")),
+            uuid
+        );
+        assert_eq!(magpie_key("ses_1"), "ses_1");
+    }
+
+    #[test]
+    fn magpie_usage_enriches_history_rows_and_today() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join("claude");
+        let codex = dir.path().join("codex");
+        let roots = roots_for(dir.path(), &claude, &codex);
+        let claude_id = "01a11111-1111-7111-8111-111111111111";
+        let cline_id = "01a22222-2222-7222-8222-222222222222";
+        let transcript = claude.join("proj").join(format!("{claude_id}.jsonl"));
+        write(
+            &transcript,
+            concat!(
+                "{\"type\":\"user\",\"cwd\":\"/work/claude\",\"message\":{\"content\":\"fix magpie\"}}\n",
+                "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"usage\":{\"input_tokens\":1000,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":200,\"output_tokens\":50}}}\n",
+            ),
+        );
+        create_cline_db(
+            &roots.cline_db,
+            &[(
+                cline_id,
+                Some("<user_input mode=\"act\">cline task</user_input>"),
+                "/work/cline",
+                "2026-12-19T10:00:00Z",
+                Some("2026-12-19T11:00:00Z"),
+                0,
+                1,
+            )],
+        );
+        write(
+            &roots.magpie_usage,
+            &format!(
+                "{{\"session\":\"{claude_id}\",\"in\":2000,\"out\":100,\"cache_read\":5000,\"cache_write\":0,\"credits\":0.11,\"served\":\"glm-5.3\",\"t\":\"2026-12-19T12:00:00+08:00\"}}\n\
+                 {{\"session\":\"{cline_id}\",\"in\":3000,\"credits\":0.02,\"served\":\"deepseek-v4.1-flash\",\"t\":\"2026-12-19T12:05:00+08:00\"}}\n"
+            ),
+        );
+        let fixed_ts = chrono::DateTime::parse_from_rfc3339("2026-12-19T12:00:00+08:00")
+            .unwrap()
+            .timestamp();
+        let day = crate::history_sources::local_day_start_secs(fixed_ts).unwrap();
+        let feed = history_in(&roots, 10, day);
+
+        let claude_row = feed.rows.iter().find(|r| r.id == claude_id).unwrap();
+        assert_eq!(
+            claude_row.tokens, 1250,
+            "native claude usage wins over magpie tokens"
+        );
+        assert_eq!(claude_row.cost, Some(0.11));
+        assert_eq!(claude_row.model.as_deref(), Some("glm-5.3"));
+
+        let cline_row = feed.rows.iter().find(|r| r.id == cline_id).unwrap();
+        assert_eq!(
+            cline_row.tokens, 3000,
+            "cline has no native usage so magpie tokens fill in"
+        );
+        assert_eq!(cline_row.cost, Some(0.02));
+        assert_eq!(cline_row.model.as_deref(), Some("deepseek-v4.1-flash"));
+
+        assert_eq!(feed.today.magpie_credits, Some(0.13));
+        assert_eq!(feed.today.cost, None);
+    }
+
+    #[test]
+    fn magpie_usage_overrides_omp_cost_by_session_uuid_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join("claude");
+        let codex = dir.path().join("codex");
+        let roots = roots_for(dir.path(), &claude, &codex);
+        let uuid_a = "01a33333-3333-7333-8333-333333333333";
+        let uuid_b = "01a44444-4444-7444-8444-444444444444";
+        let file_a = dir.path().join(format!(
+            "sessions/proj/2026-12-17T13-55-49-267Z_{uuid_a}.jsonl"
+        ));
+        let file_b = dir.path().join(format!(
+            "sessions/proj/2026-12-17T13-55-49-268Z_{uuid_b}.jsonl"
+        ));
+        let now = now_secs();
+        let now_ms = (now as i64) * 1000;
+        create_omp_db(
+            &roots.omp_home.join("stats.db"),
+            &[
+                (file_a.to_str().unwrap(), now_ms, now_ms, 100, 0.5),
+                (
+                    file_b.to_str().unwrap(),
+                    now_ms - 1000,
+                    now_ms - 1000,
+                    100,
+                    0.6,
+                ),
+            ],
+        );
+        write(
+            &roots.magpie_usage,
+            &format!(
+                "{{\"session\":\"{uuid_a}\",\"in\":9000,\"credits\":0.02,\"served\":\"glm-5.3\",\"t\":\"2026-12-19T12:00:00+08:00\"}}\n\
+                 {{\"session\":\"{uuid_b}\",\"in\":4000,\"credits\":0,\"served\":\"other-model\",\"t\":\"2026-12-19T12:00:00+08:00\"}}\n"
+            ),
+        );
+        let feed = history_in(&roots, 10, now_secs());
+        let row_a = feed.rows.iter().find(|r| r.id.contains(uuid_a)).unwrap();
+        assert_eq!(row_a.agent, "omp");
+        assert_eq!(row_a.tokens, 100, "native omp tokens win");
+        assert_eq!(row_a.cost, Some(0.02), "positive magpie credits win");
+        assert_eq!(row_a.model.as_deref(), Some("glm-5.3"));
+
+        let row_b = feed.rows.iter().find(|r| r.id.contains(uuid_b)).unwrap();
+        assert_eq!(row_b.tokens, 100);
+        assert_eq!(
+            row_b.cost,
+            Some(0.6),
+            "zero magpie credits fall back to native omp cost"
+        );
+        assert_eq!(row_b.model.as_deref(), Some("other-model"));
+    }
+
+    #[test]
+    fn magpie_usage_updates_incrementally_in_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join("claude");
+        let codex = dir.path().join("codex");
+        let roots = roots_for(dir.path(), &claude, &codex);
+        let claude_id = "01a11111-1111-7111-8111-111111111111";
+        let transcript = claude.join("proj").join(format!("{claude_id}.jsonl"));
+        write(
+            &transcript,
+            "{\"type\":\"user\",\"cwd\":\"/work/claude\",\"message\":{\"content\":\"work\"}}\n",
+        );
+        let line_a = format!(
+            "{{\"session\":\"{claude_id}\",\"in\":100,\"credits\":0.11,\"served\":\"glm-5.3\",\"t\":\"2026-12-19T12:00:00+08:00\"}}\n"
+        );
+        write(&roots.magpie_usage, &line_a);
+        let fixed_ts = chrono::DateTime::parse_from_rfc3339("2026-12-19T12:00:00+08:00")
+            .unwrap()
+            .timestamp();
+        let day = crate::history_sources::local_day_start_secs(fixed_ts).unwrap();
+
+        let mut cache = HistoryCache::new();
+        let first = cache.history_in(&roots, 10, day);
+        let first_row = first.rows.iter().find(|r| r.id == claude_id).unwrap();
+        assert_eq!(first_row.cost, Some(0.11));
+        assert_eq!(first_row.model.as_deref(), Some("glm-5.3"));
+        let fingerprint_before = history_fingerprint(&candidate_files(&roots), &roots, day);
+
+        let line_b = format!(
+            "{{\"session\":\"{claude_id}\",\"in\":50,\"credits\":0.05,\"served\":\"glm-5.3-new\",\"t\":\"2026-12-19T12:10:00+08:00\"}}\n"
+        );
+        write(&roots.magpie_usage, &format!("{line_a}{line_b}"));
+        let fingerprint_after = history_fingerprint(&candidate_files(&roots), &roots, day);
+        assert_ne!(
+            fingerprint_before, fingerprint_after,
+            "the scanner fingerprint must notice magpie log growth"
+        );
+
+        let updated = cache.history_in(&roots, 10, day);
+        let updated_row = updated.rows.iter().find(|r| r.id == claude_id).unwrap();
+        assert_eq!(updated_row.tokens, 150);
+        assert_eq!(updated_row.cost, Some(0.16));
+        assert_eq!(updated_row.model.as_deref(), Some("glm-5.3-new"));
+        assert_eq!(updated.today.magpie_credits, Some(0.16));
     }
 }

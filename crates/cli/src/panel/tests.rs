@@ -304,6 +304,7 @@ fn history_preview_keeps_both_agents_visible() {
         last_active,
         tokens: 0,
         cost: None,
+        model: None,
     };
     let rows = vec![
         row("claude", "c1", 100),

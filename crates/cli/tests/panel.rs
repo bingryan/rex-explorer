@@ -2805,6 +2805,7 @@ fn history_section_lists_recent_transcripts_below_sessions() {
             last_active: now.saturating_sub(120),
             tokens: 0,
             cost: None,
+            model: None,
         },
         rex_explorer_cli::history::HistorySession {
             id: "b".to_string(),
@@ -2814,6 +2815,7 @@ fn history_section_lists_recent_transcripts_below_sessions() {
             last_active: now.saturating_sub(3_600),
             tokens: 0,
             cost: None,
+            model: None,
         },
     ];
     let frame = panel::render_panel_frame_with_logos(
@@ -3230,6 +3232,7 @@ fn history_rows_show_usage_and_today_summary_line() {
             last_active: now.saturating_sub(age),
             tokens,
             cost,
+            model: None,
         }
     };
     let history = vec![
@@ -3246,6 +3249,7 @@ fn history_rows_show_usage_and_today_summary_line() {
             sessions: 6,
             tokens: 99000,
             cost: Some(0.21),
+            magpie_credits: None,
             agents: 2,
         },
     };
@@ -3331,6 +3335,7 @@ fn history_rows_show_usage_and_today_summary_line() {
             sessions: 1,
             tokens: 1234,
             cost: None,
+            magpie_credits: None,
             agents: 1,
         },
     };
