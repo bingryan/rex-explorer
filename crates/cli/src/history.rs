@@ -24,6 +24,58 @@ use crate::history_sources::{
 };
 use crate::render::sanitize_terminal_text;
 
+/// The agents whose transcripts and usage stores the history scan reads.
+///
+/// Internal dispatch uses this enum so adding a source is a
+/// compiler-checked change: every `match` must name the new variant.
+/// The serialized/public `HistorySession::agent` field stays a string
+/// (it crosses the JSON boundary to the panel), produced via `as_str`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AgentKind {
+    Claude,
+    Codex,
+    Omp,
+    Goose,
+    Grok,
+    Droid,
+    OpenCode,
+    Cline,
+}
+
+impl AgentKind {
+    /// The stable key used in `HistorySession::agent`, logo tables, and
+    /// cross-process matching against live panes.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AgentKind::Claude => "claude",
+            AgentKind::Codex => "codex",
+            AgentKind::Omp => "omp",
+            AgentKind::Goose => "goose",
+            AgentKind::Grok => "grok",
+            AgentKind::Droid => "droid",
+            AgentKind::OpenCode => "opencode",
+            AgentKind::Cline => "cline",
+        }
+    }
+
+    /// Parse a stored agent key. Unknown keys (a cache or feed written by a
+    /// newer release) map to `None` so callers skip them instead of
+    /// mis-dispatching to a default.
+    pub fn from_key(key: &str) -> Option<Self> {
+        Some(match key {
+            "claude" => AgentKind::Claude,
+            "codex" => AgentKind::Codex,
+            "omp" => AgentKind::Omp,
+            "goose" => AgentKind::Goose,
+            "grok" => AgentKind::Grok,
+            "droid" => AgentKind::Droid,
+            "opencode" => AgentKind::OpenCode,
+            "cline" => AgentKind::Cline,
+            _ => return None,
+        })
+    }
+}
+
 /// One earlier agent session found on disk.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HistorySession {
@@ -429,8 +481,8 @@ impl HistoryCache {
     }
 
     fn file_tokens(&mut self, agent: &str, path: &Path, modified: u64, size: u64) -> Option<u64> {
-        match agent {
-            "codex" => {
+        match AgentKind::from_key(agent)? {
+            AgentKind::Codex => {
                 let key = (path.to_path_buf(), modified, size);
                 if let Some(value) = self.codex_tokens.get(&key) {
                     return *value;
@@ -439,11 +491,18 @@ impl HistoryCache {
                 self.codex_tokens.insert(key, value);
                 value
             }
-            "claude" => {
+            AgentKind::Claude => {
                 let state = self.claude_usage.entry(path.to_path_buf()).or_default();
                 Some(state.update(path, modified, size))
             }
-            _ => None,
+            // These sources report usage through their own rows, not the
+            // transcript files themselves.
+            AgentKind::Omp
+            | AgentKind::Goose
+            | AgentKind::Grok
+            | AgentKind::Droid
+            | AgentKind::OpenCode
+            | AgentKind::Cline => None,
         }
     }
 
@@ -480,7 +539,7 @@ impl HistoryCache {
         if omp_today.sessions > 0 {
             sessions += omp_today.sessions;
             tokens = tokens.saturating_add(omp_today.tokens);
-            agents.insert("omp".to_string());
+            agents.insert(AgentKind::Omp.as_str().to_string());
             let entry = agent_tokens.entry("omp".to_string()).or_default();
             *entry = entry.saturating_add(omp_today.tokens);
             *agent_native_cost.entry("omp".to_string()).or_default() += omp_today.cost;
@@ -490,14 +549,14 @@ impl HistoryCache {
         if goose_today.sessions > 0 {
             sessions += goose_today.sessions;
             tokens = tokens.saturating_add(goose_today.tokens);
-            agents.insert("goose".to_string());
+            agents.insert(AgentKind::Goose.as_str().to_string());
             let entry = agent_tokens.entry("goose".to_string()).or_default();
             *entry = entry.saturating_add(goose_today.tokens);
         }
         if opencode_today.sessions > 0 {
             sessions += opencode_today.sessions;
             tokens = tokens.saturating_add(opencode_today.tokens);
-            agents.insert("opencode".to_string());
+            agents.insert(AgentKind::OpenCode.as_str().to_string());
             let entry = agent_tokens.entry("opencode".to_string()).or_default();
             *entry = entry.saturating_add(opencode_today.tokens);
             if opencode_today.cost > 0.0 {
@@ -509,7 +568,7 @@ impl HistoryCache {
         }
         if cline_today.sessions > 0 {
             sessions += cline_today.sessions;
-            agents.insert("cline".to_string());
+            agents.insert(AgentKind::Cline.as_str().to_string());
         }
         TodaySummary {
             sessions,
@@ -549,7 +608,7 @@ impl HistoryCache {
             entries.push(Entry::Ready {
                 session: HistorySession {
                     id: row.session_file.clone(),
-                    agent: "omp".to_string(),
+                    agent: AgentKind::Omp.as_str().to_string(),
                     cwd: head.cwd,
                     title,
                     last_active: row.last_active,
@@ -570,7 +629,7 @@ impl HistoryCache {
             entries.push(Entry::Ready {
                 session: HistorySession {
                     id: row.id.clone(),
-                    agent: "goose".to_string(),
+                    agent: AgentKind::Goose.as_str().to_string(),
                     cwd: row.cwd.clone(),
                     title: row.title.clone(),
                     last_active: row.last_active,
@@ -585,7 +644,7 @@ impl HistoryCache {
             entries.push(Entry::Ready {
                 session: HistorySession {
                     id: row.id.clone(),
-                    agent: "opencode".to_string(),
+                    agent: AgentKind::OpenCode.as_str().to_string(),
                     cwd: row.cwd.clone(),
                     title: row.title.clone(),
                     last_active: row.last_active,
@@ -600,7 +659,7 @@ impl HistoryCache {
             entries.push(Entry::Ready {
                 session: HistorySession {
                     id: row.id.clone(),
-                    agent: "cline".to_string(),
+                    agent: AgentKind::Cline.as_str().to_string(),
                     cwd: row.cwd.clone(),
                     title: row.title.clone(),
                     last_active: row.last_active,
@@ -759,27 +818,27 @@ fn candidate_files(roots: &HistoryRoots) -> Vec<FileCandidate> {
         &roots.claude_projects,
         &mut candidates,
         &|name| name.ends_with(".jsonl") && !name.ends_with(".part"),
-        "claude",
+        AgentKind::Claude,
     );
     for folder in ["sessions", "archived_sessions"] {
         collect_files(
             &roots.codex_home.join(folder),
             &mut candidates,
             &|name| name.starts_with("rollout-") && name.ends_with(".jsonl"),
-            "codex",
+            AgentKind::Codex,
         );
     }
     collect_files(
         &roots.grok_sessions,
         &mut candidates,
         &|name| name == "summary.json",
-        "grok",
+        AgentKind::Grok,
     );
     collect_files(
         &roots.droid_sessions,
         &mut candidates,
         &|name| name.ends_with(".jsonl"),
-        "droid",
+        AgentKind::Droid,
     );
     candidates
 }
@@ -991,7 +1050,7 @@ fn omp_live_transcripts(omp_home: &Path, rollup: &[OmpSession]) -> Vec<HistorySe
         &sessions_dir,
         &mut files,
         &|name: &str| name.ends_with(".jsonl"),
-        "omp",
+        AgentKind::Omp,
     );
     files.sort_by_key(|file| std::cmp::Reverse(file.2));
     files.truncate(200);
@@ -1008,7 +1067,7 @@ fn omp_live_transcripts(omp_home: &Path, rollup: &[OmpSession]) -> Vec<HistorySe
         let title = head.title.unwrap_or_else(|| omp_fallback_title(path_str));
         out.push(HistorySession {
             id: path_str.to_string(),
-            agent: "omp".to_string(),
+            agent: AgentKind::Omp.as_str().to_string(),
             cwd: head.cwd,
             title,
             last_active: modified / 1_000_000_000,
@@ -1039,7 +1098,7 @@ fn collect_files(
     root: &Path,
     out: &mut Vec<FileCandidate>,
     keep: &dyn Fn(&str) -> bool,
-    agent: &str,
+    agent: AgentKind,
 ) {
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
@@ -1067,7 +1126,7 @@ fn collect_files(
                     .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                     .map(|d| d.as_nanos() as u64)
                     .unwrap_or(0);
-                out.push((path, agent.to_string(), modified, meta.len()));
+                out.push((path, agent.as_str().to_string(), modified, meta.len()));
             }
         }
     }
@@ -1131,16 +1190,20 @@ fn read_line_bounded<R: BufRead>(
 }
 
 fn parse_head(path: &Path, agent: &str, modified_nanos: u64) -> Option<HistorySession> {
-    if agent == "grok" {
+    let kind = AgentKind::from_key(agent)?;
+    if kind == AgentKind::Grok {
         return parse_grok_head(path, modified_nanos);
     }
-    if agent == "droid" {
+    if kind == AgentKind::Droid {
         return parse_droid_head(path, modified_nanos);
     }
+    // The remaining file-head sources are jsonl transcripts with
+    // per-agent key layouts.
+    debug_assert!(matches!(kind, AgentKind::Claude | AgentKind::Codex));
     let file = std::fs::File::open(path).ok()?;
     let mut reader = BufReader::new(file.take(HEAD_BYTES as u64));
     let stem = path.file_stem()?.to_string_lossy().to_string();
-    let mut id = if agent == "claude" {
+    let mut id = if kind == AgentKind::Claude {
         stem
     } else {
         codex_session_id(&stem)
@@ -1150,7 +1213,7 @@ fn parse_head(path: &Path, agent: &str, modified_nanos: u64) -> Option<HistorySe
     let mut custom_title: Option<String> = None;
     let mut model: Option<String> = None;
     let mut codex_subagent = false;
-    let is_claude = agent == "claude";
+    let is_claude = kind == AgentKind::Claude;
     let mut lines = 0usize;
     let mut line_bytes: Vec<u8> = Vec::new();
     loop {
@@ -1593,24 +1656,27 @@ pub fn last_active_age(session: &HistorySession, now: u64) -> String {
     crate::panel::format_age(now.saturating_sub(session.last_active))
 }
 
-/// History-backed agent keys and their logos. One table drives both the
+/// History-backed agents and their logos. One table drives both the
 /// HistoryFeed-to-logo mapping and the live-program reverse lookup.
-const HISTORY_AGENT_LOGOS: &[(&str, crate::icons::WindowLogo)] = &[
-    ("claude", crate::icons::WindowLogo::ClaudeCode),
-    ("codex", crate::icons::WindowLogo::Codex),
-    ("omp", crate::icons::WindowLogo::Omp),
-    ("goose", crate::icons::WindowLogo::Goose),
-    ("grok", crate::icons::WindowLogo::Grok),
-    ("droid", crate::icons::WindowLogo::Droid),
-    ("opencode", crate::icons::WindowLogo::OpenCode),
+const HISTORY_AGENT_LOGOS: &[(AgentKind, crate::icons::WindowLogo)] = &[
+    (AgentKind::Claude, crate::icons::WindowLogo::ClaudeCode),
+    (AgentKind::Codex, crate::icons::WindowLogo::Codex),
+    (AgentKind::Omp, crate::icons::WindowLogo::Omp),
+    (AgentKind::Goose, crate::icons::WindowLogo::Goose),
+    (AgentKind::Grok, crate::icons::WindowLogo::Grok),
+    (AgentKind::Droid, crate::icons::WindowLogo::Droid),
+    (AgentKind::OpenCode, crate::icons::WindowLogo::OpenCode),
 ];
 
 /// Logo/agent label for an agent key.
 pub fn history_logo_for_agent(agent: &str) -> crate::icons::WindowLogo {
-    HISTORY_AGENT_LOGOS
-        .iter()
-        .find(|(key, _)| *key == agent)
-        .map(|(_, logo)| *logo)
+    AgentKind::from_key(agent)
+        .and_then(|kind| {
+            HISTORY_AGENT_LOGOS
+                .iter()
+                .find(|(candidate, _)| *candidate == kind)
+                .map(|(_, logo)| *logo)
+        })
         .unwrap_or(crate::icons::WindowLogo::Terminal)
 }
 
@@ -1623,7 +1689,7 @@ pub(crate) fn history_agent_for_program(program: &str) -> Option<&'static str> {
         return HISTORY_AGENT_LOGOS
             .iter()
             .find(|(_, candidate)| *candidate == logo)
-            .map(|(key, _)| *key);
+            .map(|(kind, _)| kind.as_str());
     }
     (crate::icons::normalized_program_name(program) == "cline").then_some("cline")
 }
@@ -2280,7 +2346,7 @@ mod tests {
         assert_eq!(
             feed.today.per_agent,
             vec![AgentUsageToday {
-                agent: "opencode".to_string(),
+                agent: AgentKind::OpenCode.as_str().to_string(),
                 tokens: 1342,
                 cost: 0.5,
             }]
@@ -2800,7 +2866,7 @@ mod tests {
             feed.today.per_agent,
             vec![
                 AgentUsageToday {
-                    agent: "omp".to_string(),
+                    agent: AgentKind::Omp.as_str().to_string(),
                     tokens: 50_000,
                     cost: 0.25,
                 },
@@ -2810,7 +2876,7 @@ mod tests {
                     cost: 0.0,
                 },
                 AgentUsageToday {
-                    agent: "goose".to_string(),
+                    agent: AgentKind::Goose.as_str().to_string(),
                     tokens: 5_000,
                     cost: 0.0,
                 },
@@ -2871,6 +2937,38 @@ mod tests {
             uuid
         );
         assert_eq!(magpie_key("ses_1"), "ses_1");
+    }
+
+    #[test]
+    fn agent_kind_round_trips_every_key_and_rejects_unknowns() {
+        let keys = [
+            "claude", "codex", "omp", "goose", "grok", "droid", "opencode", "cline",
+        ];
+        for key in keys {
+            let kind = AgentKind::from_key(key).unwrap_or_else(|| panic!("{key} not a key"));
+            assert_eq!(kind.as_str(), key);
+        }
+        assert!(AgentKind::from_key("claude-code").is_none());
+        assert!(AgentKind::from_key("").is_none());
+        assert!(
+            AgentKind::from_key("CLAUDE").is_none(),
+            "keys are case-sensitive"
+        );
+    }
+
+    #[test]
+    fn agent_kind_and_logo_table_agree() {
+        for (kind, _) in HISTORY_AGENT_LOGOS {
+            // The table keys must parse back: no phantom strings.
+            assert_eq!(AgentKind::from_key(kind.as_str()), Some(*kind));
+        }
+        // Cline has no logo asset; its key still parses for dispatch.
+        assert_eq!(AgentKind::from_key("cline"), Some(AgentKind::Cline));
+        // Unknown keys fall back to the Terminal logo.
+        assert_eq!(
+            history_logo_for_agent("nope"),
+            crate::icons::WindowLogo::Terminal
+        );
     }
 
     #[test]
@@ -2997,7 +3095,7 @@ mod tests {
                     cost: 0.11,
                 },
                 AgentUsageToday {
-                    agent: "cline".to_string(),
+                    agent: AgentKind::Cline.as_str().to_string(),
                     tokens: 0,
                     cost: 0.02,
                 },
