@@ -622,10 +622,11 @@ urgency grouping are presentation only.
 Code and Codex transcript sessions read-only from `~/.claude/projects` and
 `~/.codex/{sessions,archived_sessions}` (newest first, default limit 20).
 Each JSON row has `id`, `agent` (`claude` or `codex`), `cwd` (string or
-null), `title` (custom title or cleaned first user prompt), and
-`last_active` (file mtime as Unix seconds). Injected/system prompts,
-sidechains, and Codex subagents are skipped; transcript copies are never
-created.
+null), `title` (custom title or cleaned first user prompt), `last_active`
+(file mtime as Unix seconds), `tokens` (number), `cost` (number or null:
+magpie gateway credits when > 0, else native recorded cost), and `model`
+(string or null: magpie served model). Injected/system prompts, sidechains,
+and Codex subagents are skipped; transcript copies are never created.
 
 ## skill
 
