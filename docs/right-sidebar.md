@@ -821,11 +821,13 @@ creates one on demand, so it is a default, not a lock), `panel_side`
 panel's share of the window width, default 0.28), `panel_refresh` (seconds
 between redraws, default 5), `panel_tabs` (default `false`; `true` makes the
 panel fill in every other tab of its session — see **One panel per tab**),
-`panel_key` (the toggle shortcut: default platform-native — `cmd+alt+p` on
-macOS, `ctrl+alt+p` on Linux; `false` or `""` disables it, any other
-string overrides it), and `panel_menu_key` (the sidebar action menu: default
-`cmd+shift+p` on macOS, `ctrl+shift+p` on Linux; `false` or `""`
-disables it, any other string overrides it).
+`panel_key` (the toggle shortcut: default platform-native — `cmd+shift+e` on
+macOS, `ctrl+shift+e` on Linux — VS Code's Focus on Explorer view chord;
+`false` or `""` disables it, any other
+string overrides it), and `panel_menu_key` (the sidebar action menu: no
+default — `cmd+shift+p` / `ctrl+shift+p` is Rex's command palette and a
+plugin must not claim it; a non-empty string opts in, `false` or `""`
+stays unbound).
 
 `panel_side = "left"` mirrors every placement path: the default session
 layout puts the panel before the shell, the toggle creates/moves it on the
