@@ -264,7 +264,14 @@ enum Commands {
     /// verify against SHA256SUMS, unpack into a new version directory, and
     /// re-point the bin symlinks. Old versions stay for rollback. A no-op
     /// when this already is the newest release.
-    Upgrade,
+    Upgrade {
+        /// Internal, hidden: run the post-relink steps (adapter rewire,
+        /// panel respawn) in the freshly installed binary, which the
+        /// pre-upgrade one execs into. The argument is the version the
+        /// upgrade upgraded from, for the rewire.
+        #[arg(long, hide = true)]
+        post_install: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -382,8 +389,8 @@ fn main() -> Result<()> {
         Some(Commands::Uninstall) => {
             return rex_explorer_cli::setup::run_uninstall();
         }
-        Some(Commands::Upgrade) => {
-            return rex_explorer_cli::upgrade::run();
+        Some(Commands::Upgrade { post_install }) => {
+            return rex_explorer_cli::upgrade::run(post_install.as_deref());
         }
         Some(Commands::View { path, root, diff }) => {
             return rex_explorer_cli::viewer::run(&path, root.as_deref(), diff);
@@ -545,7 +552,7 @@ fn main() -> Result<()> {
         | Commands::Doctor { .. }
         | Commands::Setup { .. }
         | Commands::Uninstall
-        | Commands::Upgrade
+        | Commands::Upgrade { .. }
         | Commands::View { .. } => {
             unreachable!(
                 "config, version, doctor, setup, uninstall and upgrade are handled before app load"
