@@ -664,6 +664,7 @@ dependencies = [
  "rex-explorer-plugin-api",
  "rex-explorer-plugin-runtime",
  "rex-explorer-storage",
+ "rusqlite",
  "serde",
  "serde_json",
  "similar",

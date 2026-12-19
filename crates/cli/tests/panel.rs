@@ -2803,6 +2803,8 @@ fn history_section_lists_recent_transcripts_below_sessions() {
             cwd: Some("/work/a".to_string()),
             title: "Fix parser bug".to_string(),
             last_active: now.saturating_sub(120),
+            tokens: 0,
+            cost: None,
         },
         rex_explorer_cli::history::HistorySession {
             id: "b".to_string(),
@@ -2810,6 +2812,8 @@ fn history_section_lists_recent_transcripts_below_sessions() {
             cwd: Some("/work/b".to_string()),
             title: "Write release notes".to_string(),
             last_active: now.saturating_sub(3_600),
+            tokens: 0,
+            cost: None,
         },
     ];
     let frame = panel::render_panel_frame_with_logos(

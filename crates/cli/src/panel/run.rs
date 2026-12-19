@@ -154,7 +154,8 @@ pub(crate) fn run_panel_with_client(
                         if stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
                             return;
                         }
-                        if let Some(rows) = scanner.recent_sessions(20) {
+                        if let Some(feed) = scanner.recent_history(20) {
+                            let rows = feed.rows;
                             let changed = last_rows.as_ref() != Some(&rows);
                             last_rows = Some(rows.clone());
                             if changed {

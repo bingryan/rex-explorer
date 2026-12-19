@@ -302,6 +302,8 @@ fn history_preview_keeps_both_agents_visible() {
         cwd: None,
         title: id.to_string(),
         last_active,
+        tokens: 0,
+        cost: None,
     };
     let rows = vec![
         row("claude", "c1", 100),
@@ -329,7 +331,7 @@ fn history_preview_keeps_both_agents_visible() {
 }
 
 #[test]
-fn history_resume_commands_cover_claude_and_codex_only() {
+fn history_resume_commands_cover_all_known_agents() {
     assert_eq!(
         history_resume_command("claude", "abc-123"),
         Some(
@@ -348,7 +350,25 @@ fn history_resume_commands_cover_claude_and_codex_only() {
                 .collect()
         )
     );
-    assert_eq!(history_resume_command("omp", "x"), None);
+    assert_eq!(
+        history_resume_command("omp", "/tmp/session.jsonl"),
+        Some(
+            vec!["omp", "--resume", "/tmp/session.jsonl"]
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        )
+    );
+    assert_eq!(
+        history_resume_command("goose", "g-1"),
+        Some(
+            vec!["goose", "session", "--resume", "--session-id", "g-1"]
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        )
+    );
+    assert_eq!(history_resume_command("unknown", "x"), None);
 }
 
 #[test]

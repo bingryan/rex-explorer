@@ -4,6 +4,7 @@ pub mod diff;
 pub mod doctor;
 pub mod events;
 pub mod history;
+pub mod history_sources;
 pub mod icons;
 pub mod kitty;
 pub mod lock;
