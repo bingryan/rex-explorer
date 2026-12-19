@@ -368,6 +368,24 @@ fn history_resume_commands_cover_all_known_agents() {
                 .collect()
         )
     );
+    assert_eq!(
+        history_resume_command("grok", "grok-1"),
+        Some(
+            vec!["grok", "--resume", "grok-1"]
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        )
+    );
+    assert_eq!(
+        history_resume_command("droid", "droid-1"),
+        Some(
+            vec!["droid", "-r", "droid-1"]
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        )
+    );
     assert_eq!(history_resume_command("unknown", "x"), None);
 }
 

@@ -74,6 +74,10 @@ pub struct HistoryRoots {
     pub omp_home: PathBuf,
     /// Full path to the goose sessions database.
     pub goose_db: PathBuf,
+    /// Directory containing grok session directories.
+    pub grok_sessions: PathBuf,
+    /// Directory containing droid transcript files.
+    pub droid_sessions: PathBuf,
 }
 
 impl HistoryRoots {
@@ -82,12 +86,16 @@ impl HistoryRoots {
         codex_home: PathBuf,
         omp_home: PathBuf,
         goose_db: PathBuf,
+        grok_sessions: PathBuf,
+        droid_sessions: PathBuf,
     ) -> Self {
         Self {
             claude_projects,
             codex_home,
             omp_home,
             goose_db,
+            grok_sessions,
+            droid_sessions,
         }
     }
 
@@ -103,6 +111,8 @@ impl HistoryRoots {
                 .join("goose")
                 .join("sessions")
                 .join("sessions.db"),
+            grok_sessions: home.join(".grok").join("sessions"),
+            droid_sessions: home.join(".factory").join("sessions"),
         }
     }
 }
@@ -487,6 +497,18 @@ fn candidate_files(roots: &HistoryRoots) -> Vec<FileCandidate> {
             "codex",
         );
     }
+    collect_files(
+        &roots.grok_sessions,
+        &mut candidates,
+        &|name| name == "summary.json",
+        "grok",
+    );
+    collect_files(
+        &roots.droid_sessions,
+        &mut candidates,
+        &|name| name.ends_with(".jsonl"),
+        "droid",
+    );
     candidates
 }
 
@@ -651,6 +673,12 @@ fn collect_files(
 }
 
 fn parse_head(path: &Path, agent: &str, modified_nanos: u64) -> Option<HistorySession> {
+    if agent == "grok" {
+        return parse_grok_head(path, modified_nanos);
+    }
+    if agent == "droid" {
+        return parse_droid_head(path, modified_nanos);
+    }
     let file = std::fs::File::open(path).ok()?;
     let mut reader = BufReader::new(file.take(HEAD_BYTES as u64));
     let mut line = String::new();
@@ -800,6 +828,215 @@ fn codex_session_id(stem: &str) -> String {
         .unwrap_or_else(|| stem.to_string())
 }
 
+fn parse_grok_head(summary_path: &Path, modified_nanos: u64) -> Option<HistorySession> {
+    let file = std::fs::File::open(summary_path).ok()?;
+    let mut raw = String::new();
+    file.take(HEAD_BYTES as u64).read_to_string(&mut raw).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let session_dir = summary_path.parent()?;
+    let id = value
+        .pointer("/info/id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            session_dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_string)
+        })?;
+    let cwd = value
+        .pointer("/info/cwd")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            session_dir
+                .parent()
+                .and_then(|dir| dir.file_name())
+                .and_then(|name| name.to_str())
+                .and_then(percent_decode_path)
+                .filter(|text| !text.is_empty())
+        });
+    let title = ["generated_title", "session_summary"]
+        .iter()
+        .find_map(|key| {
+            value
+                .get(*key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(|text| clip_title(&clean_text(text)))
+                .filter(|text| !text.is_empty())
+        })
+        .or_else(|| grok_chat_title(&session_dir.join("chat_history.jsonl")))
+        .unwrap_or_else(|| clip_title(&clean_text(&id)));
+    let last_active = value
+        .get("updated_at")
+        .and_then(|v| v.as_str())
+        .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
+        .map(|time| time.timestamp().max(0) as u64)
+        .unwrap_or(modified_nanos / 1_000_000_000);
+    Some(HistorySession {
+        id,
+        agent: "grok".to_string(),
+        cwd,
+        title,
+        last_active,
+        tokens: 0,
+        cost: None,
+    })
+}
+
+fn grok_chat_title(path: &Path) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader = BufReader::new(file.take(HEAD_BYTES as u64));
+    let mut line = String::new();
+    for _ in 0..HEAD_LINES {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        if value.get("type").and_then(|v| v.as_str()) != Some("user") {
+            continue;
+        }
+        let text = value.get("content").map(content_text).unwrap_or_default();
+        let candidate = if let Some(start) = text.find("<user_query>") {
+            let rest = &text[start + "<user_query>".len()..];
+            rest.split_once("</user_query>")
+                .map(|(inner, _)| inner)
+                .unwrap_or(rest)
+        } else {
+            text.as_str()
+        };
+        let cleaned = clean_text(candidate);
+        if usable_prompt(&cleaned) {
+            return Some(clip_title(&cleaned));
+        }
+    }
+    None
+}
+
+fn parse_droid_head(path: &Path, modified_nanos: u64) -> Option<HistorySession> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader = BufReader::new(file.take(HEAD_BYTES as u64));
+    let id = path.file_stem()?.to_string_lossy().to_string();
+    let mut cwd: Option<String> = None;
+    let mut start_title: Option<String> = None;
+    let mut title = String::new();
+    let mut line = String::new();
+    let mut lines = 0usize;
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).ok()?;
+        if n == 0 {
+            break;
+        }
+        lines += 1;
+        if lines > HEAD_LINES {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        match value.get("type").and_then(|v| v.as_str()) {
+            Some("session_start") => {
+                if cwd.is_none()
+                    && let Some(dir) = value.get("cwd").and_then(|v| v.as_str())
+                    && !dir.trim().is_empty()
+                {
+                    cwd = Some(dir.to_string());
+                }
+                if start_title.is_none()
+                    && let Some(raw_title) = value.get("title").and_then(|v| v.as_str())
+                {
+                    let trimmed_title = raw_title.trim();
+                    if !trimmed_title.is_empty() && trimmed_title != "New Session" {
+                        let cleaned = clean_text(trimmed_title);
+                        if !cleaned.is_empty() {
+                            start_title = Some(clip_title(&cleaned));
+                        }
+                    }
+                }
+            }
+            Some("message")
+                if title.is_empty()
+                    && value.pointer("/message/role").and_then(|v| v.as_str()) == Some("user") =>
+            {
+                let text = value
+                    .pointer("/message/content")
+                    .map(content_text)
+                    .unwrap_or_default();
+                let cleaned = clean_text(&text);
+                if usable_prompt(&cleaned) {
+                    title = clip_title(&cleaned);
+                }
+            }
+            _ => {}
+        }
+        if cwd.is_some() && (start_title.is_some() || !title.is_empty()) {
+            break;
+        }
+    }
+    let title = start_title
+        .filter(|text| !text.is_empty())
+        .or_else(|| (!title.is_empty()).then_some(title))
+        .unwrap_or_else(|| clip_title(&clean_text(&id)));
+    Some(HistorySession {
+        id,
+        agent: "droid".to_string(),
+        cwd,
+        title,
+        last_active: modified_nanos / 1_000_000_000,
+        tokens: 0,
+        cost: None,
+    })
+}
+
+fn percent_decode_path(raw: &str) -> Option<String> {
+    if !raw.contains('%') {
+        return Some(raw.to_string());
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let high = hex_digit(*bytes.get(index + 1)?)?;
+            let low = hex_digit(*bytes.get(index + 2)?)?;
+            out.push((high << 4) | low);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn content_text(content: &serde_json::Value) -> String {
     match content {
         serde_json::Value::String(text) => text.clone(),
@@ -861,6 +1098,8 @@ pub fn history_logo(session: &HistorySession) -> crate::icons::WindowLogo {
         "codex" => crate::icons::WindowLogo::Codex,
         "omp" => crate::icons::WindowLogo::Omp,
         "goose" => crate::icons::WindowLogo::Goose,
+        "grok" => crate::icons::WindowLogo::Grok,
+        "droid" => crate::icons::WindowLogo::Droid,
         _ => crate::icons::WindowLogo::Terminal,
     }
 }
@@ -890,6 +1129,8 @@ mod tests {
             codex.to_path_buf(),
             dir.join("omp"),
             dir.join("goose").join("sessions.db"),
+            dir.join("grok"),
+            dir.join("droid"),
         )
     }
 
@@ -1058,6 +1299,88 @@ mod tests {
         let one = recent_rows(&roots, 1);
         assert_eq!(one.len(), 1);
         assert_eq!(one[0].id, "c3", "a single slot stays with the newest row");
+    }
+
+    #[test]
+    fn reads_grok_and_droid_sessions_with_cleaned_titles() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join("claude");
+        let codex = dir.path().join("codex");
+        let roots = roots_for(dir.path(), &claude, &codex);
+        let grok_dir = roots
+            .grok_sessions
+            .join("%2Fwork%2Fgrok")
+            .join("01a1-grok-1");
+        write(
+            &grok_dir.join("summary.json"),
+            concat!(
+                r#"{"info":{"id":"01a1-grok-1","cwd":"/work/grok"},"#,
+                r#""generated_title":"Grok generated task","#,
+                r#""session_summary":"ignored","#,
+                r#""updated_at":"2026-12-18T10:00:00Z"}"#
+            ),
+        );
+        let grok_fallback = roots
+            .grok_sessions
+            .join("%2Fwork%2Fdecoded")
+            .join("01a1-grok-2");
+        write(
+            &grok_fallback.join("summary.json"),
+            concat!(
+                r#"{"info":{"id":"01a1-grok-2"},"#,
+                r#""generated_title":null,"#,
+                r#""session_summary":"","#,
+                r#""updated_at":"not-a-date"}"#
+            ),
+        );
+        write(
+            &grok_fallback.join("chat_history.jsonl"),
+            concat!(
+                r#"{"type":"system","content":"system prompt"}"#,
+                "\n",
+                r#"{"type":"user","content":[{"type":"text","text":"<system-reminder>noise</system-reminder> fix grok parser"}]}"#,
+                "\n"
+            ),
+        );
+        write(
+            &roots.droid_sessions.join("proj").join("droid-1.jsonl"),
+            concat!(
+                r#"{"type":"session_start","id":"droid-1","title":"Droid titled task","cwd":"/work/droid"}"#,
+                "\n",
+                r#"{"type":"message","message":{"role":"user","content":[{"type":"text","text":"<system-reminder>noise</system-reminder> droid prompt"}]}}"#,
+                "\n"
+            ),
+        );
+        write(
+            &roots.droid_sessions.join("proj").join("droid-2.jsonl"),
+            concat!(
+                r#"{"type":"session_start","id":"droid-2","title":"New Session","cwd":"/work/droid2"}"#,
+                "\n",
+                r#"{"type":"message","message":{"role":"user","content":[{"type":"text","text":"<system-reminder>noise</system-reminder> droid fallback"}]}}"#,
+                "\n"
+            ),
+        );
+        let rows = recent_rows(&roots, 10);
+        let grok1 = rows.iter().find(|row| row.id == "01a1-grok-1").unwrap();
+        assert_eq!(grok1.agent, "grok");
+        assert_eq!(grok1.cwd.as_deref(), Some("/work/grok"));
+        assert_eq!(grok1.title, "Grok generated task");
+        assert_eq!(grok1.tokens, 0);
+        assert_eq!(grok1.cost, None);
+        let grok2 = rows.iter().find(|row| row.id == "01a1-grok-2").unwrap();
+        assert_eq!(grok2.cwd.as_deref(), Some("/work/decoded"));
+        assert_eq!(grok2.title, "fix grok parser");
+        let droid1 = rows.iter().find(|row| row.id == "droid-1").unwrap();
+        assert_eq!(droid1.agent, "droid");
+        assert_eq!(droid1.cwd.as_deref(), Some("/work/droid"));
+        assert_eq!(droid1.title, "Droid titled task");
+        assert_eq!(droid1.tokens, 0);
+        assert_eq!(droid1.cost, None);
+        let droid2 = rows.iter().find(|row| row.id == "droid-2").unwrap();
+        assert_eq!(droid2.cwd.as_deref(), Some("/work/droid2"));
+        assert_eq!(droid2.title, "droid fallback");
+        assert_eq!(history_logo(grok1), crate::icons::WindowLogo::Grok);
+        assert_eq!(history_logo(droid1), crate::icons::WindowLogo::Droid);
     }
 
     #[test]
