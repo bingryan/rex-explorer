@@ -16,12 +16,14 @@ Read `docs/architecture.md` before making structural changes.
 make check   # fmt + lint + test (run this before committing)
 make fmt     # rustfmt via scripts/check-rustfmt.sh
 make lint    # cargo clippy --workspace --all-targets --locked -- -D warnings
-make test    # cargo test --workspace --locked -- --test-threads=1 ; luajit lua/tests/test_rex_explorer.lua
+make test    # cargo test --workspace --locked ; luajit lua/tests/test_rex_explorer.lua
 ```
 
-- Tests MUST run single-threaded: some suites depend on process env and the
-  `ROOT_CACHE` global (`crates/official-plugins/src/git.rs`). Do not remove
-  `--test-threads=1`.
+- Tests run with default parallelism. Every test that mutates process env
+  (`REX_EXPLORER_REX_BIN`, `REX_EXPLORER_GIT_BIN`, ...) must hold its file's
+  env lock (`EnvGuard`/`ENV_LOCK` in `tests/plugin_behaviors.rs` and
+  `tests/rex_open.rs`, `REX_BIN_LOCK` in `crates/cli/src/panel/tests.rs`).
+  New env-mutating tests: take the lock first, never set/remove bare.
 - Lua adapter tests: `luajit lua/tests/test_rex_explorer.lua` (deterministic
   harness, no Rex app required).
 - Hooks: `prek` (rustfmt, clippy, shell checks) runs on commit; `make hooks`
