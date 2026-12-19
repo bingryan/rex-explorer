@@ -16,8 +16,9 @@ use chrono::{Local, TimeZone};
 use serde::{Deserialize, Serialize};
 
 use crate::history_sources::{
-    ClaudeUsageState, GooseSession, GooseToday, OmpSession, OmpToday, codex_usage, goose_rows,
-    omp_rows, read_omp_head,
+    ClaudeUsageState, ClineSession, ClineToday, GooseSession, GooseToday, OmpSession, OmpToday,
+    OpenCodeSession, OpenCodeToday, cline_rows, codex_usage, goose_rows, omp_rows, opencode_rows,
+    read_omp_head,
 };
 use crate::render::sanitize_terminal_text;
 
@@ -74,20 +75,37 @@ pub struct HistoryRoots {
     pub omp_home: PathBuf,
     /// Full path to the goose sessions database.
     pub goose_db: PathBuf,
+    /// Directory containing grok session directories.
+    pub grok_sessions: PathBuf,
+    /// Directory containing droid transcript files.
+    pub droid_sessions: PathBuf,
+    /// Full path to the opencode sessions database.
+    pub opencode_db: PathBuf,
+    /// Full path to the cline sessions database.
+    pub cline_db: PathBuf,
 }
 
 impl HistoryRoots {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         claude_projects: PathBuf,
         codex_home: PathBuf,
         omp_home: PathBuf,
         goose_db: PathBuf,
+        grok_sessions: PathBuf,
+        droid_sessions: PathBuf,
+        opencode_db: PathBuf,
+        cline_db: PathBuf,
     ) -> Self {
         Self {
             claude_projects,
             codex_home,
             omp_home,
             goose_db,
+            grok_sessions,
+            droid_sessions,
+            opencode_db,
+            cline_db,
         }
     }
 
@@ -102,6 +120,18 @@ impl HistoryRoots {
                 .join("share")
                 .join("goose")
                 .join("sessions")
+                .join("sessions.db"),
+            grok_sessions: home.join(".grok").join("sessions"),
+            droid_sessions: home.join(".factory").join("sessions"),
+            opencode_db: home
+                .join(".local")
+                .join("share")
+                .join("opencode")
+                .join("opencode.db"),
+            cline_db: home
+                .join(".cline")
+                .join("data")
+                .join("db")
                 .join("sessions.db"),
         }
     }
@@ -134,6 +164,8 @@ pub fn history_in(roots: &HistoryRoots, limit: usize, today_start: u64) -> Histo
 type UsageDbKey = (u64, u64, u64);
 type OmpCacheEntry = (UsageDbKey, (Vec<OmpSession>, OmpToday));
 type GooseCacheEntry = (UsageDbKey, (Vec<GooseSession>, GooseToday));
+type OpenCodeCacheEntry = (UsageDbKey, (Vec<OpenCodeSession>, OpenCodeToday));
+type ClineCacheEntry = (UsageDbKey, (Vec<ClineSession>, ClineToday));
 
 #[derive(Default)]
 pub struct HistoryCache {
@@ -142,6 +174,8 @@ pub struct HistoryCache {
     claude_usage: HashMap<PathBuf, ClaudeUsageState>,
     omp_cache: Option<OmpCacheEntry>,
     goose_cache: Option<GooseCacheEntry>,
+    opencode_cache: Option<OpenCodeCacheEntry>,
+    cline_cache: Option<ClineCacheEntry>,
 }
 
 impl HistoryCache {
@@ -176,8 +210,24 @@ impl HistoryCache {
         self.retain_files(&files);
         let (omp_data, omp_today) = self.omp_data(roots, today_start);
         let (goose_data, goose_today) = self.goose_data(roots, today_start);
-        let today = self.today_summary(&files, &omp_today, &goose_today, today_start);
-        let rows = self.select_rows(files, &omp_data, &goose_data, limit);
+        let (opencode_data, opencode_today) = self.opencode_data(roots, today_start);
+        let (cline_data, cline_today) = self.cline_data(roots, today_start);
+        let today = self.today_summary(
+            &files,
+            &omp_today,
+            &goose_today,
+            &opencode_today,
+            &cline_today,
+            today_start,
+        );
+        let rows = self.select_rows(
+            files,
+            &omp_data,
+            &goose_data,
+            &opencode_data,
+            &cline_data,
+            limit,
+        );
         HistoryFeed { rows, today }
     }
 
@@ -223,6 +273,38 @@ impl HistoryCache {
         value
     }
 
+    fn opencode_data(
+        &mut self,
+        roots: &HistoryRoots,
+        today_start: u64,
+    ) -> (Vec<OpenCodeSession>, OpenCodeToday) {
+        let key = db_key(&roots.opencode_db, today_start);
+        if let Some((cached_key, value)) = &self.opencode_cache
+            && *cached_key == key
+        {
+            return value.clone();
+        }
+        let value = opencode_rows(&roots.opencode_db, today_start);
+        self.opencode_cache = Some((key, value.clone()));
+        value
+    }
+
+    fn cline_data(
+        &mut self,
+        roots: &HistoryRoots,
+        today_start: u64,
+    ) -> (Vec<ClineSession>, ClineToday) {
+        let key = db_key(&roots.cline_db, today_start);
+        if let Some((cached_key, value)) = &self.cline_cache
+            && *cached_key == key
+        {
+            return value.clone();
+        }
+        let value = cline_rows(&roots.cline_db, today_start);
+        self.cline_cache = Some((key, value.clone()));
+        value
+    }
+
     fn file_tokens(&mut self, agent: &str, path: &Path, modified: u64, size: u64) -> Option<u64> {
         match agent {
             "codex" => {
@@ -247,6 +329,8 @@ impl HistoryCache {
         files: &[FileCandidate],
         omp_today: &OmpToday,
         goose_today: &GooseToday,
+        opencode_today: &OpenCodeToday,
+        cline_today: &ClineToday,
         today_start: u64,
     ) -> TodaySummary {
         let mut agents: HashSet<String> = HashSet::new();
@@ -275,6 +359,19 @@ impl HistoryCache {
             tokens = tokens.saturating_add(goose_today.tokens);
             agents.insert("goose".to_string());
         }
+        if opencode_today.sessions > 0 {
+            sessions += opencode_today.sessions;
+            tokens = tokens.saturating_add(opencode_today.tokens);
+            agents.insert("opencode".to_string());
+            if opencode_today.cost > 0.0 {
+                cost_total += opencode_today.cost;
+                cost_seen = true;
+            }
+        }
+        if cline_today.sessions > 0 {
+            sessions += cline_today.sessions;
+            agents.insert("cline".to_string());
+        }
         TodaySummary {
             sessions,
             tokens,
@@ -288,6 +385,8 @@ impl HistoryCache {
         files: Vec<FileCandidate>,
         omp_data: &[OmpSession],
         goose_data: &[GooseSession],
+        opencode_data: &[OpenCodeSession],
+        cline_data: &[ClineSession],
         limit: usize,
     ) -> Vec<HistorySession> {
         let mut entries: Vec<Entry> = files
@@ -324,6 +423,34 @@ impl HistoryCache {
                     title: row.title.clone(),
                     last_active: row.last_active,
                     tokens: row.tokens,
+                    cost: None,
+                },
+                sort_nanos: row.last_active.saturating_mul(1_000_000_000),
+            });
+        }
+        for row in opencode_data {
+            entries.push(Entry::Ready {
+                session: HistorySession {
+                    id: row.id.clone(),
+                    agent: "opencode".to_string(),
+                    cwd: row.cwd.clone(),
+                    title: row.title.clone(),
+                    last_active: row.last_active,
+                    tokens: row.tokens,
+                    cost: row.cost,
+                },
+                sort_nanos: row.last_active.saturating_mul(1_000_000_000),
+            });
+        }
+        for row in cline_data {
+            entries.push(Entry::Ready {
+                session: HistorySession {
+                    id: row.id.clone(),
+                    agent: "cline".to_string(),
+                    cwd: row.cwd.clone(),
+                    title: row.title.clone(),
+                    last_active: row.last_active,
+                    tokens: 0,
                     cost: None,
                 },
                 sort_nanos: row.last_active.saturating_mul(1_000_000_000),
@@ -487,6 +614,18 @@ fn candidate_files(roots: &HistoryRoots) -> Vec<FileCandidate> {
             "codex",
         );
     }
+    collect_files(
+        &roots.grok_sessions,
+        &mut candidates,
+        &|name| name == "summary.json",
+        "grok",
+    );
+    collect_files(
+        &roots.droid_sessions,
+        &mut candidates,
+        &|name| name.ends_with(".jsonl"),
+        "droid",
+    );
     candidates
 }
 
@@ -500,6 +639,10 @@ struct HistoryFingerprint {
     omp_size: u64,
     goose_mtime_nanos: u64,
     goose_size: u64,
+    opencode_mtime_nanos: u64,
+    opencode_size: u64,
+    cline_mtime_nanos: u64,
+    cline_size: u64,
     today_start: u64,
 }
 
@@ -517,6 +660,10 @@ fn history_fingerprint(
         omp_size: 0,
         goose_mtime_nanos: 0,
         goose_size: 0,
+        opencode_mtime_nanos: 0,
+        opencode_size: 0,
+        cline_mtime_nanos: 0,
+        cline_size: 0,
         today_start,
     };
     for (_, _, modified, size) in candidates {
@@ -528,6 +675,8 @@ fn history_fingerprint(
     let omp_path = roots.omp_home.join("stats.db");
     (fingerprint.omp_mtime_nanos, fingerprint.omp_size) = meta_stats(&omp_path);
     (fingerprint.goose_mtime_nanos, fingerprint.goose_size) = meta_stats(&roots.goose_db);
+    (fingerprint.opencode_mtime_nanos, fingerprint.opencode_size) = meta_stats(&roots.opencode_db);
+    (fingerprint.cline_mtime_nanos, fingerprint.cline_size) = meta_stats(&roots.cline_db);
     fingerprint
 }
 
@@ -651,6 +800,12 @@ fn collect_files(
 }
 
 fn parse_head(path: &Path, agent: &str, modified_nanos: u64) -> Option<HistorySession> {
+    if agent == "grok" {
+        return parse_grok_head(path, modified_nanos);
+    }
+    if agent == "droid" {
+        return parse_droid_head(path, modified_nanos);
+    }
     let file = std::fs::File::open(path).ok()?;
     let mut reader = BufReader::new(file.take(HEAD_BYTES as u64));
     let mut line = String::new();
@@ -800,6 +955,215 @@ fn codex_session_id(stem: &str) -> String {
         .unwrap_or_else(|| stem.to_string())
 }
 
+fn parse_grok_head(summary_path: &Path, modified_nanos: u64) -> Option<HistorySession> {
+    let file = std::fs::File::open(summary_path).ok()?;
+    let mut raw = String::new();
+    file.take(HEAD_BYTES as u64).read_to_string(&mut raw).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let session_dir = summary_path.parent()?;
+    let id = value
+        .pointer("/info/id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            session_dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_string)
+        })?;
+    let cwd = value
+        .pointer("/info/cwd")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            session_dir
+                .parent()
+                .and_then(|dir| dir.file_name())
+                .and_then(|name| name.to_str())
+                .and_then(percent_decode_path)
+                .filter(|text| !text.is_empty())
+        });
+    let title = ["generated_title", "session_summary"]
+        .iter()
+        .find_map(|key| {
+            value
+                .get(*key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(|text| clip_title(&clean_text(text)))
+                .filter(|text| !text.is_empty())
+        })
+        .or_else(|| grok_chat_title(&session_dir.join("chat_history.jsonl")))
+        .unwrap_or_else(|| clip_title(&clean_text(&id)));
+    let last_active = value
+        .get("updated_at")
+        .and_then(|v| v.as_str())
+        .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
+        .map(|time| time.timestamp().max(0) as u64)
+        .unwrap_or(modified_nanos / 1_000_000_000);
+    Some(HistorySession {
+        id,
+        agent: "grok".to_string(),
+        cwd,
+        title,
+        last_active,
+        tokens: 0,
+        cost: None,
+    })
+}
+
+fn grok_chat_title(path: &Path) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader = BufReader::new(file.take(HEAD_BYTES as u64));
+    let mut line = String::new();
+    for _ in 0..HEAD_LINES {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        if value.get("type").and_then(|v| v.as_str()) != Some("user") {
+            continue;
+        }
+        let text = value.get("content").map(content_text).unwrap_or_default();
+        let candidate = if let Some(start) = text.find("<user_query>") {
+            let rest = &text[start + "<user_query>".len()..];
+            rest.split_once("</user_query>")
+                .map(|(inner, _)| inner)
+                .unwrap_or(rest)
+        } else {
+            text.as_str()
+        };
+        let cleaned = clean_text(candidate);
+        if usable_prompt(&cleaned) {
+            return Some(clip_title(&cleaned));
+        }
+    }
+    None
+}
+
+fn parse_droid_head(path: &Path, modified_nanos: u64) -> Option<HistorySession> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader = BufReader::new(file.take(HEAD_BYTES as u64));
+    let id = path.file_stem()?.to_string_lossy().to_string();
+    let mut cwd: Option<String> = None;
+    let mut start_title: Option<String> = None;
+    let mut title = String::new();
+    let mut line = String::new();
+    let mut lines = 0usize;
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).ok()?;
+        if n == 0 {
+            break;
+        }
+        lines += 1;
+        if lines > HEAD_LINES {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        match value.get("type").and_then(|v| v.as_str()) {
+            Some("session_start") => {
+                if cwd.is_none()
+                    && let Some(dir) = value.get("cwd").and_then(|v| v.as_str())
+                    && !dir.trim().is_empty()
+                {
+                    cwd = Some(dir.to_string());
+                }
+                if start_title.is_none()
+                    && let Some(raw_title) = value.get("title").and_then(|v| v.as_str())
+                {
+                    let trimmed_title = raw_title.trim();
+                    if !trimmed_title.is_empty() && trimmed_title != "New Session" {
+                        let cleaned = clean_text(trimmed_title);
+                        if !cleaned.is_empty() {
+                            start_title = Some(clip_title(&cleaned));
+                        }
+                    }
+                }
+            }
+            Some("message")
+                if title.is_empty()
+                    && value.pointer("/message/role").and_then(|v| v.as_str()) == Some("user") =>
+            {
+                let text = value
+                    .pointer("/message/content")
+                    .map(content_text)
+                    .unwrap_or_default();
+                let cleaned = clean_text(&text);
+                if usable_prompt(&cleaned) {
+                    title = clip_title(&cleaned);
+                }
+            }
+            _ => {}
+        }
+        if cwd.is_some() && (start_title.is_some() || !title.is_empty()) {
+            break;
+        }
+    }
+    let title = start_title
+        .filter(|text| !text.is_empty())
+        .or_else(|| (!title.is_empty()).then_some(title))
+        .unwrap_or_else(|| clip_title(&clean_text(&id)));
+    Some(HistorySession {
+        id,
+        agent: "droid".to_string(),
+        cwd,
+        title,
+        last_active: modified_nanos / 1_000_000_000,
+        tokens: 0,
+        cost: None,
+    })
+}
+
+fn percent_decode_path(raw: &str) -> Option<String> {
+    if !raw.contains('%') {
+        return Some(raw.to_string());
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let high = hex_digit(*bytes.get(index + 1)?)?;
+            let low = hex_digit(*bytes.get(index + 2)?)?;
+            out.push((high << 4) | low);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn content_text(content: &serde_json::Value) -> String {
     match content {
         serde_json::Value::String(text) => text.clone(),
@@ -861,6 +1225,9 @@ pub fn history_logo(session: &HistorySession) -> crate::icons::WindowLogo {
         "codex" => crate::icons::WindowLogo::Codex,
         "omp" => crate::icons::WindowLogo::Omp,
         "goose" => crate::icons::WindowLogo::Goose,
+        "grok" => crate::icons::WindowLogo::Grok,
+        "droid" => crate::icons::WindowLogo::Droid,
+        "opencode" => crate::icons::WindowLogo::OpenCode,
         _ => crate::icons::WindowLogo::Terminal,
     }
 }
@@ -890,6 +1257,10 @@ mod tests {
             codex.to_path_buf(),
             dir.join("omp"),
             dir.join("goose").join("sessions.db"),
+            dir.join("grok"),
+            dir.join("droid"),
+            dir.join("opencode.db"),
+            dir.join("cline.db"),
         )
     }
 
@@ -928,6 +1299,90 @@ mod tests {
     }
 
     type GooseFixtureRow<'a> = (&'a str, &'a str, &'a str, &'a str, &'a str, Option<i64>);
+
+    type OpenCodeFixtureRow<'a> = (
+        &'a str,
+        &'a str,
+        Option<&'a str>,
+        &'a str,
+        f64,
+        (i64, i64, i64, i64, i64),
+        i64,
+    );
+
+    type ClineFixtureRow<'a> = (
+        &'a str,
+        Option<&'a str>,
+        &'a str,
+        &'a str,
+        Option<&'a str>,
+        i64,
+        i64,
+    );
+
+    fn create_cline_db(path: &Path, rows: &[ClineFixtureRow<'_>]) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS sessions;
+             CREATE TABLE sessions (
+                session_id TEXT PRIMARY KEY,
+                prompt TEXT,
+                cwd TEXT NOT NULL,
+                started_at TEXT NOT NULL,
+                ended_at TEXT,
+                is_subagent INTEGER NOT NULL DEFAULT 0,
+                interactive INTEGER NOT NULL DEFAULT 1
+            );",
+        )
+        .unwrap();
+        for (id, prompt, cwd, started, ended, is_subagent, interactive) in rows {
+            conn.execute(
+                "INSERT INTO sessions (session_id, prompt, cwd, started_at, ended_at, \
+                 is_subagent, interactive) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![id, prompt, cwd, started, ended, is_subagent, interactive],
+            )
+            .unwrap();
+        }
+    }
+
+    fn create_opencode_db(path: &Path, rows: &[OpenCodeFixtureRow<'_>]) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS session_v2;
+             CREATE TABLE session_v2 (
+                id TEXT PRIMARY KEY,
+                directory TEXT NOT NULL,
+                title TEXT,
+                slug TEXT NOT NULL,
+                cost REAL NOT NULL DEFAULT 0,
+                tokens_input INTEGER NOT NULL DEFAULT 0,
+                tokens_output INTEGER NOT NULL DEFAULT 0,
+                tokens_reasoning INTEGER NOT NULL DEFAULT 0,
+                tokens_cache_read INTEGER NOT NULL DEFAULT 0,
+                tokens_cache_write INTEGER NOT NULL DEFAULT 0,
+                time_updated INTEGER NOT NULL
+            );",
+        )
+        .unwrap();
+        for (id, directory, title, slug, cost, tokens, updated) in rows {
+            conn.execute(
+                "INSERT INTO session_v2 (id, directory, title, slug, cost, tokens_input, \
+                 tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write, \
+                 time_updated) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                rusqlite::params![
+                    id, directory, title, slug, cost, tokens.0, tokens.1, tokens.2, tokens.3,
+                    tokens.4, updated
+                ],
+            )
+            .unwrap();
+        }
+    }
 
     fn create_goose_db(path: &Path, rows: &[GooseFixtureRow<'_>]) {
         if let Some(parent) = path.parent() {
@@ -1058,6 +1513,343 @@ mod tests {
         let one = recent_rows(&roots, 1);
         assert_eq!(one.len(), 1);
         assert_eq!(one[0].id, "c3", "a single slot stays with the newest row");
+    }
+
+    #[test]
+    fn reads_grok_and_droid_sessions_with_cleaned_titles() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join("claude");
+        let codex = dir.path().join("codex");
+        let roots = roots_for(dir.path(), &claude, &codex);
+        let grok_dir = roots
+            .grok_sessions
+            .join("%2Fwork%2Fgrok")
+            .join("01a1-grok-1");
+        write(
+            &grok_dir.join("summary.json"),
+            concat!(
+                r#"{"info":{"id":"01a1-grok-1","cwd":"/work/grok"},"#,
+                r#""generated_title":"Grok generated task","#,
+                r#""session_summary":"ignored","#,
+                r#""updated_at":"2026-12-18T10:00:00Z"}"#
+            ),
+        );
+        let grok_fallback = roots
+            .grok_sessions
+            .join("%2Fwork%2Fdecoded")
+            .join("01a1-grok-2");
+        write(
+            &grok_fallback.join("summary.json"),
+            concat!(
+                r#"{"info":{"id":"01a1-grok-2"},"#,
+                r#""generated_title":null,"#,
+                r#""session_summary":"","#,
+                r#""updated_at":"not-a-date"}"#
+            ),
+        );
+        write(
+            &grok_fallback.join("chat_history.jsonl"),
+            concat!(
+                r#"{"type":"system","content":"system prompt"}"#,
+                "\n",
+                r#"{"type":"user","content":[{"type":"text","text":"<system-reminder>noise</system-reminder> fix grok parser"}]}"#,
+                "\n"
+            ),
+        );
+        write(
+            &roots.droid_sessions.join("proj").join("droid-1.jsonl"),
+            concat!(
+                r#"{"type":"session_start","id":"droid-1","title":"Droid titled task","cwd":"/work/droid"}"#,
+                "\n",
+                r#"{"type":"message","message":{"role":"user","content":[{"type":"text","text":"<system-reminder>noise</system-reminder> droid prompt"}]}}"#,
+                "\n"
+            ),
+        );
+        write(
+            &roots.droid_sessions.join("proj").join("droid-2.jsonl"),
+            concat!(
+                r#"{"type":"session_start","id":"droid-2","title":"New Session","cwd":"/work/droid2"}"#,
+                "\n",
+                r#"{"type":"message","message":{"role":"user","content":[{"type":"text","text":"<system-reminder>noise</system-reminder> droid fallback"}]}}"#,
+                "\n"
+            ),
+        );
+        let rows = recent_rows(&roots, 10);
+        let grok1 = rows.iter().find(|row| row.id == "01a1-grok-1").unwrap();
+        assert_eq!(grok1.agent, "grok");
+        assert_eq!(grok1.cwd.as_deref(), Some("/work/grok"));
+        assert_eq!(grok1.title, "Grok generated task");
+        assert_eq!(grok1.tokens, 0);
+        assert_eq!(grok1.cost, None);
+        let grok2 = rows.iter().find(|row| row.id == "01a1-grok-2").unwrap();
+        assert_eq!(grok2.cwd.as_deref(), Some("/work/decoded"));
+        assert_eq!(grok2.title, "fix grok parser");
+        let droid1 = rows.iter().find(|row| row.id == "droid-1").unwrap();
+        assert_eq!(droid1.agent, "droid");
+        assert_eq!(droid1.cwd.as_deref(), Some("/work/droid"));
+        assert_eq!(droid1.title, "Droid titled task");
+        assert_eq!(droid1.tokens, 0);
+        assert_eq!(droid1.cost, None);
+        let droid2 = rows.iter().find(|row| row.id == "droid-2").unwrap();
+        assert_eq!(droid2.cwd.as_deref(), Some("/work/droid2"));
+        assert_eq!(droid2.title, "droid fallback");
+        assert_eq!(history_logo(grok1), crate::icons::WindowLogo::Grok);
+        assert_eq!(history_logo(droid1), crate::icons::WindowLogo::Droid);
+    }
+
+    #[test]
+    fn reads_opencode_sessions_and_today_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join("claude");
+        let codex = dir.path().join("codex");
+        let roots = roots_for(dir.path(), &claude, &codex);
+        let now = now_secs();
+        let now_ms = (now as i64) * 1000;
+        let old_ms = ((now.saturating_sub(7200)) as i64) * 1000;
+        create_opencode_db(
+            &roots.opencode_db,
+            &[
+                (
+                    "ses_1",
+                    "/work/opencode",
+                    Some("OpenCode task"),
+                    "open-task",
+                    0.5,
+                    (1000, 200, 50, 40, 10),
+                    now_ms,
+                ),
+                (
+                    "ses_2",
+                    "/work/two",
+                    None,
+                    "quiet-wolf",
+                    0.0,
+                    (42, 0, 0, 0, 0),
+                    now_ms,
+                ),
+                (
+                    "ses_old",
+                    "/work/old",
+                    Some("Old task"),
+                    "old-task",
+                    0.0,
+                    (7, 0, 0, 0, 0),
+                    old_ms,
+                ),
+            ],
+        );
+        let today_start = now.saturating_sub(60);
+        let feed = history_in(&roots, 10, today_start);
+        assert_eq!(feed.rows.len(), 3, "{:?}", feed.rows);
+        let row = feed.rows.iter().find(|r| r.id == "ses_1").unwrap();
+        assert_eq!(row.agent, "opencode");
+        assert_eq!(row.title, "OpenCode task");
+        assert_eq!(row.cwd.as_deref(), Some("/work/opencode"));
+        assert_eq!(row.tokens, 1300);
+        assert_eq!(row.cost, Some(0.5));
+        assert_eq!(row.last_active, now);
+        let fallback = feed.rows.iter().find(|r| r.id == "ses_2").unwrap();
+        assert_eq!(fallback.title, "quiet-wolf");
+        assert_eq!(fallback.tokens, 42);
+        assert_eq!(fallback.cost, None);
+        assert_eq!(history_logo(row), crate::icons::WindowLogo::OpenCode);
+        assert_eq!(feed.today.sessions, 2);
+        assert_eq!(feed.today.tokens, 1342);
+        assert_eq!(feed.today.cost, Some(0.5));
+        assert_eq!(feed.today.agents, 1);
+
+        let mut cache = HistoryCache::new();
+        let first = cache.history_in(&roots, 10, today_start);
+        assert_eq!(first.rows.len(), 3);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        create_opencode_db(
+            &roots.opencode_db,
+            &[(
+                "ses_1",
+                "/work/opencode",
+                Some("OpenCode updated"),
+                "open-task",
+                0.75,
+                (2000, 200, 50, 40, 10),
+                now_ms,
+            )],
+        );
+        let updated = cache.history_in(&roots, 10, today_start);
+        assert_eq!(updated.rows.len(), 1);
+        assert_eq!(updated.rows[0].title, "OpenCode updated");
+        assert_eq!(updated.rows[0].tokens, 2300);
+        assert_eq!(updated.rows[0].cost, Some(0.75));
+
+        let corrupt = dir.path().join("corrupt-opencode.db");
+        std::fs::write(&corrupt, "not a database").unwrap();
+        let mut corrupt_roots = roots.clone();
+        corrupt_roots.opencode_db = corrupt;
+        assert!(recent_rows(&corrupt_roots, 10).is_empty());
+        let absent_dir = tempfile::tempdir().unwrap();
+        let absent = roots_for(
+            absent_dir.path(),
+            &absent_dir.path().join("absent-claude"),
+            &absent_dir.path().join("absent-codex"),
+        );
+        assert!(recent_rows(&absent, 10).is_empty());
+    }
+
+    #[test]
+    fn keeps_new_agents_in_the_limited_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join("claude");
+        let codex = dir.path().join("codex");
+        let roots = roots_for(dir.path(), &claude, &codex);
+        let now = now_secs();
+        let now_ms = (now as i64) * 1000;
+        create_opencode_db(
+            &roots.opencode_db,
+            &[(
+                "ses_old",
+                "/work/opencode",
+                Some("Old opencode"),
+                "old",
+                0.0,
+                (1, 0, 0, 0, 0),
+                now_ms.saturating_sub(60_000),
+            )],
+        );
+        write(
+            &roots
+                .grok_sessions
+                .join("%2Fwork%2Fgrok")
+                .join("grok-old")
+                .join("summary.json"),
+            r#"{"info":{"id":"grok-old","cwd":"/work/grok"},"generated_title":"Old grok"}"#,
+        );
+        write(
+            &roots.droid_sessions.join("p").join("droid-old.jsonl"),
+            r#"{"type":"session_start","id":"droid-old","title":"Old droid","cwd":"/work/droid"}"#,
+        );
+        for index in 0..5 {
+            write(
+                &claude.join("p").join(format!("c{index}.jsonl")),
+                &format!(
+                    "{{\"type\":\"user\",\"cwd\":\"/work\",\"message\":{{\"content\":\"claude {index}\"}}}}\n"
+                ),
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let rows = recent_rows(&roots, 4);
+        let agents: HashSet<&str> = rows.iter().map(|r| r.agent.as_str()).collect();
+        assert_eq!(
+            agents,
+            HashSet::from(["claude", "grok", "droid", "opencode"])
+        );
+    }
+
+    #[test]
+    fn reads_cline_sessions_with_top_level_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join("claude");
+        let codex = dir.path().join("codex");
+        let roots = roots_for(dir.path(), &claude, &codex);
+        create_cline_db(
+            &roots.cline_db,
+            &[
+                (
+                    "cl_1",
+                    Some(r#"<user_input mode="act">fix cline parser</user_input>"#),
+                    "/work/cline",
+                    "2026-12-19T10:00:00Z",
+                    Some("2026-12-19T11:00:00Z"),
+                    0,
+                    1,
+                ),
+                (
+                    "cl_2",
+                    None,
+                    "/work/project-dir",
+                    "2026-12-19T09:00:00Z",
+                    None,
+                    0,
+                    1,
+                ),
+                (
+                    "cl_sub",
+                    Some("<user_input mode=\"act\">hidden subagent</user_input>"),
+                    "/work/cline",
+                    "2026-12-19T12:00:00Z",
+                    Some("2026-12-19T12:30:00Z"),
+                    1,
+                    1,
+                ),
+                (
+                    "cl_non",
+                    Some("<user_input mode=\"act\">non interactive</user_input>"),
+                    "/work/cline",
+                    "2026-12-19T13:00:00Z",
+                    Some("2026-12-19T13:30:00Z"),
+                    0,
+                    0,
+                ),
+            ],
+        );
+        let today_start = chrono::DateTime::parse_from_rfc3339("2026-12-19T00:00:00Z")
+            .unwrap()
+            .timestamp() as u64;
+        let feed = history_in(&roots, 10, today_start);
+        assert_eq!(feed.rows.len(), 2, "{:?}", feed.rows);
+        let first = feed.rows.iter().find(|r| r.id == "cl_1").unwrap();
+        assert_eq!(first.agent, "cline");
+        assert_eq!(first.title, "fix cline parser");
+        assert_eq!(first.cwd.as_deref(), Some("/work/cline"));
+        assert_eq!(first.tokens, 0);
+        assert_eq!(first.cost, None);
+        assert_eq!(
+            first.last_active,
+            chrono::DateTime::parse_from_rfc3339("2026-12-19T11:00:00Z")
+                .unwrap()
+                .timestamp() as u64
+        );
+        let fallback = feed.rows.iter().find(|r| r.id == "cl_2").unwrap();
+        assert_eq!(fallback.title, "project-dir");
+        assert_eq!(fallback.cwd.as_deref(), Some("/work/project-dir"));
+        assert_eq!(
+            history_logo(first),
+            crate::icons::WindowLogo::Terminal,
+            "cline has no logo asset and keeps the Terminal fallback"
+        );
+        assert_eq!(feed.today.sessions, 2);
+        assert_eq!(feed.today.agents, 1);
+
+        let mut cache = HistoryCache::new();
+        let initial = cache.history_in(&roots, 10, today_start);
+        assert_eq!(initial.rows.len(), 2);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        create_cline_db(
+            &roots.cline_db,
+            &[(
+                "cl_1",
+                Some(r#"<user_input mode="act">cline updated</user_input>"#),
+                "/work/cline",
+                "2026-12-19T10:00:00Z",
+                Some("2026-12-19T11:00:00Z"),
+                0,
+                1,
+            )],
+        );
+        let updated = cache.history_in(&roots, 10, today_start);
+        assert_eq!(updated.rows.len(), 1);
+        assert_eq!(updated.rows[0].title, "cline updated");
+
+        let corrupt = dir.path().join("corrupt-cline.db");
+        std::fs::write(&corrupt, "not a database").unwrap();
+        let mut corrupt_roots = roots.clone();
+        corrupt_roots.cline_db = corrupt;
+        assert!(recent_rows(&corrupt_roots, 10).is_empty());
+        let absent_dir = tempfile::tempdir().unwrap();
+        let absent = roots_for(
+            absent_dir.path(),
+            &absent_dir.path().join("absent-claude"),
+            &absent_dir.path().join("absent-codex"),
+        );
+        assert!(recent_rows(&absent, 10).is_empty());
     }
 
     #[test]
