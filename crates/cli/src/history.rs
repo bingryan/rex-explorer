@@ -166,8 +166,14 @@ impl HistoryRoots {
 }
 
 const TITLE_LIMIT: usize = 160;
-const HEAD_BYTES: usize = 512 * 1024;
+/// Head-scan window. Must clear early attachment/api-request-blob lines,
+/// which can push the first `ai-title` entry past the first few hundred
+/// KiB of a transcript.
+const HEAD_BYTES: usize = 2 * 1024 * 1024;
 const HEAD_LINES: usize = 600;
+/// A single transcript line over this size is an attachment or
+/// api-request-blob, never a title/cwd/model source; skip parsing it.
+const HEAD_LINE_SKIP: usize = 128 * 1024;
 
 type FileCandidate = (PathBuf, String, u64, u64);
 
@@ -1031,6 +1037,9 @@ fn parse_head(path: &Path, agent: &str, modified_nanos: u64) -> Option<HistorySe
         if trimmed.is_empty() {
             continue;
         }
+        if line.len() > HEAD_LINE_SKIP {
+            continue;
+        }
         let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
             continue;
         };
@@ -1862,6 +1871,40 @@ mod tests {
         assert!(rows[0].last_active >= rows[1].last_active);
         assert_eq!(recent_rows(&roots, 1).len(), 1);
         assert!(recent_rows(&roots, 0).is_empty());
+    }
+
+    #[test]
+    fn claude_head_skips_huge_blob_lines_to_reach_the_ai_title() {
+        // Real-world failure: early attachment/api-request-blob lines pushed
+        // the first ai-title past the old 512 KiB head window, so the title
+        // fell back to the first user message ("hi") for a giant session.
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join("claude");
+        let codex = dir.path().join("codex");
+        let roots = roots_for(dir.path(), &claude, &codex);
+        let blob = format!(
+            "{{\"type\":\"api-request-blob\",\"blob\":\"{}\"}}\n",
+            "x".repeat(600 * 1024)
+        );
+        let content = format!(
+            "{}{}{}{}{}",
+            r#"{"type":"user","cwd":"/work/sandx","message":{"content":"hi"}}"#,
+            "\n",
+            blob,
+            r#"{"type":"ai-title","aiTitle":"sandx VM boot time"}"#,
+            "\n",
+        ) + r#"{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}],"model":"glm-5.3"}}"#
+            + "\n";
+        write(
+            &claude.join("proj").join("big-blob-session.jsonl"),
+            &content,
+        );
+        let rows = recent_rows(&roots, 10);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].agent, "claude");
+        assert_eq!(rows[0].cwd.as_deref(), Some("/work/sandx"));
+        assert_eq!(rows[0].title, "sandx VM boot time");
+        assert_eq!(rows[0].model.as_deref(), Some("glm-5.3"));
     }
 
     #[test]
