@@ -201,12 +201,19 @@ pub(crate) fn run_panel_with_client(
             let mut carried: Vec<crate::mouse::PanelInput> = Vec::new();
             // The tab backfill: with `--ensure-tabs`, a panel whose own tab
             // is present opens a panel in every other tab that lacks one.
-            // Rex's "New Tab" makes a bare shell and no server event can add
-            // a pane, so this poll is the only place that can close the gap.
-            // It only runs when a session is known and only starts a pane per
-            // missing tab per pass; a tab that appears with a panel already is
-            // left alone.
+            // Rex's "New Tab" makes a bare shell; a structural event from
+            // the leader's watcher (window/block created, closed, removed,
+            // tab switched) runs the check immediately, so a new tab gets
+            // its sidebar within one wakeup. The timed interval below is
+            // the fallback for when the event stream is down — the check
+            // itself is idempotent (skips tabs that already have a panel),
+            // so at worst it costs two `rex` calls it did not need.
             let share = 0.28f64;
+            let mut ensure_due = ensure_tabs;
+            let mut last_ensure = std::time::Instant::now();
+            // The fallback cadence: every full refresh interval, same
+            // worst-case guarantee the per-tick version gave.
+            let ensure_every = std::time::Duration::from_secs(secs.max(1));
             // Last pane geometry the images were uploaded for, and the number
             // of painted frames since that upload. Initialized at the period so
             // the first frame always uploads even if `terminal_size()` returns
@@ -290,8 +297,13 @@ pub(crate) fn run_panel_with_client(
                 {
                     side = stored;
                 }
-                if ensure_tabs && let Some(sid) = session_id {
+                if ensure_tabs
+                    && let Some(sid) = session_id
+                    && (ensure_due || last_ensure.elapsed() >= ensure_every)
+                {
                     ensure_every_tab_has_panel(sid, data_dir, secs, share, side);
+                    ensure_due = false;
+                    last_ensure = std::time::Instant::now();
                 }
                 // Read the width every frame (the divider clamps to it);
                 // the redraw itself is width-agnostic (home-anchored), so
@@ -554,6 +566,14 @@ pub(crate) fn run_panel_with_client(
                         }
                         crate::mouse::PanelInput::Wake => {
                             actions.push(crate::mouse::PanelInput::Wake);
+                            needs_redraw = true;
+                        }
+                        crate::mouse::PanelInput::StructuralWake => {
+                            actions.push(crate::mouse::PanelInput::Wake);
+                            // The session's layout changed: the tab backfill
+                            // runs on this pass instead of waiting out its
+                            // fallback interval.
+                            ensure_due = true;
                             needs_redraw = true;
                         }
                         other => {
