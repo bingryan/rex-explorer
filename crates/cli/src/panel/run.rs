@@ -157,16 +157,25 @@ pub(crate) fn run_panel_with_client(
                 let stop_bg = stop.clone();
                 let wake = input_tx.clone();
                 std::thread::spawn(move || {
-                    let mut cache = crate::history::HistoryCache::new();
+                    let mut scanner = crate::history::HistoryScanner::new();
+                    let mut last_rows: Option<Vec<crate::history::HistorySession>> = None;
                     loop {
-                        let rows = cache.recent_sessions(20);
-                        if let Ok(mut guard) = slot.lock() {
-                            *guard = Some(rows);
+                        if stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                            return;
                         }
-                        if wake.send(crate::mouse::PanelInput::Wake).is_err() {
-                            break;
+                        if let Some(rows) = scanner.recent_sessions(20) {
+                            let changed = last_rows.as_ref() != Some(&rows);
+                            last_rows = Some(rows.clone());
+                            if changed {
+                                if let Ok(mut guard) = slot.lock() {
+                                    *guard = Some(rows);
+                                }
+                                if wake.send(crate::mouse::PanelInput::Wake).is_err() {
+                                    break;
+                                }
+                            }
                         }
-                        for _ in 0..240 {
+                        for _ in 0..8 {
                             if stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
                                 return;
                             }

@@ -67,21 +67,14 @@ impl HistoryCache {
         if limit == 0 {
             return Vec::new();
         }
-        let mut candidates: Vec<(PathBuf, String, u64)> = Vec::new();
-        collect_files(
-            claude_projects,
-            &mut candidates,
-            &|name| name.ends_with(".jsonl") && !name.ends_with(".part"),
-            "claude",
-        );
-        for folder in ["sessions", "archived_sessions"] {
-            collect_files(
-                &codex_home.join(folder),
-                &mut candidates,
-                &|name| name.starts_with("rollout-") && name.ends_with(".jsonl"),
-                "codex",
-            );
-        }
+        self.scan_candidates(candidate_files(claude_projects, codex_home), limit)
+    }
+
+    fn scan_candidates(
+        &mut self,
+        mut candidates: Vec<(PathBuf, String, u64)>,
+        limit: usize,
+    ) -> Vec<HistorySession> {
         candidates.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
         let live: std::collections::HashSet<(PathBuf, u64)> = candidates
             .iter()
@@ -156,6 +149,93 @@ pub fn recent_sessions_in(
     limit: usize,
 ) -> Vec<HistorySession> {
     HistoryCache::new().recent_sessions_in(claude_projects, codex_home, limit)
+}
+
+fn candidate_files(claude_projects: &Path, codex_home: &Path) -> Vec<(PathBuf, String, u64)> {
+    let mut candidates = Vec::new();
+    collect_files(
+        claude_projects,
+        &mut candidates,
+        &|name| name.ends_with(".jsonl") && !name.ends_with(".part"),
+        "claude",
+    );
+    for folder in ["sessions", "archived_sessions"] {
+        collect_files(
+            &codex_home.join(folder),
+            &mut candidates,
+            &|name| name.starts_with("rollout-") && name.ends_with(".jsonl"),
+            "codex",
+        );
+    }
+    candidates
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HistoryFingerprint {
+    files: u64,
+    max_modified_nanos: u64,
+    sum_modified_nanos: u64,
+}
+
+fn history_fingerprint(candidates: &[(PathBuf, String, u64)]) -> HistoryFingerprint {
+    let mut fingerprint = HistoryFingerprint {
+        files: 0,
+        max_modified_nanos: 0,
+        sum_modified_nanos: 0,
+    };
+    for (_, _, modified) in candidates {
+        fingerprint.files += 1;
+        fingerprint.max_modified_nanos = fingerprint.max_modified_nanos.max(*modified);
+        fingerprint.sum_modified_nanos = fingerprint.sum_modified_nanos.wrapping_add(*modified);
+    }
+    fingerprint
+}
+
+/// Background scanner that only reparses transcripts when their metadata
+/// changed, with a 60-second fallback for filesystems with coarse mtimes.
+#[derive(Default)]
+pub struct HistoryScanner {
+    cache: HistoryCache,
+    last_fingerprint: Option<HistoryFingerprint>,
+    last_scan: Option<std::time::Instant>,
+}
+
+impl HistoryScanner {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Scan the default roots when the transcript fingerprint changed or 60
+    /// seconds have elapsed since the last scan. Returns `None` when no scan
+    /// ran.
+    pub fn recent_sessions(&mut self, limit: usize) -> Option<Vec<HistorySession>> {
+        let claude = claude_projects_dir();
+        let codex = codex_home();
+        let now = std::time::Instant::now();
+        let force = self
+            .last_scan
+            .is_none_or(|last| now.duration_since(last) >= std::time::Duration::from_secs(60));
+        self.scan_in(&claude, &codex, limit, now, force)
+    }
+
+    fn scan_in(
+        &mut self,
+        claude_projects: &Path,
+        codex_home: &Path,
+        limit: usize,
+        now: std::time::Instant,
+        force: bool,
+    ) -> Option<Vec<HistorySession>> {
+        let candidates = candidate_files(claude_projects, codex_home);
+        let fingerprint = history_fingerprint(&candidates);
+        if !force && self.last_fingerprint == Some(fingerprint) {
+            return None;
+        }
+        let rows = self.cache.scan_candidates(candidates, limit);
+        self.last_fingerprint = Some(fingerprint);
+        self.last_scan = Some(now);
+        Some(rows)
+    }
 }
 
 fn claude_projects_dir() -> PathBuf {
@@ -616,6 +696,93 @@ mod tests {
         );
         let updated = cache.recent_sessions_in(&claude, &codex, 10);
         assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].title, "second title");
+    }
+
+    #[test]
+    fn scanner_skips_unchanged_transcripts_and_wakes_on_new_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join("claude");
+        let codex = dir.path().join("codex");
+        write(
+            &claude.join("p").join("one.jsonl"),
+            "{\"type\":\"user\",\"message\":{\"content\":\"one\"}}\n",
+        );
+        let now = std::time::Instant::now();
+        let mut scanner = HistoryScanner::new();
+        let first = scanner.scan_in(&claude, &codex, 10, now, false).unwrap();
+        assert_eq!(first.len(), 1);
+        assert!(
+            scanner
+                .scan_in(
+                    &claude,
+                    &codex,
+                    10,
+                    now + std::time::Duration::from_secs(2),
+                    false,
+                )
+                .is_none()
+        );
+        write(
+            &claude.join("p").join("two.jsonl"),
+            "{\"type\":\"user\",\"message\":{\"content\":\"two\"}}\n",
+        );
+        let second = scanner
+            .scan_in(
+                &claude,
+                &codex,
+                10,
+                now + std::time::Duration::from_secs(4),
+                false,
+            )
+            .unwrap();
+        assert_eq!(second.len(), 2);
+    }
+
+    #[test]
+    fn scanner_full_scan_fallback_returns_rows_when_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join("claude");
+        let codex = dir.path().join("codex");
+        write(
+            &claude.join("p").join("one.jsonl"),
+            "{\"type\":\"user\",\"message\":{\"content\":\"one\"}}\n",
+        );
+        let now = std::time::Instant::now();
+        let mut scanner = HistoryScanner::new();
+        let first = scanner.scan_in(&claude, &codex, 10, now, false).unwrap();
+        let again = scanner.scan_in(&claude, &codex, 10, now, true).unwrap();
+        assert_eq!(again, first);
+    }
+
+    #[test]
+    fn scanner_detects_updated_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join("claude");
+        let codex = dir.path().join("codex");
+        let path = claude.join("p").join("one.jsonl");
+        write(
+            &path,
+            "{\"type\":\"user\",\"message\":{\"content\":\"first title\"}}\n",
+        );
+        let now = std::time::Instant::now();
+        let mut scanner = HistoryScanner::new();
+        let first = scanner.scan_in(&claude, &codex, 10, now, false).unwrap();
+        assert_eq!(first[0].title, "first title");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        write(
+            &path,
+            "{\"type\":\"user\",\"message\":{\"content\":\"second title\"}}\n",
+        );
+        let updated = scanner
+            .scan_in(
+                &claude,
+                &codex,
+                10,
+                now + std::time::Duration::from_secs(2),
+                false,
+            )
+            .unwrap();
         assert_eq!(updated[0].title, "second title");
     }
 }
