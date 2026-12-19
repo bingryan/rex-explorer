@@ -581,8 +581,11 @@ the command it was created with, so after adding `panel_tabs = true` the
 existing panels must be closed and opened again — `doctor` says exactly that,
 naming their pids. The same applies after an upgrade: `rex-explorer upgrade`
 rewires a config that names the old version directory directly (backing
-`init.lua` up first), and `rex config reload` plus a panel toggle moves the
-running panels onto the new binary.
+`init.lua` up first), reloads the Rex config, kills the panel processes the
+relink just orphaned, and recreates each affected session's panel through
+`rex do explorer_panel` — so the running panels land on the new binary with
+no manual toggle. When Rex is unreachable the panels are left running and
+the output names the manual fallback instead.
 
 `rex-explorer doctor --fix` closes every stale `rex-explorer panel` block and
 reports the after-state; it does not recreate panels (the next `explorer_panel`

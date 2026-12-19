@@ -246,8 +246,129 @@ fn do_upgrade(
         root.display()
     );
     rewire_adapter(root, current, latest);
+    respawn_panels();
     println!("check the result with `rex-explorer doctor`");
     Ok(())
+}
+
+/// The sessions a respawn must cover: every session whose block list names
+/// at least one panel block. Pure for tests.
+pub fn sessions_to_respawn(
+    session_ids: &[String],
+    blocks_by_session: &std::collections::HashMap<String, Vec<crate::doctor::PanelBlock>>,
+) -> Vec<String> {
+    session_ids
+        .iter()
+        .filter(|sid| {
+            blocks_by_session
+                .get(*sid)
+                .is_some_and(|blocks| !blocks.is_empty())
+        })
+        .cloned()
+        .collect()
+}
+
+/// Restart the panels the relink just orphaned so they run the new binary.
+///
+/// Every `rex-explorer panel` process alive at this moment was started
+/// before the relink, so it runs a pre-upgrade release. Killing the process
+/// lets Rex close the pane (live-verified: the block disappears, nothing
+/// is orphaned), which puts each affected session on the toggle's
+/// no-panel → create path; `rex do explorer_panel -s <session>` then
+/// recreates it with the adapter's recorded command — which
+/// `rewire_adapter` just pointed at the new version directory, and the
+/// `config reload` makes the running server re-read.
+///
+/// Needs Rex reachable the whole way: without it there is no respawn, so
+/// the panels are left running and the manual hint stands. Best effort —
+/// the binaries are already swapped, so every failure here prints instead
+/// of failing the upgrade.
+fn respawn_panels() {
+    let panels = match crate::doctor::panel_processes() {
+        Ok(panels) if panels.is_empty() => return,
+        Ok(panels) => panels,
+        Err(e) => {
+            println!(
+                "can't check for running panels ({e}); after `rex config reload`, toggle `explorer_panel` so panels respawn on the new binary"
+            );
+            return;
+        }
+    };
+    let Some(sessions) = rex_sessions() else {
+        println!(
+            "can't ask Rex for its sessions; {} panel(s) left running — after `rex config reload`, toggle `explorer_panel`",
+            panels.len()
+        );
+        return;
+    };
+    let mut blocks_by_session = std::collections::HashMap::new();
+    for session_id in &sessions {
+        if let Ok(text) = crate::doctor::rex_stdout(&["block", "ls", "-s", session_id, "--json"]) {
+            let blocks = crate::doctor::parse_panel_blocks(&text, session_id);
+            if !blocks.is_empty() {
+                blocks_by_session.insert(session_id.clone(), blocks);
+            }
+        }
+    }
+    let affected = sessions_to_respawn(&sessions, &blocks_by_session);
+    // The reload has to work for the recreated panels to run the new
+    // binary when the config names the version directory; without it the
+    // respawn would only reproduce the old release, so keep the panels
+    // running and tell the user.
+    if let Err(e) = crate::doctor::rex_stdout(&["config", "reload"]) {
+        println!(
+            "can't reload Rex config ({e}); panels left running — run `rex config reload`, then toggle `explorer_panel`"
+        );
+        return;
+    }
+    let pids: Vec<String> = panels.iter().map(|p| p.pid.to_string()).collect();
+    let _ = Command::new("kill").args(&pids).status();
+    // Panes close asynchronously; wait for the blocks to vanish so the
+    // toggle takes create, not hide/move on a half-dead block.
+    for _ in 0..30 {
+        let panels_left = affected.iter().any(|session_id| {
+            crate::doctor::rex_stdout(&["block", "ls", "-s", session_id, "--json"])
+                .map(|text| !crate::doctor::parse_panel_blocks(&text, session_id).is_empty())
+                .unwrap_or(true)
+        });
+        if !panels_left {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let mut respawned = 0usize;
+    for session_id in &affected {
+        let mut done = false;
+        for attempt in 0..2 {
+            match crate::doctor::rex_stdout(&["do", "explorer_panel", "-s", session_id]) {
+                Ok(_) => {
+                    done = true;
+                    break;
+                }
+                Err(e) if attempt == 0 => {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    let _ = e;
+                }
+                Err(e) => println!(
+                    "can't respawn the panel in {session_id}: {e} — toggle `explorer_panel` in that session"
+                ),
+            }
+        }
+        respawned += done as usize;
+    }
+    println!(
+        "restarted {respawned} of {} panel(s) across {} session(s) on the new binary",
+        panels.len(),
+        affected.len()
+    );
+}
+
+/// The session ids Rex reports, or None when it cannot be asked. A session
+/// list that is not JSON is None too: guessing sessions would respawn
+/// panels into sessions that never had one.
+fn rex_sessions() -> Option<Vec<String>> {
+    let text = crate::doctor::rex_stdout(&["session", "ls", "--json"]).ok()?;
+    crate::doctor::parse_session_ids(&text).ok()
 }
 
 /// Point the Rex adapter's version-directory wiring at the new release.
@@ -291,9 +412,8 @@ fn rewire_adapter(root: &Path, current: &str, latest: &str) {
     })();
     match rewired {
         Ok(true) => {
-            println!(
-                "reload Rex with `rex config reload`, then toggle `explorer_panel` so panels respawn on the new binary"
-            );
+            // respawn_panels, which runs right after, reloads the config and
+            // restarts the panels itself; nothing left for the user to do.
         }
         Ok(false) => {
             println!(
@@ -340,6 +460,29 @@ fn rewire_text(text: &str, old_dir: &str, new_dir: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn respawn_covers_only_sessions_that_have_panel_blocks() {
+        let session_a = "session:a".to_string();
+        let session_b = "session:b".to_string();
+        let session_c = "session:c".to_string();
+        let block = |sid: &str| crate::doctor::PanelBlock {
+            block_id: "block:1".to_string(),
+            session_id: sid.to_string(),
+            label: "rex-explorer panel".to_string(),
+        };
+        let mut blocks = std::collections::HashMap::new();
+        blocks.insert(session_a.clone(), vec![block(&session_a)]);
+        blocks.insert(session_b.clone(), Vec::new());
+        let sessions = vec![session_a.clone(), session_b, session_c];
+        // Only A has a panel block; an empty list (B) and an absent entry
+        // (C) are both "never had one" — guessing otherwise would spawn
+        // panels into sessions the user left bare.
+        assert_eq!(
+            sessions_to_respawn(&sessions, &blocks),
+            vec![session_a.clone()]
+        );
+    }
 
     #[test]
     fn latest_tag_comes_from_the_report_and_missing_fields_are_none() {
