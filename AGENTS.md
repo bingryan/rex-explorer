@@ -103,9 +103,12 @@ When debugging "why doesn't my agent show up / nest", check, in order:
    The parent block ID is known at dispatch time; pass it in the prompt.
    Avoid double quotes inside the message to keep the child's shell
    escaping simple.
-6. **Refresh cycle**: the panel rescans sessions on its own timer
-   (~60 s) and on input; `r` on the panel forces a redraw but the data
-   poll may still lag one cycle. Wait a cycle before concluding a bug.
+6. **Refresh cycle**: the per-session leader panel follows Rex events and
+   writes the session snapshot immediately; followers wake on the snapshot
+   generation within ~250 ms. History metadata is polled every 2 s with a
+   60 s full-scan fallback. The `--refresh` tick remains the fallback when
+   the event stream is unavailable; if the stream is down, wait a cycle
+   before concluding a bug.
 7. Old/bad parent data is defended in `render_agents`: parent cycles are
    broken and those nodes become roots instead of disappearing.
 

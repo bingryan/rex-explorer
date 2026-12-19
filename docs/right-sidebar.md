@@ -275,32 +275,53 @@ Workspace Explorer (Tab1)
   the frame intact and show a five-second error notice in place of the
   shortcut footer (and write the error to stderr). There is still no spinner or
   loading placeholder.
-- **Event-driven wakeups:** a live tty panel follows `rex events --all
-  --json` (the panel lists every session) and wakes immediately on relevant
-  changes (session/window/tab/layout/focus, title, Program Status, process,
-  cwd, create/close/remove events), coalesced to at most one wake per 120 ms.
-  The nested `session_event`/`block_event` envelope is unwrapped before
-  matching; client join/leave noise from the panel's own `rex` CLI calls and
-  pure output/scrollback/stream events are ignored so redraws neither churn
-  nor feed back into a loop. The `--refresh` tick remains the fallback when
-  Rex is unavailable or the stream ends; piped runs never spawn a watcher.
-  Live-verified (2026-12-17): switching the active window of the four-tab
-  host session with `rex window focus` moved the `●` marker in all four
-  tab panels within ~0.7–0.85 s, without waiting for the 5 s tick.
+- **Event-driven wakeups:** only the per-session leader panel follows
+  `rex events --all --json`; the panel lists every live session, and `rex
+  events --help` says `--session` follows one session and its blocks while
+  `--all` follows every server event, so a session-scoped watcher would miss
+  title/status/layout changes in other sessions. Relevant changes
+  (session/window/tab/layout/focus, title, Program Status, process, cwd,
+  create/close/remove events) wake the leader, coalesced to at most one wake
+  per 120 ms. The nested `session_event`/`block_event` envelope is unwrapped
+  before matching; client join/leave noise from the panel's own `rex` CLI
+  calls and pure output/scrollback/stream events are ignored so redraws
+  neither churn nor feed back into a loop. The leader polls Rex and writes
+  the session snapshot before the frame that handles the wake. Followers run
+  no watcher: their wait loop polls the leader lock and snapshot generation
+  every 250 ms, wakes on a generation change, and reads the snapshot the
+  leader already wrote. If the leader exits, a follower takes over the lock,
+  polls Rex, writes the snapshot, and starts its own watcher. The `--refresh`
+  tick remains the fallback when Rex is unavailable or the stream ends; piped
+  runs and panels without a session id never spawn a watcher.
+  Live-verified (2026-12-19): `scripts/verify-event-refresh.sh` started two
+  panels in one session with `--refresh 5` and a probe window appeared in
+  both SPACES lists in 0.864 s.
 - **One session poller per Rex session (leader/follower cache).** A live tty
   panel runs under the same session lock pattern as the backfill: one panel
   per session takes `$TMPDIR/rex-explorer-<uid>/panel-leader-<session>.lock`
   and is the only one that calls `rex ls`/`rex window ls` for the session.
   It writes the full `Vec<PanelSession>` (including a `None` "Rex could not
   be asked" state) atomically to
-  `<data_dir>/panel-sessions-cache-<session>.json` on every poll. Other
-  panels in that session read the snapshot; their wait loop polls the cache
-  mtime and the leader lock every 250 ms, wakes on a change, and takes over
-  if the leader exits. A missing or corrupt snapshot falls back to one direct
-  query rather than claiming zero sessions. The leader also preserves each
-  tab's `first_seen` timestamp across polls so row ages do not reset; new
-  tabs start at the current time. This mirrors rex-agent's
-  one-list-asks-Rex design while keeping each panel's own events watcher.
+  `<data_dir>/panel-sessions-cache-<session>.json` on every poll, then writes
+  a monotonic generation to
+  `<data_dir>/panel-sessions-cache-<session>.stamp`. Other panels in that
+  session read the snapshot; their wait loop polls the stamp and the leader
+  lock every 250 ms, wakes when the generation changes, and takes over if the
+  leader exits. Generation comparison replaces mtime comparison, so a rewrite
+  within the same filesystem timestamp tick is still noticed. A missing or
+  corrupt snapshot falls back to one direct query rather than claiming zero
+  sessions. The leader also preserves each tab's `first_seen` timestamp
+  across polls so row ages do not reset; new tabs start at the current time.
+  This mirrors rex-agent's one-list-asks-Rex design and the leader owns the
+  single events watcher for the session.
+- **Wake paths and latency:** an event wakes the leader directly (120 ms
+  coalescing), the leader polls Rex and writes the snapshot (about 0.25 s per
+  frame with three sessions), and followers notice the new generation on
+  their 250 ms poll and read the snapshot. The background history scanner
+  fingerprints transcript files every 2 s and forces a full scan every 60 s
+  as a fallback for coarse mtimes. The `--refresh` tick remains the final
+  fallback; live measurement of the two-panel script above was 0.864 s end
+  to end against a 5 s refresh.
 - **Agent-facing snapshot and skill:** `rex-explorer panel --snapshot`
   prints the panel's live data as JSON (`version`, `generated_at`,
   `session_id`, `sessions` with raw Program Status strings, block records
@@ -413,10 +434,10 @@ words so the terms match what the app shows.
   exactly one tab per session carries it, and it says nothing about which
   session the app is showing. It sits after the window title; an unset
   terminal title falls back to the window label (`window ls`).
-- **Live.** The list is re-read on every refresh tick, so a session opened
-  or killed anywhere appears or disappears within one frame — no restart,
-  no lost scrollback. Verified live: a probe session killed in another
-  terminal vanished from the pane on the next tick.
+- **Live.** The list is re-read on every refresh tick and on event wakes, so
+  a session opened or killed anywhere appears or disappears within one frame
+  — no restart, no lost scrollback. Verified live: a probe session killed in
+  another terminal vanished from the pane on the next tick.
 - **Clicks.** A click on a session's disclosure marker folds or unfolds its
   windows, the rest of the row selects the session, and a window row brings
   that session (and window) to the front. In `PROJECTS`, the project marker
@@ -698,8 +719,10 @@ filled/reversed hover box).
 - **A click or event wakes the panel immediately.** The wait between refresh
   ticks is a `recv_timeout` on the reader's channel, so a click is applied
   within one short pass — not up to `--refresh` seconds later (which read as
-  a dead button). A session event sends the same channel a `Wake` marker
-  (coalesced 120 ms), so title/status/tab changes refresh promptly too. The
+  a dead button). A session event wakes the leader's channel with a `Wake`
+  marker (coalesced 120 ms), and followers wake from the leader's snapshot
+  generation within ~250 ms, so title/status/tab changes refresh promptly
+  everywhere. The
   `recv_timeout` consumed to wake the loop is carried into the next pass,
   not dropped: a first version of this piped clicks through a shared queue
   and the `recv` that woke the loop silently ate the message that woke it —
