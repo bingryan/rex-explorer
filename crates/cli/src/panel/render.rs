@@ -70,6 +70,9 @@ pub enum PanelTarget {
     /// One selectable row of an open project context menu / confirmation
     /// dialog. The index is the item's position in that menu.
     MenuItem { index: usize },
+    /// The `+N more` / `◂ show fewer` row of HISTORY: toggle the preview
+    /// between the five-row summary and every row the feed carries.
+    MoreHistory,
 }
 
 /// What a toolbar icon asks for. Kept separate from `PanelTarget` so the
@@ -1487,7 +1490,14 @@ pub(crate) fn workspace_content(
             width,
         ));
         let now = crate::history::now_secs();
-        let preview = history_preview(&history.rows, 5);
+        // The reserved `history` key in the fold set marks the preview
+        // expanded: the fold set is the storage of this memory-only
+        // toggle, like the session and agent folds. Expanded shows every
+        // row the feed carries; collapsed keeps the five-row preview.
+        let expanded = collapsed.contains("history");
+        let limit = if expanded { history.rows.len() } else { 5 };
+        let preview = history_preview(&history.rows, limit);
+        let shown = preview.len();
         for session in preview {
             let logo = crate::history::history_logo(session);
             let agent = logo.label().unwrap_or("Agent");
@@ -1530,12 +1540,16 @@ pub(crate) fn workspace_content(
                 },
             ));
         }
-        if history.rows.len() > 5 {
-            lines.push(paint(
-                color,
-                "2",
-                &cut_to(&format!("  +{} more", history.rows.len() - 5), width),
-            ));
+        let hidden = history.rows.len() - shown;
+        if hidden > 0 || expanded {
+            let more_index = lines.len();
+            let text = if expanded {
+                "  ◂ show fewer"
+            } else {
+                &format!("  +{hidden} more")
+            };
+            lines.push(paint(color, "2", &cut_to(text, width)));
+            hits.push(HitRow::whole_row(more_index, PanelTarget::MoreHistory));
         }
         lines.push(String::new());
     }

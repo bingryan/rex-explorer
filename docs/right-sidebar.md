@@ -357,8 +357,12 @@ window of the current session (`claude --resume <id>` or `codex resume <id>`)
 through `rex run`, starting in its recorded working directory when that
 directory still exists; the panel then uses the returned window/block ids to
 switch the Rex app to that window (`session.select`) and focus the new
-terminal block, so the click jumps to the resumed agent. Searching history
-sessions is not implemented.
+terminal block, so the click jumps to the resumed agent. When the feed
+carries more rows than the preview shows, a dim `+N more` row follows
+them; clicking it expands the preview to every row the feed carries and
+becomes `◂ show fewer`, which folds back to the five-row summary. The
+toggle is memory-only, like the session and agent folds. Searching
+history sessions is not implemented.
 `rex-explorer history [--limit N] [--format json]` exposes the same list, and
 `panel --snapshot` includes it as `history`. Live panels scan history in a
 background thread off the render loop and reuse `HistoryCache` entries keyed

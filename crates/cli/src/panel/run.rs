@@ -708,6 +708,14 @@ pub(crate) fn run_panel_with_client(
                                 collapsed.insert(key);
                             }
                         }
+                        Some(PanelTarget::MoreHistory) => {
+                            // The reserved `history` fold key marks the
+                            // HISTORY preview expanded; the fold set is the
+                            // storage of this memory-only toggle.
+                            if !collapsed.remove("history") {
+                                collapsed.insert("history".to_string());
+                            }
+                        }
                         Some(PanelTarget::SelectSession { session_id }) => {
                             let _ = action_gate.submit(
                                 &action_worker,
