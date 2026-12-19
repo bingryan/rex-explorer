@@ -62,6 +62,12 @@ pub struct PanelBlock {
     /// versions that do not record creator provenance yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_block_id: Option<String>,
+    /// HistoryFeed agent key detected from this block's program.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_agent: Option<String>,
+    /// Working directory resolved on the scan thread for a history-backed agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
 }
 
 /// One tab (a Rex window) nested under its session.
@@ -272,7 +278,16 @@ pub fn parse_program_status(json: &str) -> Option<ProgramStatusInfo> {
     })
 }
 
-pub(crate) fn block_process_name(rex: &str, session_id: &str, block_id: &str) -> Option<String> {
+pub(crate) struct BlockProcessInfo {
+    pub name: Option<String>,
+    pub cwd: Option<String>,
+}
+
+pub(crate) fn block_process_info(
+    rex: &str,
+    session_id: &str,
+    block_id: &str,
+) -> Option<BlockProcessInfo> {
     let out = std::process::Command::new(rex)
         .args([
             "--autostart=false",
@@ -288,7 +303,10 @@ pub(crate) fn block_process_name(rex: &str, session_id: &str, block_id: &str) ->
     if !out.status.success() {
         return None;
     }
-    parse_process_name(&String::from_utf8_lossy(&out.stdout))
+    let text = String::from_utf8_lossy(&out.stdout);
+    let name = parse_process_name(&text);
+    let cwd = parse_process_cwd(&text).map(|path| path.to_string_lossy().into_owned());
+    (name.is_some() || cwd.is_some()).then_some(BlockProcessInfo { name, cwd })
 }
 
 /// The reporting app from a `com.superlogical.terminal.program_status`

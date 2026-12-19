@@ -2918,6 +2918,8 @@ fn agent_block(
         logo,
         first_seen: None,
         parent_block_id: parent.map(str::to_string),
+        history_agent: None,
+        cwd: None,
     }
 }
 

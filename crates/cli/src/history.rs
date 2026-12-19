@@ -1353,18 +1353,39 @@ pub fn last_active_age(session: &HistorySession, now: u64) -> String {
     crate::panel::format_age(now.saturating_sub(session.last_active))
 }
 
+/// History-backed agent keys and their logos. One table drives both the
+/// HistoryFeed-to-logo mapping and the live-program reverse lookup.
+const HISTORY_AGENT_LOGOS: &[(&str, crate::icons::WindowLogo)] = &[
+    ("claude", crate::icons::WindowLogo::ClaudeCode),
+    ("codex", crate::icons::WindowLogo::Codex),
+    ("omp", crate::icons::WindowLogo::Omp),
+    ("goose", crate::icons::WindowLogo::Goose),
+    ("grok", crate::icons::WindowLogo::Grok),
+    ("droid", crate::icons::WindowLogo::Droid),
+    ("opencode", crate::icons::WindowLogo::OpenCode),
+];
+
 /// Logo/agent label for an agent key.
 pub fn history_logo_for_agent(agent: &str) -> crate::icons::WindowLogo {
-    match agent {
-        "claude" => crate::icons::WindowLogo::ClaudeCode,
-        "codex" => crate::icons::WindowLogo::Codex,
-        "omp" => crate::icons::WindowLogo::Omp,
-        "goose" => crate::icons::WindowLogo::Goose,
-        "grok" => crate::icons::WindowLogo::Grok,
-        "droid" => crate::icons::WindowLogo::Droid,
-        "opencode" => crate::icons::WindowLogo::OpenCode,
-        _ => crate::icons::WindowLogo::Terminal,
+    HISTORY_AGENT_LOGOS
+        .iter()
+        .find(|(key, _)| *key == agent)
+        .map(|(_, logo)| *logo)
+        .unwrap_or(crate::icons::WindowLogo::Terminal)
+}
+
+/// HistoryFeed agent key for a live Program Status app id or process name.
+/// Cline has no WindowLogo asset (`history_logo_for_agent("cline")` is the
+/// Terminal fallback), so its normalized program name is the only signal.
+pub(crate) fn history_agent_for_program(program: &str) -> Option<&'static str> {
+    let logo = crate::icons::WindowLogo::from_program(program);
+    if logo != crate::icons::WindowLogo::Terminal {
+        return HISTORY_AGENT_LOGOS
+            .iter()
+            .find(|(_, candidate)| *candidate == logo)
+            .map(|(key, _)| *key);
     }
+    (crate::icons::normalized_program_name(program) == "cline").then_some("cline")
 }
 
 /// Logo/agent label for a history row.
@@ -2597,5 +2618,22 @@ mod tests {
         assert_eq!(updated_row.cost, Some(0.16));
         assert_eq!(updated_row.model.as_deref(), Some("glm-5.3-new"));
         assert_eq!(updated.today.magpie_credits, Some(0.16));
+    }
+
+    #[test]
+    fn history_agent_for_program_maps_live_programs_to_history_keys() {
+        assert_eq!(history_agent_for_program("claude-code"), Some("claude"));
+        assert_eq!(
+            history_agent_for_program("/opt/homebrew/bin/omp"),
+            Some("omp")
+        );
+        assert_eq!(history_agent_for_program("codex"), Some("codex"));
+        assert_eq!(history_agent_for_program("goose"), Some("goose"));
+        assert_eq!(history_agent_for_program("grok"), Some("grok"));
+        assert_eq!(history_agent_for_program("droid"), Some("droid"));
+        assert_eq!(history_agent_for_program("opencode"), Some("opencode"));
+        assert_eq!(history_agent_for_program("cline"), Some("cline"));
+        assert_eq!(history_agent_for_program("gemini"), None);
+        assert_eq!(history_agent_for_program("zsh"), None);
     }
 }
