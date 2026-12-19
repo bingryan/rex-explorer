@@ -31,6 +31,8 @@ pub struct OmpSession {
     pub last_active: u64,
     pub tokens: u64,
     pub cost: f64,
+    /// Raw comma-separated model list from the rollup's `models` column.
+    pub models: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -50,6 +52,7 @@ pub struct OpenCodeSession {
     pub last_active: u64,
     pub tokens: u64,
     pub cost: Option<f64>,
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -66,6 +69,7 @@ pub struct ClineSession {
     pub title: String,
     pub cwd: Option<String>,
     pub last_active: u64,
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -82,6 +86,7 @@ pub struct GooseSession {
     /// `updated_at` as Unix seconds.
     pub last_active: u64,
     pub tokens: u64,
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -102,6 +107,32 @@ fn open_read_only(db_path: &Path) -> Option<Connection> {
 
 fn non_negative(value: Option<i64>) -> u64 {
     value.unwrap_or(0).max(0) as u64
+}
+
+/// Model labels per session id, read from a column the main row query does
+/// not select. Older databases may lack the column; a failed prepare yields
+/// an empty map so the session list itself still renders.
+fn model_map(conn: &Connection, query: &str) -> HashMap<String, String> {
+    let Ok(mut stmt) = conn.prepare(query) else {
+        return HashMap::new();
+    };
+    let Ok(mapped) = stmt.query_map([], |row| {
+        let id: Option<String> = row.get(0)?;
+        let model: Option<String> = row.get(1)?;
+        Ok((id, model))
+    }) else {
+        return HashMap::new();
+    };
+    let mut out = HashMap::new();
+    for (id, model) in mapped.flatten() {
+        if let Some(id) = id
+            && let Some(model) = model
+            && !model.trim().is_empty()
+        {
+            out.insert(id, model);
+        }
+    }
+    out
 }
 
 /// Read the title and cwd from an omp session transcript's head.
@@ -189,6 +220,11 @@ pub fn omp_rows(db_path: &Path, today_start: u64) -> (Vec<OmpSession>, OmpToday)
         }
         collected
     };
+    let models = model_map(
+        &conn,
+        "SELECT session_file, models FROM session_rollup \
+         WHERE models IS NOT NULL AND TRIM(models) != ''",
+    );
     for (session_file, started_at, ended_at, total_tokens, cost_total) in rows {
         let Some(session_file) = session_file else {
             continue;
@@ -196,12 +232,14 @@ pub fn omp_rows(db_path: &Path, today_start: u64) -> (Vec<OmpSession>, OmpToday)
         let started = non_negative(started_at) / 1000;
         let ended = non_negative(ended_at) / 1000;
         let cost = cost_total.filter(|c| c.is_finite()).unwrap_or(0.0).max(0.0);
+        let models = models.get(session_file.as_str()).cloned();
         sessions.push(OmpSession {
             session_file,
             started_at: started,
             last_active: started.max(ended),
             tokens: non_negative(total_tokens),
             cost,
+            models,
         });
     }
     let today_threshold = (today_start as i64).saturating_mul(1000);
@@ -268,11 +306,24 @@ pub fn goose_rows(db_path: &Path, today_start: u64) -> (Vec<GooseSession>, Goose
         }
         collected
     };
+    let model_configs = model_map(
+        &conn,
+        "SELECT id, model_config_json FROM sessions \
+         WHERE model_config_json IS NOT NULL AND TRIM(model_config_json) != ''",
+    );
     let mut sessions = Vec::new();
     for (id, name, description, working_dir, updated_at, tokens) in rows {
         let Some(id) = id else {
             continue;
         };
+        let model = model_configs
+            .get(id.as_str())
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .and_then(|v| {
+                v.get("model_name")
+                    .and_then(|m| m.as_str())
+                    .map(str::to_string)
+            });
         let working_dir = working_dir.unwrap_or_default();
         let cwd = if working_dir.trim().is_empty() {
             None
@@ -301,6 +352,7 @@ pub fn goose_rows(db_path: &Path, today_start: u64) -> (Vec<GooseSession>, Goose
             cwd,
             last_active: non_negative(updated_at),
             tokens: non_negative(tokens),
+            model,
         });
     }
     let today = conn
@@ -378,6 +430,10 @@ fn opencode_rows_from_table(
         }
         collected
     };
+    let models = model_map(
+        conn,
+        &format!("SELECT id, model FROM {table} WHERE model IS NOT NULL AND TRIM(model) != ''"),
+    );
     let mut sessions = Vec::new();
     for (id, directory, title, slug, cost, tokens, updated_ms) in rows {
         let Some(id) = id else {
@@ -401,6 +457,7 @@ fn opencode_rows_from_table(
             .filter(|value| value.is_finite())
             .unwrap_or(0.0)
             .max(0.0);
+        let model = models.get(id.as_str()).cloned();
         sessions.push(OpenCodeSession {
             id,
             title,
@@ -408,6 +465,7 @@ fn opencode_rows_from_table(
             last_active: non_negative(updated_ms) / 1000,
             tokens: non_negative(tokens),
             cost: (cost > 0.0).then_some(cost),
+            model,
         });
     }
     let threshold = (today_start as i64).saturating_mul(1000);
@@ -466,6 +524,12 @@ pub fn cline_rows(db_path: &Path, today_start: u64) -> (Vec<ClineSession>, Cline
         }
         collected
     };
+    let models = model_map(
+        &conn,
+        "SELECT session_id, model FROM sessions \
+         WHERE is_subagent = 0 AND interactive = 1 \
+         AND model IS NOT NULL AND TRIM(model) != ''",
+    );
     let mut sessions = Vec::new();
     for (id, prompt, cwd, last_active) in rows {
         let Some(id) = id else {
@@ -488,11 +552,13 @@ pub fn cline_rows(db_path: &Path, today_start: u64) -> (Vec<ClineSession>, Cline
         } else {
             clip_title(&clean_text(&id))
         };
+        let model = models.get(id.as_str()).cloned();
         sessions.push(ClineSession {
             id,
             title,
             cwd,
             last_active: non_negative(last_active),
+            model,
         });
     }
     let today = conn
@@ -1073,6 +1139,85 @@ mod tests {
         assert_eq!(
             goose_rows(&dir.path().join("absent.db"), 0),
             (Vec::new(), GooseToday::default())
+        );
+    }
+
+    #[test]
+    fn goose_rows_read_model_from_model_config_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("sessions.db");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL DEFAULT '',
+                description TEXT NOT NULL DEFAULT '',
+                working_dir TEXT NOT NULL,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                total_tokens INTEGER,
+                input_tokens INTEGER,
+                output_tokens INTEGER,
+                accumulated_total_tokens INTEGER,
+                model_config_json TEXT
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sessions (id, working_dir, updated_at, model_config_json) \
+             VALUES ('g1', '/work/one', '2026-12-19 10:00:00', ?1)",
+            [r#"{"model_name":"gemini-2.5-pro","context_limit":1048576}"#],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sessions (id, working_dir, updated_at, model_config_json) \
+             VALUES ('g2', '/work/two', '2026-12-19 11:00:00', 'not json')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sessions (id, working_dir, updated_at) \
+             VALUES ('g3', '/work/three', '2026-12-19 12:00:00')",
+            [],
+        )
+        .unwrap();
+        let (rows, _) = goose_rows(&db, 0);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            rows.iter().find(|r| r.id == "g1").unwrap().model.as_deref(),
+            Some("gemini-2.5-pro")
+        );
+        assert_eq!(rows.iter().find(|r| r.id == "g2").unwrap().model, None);
+        assert_eq!(rows.iter().find(|r| r.id == "g3").unwrap().model, None);
+    }
+
+    #[test]
+    fn omp_rows_read_models_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("stats.db");
+        let session = dir.path().join("sessions/proj/omp-model.jsonl");
+        write(&session, "{\"type\":\"session\"}\n");
+        create_omp_db(
+            &db,
+            &[(
+                session.to_str().unwrap(),
+                1_800_000_000_000,
+                1_800_000_000_000,
+                10,
+                0.0,
+            )],
+        );
+        let conn = Connection::open(&db).unwrap();
+        conn.execute(
+            "UPDATE session_rollup SET models = 'auto/old,glm-5.3' WHERE session_file = ?1",
+            [session.to_str().unwrap()],
+        )
+        .unwrap();
+        let (rows, _) = omp_rows(&db, 0);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].models.as_deref(),
+            Some("auto/old,glm-5.3"),
+            "the raw comma list is preserved; history.rs picks the last entry"
         );
     }
 

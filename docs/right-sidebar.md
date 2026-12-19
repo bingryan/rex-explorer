@@ -344,8 +344,13 @@ Below `SPACES`/`AGENTS`, when local Claude Code, Codex, omp, or Goose
 transcripts exist, Tab1 adds a dim `HISTORY <n>` heading with a five-row
 transcript preview that keeps at least one row for each agent with
 transcripts (agent logo, cleaned first-prompt/custom title, agent name,
-approximate age, and a ` · <model>` chip when the magpie gateway
-(`~/.config/magpie/usage.jsonl`) recorded a served model, drawn with the
+approximate age, and a ` · <model>` chip when a model is known — the
+agent's own recorded model (Claude Code assistant transcripts, Codex
+`turn_context`, the omp `session_rollup.models` list's newest entry,
+OpenCode/Cline `model` columns, Goose `model_config_json`, or the Grok
+session summary), or the one the magpie gateway
+(`~/.config/magpie/usage.jsonl`) recorded as served, which wins when
+present, drawn with the
 same Kitty image / glyph fallback as the agent rows). Clicking
 a history row resumes that transcript in a new Rex
 window of the current session (`claude --resume <id>` or `codex resume <id>`)

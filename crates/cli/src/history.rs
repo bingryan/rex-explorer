@@ -42,7 +42,8 @@ pub struct HistorySession {
     /// Real recorded cost in dollars when the source records it (omp only).
     #[serde(default)]
     pub cost: Option<f64>,
-    /// Served model recorded by the magpie gateway for this session.
+    /// Model label for display: the agent's own recorded model, or the one
+    /// served by the magpie gateway when its usage log covers the session.
     #[serde(default)]
     pub model: Option<String>,
 }
@@ -464,7 +465,7 @@ impl HistoryCache {
                     last_active: row.last_active,
                     tokens: row.tokens,
                     cost: Some(row.cost),
-                    model: None,
+                    model: row.models.as_deref().and_then(omp_model),
                 },
                 sort_nanos: row.last_active.saturating_mul(1_000_000_000),
             });
@@ -479,7 +480,7 @@ impl HistoryCache {
                     last_active: row.last_active,
                     tokens: row.tokens,
                     cost: None,
-                    model: None,
+                    model: row.model.as_deref().and_then(clean_model),
                 },
                 sort_nanos: row.last_active.saturating_mul(1_000_000_000),
             });
@@ -494,7 +495,7 @@ impl HistoryCache {
                     last_active: row.last_active,
                     tokens: row.tokens,
                     cost: row.cost,
-                    model: None,
+                    model: row.model.as_deref().and_then(clean_model),
                 },
                 sort_nanos: row.last_active.saturating_mul(1_000_000_000),
             });
@@ -509,7 +510,7 @@ impl HistoryCache {
                     last_active: row.last_active,
                     tokens: 0,
                     cost: None,
-                    model: None,
+                    model: row.model.as_deref().and_then(clean_model),
                 },
                 sort_nanos: row.last_active.saturating_mul(1_000_000_000),
             });
@@ -950,6 +951,7 @@ fn parse_head(path: &Path, agent: &str, modified_nanos: u64) -> Option<HistorySe
     let mut cwd: Option<String> = None;
     let mut title = String::new();
     let mut custom_title: Option<String> = None;
+    let mut model: Option<String> = None;
     let mut codex_subagent = false;
     let is_claude = agent == "claude";
     let mut lines = 0usize;
@@ -1013,6 +1015,15 @@ fn parse_head(path: &Path, agent: &str, modified_nanos: u64) -> Option<HistorySe
                         }
                     }
                 }
+                "assistant" => {
+                    // The transcript records the served model on every
+                    // assistant message; the first one is enough.
+                    if model.is_none()
+                        && let Some(raw) = value.pointer("/message/model").and_then(|v| v.as_str())
+                    {
+                        model = clean_model(raw);
+                    }
+                }
                 _ => {}
             }
         } else {
@@ -1041,6 +1052,16 @@ fn parse_head(path: &Path, agent: &str, modified_nanos: u64) -> Option<HistorySe
                 }
                 continue;
             }
+            if kind == "turn_context" {
+                // The rollout records the model per turn context; the first
+                // one is the session's model.
+                if model.is_none()
+                    && let Some(raw) = value.pointer("/payload/model").and_then(|v| v.as_str())
+                {
+                    model = clean_model(raw);
+                }
+                continue;
+            }
             if kind == "response_item" {
                 let payload = value.get("payload");
                 let item_type = payload.and_then(|p| p.get("type")).and_then(|v| v.as_str());
@@ -1057,7 +1078,7 @@ fn parse_head(path: &Path, agent: &str, modified_nanos: u64) -> Option<HistorySe
                 }
             }
         }
-        if !title.is_empty() && cwd.is_some() && custom_title.is_some() {
+        if !title.is_empty() && cwd.is_some() && custom_title.is_some() && model.is_some() {
             break;
         }
     }
@@ -1076,7 +1097,7 @@ fn parse_head(path: &Path, agent: &str, modified_nanos: u64) -> Option<HistorySe
         last_active: modified_nanos / 1_000_000_000,
         tokens: 0,
         cost: None,
-        model: None,
+        model,
     })
 }
 
@@ -1139,6 +1160,10 @@ fn parse_grok_head(summary_path: &Path, modified_nanos: u64) -> Option<HistorySe
         .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
         .map(|time| time.timestamp().max(0) as u64)
         .unwrap_or(modified_nanos / 1_000_000_000);
+    let model = value
+        .get("current_model_id")
+        .and_then(|v| v.as_str())
+        .and_then(clean_model);
     Some(HistorySession {
         id,
         agent: "grok".to_string(),
@@ -1147,7 +1172,7 @@ fn parse_grok_head(summary_path: &Path, modified_nanos: u64) -> Option<HistorySe
         last_active,
         tokens: 0,
         cost: None,
-        model: None,
+        model,
     })
 }
 
@@ -1316,6 +1341,19 @@ fn content_text(content: &serde_json::Value) -> String {
             .join("\n"),
         _ => String::new(),
     }
+}
+
+/// Sanitized model label for display rows: trimmed, control-character free,
+/// and non-empty, or `None` to omit the field.
+fn clean_model(raw: &str) -> Option<String> {
+    let text = sanitize_terminal_text(raw.trim());
+    (!text.is_empty()).then_some(text)
+}
+
+/// The omp rollup records every model used in a session as a comma-separated
+/// list; the last entry is the one still in use, so that is the one shown.
+fn omp_model(raw: &str) -> Option<String> {
+    raw.rsplit(',').find_map(clean_model)
 }
 
 pub(crate) fn clean_text(raw: &str) -> String {
@@ -1496,7 +1534,8 @@ mod tests {
                 started_at TEXT NOT NULL,
                 ended_at TEXT,
                 is_subagent INTEGER NOT NULL DEFAULT 0,
-                interactive INTEGER NOT NULL DEFAULT 1
+                interactive INTEGER NOT NULL DEFAULT 1,
+                model TEXT
             );",
         )
         .unwrap();
@@ -1528,7 +1567,8 @@ mod tests {
                 tokens_reasoning INTEGER NOT NULL DEFAULT 0,
                 tokens_cache_read INTEGER NOT NULL DEFAULT 0,
                 tokens_cache_write INTEGER NOT NULL DEFAULT 0,
-                time_updated INTEGER NOT NULL
+                time_updated INTEGER NOT NULL,
+                model TEXT
             );",
         )
         .unwrap();
@@ -1584,6 +1624,60 @@ mod tests {
     }
 
     #[test]
+    fn omp_model_picks_the_last_listed_entry_and_sanitizes() {
+        assert_eq!(
+            omp_model("auto/old-model,glm-5.3"),
+            Some("glm-5.3".to_string())
+        );
+        assert_eq!(
+            omp_model("auto/deepseek-v4.1-flash"),
+            Some("auto/deepseek-v4.1-flash".to_string())
+        );
+        assert_eq!(omp_model("  ,  "), None);
+        assert_eq!(omp_model(""), None);
+        // Escape sequences are stripped; the leftover text stays like any
+        // other sanitized row label.
+        assert_eq!(omp_model("\x1b]0;evil\x07"), Some("]0;evil".to_string()));
+    }
+
+    #[test]
+    fn omp_models_column_fills_the_displayed_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join("claude");
+        let codex = dir.path().join("codex");
+        let roots = roots_for(dir.path(), &claude, &codex);
+        let session = dir.path().join("sessions/proj/omp-session-a.jsonl");
+        write(
+            &session,
+            concat!(
+                "{\"type\":\"title\",\"title\":\"Fix the parser\"}\n",
+                "{\"type\":\"session\",\"cwd\":\"/work/a\"}\n",
+            ),
+        );
+        create_omp_db(
+            &roots.omp_home.join("stats.db"),
+            &[(
+                session.to_str().unwrap(),
+                1_800_000_000_000,
+                1_800_000_060_000,
+                42_000,
+                0.1234,
+            )],
+        );
+        let conn = rusqlite::Connection::open(roots.omp_home.join("stats.db")).unwrap();
+        conn.execute(
+            "UPDATE session_rollup SET models = 'auto/old-model,glm-5.3' \
+             WHERE session_file = ?1",
+            [session.to_str().unwrap()],
+        )
+        .unwrap();
+        let rows = recent_rows(&roots, 10);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].agent, "omp");
+        assert_eq!(rows[0].model.as_deref(), Some("glm-5.3"));
+    }
+
+    #[test]
     fn reads_claude_and_codex_transcripts_newest_first() {
         let dir = tempfile::tempdir().unwrap();
         let claude = dir.path().join("claude");
@@ -1596,7 +1690,7 @@ mod tests {
                 "\n",
                 r#"{"type":"user","cwd":"/work/alpha","message":{"content":[{"type":"text","text":"<system-reminder>noise</system-reminder> fix   the parser bug"}]}}"#,
                 "\n",
-                r#"{"type":"assistant","cwd":"/work/alpha","message":{"content":[{"type":"text","text":"Done"}]}}"#,
+                r#"{"type":"assistant","cwd":"/work/alpha","message":{"content":[{"type":"text","text":"Done"}],"model":"glm-5.3"}}"#,
                 "\n"
             ),
         );
@@ -1610,6 +1704,8 @@ mod tests {
                 .join("rollout-2026-12-17T10-00-00-11111111-2222-3333-4444-555555555555.jsonl"),
             concat!(
                 r#"{"type":"session_meta","payload":{"id":"codex-session-1","cwd":"/work/beta"}}"#,
+                "\n",
+                r#"{"type":"turn_context","payload":{"model":"gpt-6.3-astra"}}"#,
                 "\n",
                 r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"write the release notes"}]}}"#,
                 "\n"
@@ -1630,10 +1726,12 @@ mod tests {
         assert_eq!(rows[0].id, "codex-session-1");
         assert_eq!(rows[0].cwd.as_deref(), Some("/work/beta"));
         assert_eq!(rows[0].title, "write the release notes");
+        assert_eq!(rows[0].model.as_deref(), Some("gpt-6.3-astra"));
         assert_eq!(rows[1].agent, "claude");
         assert_eq!(rows[1].id, "claude-session-1");
         assert_eq!(rows[1].cwd.as_deref(), Some("/work/alpha"));
         assert_eq!(rows[1].title, "fix the parser bug");
+        assert_eq!(rows[1].model.as_deref(), Some("glm-5.3"));
         assert!(rows[0].last_active >= rows[1].last_active);
         assert_eq!(recent_rows(&roots, 1).len(), 1);
         assert!(recent_rows(&roots, 0).is_empty());
@@ -1693,6 +1791,7 @@ mod tests {
                 r#"{"info":{"id":"01a1-grok-1","cwd":"/work/grok"},"#,
                 r#""generated_title":"Grok generated task","#,
                 r#""session_summary":"ignored","#,
+                r#""current_model_id":"grok-4.7-build-fast","#,
                 r#""updated_at":"2026-12-18T10:00:00Z"}"#
             ),
         );
@@ -1743,9 +1842,11 @@ mod tests {
         assert_eq!(grok1.title, "Grok generated task");
         assert_eq!(grok1.tokens, 0);
         assert_eq!(grok1.cost, None);
+        assert_eq!(grok1.model.as_deref(), Some("grok-4.7-build-fast"));
         let grok2 = rows.iter().find(|row| row.id == "01a1-grok-2").unwrap();
         assert_eq!(grok2.cwd.as_deref(), Some("/work/decoded"));
         assert_eq!(grok2.title, "fix grok parser");
+        assert_eq!(grok2.model, None);
         let droid1 = rows.iter().find(|row| row.id == "droid-1").unwrap();
         assert_eq!(droid1.agent, "droid");
         assert_eq!(droid1.cwd.as_deref(), Some("/work/droid"));
@@ -1801,6 +1902,14 @@ mod tests {
             ],
         );
         let today_start = now.saturating_sub(60);
+        {
+            let conn = rusqlite::Connection::open(&roots.opencode_db).unwrap();
+            conn.execute(
+                "UPDATE session_v2 SET model = 'claude-sonnet-5' WHERE id = 'ses_1'",
+                [],
+            )
+            .unwrap();
+        }
         let feed = history_in(&roots, 10, today_start);
         assert_eq!(feed.rows.len(), 3, "{:?}", feed.rows);
         let row = feed.rows.iter().find(|r| r.id == "ses_1").unwrap();
@@ -1810,10 +1919,12 @@ mod tests {
         assert_eq!(row.tokens, 1300);
         assert_eq!(row.cost, Some(0.5));
         assert_eq!(row.last_active, now);
+        assert_eq!(row.model.as_deref(), Some("claude-sonnet-5"));
         let fallback = feed.rows.iter().find(|r| r.id == "ses_2").unwrap();
         assert_eq!(fallback.title, "quiet-wolf");
         assert_eq!(fallback.tokens, 42);
         assert_eq!(fallback.cost, None);
+        assert_eq!(fallback.model, None);
         assert_eq!(history_logo(row), crate::icons::WindowLogo::OpenCode);
         assert_eq!(feed.today.sessions, 2);
         assert_eq!(feed.today.tokens, 1342);
@@ -1963,6 +2074,14 @@ mod tests {
         let today_start = chrono::DateTime::parse_from_rfc3339("2026-12-19T00:00:00Z")
             .unwrap()
             .timestamp() as u64;
+        {
+            let conn = rusqlite::Connection::open(&roots.cline_db).unwrap();
+            conn.execute(
+                "UPDATE sessions SET model = 'deepseek-v4.1-flash' WHERE session_id = 'cl_1'",
+                [],
+            )
+            .unwrap();
+        }
         let feed = history_in(&roots, 10, today_start);
         assert_eq!(feed.rows.len(), 2, "{:?}", feed.rows);
         let first = feed.rows.iter().find(|r| r.id == "cl_1").unwrap();
@@ -1971,6 +2090,7 @@ mod tests {
         assert_eq!(first.cwd.as_deref(), Some("/work/cline"));
         assert_eq!(first.tokens, 0);
         assert_eq!(first.cost, None);
+        assert_eq!(first.model.as_deref(), Some("deepseek-v4.1-flash"));
         assert_eq!(
             first.last_active,
             chrono::DateTime::parse_from_rfc3339("2026-12-19T11:00:00Z")
