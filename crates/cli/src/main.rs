@@ -977,7 +977,7 @@ fn main() -> Result<()> {
                 )?;
                 let mut value = rex_explorer_cli::panel::panel_snapshot(&model, current.as_deref());
                 value["history"] =
-                    serde_json::json!(rex_explorer_cli::history::recent_sessions(20));
+                    serde_json::json!(rex_explorer_cli::history::recent_history(20).rows);
                 rex_explorer_cli::output::print_json(&value)?;
             } else {
                 rex_explorer_cli::panel::run_panel(

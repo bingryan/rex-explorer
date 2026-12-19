@@ -103,7 +103,7 @@ pub(crate) fn run_panel_with_client(
                 &project_open,
                 0,
                 kitty_logos,
-                &crate::history::recent_sessions(20),
+                &crate::history::recent_history(20),
             );
             crate::render::begin_synchronized(&mut out, synchronized)?;
             if kitty_logos {
@@ -141,7 +141,7 @@ pub(crate) fn run_panel_with_client(
             // are ready, so a cold or large transcript directory never blocks
             // clicks or repainting.
             let history_slot: std::sync::Arc<
-                std::sync::Mutex<Option<Vec<crate::history::HistorySession>>>,
+                std::sync::Mutex<Option<crate::history::HistoryFeed>>,
             > = std::sync::Arc::new(std::sync::Mutex::new(None));
             {
                 let slot = history_slot.clone();
@@ -149,18 +149,17 @@ pub(crate) fn run_panel_with_client(
                 let wake = input_tx.clone();
                 std::thread::spawn(move || {
                     let mut scanner = crate::history::HistoryScanner::new();
-                    let mut last_rows: Option<Vec<crate::history::HistorySession>> = None;
+                    let mut last_feed: Option<crate::history::HistoryFeed> = None;
                     loop {
                         if stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
                             return;
                         }
                         if let Some(feed) = scanner.recent_history(20) {
-                            let rows = feed.rows;
-                            let changed = last_rows.as_ref() != Some(&rows);
-                            last_rows = Some(rows.clone());
+                            let changed = last_feed.as_ref() != Some(&feed);
+                            last_feed = Some(feed.clone());
                             if changed {
                                 if let Ok(mut guard) = slot.lock() {
-                                    *guard = Some(rows);
+                                    *guard = Some(feed);
                                 }
                                 if wake.send(crate::mouse::PanelInput::Wake).is_err() {
                                     break;
@@ -228,7 +227,7 @@ pub(crate) fn run_panel_with_client(
             let mut mouse_at: Option<crate::mouse::Click> = None;
             let mut pointer_shape: &'static str = "default";
             let mut last_hits: Vec<HitRow>;
-            let mut history: Vec<crate::history::HistorySession> = Vec::new();
+            let mut history = crate::history::HistoryFeed::default();
             // Transient footer notice for failed external actions.
             let mut action_notice: Option<(String, std::time::Instant)> = None;
             loop {
@@ -282,9 +281,9 @@ pub(crate) fn run_panel_with_client(
                     action_notice = None;
                 }
                 if let Ok(mut slot) = history_slot.lock()
-                    && let Some(rows) = slot.take()
+                    && let Some(feed) = slot.take()
                 {
-                    history = rows;
+                    history = feed;
                 }
                 if let Some(stored) =
                     session_id.and_then(|sid| read_panel_side(data_dir, Some(sid)))

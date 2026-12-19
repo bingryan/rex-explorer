@@ -2005,7 +2005,7 @@ fn kitty_logos_draw_real_placeholders_without_shifting_columns() {
         &HashMap::new(),
         0,
         true,
-        &[],
+        &rex_explorer_cli::history::HistoryFeed::default(),
     );
     assert!(frame.text.contains("\u{10EEEE}"), "{:?}", frame.text);
     assert!(
@@ -2065,7 +2065,7 @@ fn kitty_toolbar_draws_five_icons_without_moving_spans() {
         &HashMap::new(),
         0,
         true,
-        &[],
+        &rex_explorer_cli::history::HistoryFeed::default(),
     );
     let first = kitty_frame.text.lines().next().unwrap();
     assert_eq!(
@@ -2825,7 +2825,10 @@ fn history_section_lists_recent_transcripts_below_sessions() {
         &HashMap::new(),
         0,
         false,
-        &history,
+        &rex_explorer_cli::history::HistoryFeed {
+            rows: history.clone(),
+            today: Default::default(),
+        },
     );
     let spaces_at = frame.text.find("SPACES").unwrap();
     let agents_at = frame.text.find("AGENTS").unwrap();
@@ -2867,7 +2870,10 @@ fn history_section_lists_recent_transcripts_below_sessions() {
         &HashMap::new(),
         0,
         true,
-        &history,
+        &rex_explorer_cli::history::HistoryFeed {
+            rows: history,
+            today: Default::default(),
+        },
     );
     let claude_row = kitty
         .text
@@ -3209,4 +3215,161 @@ fn parse_run_target_reads_window_and_block_from_rex_run_json() {
     );
     assert_eq!(panel::parse_run_target("{}"), (None, None));
     assert_eq!(panel::parse_run_target("not json"), (None, None));
+}
+
+#[test]
+fn history_rows_show_usage_and_today_summary_line() {
+    use std::collections::{HashMap, HashSet};
+    let now = panel::unix_now_secs();
+    let row = |agent: &str, id: &str, age: u64, tokens: u64, cost: Option<f64>| {
+        rex_explorer_cli::history::HistorySession {
+            id: id.to_string(),
+            agent: agent.to_string(),
+            cwd: None,
+            title: format!("Task {id}"),
+            last_active: now.saturating_sub(age),
+            tokens,
+            cost,
+        }
+    };
+    let history = vec![
+        row("omp", "a", 60, 5000, Some(0.09)),
+        row("claude", "b", 120, 45200, None),
+        row("codex", "c", 180, 0, None),
+        row("claude", "d", 240, 1000, None),
+        row("claude", "e", 300, 1000, None),
+        row("claude", "f", 360, 1000, None),
+    ];
+    let feed = rex_explorer_cli::history::HistoryFeed {
+        rows: history,
+        today: rex_explorer_cli::history::TodaySummary {
+            sessions: 6,
+            tokens: 99000,
+            cost: Some(0.21),
+            agents: 2,
+        },
+    };
+    let frame = panel::render_panel_frame_with_logos(
+        &clickable_model(),
+        false,
+        80,
+        None,
+        &HashSet::new(),
+        &HashMap::new(),
+        0,
+        false,
+        &feed,
+    );
+    assert!(frame.text.contains("· $0.09"), "{:?}", frame.text);
+    assert!(frame.text.contains("· 45.2k tok"), "{:?}", frame.text);
+    let codex_line = frame
+        .text
+        .lines()
+        .find(|line| line.contains("Task c"))
+        .expect("codex row");
+    assert!(!codex_line.contains(" tok"), "{codex_line:?}");
+    assert!(!codex_line.contains('$'), "{codex_line:?}");
+    let more_row = frame
+        .text
+        .lines()
+        .position(|line| line.contains("+1 more"))
+        .expect("+N more row");
+    let today_row = frame
+        .text
+        .lines()
+        .position(|line| line.contains("today · 2 agents · 99k tok · $0.21"))
+        .expect("today line");
+    assert!(today_row > more_row, "{:?}", frame.text);
+    assert!(
+        frame.hits.iter().all(|hit| hit.row != today_row),
+        "the today line is not clickable"
+    );
+    let narrow = panel::render_panel_frame_with_logos(
+        &clickable_model(),
+        false,
+        12,
+        None,
+        &HashSet::new(),
+        &HashMap::new(),
+        0,
+        false,
+        &feed,
+    );
+    assert!(!narrow.text.contains("$0.09"), "{:?}", narrow.text);
+    assert!(!narrow.text.contains("tok"), "{:?}", narrow.text);
+    let today_line = narrow
+        .text
+        .lines()
+        .find(|line| line.contains("today"))
+        .expect("truncated today line");
+    assert!(
+        rex_explorer_cli::render::visible_len(today_line) <= 12,
+        "narrow today line overflowed: {:?}",
+        today_line
+    );
+
+    let colored = panel::render_panel_frame_with_logos(
+        &clickable_model(),
+        true,
+        80,
+        None,
+        &HashSet::new(),
+        &HashMap::new(),
+        0,
+        false,
+        &feed,
+    );
+    assert!(
+        colored.text.contains("\x1b[2m  today"),
+        "{:?}",
+        colored.text
+    );
+
+    let no_cost = rex_explorer_cli::history::HistoryFeed {
+        rows: vec![row("claude", "x", 60, 1234, None)],
+        today: rex_explorer_cli::history::TodaySummary {
+            sessions: 1,
+            tokens: 1234,
+            cost: None,
+            agents: 1,
+        },
+    };
+    let plain = panel::render_panel_frame_with_logos(
+        &clickable_model(),
+        false,
+        80,
+        None,
+        &HashSet::new(),
+        &HashMap::new(),
+        0,
+        false,
+        &no_cost,
+    );
+    assert!(
+        plain.text.contains("today · 1 agent · 1.2k tok"),
+        "{:?}",
+        plain.text
+    );
+    assert!(
+        !plain.text.contains("today · 1 agent · 1.2k tok · $"),
+        "{:?}",
+        plain.text
+    );
+
+    let empty_today = rex_explorer_cli::history::HistoryFeed {
+        rows: vec![row("claude", "x", 60, 1234, None)],
+        today: Default::default(),
+    };
+    let plain = panel::render_panel_frame_with_logos(
+        &clickable_model(),
+        false,
+        80,
+        None,
+        &HashSet::new(),
+        &HashMap::new(),
+        0,
+        false,
+        &empty_today,
+    );
+    assert!(!plain.text.contains("today ·"), "{:?}", plain.text);
 }

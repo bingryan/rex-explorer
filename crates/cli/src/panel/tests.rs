@@ -1738,7 +1738,7 @@ fn transient_action_notice_replaces_the_footer_line() {
         &HashMap::new(),
         0,
         false,
-        &[],
+        &crate::history::HistoryFeed::default(),
         Some("switch window: remote control is off"),
     );
     let last = frame.text.lines().last().unwrap_or_default();
@@ -1755,7 +1755,7 @@ fn transient_action_notice_replaces_the_footer_line() {
         &HashMap::new(),
         0,
         false,
-        &[],
+        &crate::history::HistoryFeed::default(),
         None,
     );
     let plain_last = plain.text.lines().last().unwrap_or_default();
@@ -2036,4 +2036,25 @@ fn resolve_project_file_accepts_relative_files_and_rejects_escapes() {
             "{bad:?} must be rejected"
         );
     }
+}
+
+#[test]
+fn history_usage_formatters_cover_edges() {
+    assert_eq!(format_tokens(0), "0");
+    assert_eq!(format_tokens(999), "999");
+    assert_eq!(format_tokens(1000), "1k");
+    assert_eq!(format_tokens(45200), "45.2k");
+    assert_eq!(format_tokens(99000), "99k");
+    assert_eq!(format_tokens(999_949), "999.9k");
+    assert_eq!(format_tokens(999_950), "1M");
+    assert_eq!(format_tokens(1_000_000), "1M");
+    assert_eq!(format_tokens(146_330_848), "146.3M");
+    assert_eq!(format_cost(0.0), "$0.00");
+    assert_eq!(format_cost(-1.0), "$0.00");
+    assert_eq!(format_cost(f64::NAN), "$0.00");
+    assert_eq!(format_cost(f64::INFINITY), "$0.00");
+    assert_eq!(format_cost(0.0034), "$0");
+    assert_eq!(format_cost(0.01), "$0.01");
+    assert_eq!(format_cost(0.0165), "$0.02");
+    assert_eq!(format_cost(4.214), "$4.21");
 }
