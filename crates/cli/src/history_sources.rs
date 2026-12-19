@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use chrono::{Local, TimeZone};
 use rusqlite::{Connection, OpenFlags};
+use serde::{Deserialize, Serialize};
 
 use crate::history::{clean_text, clip_title};
 
@@ -691,10 +692,16 @@ pub fn codex_usage(rollout_path: &Path) -> Option<u64> {
 /// and folded into `committed`; a trailing partial line is re-parsed on every
 /// update (so a static final line still counts) but never committed until a
 /// newline arrives.
-#[derive(Debug, Clone, Default)]
+///
+/// Serde round-trips the committed position (not `partial`: those bytes are
+/// re-read from `offset` on the next update anyway — they were never
+/// committed), which is what lets a cold CLI invocation resume from a
+/// saved state instead of re-reading a transcript from byte zero.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ClaudeUsageState {
     offset: u64,
     committed: u64,
+    #[serde(skip)]
     partial: Vec<u8>,
     mtime_nanos: u64,
     size: u64,
@@ -794,12 +801,46 @@ pub fn claude_line_tokens(line: &str) -> u64 {
 }
 
 /// Aggregated gateway usage for one native agent session.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct MagpieSessionUsage {
     pub tokens: u64,
     pub credits: f64,
     pub served_model: Option<String>,
     pub requests: u64,
+}
+
+/// JSON cannot key a map by a `(u64, String)` tuple, so the day-by-agent
+/// credit table serializes as a flat entry list both ways.
+mod tuple_key_map {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::collections::BTreeMap;
+
+    pub fn serialize<S, V>(
+        map: &BTreeMap<(u64, String), V>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+        V: Serialize,
+    {
+        let entries: Vec<(&u64, &String, &V)> = map
+            .iter()
+            .map(|((day, agent), credits)| (day, agent, credits))
+            .collect();
+        entries.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D, V>(deserializer: D) -> Result<BTreeMap<(u64, String), V>, D::Error>
+    where
+        D: Deserializer<'de>,
+        V: Deserialize<'de>,
+    {
+        let entries: Vec<(u64, String, V)> = Vec::deserialize(deserializer)?;
+        Ok(entries
+            .into_iter()
+            .map(|(day, agent, credits)| ((day, agent), credits))
+            .collect())
+    }
 }
 
 /// Incremental accounting for the magpie gateway's append-only request log.
@@ -808,7 +849,10 @@ pub struct MagpieSessionUsage {
 /// folded into `sessions` and `daily_credits`. A trailing line without a
 /// newline leaves `offset` at its start and is re-read (and only parsed once
 /// the newline lands) on the next update, so it never double-counts.
-#[derive(Debug, Clone, Default)]
+///
+/// Serde round-trips the whole state so a cold CLI invocation resumes at
+/// the saved offset instead of re-parsing the entire log.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MagpieUsageState {
     offset: u64,
     mtime_nanos: u64,
@@ -817,6 +861,7 @@ pub struct MagpieUsageState {
     /// Credits keyed by local-day-start Unix seconds.
     daily_credits: BTreeMap<u64, f64>,
     /// Credits keyed by local-day-start Unix seconds and agent name.
+    #[serde(with = "tuple_key_map")]
     daily_agent_credits: BTreeMap<(u64, String), f64>,
 }
 

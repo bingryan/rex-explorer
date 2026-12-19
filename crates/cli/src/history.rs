@@ -183,8 +183,17 @@ pub fn recent_sessions(limit: usize) -> Vec<HistorySession> {
 }
 
 /// Recent sessions plus today's aggregate usage.
+///
+/// The one-shot CLI path: load the persisted incremental state (magpie
+/// offset, claude transcript positions, parsed heads), scan, and save it
+/// back — a cold invocation reads only what changed since the last one
+/// instead of re-parsing a 200+ MB usage log from byte zero.
 pub fn recent_history(limit: usize) -> HistoryFeed {
-    history_in(&HistoryRoots::default_roots(), limit, today_start_secs())
+    let dir = crate::data_dir();
+    let mut cache = HistoryCache::load(&dir);
+    let feed = cache.history_in(&HistoryRoots::default_roots(), limit, today_start_secs());
+    cache.save(&dir);
+    feed
 }
 
 /// Testable form: scan explicit roots with a caller-supplied local-day start.
@@ -213,9 +222,73 @@ pub struct HistoryCache {
     magpie: MagpieUsageState,
 }
 
+/// What one cold CLI invocation persists for the next one: the incremental
+/// positions that make a from-scratch scan expensive. The magpie state holds
+/// its own (mtime, size, offset) identity and re-validates on update, as
+/// does each claude transcript state; the parsed heads are keyed by
+/// (path, mtime, size) exactly like the in-memory map. The SQLite-driven
+/// sources (omp, goose, opencode, cline) stay out — their rebuild is cheap
+/// and drift-tolerant already.
+#[derive(Serialize, Deserialize, Default)]
+struct DiskHistoryCache {
+    magpie: MagpieUsageState,
+    claude_usage: HashMap<PathBuf, ClaudeUsageState>,
+    heads: Vec<((PathBuf, u64, u64), Option<HistorySession>)>,
+}
+
 impl HistoryCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Load the persisted incremental state, or default when there is none
+    /// a caller can trust (missing, unreadable, or a shape this release
+    /// does not understand — one skipped cache never breaks a scan).
+    pub fn load(dir: &Path) -> Self {
+        let path = dir.join("history-cache.json");
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return Self::default();
+        };
+        let Ok(disk) = serde_json::from_str::<DiskHistoryCache>(&text) else {
+            return Self::default();
+        };
+        Self {
+            parsed: disk.heads.into_iter().collect(),
+            claude_usage: disk.claude_usage,
+            magpie: disk.magpie,
+            ..Self::default()
+        }
+    }
+
+    /// Persist the incremental state for the next cold scan. Best effort:
+    /// a write that cannot happen prints nothing and loses only speed —
+    /// the next invocation re-reads from byte zero, exactly like today.
+    pub fn save(&self, dir: &Path) {
+        let path = dir.join("history-cache.json");
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+        let disk = DiskHistoryCache {
+            magpie: self.magpie.clone(),
+            claude_usage: self.claude_usage.clone(),
+            heads: self
+                .parsed
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        };
+        let Ok(text) = serde_json::to_string(&disk) else {
+            return;
+        };
+        // Same-file rename: a concurrent panel scanner writing the same
+        // cache never leaves a half-written JSON behind.
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, &text).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
     }
 
     /// Scan the default roots.
@@ -1571,6 +1644,7 @@ pub fn now_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     fn write(path: &Path, contents: &str) {
         if let Some(parent) = path.parent() {
@@ -2797,6 +2871,62 @@ mod tests {
             uuid
         );
         assert_eq!(magpie_key("ses_1"), "ses_1");
+    }
+
+    #[test]
+    fn disk_cache_resumes_the_magpie_offset_and_parsed_heads() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join("claude");
+        let codex = dir.path().join("codex");
+        let roots = roots_for(dir.path(), &claude, &codex);
+        let claude_id = "01a33333-3333-7333-8333-333333333333";
+        let transcript = claude.join("proj").join(format!("{claude_id}.jsonl"));
+        write(
+            &transcript,
+            "{\"type\":\"user\",\"cwd\":\"/work/cache\",\"message\":{\"content\":\"first prompt\"}}\n",
+        );
+        write(
+            &roots.magpie_usage,
+            "{\"session\":\"cache-ses\",\"agent\":\"claude\",\"in\":100,\"out\":10,\"credits\":0.5,\"served\":\"glm-5.3\",\"t\":\"2026-12-19T12:00:00+08:00\"}\n",
+        );
+        let cache_dir = dir.path().join("state");
+
+        // First invocation: cold scan, then persist.
+        let mut first = HistoryCache::load(&cache_dir);
+        let feed_one = first.history_in(&roots, 10, today_start_secs());
+        first.save(&cache_dir);
+        assert!(feed_one.rows.iter().any(|r| r.title == "first prompt"));
+        assert!(first.magpie.session("cache-ses").is_some());
+
+        // Append-only growth on both files, as a live session would.
+        write(
+            &transcript,
+            concat!(
+                "{\"type\":\"user\",\"cwd\":\"/work/cache\",\"message\":{\"content\":\"first prompt\"}}\n",
+                "{\"type\":\"ai-title\",\"aiTitle\":\"cache round trip\"}\n",
+            ),
+        );
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&roots.magpie_usage)
+            .unwrap()
+            .write_all(b"{\"session\":\"cache-ses\",\"agent\":\"claude\",\"in\":900,\"credits\":0.25,\"t\":\"2026-12-19T12:30:00+08:00\"}\n")
+            .unwrap();
+
+        // Second invocation: loads the cache, sees only the delta, and the
+        // totals fold — the first line is never re-counted.
+        let mut second = HistoryCache::load(&cache_dir);
+        let feed_two = second.history_in(&roots, 10, today_start_secs());
+        second.save(&cache_dir);
+        let usage = second.magpie.session("cache-ses").unwrap();
+        assert_eq!(usage.tokens, 1000 + 10);
+        assert_eq!(
+            (usage.credits * 100.0).round(),
+            75.0,
+            "credits from both entries folded once each"
+        );
+        let row = feed_two.rows.iter().find(|r| r.id == claude_id).unwrap();
+        assert_eq!(row.title, "cache round trip");
     }
 
     #[test]

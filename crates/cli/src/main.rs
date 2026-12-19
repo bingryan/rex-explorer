@@ -281,9 +281,7 @@ enum ConfigCommands {
 }
 
 fn data_dir() -> PathBuf {
-    dirs::data_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("rex-explorer")
+    rex_explorer_cli::data_dir()
 }
 
 fn load_config() -> Result<GlobalConfig> {
