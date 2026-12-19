@@ -395,6 +395,15 @@ fn history_resume_commands_cover_all_known_agents() {
                 .collect()
         )
     );
+    assert_eq!(
+        history_resume_command("cline", "cl_1"),
+        Some(
+            vec!["cline", "--id", "cl_1"]
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        )
+    );
     assert_eq!(history_resume_command("unknown", "x"), None);
 }
 

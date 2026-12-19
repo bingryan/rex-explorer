@@ -16,8 +16,9 @@ use chrono::{Local, TimeZone};
 use serde::{Deserialize, Serialize};
 
 use crate::history_sources::{
-    ClaudeUsageState, GooseSession, GooseToday, OmpSession, OmpToday, OpenCodeSession,
-    OpenCodeToday, codex_usage, goose_rows, omp_rows, opencode_rows, read_omp_head,
+    ClaudeUsageState, ClineSession, ClineToday, GooseSession, GooseToday, OmpSession, OmpToday,
+    OpenCodeSession, OpenCodeToday, cline_rows, codex_usage, goose_rows, omp_rows, opencode_rows,
+    read_omp_head,
 };
 use crate::render::sanitize_terminal_text;
 
@@ -80,9 +81,12 @@ pub struct HistoryRoots {
     pub droid_sessions: PathBuf,
     /// Full path to the opencode sessions database.
     pub opencode_db: PathBuf,
+    /// Full path to the cline sessions database.
+    pub cline_db: PathBuf,
 }
 
 impl HistoryRoots {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         claude_projects: PathBuf,
         codex_home: PathBuf,
@@ -91,6 +95,7 @@ impl HistoryRoots {
         grok_sessions: PathBuf,
         droid_sessions: PathBuf,
         opencode_db: PathBuf,
+        cline_db: PathBuf,
     ) -> Self {
         Self {
             claude_projects,
@@ -100,6 +105,7 @@ impl HistoryRoots {
             grok_sessions,
             droid_sessions,
             opencode_db,
+            cline_db,
         }
     }
 
@@ -122,6 +128,11 @@ impl HistoryRoots {
                 .join("share")
                 .join("opencode")
                 .join("opencode.db"),
+            cline_db: home
+                .join(".cline")
+                .join("data")
+                .join("db")
+                .join("sessions.db"),
         }
     }
 }
@@ -154,6 +165,7 @@ type UsageDbKey = (u64, u64, u64);
 type OmpCacheEntry = (UsageDbKey, (Vec<OmpSession>, OmpToday));
 type GooseCacheEntry = (UsageDbKey, (Vec<GooseSession>, GooseToday));
 type OpenCodeCacheEntry = (UsageDbKey, (Vec<OpenCodeSession>, OpenCodeToday));
+type ClineCacheEntry = (UsageDbKey, (Vec<ClineSession>, ClineToday));
 
 #[derive(Default)]
 pub struct HistoryCache {
@@ -163,6 +175,7 @@ pub struct HistoryCache {
     omp_cache: Option<OmpCacheEntry>,
     goose_cache: Option<GooseCacheEntry>,
     opencode_cache: Option<OpenCodeCacheEntry>,
+    cline_cache: Option<ClineCacheEntry>,
 }
 
 impl HistoryCache {
@@ -198,14 +211,23 @@ impl HistoryCache {
         let (omp_data, omp_today) = self.omp_data(roots, today_start);
         let (goose_data, goose_today) = self.goose_data(roots, today_start);
         let (opencode_data, opencode_today) = self.opencode_data(roots, today_start);
+        let (cline_data, cline_today) = self.cline_data(roots, today_start);
         let today = self.today_summary(
             &files,
             &omp_today,
             &goose_today,
             &opencode_today,
+            &cline_today,
             today_start,
         );
-        let rows = self.select_rows(files, &omp_data, &goose_data, &opencode_data, limit);
+        let rows = self.select_rows(
+            files,
+            &omp_data,
+            &goose_data,
+            &opencode_data,
+            &cline_data,
+            limit,
+        );
         HistoryFeed { rows, today }
     }
 
@@ -267,6 +289,22 @@ impl HistoryCache {
         value
     }
 
+    fn cline_data(
+        &mut self,
+        roots: &HistoryRoots,
+        today_start: u64,
+    ) -> (Vec<ClineSession>, ClineToday) {
+        let key = db_key(&roots.cline_db, today_start);
+        if let Some((cached_key, value)) = &self.cline_cache
+            && *cached_key == key
+        {
+            return value.clone();
+        }
+        let value = cline_rows(&roots.cline_db, today_start);
+        self.cline_cache = Some((key, value.clone()));
+        value
+    }
+
     fn file_tokens(&mut self, agent: &str, path: &Path, modified: u64, size: u64) -> Option<u64> {
         match agent {
             "codex" => {
@@ -292,6 +330,7 @@ impl HistoryCache {
         omp_today: &OmpToday,
         goose_today: &GooseToday,
         opencode_today: &OpenCodeToday,
+        cline_today: &ClineToday,
         today_start: u64,
     ) -> TodaySummary {
         let mut agents: HashSet<String> = HashSet::new();
@@ -329,6 +368,10 @@ impl HistoryCache {
                 cost_seen = true;
             }
         }
+        if cline_today.sessions > 0 {
+            sessions += cline_today.sessions;
+            agents.insert("cline".to_string());
+        }
         TodaySummary {
             sessions,
             tokens,
@@ -343,6 +386,7 @@ impl HistoryCache {
         omp_data: &[OmpSession],
         goose_data: &[GooseSession],
         opencode_data: &[OpenCodeSession],
+        cline_data: &[ClineSession],
         limit: usize,
     ) -> Vec<HistorySession> {
         let mut entries: Vec<Entry> = files
@@ -394,6 +438,20 @@ impl HistoryCache {
                     last_active: row.last_active,
                     tokens: row.tokens,
                     cost: row.cost,
+                },
+                sort_nanos: row.last_active.saturating_mul(1_000_000_000),
+            });
+        }
+        for row in cline_data {
+            entries.push(Entry::Ready {
+                session: HistorySession {
+                    id: row.id.clone(),
+                    agent: "cline".to_string(),
+                    cwd: row.cwd.clone(),
+                    title: row.title.clone(),
+                    last_active: row.last_active,
+                    tokens: 0,
+                    cost: None,
                 },
                 sort_nanos: row.last_active.saturating_mul(1_000_000_000),
             });
@@ -583,6 +641,8 @@ struct HistoryFingerprint {
     goose_size: u64,
     opencode_mtime_nanos: u64,
     opencode_size: u64,
+    cline_mtime_nanos: u64,
+    cline_size: u64,
     today_start: u64,
 }
 
@@ -602,6 +662,8 @@ fn history_fingerprint(
         goose_size: 0,
         opencode_mtime_nanos: 0,
         opencode_size: 0,
+        cline_mtime_nanos: 0,
+        cline_size: 0,
         today_start,
     };
     for (_, _, modified, size) in candidates {
@@ -614,6 +676,7 @@ fn history_fingerprint(
     (fingerprint.omp_mtime_nanos, fingerprint.omp_size) = meta_stats(&omp_path);
     (fingerprint.goose_mtime_nanos, fingerprint.goose_size) = meta_stats(&roots.goose_db);
     (fingerprint.opencode_mtime_nanos, fingerprint.opencode_size) = meta_stats(&roots.opencode_db);
+    (fingerprint.cline_mtime_nanos, fingerprint.cline_size) = meta_stats(&roots.cline_db);
     fingerprint
 }
 
@@ -1197,6 +1260,7 @@ mod tests {
             dir.join("grok"),
             dir.join("droid"),
             dir.join("opencode.db"),
+            dir.join("cline.db"),
         )
     }
 
@@ -1245,6 +1309,44 @@ mod tests {
         (i64, i64, i64, i64, i64),
         i64,
     );
+
+    type ClineFixtureRow<'a> = (
+        &'a str,
+        Option<&'a str>,
+        &'a str,
+        &'a str,
+        Option<&'a str>,
+        i64,
+        i64,
+    );
+
+    fn create_cline_db(path: &Path, rows: &[ClineFixtureRow<'_>]) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS sessions;
+             CREATE TABLE sessions (
+                session_id TEXT PRIMARY KEY,
+                prompt TEXT,
+                cwd TEXT NOT NULL,
+                started_at TEXT NOT NULL,
+                ended_at TEXT,
+                is_subagent INTEGER NOT NULL DEFAULT 0,
+                interactive INTEGER NOT NULL DEFAULT 1
+            );",
+        )
+        .unwrap();
+        for (id, prompt, cwd, started, ended, is_subagent, interactive) in rows {
+            conn.execute(
+                "INSERT INTO sessions (session_id, prompt, cwd, started_at, ended_at, \
+                 is_subagent, interactive) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![id, prompt, cwd, started, ended, is_subagent, interactive],
+            )
+            .unwrap();
+        }
+    }
 
     fn create_opencode_db(path: &Path, rows: &[OpenCodeFixtureRow<'_>]) {
         if let Some(parent) = path.parent() {
@@ -1639,6 +1741,115 @@ mod tests {
             agents,
             HashSet::from(["claude", "grok", "droid", "opencode"])
         );
+    }
+
+    #[test]
+    fn reads_cline_sessions_with_top_level_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join("claude");
+        let codex = dir.path().join("codex");
+        let roots = roots_for(dir.path(), &claude, &codex);
+        create_cline_db(
+            &roots.cline_db,
+            &[
+                (
+                    "cl_1",
+                    Some(r#"<user_input mode="act">fix cline parser</user_input>"#),
+                    "/work/cline",
+                    "2026-12-19T10:00:00Z",
+                    Some("2026-12-19T11:00:00Z"),
+                    0,
+                    1,
+                ),
+                (
+                    "cl_2",
+                    None,
+                    "/work/project-dir",
+                    "2026-12-19T09:00:00Z",
+                    None,
+                    0,
+                    1,
+                ),
+                (
+                    "cl_sub",
+                    Some("<user_input mode=\"act\">hidden subagent</user_input>"),
+                    "/work/cline",
+                    "2026-12-19T12:00:00Z",
+                    Some("2026-12-19T12:30:00Z"),
+                    1,
+                    1,
+                ),
+                (
+                    "cl_non",
+                    Some("<user_input mode=\"act\">non interactive</user_input>"),
+                    "/work/cline",
+                    "2026-12-19T13:00:00Z",
+                    Some("2026-12-19T13:30:00Z"),
+                    0,
+                    0,
+                ),
+            ],
+        );
+        let today_start = chrono::DateTime::parse_from_rfc3339("2026-12-19T00:00:00Z")
+            .unwrap()
+            .timestamp() as u64;
+        let feed = history_in(&roots, 10, today_start);
+        assert_eq!(feed.rows.len(), 2, "{:?}", feed.rows);
+        let first = feed.rows.iter().find(|r| r.id == "cl_1").unwrap();
+        assert_eq!(first.agent, "cline");
+        assert_eq!(first.title, "fix cline parser");
+        assert_eq!(first.cwd.as_deref(), Some("/work/cline"));
+        assert_eq!(first.tokens, 0);
+        assert_eq!(first.cost, None);
+        assert_eq!(
+            first.last_active,
+            chrono::DateTime::parse_from_rfc3339("2026-12-19T11:00:00Z")
+                .unwrap()
+                .timestamp() as u64
+        );
+        let fallback = feed.rows.iter().find(|r| r.id == "cl_2").unwrap();
+        assert_eq!(fallback.title, "project-dir");
+        assert_eq!(fallback.cwd.as_deref(), Some("/work/project-dir"));
+        assert_eq!(
+            history_logo(first),
+            crate::icons::WindowLogo::Terminal,
+            "cline has no logo asset and keeps the Terminal fallback"
+        );
+        assert_eq!(feed.today.sessions, 2);
+        assert_eq!(feed.today.agents, 1);
+
+        let mut cache = HistoryCache::new();
+        let initial = cache.history_in(&roots, 10, today_start);
+        assert_eq!(initial.rows.len(), 2);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        create_cline_db(
+            &roots.cline_db,
+            &[(
+                "cl_1",
+                Some(r#"<user_input mode="act">cline updated</user_input>"#),
+                "/work/cline",
+                "2026-12-19T10:00:00Z",
+                Some("2026-12-19T11:00:00Z"),
+                0,
+                1,
+            )],
+        );
+        let updated = cache.history_in(&roots, 10, today_start);
+        assert_eq!(updated.rows.len(), 1);
+        assert_eq!(updated.rows[0].title, "cline updated");
+
+        let corrupt = dir.path().join("corrupt-cline.db");
+        std::fs::write(&corrupt, "not a database").unwrap();
+        let mut corrupt_roots = roots.clone();
+        corrupt_roots.cline_db = corrupt;
+        assert!(recent_rows(&corrupt_roots, 10).is_empty());
+        let absent_dir = tempfile::tempdir().unwrap();
+        let absent = roots_for(
+            absent_dir.path(),
+            &absent_dir.path().join("absent-claude"),
+            &absent_dir.path().join("absent-codex"),
+        );
+        assert!(recent_rows(&absent, 10).is_empty());
     }
 
     #[test]

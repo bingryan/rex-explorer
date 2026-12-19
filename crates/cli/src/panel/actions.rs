@@ -160,6 +160,11 @@ pub(crate) fn history_resume_command(agent: &str, id: &str) -> Option<Vec<String
             "--session".to_string(),
             id.to_string(),
         ]),
+        "cline" => Some(vec![
+            "cline".to_string(),
+            "--id".to_string(),
+            id.to_string(),
+        ]),
         _ => None,
     }
 }
