@@ -680,7 +680,6 @@ dependencies = [
 name = "rex-explorer-core"
 version = "0.2.14"
 dependencies = [
- "anyhow",
  "chrono",
  "dirs",
  "serde",
@@ -688,7 +687,6 @@ dependencies = [
  "tempfile",
  "thiserror",
  "toml",
- "tracing",
  "uuid",
 ]
 
@@ -738,7 +736,6 @@ dependencies = [
 name = "rex-explorer-storage"
 version = "0.2.14"
 dependencies = [
- "anyhow",
  "chrono",
  "rex-explorer-core",
  "rusqlite",
