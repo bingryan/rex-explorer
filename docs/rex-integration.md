@@ -82,16 +82,18 @@ evidence and adapt instead of guessing.
 | `explorer_session_new` | input | Create a new named session and foreground it |
 | `explorer_plugin_<id>` | none | Run a plugin-declared action through `plugin run <id>` |
 
-The sidebar shortcuts have default bindings (`panel_key` and `panel_menu_key`);
-other actions use user-chosen bindings, for example:
+`explorer_panel` has a default binding (`panel_key`). `explorer_panel_menu` has
+no default: `cmd+shift+p` / `ctrl+shift+p` is Rex's command palette, so it must
+be opted into with `panel_menu_key`. Other actions use user-chosen bindings;
+pick chords that do not overlap Rex's system shortcuts, for example:
 
 ```lua
-rex.bind("cmd+shift+p", "explorer_open")
-rex.bind("cmd+p", "explorer_file_open")
-rex.bind("cmd+shift+o", "explorer_open_repo")
+rex.bind("alt+g", "explorer_open")
+rex.bind("alt+o", "explorer_file_open")
+rex.bind("alt+r", "explorer_open_repo")
 ```
 
-On Linux use `ctrl+...` modifiers. Defaults can be overridden or
+On Linux use `ctrl+...` modifiers. The toggle default can be overridden or
 disabled through `setup`.
 
 ### Data flow

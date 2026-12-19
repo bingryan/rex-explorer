@@ -95,12 +95,9 @@ function M.default_panel_key(platform)
   return "ctrl+alt+p"
 end
 
---- The default sidebar-menu key: Cmd+Shift+P on macOS, Ctrl+Shift+P
---- elsewhere. `panel_menu_key = false` disables it; a string overrides it.
-function M.default_panel_menu_key(platform)
-  if platform == "macos" then return "cmd+shift+p" end
-  return "ctrl+shift+p"
-end
+-- The sidebar quick menu (`explorer_panel_menu`) has no platform default:
+-- Cmd+Shift+P / Ctrl+Shift+P is Rex's command palette, and a plugin must not
+-- claim a system shortcut. `setup({ panel_menu_key = "<key>" })` opts in.
 
 -- The CLI's options for every run: the configured binary, when one is set.
 local function run_opts(opts)
@@ -1645,14 +1642,14 @@ function M.setup(opts)
     local ok, err = pcall(rex.bind, panel_key, "explorer_panel")
     if not ok then M.panel_bind_error = tostring(err) end
   end
-  -- Sidebar quick menu: Cmd+Shift+P on macOS, Ctrl+Shift+P elsewhere.
-  -- `panel_menu_key = false` (or "") opts out, a string overrides it.
+  -- Sidebar quick menu: no default key. Its former Cmd+Shift+P /
+  -- Ctrl+Shift+P chord is Rex's command palette, and a plugin must not claim
+  -- a system shortcut. A non-empty `panel_menu_key` opts in; nil, false, or
+  -- "" binds nothing (the action stays reachable from the palette and
+  -- `rex do`).
   M.panel_menu_bind_error = nil
   local menu_key = opts.panel_menu_key
-  if menu_key == nil then
-    menu_key = M.default_panel_menu_key(host_os())
-  end
-  if menu_key ~= false and menu_key ~= "" and type(rex.bind) == "function" then
+  if type(menu_key) == "string" and menu_key ~= "" and type(rex.bind) == "function" then
     local ok, err = pcall(rex.bind, menu_key, "explorer_panel_menu")
     if not ok then M.panel_menu_bind_error = tostring(err) end
   end
