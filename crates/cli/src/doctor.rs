@@ -682,14 +682,48 @@ fn check_configured_binary(init_path: &str) -> Check {
             "no command recorded: the adapter resolves `rex-explorer` from PATH",
         );
     };
-    if command_resolves(&command) {
-        return Check::ok("command", command);
+    if !command_resolves(&command) {
+        return Check::fail(
+            "command",
+            format!("setup({{ command = ... }}) names {command}, which resolves to nothing"),
+            "run `rex-explorer setup` from the binary Rex should run (it rewrites its own block), or fix the line by hand",
+        );
     }
-    Check::fail(
-        "command",
-        format!("setup({{ command = ... }}) names {command}, which resolves to nothing"),
-        "run `rex-explorer setup` from the binary Rex should run (it rewrites its own block), or fix the line by hand",
-    )
+    // Alive is not current: an upgrade keeps old version directories for
+    // rollback, so a config naming one stays resolvable while every panel
+    // Rex spawns runs the old release. Say the difference, do not fail it —
+    // a deliberate rollback is a legitimate way to be behind.
+    if let (Some(recorded), Some(running)) = (version_dir_of(&command), running_version_dir())
+        && recorded != running
+    {
+        return Check::warn(
+            "command",
+            format!("{command} (wires panels to {recorded}; this binary is {running})"),
+            "run `rex-explorer upgrade` to rewire, or edit the line by hand",
+        );
+    }
+    Check::ok("command", command)
+}
+
+/// The `vX.Y.Z` install directory a path lives in, when it is an
+/// install.sh layout (`<root>/v0.2.9/bin/rex-explorer`). Pure for tests.
+fn version_dir_of(path: &str) -> Option<String> {
+    let path = Path::new(path);
+    let version_dir = path.parent()?.parent()?;
+    let name = version_dir.file_name()?.to_str()?;
+    let is_version = name.starts_with('v')
+        && name[1..].chars().next().is_some_and(char::is_numeric)
+        && version_dir.join("lua").is_dir();
+    is_version.then(|| name.to_string())
+}
+
+/// The version directory the running binary was launched from, resolved
+/// through the symlink a PATH launch uses so an installed `rex-explorer
+/// doctor` reports the release it fronts.
+fn running_version_dir() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    let exe = std::fs::canonicalize(&exe).ok()?;
+    version_dir_of(&exe.to_string_lossy())
 }
 
 /// Whether a recorded command can run. A path has to exist; a bare name is
@@ -966,6 +1000,36 @@ mod tests {
         assert!(command_resolves_in("rex-explorer", path_var.clone()));
         assert!(!command_resolves_in("no-such-binary", path_var));
         assert!(!command_resolves_in("rex-explorer", None));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn version_dirs_are_recognized_only_for_install_layouts() {
+        let dir = std::env::temp_dir().join(format!(
+            "rex-doctor-version-test-{}",
+            std::process::id() as u128 * 1_000_000 + 29
+        ));
+        std::fs::create_dir_all(dir.join("v0.2.9/lua")).unwrap();
+        std::fs::create_dir_all(dir.join("v0.2.9/bin")).unwrap();
+        std::fs::write(dir.join("v0.2.9/bin/rex-explorer"), b"#!/bin/sh\n").unwrap();
+
+        let command = dir.join("v0.2.9/bin/rex-explorer");
+        assert_eq!(
+            version_dir_of(&command.to_string_lossy()),
+            Some("v0.2.9".to_string()),
+            "the install.sh layout is the one that can fall behind an upgrade"
+        );
+        // No sibling lua directory: not a version directory we placed.
+        std::fs::remove_dir_all(dir.join("v0.2.9/lua")).unwrap();
+        assert_eq!(version_dir_of(&command.to_string_lossy()), None);
+        // Not an install.sh path at all.
+        assert_eq!(version_dir_of("/usr/local/bin/rex-explorer"), None);
+        // A `v` name without a version behind it.
+        assert_eq!(
+            version_dir_of("/root/vnot-a-version/bin/rex-explorer"),
+            None
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

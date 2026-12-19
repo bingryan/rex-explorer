@@ -564,13 +564,17 @@ error. `rex-explorer doctor` checks the facts that explain that state:
 | `actions` | `rex config check --json` — asks Rex which actions it actually defined, rather than text-matching `init.lua` (the module may be reached through `pcall`, a helper, or any other loading style). Lists the missing ones. |
 | `panels` | `ps` — the running `rex-explorer panel` processes, matched on argv (the binary must be `rex-explorer` and `panel` the word after it, so a shell that merely mentions them is not counted). Fails when `panel_tabs` is on and *no* panel carries `--ensure-tabs`; warns when panels carry it but the config does not. |
 | `binary` | the running binary exists. |
+| `command` | the `command = …` the config records resolves — and, when it names a version directory (`…/rex-explorer/vX.Y.Z/bin/rex-explorer`), that the directory is the one the running binary fronts. Alive but behind is a warning, not a failure: an upgrade keeps old version directories for rollback, and a config naming one keeps spawning the old release until it is rewired. |
 | `stale-panels` | asks Rex (`block ls`, `terminal.process`) about every block labelled exactly `rex-explorer panel`. A live child whose executable path no longer resolves, or a dead child (non-null `last_exit`) with no resolving resume record, is stale. Rex does not expose a dead pane's recorded spawn command (`block inspect` and `session.view` carry metadata only), so a dead pane without an OSC 7577 resume record is reported with the path `unknown (pane has no live child)`. |
 | `lock` | the tab backfill's lock directory is private and usable. |
 
 Exits `1` on a failure, `0` otherwise (`--json` for a script). A panel runs
 the command it was created with, so after adding `panel_tabs = true` the
 existing panels must be closed and opened again — `doctor` says exactly that,
-naming their pids.
+naming their pids. The same applies after an upgrade: `rex-explorer upgrade`
+rewires a config that names the old version directory directly (backing
+`init.lua` up first), and `rex config reload` plus a panel toggle moves the
+running panels onto the new binary.
 
 `rex-explorer doctor --fix` closes every stale `rex-explorer panel` block and
 reports the after-state; it does not recreate panels (the next `explorer_panel`

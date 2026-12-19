@@ -21,8 +21,9 @@ use std::path::{Path, PathBuf};
 const MARKER: &str = "-- rex-explorer (added by `rex-explorer setup`)";
 
 /// The init.lua Rex read, per `rex config check --json`, or the fallback
-/// path when Rex cannot be asked.
-fn init_lua_path() -> Result<PathBuf> {
+/// path when Rex cannot be asked. `upgrade`'s adapter rewire resolves the
+/// same file so the two commands can never disagree about the target.
+pub(crate) fn init_lua_path() -> Result<PathBuf> {
     if let Ok((path, _)) = crate::doctor::rex_config()
         && !path.is_empty()
     {
@@ -176,8 +177,8 @@ require("rex-explorer").setup({{
 
 /// Copy a file to `<name>.bak.<timestamp>` beside it and return the backup
 /// path. Split out so `apply_block` and the removal path back up the same
-/// way.
-fn backup_file(path: &Path) -> Result<PathBuf> {
+/// way; `upgrade`'s adapter rewire backs up through it too.
+pub(crate) fn backup_file(path: &Path) -> Result<PathBuf> {
     let stamp = chrono::Local::now().format("%Y%m%d%H%M%S");
     let target = path.with_file_name(format!(
         "{}.bak.{}",
