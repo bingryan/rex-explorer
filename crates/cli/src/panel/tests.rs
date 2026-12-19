@@ -666,7 +666,7 @@ fn agents_live_session_subrow_indents_under_child_and_survives_fold() {
         .iter()
         .position(|line| line.contains("Child"))
         .unwrap();
-    assert_eq!(lines[parent + 1], "      glm-5.3 · $2.31");
+    assert_eq!(lines[parent + 1], "  │   glm-5.3 · $2.31");
     assert_eq!(lines[child + 1], "        $0.40");
 
     let folded: HashSet<String> = HashSet::from(["agent:block:parent".to_string()]);
@@ -681,6 +681,53 @@ fn agents_live_session_subrow_indents_under_child_and_survives_fold() {
         !frame.text.contains("Child"),
         "folded child hidden: {:?}",
         frame.text
+    );
+}
+
+#[test]
+fn agents_live_session_subrow_keeps_the_tree_connected() {
+    // A parent with a detail sub-row and a child below it: without a
+    // guide bar on the sub-row the child's elbow floats detached.
+    let model = live_model(vec![
+        live_block(
+            "block:parent",
+            "Parent",
+            WindowLogo::ClaudeCode,
+            "claude",
+            Some("/work/a"),
+            None,
+        ),
+        live_block(
+            "block:child",
+            "Child",
+            WindowLogo::Goose,
+            "goose",
+            None,
+            Some("block:parent"),
+        ),
+    ]);
+    let feed = crate::history::HistoryFeed {
+        rows: vec![history_row(
+            "claude",
+            Some("/work/a"),
+            "a",
+            200,
+            Some("glm-5.3"),
+            None,
+        )],
+        today: Default::default(),
+    };
+    let frame = render_live(&model, &feed, 56, false, &HashSet::new());
+    let lines: Vec<&str> = frame.text.lines().collect();
+    let parent = lines
+        .iter()
+        .position(|line| line.contains("Parent"))
+        .unwrap();
+    assert_eq!(lines[parent + 1], "  │   glm-5.3");
+    assert!(
+        lines[parent + 2].starts_with("  ╰─  ") && lines[parent + 2].contains("Child"),
+        "the child's elbow follows the sub-row's guide bar: {:?}",
+        lines[parent + 2]
     );
 }
 
