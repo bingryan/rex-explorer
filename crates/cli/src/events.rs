@@ -71,7 +71,7 @@ impl RexEvents {
                     continue;
                 }
                 last_wake = Some(now);
-                if sink.send(PanelInput::Wake).is_err() {
+                if sink.send(PanelInput::EventWake).is_err() {
                     break;
                 }
             }

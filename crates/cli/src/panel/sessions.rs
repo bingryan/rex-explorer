@@ -463,11 +463,13 @@ impl SessionRefresh {
 
     /// One frame's session list. The leader polls Rex and writes the shared
     /// snapshot; a follower reads it, falling back to one direct query only
-    /// when no readable snapshot exists.
+    /// when no readable snapshot exists. An event-woken follower (`fresh`)
+    /// polls live once without writing the snapshot.
     pub(crate) fn sessions(
         &mut self,
         session_id: Option<&str>,
         data_dir: &std::path::Path,
+        fresh: bool,
     ) -> Option<Vec<PanelSession>> {
         let Some(sid) = session_id else {
             return list_sessions(None);
@@ -489,6 +491,11 @@ impl SessionRefresh {
             }
             let _ = write_session_snapshot_with_lineage(data_dir, sid, live.clone(), lineage);
             live
+        } else if fresh {
+            let before = cache_generation(data_dir, sid);
+            let rows = list_sessions(Some(sid));
+            self.last_generation = before;
+            rows
         } else {
             let before = cache_generation(data_dir, sid);
             let rows = match read_session_snapshot(data_dir, sid) {

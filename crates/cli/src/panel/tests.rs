@@ -1800,7 +1800,7 @@ fn leader_wake_polls_and_writes_snapshot_before_returning() {
     )
     .unwrap();
     let mut refresh = SessionRefresh::new();
-    let first = refresh.sessions(Some(&sid), dir.path()).unwrap();
+    let first = refresh.sessions(Some(&sid), dir.path(), false).unwrap();
     assert!(refresh.is_leader());
     assert_eq!(first[0].label, "Alpha");
     assert_eq!(cache_generation(dir.path(), &sid), Some(1));
@@ -1810,7 +1810,7 @@ fn leader_wake_polls_and_writes_snapshot_before_returning() {
         r#"{"sessions":[{"session_id":"session:a","label":"Alpha"},{"session_id":"session:b","label":"Beta"}]}"#,
     )
     .unwrap();
-    let second = refresh.sessions(Some(&sid), dir.path()).unwrap();
+    let second = refresh.sessions(Some(&sid), dir.path(), false).unwrap();
     assert_eq!(second.len(), 2);
     assert_eq!(second[1].label, "Beta");
     assert_eq!(cache_generation(dir.path(), &sid), Some(2));
@@ -1835,15 +1835,39 @@ fn follower_reads_new_generation_after_leader_write() {
     assert_eq!(cache_generation(dir.path(), &sid), Some(1));
 
     let mut refresh = SessionRefresh::new();
-    let first = refresh.sessions(Some(&sid), dir.path()).unwrap();
+    let first = refresh.sessions(Some(&sid), dir.path(), false).unwrap();
     assert!(!refresh.is_leader());
     assert_eq!(first[0].label, "A");
 
     write_session_snapshot(dir.path(), &sid, Some(vec![session_row("session:b", "B")])).unwrap();
     assert_eq!(cache_generation(dir.path(), &sid), Some(2));
     assert!(refresh.poll(Some(&sid), dir.path()));
-    let second = refresh.sessions(Some(&sid), dir.path()).unwrap();
+    let second = refresh.sessions(Some(&sid), dir.path(), false).unwrap();
     assert_eq!(second[0].label, "B");
+}
+
+#[test]
+fn event_woken_follower_polls_live_without_writing_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let (script, ls) = fake_rex(dir.path());
+    let _guard = RexBinGuard::set(&script);
+    let sid = format!("session:event-follower-test-{}", std::process::id());
+    let lock_path = session_leader_lock_path(&sid).unwrap();
+    let _leader = crate::lock::acquire(&lock_path, std::time::Duration::ZERO).unwrap();
+    write_session_snapshot(dir.path(), &sid, Some(vec![session_row("session:a", "A")])).unwrap();
+    std::fs::write(
+        &ls,
+        r#"{"sessions":[{"session_id":"session:b","label":"B"}]}"#,
+    )
+    .unwrap();
+
+    let mut refresh = SessionRefresh::new();
+    let live = refresh.sessions(Some(&sid), dir.path(), true).unwrap();
+    assert_eq!(live[0].label, "B");
+    let snapshot = read_session_snapshot(dir.path(), &sid).unwrap().unwrap();
+    assert_eq!(snapshot[0].label, "A");
+    let cached = refresh.sessions(Some(&sid), dir.path(), false).unwrap();
+    assert_eq!(cached[0].label, "A");
 }
 
 #[test]

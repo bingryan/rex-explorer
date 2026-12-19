@@ -216,6 +216,7 @@ pub(crate) fn run_panel_with_client(
             // One leader per Rex session polls the live session list; the
             // other panels read its snapshot (written after every poll).
             let mut session_refresh = SessionRefresh::new();
+            let mut force_live = false;
             // Keyboard selection (a target from the last frame) and the last
             // pointer position, used for the hand pointer and arrow keys.
             let mut selected: Option<PanelTarget> = None;
@@ -298,7 +299,7 @@ pub(crate) fn run_panel_with_client(
                 let rule_width = panel_rule_width().unwrap_or(DIVIDER_WIDTH);
                 let project_ref = effective(&explicit_ref);
                 let sessions = if io::stdout().is_terminal() {
-                    session_refresh.sessions(session_id, data_dir)
+                    session_refresh.sessions(session_id, data_dir, std::mem::take(&mut force_live))
                 } else {
                     list_sessions(session_id)
                 };
@@ -547,6 +548,10 @@ pub(crate) fn run_panel_with_client(
                         }
                         crate::mouse::PanelInput::Wake => {
                             actions.push(crate::mouse::PanelInput::Wake);
+                            needs_redraw = true;
+                        }
+                        crate::mouse::PanelInput::EventWake => {
+                            force_live = true;
                             needs_redraw = true;
                         }
                         other => {
