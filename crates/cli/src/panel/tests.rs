@@ -2320,6 +2320,13 @@ fn transient_action_notice_replaces_the_footer_line() {
     assert!(!plain_last.contains("switch window"), "{plain_last:?}");
 }
 
+/// Serializes every test that mutates (or spawns processes sensitive to)
+/// `REX_EXPLORER_REX_BIN`, so the suite is safe under parallel test
+/// threads. rex_bridge and SessionRefresh resolve the binary from the
+/// environment at call time, so a concurrent reader would otherwise race
+/// the guard's set/restore window.
+static REX_BIN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 struct RexBinGuard {
     previous: Option<std::ffi::OsString>,
 }
@@ -2327,7 +2334,7 @@ struct RexBinGuard {
 impl RexBinGuard {
     fn set(path: &std::path::Path) -> Self {
         let previous = std::env::var_os("REX_EXPLORER_REX_BIN");
-        // The workspace test suite runs with --test-threads=1.
+        // Callers hold REX_BIN_LOCK; tests run in parallel.
         unsafe { std::env::set_var("REX_EXPLORER_REX_BIN", path) };
         Self { previous }
     }
@@ -2368,6 +2375,7 @@ fn session_row(id: &str, label: &str) -> PanelSession {
 
 #[test]
 fn leader_wake_polls_and_writes_snapshot_before_returning() {
+    let _lock = REX_BIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let (script, ls) = fake_rex(dir.path());
     let _guard = RexBinGuard::set(&script);

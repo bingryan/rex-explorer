@@ -20,7 +20,7 @@ lint:
 	cargo clippy --workspace --all-targets --locked -- -D warnings
 
 test:
-	cargo test --workspace --locked -- --test-threads=1
+	cargo test --workspace --locked
 	luajit lua/tests/test_rex_explorer.lua
 
 check: fmt lint test
