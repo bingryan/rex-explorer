@@ -695,7 +695,7 @@ impl GitWorkspaceState {
     ) {
         let oid = detail.commit.id.clone();
         self.commit_cache
-            .insert((self.repo.root.clone(), oid), detail.clone());
+            .insert((self.repo.root.clone(), oid.clone()), detail.clone());
         let previous = match &self.view {
             ViewState::Commit { selected_file, .. } => selected_file.clone(),
             _ => None,
@@ -703,7 +703,11 @@ impl GitWorkspaceState {
         let selected = previous
             .filter(|path| detail.files.iter().any(|change| &change.path == path))
             .or_else(|| detail.files.first().map(|change| change.path.clone()));
-        if let ViewState::Commit { selected_file, .. } = &mut self.view {
+        if let ViewState::Commit {
+            id, selected_file, ..
+        } = &mut self.view
+        {
+            *id = oid;
             *selected_file = selected;
         }
         self.commit.detail = Some(detail);
@@ -1416,6 +1420,45 @@ mod tests {
         let (pair, _, _) = state.commit_diff_pair().unwrap();
         assert_eq!(pair.old, DiffSide::Empty);
         assert_eq!(pair.new, DiffSide::Rev(oid('c')));
+    }
+
+    #[test]
+    fn commit_detail_rewrites_view_id_to_the_peeled_commit() {
+        let oid = |c: char| Oid::new(&c.to_string().repeat(40)).unwrap();
+        let tag_id = oid('d');
+        let commit_id = oid('c');
+        let mut state = GitWorkspaceState::new(repo("r", "main"));
+        state.view = ViewState::Commit {
+            id: tag_id.clone(),
+            selected_file: None,
+            scroll: 0,
+        };
+        let mut commit = graph_commit('c', &[], "Peeled commit");
+        commit.id = commit_id.clone();
+        state.apply_commit_detail(
+            CommitDetail {
+                commit,
+                files: vec![],
+            },
+            vec![],
+            3,
+        );
+        assert!(
+            matches!(&state.view, ViewState::Commit { id, .. } if id == &commit_id),
+            "view id must key on the commit the detail resolved to: {:?}",
+            state.view
+        );
+        assert!(
+            state
+                .commit_cache
+                .contains_key(&(state.repo.root.clone(), commit_id.clone()))
+        );
+        assert!(
+            !state
+                .commit_cache
+                .contains_key(&(state.repo.root.clone(), tag_id))
+        );
+        assert_eq!(state.commit.detail.as_ref().unwrap().commit.id, commit_id);
     }
 
     #[test]

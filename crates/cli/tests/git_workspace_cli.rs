@@ -1,4 +1,10 @@
-use std::process::Command;
+use std::io::Read;
+use std::os::fd::AsRawFd;
+use std::os::fd::FromRawFd;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 fn bin() -> Command {
     Command::new(env!("CARGO_BIN_EXE_rex-explorer"))
@@ -36,6 +42,180 @@ fn git_workspace_is_hidden_from_help() {
             .any(|line| line.trim_start().starts_with("git-workspace ")),
         "internal pane command should stay hidden: {stdout}"
     );
+}
+
+fn git(repo: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(repo)
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "init.defaultBranch=main",
+            "-c",
+            "advice.nestedTag=false",
+        ])
+        .args(args)
+        .output()
+        .expect("git runs");
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn resolve_git() -> String {
+    let out = Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .expect("sh runs");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn commit_view_fetches(
+    repo: &Path,
+    sha: &str,
+    git_log: &Path,
+    wrapper: &Path,
+    home: &Path,
+) -> (String, usize) {
+    let mut master_fd = 0;
+    let mut slave_fd = 0;
+    let mut winsize = libc::winsize {
+        ws_row: 24,
+        ws_col: 100,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let rc = unsafe {
+        libc::openpty(
+            &mut master_fd,
+            &mut slave_fd,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut winsize,
+        )
+    };
+    assert_eq!(rc, 0, "openpty failed");
+    let mut master = unsafe { std::fs::File::from_raw_fd(master_fd) };
+    let slave = unsafe { std::fs::File::from_raw_fd(slave_fd) };
+    let stdin = slave.try_clone().expect("dup stdin");
+    let stdout = slave.try_clone().expect("dup stdout");
+    let stderr = slave.try_clone().expect("dup stderr");
+    drop(slave);
+    let mut child = bin()
+        .args([
+            "git-workspace",
+            "--session",
+            "session:test",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--view",
+            "commit",
+            "--sha",
+            sha,
+        ])
+        .env("REX_EXPLORER_GIT_BIN", wrapper)
+        .env("HOME", home)
+        .env_remove("REX_BLOCK")
+        .stdin(Stdio::from(stdin))
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::from(stderr))
+        .spawn()
+        .expect("git-workspace spawns");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut collected = Vec::new();
+    let mut saw_subject: Option<Instant> = None;
+    let mut buf = [0u8; 4096];
+    while Instant::now() < deadline {
+        let mut pfd = libc::pollfd {
+            fd: master.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut pfd, 1, 50) };
+        if ready > 0 {
+            match master.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    collected.extend_from_slice(&buf[..n]);
+                    if saw_subject.is_none()
+                        && String::from_utf8_lossy(&collected).contains("root commit")
+                    {
+                        saw_subject = Some(Instant::now());
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        if let Some(at) = saw_subject
+            && at.elapsed() >= Duration::from_millis(800)
+        {
+            break;
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let text = String::from_utf8_lossy(&collected).into_owned();
+    let log = std::fs::read_to_string(git_log).unwrap_or_default();
+    let fetches = log
+        .lines()
+        .filter(|line| line.contains("^{commit}"))
+        .count();
+    (text, fetches)
+}
+
+#[test]
+fn commit_view_peels_annotated_and_nested_tags_with_one_fetch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let home = tmp.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    git(&repo, &["init", "-q"]);
+    std::fs::write(repo.join("a.txt"), "hello\n").unwrap();
+    git(&repo, &["add", "a.txt"]);
+    git(&repo, &["commit", "-q", "-m", "root commit"]);
+    git(&repo, &["tag", "-a", "v1", "-m", "release"]);
+    git(&repo, &["tag", "-a", "v2", "-m", "nested", "v1"]);
+    let tag = git(&repo, &["rev-parse", "v1"]).trim().to_string();
+    let nested = git(&repo, &["rev-parse", "v2"]).trim().to_string();
+
+    let real_git = resolve_git();
+    assert!(!real_git.is_empty(), "git must be on PATH");
+
+    for (label, sha) in [("annotated tag", tag), ("tag of tag", nested)] {
+        let log = tmp.path().join(format!("{}.log", label.replace(' ', "_")));
+        std::fs::write(&log, "").unwrap();
+        let wrapper_with_log = tmp
+            .path()
+            .join(format!("git-wrapper-{}", label.replace(' ', "_")));
+        std::fs::write(
+            &wrapper_with_log,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\nexec '{real_git}' \"$@\"\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper_with_log, std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let (text, fetches) = commit_view_fetches(&repo, &sha, &log, &wrapper_with_log, &home);
+        assert!(
+            text.contains("root commit"),
+            "{label}: commit view must show the peeled commit: {text:?}"
+        );
+        assert_eq!(
+            fetches,
+            1,
+            "{label}: detail must be fetched once and the view stay stable; log: {:?}",
+            std::fs::read_to_string(&log).unwrap_or_default()
+        );
+    }
 }
 
 #[test]

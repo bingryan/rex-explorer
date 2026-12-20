@@ -84,6 +84,26 @@ fn refs_lists_branches_tags_and_peels_annotated_tag() {
 }
 
 #[test]
+fn refs_peels_tag_of_tag_to_its_commit() {
+    if !require_git() {
+        return;
+    }
+    let demo = demo_repo();
+    // v0.3.0 is an annotated tag on commit J; v0.4.0 tags the tag itself.
+    git_ok(
+        &demo.root,
+        &["tag", "-a", "v0.4.0", "-m", "Nested", "v0.3.0"],
+    );
+    let ctx = discover(&demo.root).unwrap();
+    let refs = refs(&ctx).expect("refs");
+    assert_eq!(
+        find_ref(&refs, "v0.4.0", RefKind::Tag).target.as_str(),
+        demo.oid("J"),
+        "a tag of a tag must resolve to the commit, not the inner tag object"
+    );
+}
+
+#[test]
 fn refs_lists_remote_branches_and_skips_remote_head() {
     if !require_git() {
         return;

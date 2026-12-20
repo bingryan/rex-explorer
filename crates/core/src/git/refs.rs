@@ -47,6 +47,23 @@ fn head_oid(ctx: &RepositoryContext) -> Result<Option<Oid>, GitError> {
     }
 }
 
+fn peel_to_commit(ctx: &RepositoryContext, oid: &str) -> Option<String> {
+    let spec = format!("{oid}^{{commit}}");
+    let out = GitCommand::read(
+        &ctx.root,
+        ["rev-parse", "--verify", "--quiet", spec.as_str()],
+    )
+    .timeout(TIMEOUT_PROBE)
+    .run()
+    .ok()?;
+    if out.truncated {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
 /// All refs: HEAD (when it resolves), local branches, remote branches (HEAD
 /// symrefs skipped), and tags peeled to their target commit.
 pub fn refs(ctx: &RepositoryContext) -> Result<Vec<GitRef>, GitError> {
@@ -54,7 +71,7 @@ pub fn refs(ctx: &RepositoryContext) -> Result<Vec<GitRef>, GitError> {
         &ctx.root,
         [
             "for-each-ref",
-            "--format=%(refname)%1f%(objectname)%1f%(*objectname)",
+            "--format=%(refname)%1f%(objectname)%1f%(*objectname)%1f%(*objecttype)",
             "refs/heads",
             "refs/remotes",
             "refs/tags",
@@ -83,18 +100,23 @@ pub fn refs(ctx: &RepositoryContext) -> Result<Vec<GitRef>, GitError> {
         let refname = parts.next().unwrap_or("");
         let objectname = parts.next().unwrap_or("");
         let peeled = parts.next().unwrap_or("");
+        let peeled_type = parts.next().unwrap_or("");
         let (name, kind, target) = if let Some(name) = refname.strip_prefix("refs/heads/") {
-            (name, RefKind::LocalBranch, objectname)
+            (name, RefKind::LocalBranch, objectname.to_string())
         } else if let Some(name) = refname.strip_prefix("refs/remotes/") {
             if name.ends_with("/HEAD") {
                 continue;
             }
-            (name, RefKind::RemoteBranch, objectname)
+            (name, RefKind::RemoteBranch, objectname.to_string())
         } else if let Some(name) = refname.strip_prefix("refs/tags/") {
             let target = if peeled.is_empty() {
-                objectname
+                objectname.to_string()
+            } else if peeled_type == "tag" {
+                // A tag of a tag: `%(*objectname)` can stop at the inner
+                // tag object; peel it the rest of the way to the commit.
+                peel_to_commit(ctx, peeled).unwrap_or_else(|| peeled.to_string())
             } else {
-                peeled
+                peeled.to_string()
             };
             (name, RefKind::Tag, target)
         } else {
@@ -103,7 +125,7 @@ pub fn refs(ctx: &RepositoryContext) -> Result<Vec<GitRef>, GitError> {
         refs.push(GitRef {
             name: name.to_string(),
             kind,
-            target: Oid::new(target)?,
+            target: Oid::new(&target)?,
         });
     }
     Ok(refs)
