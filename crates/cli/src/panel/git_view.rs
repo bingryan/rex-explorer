@@ -77,6 +77,8 @@ pub struct GitChangesSummary {
     pub files: Vec<GitChangeRow>,
     /// Selected file from the workspace state file in this window.
     pub selected_file: Option<String>,
+    /// Selected side from the workspace state file (matches `GitChangeSide`).
+    pub selected_side: Option<GitChangeSide>,
 }
 
 impl GitChangesSummary {
@@ -157,6 +159,55 @@ pub struct GitHeaderInfo {
     pub tags: Vec<GitTagRow>,
     /// Stash entries (display only in the MVP).
     pub stashes: Vec<GitStashRow>,
+    /// Commit selected in the workspace's Graph or Commit Detail view.
+    pub selected_sha: Option<String>,
+}
+
+/// Parse the workspace state file's `selected_side` wire name.
+fn parse_change_side(value: &str) -> Option<GitChangeSide> {
+    match value {
+        "staged" => Some(GitChangeSide::Staged),
+        "unstaged" => Some(GitChangeSide::Unstaged),
+        "untracked" => Some(GitChangeSide::Untracked),
+        "conflicted" => Some(GitChangeSide::Conflicted),
+        _ => None,
+    }
+}
+
+/// Apply the sidebar highlight fields from a workspace state file. Only a
+/// state for this repository counts; a Commit Detail `selected_file` must
+/// not highlight a working-tree row, and a Graph/Commit `selected_sha`
+/// highlights the matching COMMITS row.
+pub(crate) fn apply_workspace_state(info: &mut GitHeaderInfo, state: &serde_json::Value) {
+    info.changes.selected_file = None;
+    info.changes.selected_side = None;
+    info.selected_sha = None;
+    let repo_matches = state
+        .get("repo_root")
+        .and_then(|value| value.as_str())
+        .is_some_and(|root| Path::new(root) == info.root);
+    if !repo_matches {
+        return;
+    }
+    match state.get("view").and_then(|value| value.as_str()) {
+        Some("changes" | "file_diff") => {
+            info.changes.selected_file = state
+                .get("selected_file")
+                .and_then(|value| value.as_str())
+                .map(str::to_string);
+            info.changes.selected_side = state
+                .get("selected_side")
+                .and_then(|value| value.as_str())
+                .and_then(parse_change_side);
+        }
+        Some("graph" | "commit") => {
+            info.selected_sha = state
+                .get("selected_sha")
+                .and_then(|value| value.as_str())
+                .map(str::to_string);
+        }
+        _ => {}
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -196,6 +247,7 @@ fn status_summary(ctx: &RepositoryContext) -> (bool, GitChangesSummary) {
         conflicted: status.conflicted.len(),
         files: Vec::new(),
         selected_file: None,
+        selected_side: None,
     };
     const MAX_FILES: usize = 10;
     let kind_letter = |kind: ChangeKind| match kind {
@@ -294,6 +346,7 @@ fn header_info(
         branches: sections.branches,
         tags: sections.tags,
         stashes: sections.stashes,
+        selected_sha: None,
     }
 }
 
@@ -537,8 +590,10 @@ impl GitHeaderCache {
                 let (dirty, changes) = status_summary(ctx);
                 info.dirty = dirty;
                 let selected = info.changes.selected_file.take();
+                let selected_side = info.changes.selected_side;
                 info.changes = changes;
                 info.changes.selected_file = selected;
+                info.changes.selected_side = selected_side;
             }
             self.last_status = Some(now);
             return self.header.clone();

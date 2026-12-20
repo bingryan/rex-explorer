@@ -449,6 +449,121 @@ fn tab3_file_diff_navigation_waits_for_a_fresh_status() {
 }
 
 #[test]
+fn tab3_pane_keeps_the_owner_window_id_when_its_layer_is_missing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let home = tmp.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    git(&repo, &["init", "-q"]);
+    std::fs::write(repo.join("f1"), "one\n").unwrap();
+    git(&repo, &["add", "f1"]);
+    git(&repo, &["commit", "-q", "-m", "init"]);
+
+    let block = format!("block:tab3-owner-{}", std::process::id());
+    let view_path = tmp.path().join("view.json");
+    let view = serde_json::json!({
+        "active_window_id": "window:w1",
+        "windows": [{
+            "window_id": "window:w1",
+            "layers": [{
+                "layer_id": "layer:tiled",
+                "kind": "tiled",
+                "bounds": [0, 0, 1, 1],
+                "blocks": [{"block_id": "block:term", "label": "shell"}]
+            }]
+        }]
+    });
+    std::fs::write(&view_path, view.to_string()).unwrap();
+    let fake_rex = tmp.path().join("fake-rex");
+    std::fs::write(
+        &fake_rex,
+        format!(
+            "#!/bin/sh\ncase \" $* \" in\n  *\" session.view \"*) cat '{}' ;;\n  *\" block.method \"*) printf '{{\"columns\":100,\"rows\":30}}\\n' ;;\n  *\" events \"*) sleep 30 ;;\n  *) printf '{{}}\\n' ;;\nesac\n",
+            view_path.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_rex, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let dir = runtime_dir(tmp.path());
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let state_path = rex_explorer_cli::git_workspace::socket::state_path_in(&dir, &block);
+    let owner = serde_json::json!({"block_id": block, "window_id": "window:w1"});
+    std::fs::write(&state_path, owner.to_string()).unwrap();
+    std::fs::set_permissions(&state_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let mut master_fd = 0;
+    let mut slave_fd = 0;
+    let mut winsize = libc::winsize {
+        ws_row: 30,
+        ws_col: 100,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let rc = unsafe {
+        libc::openpty(
+            &mut master_fd,
+            &mut slave_fd,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut winsize,
+        )
+    };
+    assert_eq!(rc, 0, "openpty failed");
+    let mut master = unsafe { std::fs::File::from_raw_fd(master_fd) };
+    let slave = unsafe { std::fs::File::from_raw_fd(slave_fd) };
+    let stdin = slave.try_clone().unwrap();
+    let stdout = slave.try_clone().unwrap();
+    let stderr = slave.try_clone().unwrap();
+    drop(slave);
+    let mut child = bin()
+        .args([
+            "git-workspace",
+            "--session",
+            "session:test",
+            "--repo",
+            repo.to_str().unwrap(),
+        ])
+        .env("REX_BLOCK", &block)
+        .env("REX_EXPLORER_REX_BIN", &fake_rex)
+        .env("HOME", &home)
+        .env("TMPDIR", tmp.path())
+        .env_remove("XDG_RUNTIME_DIR")
+        .stdin(Stdio::from(stdin))
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::from(stderr))
+        .spawn()
+        .expect("git-workspace spawns");
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while master.read(&mut buf).is_ok_and(|n| n > 0) {}
+    });
+
+    let expected_root = repo.canonicalize().unwrap().display().to_string();
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            read_block_state(&dir, &block).is_some_and(|state| state["repo_root"] == expected_root)
+        }),
+        "pane did not publish its state: {:?}",
+        read_block_state(&dir, &block)
+    );
+    let state = read_block_state(&dir, &block).unwrap();
+    assert_eq!(
+        state["window_id"], "window:w1",
+        "first sync_state must keep the opener window_id: {state}"
+    );
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_file(&state_path);
+    if let Some(socket) = socket_in(&dir) {
+        let _ = std::fs::remove_file(socket);
+    }
+}
+
+#[test]
 fn git_workspace_accepts_a_hyphen_prefixed_file_argument() {
     let tmp = tempfile::tempdir().unwrap();
     let out = bin()

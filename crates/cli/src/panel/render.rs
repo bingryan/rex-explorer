@@ -707,9 +707,17 @@ pub(crate) fn render_panel_frame_with_logos_and_status(
             history,
         )
     };
-    // Tab3 scrolls its own sections without the Tab1 shortcut footer.
+    // Tab3 scrolls its own sections without the Tab1 shortcut footer, but a
+    // failed open/action notice still needs a visible line.
     let footer = if model.view == PanelView::Git {
-        None
+        match status {
+            Some(message) if !message.trim().is_empty() => Some(paint(
+                color,
+                "31",
+                &cut_to(&format!(" ! {message}"), rule_width),
+            )),
+            _ => None,
+        }
     } else {
         Some(match status {
             Some(message) if !message.trim().is_empty() => {
@@ -2043,6 +2051,7 @@ fn render_git_changes(
         return;
     }
     let selected = changes.selected_file.as_deref();
+    let selected_side = changes.selected_side;
     let groups = [
         (GitChangeSide::Staged, changes.staged, "Staged"),
         (GitChangeSide::Unstaged, changes.unstaged, "Unstaged"),
@@ -2052,7 +2061,7 @@ fn render_git_changes(
     const MAX_ROWS: usize = 10;
     let mut shown = 0usize;
     for (side, count, label) in groups {
-        if count == 0 {
+        if count == 0 || shown >= MAX_ROWS {
             continue;
         }
         lines.push(palette.dim(&cut_to(&format!("  {label}"), width)));
@@ -2076,7 +2085,8 @@ fn render_git_changes(
             let line = if prefix_len > width {
                 palette.meta(&cut_to(&format!("    {}  {display}", row.kind), width))
             } else {
-                let path = if selected == Some(row.path.as_str()) {
+                let path = if selected == Some(row.path.as_str()) && selected_side == Some(row.side)
+                {
                     palette.bold(&fitted)
                 } else {
                     fitted.clone()
@@ -2138,6 +2148,10 @@ fn render_git_commits(
         .unwrap_or(0)
         .max(3);
     for (index, row) in commits.iter().enumerate() {
+        let highlighted = info
+            .selected_sha
+            .as_deref()
+            .map_or(index == 0, |sha| row.oid == sha);
         let subject = sanitize_terminal_text(&row.subject);
         let graph_len = crate::render::visible_len(&row.graph);
         let prefix_len = 2 + graph_len + 1;
@@ -2156,7 +2170,7 @@ fn render_git_commits(
             let mut line = String::from("  ");
             line.push_str(&paint_compact_graph(palette, row));
             line.push(' ');
-            if index == 0 {
+            if highlighted {
                 line.push_str(&palette.bold(&fitted));
             } else {
                 line.push_str(&fitted);

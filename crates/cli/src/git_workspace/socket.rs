@@ -118,7 +118,12 @@ pub fn socket_path(block_id: &str) -> PathBuf {
 /// Per-block state file in the per-user runtime directory (one workspace
 /// layer per window, so identity is the block id, not the session).
 pub fn state_path(block_id: &str) -> PathBuf {
-    runtime_dir().join(format!("s-{:016x}.json", short_hash(block_id)))
+    state_path_in(&runtime_dir(), block_id)
+}
+
+/// State file path under an explicit runtime directory (tests and helpers).
+pub fn state_path_in(dir: &Path, block_id: &str) -> PathBuf {
+    dir.join(format!("s-{:016x}.json", short_hash(block_id)))
 }
 
 /// Check the connecting peer's uid against the current user.
@@ -482,15 +487,28 @@ fn serve_connection(
 }
 
 pub fn state_json(state: &GitWorkspaceState) -> Value {
-    let (view, selected_sha, selected_file) = match &state.view {
-        ViewState::Changes { selected, .. } => (
-            "changes",
-            None,
-            selected.as_ref().map(|(_, path)| path.display_lossy()),
-        ),
+    let (view, selected_sha, selected_file, selected_side) = match &state.view {
+        ViewState::Changes { selected, .. } => {
+            let selected_side = state
+                .selected_change()
+                .map(|row| row.side.as_str())
+                .or_else(|| {
+                    selected.as_ref().map(|(side, _)| match side {
+                        Side::Staged => "staged",
+                        Side::Unstaged => "unstaged",
+                    })
+                });
+            (
+                "changes",
+                None,
+                selected.as_ref().map(|(_, path)| path.display_lossy()),
+                selected_side,
+            )
+        }
         ViewState::Graph { selected, .. } => (
             "graph",
             selected.as_ref().map(|oid| oid.as_str().to_string()),
+            None,
             None,
         ),
         ViewState::Commit {
@@ -499,14 +517,21 @@ pub fn state_json(state: &GitWorkspaceState) -> Value {
             "commit",
             Some(id.as_str().to_string()),
             selected_file.as_ref().map(|path| path.display_lossy()),
+            None,
         ),
-        ViewState::FileDiff { path, .. } => ("file_diff", None, Some(path.display_lossy())),
+        ViewState::FileDiff { path, .. } => (
+            "file_diff",
+            None,
+            Some(path.display_lossy()),
+            state.file_diff_target().map(|(side, _)| side.as_str()),
+        ),
     };
     json!({
         "repo_root": state.repo.root.display().to_string(),
         "view": view,
         "selected_sha": selected_sha,
         "selected_file": selected_file,
+        "selected_side": selected_side,
         "generation": state.generation,
         "window_id": state.window_id,
         "block_id": state.block_id,
@@ -566,17 +591,36 @@ pub fn write_owner_state(
 ) -> std::io::Result<PathBuf> {
     ensure_runtime_dir()?;
     let path = state_path(block_id);
+    write_owner_state_at(&path, block_id, window_id, repo_root)?;
+    Ok(path)
+}
+
+/// Write the owner stub unless the pane already wrote a state for this block.
+/// A fast-starting pane may have published a newer generation/view first;
+/// overwriting it would lose its window id and selected target.
+fn write_owner_state_at(
+    path: &Path,
+    block_id: &str,
+    window_id: &str,
+    repo_root: &Path,
+) -> std::io::Result<()> {
+    if let Ok(raw) = std::fs::read_to_string(path)
+        && let Ok(existing) = serde_json::from_str::<Value>(&raw)
+        && existing.get("block_id").and_then(|v| v.as_str()) == Some(block_id)
+    {
+        return Ok(());
+    }
     let payload = json!({
         "repo_root": repo_root.display().to_string(),
         "view": "changes",
         "selected_sha": null,
         "selected_file": null,
+        "selected_side": null,
         "generation": 0,
         "window_id": window_id,
         "block_id": block_id,
     });
-    write_private_json(&path, &payload.to_string())?;
-    Ok(path)
+    write_private_json(path, &payload.to_string())
 }
 
 /// Read the state file of one workspace block.
@@ -903,6 +947,7 @@ mod tests {
         assert_eq!(value["view"], "changes");
         assert!(value["selected_sha"].is_null());
         assert_eq!(value["selected_file"], "src/a.rs");
+        assert_eq!(value["selected_side"], "unstaged");
         assert_eq!(value["generation"], 0);
         assert!(value["window_id"].is_null());
         assert!(value["block_id"].is_null());
@@ -940,6 +985,54 @@ mod tests {
         );
         assert_eq!(value["selected_file"], "a.txt");
         assert_eq!(value["generation"], 4);
+    }
+
+    #[test]
+    fn state_json_reports_the_resolved_changes_side() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        let mut state = repo_state(&root);
+        state.view = ViewState::Changes {
+            filter: ChangesFilter::All,
+            selected: Some((Side::Unstaged, RepoPath::new("conflict.txt").unwrap())),
+            scroll: 0,
+        };
+        state.changes.status = Some(rex_explorer_core::git::status::GitStatus {
+            staged: vec![],
+            unstaged: vec![],
+            untracked: vec![],
+            conflicted: vec![RepoPath::new("conflict.txt").unwrap()],
+        });
+        assert_eq!(state_json(&state)["selected_side"], "conflicted");
+    }
+
+    #[test]
+    fn owner_state_does_not_overwrite_a_newer_pane_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("s-owner.json");
+        let root = tmp.path().join("repo");
+        write_owner_state_at(&path, "block:git", "window:w1", &root).unwrap();
+        let value: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value["window_id"], "window:w1");
+        assert_eq!(value["block_id"], "block:git");
+        assert_eq!(value["generation"], 0);
+
+        // The pane publishes a newer generation/view; the owner keeps it.
+        let mut pane = repo_state(&root);
+        pane.window_id = Some("window:w1".into());
+        pane.block_id = Some("block:git".into());
+        pane.generation = 7;
+        pane.view = ViewState::Graph {
+            selected: Some(Oid::new(&"a".repeat(40)).unwrap()),
+            top: 0,
+        };
+        write_state_at(&path, &pane).unwrap();
+        write_owner_state_at(&path, "block:git", "window:w1", &root).unwrap();
+        let value: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value["view"], "graph");
+        assert_eq!(value["generation"], 7);
+        assert_eq!(value["selected_sha"], "a".repeat(40));
+        assert_eq!(value["window_id"], "window:w1");
     }
 
     #[test]

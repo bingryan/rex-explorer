@@ -2735,6 +2735,7 @@ fn panel_git_repo(name: &str, head: &str, upstream: Option<(u32, u32)>, dirty: b
         branches: Vec::new(),
         tags: Vec::new(),
         stashes: Vec::new(),
+        selected_sha: None,
     })
 }
 
@@ -3110,6 +3111,7 @@ fn tab3_repo_with_everything() -> GitHeader {
                 },
             ],
             selected_file: None,
+            selected_side: None,
         };
         info.commits = vec![
             GitCommitRow {
@@ -3314,6 +3316,7 @@ fn tab3_layout_caps_ten_file_rows_and_links_more_to_changes() {
                 })
                 .collect(),
             selected_file: None,
+            selected_side: None,
         };
     }
     let model = panel_git_model(header);
@@ -3419,6 +3422,7 @@ fn tab3_changes_section_counts_cap_clicks_fold_and_highlight() {
             conflicted: 0,
             files,
             selected_file: Some("f1.txt".into()),
+            selected_side: Some(GitChangeSide::Untracked),
         };
     }
     let model = panel_git_model(header);
@@ -3555,6 +3559,7 @@ fn tab3_renders_truecolor_and_ansi16_git_roles() {
                 binary: false,
             }],
             selected_file: None,
+            selected_side: None,
         };
     }
     let model = panel_git_model(header);
@@ -3857,4 +3862,226 @@ fn git_header_click_job_runs_through_the_action_worker() {
         "graph call: {:?}",
         fake.calls()
     );
+}
+
+#[test]
+fn tab3_shows_action_status_line() {
+    let model = panel_git_model(tab3_repo_with_everything());
+    let frame = render_panel_frame_with_logos_and_status(
+        &model,
+        false,
+        60,
+        Some(24),
+        &HashSet::new(),
+        &HashMap::new(),
+        0,
+        false,
+        &crate::history::HistoryFeed::default(),
+        Some("open git: boom"),
+        crate::git_palette::Palette::new(crate::git_palette::ColorDepth::None),
+    );
+    let last = frame.text.lines().last().unwrap_or_default();
+    assert!(last.contains("open git: boom"), "{last:?}");
+}
+
+#[test]
+fn tab3_changes_highlight_matches_path_and_side() {
+    let mut header = panel_git_repo("repo", "main", None, true);
+    if let GitHeader::Repository(info) = &mut header {
+        info.changes = GitChangesSummary {
+            staged: 1,
+            unstaged: 1,
+            untracked: 0,
+            conflicted: 0,
+            files: vec![
+                GitChangeRow {
+                    side: GitChangeSide::Staged,
+                    kind: 'M',
+                    path: "f1".into(),
+                    old_path: None,
+                    additions: Some(1),
+                    deletions: Some(0),
+                    binary: false,
+                },
+                GitChangeRow {
+                    side: GitChangeSide::Unstaged,
+                    kind: 'M',
+                    path: "f1".into(),
+                    old_path: None,
+                    additions: Some(2),
+                    deletions: Some(0),
+                    binary: false,
+                },
+            ],
+            selected_file: Some("f1".into()),
+            selected_side: Some(GitChangeSide::Unstaged),
+        };
+    }
+    let model = panel_git_model(header);
+    let frame = render_panel_frame(&model, true, 60, &HashSet::new());
+    let rows: Vec<&str> = frame
+        .text
+        .lines()
+        .filter(|line| strip_panel_ansi(line).contains("M  f1"))
+        .collect();
+    assert_eq!(rows.len(), 2, "staged and unstaged rows: {rows:?}");
+    assert!(
+        !rows[0].contains("\x1b[1m"),
+        "staged row must not be highlighted: {:?}",
+        rows[0]
+    );
+    assert!(
+        rows[1].contains("\x1b[1m"),
+        "unstaged row highlighted: {:?}",
+        rows[1]
+    );
+}
+
+#[test]
+fn tab3_commits_highlight_selected_sha_and_workspace_state_mapping() {
+    let now = chrono::Utc::now().timestamp();
+    let mut header = panel_git_repo("repo", "main", None, true);
+    if let GitHeader::Repository(info) = &mut header {
+        info.commits = (0..3)
+            .map(|index| GitCommitRow {
+                oid: format!("{index:040x}"),
+                subject: format!("subject {index}"),
+                author_time: now - 60,
+                graph: "● ".into(),
+                graph_lanes: vec![Some(0), None],
+            })
+            .collect();
+        info.selected_sha = Some(format!("{:040x}", 1));
+    }
+    let model = panel_git_model(header);
+    let frame = render_panel_frame(&model, true, 60, &HashSet::new());
+    let lines: Vec<&str> = frame.text.lines().collect();
+    let row0 = lines.iter().find(|l| l.contains("subject 0")).unwrap();
+    let row1 = lines.iter().find(|l| l.contains("subject 1")).unwrap();
+    let row2 = lines.iter().find(|l| l.contains("subject 2")).unwrap();
+    assert!(!row0.contains("\x1b[1m"), "row 0 not selected: {row0:?}");
+    assert!(row1.contains("\x1b[1m"), "row 1 selected: {row1:?}");
+    assert!(!row2.contains("\x1b[1m"), "row 2 not selected: {row2:?}");
+
+    let mut header = panel_git_repo("repo", "main", None, true);
+    let GitHeader::Repository(info) = &mut header else {
+        unreachable!()
+    };
+    apply_workspace_state(
+        info,
+        &serde_json::json!({
+            "repo_root": "/work/repo",
+            "view": "changes",
+            "selected_file": "f1",
+            "selected_side": "unstaged",
+            "selected_sha": null
+        }),
+    );
+    assert_eq!(info.changes.selected_file.as_deref(), Some("f1"));
+    assert_eq!(info.changes.selected_side, Some(GitChangeSide::Unstaged));
+    assert!(info.selected_sha.is_none());
+
+    // A Commit Detail selected_file must not highlight a working-tree row.
+    apply_workspace_state(
+        info,
+        &serde_json::json!({
+            "repo_root": "/work/repo",
+            "view": "commit",
+            "selected_file": "f1",
+            "selected_side": "unstaged",
+            "selected_sha": "a".repeat(40)
+        }),
+    );
+    assert!(info.changes.selected_file.is_none());
+    assert!(info.changes.selected_side.is_none());
+    assert_eq!(info.selected_sha.as_deref(), Some("a".repeat(40).as_str()));
+
+    apply_workspace_state(
+        info,
+        &serde_json::json!({
+            "repo_root": "/work/repo",
+            "view": "graph",
+            "selected_sha": "b".repeat(40)
+        }),
+    );
+    assert_eq!(info.selected_sha, Some("b".repeat(40)));
+
+    // A workspace state for another repository is ignored.
+    apply_workspace_state(
+        info,
+        &serde_json::json!({
+            "repo_root": "/work/other",
+            "view": "changes",
+            "selected_file": "f1",
+            "selected_side": "unstaged"
+        }),
+    );
+    assert!(info.changes.selected_file.is_none());
+    assert!(info.changes.selected_side.is_none());
+    assert!(info.selected_sha.is_none());
+}
+
+#[test]
+fn tab3_empty_group_heading_omitted_at_cap() {
+    let mut header = panel_git_repo("repo", "main", None, true);
+    if let GitHeader::Repository(info) = &mut header {
+        let mut files = vec![GitChangeRow {
+            side: GitChangeSide::Staged,
+            kind: 'M',
+            path: "s0".into(),
+            old_path: None,
+            additions: Some(1),
+            deletions: Some(0),
+            binary: false,
+        }];
+        for index in 0..9 {
+            files.push(GitChangeRow {
+                side: GitChangeSide::Unstaged,
+                kind: 'M',
+                path: format!("u{index}"),
+                old_path: None,
+                additions: Some(1),
+                deletions: Some(0),
+                binary: false,
+            });
+        }
+        info.changes = GitChangesSummary {
+            staged: 1,
+            unstaged: 9,
+            untracked: 1,
+            conflicted: 0,
+            files,
+            selected_file: None,
+            selected_side: None,
+        };
+    }
+    let model = panel_git_model(header);
+    let frame = render_panel_frame(&model, false, 60, &HashSet::new());
+    let plain = strip_panel_ansi(&frame.text);
+    assert!(plain.contains("  Staged"), "{plain}");
+    assert!(plain.contains("  Unstaged"), "{plain}");
+    assert!(
+        !plain.contains("  Untracked"),
+        "empty group heading at cap: {plain}"
+    );
+    assert!(plain.contains("+1 more"), "{plain}");
+}
+
+#[test]
+fn scroll_offsets_are_per_view() {
+    let mut offsets = ScrollOffsets::default();
+    assert_eq!(offsets.get(PanelView::Terminal), 0);
+    assert_eq!(offsets.get(PanelView::Git), 0);
+    offsets.adjust(PanelView::Terminal, 10);
+    assert_eq!(offsets.get(PanelView::Terminal), 10);
+    assert_eq!(offsets.get(PanelView::Git), 0, "Tab3 starts at 0");
+    offsets.adjust(PanelView::Git, 5);
+    assert_eq!(offsets.get(PanelView::Git), 5);
+    assert_eq!(offsets.get(PanelView::Terminal), 10);
+    offsets.clamp(PanelView::Git, 2);
+    assert_eq!(offsets.get(PanelView::Git), 2);
+    assert_eq!(offsets.get(PanelView::Terminal), 10);
+    offsets.adjust(PanelView::Files, 3);
+    assert_eq!(offsets.get(PanelView::Files), 10);
+    assert_eq!(offsets.get(PanelView::Git), 2);
 }

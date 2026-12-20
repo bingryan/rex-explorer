@@ -750,6 +750,15 @@ pub fn run(
         .filter(|b| !b.is_empty());
     let _runtime_files = RuntimeFilesGuard::new(own_block.as_deref());
     state.block_id = own_block.clone();
+    // The opener writes the owner state with the window id before the pane
+    // starts. Keep it if `find_own_layer` cannot resolve the layer yet, or
+    // the sidebar's duplicate-open check loses the block.
+    if let Some(block) = own_block.as_deref()
+        && let Some(existing) = socket::read_state_for_block(block)
+        && let Some(window_id) = existing.get("window_id").and_then(|value| value.as_str())
+    {
+        state.window_id = Some(window_id.to_string());
+    }
     let (layer_tx, layer_rx) = std::sync::mpsc::channel::<layer::LayerEvent>();
     let _event_stream = match own_block.as_deref() {
         Some(block) => {

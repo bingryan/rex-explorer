@@ -123,6 +123,16 @@ impl ChangesSide {
         }
     }
 
+    /// Wire name shared with the sidebar's `GitChangeSide`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ChangesSide::Staged => "staged",
+            ChangesSide::Unstaged => "unstaged",
+            ChangesSide::Untracked => "untracked",
+            ChangesSide::Conflicted => "conflicted",
+        }
+    }
+
     /// Selection side stored in `ViewState::Changes`.
     pub fn side(self) -> Side {
         match self {

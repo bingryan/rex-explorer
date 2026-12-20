@@ -12,6 +12,44 @@ pub struct PanelRunOptions<'a> {
     pub initial_view: PanelView,
 }
 
+/// Per-view scroll offsets: each scrolling view keeps its own position, so
+/// switching to Tab3 starts at Tab3's offset instead of inheriting Tab1's.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct ScrollOffsets {
+    terminal: usize,
+    git: usize,
+}
+
+impl ScrollOffsets {
+    pub(crate) fn get(&self, view: PanelView) -> usize {
+        match view {
+            PanelView::Git => self.git,
+            _ => self.terminal,
+        }
+    }
+
+    pub(crate) fn adjust(&mut self, view: PanelView, delta: isize) {
+        let offset = match view {
+            PanelView::Git => &mut self.git,
+            PanelView::Terminal => &mut self.terminal,
+            _ => return,
+        };
+        *offset = if delta >= 0 {
+            offset.saturating_add(delta as usize)
+        } else {
+            offset.saturating_sub(delta.unsigned_abs())
+        };
+    }
+
+    pub(crate) fn clamp(&mut self, view: PanelView, max_scroll: usize) {
+        match view {
+            PanelView::Git => self.git = self.git.min(max_scroll),
+            PanelView::Terminal => self.terminal = self.terminal.min(max_scroll),
+            _ => {}
+        }
+    }
+}
+
 /// CLI entry for `panel [--project <ID_OR_NAME>] [--refresh N] [--color …]`.
 /// Same loop shape as `render::run_status_with_sections`; the frame is the
 /// composed panel instead of the bare status model.
@@ -185,9 +223,9 @@ pub(crate) fn run_panel_with_client(
             let mut collapsed: HashSet<String> = HashSet::new();
             // Project repository expansion is memory-only, like session folds.
             let mut project_open: HashMap<String, bool> = HashMap::new();
-            // Scroll offset of the Tab1 workspace viewport (rows into the
-            // SESSIONS/PROJECTS content); wheel notches adjust it.
-            let mut workspace_scroll = 0usize;
+            // Scroll offsets per view (rows into the SESSIONS/PROJECTS or
+            // Tab3 content); wheel notches adjust the active view's offset.
+            let mut scroll = ScrollOffsets::default();
             // The view and the file tree's own state are memory-only, like
             // the fold set: a panel restarted comes back on the terminal
             // view with no folders open, which is the sane default.
@@ -398,10 +436,7 @@ pub(crate) fn run_panel_with_client(
                         && let Some(state) =
                             crate::git_workspace::socket::state_for_window(window_id)
                     {
-                        info.changes.selected_file = state
-                            .get("selected_file")
-                            .and_then(|value| value.as_str())
-                            .map(str::to_string);
+                        super::git_view::apply_workspace_state(info, &state);
                     }
                 }
                 if view == PanelView::Files {
@@ -443,7 +478,7 @@ pub(crate) fn run_panel_with_client(
                         pane_height,
                         &collapsed,
                         &project_open,
-                        workspace_scroll,
+                        scroll.get(view),
                         kitty_logos,
                         &history,
                         action_notice.as_ref().map(|(message, _)| message.as_str()),
@@ -464,9 +499,9 @@ pub(crate) fn run_panel_with_client(
                 if let Some(menu) = &project_menu {
                     apply_project_menu_overlay(&mut frame, menu, colorize, rule_width);
                 }
-                // Keep the stored offset inside the range the last frame
-                // actually had (folds/expansion can shrink the content).
-                workspace_scroll = workspace_scroll.min(frame.max_scroll);
+                // Keep the active view's offset inside the range the last
+                // frame actually had (folds/expansion can shrink content).
+                scroll.clamp(view, frame.max_scroll);
                 // Apply buffered inputs against the frame that is about to be
                 // shown: the hits and the text come from the same render, so a
                 // click can never act on a row that has moved since.
@@ -543,13 +578,13 @@ pub(crate) fn run_panel_with_client(
                                 }
                                 crate::mouse::Key::PageUp => {
                                     if matches!(view, PanelView::Terminal | PanelView::Git) {
-                                        workspace_scroll = workspace_scroll.saturating_sub(10);
+                                        scroll.adjust(view, -10);
                                         needs_redraw = true;
                                     }
                                 }
                                 crate::mouse::Key::PageDown => {
                                     if matches!(view, PanelView::Terminal | PanelView::Git) {
-                                        workspace_scroll = workspace_scroll.saturating_add(10);
+                                        scroll.adjust(view, 10);
                                         needs_redraw = true;
                                     }
                                 }
@@ -750,17 +785,15 @@ pub(crate) fn run_panel_with_client(
                 }
                 for input in actions {
                     let crate::mouse::PanelInput::Click(click) = input else {
-                        if let crate::mouse::PanelInput::Scroll(scroll) = input
+                        if let crate::mouse::PanelInput::Scroll(direction) = input
                             && matches!(view, PanelView::Terminal | PanelView::Git)
                         {
-                            match scroll {
+                            match direction {
                                 crate::mouse::Scroll::Up => {
-                                    workspace_scroll =
-                                        workspace_scroll.saturating_sub(PANEL_SCROLL_STEP);
+                                    scroll.adjust(view, -(PANEL_SCROLL_STEP as isize));
                                 }
                                 crate::mouse::Scroll::Down => {
-                                    workspace_scroll =
-                                        workspace_scroll.saturating_add(PANEL_SCROLL_STEP);
+                                    scroll.adjust(view, PANEL_SCROLL_STEP as isize);
                                 }
                             }
                         }
