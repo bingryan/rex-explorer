@@ -744,6 +744,27 @@ pub(crate) fn run_toolbar_action(
     Ok(())
 }
 
+/// Open or reuse the floating Git workspace for `repo` in the panel's session
+/// (the B5 open path, called from the panel's action worker).
+pub(crate) fn open_git_workspace(
+    repo: &std::path::Path,
+    session_id: Option<&str>,
+) -> anyhow::Result<()> {
+    let session = session_id
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!("opening the Git workspace needs a session: the panel's own is unknown")
+        })?;
+    crate::git_workspace::open::open(
+        session,
+        repo,
+        crate::git_workspace::OpenView::Changes,
+        None,
+        None,
+    )?;
+    Ok(())
+}
+
 /// The rendered column count from `rex block call --block <own> size`.
 pub fn parse_block_columns(json: &str) -> Option<usize> {
     let value: serde_json::Value = serde_json::from_str(json).ok()?;

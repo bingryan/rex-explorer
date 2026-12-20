@@ -73,6 +73,9 @@ pub enum PanelTarget {
     /// The `+N more` / `◂ show fewer` row of HISTORY: toggle the preview
     /// between the five-row summary and every row the feed carries.
     MoreHistory,
+    /// Clicking the Repository header in Tab3 opens or reuses the floating
+    /// Git workspace for that work tree (Changes view).
+    OpenGit { repo: std::path::PathBuf },
 }
 
 /// What a toolbar icon asks for. Kept separate from `PanelTarget` so the
@@ -84,6 +87,8 @@ pub enum ToolbarAction {
     /// Show the file tree of the selected project, with a clicked file's
     /// content in place of the list.
     ViewFiles,
+    /// Show Tab3: the Repository header for the focused terminal's repo.
+    ViewGit,
     /// Create a new session with the configured layout (`explorer_session_new`).
     NewSession,
     /// Hide/show the panel the way `explorer_panel` does — the process
@@ -98,7 +103,10 @@ impl ToolbarAction {
     /// the refresh are the panel's own and have no action name.
     pub fn rex_action(self) -> Option<&'static str> {
         match self {
-            ToolbarAction::ViewTerminal | ToolbarAction::ViewFiles | ToolbarAction::Refresh => None,
+            ToolbarAction::ViewTerminal
+            | ToolbarAction::ViewFiles
+            | ToolbarAction::ViewGit
+            | ToolbarAction::Refresh => None,
             ToolbarAction::NewSession => Some("explorer_session_new"),
             ToolbarAction::TogglePanel => Some("explorer_panel"),
         }
@@ -303,8 +311,8 @@ pub(crate) fn with_painted_meta(
 /// Private Use Area codepoints — measured 1. Rex draws Nerd Font symbols
 /// without a patched font, as `frex`'s `icons.py` also notes.
 ///
-/// The row is `\u{f120}  \u{f07b}  \u{f067}  \u{f0c9}  \u{f021}` —
-/// terminal view, file tree, new session, toggle the panel, refresh — in
+/// The row is `\u{f120}  \u{f07b}  \u{e702}  \u{f067}  \u{f0c9}  \u{f021}` —
+/// terminal view, file tree, git view, new session, toggle the panel, refresh — in
 /// `TOOLBAR` order. Layout copies the native sidebar's top buttons as far
 /// as terminal cells allow: a 3-column button (the 1-cell glyph with one
 /// padding column each side), a 1-column gap, 1-column leading margin, and
@@ -320,6 +328,8 @@ pub const TOOLBAR: &[(&str, ToolbarAction)] = &[
     ("\u{f120}", ToolbarAction::ViewTerminal),
     // U+F07B: folder — the selected project's file tree.
     ("\u{f07b}", ToolbarAction::ViewFiles),
+    // U+E702: git — Tab3 Repository header.
+    ("\u{e702}", ToolbarAction::ViewGit),
     // U+F067: plus — a new session with the configured layout.
     ("\u{f067}", ToolbarAction::NewSession),
     // U+F0C9: menu — the panel itself, shown or hidden.
@@ -413,6 +423,7 @@ pub(crate) fn icon_for_view(view: PanelView) -> ToolbarAction {
     match view {
         PanelView::Terminal => ToolbarAction::ViewTerminal,
         PanelView::Files => ToolbarAction::ViewFiles,
+        PanelView::Git => ToolbarAction::ViewGit,
     }
 }
 
@@ -645,6 +656,14 @@ pub(crate) fn render_panel_frame_with_logos_and_status(
     // not render at all, so the tree gets the whole pane.
     if model.view == PanelView::Files {
         render_files(model, color, rule_width, &mut lines, &mut hits);
+        return PanelFrame {
+            text: lines.join("\n"),
+            hits,
+            max_scroll: 0,
+        };
+    }
+    if model.view == PanelView::Git {
+        render_git(model, color, rule_width, &mut lines, &mut hits);
         return PanelFrame {
             text: lines.join("\n"),
             hits,
@@ -1864,6 +1883,55 @@ pub(crate) fn fit_path(path: &str, width: usize) -> String {
         .skip(chars.len().saturating_sub(tail_len))
         .collect();
     format!("{head}…{tail}")
+}
+
+/// The dirty marker on the Repository header in Tab3.
+pub(crate) const DIRTY_MARKER: &str = "●";
+
+/// Tab3's content: only the Repository header for now. Non-repo roots show a
+/// dim note instead of an empty pane.
+pub(crate) fn render_git(
+    model: &PanelModel,
+    color: bool,
+    rule_width: usize,
+    lines: &mut Vec<String>,
+    hits: &mut Vec<HitRow>,
+) {
+    let width = rule_width.max(1);
+    lines.push(section_header(color, "REPOSITORY"));
+    match &model.git {
+        GitHeader::NotRepository => {
+            lines.push(paint(color, "2", &cut_to("  not a git repository", width)));
+        }
+        GitHeader::Repository(info) => {
+            let row_index = lines.len();
+            let mut segments: Vec<(String, &'static str)> = Vec::new();
+            segments.push((format!("  {}", info.name), "0"));
+            segments.push((format!("  {}", info.head), "36"));
+            if let Some((ahead, behind)) = info.upstream {
+                segments.push((format!("  ↑{ahead} ↓{behind}"), "35"));
+            }
+            if info.dirty {
+                segments.push((format!("  {DIRTY_MARKER}"), "33"));
+            }
+            let plain: String = segments.iter().map(|(text, _)| text.as_str()).collect();
+            let line = if crate::render::visible_len(&plain) > width {
+                paint(color, "2", &cut_to(&plain, width))
+            } else {
+                segments
+                    .into_iter()
+                    .map(|(text, code)| paint(color, code, &text))
+                    .collect()
+            };
+            lines.push(line);
+            hits.push(HitRow::whole_row(
+                row_index,
+                PanelTarget::OpenGit {
+                    repo: info.root.clone(),
+                },
+            ));
+        }
+    }
 }
 
 /// The file view's content area: the selected project's tree, or a clicked

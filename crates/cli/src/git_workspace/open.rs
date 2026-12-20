@@ -171,14 +171,14 @@ fn current_exe() -> String {
         .unwrap_or_else(|_| "rex-explorer".to_string())
 }
 
-/// Run `git-workspace-open` and print the JSON document.
-pub fn run(
+/// Open or reuse the workspace layer and return the result record.
+pub fn open(
     session: &str,
     repo: &Path,
     view: OpenView,
     sha: Option<&str>,
     file: Option<&str>,
-) -> Result<()> {
+) -> Result<OpenOutput> {
     if session.trim().is_empty() {
         bail!("git-workspace-open requires --session");
     }
@@ -207,7 +207,7 @@ pub fn run(
             "target": target,
         });
         send_navigate(&found.block_id, &request)?;
-        return crate::output::print_json(&OpenOutput {
+        return Ok(OpenOutput {
             layer_id: found.layer_id,
             block_id: found.block_id,
             created: false,
@@ -290,9 +290,21 @@ pub fn run(
         .filter(|id| !id.is_empty())
         .ok_or_else(|| anyhow::anyhow!("session.new_layer returned no block_ids"))?
         .to_string();
-    crate::output::print_json(&OpenOutput {
+    Ok(OpenOutput {
         layer_id,
         block_id,
         created: true,
     })
+}
+
+/// Run `git-workspace-open` and print the JSON document.
+pub fn run(
+    session: &str,
+    repo: &Path,
+    view: OpenView,
+    sha: Option<&str>,
+    file: Option<&str>,
+) -> Result<()> {
+    let output = open(session, repo, view, sha, file)?;
+    crate::output::print_json(&output)
 }

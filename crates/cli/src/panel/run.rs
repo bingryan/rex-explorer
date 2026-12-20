@@ -73,6 +73,7 @@ pub(crate) fn run_panel_with_client(
             .clone()
             .or_else(|| read_selection(data_dir, session_id))
     };
+    let mut git_cache = GitHeaderCache::new();
     match refresh {
         None => {
             let project_ref = effective(&project_ref);
@@ -90,6 +91,10 @@ pub(crate) fn run_panel_with_client(
                     Some(root) => build_file_tree(root, &Default::default()),
                     None => FileTree::default(),
                 };
+            }
+            if initial_view == PanelView::Git {
+                model.git =
+                    git_cache.refresh(workspace_root(registry, project_ref.as_deref(), session_id));
             }
             let rule_width = panel_rule_width().unwrap_or(DIVIDER_WIDTH);
             let collapsed = HashSet::new();
@@ -328,6 +333,13 @@ pub(crate) fn run_panel_with_client(
                 // the person clicked belongs to this tree.
                 let mut tree_root: Option<std::path::PathBuf> = None;
                 model.view = view;
+                if view == PanelView::Git {
+                    model.git = git_cache.refresh(workspace_root(
+                        registry,
+                        project_ref.as_deref(),
+                        session_id,
+                    ));
+                }
                 if view == PanelView::Files {
                     // The tree is rebuilt every tick: a file written by the
                     // shell shows up without a restart, and a folder the
@@ -848,6 +860,10 @@ pub(crate) fn run_panel_with_client(
                                 view = PanelView::Files;
                                 shown = None;
                             }
+                            ToolbarAction::ViewGit => {
+                                view = PanelView::Git;
+                                shown = None;
+                            }
                             other => {
                                 let _ = action_gate.submit(
                                     &action_worker,
@@ -888,6 +904,15 @@ pub(crate) fn run_panel_with_client(
                                     },
                                 );
                             }
+                        }
+                        Some(PanelTarget::OpenGit { repo }) => {
+                            let _ = action_gate.submit(
+                                &action_worker,
+                                ActionJob::OpenGitWorkspace {
+                                    repo: repo.clone(),
+                                    session_id: session_id.map(str::to_string),
+                                },
+                            );
                         }
                         Some(PanelTarget::FileBack) => shown = None,
                         // Menu items are handled before the normal click path.

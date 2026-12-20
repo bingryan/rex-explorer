@@ -26,6 +26,7 @@ use crate::render::{
 
 mod actions;
 mod files;
+mod git_view;
 mod input;
 mod lifecycle;
 mod menu;
@@ -41,6 +42,7 @@ mod tests;
 
 pub use actions::*;
 pub use files::*;
+pub use git_view::*;
 pub use input::*;
 pub use lifecycle::*;
 pub(crate) use menu::*;

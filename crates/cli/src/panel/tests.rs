@@ -449,6 +449,7 @@ fn agent_tree_uses_rounded_branches_and_dim_guides() {
         selected: None,
         view: PanelView::Terminal,
         files: FileTree::default(),
+        git: GitHeader::default(),
     };
     let frame = render_panel_frame(&model, false, 72, &HashSet::new());
     let agents = frame
@@ -520,6 +521,7 @@ fn live_model(blocks: Vec<PanelBlock>) -> PanelModel {
         selected: None,
         view: PanelView::Terminal,
         files: FileTree::default(),
+        git: GitHeader::default(),
     }
 }
 
@@ -960,6 +962,7 @@ fn custom_window_label_wins_over_terminal_title_in_spaces() {
         selected: None,
         view: PanelView::Terminal,
         files: FileTree::default(),
+        git: GitHeader::default(),
     };
     let frame = render_panel_frame(&model, false, 56, &HashSet::new()).text;
     let spaces = frame.split("AGENTS").next().expect("spaces section");
@@ -1009,6 +1012,7 @@ fn spaces_tabs_hang_off_the_session_with_tree_branches() {
         selected: None,
         view: PanelView::Terminal,
         files: FileTree::default(),
+        git: GitHeader::default(),
     };
     let frame = render_panel_frame(&model, false, 56, &HashSet::new()).text;
     let spaces = frame.split("AGENTS").next().expect("spaces section");
@@ -1079,6 +1083,7 @@ fn snapshot_keeps_raw_statuses_and_project_details() {
         }),
         view: PanelView::default(),
         files: FileTree::default(),
+        git: GitHeader::default(),
     };
     let snapshot = panel_snapshot(&model, Some("session:a"));
     assert_eq!(snapshot["version"], 1);
@@ -1102,7 +1107,7 @@ fn help_frame_keeps_the_toolbar_and_footer_within_the_pane_height() {
     assert!(lines.iter().any(|line| line.contains("KEYBOARD HELP")));
     assert!(lines[2].contains("KEYBOARD HELP"));
     assert_eq!(lines[11], "s or Esc closes help");
-    assert_eq!(frame.hits.len(), 5);
+    assert_eq!(frame.hits.len(), TOOLBAR.len());
     assert_eq!(frame.max_scroll, 0);
     // A short pane still shows the footer and never overflows its height.
     let short = render_help_frame(false, 20, Some(4), PanelView::Terminal);
@@ -1962,6 +1967,15 @@ impl RexClient for FakeRex {
         true
     }
 
+    fn open_git_workspace(
+        &self,
+        repo: &std::path::Path,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<()> {
+        self.log(format!("open-git {} {session_id:?}", repo.display()));
+        Ok(())
+    }
+
     fn open_in_viewer(
         &self,
         root: &std::path::Path,
@@ -2286,6 +2300,7 @@ fn transient_action_notice_replaces_the_footer_line() {
         selected: None,
         view: PanelView::Terminal,
         files: FileTree::default(),
+        git: GitHeader::default(),
     };
     let frame = render_panel_frame_with_logos_and_status(
         &model,
@@ -2623,4 +2638,317 @@ fn history_usage_formatters_cover_edges() {
     assert_eq!(format_cost(0.01), "$0.01");
     assert_eq!(format_cost(0.0165), "$0.02");
     assert_eq!(format_cost(4.214), "$4.21");
+}
+
+// ---------------------------------------------------------------------------
+// Tab3: Repository header and RepoStamp-gated refresh.
+// ---------------------------------------------------------------------------
+
+fn panel_git_model(header: GitHeader) -> PanelModel {
+    let mut model = live_model(Vec::new());
+    model.view = PanelView::Git;
+    model.git = header;
+    model
+}
+
+fn panel_git_repo(name: &str, head: &str, upstream: Option<(u32, u32)>, dirty: bool) -> GitHeader {
+    GitHeader::Repository(GitHeaderInfo {
+        root: std::path::PathBuf::from("/work").join(name),
+        name: name.to_string(),
+        head: head.to_string(),
+        upstream,
+        dirty,
+    })
+}
+
+#[test]
+fn tab3_renders_repository_header_with_branch_upstream_and_dirty_marker() {
+    let header = panel_git_repo("sandx", "feature/x", Some((2, 1)), true);
+    let model = panel_git_model(header);
+    let frame = render_panel_frame(&model, false, 60, &HashSet::new());
+    assert!(frame.text.contains("REPOSITORY"), "{}", frame.text);
+    assert!(frame.text.contains("sandx"), "{}", frame.text);
+    assert!(frame.text.contains("feature/x"), "{}", frame.text);
+    assert!(frame.text.contains("↑2 ↓1"), "{}", frame.text);
+    assert!(
+        frame.text.contains(crate::panel::render::DIRTY_MARKER),
+        "dirty marker missing: {}",
+        frame.text
+    );
+    // The repository row is the click target for the open path.
+    let target = PanelTarget::OpenGit {
+        repo: std::path::PathBuf::from("/work/sandx"),
+    };
+    let click = click_for_target(&frame, &target).expect("git header hit");
+    assert_eq!(hit_at(&frame, click.row, click.col), Some(&target));
+}
+
+#[test]
+fn tab3_header_omits_upstream_arrows_and_marker_when_absent() {
+    let model = panel_git_model(panel_git_repo("clean", "main", None, false));
+    let frame = render_panel_frame(&model, false, 60, &HashSet::new());
+    assert!(frame.text.contains("clean"), "{}", frame.text);
+    assert!(frame.text.contains("main"), "{}", frame.text);
+    assert!(!frame.text.contains('↑'), "{}", frame.text);
+    assert!(
+        !frame.text.contains(crate::panel::render::DIRTY_MARKER),
+        "{}",
+        frame.text
+    );
+}
+
+#[test]
+fn tab3_header_renders_detached_and_unborn_labels() {
+    let detached = panel_git_model(panel_git_repo("repo", "abc1234", None, false));
+    let text = render_panel_frame(&detached, false, 60, &HashSet::new()).text;
+    assert!(text.contains("abc1234"), "{text}");
+
+    let unborn = panel_git_model(panel_git_repo("repo", "unborn main", None, false));
+    let text = render_panel_frame(&unborn, false, 60, &HashSet::new()).text;
+    assert!(text.contains("unborn main"), "{text}");
+}
+
+#[test]
+fn tab3_non_repo_shows_a_dim_note_and_no_click_target() {
+    let model = panel_git_model(GitHeader::NotRepository);
+    let frame = render_panel_frame(&model, false, 60, &HashSet::new());
+    assert!(
+        frame.text.contains("not a git repository"),
+        "{}",
+        frame.text
+    );
+    assert!(
+        !frame
+            .hits
+            .iter()
+            .any(|hit| matches!(hit.target, PanelTarget::OpenGit { .. })),
+        "non-repo header must not be clickable"
+    );
+}
+
+#[test]
+fn tab3_toolbar_places_the_git_icon_after_files() {
+    let files = TOOLBAR
+        .iter()
+        .position(|(_, action)| *action == ToolbarAction::ViewFiles)
+        .expect("files icon");
+    let git = TOOLBAR
+        .iter()
+        .position(|(_, action)| *action == ToolbarAction::ViewGit)
+        .expect("git icon");
+    assert_eq!(git, files + 1, "git icon follows Files");
+    assert_eq!(TOOLBAR[git].0, "\u{e702}");
+    let (row, spans) = toolbar_row(false, PanelView::Git, false);
+    assert!(row.contains("\u{e702}"), "{row}");
+    assert!(
+        spans
+            .iter()
+            .any(|(_, _, action)| *action == ToolbarAction::ViewGit),
+        "git toolbar span missing"
+    );
+    assert_eq!("git".parse::<PanelView>().unwrap(), PanelView::Git);
+}
+
+fn git_cmd(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
+    std::process::Command::new("git")
+        .current_dir(dir)
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "init.defaultBranch=main",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .output()
+        .expect("git spawns")
+}
+
+fn git_ok(dir: &std::path::Path, args: &[&str]) {
+    let out = git_cmd(dir, args);
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn panel_git_available() -> bool {
+    std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .map(|out| out.status.success())
+        .unwrap_or(false)
+}
+
+#[test]
+fn git_header_for_real_repositories_covers_branch_detached_unborn_and_non_repo() {
+    if !panel_git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let plain = tmp.path().join("plain");
+    std::fs::create_dir_all(&plain).unwrap();
+    assert_eq!(header_for(&plain), GitHeader::NotRepository);
+
+    let repo = tmp.path().join("myrepo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git_ok(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+    git_ok(&repo, &["add", "a.txt"]);
+    git_ok(&repo, &["commit", "-q", "-m", "init"]);
+
+    match header_for(&repo) {
+        GitHeader::Repository(info) => {
+            assert_eq!(info.name, "myrepo");
+            assert_eq!(info.head, "main");
+            assert_eq!(info.upstream, None);
+            assert!(!info.dirty);
+        }
+        other => panic!("expected repository header, got {other:?}"),
+    }
+
+    std::fs::write(repo.join("untracked.txt"), "x\n").unwrap();
+    match header_for(&repo) {
+        GitHeader::Repository(info) => assert!(info.dirty, "untracked file marks dirty"),
+        other => panic!("expected repository header, got {other:?}"),
+    }
+
+    git_ok(&repo, &["checkout", "-q", "--detach", "HEAD"]);
+    match header_for(&repo) {
+        GitHeader::Repository(info) => {
+            assert_eq!(info.head.len(), 7, "detached short sha: {}", info.head);
+            assert!(info.head.chars().all(|c| c.is_ascii_hexdigit()));
+        }
+        other => panic!("expected repository header, got {other:?}"),
+    }
+
+    let unborn = tmp.path().join("unborn");
+    std::fs::create_dir_all(&unborn).unwrap();
+    git_ok(&unborn, &["init", "-q", "-b", "main"]);
+    match header_for(&unborn) {
+        GitHeader::Repository(info) => assert_eq!(info.head, "unborn main"),
+        other => panic!("expected repository header, got {other:?}"),
+    }
+}
+
+struct GitBinGuard {
+    previous: Option<std::ffi::OsString>,
+}
+
+impl GitBinGuard {
+    fn set(path: &std::path::Path) -> Self {
+        let previous = std::env::var_os("REX_EXPLORER_GIT_BIN");
+        // Callers hold REX_BIN_LOCK (the panel test env lock).
+        unsafe { std::env::set_var("REX_EXPLORER_GIT_BIN", path) };
+        Self { previous }
+    }
+}
+
+impl Drop for GitBinGuard {
+    fn drop(&mut self) {
+        match &self.previous {
+            Some(value) => unsafe { std::env::set_var("REX_EXPLORER_GIT_BIN", value) },
+            None => unsafe { std::env::remove_var("REX_EXPLORER_GIT_BIN") },
+        }
+    }
+}
+
+#[test]
+fn git_header_cache_runs_no_git_process_when_stamp_is_unchanged() {
+    use std::os::unix::fs::PermissionsExt;
+    let _lock = REX_BIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !panel_git_available() {
+        return;
+    }
+    let real_git = String::from_utf8(
+        std::process::Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+    if real_git.is_empty() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git_ok(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+    git_ok(&repo, &["add", "a.txt"]);
+    git_ok(&repo, &["commit", "-q", "-m", "init"]);
+
+    let log = tmp.path().join("git-calls.log");
+    let wrapper = tmp.path().join("git-wrapper");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\necho \"$@\" >> \"{}\"\nexec \"{}\" \"$@\"\n",
+            log.display(),
+            real_git
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _guard = GitBinGuard::set(&wrapper);
+
+    let mut cache = GitHeaderCache::new();
+    let first = cache.refresh(Some(repo.clone()));
+    assert!(matches!(first, GitHeader::Repository(_)), "{first:?}");
+    let first_calls = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(!first_calls.is_empty(), "first refresh probes git");
+
+    let _ = std::fs::remove_file(&log);
+    let second = cache.refresh(Some(repo.clone()));
+    assert_eq!(second, first);
+    assert!(
+        !log.exists(),
+        "unchanged stamp must not spawn git: {:?}",
+        std::fs::read_to_string(&log).ok()
+    );
+
+    // An index change moves the stamp and re-runs the probes.
+    std::fs::write(repo.join("b.txt"), "b\n").unwrap();
+    git_ok(&repo, &["add", "b.txt"]);
+    let third = cache.refresh(Some(repo.clone()));
+    match third {
+        GitHeader::Repository(info) => assert!(info.dirty, "staged file is dirty"),
+        other => panic!("expected repository header, got {other:?}"),
+    }
+    assert!(log.exists(), "changed stamp must probe git again");
+}
+
+#[test]
+fn git_header_click_job_runs_through_the_action_worker() {
+    let fake = std::sync::Arc::new(FakeRex::new());
+    let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+    let worker = ActionWorker::spawn(fake.clone(), wake_tx);
+    let mut gate = ActionGate::new();
+    assert!(gate.submit(
+        &worker,
+        ActionJob::OpenGitWorkspace {
+            repo: std::path::PathBuf::from("/work/sandx"),
+            session_id: Some("session:s".to_string()),
+        }
+    ));
+    let done = wait_completion(&worker, &wake_rx);
+    assert!(
+        !done.navigation,
+        "opening the layer is not a session switch"
+    );
+    gate.complete(&done, std::time::Instant::now());
+    assert!(
+        fake.calls()
+            .iter()
+            .any(|call| call == "open-git /work/sandx Some(\"session:s\")"),
+        "calls: {:?}",
+        fake.calls()
+    );
 }

@@ -233,7 +233,7 @@ enum Commands {
         /// or `left`. Set by `setup({ panel_side = "left" })`.
         #[arg(long, value_enum, default_value = "right")]
         side: rex_explorer_cli::panel::PanelSide,
-        /// The view the panel opens on: `terminal` (the default) or `files`
+        /// The view the panel opens on: `terminal` (the default), `files`, or `git`
         /// (the selected project's tree). The toolbar switches it at runtime;
         /// a click on a folder expands it, on a file opens it in the content-area viewer pane.
         #[arg(long, value_name = "VIEW", default_value = "terminal")]
