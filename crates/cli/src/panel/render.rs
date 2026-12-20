@@ -1,6 +1,6 @@
 use super::*;
 
-use crate::git_palette::{NoticeKind, Palette, Style};
+use crate::git_palette::{ColorDepth, NoticeKind, Palette, Style};
 use crate::render::sanitize_terminal_text;
 
 /// Wrap `text` in an SGR code when colors are active. Control characters are
@@ -1958,187 +1958,92 @@ pub(crate) fn render_git(
     hits: &mut Vec<HitRow>,
 ) {
     let width = rule_width.max(1);
-    lines.push(palette.dim("REPOSITORY"));
+    let color = palette.depth() != ColorDepth::None;
+    lines.push(section_header(color, "REPOSITORY"));
     match &model.git {
         GitHeader::NotRepository => {
             lines.push(palette.dim(&cut_to("  not a git repository", width)));
         }
         GitHeader::Repository(info) => {
-            let row_index = lines.len();
-            let mut segments: Vec<(String, Style<'_>)> = Vec::new();
-            segments.push((format!("  {}", info.name), Style::Default));
-            segments.push((format!("  {}", info.head), Style::Branch { head: true }));
-            if let Some((ahead, behind)) = info.upstream {
-                segments.push((format!("  ↑{ahead} ↓{behind}"), Style::Upstream));
-            }
-            if info.dirty {
-                segments.push((
-                    format!("  {DIRTY_MARKER}"),
-                    Style::Notice(NoticeKind::Waiting),
-                ));
-            }
-            let plain: String = segments.iter().map(|(text, _)| text.as_str()).collect();
-            let line = if crate::render::visible_len(&plain) > width {
-                palette.meta(&cut_to(&plain, width))
-            } else {
-                segments
-                    .into_iter()
-                    .map(|(text, style)| palette.paint(style, &text))
-                    .collect()
-            };
-            lines.push(line);
+            let name_row = lines.len();
+            lines.push(palette.bold(&cut_to(&format!("  {}", info.name), width)));
             hits.push(HitRow::whole_row(
-                row_index,
+                name_row,
                 PanelTarget::OpenGit {
                     repo: info.root.clone(),
                 },
             ));
+            let branch_row = lines.len();
+            lines.push(render_git_head_line(info, palette, width));
+            hits.push(HitRow::whole_row(
+                branch_row,
+                PanelTarget::OpenGit {
+                    repo: info.root.clone(),
+                },
+            ));
+            lines.push(String::new());
 
             // CHANGES section (open by default).
             let changes = &info.changes;
             let folded = collapsed.contains("git:changes");
-            let marker = if folded { "▸" } else { "▾" };
-            let heading = format!("  {marker} CHANGES {}", changes.total());
             let heading_row = lines.len();
-            lines.push(palette.dim(&cut_to(&heading, width)));
-            hits.push(HitRow::span(
+            lines.push(with_meta(
+                color,
+                section_header(color, "CHANGES"),
+                &changes.total().to_string(),
+                width,
+            ));
+            hits.push(HitRow::whole_row(
                 heading_row,
-                2,
-                3,
                 PanelTarget::FoldGit {
                     section: "changes".to_string(),
                 },
             ));
-            hits.push(HitRow::whole_row(
-                heading_row,
-                PanelTarget::OpenGit {
-                    repo: info.root.clone(),
-                },
-            ));
             if !folded {
-                let mut counts = format!(
-                    "  Staged {}  Unstaged {}  Untracked {}",
-                    changes.staged, changes.unstaged, changes.untracked
-                );
-                if changes.conflicted > 0 {
-                    counts.push_str(&format!("  Conflicted {}", changes.conflicted));
-                }
-                lines.push(palette.meta(&cut_to(&counts, width)));
-                for row in changes.files.iter().take(10) {
-                    let display = row.display_path();
-                    let prefix = format!("  {}  ", row.kind);
-                    let budget = width.saturating_sub(crate::render::visible_len(&prefix));
-                    let fitted = fit_path(&display, budget);
-                    let row_index = lines.len();
-                    let highlighted = changes
-                        .selected_file
-                        .as_deref()
-                        .is_some_and(|selected| selected == row.path);
-                    let line = format!(
-                        "  {}  {}",
-                        palette.change(row.kind, &row.kind.to_string()),
-                        if highlighted {
-                            palette.bold(&fitted)
-                        } else {
-                            fitted
-                        }
-                    );
-                    lines.push(line);
-                    hits.push(HitRow::whole_row(
-                        row_index,
-                        PanelTarget::OpenGitFile {
-                            repo: info.root.clone(),
-                            path: row.path.clone(),
-                            side: row.side,
-                        },
-                    ));
-                }
+                render_git_changes(info, palette, width, lines, hits);
             }
+            lines.push(String::new());
 
             // COMMITS section (open by default): compact graph, 20 commits.
+            let commits: Vec<&GitCommitRow> = info.commits.iter().take(20).collect();
             let folded = collapsed.contains("git:commits");
-            let marker = if folded { "▸" } else { "▾" };
             let heading_row = lines.len();
-            lines.push(palette.dim(&cut_to(&format!("  {marker} COMMITS"), width)));
-            hits.push(HitRow::span(
+            lines.push(with_meta(
+                color,
+                section_header(color, "COMMITS"),
+                &commits.len().to_string(),
+                width,
+            ));
+            hits.push(HitRow::whole_row(
                 heading_row,
-                2,
-                3,
                 PanelTarget::FoldGit {
                     section: "commits".to_string(),
                 },
             ));
             if !folded {
-                let now = chrono::Utc::now().timestamp();
-                for (index, row) in info.commits.iter().take(20).enumerate() {
-                    let subject = sanitize_terminal_text(&row.subject);
-                    let rel = panel_rel_time(now, row.author_time);
-                    let graph_plain_len = row.graph.chars().count();
-                    let rel_suffix = if width >= 40 {
-                        format!("  {rel}")
-                    } else {
-                        String::new()
-                    };
-                    let plain_prefix = format!("  {}  ", row.graph);
-                    let full_plain = format!("{plain_prefix}{subject}{rel_suffix}");
-                    let row_index = lines.len();
-                    let line = if crate::render::visible_len(&full_plain) <= width {
-                        let mut line = String::from("  ");
-                        line.push_str(&paint_compact_graph(palette, row));
-                        line.push_str("  ");
-                        if index == 0 {
-                            line.push_str(&palette.bold(&subject));
-                        } else {
-                            line.push_str(&subject);
-                        }
-                        if !rel_suffix.is_empty() {
-                            line.push_str(&palette.meta("  "));
-                            line.push_str(&palette.meta(&rel));
-                        }
-                        line
-                    } else if width > 2 + graph_plain_len + 2 {
-                        let budget = width - (2 + graph_plain_len + 2) - rel_suffix.chars().count();
-                        let fitted = cut_to(&subject, budget.max(1));
-                        let mut line = String::from("  ");
-                        line.push_str(&paint_compact_graph(palette, row));
-                        line.push_str("  ");
-                        if index == 0 {
-                            line.push_str(&palette.bold(&fitted));
-                        } else {
-                            line.push_str(&fitted);
-                        }
-                        line
-                    } else {
-                        palette.meta(&cut_to(&full_plain, width))
-                    };
-                    lines.push(line);
-                    hits.push(HitRow::whole_row(
-                        row_index,
-                        PanelTarget::OpenGitCommit {
-                            repo: info.root.clone(),
-                            oid: row.oid.clone(),
-                        },
-                    ));
-                }
-                let show_row = lines.len();
-                lines.push(palette.dim(&cut_to("  Show graph", width)));
+                render_git_commits(info, &commits, palette, width, lines, hits);
+                let graph_row = lines.len();
+                lines.push(palette.accent(&cut_to("  Open graph ›", width)));
                 hits.push(HitRow::whole_row(
-                    show_row,
+                    graph_row,
                     PanelTarget::OpenGitGraph {
                         repo: info.root.clone(),
                     },
                 ));
             }
+            lines.push(String::new());
 
             // BRANCHES / TAGS / STASHES (folded by default).
             let branches_open = collapsed.contains("git:branches");
-            let marker = if branches_open { "▾" } else { "▸" };
             let heading_row = lines.len();
-            lines.push(palette.dim(&cut_to(&format!("  {marker} BRANCHES"), width)));
-            hits.push(HitRow::span(
+            lines.push(with_meta(
+                color,
+                section_header(color, "BRANCHES"),
+                &info.branches.len().to_string(),
+                width,
+            ));
+            hits.push(HitRow::whole_row(
                 heading_row,
-                2,
-                3,
                 PanelTarget::FoldGit {
                     section: "branches".to_string(),
                 },
@@ -2183,15 +2088,18 @@ pub(crate) fn render_git(
                     ));
                 }
             }
+            lines.push(String::new());
 
             let tags_open = collapsed.contains("git:tags");
-            let marker = if tags_open { "▾" } else { "▸" };
             let heading_row = lines.len();
-            lines.push(palette.dim(&cut_to(&format!("  {marker} TAGS"), width)));
-            hits.push(HitRow::span(
+            lines.push(with_meta(
+                color,
+                section_header(color, "TAGS"),
+                &info.tags.len().to_string(),
+                width,
+            ));
+            hits.push(HitRow::whole_row(
                 heading_row,
-                2,
-                3,
                 PanelTarget::FoldGit {
                     section: "tags".to_string(),
                 },
@@ -2217,15 +2125,18 @@ pub(crate) fn render_git(
                     ));
                 }
             }
+            lines.push(String::new());
 
             let stashes_open = collapsed.contains("git:stashes");
-            let marker = if stashes_open { "▾" } else { "▸" };
             let heading_row = lines.len();
-            lines.push(palette.dim(&cut_to(&format!("  {marker} STASHES"), width)));
-            hits.push(HitRow::span(
+            lines.push(with_meta(
+                color,
+                section_header(color, "STASHES"),
+                &info.stashes.len().to_string(),
+                width,
+            ));
+            hits.push(HitRow::whole_row(
                 heading_row,
-                2,
-                3,
                 PanelTarget::FoldGit {
                     section: "stashes".to_string(),
                 },

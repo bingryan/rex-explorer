@@ -239,6 +239,7 @@ impl Palette {
                     'R' | 'C' => (REN_RGB, "36"),
                     'U' => (MINUS_RGB, "31"),
                     'T' => (MOD_RGB, "33"),
+                    '?' => (META_RGB, "37"),
                     _ => (META_RGB, "2"),
                 };
                 Some(match self.depth {

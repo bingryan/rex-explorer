@@ -50,6 +50,12 @@ pub struct GitChangeRow {
     pub path: String,
     /// Previous path for a rename/copy.
     pub old_path: Option<String>,
+    /// Line additions from `diff --numstat`; `None` when unknown/untracked.
+    pub additions: Option<u32>,
+    /// Line deletions from `diff --numstat`; `None` when unknown/untracked.
+    pub deletions: Option<u32>,
+    /// Binary file (`-` counts in numstat).
+    pub binary: bool,
 }
 
 impl GitChangeRow {
@@ -117,6 +123,15 @@ pub struct GitStashRow {
     pub author_time: i64,
 }
 
+/// How a repository HEAD should be painted in Tab3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GitHeadKind {
+    #[default]
+    Branch,
+    Detached,
+    Unborn,
+}
+
 /// One repository header in Tab3.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitHeaderInfo {
@@ -126,6 +141,8 @@ pub struct GitHeaderInfo {
     pub name: String,
     /// Branch name, detached short SHA, or `unborn <branch>`.
     pub head: String,
+    /// Whether `head` is a branch, detached SHA, or unborn branch.
+    pub head_kind: GitHeadKind,
     /// `(ahead, behind)` when an upstream is configured.
     pub upstream: Option<(u32, u32)>,
     /// Working tree has staged, unstaged, untracked, or conflicted changes.
@@ -198,6 +215,9 @@ fn status_summary(ctx: &RepositoryContext) -> (bool, GitChangesSummary) {
             kind: kind_letter(change.kind),
             path: change.path.display_lossy(),
             old_path: change.old_path.as_ref().map(|path| path.display_lossy()),
+            additions: change.additions,
+            deletions: change.deletions,
+            binary: change.binary,
         });
     }
     for change in &status.unstaged {
@@ -209,6 +229,9 @@ fn status_summary(ctx: &RepositoryContext) -> (bool, GitChangesSummary) {
             kind: kind_letter(change.kind),
             path: change.path.display_lossy(),
             old_path: change.old_path.as_ref().map(|path| path.display_lossy()),
+            additions: change.additions,
+            deletions: change.deletions,
+            binary: change.binary,
         });
     }
     for path in &status.untracked {
@@ -217,9 +240,12 @@ fn status_summary(ctx: &RepositoryContext) -> (bool, GitChangesSummary) {
         }
         summary.files.push(GitChangeRow {
             side: GitChangeSide::Untracked,
-            kind: 'U',
+            kind: '?',
             path: path.display_lossy(),
             old_path: None,
+            additions: None,
+            deletions: None,
+            binary: false,
         });
     }
     for path in &status.conflicted {
@@ -231,6 +257,9 @@ fn status_summary(ctx: &RepositoryContext) -> (bool, GitChangesSummary) {
             kind: 'U',
             path: path.display_lossy(),
             old_path: None,
+            additions: None,
+            deletions: None,
+            binary: false,
         });
     }
     (dirty, summary)
@@ -248,10 +277,16 @@ fn header_info(
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| ctx.root.display().to_string());
     let upstream = ctx.upstream.as_ref().map(|u| (u.ahead, u.behind));
+    let head_kind = match &ctx.head {
+        Head::Branch(_) => GitHeadKind::Branch,
+        Head::Detached(_) => GitHeadKind::Detached,
+        Head::Unborn(_) => GitHeadKind::Unborn,
+    };
     GitHeaderInfo {
         root: ctx.root.clone(),
         name,
         head: head_display(&ctx.head),
+        head_kind,
         upstream,
         dirty,
         changes,

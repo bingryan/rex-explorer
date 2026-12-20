@@ -2716,10 +2716,18 @@ fn panel_git_model(header: GitHeader) -> PanelModel {
 }
 
 fn panel_git_repo(name: &str, head: &str, upstream: Option<(u32, u32)>, dirty: bool) -> GitHeader {
+    let head_kind = if head.starts_with("unborn ") {
+        GitHeadKind::Unborn
+    } else if head.len() == 7 && head.chars().all(|c| c.is_ascii_hexdigit()) {
+        GitHeadKind::Detached
+    } else {
+        GitHeadKind::Branch
+    };
     GitHeader::Repository(GitHeaderInfo {
         root: std::path::PathBuf::from("/work").join(name),
         name: name.to_string(),
         head: head.to_string(),
+        head_kind,
         upstream,
         dirty,
         changes: Default::default(),
@@ -2809,7 +2817,7 @@ fn tab3_commits_branches_tags_and_stashes_sections_render_fold_and_click() {
     assert!(plain.contains("subject 19"), "{plain}");
     assert!(!plain.contains("subject 20"), "capped at 20: {plain}");
     assert!(plain.contains("2h"), "rel-time shown when wide: {plain}");
-    assert!(plain.contains("Show graph"), "{plain}");
+    assert!(plain.contains("Open graph ›"), "{plain}");
     assert!(!plain.contains("origin/main"), "branches folded by default");
     assert!(!plain.contains("v1.0"), "tags folded by default");
     assert!(!plain.contains("wip stash"), "stashes folded by default");
@@ -2823,7 +2831,7 @@ fn tab3_commits_branches_tags_and_stashes_sections_render_fold_and_click() {
     let graph_target = PanelTarget::OpenGitGraph {
         repo: std::path::PathBuf::from("/work/repo"),
     };
-    let click = click_for_target(&frame, &graph_target).expect("show graph hit");
+    let click = click_for_target(&frame, &graph_target).expect("open graph hit");
     assert_eq!(hit_at(&frame, click.row, click.col), Some(&graph_target));
     for section in ["commits", "branches", "tags", "stashes"] {
         let target = PanelTarget::FoldGit {
@@ -2863,15 +2871,15 @@ fn tab3_commits_branches_tags_and_stashes_sections_render_fold_and_click() {
         .expect("stash row");
     assert_eq!(hit_at(&frame, stash_row, 0), None, "stash is display only");
 
-    // Folded COMMITS hides rows and Show graph.
+    // Folded COMMITS hides rows and Open graph.
     let folded = HashSet::from(["git:commits".to_string()]);
     let frame = render_panel_frame(&model, false, 60, &folded);
     let plain = strip_panel_ansi(&frame.text);
     assert!(!plain.contains("subject 0"), "{plain}");
-    assert!(!plain.contains("Show graph"), "{plain}");
+    assert!(!plain.contains("Open graph ›"), "{plain}");
 
-    // Narrow hides rel-time.
-    let narrow = render_panel_frame(&model, false, 30, &collapsed);
+    // Narrow hides rel-time below 26 columns.
+    let narrow = render_panel_frame(&model, false, 24, &collapsed);
     let row = narrow
         .text
         .split('\n')
@@ -2932,7 +2940,7 @@ fn tab3_git_view_clips_to_pane_height_and_scrolls_with_hits() {
         assert_eq!(top_lines[2], full_lines[2], "top starts at first row");
     }
 
-    let height = 10;
+    let height = 14;
     let top = render_panel_frame_with(
         &model,
         false,
@@ -3008,7 +3016,151 @@ fn tab3_header_renders_detached_and_unborn_labels() {
 
     let unborn = panel_git_model(panel_git_repo("repo", "unborn main", None, false));
     let text = render_panel_frame(&unborn, false, 60, &HashSet::new()).text;
-    assert!(text.contains("unborn main"), "{text}");
+    assert!(text.contains("main (no commits)"), "{text}");
+}
+
+fn tab3_assert_fits_and_hits(frame: &PanelFrame, width: usize) {
+    for line in frame.text.lines() {
+        assert!(
+            crate::render::visible_len(line) <= width,
+            "row exceeds {width}: {line:?}"
+        );
+    }
+    for hit in &frame.hits {
+        let col = hit.cols.map(|(start, _)| start).unwrap_or(0);
+        assert_eq!(
+            hit_at(frame, hit.row, col),
+            Some(&hit.target),
+            "hit mismatch at row {} col {} target {:?}",
+            hit.row,
+            col,
+            hit.target
+        );
+    }
+}
+
+fn tab3_assert_heading(frame: &PanelFrame, name: &str, count: usize, width: usize) {
+    let expected = crate::panel::render::with_meta(
+        false,
+        crate::panel::render::section_header(false, name),
+        &count.to_string(),
+        width,
+    );
+    assert!(
+        frame.text.lines().any(|line| line == expected),
+        "missing heading {name} {count} at width {width}:\n{}",
+        frame.text
+    );
+}
+
+fn tab3_repo_with_everything() -> GitHeader {
+    let now = chrono::Utc::now().timestamp();
+    let mut header = panel_git_repo("rex-explorer", "main", Some((1, 2)), true);
+    if let GitHeader::Repository(info) = &mut header {
+        info.changes = GitChangesSummary {
+            staged: 2,
+            unstaged: 1,
+            untracked: 1,
+            conflicted: 1,
+            files: vec![
+                GitChangeRow {
+                    side: GitChangeSide::Staged,
+                    kind: 'A',
+                    path: "staged.txt".into(),
+                    old_path: None,
+                    additions: Some(1),
+                    deletions: None,
+                    binary: false,
+                },
+                GitChangeRow {
+                    side: GitChangeSide::Staged,
+                    kind: 'M',
+                    path: "assets/logo.png".into(),
+                    old_path: None,
+                    additions: None,
+                    deletions: None,
+                    binary: true,
+                },
+                GitChangeRow {
+                    side: GitChangeSide::Unstaged,
+                    kind: 'M',
+                    path: "f1".into(),
+                    old_path: None,
+                    additions: Some(1),
+                    deletions: Some(0),
+                    binary: false,
+                },
+                GitChangeRow {
+                    side: GitChangeSide::Untracked,
+                    kind: '?',
+                    path: "untracked.txt".into(),
+                    old_path: None,
+                    additions: None,
+                    deletions: None,
+                    binary: false,
+                },
+                GitChangeRow {
+                    side: GitChangeSide::Conflicted,
+                    kind: 'U',
+                    path: "conflict.txt".into(),
+                    old_path: None,
+                    additions: None,
+                    deletions: None,
+                    binary: false,
+                },
+            ],
+            selected_file: None,
+        };
+        info.commits = vec![
+            GitCommitRow {
+                oid: "1".repeat(40),
+                subject: "feat: gitlens-like colors for every tab".into(),
+                author_time: now - 5 * 60,
+                graph: "◉ ".into(),
+                graph_lanes: vec![Some(0), None],
+            },
+            GitCommitRow {
+                oid: "2".repeat(40),
+                subject: "fix: drop old-frame drag events when a layer move lands".into(),
+                author_time: now - 18 * 60,
+                graph: "● ".into(),
+                graph_lanes: vec![Some(0), None],
+            },
+            GitCommitRow {
+                oid: "3".repeat(40),
+                subject: "merge feature".into(),
+                author_time: now - 2 * 3600,
+                graph: "├─╮ ".into(),
+                graph_lanes: vec![Some(0), Some(0), Some(1), None],
+            },
+        ];
+        info.branches = vec![
+            GitBranchRow {
+                name: "main".into(),
+                oid: "a".repeat(40),
+                current: true,
+                remote: false,
+                upstream: Some((1, 2)),
+            },
+            GitBranchRow {
+                name: "origin/main".into(),
+                oid: "b".repeat(40),
+                current: false,
+                remote: true,
+                upstream: None,
+            },
+        ];
+        info.tags = vec![GitTagRow {
+            name: "v1.0".into(),
+            oid: "c".repeat(40),
+        }];
+        info.stashes = vec![GitStashRow {
+            name: "stash@{0}".into(),
+            subject: "wip stash".into(),
+            author_time: now - 3600,
+        }];
+    }
+    header
 }
 
 #[test]
@@ -3039,9 +3191,12 @@ fn tab3_changes_section_counts_cap_clicks_fold_and_highlight() {
             } else {
                 GitChangeSide::Untracked
             },
-            kind: if index == 0 { 'M' } else { 'U' },
+            kind: if index == 0 { 'M' } else { '?' },
             path: format!("f{index}.txt"),
             old_path: None,
+            additions: if index == 0 { Some(1) } else { None },
+            deletions: if index == 0 { Some(0) } else { None },
+            binary: false,
         })
         .collect();
     if let GitHeader::Repository(info) = &mut header {
@@ -3057,9 +3212,12 @@ fn tab3_changes_section_counts_cap_clicks_fold_and_highlight() {
     let model = panel_git_model(header);
     let frame = render_panel_frame(&model, true, 60, &HashSet::new());
     let plain = strip_panel_ansi(&frame.text);
-    assert!(plain.contains("CHANGES 4"), "{plain}");
+    let changes_heading = crate::panel::render::with_meta(
+        false,
+        crate::panel::render::section_header(false, "CHANGES"),
+        "4",
+        60,
     assert!(
-        plain.contains("Staged 1  Unstaged 2  Untracked 1"),
         "{plain}"
     );
     assert!(plain.contains("f0.txt"), "{plain}");
@@ -3117,15 +3275,19 @@ fn tab3_changes_section_counts_cap_clicks_fold_and_highlight() {
     let mut collapsed = HashSet::new();
     collapsed.insert("git:changes".to_string());
     let folded = render_panel_frame(&model, false, 60, &collapsed);
-    assert!(folded.text.contains("▸ CHANGES 4"), "{}", folded.text);
+    assert!(
+        folded.text.lines().any(|line| line == changes_heading),
+        "folded keeps the count: {}",
+        folded.text
+    );
     assert!(
         !folded.text.contains("f0.txt"),
         "folded hides files: {}",
         folded.text
     );
     assert!(
-        !folded.text.contains("Staged 1"),
-        "folded hides counts: {}",
+        !folded.text.contains("  Staged"),
+        "folded hides groups: {}",
         folded.text
     );
 }
@@ -3173,6 +3335,9 @@ fn tab3_renders_truecolor_and_ansi16_git_roles() {
                 kind: 'M',
                 path: "a.rs".into(),
                 old_path: None,
+                additions: Some(2),
+                deletions: Some(1),
+                binary: false,
             }],
             selected_file: None,
         };
