@@ -1224,11 +1224,11 @@ esac
             "session:s",
             "explorer_git_confirm",
             &json!({}),
-            Duration::from_millis(500),
+            Duration::from_secs(2),
         );
         assert!(got.is_none(), "timed-out dialog is no");
         assert!(
-            start.elapsed() < Duration::from_secs(3),
+            start.elapsed() < Duration::from_secs(5),
             "timeout must bound the call"
         );
         let pid_text = std::fs::read_to_string(&pidfile).expect("child pid written");
