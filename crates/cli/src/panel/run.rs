@@ -844,7 +844,6 @@ pub(crate) fn run_panel_with_client(
                                     repo_root: info.root.clone(),
                                     path: worktree.path.clone(),
                                     name: worktree.name.clone(),
-                                    branch: worktree.branch.clone(),
                                     removable,
                                     selected: 0,
                                     anchor: click,
@@ -887,22 +886,22 @@ pub(crate) fn run_panel_with_client(
                                 },
                             );
                         }
-                        WorktreeMenuEffect::Remove {
-                            repo_root,
-                            path,
-                            name,
-                            branch,
-                        } => {
-                            let _ = action_gate.submit(
+                        WorktreeMenuEffect::Remove { repo_root, path } => {
+                            let submitted = action_gate.submit(
                                 &action_worker,
-                                ActionJob::RemoveWorktree {
+                                ActionJob::OpenGitWorktreeRemove {
                                     repo_root,
                                     path,
-                                    name,
-                                    branch,
                                     session_id: session_id.map(str::to_string),
                                 },
                             );
+                            if !submitted {
+                                action_notice = Some((
+                                    "cannot open worktree remove dialog: another action is running"
+                                        .to_string(),
+                                    std::time::Instant::now(),
+                                ));
+                            }
                         }
                         WorktreeMenuEffect::CopyPath { path } => {
                             let _ = action_gate.submit(

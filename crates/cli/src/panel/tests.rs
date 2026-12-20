@@ -2020,6 +2020,20 @@ impl RexClient for FakeRex {
         Ok(())
     }
 
+    fn open_git_worktree_remove(
+        &self,
+        repo: &std::path::Path,
+        path: &std::path::Path,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<()> {
+        self.log(format!(
+            "open-git-worktree-remove {} {} {session_id:?}",
+            repo.display(),
+            path.display()
+        ));
+        Ok(())
+    }
+
     fn open_in_viewer(
         &self,
         root: &std::path::Path,
@@ -4088,6 +4102,23 @@ fn git_header_click_job_runs_through_the_action_worker() {
         "graph call: {:?}",
         fake.calls()
     );
+    assert!(gate.submit(
+        &worker,
+        ActionJob::OpenGitWorktreeRemove {
+            repo_root: std::path::PathBuf::from("/work/sandx"),
+            path: std::path::PathBuf::from("/work/sandx-feat"),
+            session_id: Some("session:s".to_string()),
+        }
+    ));
+    let done = wait_completion(&worker, &wake_rx);
+    assert!(!done.navigation);
+    gate.complete(&done, std::time::Instant::now());
+    assert!(
+        fake.calls().iter().any(|call| call
+            == "open-git-worktree-remove /work/sandx /work/sandx-feat Some(\"session:s\")"),
+        "worktree remove call: {:?}",
+        fake.calls()
+    );
 }
 
 #[test]
@@ -4938,7 +4969,6 @@ fn tab3_worktree_menu_entries_removable_rules_and_effects() {
         repo_root: std::path::PathBuf::from("/work/repo"),
         path: std::path::PathBuf::from("/work/feat"),
         name: "feat".into(),
-        branch: Some("feature/x".into()),
         removable: true,
         selected: 0,
         anchor: crate::mouse::Click { row: 3, col: 1 },

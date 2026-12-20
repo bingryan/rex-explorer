@@ -89,7 +89,6 @@ pub(crate) struct WorktreeMenu {
     pub(crate) repo_root: std::path::PathBuf,
     pub(crate) path: std::path::PathBuf,
     pub(crate) name: String,
-    pub(crate) branch: Option<String>,
     pub(crate) removable: bool,
     pub(crate) selected: usize,
     pub(crate) anchor: crate::mouse::Click,
@@ -104,8 +103,6 @@ pub(crate) enum WorktreeMenuEffect {
     Remove {
         repo_root: std::path::PathBuf,
         path: std::path::PathBuf,
-        name: String,
-        branch: Option<String>,
     },
     CopyPath {
         path: std::path::PathBuf,
@@ -180,8 +177,6 @@ fn worktree_menu_activate(menu: &WorktreeMenu, index: usize) -> (Option<Worktree
             Some(WorktreeMenuEffect::Remove {
                 repo_root: menu.repo_root.clone(),
                 path: menu.path.clone(),
-                name: menu.name.clone(),
-                branch: menu.branch.clone(),
             }),
             true,
         ),

@@ -887,6 +887,155 @@ fn resolve_rex_bin() -> String {
     crate::panel::resolve_rex_bin()
 }
 
+fn canonical_or_self(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn same_worktree_path(left: &Path, right: &Path) -> bool {
+    canonical_or_self(left) == canonical_or_self(right)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SessionTerminalCwd {
+    window: String,
+    block: String,
+    cwd: PathBuf,
+}
+
+fn rex_session_view_with_bin(bin: &str, session: &str) -> Result<Value, String> {
+    let out = Command::new(bin)
+        .args([
+            "--autostart=false",
+            "-s",
+            session,
+            "api",
+            "call",
+            "session.view",
+        ])
+        .output()
+        .map_err(|error| format!("failed to run `{bin}`: {error}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!(
+                "`{bin} session.view` failed with exit status {}",
+                out.status
+            )
+        } else {
+            format!("`{bin} session.view` failed: {stderr}")
+        });
+    }
+    serde_json::from_slice(&out.stdout)
+        .map_err(|error| format!("invalid session.view JSON: {error}"))
+}
+
+fn process_cwd_with_bin(bin: &str, session: &str, block_id: &str) -> Option<PathBuf> {
+    let out = Command::new(bin)
+        .args([
+            "--autostart=false",
+            "-s",
+            session,
+            "api",
+            "call",
+            "com.superlogical.terminal.process",
+        ])
+        .arg(json!({ "block_id": block_id }).to_string())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    crate::panel::parse_process_cwd(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// The session's terminal blocks and their foreground cwds. One `session.view`
+/// query plus one process query per block, run off the render loop.
+fn session_terminal_cwds_with_bin(
+    bin: &str,
+    session: &str,
+) -> Result<Vec<SessionTerminalCwd>, String> {
+    let view = rex_session_view_with_bin(bin, session)?;
+    let windows = view
+        .get("windows")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "session.view returned no windows".to_string())?;
+    let mut terminals = Vec::new();
+    let mut seen_blocks: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for window in windows {
+        let window_id = window
+            .get("window_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let window_label = window
+            .get("label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .unwrap_or(window_id);
+        let Some(layers) = window.get("layers").and_then(Value::as_array) else {
+            continue;
+        };
+        for layer in layers {
+            let Some(blocks) = layer.get("blocks").and_then(Value::as_array) else {
+                continue;
+            };
+            for block in blocks {
+                let Some(block_id) = block.get("block_id").and_then(Value::as_str) else {
+                    continue;
+                };
+                if !seen_blocks.insert(block_id.to_string()) {
+                    continue;
+                }
+                let block_label = block
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|label| !label.is_empty())
+                    .unwrap_or(block_id);
+                let Some(cwd) = process_cwd_with_bin(bin, session, block_id) else {
+                    continue;
+                };
+                terminals.push(SessionTerminalCwd {
+                    window: window_label.to_string(),
+                    block: block_label.to_string(),
+                    cwd,
+                });
+            }
+        }
+    }
+    Ok(terminals)
+}
+
+/// Refuse removing a worktree when it is the pane's current worktree or any
+/// session terminal has its cwd inside it.
+fn remove_worktree_refusal_with_bin(
+    bin: &str,
+    session: &str,
+    repo_root: &Path,
+    path: &Path,
+    name: &str,
+) -> Result<(), String> {
+    if same_worktree_path(repo_root, path) {
+        return Err(format!(
+            "refusing to remove the current worktree: {}",
+            path.display()
+        ));
+    }
+    let target = canonical_or_self(path);
+    for terminal in session_terminal_cwds_with_bin(bin, session)? {
+        let cwd = canonical_or_self(&terminal.cwd);
+        if cwd.starts_with(&target) {
+            return Err(format!(
+                "cannot remove worktree {name}: in use by tab {} ({}) at {}",
+                terminal.window,
+                terminal.block,
+                terminal.cwd.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn read_pipe<R: Read + Send + 'static>(mut pipe: R, cap: usize) -> mpsc::Receiver<Vec<u8>> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
@@ -1307,6 +1456,11 @@ pub fn run_dialog_job_with_bin(bin: &str, session: &str, job: DialogJob) -> Dial
             name,
             branch,
         } => {
+            if let Err(reason) =
+                remove_worktree_refusal_with_bin(bin, session, &repo.root, &path, &name)
+            {
+                return DialogOutcome::Failed(reason);
+            }
             let ignored = match ignored_entries(&path) {
                 Ok(ignored) => ignored,
                 Err(error) => {
@@ -1316,14 +1470,18 @@ pub fn run_dialog_job_with_bin(bin: &str, session: &str, job: DialogJob) -> Dial
                 }
             };
             let request = remove_worktree_confirmation(&name, &path, branch.as_deref(), &ignored);
-            if run_confirm_with_bin(bin, session, &request) {
-                DialogOutcome::RemoveWorktree {
-                    repo,
-                    path,
-                    expected_ignored: ignored.count,
-                }
-            } else {
-                DialogOutcome::Cancelled
+            if !run_confirm_with_bin(bin, session, &request) {
+                return DialogOutcome::Cancelled;
+            }
+            if let Err(reason) =
+                remove_worktree_refusal_with_bin(bin, session, &repo.root, &path, &name)
+            {
+                return DialogOutcome::Failed(reason);
+            }
+            DialogOutcome::RemoveWorktree {
+                repo,
+                path,
+                expected_ignored: ignored.count,
             }
         }
         DialogJob::PruneWorktrees { repo, prunable } => {
@@ -1437,15 +1595,37 @@ pub fn finish_dialog(
             );
         }
         DialogOutcome::RemoveWorktree {
-            repo,
+            repo: _,
             path,
             expected_ignored,
         } => {
+            let ctx = match discover(&state.repo.root) {
+                Ok(ctx) => ctx,
+                Err(error) => {
+                    state.op.set_notice(
+                        false,
+                        format!("cannot refresh repository before removing worktree: {error}"),
+                        now,
+                    );
+                    return;
+                }
+            };
+            if same_worktree_path(&ctx.root, &path) {
+                state.op.set_notice(
+                    false,
+                    format!(
+                        "refusing to remove the current worktree: {}",
+                        path.display()
+                    ),
+                    now,
+                );
+                return;
+            }
             let _ = submit_write(
                 state,
                 writer,
                 WriteJob::RemoveWorktree {
-                    repo,
+                    repo: ctx,
                     path,
                     expected_ignored,
                 },
@@ -2257,7 +2437,13 @@ esac
 
         let cancel = fake_rex(
             tmp.path(),
-            "#!/bin/sh\nprintf '{\"confirmed\":false,\"why\":\"cancelled\"}\\n'\n",
+            r#"#!/bin/sh
+case " $* " in
+  *" session.view "*) printf '{"windows":[]}\n' ;;
+  *" explorer_git_confirm "*) printf '{"confirmed":false,"why":"cancelled"}\n' ;;
+  *) exit 1 ;;
+esac
+"#,
         );
         let outcome = run_dialog_job_with_bin(
             cancel.to_str().unwrap(),
@@ -2277,7 +2463,16 @@ esac
             "cancelled remove must not submit a write"
         );
 
-        let yes = fake_rex(tmp.path(), "#!/bin/sh\nprintf '{\"confirmed\":true}\\n'\n");
+        let yes = fake_rex(
+            tmp.path(),
+            r#"#!/bin/sh
+case " $* " in
+  *" session.view "*) printf '{"windows":[]}\n' ;;
+  *" explorer_git_confirm "*) printf '{"confirmed":true}\n' ;;
+  *) exit 1 ;;
+esac
+"#,
+        );
         let outcome = run_dialog_job_with_bin(
             yes.to_str().unwrap(),
             "session:s",
@@ -2321,7 +2516,16 @@ esac
         add_worktree(&ctx, &wt, NewWorktree::NewBranch("feature/x".into())).unwrap();
         std::fs::write(wt.join(".env"), "SECRET=1\n").unwrap();
 
-        let yes = fake_rex(tmp.path(), "#!/bin/sh\nprintf '{\"confirmed\":true}\\n'\n");
+        let yes = fake_rex(
+            tmp.path(),
+            r#"#!/bin/sh
+case " $* " in
+  *" session.view "*) printf '{"windows":[]}\n' ;;
+  *" explorer_git_confirm "*) printf '{"confirmed":true}\n' ;;
+  *) exit 1 ;;
+esac
+"#,
+        );
         let outcome = run_dialog_job_with_bin(
             yes.to_str().unwrap(),
             "session:s",
@@ -2345,6 +2549,77 @@ esac
         assert!(result.is_err(), "count grew; removal must abort");
         assert!(wt.join(".env").is_file());
         assert!(wt.join("second.env").is_file());
+    }
+
+    #[test]
+    fn remove_worktree_refuses_when_a_session_terminal_is_inside_the_target() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let (_repo_tmp, ctx) = test_repo();
+        let wt = tmp.path().join("feat");
+        add_worktree(&ctx, &wt, NewWorktree::NewBranch("feature/x".into())).unwrap();
+        let wt_canonical = std::fs::canonicalize(&wt).unwrap();
+        let script = format!(
+            r#"#!/bin/sh
+case " $* " in
+  *" session.view "*)
+    printf '%s\n' '{{"windows":[{{"window_id":"window:w1","label":"work","layers":[{{"blocks":[{{"block_id":"block:term","label":"shell"}}]}}]}}]}}' ;;
+  *" com.superlogical.terminal.process "*)
+    printf '%s\n' '{{"foreground":{{"cwd":{cwd:?}}}}}' ;;
+  *" explorer_git_confirm "*)
+    printf '{{"confirmed":true}}\n' ;;
+  *) exit 1 ;;
+esac
+"#,
+            cwd = wt_canonical.to_str().unwrap()
+        );
+        let rex = fake_rex(tmp.path(), &script);
+        let outcome = run_dialog_job_with_bin(
+            rex.to_str().unwrap(),
+            "session:s",
+            DialogJob::RemoveWorktree {
+                repo: ctx.clone(),
+                path: wt.clone(),
+                name: "feat".into(),
+                branch: Some("feature/x".into()),
+            },
+        );
+        match outcome {
+            DialogOutcome::Failed(reason) => {
+                assert!(reason.contains("tab work"), "{reason}");
+                assert!(reason.contains("shell"), "{reason}");
+            }
+            other => panic!("expected Failed refusal, got {other:?}"),
+        }
+        assert!(wt.is_dir(), "refused worktree stays intact");
+    }
+
+    #[test]
+    fn remove_worktree_refuses_the_current_repo_root_before_asking_session() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let (_repo_tmp, ctx) = test_repo();
+        let rex = fake_rex(tmp.path(), "#!/bin/sh\nexit 1\n");
+        let outcome = run_dialog_job_with_bin(
+            rex.to_str().unwrap(),
+            "session:s",
+            DialogJob::RemoveWorktree {
+                repo: ctx.clone(),
+                path: ctx.root.clone(),
+                name: "repo".into(),
+                branch: Some("main".into()),
+            },
+        );
+        match outcome {
+            DialogOutcome::Failed(reason) => {
+                assert!(reason.contains("current worktree"), "{reason}");
+            }
+            other => panic!("expected Failed refusal, got {other:?}"),
+        }
     }
 
     #[test]

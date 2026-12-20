@@ -60,6 +60,12 @@ pub(crate) trait RexClient: Send + Sync {
         repo: &std::path::Path,
         session_id: Option<&str>,
     ) -> anyhow::Result<()>;
+    fn open_git_worktree_remove(
+        &self,
+        repo: &std::path::Path,
+        path: &std::path::Path,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<()>;
 }
 
 /// Production implementation backed by the Rex CLI.
@@ -160,6 +166,15 @@ impl RexClient for SystemRexClient {
     ) -> anyhow::Result<()> {
         open_git_worktrees(repo, session_id)
     }
+
+    fn open_git_worktree_remove(
+        &self,
+        repo: &std::path::Path,
+        path: &std::path::Path,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<()> {
+        open_git_worktree_remove(repo, path, session_id)
+    }
 }
 
 /// One external action handed to the worker thread.
@@ -238,11 +253,9 @@ pub(crate) enum ActionJob {
         name: String,
         session_id: Option<String>,
     },
-    RemoveWorktree {
+    OpenGitWorktreeRemove {
         repo_root: std::path::PathBuf,
         path: std::path::PathBuf,
-        name: String,
-        branch: Option<String>,
         session_id: Option<String>,
     },
     CopyPath {
@@ -283,7 +296,7 @@ impl ActionJob {
             ActionJob::OpenGitWorktree { .. } => "open git worktree",
             ActionJob::OpenGitWorktrees { .. } => "open git worktrees",
             ActionJob::OpenWorktreeTab { .. } => "open worktree tab",
-            ActionJob::RemoveWorktree { .. } => "remove worktree",
+            ActionJob::OpenGitWorktreeRemove { .. } => "open worktree remove",
             ActionJob::CopyPath { .. } => "copy path",
         }
     }
@@ -505,18 +518,14 @@ fn run_job(client: &dyn RexClient, job: ActionJob) -> ActionResult {
                 session_id.as_deref(),
             )),
         },
-        ActionJob::RemoveWorktree {
+        ActionJob::OpenGitWorktreeRemove {
             repo_root,
             path,
-            name,
-            branch,
             session_id,
         } => ActionResult::Done {
-            error: result_error(crate::panel::actions::remove_worktree_with_confirm(
+            error: result_error(client.open_git_worktree_remove(
                 &repo_root,
                 &path,
-                &name,
-                branch.as_deref(),
                 session_id.as_deref(),
             )),
         },

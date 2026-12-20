@@ -868,38 +868,19 @@ pub(crate) fn open_worktree_tab(
     Ok(())
 }
 
-/// Confirm and remove a clean worktree from the Tab3 menu. The per-repository
-/// lock is held for the write; cancellation changes nothing.
-pub(crate) fn remove_worktree_with_confirm(
+/// Open the workspace Worktrees view with `path` selected and its Remove
+/// confirmation started. The sidebar never removes worktrees itself.
+pub(crate) fn open_git_worktree_remove(
     repo_root: &std::path::Path,
     path: &std::path::Path,
-    name: &str,
-    branch: Option<&str>,
     session_id: Option<&str>,
 ) -> anyhow::Result<()> {
     let session = session_id
         .filter(|id| !id.trim().is_empty())
-        .ok_or_else(|| anyhow::anyhow!("removing a worktree needs a Rex session id"))?;
-    let ignored = rex_explorer_core::git::worktree::ignored_entries(path)?;
-    let request =
-        crate::git_workspace::ops::remove_worktree_confirmation(name, path, branch, &ignored);
-    if !crate::git_workspace::ops::run_confirm(session, &request) {
-        return Ok(());
-    }
-    let ctx = rex_explorer_core::git::repo::discover(repo_root)?;
-    let dir = crate::git_workspace::socket::runtime_dir();
-    crate::lock::ensure_private_dir(&dir)?;
-    let lock_path = crate::git_workspace::ops::repo_lock_path(&ctx.root);
-    let _guard = crate::lock::acquire(&lock_path, std::time::Duration::from_millis(250)).map_err(
-        |error| {
-            if error.to_string().contains("held") {
-                anyhow::anyhow!(crate::git_workspace::ops::LOCK_HELD_MESSAGE)
-            } else {
-                anyhow::anyhow!(error.to_string())
-            }
-        },
-    )?;
-    rex_explorer_core::git::worktree::remove_worktree(&ctx, path, ignored.count)?;
+        .ok_or_else(|| {
+            anyhow::anyhow!("removing a worktree needs a Rex session: the panel's own is unknown")
+        })?;
+    crate::git_workspace::open::open_worktree_remove(session, repo_root, path)?;
     Ok(())
 }
 
