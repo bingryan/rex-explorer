@@ -1,0 +1,128 @@
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::Command;
+use std::sync::Mutex;
+
+use rex_explorer_cli::panel::{GitHeader, GitHeaderCache};
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+fn git_available() -> bool {
+    Command::new("git")
+        .arg("--version")
+        .output()
+        .map(|out| out.status.success())
+        .unwrap_or(false)
+}
+
+fn git_ok(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "init.defaultBranch=main",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .output()
+        .expect("git spawns");
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+struct GitBinGuard {
+    previous: Option<std::ffi::OsString>,
+}
+
+impl GitBinGuard {
+    fn set(path: &Path) -> Self {
+        let previous = std::env::var_os("REX_EXPLORER_GIT_BIN");
+        // Test-only env mutation; this binary's only test holds ENV_LOCK.
+        unsafe { std::env::set_var("REX_EXPLORER_GIT_BIN", path) };
+        Self { previous }
+    }
+}
+
+impl Drop for GitBinGuard {
+    fn drop(&mut self) {
+        match &self.previous {
+            Some(value) => unsafe { std::env::set_var("REX_EXPLORER_GIT_BIN", value) },
+            None => unsafe { std::env::remove_var("REX_EXPLORER_GIT_BIN") },
+        }
+    }
+}
+
+#[test]
+fn git_header_cache_runs_no_git_process_when_stamp_is_unchanged() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !git_available() {
+        return;
+    }
+    let real_git = String::from_utf8(
+        Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+    if real_git.is_empty() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git_ok(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+    git_ok(&repo, &["add", "a.txt"]);
+    git_ok(&repo, &["commit", "-q", "-m", "init"]);
+
+    let log = tmp.path().join("git-calls.log");
+    let wrapper = tmp.path().join("git-wrapper");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\necho \"$@\" >> \"{}\"\nexec \"{}\" \"$@\"\n",
+            log.display(),
+            real_git
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _guard = GitBinGuard::set(&wrapper);
+
+    let mut cache = GitHeaderCache::new();
+    let first = cache.refresh(Some(repo.clone()));
+    assert!(matches!(first, GitHeader::Repository(_)), "{first:?}");
+    let first_calls = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(!first_calls.is_empty(), "first refresh probes git");
+
+    let _ = std::fs::remove_file(&log);
+    let second = cache.refresh(Some(repo.clone()));
+    assert_eq!(second, first);
+    assert!(
+        !log.exists(),
+        "unchanged stamp must not spawn git: {:?}",
+        std::fs::read_to_string(&log).ok()
+    );
+
+    // An index change moves the stamp and re-runs the probes.
+    std::fs::write(repo.join("b.txt"), "b\n").unwrap();
+    git_ok(&repo, &["add", "b.txt"]);
+    let third = cache.refresh(Some(repo.clone()));
+    match third {
+        GitHeader::Repository(info) => assert!(info.dirty, "staged file is dirty"),
+        other => panic!("expected repository header, got {other:?}"),
+    }
+    assert!(log.exists(), "changed stamp must probe git again");
+}

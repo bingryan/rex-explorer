@@ -81,6 +81,13 @@ fn sync_state(session: &str, state: &GitWorkspaceState) {
     }
 }
 
+fn remove_runtime_files(session: &str, own_block: Option<&str>) {
+    let _ = std::fs::remove_file(socket::state_path(session));
+    if let Some(block) = own_block {
+        let _ = std::fs::remove_file(socket::socket_path(block));
+    }
+}
+
 fn paint(out: &mut impl Write, state: &GitWorkspaceState, sync: bool) -> std::io::Result<()> {
     let (rows, cols) = crate::viewer::terminal_size().unwrap_or((24, 80));
     let frame = render::render_frame(state, cols, rows, true);
@@ -186,7 +193,10 @@ pub fn run(
                         paint(&mut out, &state, sync)?;
                     }
                 }
-                Ok(layer::LayerEvent::BlockClosed) => break 'serve,
+                Ok(layer::LayerEvent::BlockClosed) => {
+                    remove_runtime_files(&session, own_block.as_deref());
+                    break 'serve;
+                }
                 Ok(layer::LayerEvent::ResizeFinished) => layers.finish_resize(),
                 Ok(layer::LayerEvent::StreamEnded) => {}
                 Err(_) => break,
@@ -224,6 +234,7 @@ pub fn run(
                 let intent = input::map_input(input);
                 let redraw = match intent {
                     input::Intent::Quit => {
+                        remove_runtime_files(&session, own_block.as_deref());
                         if let Err(error) = layers.close(&*rex, &session) {
                             eprintln!("git-workspace: {error}");
                         }
@@ -244,6 +255,7 @@ pub fn run(
                                     }
                                 }
                                 Some(render::TitleControl::Close) => {
+                                    remove_runtime_files(&session, own_block.as_deref());
                                     if let Err(error) = layers.close(&*rex, &session) {
                                         eprintln!("git-workspace: {error}");
                                     }
@@ -306,7 +318,7 @@ pub fn run(
     if let Some(bounds) = layers.poll_save(Instant::now() + layer::SAVE_DEBOUNCE) {
         let _ = layer::save_bounds(&bounds_file, bounds);
     }
-    let _ = std::fs::remove_file(socket::state_path(&session));
+    remove_runtime_files(&session, own_block.as_deref());
     stop.store(true, Ordering::Relaxed);
     Ok(())
 }
