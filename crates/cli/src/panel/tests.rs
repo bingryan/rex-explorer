@@ -3164,6 +3164,218 @@ fn tab3_repo_with_everything() -> GitHeader {
 }
 
 #[test]
+fn tab3_layout_dirty_repo_groups_stats_and_commit_times() {
+    let model = panel_git_model(tab3_repo_with_everything());
+    let rels = ["5m", "18m", "2h"];
+    let oids: Vec<String> = (1..=3).map(|n| n.to_string().repeat(40)).collect();
+    for width in [24usize, 34, 48] {
+        let frame = render_panel_frame(&model, false, width, &HashSet::new());
+        let plain = strip_panel_ansi(&frame.text);
+        tab3_assert_heading(&frame, "CHANGES", 5, width);
+        tab3_assert_heading(&frame, "COMMITS", 3, width);
+        tab3_assert_heading(&frame, "BRANCHES", 2, width);
+        tab3_assert_heading(&frame, "TAGS", 1, width);
+        tab3_assert_heading(&frame, "STASHES", 1, width);
+        for group in ["  Staged", "  Unstaged", "  Untracked", "  Conflicted"] {
+            assert!(
+                plain.contains(group),
+                "missing {group:?} at {width}:\n{plain}"
+            );
+        }
+        assert!(plain.contains("+1"), "staged stats at {width}:\n{plain}");
+        assert!(plain.contains("bin"), "binary stats at {width}:\n{plain}");
+        assert!(
+            plain.contains("+1 −0"),
+            "unstaged stats at {width}:\n{plain}"
+        );
+        let untracked_row = plain
+            .lines()
+            .find(|line| line.contains("untracked.txt"))
+            .expect("untracked row");
+        assert!(
+            !untracked_row.contains('+') && !untracked_row.contains("bin"),
+            "untracked row has no stats: {untracked_row:?}"
+        );
+        let branch_line = plain
+            .lines()
+            .find(|line| line.contains("  main"))
+            .expect("branch line");
+        if width >= 34 {
+            assert!(
+                branch_line.contains("● 5 changes"),
+                "dirty changes count at {width}: {branch_line:?}"
+            );
+        } else {
+            assert!(
+                !branch_line.contains("changes"),
+                "changes dropped before branch at {width}: {branch_line:?}"
+            );
+            assert!(branch_line.contains("main"), "{branch_line:?}");
+        }
+        assert!(branch_line.contains("↑1 ↓2"), "{branch_line:?}");
+        let lines: Vec<&str> = plain.lines().collect();
+        for (oid, rel) in oids.iter().zip(rels) {
+            let target = PanelTarget::OpenGitCommit {
+                repo: std::path::PathBuf::from("/work/rex-explorer"),
+                oid: oid.clone(),
+            };
+            let hit = click_for_target(&frame, &target).expect("commit hit");
+            let line = lines[hit.row];
+            if width >= 26 {
+                assert!(
+                    line.ends_with(rel),
+                    "commit row at {width} must end with {rel}: {line:?}"
+                );
+            } else {
+                assert!(
+                    !line.ends_with(rel),
+                    "time column dropped below 26 at {width}: {line:?}"
+                );
+            }
+        }
+        assert!(plain.contains("Open graph ›"), "{plain}");
+        tab3_assert_fits_and_hits(&frame, width);
+    }
+}
+
+#[test]
+fn tab3_layout_clean_repo_and_folded_counts() {
+    let clean = panel_git_model(panel_git_repo("rex-explorer", "main", Some((0, 0)), false));
+    for width in [24usize, 34, 48] {
+        let frame = render_panel_frame(&clean, false, width, &HashSet::new());
+        let plain = strip_panel_ansi(&frame.text);
+        assert!(plain.contains("working tree clean"), "{plain}");
+        assert!(!plain.contains("Staged 0"), "{plain}");
+        assert!(!plain.contains('↑'), "zero upstream hidden: {plain}");
+        assert!(
+            !plain.contains(crate::panel::render::DIRTY_MARKER),
+            "clean tree has no dirty marker: {plain}"
+        );
+        for (name, count) in [
+            ("CHANGES", 0),
+            ("COMMITS", 0),
+            ("BRANCHES", 0),
+            ("TAGS", 0),
+            ("STASHES", 0),
+        ] {
+            tab3_assert_heading(&frame, name, count, width);
+        }
+        tab3_assert_fits_and_hits(&frame, width);
+    }
+
+    let model = panel_git_model(tab3_repo_with_everything());
+    let collapsed: HashSet<String> = ["git:changes".to_string(), "git:commits".to_string()].into();
+    for width in [24usize, 34, 48] {
+        let frame = render_panel_frame(&model, false, width, &collapsed);
+        let plain = strip_panel_ansi(&frame.text);
+        for (name, count) in [
+            ("CHANGES", 5),
+            ("COMMITS", 3),
+            ("BRANCHES", 2),
+            ("TAGS", 1),
+            ("STASHES", 1),
+        ] {
+            tab3_assert_heading(&frame, name, count, width);
+        }
+        assert!(
+            !plain.contains("  Staged"),
+            "folded changes hides groups: {plain}"
+        );
+        assert!(
+            !plain.contains("gitlens"),
+            "folded commits hides rows: {plain}"
+        );
+        assert!(
+            !plain.contains("Open graph"),
+            "folded commits hides open graph: {plain}"
+        );
+        tab3_assert_fits_and_hits(&frame, width);
+    }
+}
+
+#[test]
+fn tab3_layout_caps_ten_file_rows_and_links_more_to_changes() {
+    let mut header = panel_git_repo("repo", "main", None, true);
+    if let GitHeader::Repository(info) = &mut header {
+        info.changes = GitChangesSummary {
+            staged: 12,
+            unstaged: 0,
+            untracked: 0,
+            conflicted: 0,
+            files: (0..12)
+                .map(|index| GitChangeRow {
+                    side: GitChangeSide::Staged,
+                    kind: 'M',
+                    path: format!("f{index}.txt"),
+                    old_path: None,
+                    additions: Some(10),
+                    deletions: Some(2),
+                    binary: false,
+                })
+                .collect(),
+            selected_file: None,
+        };
+    }
+    let model = panel_git_model(header);
+    for width in [24usize, 34, 48] {
+        let frame = render_panel_frame(&model, false, width, &HashSet::new());
+        let plain = strip_panel_ansi(&frame.text);
+        tab3_assert_heading(&frame, "CHANGES", 12, width);
+        assert!(plain.contains("f0.txt"), "{plain}");
+        assert!(plain.contains("f9.txt"), "{plain}");
+        assert!(!plain.contains("f10.txt"), "cap is 10 rows: {plain}");
+        assert!(plain.contains("+2 more"), "{plain}");
+        let more_row = plain
+            .lines()
+            .position(|line| line.contains("+2 more"))
+            .expect("more row");
+        let changes_target = PanelTarget::OpenGit {
+            repo: std::path::PathBuf::from("/work/repo"),
+        };
+        assert_eq!(hit_at(&frame, more_row, 0), Some(&changes_target));
+        tab3_assert_fits_and_hits(&frame, width);
+    }
+}
+
+#[test]
+fn tab3_layout_detached_and_unborn_head_lines() {
+    for width in [24usize, 34, 48] {
+        let detached = panel_git_model(panel_git_repo("repo", "abc1234", None, false));
+        let frame = render_panel_frame(&detached, false, width, &HashSet::new());
+        let plain = strip_panel_ansi(&frame.text);
+        assert!(plain.contains("  abc1234"), "{plain}");
+        tab3_assert_fits_and_hits(&frame, width);
+
+        let unborn = panel_git_model(panel_git_repo("repo", "unborn main", None, false));
+        let frame = render_panel_frame(&unborn, false, width, &HashSet::new());
+        let plain = strip_panel_ansi(&frame.text);
+        assert!(plain.contains("  main (no commits)"), "{plain}");
+        assert!(!plain.contains("unborn"), "{plain}");
+        tab3_assert_fits_and_hits(&frame, width);
+    }
+    let detached = panel_git_model(panel_git_repo("repo", "abc1234", None, false));
+    let frame = render_panel_frame_with_logos(
+        &detached,
+        true,
+        34,
+        None,
+        &HashSet::new(),
+        &HashMap::new(),
+        0,
+        false,
+        &crate::history::HistoryFeed::default(),
+        crate::git_palette::Palette::new(crate::git_palette::ColorDepth::TrueColor),
+    );
+    assert!(
+        frame
+            .text
+            .contains("\x1b[38;2;120;170;255m  abc1234\x1b[0m"),
+        "detached SHA painted in SHA color: {:?}",
+        frame.text
+    );
+}
+
+#[test]
 fn tab3_non_repo_shows_a_dim_note_and_no_click_target() {
     let model = panel_git_model(GitHeader::NotRepository);
     let frame = render_panel_frame(&model, false, 60, &HashSet::new());
@@ -3217,9 +3429,12 @@ fn tab3_changes_section_counts_cap_clicks_fold_and_highlight() {
         crate::panel::render::section_header(false, "CHANGES"),
         "4",
         60,
-    assert!(
-        "{plain}"
     );
+    assert!(plain.lines().any(|line| line == changes_heading), "{plain}");
+    assert!(!plain.contains("Staged 1"), "no counts line: {plain}");
+    assert!(plain.contains("  Staged"), "{plain}");
+    assert!(plain.contains("  Unstaged"), "{plain}");
+    assert!(plain.contains("  Untracked"), "{plain}");
     assert!(plain.contains("f0.txt"), "{plain}");
     assert!(plain.contains("f9.txt"), "{plain}");
     assert!(!plain.contains("f10.txt"), "10-file cap: {plain}");

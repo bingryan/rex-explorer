@@ -1947,8 +1947,241 @@ fn paint_compact_graph(palette: Palette, row: &GitCommitRow) -> String {
     out
 }
 
-/// Tab3's content: Repository header plus the CHANGES section. Non-repo roots
-/// show a dim note instead of an empty pane.
+/// The REPOSITORY header's second line: branch (or detached SHA / unborn
+/// branch), dirty change count, and upstream arrows, dropping the least
+/// important segments before the branch itself when the pane is narrow.
+fn render_git_head_line(info: &GitHeaderInfo, palette: Palette, width: usize) -> String {
+    let (branch_plain, branch_painted) = match info.head_kind {
+        GitHeadKind::Unborn => {
+            let name = info.head.strip_prefix("unborn ").unwrap_or(&info.head);
+            let plain = format!("  {name} (no commits)");
+            let painted = palette.dim(&plain);
+            (plain, painted)
+        }
+        GitHeadKind::Detached => {
+            let plain = format!("  {}", info.head);
+            let painted = palette.sha(&plain);
+            (plain, painted)
+        }
+        GitHeadKind::Branch => {
+            let plain = format!("  {}", info.head);
+            let painted = palette.branch(true, &plain);
+            (plain, painted)
+        }
+    };
+    let branch_len = crate::render::visible_len(&branch_plain);
+    if branch_len > width {
+        return palette.meta(&cut_to(&branch_plain, width));
+    }
+    let (changes_plain, changes_painted) = if info.dirty {
+        let plain = format!("  {DIRTY_MARKER} {} changes", info.changes.total());
+        let painted = palette.notice(NoticeKind::Waiting, &plain);
+        (plain, painted)
+    } else {
+        (String::new(), String::new())
+    };
+    let (upstream_plain, upstream_painted) = match info.upstream {
+        Some((ahead, behind)) if ahead > 0 || behind > 0 => {
+            let plain = format!("  ↑{ahead} ↓{behind}");
+            let painted = palette.meta(&plain);
+            (plain, painted)
+        }
+        _ => (String::new(), String::new()),
+    };
+    let changes_len = crate::render::visible_len(&changes_plain);
+    let upstream_len = crate::render::visible_len(&upstream_plain);
+    if branch_len + changes_len + upstream_len <= width {
+        format!("{branch_painted}{changes_painted}{upstream_painted}")
+    } else if branch_len + upstream_len <= width {
+        format!("{branch_painted}{upstream_painted}")
+    } else {
+        branch_painted
+    }
+}
+
+/// Right-hand stats for one change row: `+a −d`, `bin`, or nothing for an
+/// untracked file or one whose diff stats are unknown.
+fn git_change_stats(row: &GitChangeRow, palette: Palette) -> (String, String) {
+    if row.side == GitChangeSide::Untracked {
+        return (String::new(), String::new());
+    }
+    if row.binary {
+        return ("bin".to_string(), palette.meta("bin"));
+    }
+    match (row.additions, row.deletions) {
+        (Some(additions), Some(deletions)) => {
+            let plus = format!("+{additions}");
+            let minus = format!("−{deletions}");
+            let plain = format!("{plus} {minus}");
+            let painted = format!("{} {}", palette.plus(&plus), palette.minus(&minus));
+            (plain, painted)
+        }
+        (Some(additions), None) => {
+            let plus = format!("+{additions}");
+            let painted = palette.plus(&plus);
+            (plus, painted)
+        }
+        (None, Some(deletions)) => {
+            let minus = format!("−{deletions}");
+            let painted = palette.minus(&minus);
+            (minus, painted)
+        }
+        (None, None) => (String::new(), String::new()),
+    }
+}
+
+fn render_git_changes(
+    info: &GitHeaderInfo,
+    palette: Palette,
+    width: usize,
+    lines: &mut Vec<String>,
+    hits: &mut Vec<HitRow>,
+) {
+    let changes = &info.changes;
+    if changes.total() == 0 {
+        lines.push(palette.dim(&cut_to("  working tree clean", width)));
+        return;
+    }
+    let selected = changes.selected_file.as_deref();
+    let groups = [
+        (GitChangeSide::Staged, changes.staged, "Staged"),
+        (GitChangeSide::Unstaged, changes.unstaged, "Unstaged"),
+        (GitChangeSide::Untracked, changes.untracked, "Untracked"),
+        (GitChangeSide::Conflicted, changes.conflicted, "Conflicted"),
+    ];
+    const MAX_ROWS: usize = 10;
+    let mut shown = 0usize;
+    for (side, count, label) in groups {
+        if count == 0 {
+            continue;
+        }
+        lines.push(palette.dim(&cut_to(&format!("  {label}"), width)));
+        for row in changes.files.iter().filter(|row| row.side == side) {
+            if shown >= MAX_ROWS {
+                break;
+            }
+            let row_index = lines.len();
+            // `    ` + kind + `  `
+            let prefix_len = 7usize;
+            let (stats_plain, stats_painted) = git_change_stats(row, palette);
+            let stats_len = crate::render::visible_len(&stats_plain);
+            let include_stats = stats_len > 0 && width >= prefix_len + stats_len + 3;
+            let budget = if include_stats {
+                width - prefix_len - stats_len - 2
+            } else {
+                width.saturating_sub(prefix_len)
+            };
+            let display = row.display_path();
+            let fitted = fit_path(&display, budget);
+            let line = if prefix_len > width {
+                palette.meta(&cut_to(&format!("    {}  {display}", row.kind), width))
+            } else {
+                let path = if selected == Some(row.path.as_str()) {
+                    palette.bold(&fitted)
+                } else {
+                    fitted.clone()
+                };
+                let mut line = format!(
+                    "    {}  {path}",
+                    palette.change(row.kind, &row.kind.to_string())
+                );
+                if include_stats {
+                    let used = prefix_len + crate::render::visible_len(&fitted) + stats_len;
+                    line.push_str(&" ".repeat(width.saturating_sub(used)));
+                    line.push_str(&stats_painted);
+                }
+                line
+            };
+            lines.push(line);
+            hits.push(HitRow::whole_row(
+                row_index,
+                PanelTarget::OpenGitFile {
+                    repo: info.root.clone(),
+                    path: row.path.clone(),
+                    side: row.side,
+                },
+            ));
+            shown += 1;
+        }
+    }
+    let hidden = changes.total().saturating_sub(shown);
+    if hidden > 0 {
+        let row_index = lines.len();
+        lines.push(palette.dim(&cut_to(&format!("  +{hidden} more"), width)));
+        hits.push(HitRow::whole_row(
+            row_index,
+            PanelTarget::OpenGit {
+                repo: info.root.clone(),
+            },
+        ));
+    }
+}
+
+fn render_git_commits(
+    info: &GitHeaderInfo,
+    commits: &[&GitCommitRow],
+    palette: Palette,
+    width: usize,
+    lines: &mut Vec<String>,
+    hits: &mut Vec<HitRow>,
+) {
+    let now = chrono::Utc::now().timestamp();
+    let rels: Vec<String> = commits
+        .iter()
+        .map(|row| panel_rel_time(now, row.author_time))
+        .collect();
+    let show_time = width >= 26;
+    let time_col = rels
+        .iter()
+        .map(|rel| crate::render::visible_len(rel))
+        .max()
+        .unwrap_or(0)
+        .max(3);
+    for (index, row) in commits.iter().enumerate() {
+        let subject = sanitize_terminal_text(&row.subject);
+        let graph_len = crate::render::visible_len(&row.graph);
+        let prefix_len = 2 + graph_len + 1;
+        let rel = &rels[index];
+        let row_index = lines.len();
+        let line = if prefix_len >= width {
+            let plain = format!("  {} {subject}", row.graph);
+            palette.meta(&cut_to(&plain, width))
+        } else {
+            let subject_budget = if show_time {
+                width.saturating_sub(prefix_len + 1 + time_col)
+            } else {
+                width - prefix_len
+            };
+            let fitted = cut_to(&subject, subject_budget);
+            let mut line = String::from("  ");
+            line.push_str(&paint_compact_graph(palette, row));
+            line.push(' ');
+            if index == 0 {
+                line.push_str(&palette.bold(&fitted));
+            } else {
+                line.push_str(&fitted);
+            }
+            if show_time {
+                let used = prefix_len + crate::render::visible_len(&fitted);
+                let pad = width.saturating_sub(used + crate::render::visible_len(rel));
+                line.push_str(&" ".repeat(pad));
+                line.push_str(&palette.meta(rel));
+            }
+            line
+        };
+        lines.push(line);
+        hits.push(HitRow::whole_row(
+            row_index,
+            PanelTarget::OpenGitCommit {
+                repo: info.root.clone(),
+                oid: row.oid.clone(),
+            },
+        ));
+    }
+}
+
+/// Tab3's content: Repository header, CHANGES, COMMITS, and the ref sections.
+/// Non-repo roots show a dim note instead of an empty pane.
 pub(crate) fn render_git(
     model: &PanelModel,
     palette: Palette,
