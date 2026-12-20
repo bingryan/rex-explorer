@@ -507,6 +507,7 @@ fn ignored_directory_examples_show_bounded_file_counts() {
         directory: true,
         files: 1234,
         large: false,
+        unreadable: false,
     };
     assert_eq!(small.label(), "target/ (directory, 1 234 files)");
     let large = rex_explorer_core::git::worktree::IgnoredExample {
@@ -514,6 +515,7 @@ fn ignored_directory_examples_show_bounded_file_counts() {
         directory: true,
         files: 10_000,
         large: true,
+        unreadable: false,
     };
     assert_eq!(large.label(), "target/ (directory, 10 000+ files)");
     let file = rex_explorer_core::git::worktree::IgnoredExample {
@@ -521,8 +523,20 @@ fn ignored_directory_examples_show_bounded_file_counts() {
         directory: false,
         files: 0,
         large: false,
+        unreadable: false,
     };
     assert_eq!(file.label(), ".env");
+    let unreadable = rex_explorer_core::git::worktree::IgnoredExample {
+        path: "target/locked/".into(),
+        directory: true,
+        files: 0,
+        large: false,
+        unreadable: true,
+    };
+    assert_eq!(
+        unreadable.label(),
+        "target/locked/ (directory, cannot be read)"
+    );
 }
 
 #[test]

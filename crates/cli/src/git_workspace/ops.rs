@@ -859,17 +859,6 @@ pub fn remove_worktree_confirmation(
             .iter()
             .map(|example| crate::render::sanitize_terminal_line(&example.label()))
             .collect();
-        let names: Vec<String> = ignored
-            .capped
-            .iter()
-            .map(|entry| crate::render::sanitize_terminal_line(entry))
-            .collect();
-        let names = names.join(", ");
-        let verb = if ignored.capped.len() == 1 {
-            "is"
-        } else {
-            "are"
-        };
         let base = if examples.is_empty() {
             format!(
                 "Deletes the directory {path}, including {} ignored entries.",
@@ -882,9 +871,35 @@ pub fn remove_worktree_confirmation(
                 examples.join(", ")
             )
         };
+        let mut clauses = Vec::new();
+        if !ignored.capped.is_empty() {
+            let names: Vec<String> = ignored
+                .capped
+                .iter()
+                .map(|entry| crate::render::sanitize_terminal_line(entry))
+                .collect();
+            let names = names.join(", ");
+            let verb = if ignored.capped.len() == 1 {
+                "is"
+            } else {
+                "are"
+            };
+            clauses.push(format!(
+                "{names} {verb} too large to check ({} entries)",
+                ignored_walk_limit_label()
+            ));
+        }
+        if !ignored.unreadable.is_empty() {
+            let names: Vec<String> = ignored
+                .unreadable
+                .iter()
+                .map(|entry| crate::render::sanitize_terminal_line(entry))
+                .collect();
+            clauses.push(format!("{} cannot be read", names.join(", ")));
+        }
         let detail = format!(
-            "{base} {names} {verb} too large to check ({} entries). Everything in it will be deleted, including files added after this confirmation. The branch {branch} is kept.",
-            ignored_walk_limit_label()
+            "{base} {}. Everything in it will be deleted, including files added after this confirmation. The branch {branch} is kept.",
+            clauses.join(". ")
         );
         ConfirmRequest {
             title: format!("Remove worktree {name}?"),
@@ -2424,22 +2439,26 @@ esac
                     directory: false,
                     files: 0,
                     large: false,
+                    unreadable: false,
                 },
                 IgnoredExample {
                     path: "target/".to_string(),
                     directory: true,
                     files: 1234,
                     large: false,
+                    unreadable: false,
                 },
                 IgnoredExample {
                     path: "node_modules/".to_string(),
                     directory: true,
                     files: 2,
                     large: false,
+                    unreadable: false,
                 },
             ],
             digest: IgnoredDigest::default(),
             capped: Vec::new(),
+            unreadable: Vec::new(),
         };
         let remove = remove_worktree_confirmation(
             "feat",
@@ -2459,9 +2478,11 @@ esac
                 directory: false,
                 files: 0,
                 large: false,
+                unreadable: false,
             }],
             digest: IgnoredDigest::default(),
             capped: Vec::new(),
+            unreadable: Vec::new(),
         };
         let remove = remove_worktree_confirmation(
             "feat",
@@ -2486,9 +2507,11 @@ esac
                 directory: true,
                 files: 0,
                 large: true,
+                unreadable: false,
             }],
             digest: IgnoredDigest::default(),
             capped: vec!["target/".to_string()],
+            unreadable: Vec::new(),
         };
         let remove = remove_worktree_confirmation(
             "feat",
@@ -2922,6 +2945,34 @@ esac
         std::fs::write(target.join("zzz-new-user-file"), "new\n").unwrap();
         remove_worktree(&ctx, &wt, expected_ignored).unwrap();
         assert!(!wt.exists());
+    }
+
+    #[test]
+    fn remove_dialog_names_unreadable_ignored_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let (_repo_tmp, ctx) = test_repo();
+        std::fs::write(ctx.root.join(".gitignore"), "target/\n").unwrap();
+        git_ok(&ctx.root, &["add", ".gitignore"]);
+        git_ok(&ctx.root, &["commit", "-q", "-m", "ignore"]);
+        let wt = tmp.path().join("feat");
+        add_worktree(&ctx, &wt, NewWorktree::NewBranch("feature/x".into())).unwrap();
+        let locked = wt.join("target").join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let ignored = ignored_entries(&wt).unwrap();
+        let request = remove_worktree_confirmation("feat", &wt, Some("feature/x"), &ignored);
+        let detail = request.detail.as_deref().unwrap();
+        assert!(detail.contains("target/locked/"), "{detail}");
+        assert!(detail.contains("cannot be read"), "{detail}");
+        assert_eq!(
+            request.confirm,
+            "Remove worktree without checking ignored contents"
+        );
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     #[test]
