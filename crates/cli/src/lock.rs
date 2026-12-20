@@ -1,4 +1,4 @@
-//! A pid lock, so two processes cannot do the same one-shot job at once.
+//! A file lock, so two processes cannot do the same one-shot job at once.
 //!
 //! The case that needed it: every panel of a session backfills the tabs that
 //! have none. Two panels ticking at the same instant both read "this tab has
@@ -7,45 +7,34 @@
 //! config cannot help — those are separate processes with separate globals
 //! (the same failure rex-info's D12 documents and fixes the same way).
 //!
-//! The lock file is published *complete*: the pid goes to a unique file
-//! first, then `link()` makes it appear under the lock's name, which fails
-//! with `EEXIST` when another holder has it. A reader therefore never sees a
-//! half-written pid. A holder that died leaves its pid behind; a pid that is
-//! no longer running (or whose file holds no pid at all) is taken over.
+//! The lock is an `flock(LOCK_EX|LOCK_NB)` held on the lock file for the
+//! guard's lifetime. The kernel releases it when the holder exits, so there
+//! is no stale-pid takeover race; the pid is written inside for diagnostics
+//! only. The file is never unlinked, so every process locks the same inode.
 
+use std::io::{Seek, SeekFrom, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
-/// A held lock. Dropping it releases the lock.
+/// A held lock. Dropping it closes the file descriptor, releasing the flock.
 pub struct LockGuard {
-    path: PathBuf,
+    _file: std::fs::File,
 }
 
-impl Drop for LockGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
-/// Whether a process with this pid is running. `EPERM` counts as running: it
-/// exists, it just belongs to someone else.
-fn alive(pid: i32) -> bool {
-    if pid <= 0 {
-        return false;
-    }
-    // SAFETY: `kill(pid, 0)` performs the permission and existence checks
-    // without delivering a signal.
-    let rc = unsafe { libc::kill(pid, 0) };
-    if rc == 0 {
-        return true;
-    }
-    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-}
-
-/// The pid in an existing lock file, or `None` when the file is gone or does
-/// not hold one. A file without a pid was damaged, never caught mid-write.
 fn holder(path: &Path) -> Option<i32> {
     let text = std::fs::read_to_string(path).ok()?;
     text.trim().parse::<i32>().ok().filter(|pid| *pid > 0)
+}
+
+fn try_flock(file: &std::fs::File) -> std::io::Result<()> {
+    // SAFETY: `file` owns a valid descriptor for the duration of the call.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
 }
 
 /// Takes the lock at `path`, waiting for a live holder up to `timeout`.
@@ -56,43 +45,38 @@ pub fn acquire(path: &Path, timeout: std::time::Duration) -> anyhow::Result<Lock
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let unique = path.with_extension(format!("{}.{}", std::process::id(), unique_suffix()));
-    std::fs::write(&unique, std::process::id().to_string())?;
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
     let deadline = std::time::Instant::now() + timeout;
     loop {
-        match std::fs::hard_link(&unique, path) {
-            Ok(()) => {
-                let _ = std::fs::remove_file(&unique);
-                return Ok(LockGuard {
-                    path: path.to_path_buf(),
-                });
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                // Held by a live process: wait. Held by a dead one: take it
-                // over. Removing between the read and the unlink can only
-                // make the next `hard_link` succeed, which is what we want.
-                if let Some(pid) = holder(path)
-                    && alive(pid)
-                {
-                    if std::time::Instant::now() >= deadline {
-                        let _ = std::fs::remove_file(&unique);
-                        anyhow::bail!("the lock at {} is held by pid {pid}", path.display());
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                    continue;
+        match try_flock(&file) {
+            Ok(()) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                if std::time::Instant::now() >= deadline {
+                    let suffix = holder(path)
+                        .map(|pid| format!(" by pid {pid}"))
+                        .unwrap_or_default();
+                    anyhow::bail!("the lock at {} is held{suffix}", path.display());
                 }
-                let _ = std::fs::remove_file(path);
+                std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            Err(e) => {
-                let _ = std::fs::remove_file(&unique);
-                return Err(e.into());
-            }
+            Err(error) => return Err(error.into()),
         }
     }
+    file.set_len(0)?;
+    file.seek(SeekFrom::Start(0))?;
+    write!(file, "{}", std::process::id())?;
+    file.flush()?;
+    Ok(LockGuard { _file: file })
 }
 
-/// A name suffix no other process can reuse at the same instant, so two
-/// publishers never write the same unique file.
+/// A name suffix no other test can reuse at the same instant.
+#[cfg(test)]
 fn unique_suffix() -> u128 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -188,6 +172,108 @@ mod tests {
         std::fs::write(&path, "not a pid").unwrap();
         assert!(acquire(&path, std::time::Duration::from_millis(10)).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_acquires_have_exactly_one_winner() {
+        use std::sync::{Arc, Condvar, Mutex, mpsc};
+        let dir = std::env::temp_dir().join(format!("rex-lock-test-{}", unique_suffix()));
+        let path = dir.join("race.lock");
+        let threads = 16;
+        let barrier = Arc::new(std::sync::Barrier::new(threads));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let (tx, rx) = mpsc::channel();
+        let mut handles = Vec::new();
+        for _ in 0..threads {
+            let path = path.clone();
+            let barrier = Arc::clone(&barrier);
+            let release = Arc::clone(&release);
+            let tx = tx.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                let guard = acquire(&path, std::time::Duration::from_millis(0));
+                let won = guard.is_ok();
+                let _ = tx.send(won);
+                if let Ok(guard) = guard {
+                    let (lock, cvar) = &*release;
+                    let mut released = lock.lock().unwrap();
+                    while !*released {
+                        released = cvar.wait(released).unwrap();
+                    }
+                    drop(guard);
+                }
+            }));
+        }
+        drop(tx);
+        let results: Vec<bool> = (0..threads).map(|_| rx.recv().unwrap()).collect();
+        assert_eq!(results.len(), threads);
+        assert_eq!(
+            results.iter().filter(|won| **won).count(),
+            1,
+            "exactly one contender must win"
+        );
+        {
+            let (lock, cvar) = &*release;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert!(
+            acquire(&path, std::time::Duration::from_millis(10)).is_ok(),
+            "lock is free after the winner releases it"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn killed_holder_releases_the_lock() {
+        use std::process::{Command, Stdio};
+        let dir = std::env::temp_dir().join(format!("rex-lock-test-{}", unique_suffix()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("child.lock");
+        let ready = dir.join("ready");
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["holder_child", "--ignored", "--nocapture"])
+            .env("REX_LOCK_TEST_PATH", &path)
+            .env("REX_LOCK_TEST_READY", &ready)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !ready.exists() {
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                panic!("lock holder child did not start");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            acquire(&path, std::time::Duration::from_millis(50)).is_err(),
+            "live holder blocks the lock"
+        );
+        child.kill().unwrap();
+        let _ = child.wait();
+        assert!(
+            acquire(&path, std::time::Duration::from_secs(1)).is_ok(),
+            "kernel releases the flock when the holder is killed"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore]
+    fn holder_child() {
+        let Ok(path) = std::env::var("REX_LOCK_TEST_PATH") else {
+            return;
+        };
+        let path = PathBuf::from(path);
+        let _guard = acquire(&path, std::time::Duration::from_secs(2)).expect("child acquires");
+        let ready = std::env::var("REX_LOCK_TEST_READY").expect("ready path");
+        std::fs::write(ready, "ready").unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(60));
     }
 
     #[test]
