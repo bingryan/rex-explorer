@@ -97,9 +97,14 @@ fn paint(out: &mut impl Write, state: &GitWorkspaceState, sync: bool) -> std::io
 }
 
 static RESIZED: AtomicBool = AtomicBool::new(false);
+static TERMINATE: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn on_resize(_: libc::c_int) {
     RESIZED.store(true, Ordering::Relaxed);
+}
+
+extern "C" fn on_terminate(_: libc::c_int) {
+    TERMINATE.store(true, Ordering::Relaxed);
 }
 
 fn submit_resize(
@@ -173,8 +178,17 @@ pub fn run(
     // SAFETY: the handler only stores to an atomic.
     unsafe {
         libc::signal(libc::SIGWINCH, on_resize as *const () as libc::sighandler_t);
+        libc::signal(
+            libc::SIGHUP,
+            on_terminate as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGTERM,
+            on_terminate as *const () as libc::sighandler_t,
+        );
     }
     RESIZED.store(false, Ordering::Relaxed);
+    TERMINATE.store(false, Ordering::Relaxed);
 
     let mut out = std::io::stdout();
     let sync = crate::render::synchronized_output(true);
@@ -182,6 +196,9 @@ pub fn run(
     paint(&mut out, &state, sync)?;
 
     'serve: loop {
+        if TERMINATE.load(Ordering::Relaxed) {
+            break 'serve;
+        }
         loop {
             match layer_rx.try_recv() {
                 Ok(layer::LayerEvent::SessionViewChanged) => {
