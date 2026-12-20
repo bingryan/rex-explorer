@@ -2820,10 +2820,18 @@ fn tab3_commits_branches_tags_and_stashes_sections_render_fold_and_click() {
     assert!(plain.contains("STASHES"), "{plain}");
     assert!(plain.contains("│ │ │ │ …"), "compact graph: {plain}");
     assert!(plain.contains("subject 0"), "{plain}");
-    assert!(plain.contains("subject 19"), "{plain}");
+    assert!(plain.contains("subject 4"), "{plain}");
+    assert!(!plain.contains("subject 5"), "5-row preview: {plain}");
+    assert!(plain.contains("+15 more"), "{plain}");
     assert!(!plain.contains("subject 20"), "capped at 20: {plain}");
+    tab3_assert_heading(&frame, "COMMITS", 20, 60);
     assert!(plain.contains("2h"), "rel-time shown when wide: {plain}");
     assert!(plain.contains("Open graph ›"), "{plain}");
+    let more_commits = PanelTarget::MoreGit {
+        section: "commits".into(),
+    };
+    let click = click_for_target(&frame, &more_commits).expect("commits more hit");
+    assert_eq!(hit_at(&frame, click.row, click.col), Some(&more_commits));
     assert!(
         plain.contains("origin/main"),
         "branches preview open by default: {plain}"
@@ -2854,9 +2862,10 @@ fn tab3_commits_branches_tags_and_stashes_sections_render_fold_and_click() {
     }
 
     // Unfold stashes (presence in the set = open; branches/tags are open
-    // by default and fold when present).
+    // by default and fold when present) and expand commits.
     let mut expanded = HashSet::new();
     expanded.insert("git:stashes".to_string());
+    expanded.insert("git:commits:all".to_string());
     let frame = render_panel_frame(&model, false, 60, &expanded);
     let plain = strip_panel_ansi(&frame.text);
     assert!(plain.contains("● main  ↑2 ↓1"), "{plain}");
@@ -2891,6 +2900,8 @@ fn tab3_commits_branches_tags_and_stashes_sections_render_fold_and_click() {
     let frame = render_panel_frame(&model, false, 60, &folded);
     let plain = strip_panel_ansi(&frame.text);
     assert!(!plain.contains("subject 0"), "{plain}");
+    assert!(!plain.contains("+15 more"), "{plain}");
+    assert!(!plain.contains("◂ show less"), "{plain}");
     assert!(!plain.contains("Open graph ›"), "{plain}");
     assert!(!plain.contains("origin/main"), "{plain}");
     assert!(!plain.contains("v1.0"), "{plain}");
@@ -2905,6 +2916,21 @@ fn tab3_commits_branches_tags_and_stashes_sections_render_fold_and_click() {
         .find(|line| line.contains("subject 0"))
         .expect("narrow commit row");
     assert!(!row.contains("2h"), "rel-time hidden when narrow: {row:?}");
+}
+
+fn git_commit_fixture(index: usize) -> GitCommitRow {
+    let graph = match index % 3 {
+        0 => "●         ",
+        1 => "│ ●       ",
+        _ => "│ │ ●     ",
+    };
+    GitCommitRow {
+        oid: format!("{index:040x}"),
+        subject: format!("commit {index}"),
+        author_time: 1_700_000_000 - index as i64,
+        graph: graph.to_string(),
+        graph_lanes: Vec::new(),
+    }
 }
 
 #[test]

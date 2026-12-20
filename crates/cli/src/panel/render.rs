@@ -2316,9 +2316,11 @@ pub(crate) fn render_git(
             }
             lines.push(String::new());
 
-            // COMMITS section (open by default): compact graph, 20 commits.
+            // COMMITS section (open by default): compact graph, 5-row preview
+            // of the same 20-row allocator run (lanes never change on expand).
             let commits: Vec<&GitCommitRow> = info.commits.iter().take(20).collect();
             let folded = collapsed.contains("git:commits");
+            let expanded = collapsed.contains("git:commits:all");
             let heading_row = lines.len();
             lines.push(with_meta(
                 color,
@@ -2333,7 +2335,35 @@ pub(crate) fn render_git(
                 },
             ));
             if !folded {
-                render_git_commits(info, &commits, palette, width, lines, hits);
+                let preview: Vec<&GitCommitRow> = commits.iter().copied().take(5).collect();
+                let shown: &[&GitCommitRow] = if expanded { &commits } else { &preview };
+                let hidden = if expanded {
+                    0
+                } else {
+                    commits.len().saturating_sub(preview.len())
+                };
+                render_git_commits(info, shown, palette, width, lines, hits);
+                if expanded && commits.len() > 5 {
+                    render_git_more_row(
+                        palette,
+                        width,
+                        lines,
+                        hits,
+                        "commits",
+                        "◂ show less",
+                        hover_content_row,
+                    );
+                } else if hidden > 0 {
+                    render_git_more_row(
+                        palette,
+                        width,
+                        lines,
+                        hits,
+                        "commits",
+                        &format!("+{hidden} more"),
+                        hover_content_row,
+                    );
+                }
                 let graph_row = lines.len();
                 lines.push(palette.accent(&cut_to("  Open graph ›", width)));
                 hits.push(HitRow::whole_row(
