@@ -12,7 +12,7 @@ use super::state::GitWorkspaceState;
 pub const ICON: char = '\u{e702}';
 const LEFT_PAD: &str = "  ";
 const RIGHT_PAD: &str = "  ";
-const TITLE_CONTROLS: &str = "—   ⤢   ✕";
+pub const TITLE_CONTROLS: &str = "—   ⤢   ✕";
 const FOOTER_HINT: &str = "b back · r refresh · q close";
 const CLEAR: &str = "\x1b[2J\x1b[H";
 
@@ -71,17 +71,56 @@ fn cyan(color: bool, text: &str) -> String {
     }
 }
 
+fn pad_len(cols: usize) -> usize {
+    if cols >= LEFT_PAD.len() + RIGHT_PAD.len() {
+        LEFT_PAD.len()
+    } else {
+        0
+    }
+}
+
 fn content_width(cols: usize) -> usize {
-    cols.saturating_sub(LEFT_PAD.len() + RIGHT_PAD.len()).max(1)
+    cols.saturating_sub(2 * pad_len(cols)).max(1)
 }
 
 fn finish_row(content: &str, cols: usize) -> String {
-    let pad = if cols >= LEFT_PAD.len() + RIGHT_PAD.len() {
+    let pad = if pad_len(cols) > 0 {
         (LEFT_PAD, RIGHT_PAD)
     } else {
         ("", "")
     };
     format!("{}{content}{}\x1b[K", pad.0, pad.1)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TitleControl {
+    Minimize,
+    Maximize,
+    Close,
+}
+
+/// Which title-bar control, if any, occupies `col` on the title row.
+pub fn title_control_at(cols: usize, col: usize) -> Option<TitleControl> {
+    let width = content_width(cols);
+    let pad = pad_len(cols);
+    if col < pad || col >= pad + width {
+        return None;
+    }
+    let controls_len = chars_len(TITLE_CONTROLS);
+    let start = if width <= controls_len + 1 {
+        pad
+    } else {
+        pad + width - controls_len
+    };
+    if col == start {
+        Some(TitleControl::Minimize)
+    } else if col == start + 4 {
+        Some(TitleControl::Maximize)
+    } else if col == start + 8 {
+        Some(TitleControl::Close)
+    } else {
+        None
+    }
 }
 
 fn title_content(state: &GitWorkspaceState, cols: usize, color: bool) -> String {
@@ -167,6 +206,11 @@ pub fn render_frame(state: &GitWorkspaceState, cols: usize, rows: usize, color: 
     let rows = rows.max(1);
     let body_rows = if rows >= 2 { rows - 1 } else { rows };
     let mut body: Vec<String> = Vec::with_capacity(rows);
+    if body_rows >= 2 {
+        // Top padding row; together with the title row below it, this is the
+        // drag handle for the floating layer.
+        body.push(finish_row("", cols));
+    }
     body.push(finish_row(&title_content(state, cols, color), cols));
     if body.len() < body_rows {
         body.push(finish_row("", cols));
@@ -234,7 +278,7 @@ mod tests {
     fn width_tiers_hide_metadata_then_refs() {
         let state = state_with("feature/branch");
         let wide = render_frame(&state, 80, 6, false);
-        let wide_title = rows_of(&wide)[0];
+        let wide_title = rows_of(&wide)[1];
         assert!(
             wide_title.contains("myrepo"),
             "wide title shows repo: {wide_title:?}"
@@ -245,7 +289,7 @@ mod tests {
         );
 
         let medium = render_frame(&state, 60, 6, false);
-        let medium_title = rows_of(&medium)[0];
+        let medium_title = rows_of(&medium)[1];
         assert!(
             !medium_title.contains("myrepo"),
             "medium title hides metadata/repo: {medium_title:?}"
@@ -256,7 +300,7 @@ mod tests {
         );
 
         let narrow = render_frame(&state, 35, 6, false);
-        let narrow_title = rows_of(&narrow)[0];
+        let narrow_title = rows_of(&narrow)[1];
         assert!(
             !narrow_title.contains("myrepo"),
             "narrow title hides metadata: {narrow_title:?}"
@@ -289,10 +333,33 @@ mod tests {
     fn title_row_has_icon_title_and_window_controls() {
         let state = state_with("main");
         let frame = render_frame(&state, 80, 5, true);
-        let title = rows_of(&frame)[0];
+        let title = rows_of(&frame)[1];
         assert!(title.contains(ICON), "icon: {title:?}");
         assert!(title.contains("Changes"), "title: {title:?}");
         assert!(title.contains("—   ⤢   ✕"), "controls: {title:?}");
+    }
+
+    #[test]
+    fn title_control_hit_columns_match_the_rendered_glyphs() {
+        let state = state_with("main");
+        let cols = 80;
+        let frame = render_frame(&state, cols, 6, false);
+        let title = rows_of(&frame)[1];
+        let chars: Vec<char> = title.chars().collect();
+        let minimize = chars.iter().position(|c| *c == '—').unwrap();
+        let maximize = chars.iter().position(|c| *c == '⤢').unwrap();
+        let close = chars.iter().position(|c| *c == '✕').unwrap();
+        assert_eq!(
+            title_control_at(cols, minimize),
+            Some(TitleControl::Minimize)
+        );
+        assert_eq!(
+            title_control_at(cols, maximize),
+            Some(TitleControl::Maximize)
+        );
+        assert_eq!(title_control_at(cols, close), Some(TitleControl::Close));
+        assert_eq!(title_control_at(cols, 0), None);
+        assert_eq!(title_control_at(cols, minimize + 1), None);
     }
 
     #[test]

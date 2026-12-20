@@ -7,13 +7,14 @@ use std::io::{IsTerminal, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
 use rex_explorer_core::git::repo::{Oid, RepoPath, discover};
 
 pub mod input;
+pub mod layer;
 pub mod render;
 pub mod state;
 
@@ -70,6 +71,19 @@ extern "C" fn on_resize(_: libc::c_int) {
     RESIZED.store(true, Ordering::Relaxed);
 }
 
+fn submit_resize(
+    rex: Arc<dyn layer::RexLayer>,
+    session: String,
+    layer_id: String,
+    bounds: layer::Bounds,
+    tx: std::sync::mpsc::Sender<layer::LayerEvent>,
+) {
+    std::thread::spawn(move || {
+        let _ = rex.resize_layer(&session, &layer_id, bounds);
+        let _ = tx.send(layer::LayerEvent::ResizeFinished);
+    });
+}
+
 /// Entry point for `rex-explorer git-workspace`.
 pub fn run(
     session: String,
@@ -88,6 +102,27 @@ pub fn run(
     let initial = initial_view(view, sha, file)?;
     let mut state = GitWorkspaceState::with_view(repo_ctx, initial);
 
+    let rex: Arc<dyn layer::RexLayer> = Arc::new(layer::SystemRexLayer::new());
+    let bounds_file = layer::bounds_path(&crate::data_dir());
+    let saved = layer::load_bounds(&bounds_file).unwrap_or(layer::DEFAULT_BOUNDS);
+    let mut layers = layer::LayerController::new(saved);
+    let own_block = std::env::var("REX_BLOCK")
+        .ok()
+        .map(|b| b.trim().to_string())
+        .filter(|b| !b.is_empty());
+    let (layer_tx, layer_rx) = std::sync::mpsc::channel::<layer::LayerEvent>();
+    let _event_stream = match own_block.as_deref() {
+        Some(block) => {
+            if let Ok(view) = rex.session_view(&session)
+                && let Some(own) = layer::find_own_layer(&view, block)
+            {
+                layers.set_initial_layer(own);
+            }
+            rex.spawn_events(&session, block, layer_tx.clone())
+        }
+        None => None,
+    };
+
     let _mouse = crate::mouse::MouseMode::enable()?;
     let stop = Arc::new(AtomicBool::new(false));
     let (input_tx, input_rx) = std::sync::mpsc::channel::<crate::mouse::PanelInput>();
@@ -102,15 +137,88 @@ pub fn run(
     let sync = crate::render::synchronized_output(true);
     paint(&mut out, &state, sync)?;
 
-    loop {
+    'serve: loop {
+        loop {
+            match layer_rx.try_recv() {
+                Ok(layer::LayerEvent::SessionViewChanged) => {
+                    if let Some(block) = own_block.as_deref()
+                        && let Ok(view) = rex.session_view(&session)
+                    {
+                        let own = layer::find_own_layer(&view, block);
+                        layers.on_view_changed(own, Instant::now());
+                        paint(&mut out, &state, sync)?;
+                    }
+                }
+                Ok(layer::LayerEvent::BlockClosed) => break 'serve,
+                Ok(layer::LayerEvent::ResizeFinished) => layers.finish_resize(),
+                Ok(layer::LayerEvent::StreamEnded) => {}
+                Err(_) => break,
+            }
+        }
+        if let Some(bounds) = layers.poll_save(Instant::now()) {
+            let _ = layer::save_bounds(&bounds_file, bounds);
+        }
         if RESIZED.swap(false, Ordering::Relaxed) {
             paint(&mut out, &state, sync)?;
         }
-        match input_rx.recv_timeout(Duration::from_millis(50)) {
+        match input_rx.recv_timeout(Duration::from_millis(20)) {
             Ok(input) => {
                 let intent = input::map_input(input);
                 let redraw = match intent {
-                    input::Intent::Quit => break,
+                    input::Intent::Quit => {
+                        if let Err(error) = layers.close(&*rex, &session) {
+                            eprintln!("git-workspace: {error}");
+                        }
+                        break 'serve;
+                    }
+                    input::Intent::Click(click) => {
+                        let (rows, cols) = crate::viewer::terminal_size().unwrap_or((24, 80));
+                        if click.row == 1 {
+                            match render::title_control_at(cols, click.col) {
+                                Some(render::TitleControl::Minimize) => {
+                                    if let Err(error) = layers.minimize(&*rex, &session) {
+                                        eprintln!("git-workspace: {error}");
+                                    }
+                                }
+                                Some(render::TitleControl::Maximize) => {
+                                    if let Err(error) = layers.toggle_maximize(&*rex, &session) {
+                                        eprintln!("git-workspace: {error}");
+                                    }
+                                }
+                                Some(render::TitleControl::Close) => {
+                                    if let Err(error) = layers.close(&*rex, &session) {
+                                        eprintln!("git-workspace: {error}");
+                                    }
+                                    break 'serve;
+                                }
+                                None => {
+                                    layers.drag_start(click.col, click.row, cols, rows);
+                                }
+                            }
+                        } else if click.row == 0 {
+                            layers.drag_start(click.col, click.row, cols, rows);
+                        }
+                        false
+                    }
+                    input::Intent::Drag(click) => {
+                        if let Some(bounds) = layers.drag_move(click.col, click.row, Instant::now())
+                            && let Some(layer_id) = layers.layer_id().map(str::to_string)
+                        {
+                            submit_resize(
+                                Arc::clone(&rex),
+                                session.clone(),
+                                layer_id,
+                                bounds,
+                                layer_tx.clone(),
+                            );
+                        }
+                        false
+                    }
+                    input::Intent::Focus(false) => {
+                        layers.drag_cancel();
+                        false
+                    }
+                    input::Intent::Focus(true) => false,
                     input::Intent::Back => state.back(),
                     input::Intent::Refresh | input::Intent::Wake => {
                         state.bump_generation();
@@ -124,8 +232,8 @@ pub fn run(
                         state.scroll_by(3);
                         true
                     }
-                    // Selection, open, write actions, and layer controls are
-                    // filled in by the Changes/Graph and layer phases.
+                    // Selection, open, and write actions arrive with the
+                    // Changes/Graph phases.
                     _ => false,
                 };
                 if redraw {
@@ -133,8 +241,11 @@ pub fn run(
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break 'serve,
         }
+    }
+    if let Some(bounds) = layers.poll_save(Instant::now() + layer::SAVE_DEBOUNCE) {
+        let _ = layer::save_bounds(&bounds_file, bounds);
     }
     stop.store(true, Ordering::Relaxed);
     Ok(())
