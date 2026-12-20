@@ -889,6 +889,20 @@ pub fn remove_worktree_confirmation(
                 ignored_walk_limit_label()
             ));
         }
+        if !ignored.not_checked.is_empty() {
+            let names: Vec<String> = ignored
+                .not_checked
+                .iter()
+                .map(|entry| crate::render::sanitize_terminal_line(entry))
+                .collect();
+            let names = names.join(", ");
+            let verb = if ignored.not_checked.len() == 1 {
+                "was"
+            } else {
+                "were"
+            };
+            clauses.push(format!("{names} {verb} not checked (ran out of time)"));
+        }
         if !ignored.unreadable.is_empty() {
             let names: Vec<String> = ignored
                 .unreadable
@@ -2440,6 +2454,7 @@ esac
                     files: 0,
                     large: false,
                     unreadable: false,
+                    not_checked: false,
                 },
                 IgnoredExample {
                     path: "target/".to_string(),
@@ -2447,6 +2462,7 @@ esac
                     files: 1234,
                     large: false,
                     unreadable: false,
+                    not_checked: false,
                 },
                 IgnoredExample {
                     path: "node_modules/".to_string(),
@@ -2454,10 +2470,12 @@ esac
                     files: 2,
                     large: false,
                     unreadable: false,
+                    not_checked: false,
                 },
             ],
             digest: IgnoredDigest::default(),
             capped: Vec::new(),
+            not_checked: Vec::new(),
             unreadable: Vec::new(),
         };
         let remove = remove_worktree_confirmation(
@@ -2479,9 +2497,11 @@ esac
                 files: 0,
                 large: false,
                 unreadable: false,
+                not_checked: false,
             }],
             digest: IgnoredDigest::default(),
             capped: Vec::new(),
+            not_checked: Vec::new(),
             unreadable: Vec::new(),
         };
         let remove = remove_worktree_confirmation(
@@ -2508,9 +2528,11 @@ esac
                 files: 0,
                 large: true,
                 unreadable: false,
+                not_checked: false,
             }],
             digest: IgnoredDigest::default(),
             capped: vec!["target/".to_string()],
+            not_checked: Vec::new(),
             unreadable: Vec::new(),
         };
         let remove = remove_worktree_confirmation(
@@ -2533,6 +2555,38 @@ esac
                 ),
             "{:?}",
             remove.detail
+        );
+
+        let not_checked = IgnoredEntries {
+            count: 2,
+            examples: vec![IgnoredExample {
+                path: "zz-cache/".to_string(),
+                directory: true,
+                files: 0,
+                large: false,
+                unreadable: false,
+                not_checked: true,
+            }],
+            digest: IgnoredDigest::default(),
+            capped: Vec::new(),
+            not_checked: vec!["zz-cache/".to_string()],
+            unreadable: Vec::new(),
+        };
+        let remove = remove_worktree_confirmation(
+            "feat",
+            Path::new("/work/myrepo-feat"),
+            Some("feature/name"),
+            &not_checked,
+        );
+        assert_eq!(
+            remove.confirm,
+            "Remove worktree without checking ignored contents"
+        );
+        let detail = remove.detail.as_deref().unwrap();
+        assert!(detail.contains("zz-cache/ (not checked)"), "{detail}");
+        assert!(
+            detail.contains("zz-cache/ was not checked (ran out of time)"),
+            "{detail}"
         );
 
         let prune = prune_confirmation(2);

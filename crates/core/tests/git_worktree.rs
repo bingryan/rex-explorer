@@ -4,8 +4,9 @@ use git_fixtures::*;
 use rex_explorer_core::git::repo::Oid;
 use rex_explorer_core::git::repo::discover;
 use rex_explorer_core::git::worktree::{
-    IgnoredDigest, NewWorktree, add_worktree, ignored_entries, list_worktrees,
-    parse_ignored_entries, parse_worktree_list, prune_worktrees, remove_worktree, worktree_summary,
+    IgnoredDigest, NewWorktree, add_worktree, ignored_entries, ignored_entries_with_timeout,
+    list_worktrees, parse_ignored_entries, parse_worktree_list, prune_worktrees, remove_worktree,
+    remove_worktree_with_timeout, worktree_summary,
 };
 
 fn require_git() -> bool {
@@ -508,6 +509,7 @@ fn ignored_directory_examples_show_bounded_file_counts() {
         files: 1234,
         large: false,
         unreadable: false,
+        not_checked: false,
     };
     assert_eq!(small.label(), "target/ (directory, 1 234 files)");
     let large = rex_explorer_core::git::worktree::IgnoredExample {
@@ -516,6 +518,7 @@ fn ignored_directory_examples_show_bounded_file_counts() {
         files: 10_000,
         large: true,
         unreadable: false,
+        not_checked: false,
     };
     assert_eq!(large.label(), "target/ (directory, 10 000+ files)");
     let file = rex_explorer_core::git::worktree::IgnoredExample {
@@ -524,6 +527,7 @@ fn ignored_directory_examples_show_bounded_file_counts() {
         files: 0,
         large: false,
         unreadable: false,
+        not_checked: false,
     };
     assert_eq!(file.label(), ".env");
     let unreadable = rex_explorer_core::git::worktree::IgnoredExample {
@@ -532,11 +536,21 @@ fn ignored_directory_examples_show_bounded_file_counts() {
         files: 0,
         large: false,
         unreadable: true,
+        not_checked: false,
     };
     assert_eq!(
         unreadable.label(),
         "target/locked/ (directory, cannot be read)"
     );
+    let not_checked = rex_explorer_core::git::worktree::IgnoredExample {
+        path: "zz-cache/".into(),
+        directory: true,
+        files: 0,
+        large: false,
+        unreadable: false,
+        not_checked: true,
+    };
+    assert_eq!(not_checked.label(), "zz-cache/ (not checked)");
 }
 
 #[test]
@@ -750,7 +764,7 @@ fn remove_worktree_aborts_when_top_level_ignored_file_is_rewritten() {
 }
 
 #[test]
-fn ignored_snapshot_uses_one_overall_budget_across_directories() {
+fn ignored_snapshot_gives_each_directory_its_own_entry_budget() {
     if !require_git() {
         return;
     }
@@ -769,17 +783,200 @@ fn ignored_snapshot_uses_one_overall_budget_across_directories() {
     }
     let before = ignored_entries(&wt).unwrap();
     let again = ignored_entries(&wt).unwrap();
-    assert!(before.is_unverifiable(), "{before:?}");
-    assert_eq!(
-        before.capped, again.capped,
-        "capped set must be deterministic"
-    );
+    assert!(!before.is_unverifiable(), "{before:?}");
+    assert!(before.capped.is_empty(), "{before:?}");
     assert_eq!(
         before.digest, again.digest,
         "snapshot must be deterministic"
     );
-    let err = remove_worktree(&ctx, &wt, before.digest).unwrap_err();
-    assert!(wt.is_dir(), "unverifiable snapshot must fail closed: {err}");
+    remove_worktree(&ctx, &wt, before.digest).unwrap();
+    assert!(!wt.exists());
+}
+
+#[test]
+fn capped_directory_does_not_cap_the_next_ignored_directory() {
+    if !require_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = init_repo_with_commit(&tmp);
+    commit_file(
+        &root,
+        ".gitignore",
+        "target/\nzz-cache/\n",
+        "ignore",
+        1_700_000_060,
+    );
+    let ctx = discover(&root).unwrap();
+    let wt = tmp.path().join("wt");
+    add_worktree(&ctx, &wt, NewWorktree::NewBranch("per-dir".into())).unwrap();
+    let target = wt.join("target");
+    std::fs::create_dir(&target).unwrap();
+    for index in 0..10_050 {
+        std::fs::write(target.join(format!("f{index:05}.txt")), "x\n").unwrap();
+    }
+    let cache = wt.join("zz-cache");
+    std::fs::create_dir(&cache).unwrap();
+    for index in 1..=3 {
+        std::fs::write(cache.join(format!("f{index}")), "x\n").unwrap();
+    }
+
+    let before = ignored_entries(&wt).unwrap();
+    assert_eq!(before.capped, vec!["target/".to_string()], "{before:?}");
+    assert!(before.not_checked.is_empty(), "{before:?}");
+    assert!(before.unreadable.is_empty(), "{before:?}");
+    let cache_example = before
+        .examples
+        .iter()
+        .find(|example| example.path == "zz-cache/")
+        .expect("zz-cache example");
+    assert_eq!(cache_example.files, 3, "{before:?}");
+    assert!(!cache_example.large, "{before:?}");
+    assert!(!cache_example.not_checked, "{before:?}");
+
+    // Rewriting a fully walked directory after confirmation aborts even with
+    // the explicit confirm for the capped directory.
+    std::fs::write(cache.join("f1"), "changed\n").unwrap();
+    let err = remove_worktree(&ctx, &wt, before.digest.allowing_unverifiable()).unwrap_err();
+    assert!(err.to_string().contains("confirm removal again"), "{err}");
+    assert!(wt.is_dir(), "worktree stays intact");
+}
+
+#[test]
+fn directories_below_their_own_budget_are_not_capped() {
+    if !require_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = init_repo_with_commit(&tmp);
+    commit_file(&root, ".gitignore", "aaa/\nbbb/\n", "ignore", 1_700_000_060);
+    let ctx = discover(&root).unwrap();
+    let wt = tmp.path().join("wt");
+    add_worktree(&ctx, &wt, NewWorktree::NewBranch("below".into())).unwrap();
+    let aaa = wt.join("aaa");
+    std::fs::create_dir(&aaa).unwrap();
+    for index in 0..9_998 {
+        std::fs::write(aaa.join(format!("f{index:04}.txt")), "x\n").unwrap();
+    }
+    let bbb = wt.join("bbb");
+    std::fs::create_dir(&bbb).unwrap();
+    for index in 0..5 {
+        std::fs::write(bbb.join(format!("f{index}.txt")), "x\n").unwrap();
+    }
+
+    let ignored = ignored_entries(&wt).unwrap();
+    assert!(ignored.capped.is_empty(), "{ignored:?}");
+    assert!(ignored.not_checked.is_empty(), "{ignored:?}");
+    assert!(!ignored.is_unverifiable(), "{ignored:?}");
+    let aaa_example = ignored
+        .examples
+        .iter()
+        .find(|example| example.path == "aaa/")
+        .expect("aaa example");
+    assert_eq!(aaa_example.files, 9_998, "{ignored:?}");
+    let bbb_example = ignored
+        .examples
+        .iter()
+        .find(|example| example.path == "bbb/")
+        .expect("bbb example");
+    assert_eq!(bbb_example.files, 5, "{ignored:?}");
+}
+
+#[test]
+fn deadline_marks_unwalked_directories_not_checked_and_requires_confirm() {
+    if !require_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = init_repo_with_commit(&tmp);
+    commit_file(
+        &root,
+        ".gitignore",
+        "aaa/\nzz-cache/\n",
+        "ignore",
+        1_700_000_060,
+    );
+    let ctx = discover(&root).unwrap();
+    let wt = tmp.path().join("wt");
+    add_worktree(&ctx, &wt, NewWorktree::NewBranch("deadline".into())).unwrap();
+    for dir in ["aaa", "zz-cache"] {
+        std::fs::create_dir(wt.join(dir)).unwrap();
+        std::fs::write(wt.join(dir).join("f1"), "x\n").unwrap();
+    }
+
+    let before = ignored_entries_with_timeout(&wt, std::time::Duration::ZERO).unwrap();
+    assert!(before.capped.is_empty(), "{before:?}");
+    assert_eq!(
+        before.not_checked,
+        vec!["aaa/".to_string(), "zz-cache/".to_string()],
+        "{before:?}"
+    );
+    assert!(before.is_unverifiable(), "{before:?}");
+    let labels: Vec<String> = before
+        .examples
+        .iter()
+        .map(|example| example.label())
+        .collect();
+    assert!(
+        labels
+            .iter()
+            .any(|label| label == "zz-cache/ (not checked)"),
+        "{labels:?}"
+    );
+
+    let err = remove_worktree_with_timeout(&ctx, &wt, before.digest, std::time::Duration::ZERO)
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("confirm removal without checking ignored contents"),
+        "{err}"
+    );
+    assert!(
+        wt.is_dir(),
+        "worktree stays intact without explicit confirm"
+    );
+
+    remove_worktree_with_timeout(
+        &ctx,
+        &wt,
+        before.digest.allowing_unverifiable(),
+        std::time::Duration::ZERO,
+    )
+    .unwrap();
+    assert!(!wt.exists());
+}
+
+#[test]
+fn not_checked_set_changing_between_dialog_and_recheck_aborts() {
+    if !require_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = init_repo_with_commit(&tmp);
+    commit_file(
+        &root,
+        ".gitignore",
+        "aaa/\nzz-cache/\n",
+        "ignore",
+        1_700_000_060,
+    );
+    let ctx = discover(&root).unwrap();
+    let wt = tmp.path().join("wt");
+    add_worktree(&ctx, &wt, NewWorktree::NewBranch("recheck".into())).unwrap();
+    for dir in ["aaa", "zz-cache"] {
+        std::fs::create_dir(wt.join(dir)).unwrap();
+        std::fs::write(wt.join(dir).join("f1"), "x\n").unwrap();
+    }
+
+    let dialog = ignored_entries_with_timeout(&wt, std::time::Duration::ZERO).unwrap();
+    assert_eq!(dialog.not_checked.len(), 2, "{dialog:?}");
+    let recheck = ignored_entries(&wt).unwrap();
+    assert!(recheck.not_checked.is_empty(), "{recheck:?}");
+    assert_ne!(dialog.digest, recheck.digest);
+
+    let err = remove_worktree(&ctx, &wt, dialog.digest.allowing_unverifiable()).unwrap_err();
+    assert!(err.to_string().contains("confirm removal again"), "{err}");
+    assert!(wt.is_dir(), "worktree stays intact");
 }
 
 #[test]

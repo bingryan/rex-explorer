@@ -47,17 +47,18 @@ pub struct WorktreeSummary {
 pub const IGNORED_DISPLAY_CAP: u64 = 200;
 /// Example paths included in the remove confirmation.
 pub const MAX_IGNORED_EXAMPLES: usize = 3;
-/// Entry cap for the whole ignored-content snapshot.
+/// Entry cap for each ignored directory walked by the snapshot.
 pub const IGNORED_WALK_MAX_ENTRIES: usize = 10_000;
-/// Time cap for the whole ignored-content snapshot.
-const IGNORED_WALK_TIMEOUT: Duration = Duration::from_secs(2);
+/// Overall time cap for the whole ignored-content snapshot.
+const IGNORED_WALK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Fingerprint of the ignored entries snapshot shown in the remove dialog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct IgnoredDigest {
     pub hash: u64,
     /// True only when the user explicitly confirmed removing a worktree whose
-    /// ignored contents exceeded the snapshot budget.
+    /// ignored contents exceeded the snapshot budget, were not checked, or
+    /// could not be read.
     pub allow_unverifiable: bool,
 }
 
@@ -71,7 +72,8 @@ impl IgnoredDigest {
     }
 }
 
-/// Label for the snapshot entry cap used in the unverifiable confirmation.
+/// Label for the per-directory snapshot entry cap used in the unverifiable
+/// confirmation.
 pub fn ignored_walk_limit_label() -> String {
     format!("{}+", format_count(IGNORED_WALK_MAX_ENTRIES as u64))
 }
@@ -83,10 +85,13 @@ pub struct IgnoredExample {
     pub directory: bool,
     /// Files inside the directory from the bounded walk; 0 for files.
     pub files: u64,
-    /// True when the directory walk hit its entry or time cap.
+    /// True when the directory walk exceeded its per-directory entry cap.
     pub large: bool,
     /// True when the directory itself could not be read.
     pub unreadable: bool,
+    /// True when the overall snapshot deadline passed before this directory
+    /// could be walked.
+    pub not_checked: bool,
 }
 
 impl IgnoredExample {
@@ -103,6 +108,8 @@ impl IgnoredExample {
                 self.path,
                 format_count(IGNORED_WALK_MAX_ENTRIES as u64)
             )
+        } else if self.not_checked {
+            format!("{} (not checked)", self.path)
         } else {
             format!(
                 "{} (directory, {} {})",
@@ -120,23 +127,25 @@ impl IgnoredExample {
 /// [`MAX_IGNORED_EXAMPLES`] entries for the dialog. `digest` fingerprints the
 /// sorted entry list plus each ignored entry's metadata snapshot so the
 /// locked write can abort on any change. `capped` names directories whose
-/// contents exceeded the overall snapshot budget; `unreadable` names
-/// directories whose contents could not be read. Either makes the snapshot
-/// unverifiable.
+/// own walk exceeded the per-directory snapshot budget; `not_checked` names
+/// directories left unwalked when the overall snapshot deadline passed;
+/// `unreadable` names directories whose contents could not be read. Any of
+/// them makes the snapshot unverifiable.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct IgnoredEntries {
     pub count: u64,
     pub examples: Vec<IgnoredExample>,
     pub digest: IgnoredDigest,
     pub capped: Vec<String>,
+    pub not_checked: Vec<String>,
     pub unreadable: Vec<String>,
 }
 
 impl IgnoredEntries {
-    /// True when at least one ignored directory exceeded the snapshot budget
-    /// or could not be read.
+    /// True when at least one ignored directory exceeded the snapshot budget,
+    /// was not checked before the deadline, or could not be read.
     pub fn is_unverifiable(&self) -> bool {
-        !self.capped.is_empty() || !self.unreadable.is_empty()
+        !self.capped.is_empty() || !self.not_checked.is_empty() || !self.unreadable.is_empty()
     }
 
     /// Count for the confirmation detail: exact up to 200, else `200+`.
@@ -205,6 +214,9 @@ enum SnapshotRecord {
     Capped {
         path: String,
     },
+    NotChecked {
+        path: String,
+    },
 }
 
 impl SnapshotRecord {
@@ -214,7 +226,8 @@ impl SnapshotRecord {
             | SnapshotRecord::Symlink { path, .. }
             | SnapshotRecord::Dir { path, .. }
             | SnapshotRecord::Unreadable { path, .. }
-            | SnapshotRecord::Capped { path } => path,
+            | SnapshotRecord::Capped { path }
+            | SnapshotRecord::NotChecked { path } => path,
         }
     }
 }
@@ -307,6 +320,10 @@ fn digest_snapshot(records: &[SnapshotRecord]) -> IgnoredDigest {
                 bytes(&mut hash, &[3]);
                 text(&mut hash, path);
             }
+            SnapshotRecord::NotChecked { path } => {
+                bytes(&mut hash, &[5]);
+                text(&mut hash, path);
+            }
         }
     }
     IgnoredDigest {
@@ -328,6 +345,7 @@ pub fn parse_ignored_entries(raw: &[u8]) -> IgnoredEntries {
             files: 0,
             large: false,
             unreadable: false,
+            not_checked: false,
         })
         .collect();
     let records: Vec<SnapshotRecord> = paths
@@ -360,6 +378,7 @@ pub fn parse_ignored_entries(raw: &[u8]) -> IgnoredEntries {
         examples,
         digest: digest_snapshot(&records),
         capped: Vec::new(),
+        not_checked: Vec::new(),
         unreadable: Vec::new(),
     }
 }
@@ -434,16 +453,11 @@ fn join_rel(parent: &str, name: &OsStr) -> String {
 
 struct SnapshotBudget {
     deadline: Instant,
-    entries: usize,
 }
 
 impl SnapshotBudget {
-    fn take(&mut self) -> bool {
-        if self.entries >= IGNORED_WALK_MAX_ENTRIES || Instant::now() >= self.deadline {
-            return false;
-        }
-        self.entries += 1;
-        true
+    fn expired(&self) -> bool {
+        Instant::now() >= self.deadline
     }
 }
 
@@ -515,6 +529,7 @@ enum DirWalk {
     },
     TopUnreadable(SnapshotRecord),
     Capped,
+    NotChecked,
 }
 
 fn snapshot_directory(
@@ -532,12 +547,17 @@ fn snapshot_directory(
         Some(root_meta.clone()),
     )];
     let mut first = true;
+    let mut entries = 0usize;
     while let Some((full, rel, known_meta)) = stack.pop() {
         let is_root = first;
         first = false;
-        if !budget.take() {
+        if budget.expired() {
+            return Ok(DirWalk::NotChecked);
+        }
+        if entries >= IGNORED_WALK_MAX_ENTRIES {
             return Ok(DirWalk::Capped);
         }
+        entries += 1;
         let meta = match known_meta {
             Some(meta) => meta,
             None => std::fs::symlink_metadata(&full)?,
@@ -584,10 +604,20 @@ fn snapshot_directory(
 }
 
 /// Snapshot ignored entries in the worktree at `path` with per-entry metadata
-/// (size, mtime, inode, or symlink target) under one overall entry and time
-/// budget. Git failures, timeouts, truncated output, and filesystem errors are
-/// errors so callers can fail closed.
+/// (size, mtime, inode, or symlink target). Each ignored directory has its own
+/// entry budget; one overall time deadline bounds the whole snapshot. Git
+/// failures, timeouts, truncated output, and filesystem errors are errors so
+/// callers can fail closed.
 pub fn ignored_entries(path: &Path) -> Result<IgnoredEntries, GitError> {
+    ignored_entries_with_timeout(path, IGNORED_WALK_TIMEOUT)
+}
+
+/// [`ignored_entries`] with an explicit overall deadline, for tests.
+#[doc(hidden)]
+pub fn ignored_entries_with_timeout(
+    path: &Path,
+    timeout: Duration,
+) -> Result<IgnoredEntries, GitError> {
     if !path.is_dir() {
         return Err(failed(format!(
             "worktree directory is missing: {}",
@@ -611,8 +641,7 @@ pub fn ignored_entries(path: &Path) -> Result<IgnoredEntries, GitError> {
     let mut paths = ignored_paths(&out.stdout);
     paths.sort();
     let mut budget = SnapshotBudget {
-        deadline: Instant::now() + IGNORED_WALK_TIMEOUT,
-        entries: 0,
+        deadline: Instant::now() + timeout,
     };
     // Phase 1: stat every top-level ignored entry without walking. Files and
     // symlinks are always recorded in full; only directories are walked below.
@@ -646,10 +675,12 @@ pub fn ignored_entries(path: &Path) -> Result<IgnoredEntries, GitError> {
             });
         }
     }
-    // Phase 2: walk directories with the remaining shared budget.
+    // Phase 2: walk directories, each under its own entry budget and the
+    // shared overall time deadline.
     let mut records = Vec::new();
     let mut examples = Vec::new();
     let mut capped = Vec::new();
+    let mut not_checked = Vec::new();
     let mut unreadable = Vec::new();
     for top in prepared {
         match top {
@@ -661,6 +692,7 @@ pub fn ignored_entries(path: &Path) -> Result<IgnoredEntries, GitError> {
                     files: 0,
                     large: false,
                     unreadable: false,
+                    not_checked: false,
                 });
             }
             PreparedTop::Dir {
@@ -681,6 +713,7 @@ pub fn ignored_entries(path: &Path) -> Result<IgnoredEntries, GitError> {
                         files,
                         large: false,
                         unreadable: false,
+                        not_checked: false,
                     });
                 }
                 DirWalk::TopUnreadable(record) => {
@@ -692,6 +725,7 @@ pub fn ignored_entries(path: &Path) -> Result<IgnoredEntries, GitError> {
                         files: 0,
                         large: false,
                         unreadable: true,
+                        not_checked: false,
                     });
                 }
                 DirWalk::Capped => {
@@ -705,6 +739,21 @@ pub fn ignored_entries(path: &Path) -> Result<IgnoredEntries, GitError> {
                         files: 0,
                         large: true,
                         unreadable: false,
+                        not_checked: false,
+                    });
+                }
+                DirWalk::NotChecked => {
+                    records.push(SnapshotRecord::NotChecked {
+                        path: relative.clone(),
+                    });
+                    not_checked.push(relative.clone());
+                    examples.push(IgnoredExample {
+                        path: relative,
+                        directory: true,
+                        files: 0,
+                        large: false,
+                        unreadable: false,
+                        not_checked: true,
                     });
                 }
             },
@@ -716,6 +765,7 @@ pub fn ignored_entries(path: &Path) -> Result<IgnoredEntries, GitError> {
         examples,
         digest: digest_snapshot(&records),
         capped,
+        not_checked,
         unreadable,
     })
 }
@@ -1084,6 +1134,17 @@ pub fn remove_worktree(
     path: &Path,
     expected_ignored: IgnoredDigest,
 ) -> Result<(), GitError> {
+    remove_worktree_with_timeout(ctx, path, expected_ignored, IGNORED_WALK_TIMEOUT)
+}
+
+/// [`remove_worktree`] with an explicit snapshot deadline, for tests.
+#[doc(hidden)]
+pub fn remove_worktree_with_timeout(
+    ctx: &RepositoryContext,
+    path: &Path,
+    expected_ignored: IgnoredDigest,
+    timeout: Duration,
+) -> Result<(), GitError> {
     if !path.is_absolute() {
         return Err(failed(format!(
             "worktree path must be absolute: {}",
@@ -1132,7 +1193,7 @@ pub fn remove_worktree(
             worktree.path.display()
         )));
     }
-    let ignored = ignored_entries(&worktree.path)?;
+    let ignored = ignored_entries_with_timeout(&worktree.path, timeout)?;
     if ignored.digest.hash != expected_ignored.hash {
         return Err(failed(format!(
             "ignored entries in worktree changed since confirmation ({} now); confirm removal again: {}",
@@ -1141,24 +1202,28 @@ pub fn remove_worktree(
         )));
     }
     if ignored.is_unverifiable() && !expected_ignored.allow_unverifiable {
-        let reason = if !ignored.unreadable.is_empty() && ignored.capped.is_empty() {
-            format!(
-                "ignored entries in worktree cannot be read ({})",
+        let mut clauses = Vec::new();
+        if !ignored.capped.is_empty() {
+            clauses.push(format!(
+                "are too large to check ({} entries)",
+                ignored_walk_limit_label()
+            ));
+        }
+        if !ignored.not_checked.is_empty() {
+            clauses.push(format!(
+                "were not checked before the snapshot deadline ({})",
+                ignored.not_checked.join(", ")
+            ));
+        }
+        if !ignored.unreadable.is_empty() {
+            clauses.push(format!(
+                "cannot be read ({})",
                 ignored.unreadable.join(", ")
-            )
-        } else if !ignored.unreadable.is_empty() {
-            format!(
-                "ignored entries in worktree are too large to check or cannot be read ({} entries)",
-                ignored_walk_limit_label()
-            )
-        } else {
-            format!(
-                "ignored entries in worktree are too large to check ({} entries)",
-                ignored_walk_limit_label()
-            )
-        };
+            ));
+        }
         return Err(failed(format!(
-            "{reason}; confirm removal without checking ignored contents: {}",
+            "ignored entries in worktree {}; confirm removal without checking ignored contents: {}",
+            clauses.join(" and "),
             worktree.path.display()
         )));
     }
