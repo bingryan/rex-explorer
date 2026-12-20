@@ -55,6 +55,9 @@ pub trait LayerEventStream {}
 #[derive(Debug, Clone)]
 pub enum LayerJob {
     ReadView,
+    ReadPaneSize {
+        block_id: String,
+    },
     Minimize {
         layer_id: String,
     },
@@ -72,6 +75,7 @@ pub enum LayerJob {
 #[derive(Debug)]
 pub enum LayerJobResult {
     View(Result<Value>),
+    PaneSize(Result<(usize, usize)>),
     Minimize(Result<()>),
     ToggleMaximize {
         result: Result<()>,
@@ -103,6 +107,9 @@ impl LayerWorker {
                 };
                 let result = match job {
                     LayerJob::ReadView => LayerJobResult::View(rex.session_view(&session)),
+                    LayerJob::ReadPaneSize { block_id } => {
+                        LayerJobResult::PaneSize(rex.block_size(&session, &block_id))
+                    }
                     LayerJob::Minimize { layer_id } => LayerJobResult::Minimize(
                         rex.set_layer_state(&session, &layer_id, LayerState::Minimized, false),
                     ),
@@ -159,6 +166,8 @@ impl Drop for LayerWorker {
 /// Small Rex boundary so layer logic is testable with a fake.
 pub trait RexLayer: Send + Sync {
     fn session_view(&self, session_id: &str) -> Result<Value>;
+    /// The pane's terminal size in cells as Rex renders it.
+    fn block_size(&self, session_id: &str, block_id: &str) -> Result<(usize, usize)>;
     fn resize_layer(&self, session_id: &str, layer_id: &str, bounds: Bounds) -> Result<()>;
     fn set_layer_state(
         &self,
@@ -241,6 +250,32 @@ impl RexLayer for SystemRexLayer {
             );
         }
         serde_json::from_slice(&out.stdout).context("parsing session.view JSON")
+    }
+
+    fn block_size(&self, session_id: &str, block_id: &str) -> Result<(usize, usize)> {
+        let reply = self.api_call(
+            session_id,
+            "block.method",
+            json!({
+                "session_id": session_id,
+                "block_id": block_id,
+                "method": "size",
+                "args": {},
+            }),
+        )?;
+        let value: Value =
+            serde_json::from_str(&reply).context("parsing block.method size JSON")?;
+        let cols = value
+            .get("columns")
+            .and_then(|v| v.as_u64())
+            .filter(|&n| n > 0)
+            .context("block.method size returned no columns")?;
+        let rows = value
+            .get("rows")
+            .and_then(|v| v.as_u64())
+            .filter(|&n| n > 0)
+            .context("block.method size returned no rows")?;
+        Ok((cols as usize, rows as usize))
     }
 
     fn resize_layer(&self, session_id: &str, layer_id: &str, bounds: Bounds) -> Result<()> {
@@ -456,6 +491,79 @@ struct DragState {
     grab_y: f64,
     window_cols: f64,
     window_rows: f64,
+    layer_cols: f64,
+    layer_rows: f64,
+    bounds_w: f64,
+    bounds_h: f64,
+    origin_col: i64,
+    origin_row: i64,
+    previous_col: i64,
+    previous_row: i64,
+    last_abs_x: f64,
+    last_abs_y: f64,
+    requested_col: i64,
+    requested_row: i64,
+    in_flight: bool,
+    pending_p: Option<(f64, f64, Instant)>,
+}
+
+impl DragState {
+    fn max_origin(&self) -> (i64, i64) {
+        let max_col = ((self.window_cols - self.layer_cols).max(0.0) + 1e-9).floor();
+        let max_row = ((self.window_rows - self.layer_rows).max(0.0) + 1e-9).floor();
+        (max_col.max(0.0) as i64, max_row.max(0.0) as i64)
+    }
+
+    fn clamp_origin(&self, col: i64, row: i64) -> (i64, i64) {
+        let (max_col, max_row) = self.max_origin();
+        (col.clamp(0, max_col), row.clamp(0, max_row))
+    }
+
+    fn bounds_for(&self, col: i64, row: i64) -> Bounds {
+        [
+            col as f64 / self.window_cols,
+            row as f64 / self.window_rows,
+            self.bounds_w,
+            self.bounds_h,
+        ]
+    }
+
+    /// Target origin from a live motion event, when the pane is known to be
+    /// at `origin`. Updates `last_abs` to the accepted cursor position.
+    fn live_target(&mut self, x: f64, y: f64) -> (i64, i64) {
+        let abs_x = self.origin_col as f64 + x;
+        let abs_y = self.origin_row as f64 + y;
+        self.last_abs_x = abs_x;
+        self.last_abs_y = abs_y;
+        self.target_from_abs(abs_x, abs_y)
+    }
+
+    /// Target origin from a motion event captured while a resize was in
+    /// flight. It may have been produced before the move landed (relative to
+    /// `previous_origin`) or after it landed (relative to `origin`); pick the
+    /// candidate closest to the last accepted cursor position.
+    fn replay_target(&mut self, x: f64, y: f64) -> (i64, i64) {
+        let new_x = self.origin_col as f64 + x;
+        let new_y = self.origin_row as f64 + y;
+        let old_x = self.previous_col as f64 + x;
+        let old_y = self.previous_row as f64 + y;
+        let dist_new = (new_x - self.last_abs_x).powi(2) + (new_y - self.last_abs_y).powi(2);
+        let dist_old = (old_x - self.last_abs_x).powi(2) + (old_y - self.last_abs_y).powi(2);
+        let (abs_x, abs_y) = if dist_new <= dist_old {
+            (new_x, new_y)
+        } else {
+            (old_x, old_y)
+        };
+        self.last_abs_x = abs_x;
+        self.last_abs_y = abs_y;
+        self.target_from_abs(abs_x, abs_y)
+    }
+
+    fn target_from_abs(&self, abs_x: f64, abs_y: f64) -> (i64, i64) {
+        let col = (abs_x - self.grab_x).round() as i64;
+        let row = (abs_y - self.grab_y).round() as i64;
+        self.clamp_origin(col, row)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -464,10 +572,9 @@ pub struct LayerController {
     pub saved_bounds: Bounds,
     pub current_bounds: Bounds,
     pub maximized: bool,
+    pane_cells: Option<(usize, usize)>,
     drag: Option<DragState>,
-    resize_in_flight: bool,
-    inflight_delta: (f64, f64),
-    pending_move: Option<(f64, f64, Instant)>,
+    pending_view: Option<(Option<OwnLayer>, Instant)>,
     pending_save: Option<(Bounds, Instant)>,
 }
 
@@ -479,11 +586,19 @@ impl LayerController {
             saved_bounds,
             current_bounds: saved_bounds,
             maximized: false,
+            pane_cells: None,
             drag: None,
-            resize_in_flight: false,
-            inflight_delta: (0.0, 0.0),
-            pending_move: None,
+            pending_view: None,
             pending_save: None,
+        }
+    }
+
+    /// Adopt the pane's rendered size in cells from Rex (`block.method size`).
+    /// The layer's cell size divided by its bounds fraction gives the window
+    /// size in cells; the pty size is only a fallback.
+    pub fn set_pane_cells(&mut self, cols: usize, rows: usize) {
+        if cols > 0 && rows > 0 {
+            self.pane_cells = Some((cols, rows));
         }
     }
 
@@ -498,9 +613,7 @@ impl LayerController {
         self.maximized = maximized;
         self.layer = Some(layer);
         self.drag = None;
-        self.resize_in_flight = false;
-        self.inflight_delta = (0.0, 0.0);
-        self.pending_move = None;
+        self.pending_view = None;
         self.pending_save = None;
     }
 
@@ -522,14 +635,22 @@ impl LayerController {
             .is_none_or(|layer| layer.state == LayerState::Normal)
     }
 
-    /// Re-read of the layer after a `session_view_changed` event.
+    /// Re-read of the layer after a `session_view_changed` event. Bounds
+    /// read while a drag is active are stale relative to the drag's origin;
+    /// hold them until release.
     pub fn on_view_changed(&mut self, own: Option<OwnLayer>, now: Instant) {
+        if self.drag.is_some() {
+            self.pending_view = Some((own, now));
+            return;
+        }
+        self.apply_view(own, now);
+    }
+
+    fn apply_view(&mut self, own: Option<OwnLayer>, now: Instant) {
         let Some(new) = own else {
             self.layer = None;
             self.drag = None;
-            self.resize_in_flight = false;
-            self.inflight_delta = (0.0, 0.0);
-            self.pending_move = None;
+            self.pending_view = None;
             return;
         };
         let previous = self.current_bounds;
@@ -555,7 +676,8 @@ impl LayerController {
     }
 
     /// Start a drag from the title row (or its top padding row) at `(x, y)`.
-    /// `pane_cols`/`pane_rows` are the pane's own terminal size.
+    /// `pane_cols`/`pane_rows` are the pane's own terminal size, used only
+    /// when Rex has not reported the pane's rendered cells yet.
     pub fn drag_start(&mut self, x: usize, y: usize, pane_cols: usize, pane_rows: usize) -> bool {
         let Some(layer) = &self.layer else {
             return false;
@@ -566,78 +688,133 @@ impl LayerController {
         if self.maximized {
             self.maximized = false;
         }
+        let (layer_cols, layer_rows) = self.pane_cells.unwrap_or((pane_cols, pane_rows));
+        let layer_cols = layer_cols.max(1) as f64;
+        let layer_rows = layer_rows.max(1) as f64;
         let bounds = self.current_bounds;
-        let window_cols = (pane_cols as f64 / bounds[2]).max(1.0);
-        let window_rows = (pane_rows as f64 / bounds[3]).max(1.0);
-        self.drag = Some(DragState {
+        let window_cols = (layer_cols / bounds[2]).max(1.0);
+        let window_rows = (layer_rows / bounds[3]).max(1.0);
+        let mut drag = DragState {
             grab_x: x as f64,
             grab_y: y as f64,
             window_cols,
             window_rows,
-        });
-        self.pending_move = None;
+            layer_cols,
+            layer_rows,
+            bounds_w: bounds[2],
+            bounds_h: bounds[3],
+            origin_col: 0,
+            origin_row: 0,
+            previous_col: 0,
+            previous_row: 0,
+            last_abs_x: 0.0,
+            last_abs_y: 0.0,
+            requested_col: 0,
+            requested_row: 0,
+            in_flight: false,
+            pending_p: None,
+        };
+        let origin_col = (bounds[0] * window_cols).round() as i64;
+        let origin_row = (bounds[1] * window_rows).round() as i64;
+        let (origin_col, origin_row) = drag.clamp_origin(origin_col, origin_row);
+        drag.origin_col = origin_col;
+        drag.origin_row = origin_row;
+        drag.previous_col = origin_col;
+        drag.previous_row = origin_row;
+        drag.requested_col = origin_col;
+        drag.requested_row = origin_row;
+        drag.last_abs_x = origin_col as f64 + x as f64;
+        drag.last_abs_y = origin_row as f64 + y as f64;
+        self.drag = Some(drag);
+        self.pending_view = None;
         true
     }
 
     pub fn drag_cancel(&mut self) {
-        self.drag = None;
-        self.pending_move = None;
+        let was_dragging = self.drag.take().is_some();
+        if was_dragging && let Some((own, now)) = self.pending_view.take() {
+            self.apply_view(own, now);
+        }
     }
 
-    /// Apply a drag motion. The pane coordinates move with the layer, so
-    /// each landed move shifts them back toward `grab_x`/`grab_y`; the new
-    /// bounds are therefore `current_bounds + (x - grab_x, y - grab_y)`
-    /// cells. While a previous `resize_layer` is in flight the latest target
-    /// is remembered and coalesced to one pending move, replayed on
-    /// `finish_resize` (design §3.1 constraint 3).
+    /// Apply a drag motion in absolute window cells. The layer's origin is
+    /// tracked as whole cells; requested bounds are `origin / window_cells`.
+    /// While a previous `resize_layer` is in flight the latest raw pane
+    /// position is coalesced and replayed on `finish_resize`.
     pub fn drag_move(&mut self, x: usize, y: usize, now: Instant) -> Option<Bounds> {
-        self.drag?;
-        if self.resize_in_flight {
-            self.pending_move = Some((x as f64, y as f64, now));
-            return None;
-        }
-        self.begin_move(x as f64, y as f64, now)
+        let (col, row) = {
+            let drag = self.drag.as_mut()?;
+            if drag.in_flight {
+                drag.pending_p = Some((x as f64, y as f64, now));
+                return None;
+            }
+            drag.live_target(x as f64, y as f64)
+        };
+        self.issue_move(col, row, now)
     }
 
-    fn begin_move(&mut self, x: f64, y: f64, now: Instant) -> Option<Bounds> {
-        let drag = self.drag?;
-        let dx = x - drag.grab_x;
-        let dy = y - drag.grab_y;
-        let current = self.current_bounds;
-        let next = clamp_bounds([
-            current[0] + dx / drag.window_cols,
-            current[1] + dy / drag.window_rows,
-            current[2],
-            current[3],
-        ]);
-        if approx_bounds(next, current) {
+    fn issue_move(&mut self, col: i64, row: i64, now: Instant) -> Option<Bounds> {
+        let drag = self.drag.as_mut()?;
+        if drag.in_flight || (col == drag.origin_col && row == drag.origin_row) {
             return None;
         }
-        self.resize_in_flight = true;
-        self.inflight_delta = (
-            (next[0] - current[0]) * drag.window_cols,
-            (next[1] - current[1]) * drag.window_rows,
-        );
-        self.current_bounds = next;
+        drag.in_flight = true;
+        drag.requested_col = col;
+        drag.requested_row = row;
+        let bounds = drag.bounds_for(col, row);
+        self.current_bounds = bounds;
         self.maximized = false;
-        self.saved_bounds = next;
-        self.pending_save = Some((next, now));
-        Some(next)
+        self.saved_bounds = bounds;
+        self.pending_save = Some((bounds, now));
+        Some(bounds)
     }
 
-    /// A resize landed. Replay the latest coalesced motion, if any. Its
-    /// coordinates were captured before the layer moved, so shift them by
-    /// the landed delta to get the cursor's current pane position.
+    /// A resize landed. Adopt the requested (or read-back) origin, then
+    /// replay the latest coalesced motion against it.
     pub fn finish_resize(&mut self) -> Option<Bounds> {
-        self.resize_in_flight = false;
-        let delta = std::mem::replace(&mut self.inflight_delta, (0.0, 0.0));
-        let (x, y, now) = self.pending_move.take()?;
-        self.drag?;
-        self.begin_move(x - delta.0, y - delta.1, now)
+        self.finish_resize_with(None)
+    }
+
+    /// Like `finish_resize`, but prefers Rex's read-back bounds when given.
+    pub fn finish_resize_with(&mut self, read_back: Option<Bounds>) -> Option<Bounds> {
+        let (pending, landed_bounds) = {
+            let drag = self.drag.as_mut()?;
+            if !drag.in_flight {
+                return None;
+            }
+            let old = (drag.origin_col, drag.origin_row);
+            let requested = (drag.requested_col, drag.requested_row);
+            let new_origin = match read_back {
+                Some(bounds) => (
+                    (bounds[0] * drag.window_cols).round() as i64,
+                    (bounds[1] * drag.window_rows).round() as i64,
+                ),
+                None => requested,
+            };
+            let (col, row) = drag.clamp_origin(new_origin.0, new_origin.1);
+            drag.origin_col = col;
+            drag.origin_row = row;
+            drag.previous_col = old.0;
+            drag.previous_row = old.1;
+            drag.in_flight = false;
+            let landed_bounds = read_back.map(|_| drag.bounds_for(col, row));
+            let pending = drag.pending_p.take().map(|(x, y, now)| {
+                let (target_col, target_row) = drag.replay_target(x, y);
+                (target_col, target_row, now)
+            });
+            (pending, landed_bounds)
+        };
+        if let Some(bounds) = landed_bounds {
+            self.current_bounds = bounds;
+            self.saved_bounds = bounds;
+            self.pending_save = Some((bounds, Instant::now()));
+        }
+        let (col, row, now) = pending?;
+        self.issue_move(col, row, now)
     }
 
     pub fn resize_in_flight(&self) -> bool {
-        self.resize_in_flight
+        self.drag.is_some_and(|drag| drag.in_flight)
     }
 
     /// Target of a maximize/restore request without calling Rex.
@@ -661,6 +838,7 @@ impl LayerController {
             layer.state = LayerState::Minimized;
         }
         self.drag = None;
+        self.pending_view = None;
     }
 
     pub fn toggle_maximize(&mut self, rex: &dyn RexLayer, session: &str) -> Result<()> {
@@ -779,6 +957,10 @@ mod tests {
     impl RexLayer for FakeRex {
         fn session_view(&self, _session_id: &str) -> Result<Value> {
             Ok(self.view.clone())
+        }
+
+        fn block_size(&self, _session_id: &str, _block_id: &str) -> Result<(usize, usize)> {
+            Ok((50, 20))
         }
 
         fn resize_layer(&self, session_id: &str, layer_id: &str, bounds: Bounds) -> Result<()> {
@@ -939,7 +1121,7 @@ mod tests {
         let mut ctl = LayerController::new(DEFAULT_BOUNDS);
         ctl.set_initial_layer(own_layer());
         let t0 = Instant::now();
-        assert!(ctl.drag_start(10, 1, 50, 20));
+        assert!(ctl.drag_start(10, 1, 50, 24));
         let far_left = ctl.drag_move(0, 0, t0).expect("move");
         assert!(far_left[0] >= 0.0 && far_left[1] >= 0.0, "{far_left:?}");
         ctl.finish_resize();
@@ -1067,6 +1249,13 @@ mod tests {
             }
             other => panic!("expected view result, got {other:?}"),
         }
+        assert!(worker.submit(LayerJob::ReadPaneSize {
+            block_id: "block:git".into()
+        }));
+        match worker.recv_timeout(Duration::from_secs(2)).unwrap() {
+            LayerJobResult::PaneSize(Ok(size)) => assert_eq!(size, (50, 20)),
+            other => panic!("expected pane size result, got {other:?}"),
+        }
         assert!(worker.submit(LayerJob::Minimize {
             layer_id: "layer:git".into()
         }));
@@ -1099,5 +1288,234 @@ mod tests {
         let other_closed = r#"{"type":"session_event","payload":{"session_id":"session:s","event":{"type":"block_closed","payload":{"block_id":"block:other"}}}}"#;
         assert_eq!(classify_event_line(other_closed, own), None);
         assert_eq!(classify_event_line("not json", own), None);
+    }
+
+    #[test]
+    fn finish_resize_prefers_read_back_bounds() {
+        let bounds = [0.2, 0.1, 0.5, 0.6];
+        let mut ctl = LayerController::new(bounds);
+        ctl.set_pane_cells(50, 24);
+        ctl.set_initial_layer(OwnLayer {
+            bounds,
+            ..own_layer()
+        });
+        let t0 = Instant::now();
+        assert!(ctl.drag_start(10, 1, 50, 24));
+        let first = ctl.drag_move(20, 1, t0).expect("move");
+        assert!((first[0] - 0.3).abs() < 1e-9, "{first:?}");
+        let read_back = [0.29, 0.1, 0.5, 0.6];
+        assert!(ctl.finish_resize_with(Some(read_back)).is_none());
+        assert!(
+            (ctl.current_bounds[0] - 0.29).abs() < 1e-9,
+            "{:?}",
+            ctl.current_bounds
+        );
+        assert!(
+            (ctl.current_bounds[1] - 0.1).abs() < 1e-9,
+            "{:?}",
+            ctl.current_bounds
+        );
+    }
+
+    #[test]
+    fn view_changed_bounds_are_deferred_until_release() {
+        let bounds = [0.2, 0.1, 0.5, 0.6];
+        let mut ctl = LayerController::new(bounds);
+        ctl.set_pane_cells(50, 24);
+        ctl.set_initial_layer(OwnLayer {
+            bounds,
+            ..own_layer()
+        });
+        let t0 = Instant::now();
+        assert!(ctl.drag_start(10, 1, 50, 24));
+        let moved = ctl.drag_move(20, 1, t0).expect("move");
+        assert!((moved[0] - 0.3).abs() < 1e-9);
+        let mut stale = own_layer();
+        stale.bounds = [0.4, 0.2, 0.5, 0.6];
+        ctl.on_view_changed(Some(stale.clone()), t0);
+        assert!(
+            (ctl.current_bounds[0] - 0.3).abs() < 1e-9,
+            "drag origin kept while dragging: {:?}",
+            ctl.current_bounds
+        );
+        ctl.drag_cancel();
+        assert_eq!(ctl.current_bounds, stale.bounds);
+    }
+
+    fn snap_origin(bounds: Bounds, window: (usize, usize)) -> (i64, i64) {
+        (
+            (bounds[0] * window.0 as f64).round() as i64,
+            (bounds[1] * window.1 as f64).round() as i64,
+        )
+    }
+
+    struct SimResult {
+        final_origin: (i64, i64),
+        actual_origins: Vec<(i64, i64)>,
+        requested_origins: Vec<(i64, i64)>,
+        final_bounds: Bounds,
+    }
+
+    /// Deterministic drag simulator: the terminal reports pane coordinates
+    /// relative to the layer's actual origin (plus an optional chrome
+    /// offset), and the fake Rex applies each resize after `latency` motion
+    /// events, snapping the requested bounds to whole cells.
+    fn simulate_drag(
+        window: (usize, usize),
+        layer: (usize, usize),
+        origin: (i64, i64),
+        grab: (usize, usize),
+        chrome: (i64, i64),
+        latency: usize,
+        path: &[(i64, i64)],
+    ) -> SimResult {
+        let bounds = [
+            origin.0 as f64 / window.0 as f64,
+            origin.1 as f64 / window.1 as f64,
+            layer.0 as f64 / window.0 as f64,
+            layer.1 as f64 / window.1 as f64,
+        ];
+        let mut ctl = LayerController::new(bounds);
+        ctl.set_pane_cells(layer.0, layer.1);
+        ctl.set_initial_layer(OwnLayer {
+            window_id: "window:w".into(),
+            layer_id: "layer:l".into(),
+            bounds,
+            state: LayerState::Normal,
+        });
+        assert!(ctl.drag_start(grab.0, grab.1, layer.0, layer.1));
+        let mut actual = origin;
+        let mut pending: Vec<(usize, (i64, i64))> = Vec::new();
+        let mut actual_origins = vec![origin];
+        let mut requested_origins = vec![origin];
+        let base_time = Instant::now();
+        for (idx, &(cursor_col, cursor_row)) in path.iter().enumerate() {
+            let step = idx + 1;
+            while let Some(pos) = pending.iter().position(|(due, _)| *due <= step) {
+                let (_, target) = pending.remove(pos);
+                actual = target;
+                actual_origins.push(actual);
+                if let Some(next) = ctl.finish_resize() {
+                    let target = snap_origin(next, window);
+                    requested_origins.push(target);
+                    pending.push((step + latency, target));
+                }
+            }
+            let pane_col = cursor_col - actual.0 - chrome.0;
+            let pane_row = cursor_row - actual.1 - chrome.1;
+            assert!(pane_col >= 0 && pane_row >= 0, "negative pane coords");
+            let next = ctl.drag_move(
+                pane_col as usize,
+                pane_row as usize,
+                base_time + Duration::from_millis(step as u64),
+            );
+            if let Some(next) = next {
+                let target = snap_origin(next, window);
+                requested_origins.push(target);
+                pending.push((step + 1 + latency, target));
+            }
+        }
+        while !pending.is_empty() || ctl.resize_in_flight() {
+            if !pending.is_empty() {
+                let pos = pending
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, (due, _))| *due)
+                    .map(|(i, _)| i)
+                    .unwrap();
+                let (_, target) = pending.remove(pos);
+                actual = target;
+                actual_origins.push(actual);
+            }
+            if let Some(next) = ctl.finish_resize() {
+                let target = snap_origin(next, window);
+                requested_origins.push(target);
+                pending.push((usize::MAX, target));
+            } else if pending.is_empty() && ctl.resize_in_flight() {
+                break;
+            }
+        }
+        SimResult {
+            final_origin: actual,
+            actual_origins,
+            requested_origins,
+            final_bounds: ctl.current_bounds,
+        }
+    }
+
+    #[test]
+    fn drag_simulator_is_monotonic_and_lands_under_cursor() {
+        let window = (168, 50);
+        let layer = (80, 20);
+        let origin = (20, 10);
+        let grab = (30usize, 10usize);
+        for chrome in [(0i64, 0i64), (1, 1)] {
+            let base = (
+                origin.0 + chrome.0 + grab.0 as i64,
+                origin.1 + chrome.1 + grab.1 as i64,
+            );
+            let paths: Vec<(&str, Vec<(i64, i64)>)> = vec![
+                ("right", (1..=20).map(|i| (base.0 + i, base.1)).collect()),
+                ("left", (1..=20).map(|i| (base.0 - i, base.1)).collect()),
+                ("down", (1..=8).map(|i| (base.0, base.1 + i)).collect()),
+                ("up", (1..=8).map(|i| (base.0, base.1 - i)).collect()),
+                (
+                    "diagonal",
+                    (1..=8).map(|i| (base.0 + i, base.1 + i)).collect(),
+                ),
+                (
+                    "fast_flick",
+                    (1..=12).map(|i| (base.0 + 2 * i, base.1)).collect(),
+                ),
+            ];
+            for (name, path) in &paths {
+                for latency in [0usize, 1, 3, 8] {
+                    let result = simulate_drag(window, layer, origin, grab, chrome, latency, path);
+                    let last = *path.last().unwrap();
+                    let travel = (last.0 - base.0, last.1 - base.1);
+                    let max_col = window.0 as i64 - layer.0 as i64;
+                    let max_row = window.1 as i64 - layer.1 as i64;
+                    let expected = (
+                        (origin.0 + travel.0).clamp(0, max_col),
+                        (origin.1 + travel.1).clamp(0, max_row),
+                    );
+                    assert_eq!(
+                        result.final_origin, expected,
+                        "path={name} chrome={chrome:?} latency={latency}"
+                    );
+                    let dir_col = travel.0.signum();
+                    let dir_row = travel.1.signum();
+                    for origins in [&result.actual_origins, &result.requested_origins] {
+                        for pair in origins.windows(2) {
+                            assert!(
+                                (pair[1].0 - pair[0].0) * dir_col >= 0,
+                                "x reversed on {name} chrome={chrome:?} latency={latency}: {origins:?}"
+                            );
+                            assert!(
+                                (pair[1].1 - pair[0].1) * dir_row >= 0,
+                                "y reversed on {name} chrome={chrome:?} latency={latency}: {origins:?}"
+                            );
+                        }
+                    }
+                    if travel.0 == 0 {
+                        assert!(
+                            result.actual_origins.iter().all(|o| o.0 == origin.0),
+                            "vertical-only path moved x on {name} chrome={chrome:?} latency={latency}"
+                        );
+                    }
+                    if travel.1 == 0 {
+                        assert!(
+                            result.actual_origins.iter().all(|o| o.1 == origin.1),
+                            "horizontal-only path moved y on {name} chrome={chrome:?} latency={latency}"
+                        );
+                    }
+                    assert_eq!(
+                        snap_origin(result.final_bounds, window),
+                        expected,
+                        "controller bounds disagree on {name} chrome={chrome:?} latency={latency}"
+                    );
+                }
+            }
+        }
     }
 }

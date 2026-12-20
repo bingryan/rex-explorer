@@ -699,6 +699,9 @@ pub fn run(
                 state.window_id = Some(own.window_id.clone());
                 layers.set_initial_layer(own);
             }
+            if let Ok((cols, rows)) = rex.block_size(&session, block) {
+                layers.set_pane_cells(cols, rows);
+            }
             rex.spawn_events(&session, block, layer_tx.clone())
         }
         None => None,
@@ -1170,6 +1173,12 @@ pub fn run(
                         worker.submit(layer::LayerJob::ReadView);
                     }
                 }
+                layer::LayerJobResult::PaneSize(Ok((cols, rows))) => {
+                    layers.set_pane_cells(cols, rows);
+                }
+                layer::LayerJobResult::PaneSize(Err(error)) => {
+                    eprintln!("git-workspace: {error}");
+                }
                 layer::LayerJobResult::Minimize(result) => {
                     if let Err(error) = result {
                         eprintln!("git-workspace: {error}");
@@ -1269,6 +1278,11 @@ pub fn run(
             let _ = layer::save_bounds(&bounds_file, bounds);
         }
         if RESIZED.swap(false, Ordering::Relaxed) {
+            if let Some(block) = own_block.as_deref() {
+                worker.submit(layer::LayerJob::ReadPaneSize {
+                    block_id: block.to_string(),
+                });
+            }
             paint(&mut out, &state, sync)?;
         }
         match input_rx.recv_timeout(Duration::from_millis(20)) {

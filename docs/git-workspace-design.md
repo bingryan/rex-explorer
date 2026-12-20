@@ -227,6 +227,20 @@ Title row: `<icon>  Commit Graph   <repo>   <branch>          —   ⤢   ✕`
 
 Bounds are clamped so the layer stays inside the window.
 
+Drag uses an absolute cell model: the layer origin is tracked as whole
+window cells `(origin_col, origin_row)` and every `session.resize_layer`
+request is `origin / window_cells` with the layer's width/height fractions
+unchanged. `window_cells` comes from Rex, not the pty estimate: the pane
+asks its own block for its rendered size with
+`block.method size` (`rex block call -b $REX_BLOCK size`), which is the
+layer's size in cells, and divides by the current bounds fraction
+(`window_cells = layer_cells / bounds_fraction`). The pty size from
+`terminal_size()` is only the fallback when Rex cannot be asked. While a
+resize is in flight the latest motion is coalesced and replayed against the
+landed origin (choosing the candidate closest to the last accepted absolute
+cursor position); `session_view_changed` bounds read during a drag are
+deferred until release.
+
 ### 5.4 Bounds persistence
 
 - Default: `[0.14, 0.08, 0.58, 0.80]` (centered, palette-like).
