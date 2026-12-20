@@ -431,4 +431,86 @@ mod tests {
         let mut cache = GitHeaderCache::new();
         assert_eq!(cache.refresh(None), GitHeader::NotRepository);
     }
+
+    fn git_available() -> bool {
+        std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false)
+    }
+
+    fn git_ok(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "init.defaultBranch=main",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .expect("git spawns");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn dirty_of(header: &GitHeader) -> bool {
+        match header {
+            GitHeader::Repository(info) => info.dirty,
+            GitHeader::NotRepository => panic!("expected repository header"),
+        }
+    }
+
+    #[test]
+    fn dirty_marker_refreshes_on_the_five_second_interval_and_on_focus() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        git_ok(&root, &["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("a.txt"), "a\n").unwrap();
+        git_ok(&root, &["add", "a.txt"]);
+        git_ok(&root, &["commit", "-q", "-m", "init"]);
+        let t0 = Instant::now();
+
+        let mut cache = GitHeaderCache::new();
+        assert!(!dirty_of(&cache.refresh_at(Some(root.clone()), t0, false)));
+
+        // Worktree edit only: the repository stamp does not change.
+        std::fs::write(root.join("a.txt"), "changed\n").unwrap();
+        assert!(
+            !dirty_of(&cache.refresh_at(Some(root.clone()), t0 + Duration::from_secs(1), false)),
+            "status is not re-run before the 5 s interval"
+        );
+        assert!(
+            dirty_of(&cache.refresh_at(Some(root.clone()), t0 + Duration::from_secs(2), true)),
+            "focus-in forces an immediate status refresh"
+        );
+
+        // Same gating with a fresh cache: due exactly at 5 s.
+        std::fs::write(root.join("a.txt"), "a\n").unwrap();
+        let mut cache = GitHeaderCache::new();
+        assert!(!dirty_of(&cache.refresh_at(Some(root.clone()), t0, false)));
+        std::fs::write(root.join("a.txt"), "changed again\n").unwrap();
+        assert!(!dirty_of(&cache.refresh_at(
+            Some(root.clone()),
+            t0 + Duration::from_secs(4),
+            false
+        )));
+        assert!(
+            dirty_of(&cache.refresh_at(Some(root.clone()), t0 + Duration::from_secs(5), false)),
+            "5 s interval triggers the bounded status probe"
+        );
+    }
 }
