@@ -2867,10 +2867,12 @@ fn tab3_commits_branches_tags_and_stashes_sections_render_fold_and_click() {
     expanded.insert("git:commits:all".to_string());
     let frame = render_panel_frame(&model, false, 60, &expanded);
     let plain = strip_panel_ansi(&frame.text);
-    assert!(plain.contains("subject 19"), "expanded commits: {plain}");
-    assert!(!plain.contains("subject 20"), "capped at 20: {plain}");
-    assert!(!plain.contains("+15 more"), "{plain}");
-    assert!(plain.contains("◂ show less"), "{plain}");
+    assert!(
+        !plain.contains("subject 5"),
+        "still a 5-row preview: {plain}"
+    );
+    assert!(plain.contains("+15 more in graph ›"), "{plain}");
+    assert!(!plain.contains("◂ show less"), "{plain}");
     tab3_assert_heading(&frame, "COMMITS", 20, 60);
     let graph_target = PanelTarget::OpenGitGraph {
         repo: std::path::PathBuf::from("/work/repo"),
@@ -4556,6 +4558,164 @@ fn tab3_branch_and_tag_previews_handle_zero_one_two_rows() {
             assert!(plain.contains(&format!("t{}", count - 1)), "{plain}");
         }
     }
+}
+
+#[test]
+fn tab3_tail_and_more_rows_avoid_accent_and_bold_on_hover_in_both_color_modes() {
+    let mut header = panel_git_repo("repo", "main", None, false);
+    if let GitHeader::Repository(info) = &mut header {
+        info.commits = (0..20).map(git_commit_fixture).collect();
+        info.branches = (0..5)
+            .map(|index| {
+                git_branch_fixture(&format!("b{index}"), index == 0, false, 100 - index as i64)
+            })
+            .collect();
+        info.tags = (0..5)
+            .map(|index| git_tag_fixture(&format!("t{index}"), 100 - index as i64))
+            .collect();
+    }
+    let model = panel_git_model(header);
+    let graph_target = PanelTarget::OpenGitGraph {
+        repo: std::path::PathBuf::from("/work/repo"),
+    };
+    let branch_more = PanelTarget::MoreGit {
+        section: "branches".into(),
+    };
+    let tag_more = PanelTarget::MoreGit {
+        section: "tags".into(),
+    };
+    let render = |palette, collapsed: &HashSet<String>, hover| {
+        render_panel_frame_with_logos_and_status(
+            &model,
+            true,
+            60,
+            None,
+            collapsed,
+            &HashMap::new(),
+            0,
+            false,
+            &crate::history::HistoryFeed::default(),
+            None,
+            palette,
+            hover,
+        )
+    };
+    for (depth, accent) in [
+        (crate::git_palette::ColorDepth::Ansi16, "\x1b[36m"),
+        (
+            crate::git_palette::ColorDepth::TrueColor,
+            "\x1b[38;2;64;200;220m",
+        ),
+    ] {
+        let palette = crate::git_palette::Palette::new(depth);
+        for (collapsed, targets) in [
+            (HashSet::new(), vec![&graph_target, &branch_more, &tag_more]),
+            (
+                HashSet::from(["git:branches:all".to_string(), "git:tags:all".to_string()]),
+                vec![&graph_target, &branch_more, &tag_more],
+            ),
+        ] {
+            let frame = render(palette, &collapsed, None);
+            for target in targets {
+                let row = frame
+                    .hits
+                    .iter()
+                    .find(|hit| &hit.target == target)
+                    .unwrap_or_else(|| panic!("missing target {target:?}"))
+                    .row;
+                let line = frame.text.lines().nth(row).unwrap();
+                assert!(
+                    line.contains("\x1b[2m"),
+                    "{depth:?} {target:?} not dim: {line:?}"
+                );
+                assert!(
+                    !line.contains(accent),
+                    "{depth:?} {target:?} has accent: {line:?}"
+                );
+                assert!(
+                    !line.contains("\x1b[1m"),
+                    "{depth:?} {target:?} bold before hover: {line:?}"
+                );
+                assert_eq!(hit_at(&frame, row, 0), Some(target));
+                let hovered = render(palette, &collapsed, Some((row, 0)));
+                let hover_line = hovered.text.lines().nth(row).unwrap();
+                assert!(
+                    hover_line.contains("\x1b[1m"),
+                    "{depth:?} {target:?} not bold on hover: {hover_line:?}"
+                );
+                assert!(
+                    !hover_line.contains(accent),
+                    "{depth:?} {target:?} accent on hover: {hover_line:?}"
+                );
+                assert!(
+                    !hover_line.contains("\x1b[2m"),
+                    "{depth:?} {target:?} still dim on hover: {hover_line:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn tab3_branches_upstream_arrows_only_when_nonzero() {
+    let mut header = panel_git_repo("repo", "main", None, false);
+    if let GitHeader::Repository(info) = &mut header {
+        let mut branches = vec![
+            git_branch_fixture("no-upstream", false, false, 400),
+            git_branch_fixture("even", false, false, 300),
+            git_branch_fixture("ahead-only", false, false, 200),
+            git_branch_fixture("behind-only", false, false, 100),
+        ];
+        branches[1].upstream = Some((0, 0));
+        branches[2].upstream = Some((3, 0));
+        branches[3].upstream = Some((0, 2));
+        info.branches = branches;
+    }
+    let model = panel_git_model(header);
+    let expanded = HashSet::from(["git:branches:all".to_string()]);
+    let frame = render_panel_frame(&model, false, 60, &expanded);
+    let plain = strip_panel_ansi(&frame.text);
+    let line_for = |name: &str| {
+        plain
+            .lines()
+            .find(|line| line.contains(name))
+            .unwrap_or_else(|| panic!("missing branch row {name}: {plain}"))
+    };
+    for name in ["no-upstream", "even"] {
+        let line = line_for(name);
+        assert!(
+            !line.contains('↑') && !line.contains('↓'),
+            "{name} must hide zero upstream: {line:?}"
+        );
+    }
+    assert!(line_for("ahead-only").contains("↑3 ↓0"));
+    assert!(line_for("behind-only").contains("↑0 ↓2"));
+
+    // The arrows use the dim meta style, like the REPOSITORY header.
+    let palette = crate::git_palette::Palette::new(crate::git_palette::ColorDepth::Ansi16);
+    let frame = render_panel_frame_with_logos_and_status(
+        &model,
+        true,
+        60,
+        None,
+        &expanded,
+        &HashMap::new(),
+        0,
+        false,
+        &crate::history::HistoryFeed::default(),
+        None,
+        palette,
+        None,
+    );
+    let ahead_row = frame
+        .text
+        .lines()
+        .find(|line| line.contains("ahead-only"))
+        .unwrap();
+    assert!(
+        ahead_row.contains("\x1b[2m  ↑3 ↓0\x1b[0m"),
+        "upstream arrows dim: {ahead_row:?}"
+    );
 }
 
 #[test]
