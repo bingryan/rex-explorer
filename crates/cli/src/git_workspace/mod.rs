@@ -1286,8 +1286,14 @@ pub fn run(
                         state.view = target_view;
                         last_stamp = Some(RepoStamp::compute(&state.repo.root));
                     }
-                    state.pending_file_diff = pending;
-                    state.resolve_pending_file_diff();
+                    state.pending_file_diff = None;
+                    if let Some(path) = pending {
+                        // Force a fresh status query; resolve immediately only
+                        // when the cached status already lists the file.
+                        let generation = state.bump_generation();
+                        state.pending_file_diff = Some(state::PendingFileDiff { path, generation });
+                        state.resolve_pending_file_diff(Instant::now());
+                    }
                     if matches!(state.view, ViewState::Graph { selected: None, .. }) {
                         state.resolve_graph_selection();
                     }
