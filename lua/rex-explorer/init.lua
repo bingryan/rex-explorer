@@ -959,21 +959,27 @@ function M.open_git(ctx, args, opts)
 end
 
 --- `explorer_git_confirm`: UI-only confirmation dialog for the Git
---- workspace (design §11.1). Returns `{ confirmed = boolean, why = ... }`
---- on every path and never raises.
+--- workspace (design §11.1). Argument/availability errors return
+--- `{ confirmed = false, why = ... }`. Errors raised by `rex.ui.pick`
+--- itself escape as Lua errors (not wrapped in pcall: that breaks Rex's
+--- yield across the picker); rex.action has no error hook, so the Rust
+--- caller's `rex do` call fails and treats the dialog as "no".
 function M.git_confirm(ctx, args)
-  -- Argument preparation is pcall-guarded; the Rex UI call itself must not
-  -- be wrapped in pcall because Rex's picker yields across it (live-verified:
-  -- pcall turns a working picker into `why = "failed"`).
   local ok, spec = pcall(function()
     args = args or {}
+    local confirm = {
+      id = "confirm",
+      title = tostring(args.confirm or "Confirm"),
+      icon = "terminal",
+    }
+    local cancel = { id = "cancel", title = "Cancel", icon = "folder" }
+    -- Destructive dialogs put Cancel first so Enter never confirms a
+    -- discard by accident.
+    local items = args.danger == true and { cancel, confirm } or { confirm, cancel }
     return {
       title = tostring(args.title or "Git: Confirm"),
       placeholder = tostring(args.detail or ""),
-      items = {
-        { id = "confirm", title = tostring(args.confirm or "Confirm"), icon = "terminal" },
-        { id = "cancel", title = "Cancel", icon = "folder" },
-      },
+      items = items,
     }
   end)
   if not ok then
@@ -988,8 +994,11 @@ function M.git_confirm(ctx, args)
 end
 
 --- `explorer_git_input`: UI-only text input dialog for the Git workspace
---- (design §11.1). Returns `{ text = string?, why = ... }` on every path
---- and never raises.
+--- (design §11.1). Argument/availability errors return
+--- `{ text = nil, why = ... }`. Errors raised by `rex.ui.input` itself
+--- escape as Lua errors (no pcall: it breaks yields); rex.action has no
+--- error hook, so the Rust caller's `rex do` call fails and treats the
+--- dialog as "no".
 function M.git_input(ctx, args)
   local ok, spec = pcall(function()
     args = args or {}
@@ -1740,7 +1749,9 @@ function M.setup(opts)
   })
   -- UI-only dialogs for the Git workspace pane (design §11.1). rex.action
   -- has no hidden flag (checked `rex actions --json`), so the titles are
-  -- explicit ("Git: Confirm", "Git: Input") if run from the palette.
+  -- explicit ("Git: Confirm", "Git: Input") if run from the palette. It also
+  -- has no error hook; UI errors escape the action and the Rust `rex do`
+  -- caller treats the failed call as "no".
   rex.action({
     name = "explorer_git_confirm",
     title = "Git: Confirm",

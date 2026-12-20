@@ -3482,6 +3482,16 @@ test("explorer_git_confirm: yes, cancel, why and error paths all return tables",
   eq(calls.ui_picks[1].title, "Discard 1 file?", "title passed")
   eq(calls.ui_picks[1].placeholder, "d", "detail passed")
   eq(calls.ui_picks[1].items[1].title, "Discard", "confirm label passed")
+  eq(calls.ui_picks[1].items[2].title, "Cancel", "cancel second when safe")
+
+  -- Destructive dialogs list Cancel first so Enter never confirms.
+  calls.pick_results = { { value = "cancel" } }
+  local danger = action.run(o.ctx, {
+    title = "Discard changes in 1 file?", detail = "d", confirm = "Discard 1 file", danger = true,
+  })
+  eq(danger.confirmed, false, "cancel first is no")
+  eq(calls.ui_picks[2].items[1].title, "Cancel", "danger: cancel first")
+  eq(calls.ui_picks[2].items[2].title, "Discard 1 file", "danger: confirm second")
 
   calls.pick_results = { { cancelled = true } }
   local cancelled = action.run(o.ctx, { title = "t", confirm = "c" })
@@ -3498,6 +3508,15 @@ test("explorer_git_confirm: yes, cancel, why and error paths all return tables",
   eq(type(broken), "table", "missing pick still returns a table")
   eq(broken.confirmed, false, "missing pick is no")
   check(tostring(broken.why) ~= nil, "error carried in why")
+
+  -- UI errors are not swallowed (pcall breaks the picker's yield): they
+  -- escape the action boundary; the Rust CLI treats the failed call as no.
+  local original_pick = rex.ui.pick
+  rex.ui.pick = function() error("pick exploded", 0) end
+  local escaped_ok, escaped_err = pcall(action.run, o.ctx, { title = "t", confirm = "c" })
+  rex.ui.pick = original_pick
+  eq(escaped_ok, false, "UI error escapes the action")
+  check(tostring(escaped_err):find("pick exploded", 1, true) ~= nil, "error text preserved")
 
   local exec_before = #calls.exec_calls
   calls.pick_results = { { value = "confirm" } }
@@ -3533,6 +3552,13 @@ test("explorer_git_input: text, empty, cancel and error paths all return tables"
   eq(type(broken), "table", "missing input still returns a table")
   eq(broken.text, nil, "missing input has no text")
   check(tostring(broken.why) ~= nil, "error carried in why")
+
+  local original_input = rex.ui.input
+  rex.ui.input = function() error("input exploded", 0) end
+  local escaped_ok, escaped_err = pcall(action.run, o.ctx, { title = "t" })
+  rex.ui.input = original_input
+  eq(escaped_ok, false, "UI error escapes the action")
+  check(tostring(escaped_err):find("input exploded", 1, true) ~= nil, "error text preserved")
 
   local exec_before = #calls.exec_calls
   calls.input_results = { { value = "msg" } }
