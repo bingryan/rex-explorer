@@ -51,6 +51,111 @@ pub enum LayerEvent {
 
 pub trait LayerEventStream {}
 
+/// One Rex call handed to the pane's layer worker thread.
+#[derive(Debug, Clone)]
+pub enum LayerJob {
+    ReadView,
+    Minimize {
+        layer_id: String,
+    },
+    ToggleMaximize {
+        layer_id: String,
+        bounds: Bounds,
+        maximized: bool,
+    },
+    Close {
+        layer_id: String,
+    },
+}
+
+/// Result of one worker job.
+#[derive(Debug)]
+pub enum LayerJobResult {
+    View(Result<Value>),
+    Minimize(Result<()>),
+    ToggleMaximize {
+        result: Result<()>,
+        bounds: Bounds,
+        maximized: bool,
+    },
+    Close(Result<()>),
+}
+
+/// Serializes Rex layer calls on a background thread so the render loop
+/// never blocks on a Rex CLI connect.
+pub struct LayerWorker {
+    tx: mpsc::Sender<LayerJob>,
+    rx: mpsc::Receiver<LayerJobResult>,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LayerWorker {
+    pub fn spawn(rex: Arc<dyn RexLayer>, session: String) -> Self {
+        let (tx, job_rx) = mpsc::channel::<LayerJob>();
+        let (result_tx, rx) = mpsc::channel::<LayerJobResult>();
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            while !thread_stop.load(Ordering::Relaxed) {
+                let Ok(job) = job_rx.recv_timeout(Duration::from_millis(100)) else {
+                    continue;
+                };
+                let result = match job {
+                    LayerJob::ReadView => LayerJobResult::View(rex.session_view(&session)),
+                    LayerJob::Minimize { layer_id } => LayerJobResult::Minimize(
+                        rex.set_layer_state(&session, &layer_id, LayerState::Minimized, false),
+                    ),
+                    LayerJob::ToggleMaximize {
+                        layer_id,
+                        bounds,
+                        maximized,
+                    } => LayerJobResult::ToggleMaximize {
+                        result: rex.resize_layer(&session, &layer_id, bounds),
+                        bounds,
+                        maximized,
+                    },
+                    LayerJob::Close { layer_id } => {
+                        LayerJobResult::Close(rex.close_layer(&session, &layer_id))
+                    }
+                };
+                if result_tx.send(result).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            tx,
+            rx,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    pub fn submit(&self, job: LayerJob) -> bool {
+        self.tx.send(job).is_ok()
+    }
+
+    pub fn try_recv(&self) -> Option<LayerJobResult> {
+        self.rx.try_recv().ok()
+    }
+
+    pub fn recv_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<LayerJobResult, mpsc::RecvTimeoutError> {
+        self.rx.recv_timeout(timeout)
+    }
+}
+
+impl Drop for LayerWorker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        // Do not join: a Rex call can block; the thread exits once it returns.
+        self.handle.take();
+    }
+}
+
 /// Small Rex boundary so layer logic is testable with a fake.
 pub trait RexLayer: Send + Sync {
     fn session_view(&self, session_id: &str) -> Result<Value>;
@@ -528,21 +633,35 @@ impl LayerController {
         self.resize_in_flight
     }
 
+    /// Target of a maximize/restore request without calling Rex.
+    pub fn toggle_target(&self) -> Option<(String, Bounds, bool)> {
+        let layer_id = self.layer.as_ref()?.layer_id.clone();
+        if self.maximized {
+            Some((layer_id, self.saved_bounds, false))
+        } else {
+            Some((layer_id, MAXIMIZED_BOUNDS, true))
+        }
+    }
+
+    /// Apply the result of a maximize/restore resize.
+    pub fn apply_toggle(&mut self, bounds: Bounds, maximized: bool) {
+        self.current_bounds = bounds;
+        self.maximized = maximized;
+    }
+
+    pub fn note_minimized(&mut self) {
+        if let Some(layer) = self.layer.as_mut() {
+            layer.state = LayerState::Minimized;
+        }
+        self.drag = None;
+    }
+
     pub fn toggle_maximize(&mut self, rex: &dyn RexLayer, session: &str) -> Result<()> {
-        let Some(layer_id) = self.layer_id().map(str::to_string) else {
+        let Some((layer_id, target, maximized)) = self.toggle_target() else {
             return Ok(());
         };
-        if self.maximized {
-            let target = self.saved_bounds;
-            rex.resize_layer(session, &layer_id, target)?;
-            self.current_bounds = target;
-            self.maximized = false;
-        } else {
-            let target = MAXIMIZED_BOUNDS;
-            rex.resize_layer(session, &layer_id, target)?;
-            self.current_bounds = target;
-            self.maximized = true;
-        }
+        rex.resize_layer(session, &layer_id, target)?;
+        self.apply_toggle(target, maximized);
         Ok(())
     }
 
@@ -551,10 +670,7 @@ impl LayerController {
             return Ok(());
         };
         rex.set_layer_state(session, &layer_id, LayerState::Minimized, false)?;
-        if let Some(layer) = self.layer.as_mut() {
-            layer.state = LayerState::Minimized;
-        }
-        self.drag = None;
+        self.note_minimized();
         Ok(())
     }
 
@@ -907,6 +1023,33 @@ mod tests {
             ctl.poll_save(t0 + Duration::from_millis(500)),
             Some(resized.bounds)
         );
+    }
+
+    #[test]
+    fn layer_worker_runs_rex_calls_off_the_calling_thread() {
+        let rex: Arc<dyn RexLayer> = Arc::new(FakeRex::new(view_fixture()));
+        let worker = LayerWorker::spawn(rex, "session:s".into());
+        assert!(worker.submit(LayerJob::ReadView));
+        match worker.recv_timeout(Duration::from_secs(2)).unwrap() {
+            LayerJobResult::View(Ok(view)) => {
+                assert!(find_own_layer(&view, "block:git").is_some())
+            }
+            other => panic!("expected view result, got {other:?}"),
+        }
+        assert!(worker.submit(LayerJob::Minimize {
+            layer_id: "layer:git".into()
+        }));
+        match worker.recv_timeout(Duration::from_secs(2)).unwrap() {
+            LayerJobResult::Minimize(Ok(())) => {}
+            other => panic!("expected minimize result, got {other:?}"),
+        }
+        assert!(worker.submit(LayerJob::Close {
+            layer_id: "layer:git".into()
+        }));
+        match worker.recv_timeout(Duration::from_secs(2)).unwrap() {
+            LayerJobResult::Close(Ok(())) => {}
+            other => panic!("expected close result, got {other:?}"),
+        }
     }
 
     #[test]

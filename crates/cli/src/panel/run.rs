@@ -73,7 +73,6 @@ pub(crate) fn run_panel_with_client(
             .clone()
             .or_else(|| read_selection(data_dir, session_id))
     };
-    let mut git_cache = GitHeaderCache::new();
     match refresh {
         None => {
             let project_ref = effective(&project_ref);
@@ -93,6 +92,7 @@ pub(crate) fn run_panel_with_client(
                 };
             }
             if initial_view == PanelView::Git {
+                let mut git_cache = GitHeaderCache::new();
                 model.git =
                     git_cache.refresh(workspace_root(registry, project_ref.as_deref(), session_id));
             }
@@ -242,6 +242,27 @@ pub(crate) fn run_panel_with_client(
             let mut history = crate::history::HistoryFeed::default();
             // Transient footer notice for failed external actions.
             let mut action_notice: Option<(String, std::time::Instant)> = None;
+            // Tab3/Files repository resolution and the Git header probe run
+            // on a background worker; the render loop only reads its snapshot.
+            let git_shared: std::sync::Arc<std::sync::Mutex<super::git_view::PanelGitShared>> =
+                std::sync::Arc::new(std::sync::Mutex::new(
+                    super::git_view::PanelGitShared::default(),
+                ));
+            {
+                let initial_project = effective(&explicit_ref);
+                let mut guard = git_shared.lock().unwrap_or_else(|e| e.into_inner());
+                guard.project_ref = initial_project.clone();
+                guard.fallback_root = project_root(registry, initial_project.as_deref());
+                guard.root = workspace_root(registry, initial_project.as_deref(), session_id)
+                    .or_else(|| std::env::current_dir().ok());
+            }
+            let git_worker = super::git_view::PanelGitWorker::spawn(
+                session_id.map(str::to_string),
+                git_shared.clone(),
+                input_tx.clone(),
+                stop.clone(),
+            );
+            let mut last_bg_view = view;
             loop {
                 // Apply finished background Rex actions. A navigation action
                 // starts the debounce window on completion, so clicks that
@@ -316,6 +337,27 @@ pub(crate) fn run_panel_with_client(
                 // disagrees with its real rendering width.
                 let rule_width = panel_rule_width().unwrap_or(DIVIDER_WIDTH);
                 let project_ref = effective(&explicit_ref);
+                {
+                    let mut guard = git_shared.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.project_ref != project_ref {
+                        guard.project_ref = project_ref.clone();
+                        guard.fallback_root = project_root(registry, project_ref.as_deref());
+                        guard.root = guard
+                            .live_root
+                            .clone()
+                            .flatten()
+                            .or_else(|| guard.fallback_root.clone())
+                            .or_else(|| std::env::current_dir().ok());
+                        drop(guard);
+                        git_worker.trigger();
+                    }
+                }
+                if view != last_bg_view {
+                    if matches!(view, PanelView::Files | PanelView::Git) {
+                        git_worker.trigger();
+                    }
+                    last_bg_view = view;
+                }
                 let sessions = if io::stdout().is_terminal() {
                     session_refresh.sessions(session_id, data_dir)
                 } else {
@@ -333,19 +375,18 @@ pub(crate) fn run_panel_with_client(
                 // the person clicked belongs to this tree.
                 let mut tree_root: Option<std::path::PathBuf> = None;
                 model.view = view;
+                let (bg_root, bg_header) = {
+                    let guard = git_shared.lock().unwrap_or_else(|e| e.into_inner());
+                    (guard.root.clone(), guard.header.clone())
+                };
                 if view == PanelView::Git {
-                    model.git = git_cache.refresh(workspace_root(
-                        registry,
-                        project_ref.as_deref(),
-                        session_id,
-                    ));
+                    model.git = bg_header;
                 }
                 if view == PanelView::Files {
                     // The tree is rebuilt every tick: a file written by the
                     // shell shows up without a restart, and a folder the
                     // person just folded is expanded in the same pass.
-                    model.files = match workspace_root(registry, project_ref.as_deref(), session_id)
-                    {
+                    model.files = match bg_root {
                         Some(root) => {
                             let mut tree =
                                 refresh_file_tree(last_tree.as_ref(), root.clone(), &expanded);
@@ -436,7 +477,11 @@ pub(crate) fn run_panel_with_client(
                         | crate::mouse::PanelInput::Drag(click) => {
                             mouse_at = Some(click);
                         }
-                        crate::mouse::PanelInput::Focus(_) | crate::mouse::PanelInput::Release => {}
+                        crate::mouse::PanelInput::Focus(true) => {
+                            git_worker.trigger();
+                        }
+                        crate::mouse::PanelInput::Focus(false)
+                        | crate::mouse::PanelInput::Release => {}
                         crate::mouse::PanelInput::Key(key) => {
                             if help_open {
                                 if matches!(
@@ -579,10 +624,12 @@ pub(crate) fn run_panel_with_client(
                             }
                         }
                         crate::mouse::PanelInput::Wake => {
+                            git_worker.trigger();
                             actions.push(crate::mouse::PanelInput::Wake);
                             needs_redraw = true;
                         }
                         crate::mouse::PanelInput::StructuralWake => {
+                            git_worker.trigger();
                             actions.push(crate::mouse::PanelInput::Wake);
                             // The session's layout changed: the tab backfill
                             // runs on this pass instead of waiting out its

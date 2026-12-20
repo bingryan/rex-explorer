@@ -6,9 +6,14 @@
 //! processes per refresh tick.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
 
 use rex_explorer_core::git::repo::{Head, RepoStamp, discover};
 use rex_explorer_core::git::status::status;
+
+use crate::mouse::PanelInput;
 
 /// One repository header in Tab3.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,6 +107,113 @@ impl GitHeaderCache {
         self.stamp = Some(stamp);
         self.header = header.clone();
         header
+    }
+}
+
+/// Shared state between the panel render loop and its background Git
+/// worker. The render loop never spawns `rex` or `git` for the Git header.
+#[derive(Debug, Default)]
+pub struct PanelGitShared {
+    /// Currently selected project name (updated by the render loop).
+    pub project_ref: Option<String>,
+    /// Registered root of that project, the fallback when no live terminal
+    /// cwd is known.
+    pub fallback_root: Option<PathBuf>,
+    /// Cached `live_terminal_dir` result; `None` until first resolved.
+    pub live_root: Option<Option<PathBuf>>,
+    /// Effective workspace root for this frame.
+    pub root: Option<PathBuf>,
+    /// Latest repository header.
+    pub header: GitHeader,
+}
+
+/// Background refresher for Tab3: resolves the focused terminal's cwd only
+/// when triggered (Rex events, focus, project/view changes) and runs the
+/// stamp-gated Git header probe off the render loop. Fresh results wake the
+/// panel through the input channel.
+pub struct PanelGitWorker {
+    trigger: mpsc::Sender<()>,
+    shared: Arc<Mutex<PanelGitShared>>,
+}
+
+impl PanelGitWorker {
+    pub fn spawn(
+        session_id: Option<String>,
+        shared: Arc<Mutex<PanelGitShared>>,
+        wake: mpsc::Sender<PanelInput>,
+        stop: Arc<AtomicBool>,
+    ) -> Self {
+        let (trigger, trigger_rx) = mpsc::channel::<()>();
+        let thread_shared = Arc::clone(&shared);
+        std::thread::spawn(move || {
+            let mut cache = GitHeaderCache::new();
+            let mut first = true;
+            loop {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                let triggered = if first {
+                    true
+                } else {
+                    match trigger_rx.recv_timeout(Duration::from_millis(250)) {
+                        Ok(()) => {
+                            while trigger_rx.try_recv().is_ok() {}
+                            true
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => false,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    }
+                };
+                let (project_ref, fallback_root, cached_live) = {
+                    let Ok(guard) = thread_shared.lock() else {
+                        return;
+                    };
+                    (
+                        guard.project_ref.clone(),
+                        guard.fallback_root.clone(),
+                        guard.live_root.clone(),
+                    )
+                };
+                let _ = project_ref;
+                let live_root = if first || triggered {
+                    Some(crate::panel::viewer_bridge::live_terminal_dir(
+                        session_id.as_deref(),
+                    ))
+                } else {
+                    cached_live
+                };
+                let root = live_root
+                    .clone()
+                    .flatten()
+                    .or(fallback_root)
+                    .or_else(|| std::env::current_dir().ok());
+                let header = cache.refresh(root.clone());
+                let changed = {
+                    let Ok(mut guard) = thread_shared.lock() else {
+                        return;
+                    };
+                    let changed = guard.root != root || guard.header != header;
+                    guard.live_root = live_root;
+                    guard.root = root;
+                    guard.header = header;
+                    changed
+                };
+                if changed && wake.send(PanelInput::Wake).is_err() {
+                    return;
+                }
+                first = false;
+            }
+        });
+        Self { trigger, shared }
+    }
+
+    /// Ask the worker to re-resolve the focused terminal's cwd now.
+    pub fn trigger(&self) {
+        let _ = self.trigger.send(());
+    }
+
+    pub fn shared(&self) -> Arc<Mutex<PanelGitShared>> {
+        Arc::clone(&self.shared)
     }
 }
 

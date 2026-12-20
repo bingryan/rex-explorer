@@ -159,6 +159,10 @@ pub fn run(
         None => None,
     };
 
+    let worker = layer::LayerWorker::spawn(Arc::clone(&rex), session.clone());
+    let mut view_read_in_flight = false;
+    let mut view_read_pending = false;
+
     let (control_tx, control_rx) = std::sync::mpsc::channel::<socket::ControlMessage>();
     let _control_server = match own_block.as_deref() {
         Some(block) => match socket::ControlServer::spawn(block, control_tx) {
@@ -203,12 +207,13 @@ pub fn run(
         loop {
             match layer_rx.try_recv() {
                 Ok(layer::LayerEvent::SessionViewChanged) => {
-                    if let Some(block) = own_block.as_deref()
-                        && let Ok(view) = rex.session_view(&session)
-                    {
-                        let own = layer::find_own_layer(&view, block);
-                        layers.on_view_changed(own, Instant::now());
-                        paint(&mut out, &state, sync)?;
+                    if own_block.is_some() {
+                        if view_read_in_flight {
+                            view_read_pending = true;
+                        } else {
+                            view_read_in_flight = true;
+                            worker.submit(layer::LayerJob::ReadView);
+                        }
                     }
                 }
                 Ok(layer::LayerEvent::BlockClosed) => {
@@ -230,6 +235,50 @@ pub fn run(
                 }
                 Ok(layer::LayerEvent::StreamEnded) => {}
                 Err(_) => break,
+            }
+        }
+        while let Some(result) = worker.try_recv() {
+            match result {
+                layer::LayerJobResult::View(Ok(view)) => {
+                    view_read_in_flight = false;
+                    if let Some(block) = own_block.as_deref() {
+                        let own = layer::find_own_layer(&view, block);
+                        layers.on_view_changed(own, Instant::now());
+                        paint(&mut out, &state, sync)?;
+                    }
+                    if view_read_pending {
+                        view_read_pending = false;
+                        view_read_in_flight = true;
+                        worker.submit(layer::LayerJob::ReadView);
+                    }
+                }
+                layer::LayerJobResult::View(Err(error)) => {
+                    view_read_in_flight = false;
+                    eprintln!("git-workspace: {error}");
+                    if view_read_pending {
+                        view_read_pending = false;
+                        view_read_in_flight = true;
+                        worker.submit(layer::LayerJob::ReadView);
+                    }
+                }
+                layer::LayerJobResult::Minimize(result) => {
+                    if let Err(error) = result {
+                        eprintln!("git-workspace: {error}");
+                    }
+                }
+                layer::LayerJobResult::ToggleMaximize {
+                    result,
+                    bounds,
+                    maximized,
+                } => match result {
+                    Ok(()) => layers.apply_toggle(bounds, maximized),
+                    Err(error) => eprintln!("git-workspace: {error}"),
+                },
+                layer::LayerJobResult::Close(result) => {
+                    if let Err(error) = result {
+                        eprintln!("git-workspace: {error}");
+                    }
+                }
             }
         }
         while let Ok(message) = control_rx.try_recv() {
@@ -265,8 +314,21 @@ pub fn run(
                 let redraw = match intent {
                     input::Intent::Quit => {
                         remove_runtime_files(&session, own_block.as_deref());
-                        if let Err(error) = layers.close(&*rex, &session) {
-                            eprintln!("git-workspace: {error}");
+                        if let Some(layer_id) = layers.layer_id().map(str::to_string) {
+                            worker.submit(layer::LayerJob::Close { layer_id });
+                            let deadline = Instant::now() + Duration::from_secs(3);
+                            while Instant::now() < deadline {
+                                match worker.recv_timeout(
+                                    deadline.saturating_duration_since(Instant::now()),
+                                ) {
+                                    Ok(layer::LayerJobResult::Close(Err(error))) => {
+                                        eprintln!("git-workspace: {error}");
+                                        break;
+                                    }
+                                    Ok(layer::LayerJobResult::Close(Ok(()))) | Err(_) => break,
+                                    Ok(_) => {}
+                                }
+                            }
                         }
                         break 'serve;
                     }
@@ -275,19 +337,40 @@ pub fn run(
                         if click.row == 1 {
                             match render::title_control_at(cols, click.col) {
                                 Some(render::TitleControl::Minimize) => {
-                                    if let Err(error) = layers.minimize(&*rex, &session) {
-                                        eprintln!("git-workspace: {error}");
+                                    if let Some(layer_id) = layers.layer_id().map(str::to_string) {
+                                        layers.note_minimized();
+                                        worker.submit(layer::LayerJob::Minimize { layer_id });
                                     }
                                 }
                                 Some(render::TitleControl::Maximize) => {
-                                    if let Err(error) = layers.toggle_maximize(&*rex, &session) {
-                                        eprintln!("git-workspace: {error}");
+                                    if let Some((layer_id, bounds, maximized)) =
+                                        layers.toggle_target()
+                                    {
+                                        worker.submit(layer::LayerJob::ToggleMaximize {
+                                            layer_id,
+                                            bounds,
+                                            maximized,
+                                        });
                                     }
                                 }
                                 Some(render::TitleControl::Close) => {
                                     remove_runtime_files(&session, own_block.as_deref());
-                                    if let Err(error) = layers.close(&*rex, &session) {
-                                        eprintln!("git-workspace: {error}");
+                                    if let Some(layer_id) = layers.layer_id().map(str::to_string) {
+                                        worker.submit(layer::LayerJob::Close { layer_id });
+                                        let deadline = Instant::now() + Duration::from_secs(3);
+                                        while Instant::now() < deadline {
+                                            match worker.recv_timeout(
+                                                deadline.saturating_duration_since(Instant::now()),
+                                            ) {
+                                                Ok(layer::LayerJobResult::Close(Err(error))) => {
+                                                    eprintln!("git-workspace: {error}");
+                                                    break;
+                                                }
+                                                Ok(layer::LayerJobResult::Close(Ok(())))
+                                                | Err(_) => break,
+                                                Ok(_) => {}
+                                            }
+                                        }
                                     }
                                     break 'serve;
                                 }
