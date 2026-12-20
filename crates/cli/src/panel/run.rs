@@ -13,26 +13,41 @@ pub struct PanelRunOptions<'a> {
 }
 
 /// Per-view scroll offsets: each scrolling view keeps its own position, so
-/// switching to Tab3 starts at Tab3's offset instead of inheriting Tab1's.
+/// switching to Tab2/Tab3 starts at that view's offset instead of inheriting
+/// Tab1's.
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct ScrollOffsets {
     terminal: usize,
+    files: usize,
     git: usize,
 }
 
 impl ScrollOffsets {
+    fn slot_mut(&mut self, view: PanelView) -> Option<&mut usize> {
+        match view {
+            PanelView::Terminal => Some(&mut self.terminal),
+            PanelView::Files => Some(&mut self.files),
+            PanelView::Git => Some(&mut self.git),
+        }
+    }
+
     pub(crate) fn get(&self, view: PanelView) -> usize {
         match view {
+            PanelView::Terminal => self.terminal,
+            PanelView::Files => self.files,
             PanelView::Git => self.git,
-            _ => self.terminal,
+        }
+    }
+
+    pub(crate) fn set(&mut self, view: PanelView, offset: usize) {
+        if let Some(slot) = self.slot_mut(view) {
+            *slot = offset;
         }
     }
 
     pub(crate) fn adjust(&mut self, view: PanelView, delta: isize) {
-        let offset = match view {
-            PanelView::Git => &mut self.git,
-            PanelView::Terminal => &mut self.terminal,
-            _ => return,
+        let Some(offset) = self.slot_mut(view) else {
+            return;
         };
         *offset = if delta >= 0 {
             offset.saturating_add(delta as usize)
@@ -42,12 +57,39 @@ impl ScrollOffsets {
     }
 
     pub(crate) fn clamp(&mut self, view: PanelView, max_scroll: usize) {
-        match view {
-            PanelView::Git => self.git = self.git.min(max_scroll),
-            PanelView::Terminal => self.terminal = self.terminal.min(max_scroll),
-            _ => {}
+        if let Some(slot) = self.slot_mut(view) {
+            *slot = (*slot).min(max_scroll);
         }
     }
+}
+
+/// Recomputes the Files scroll offset so the row with `rel` stays on the same
+/// screen row after the tree rebuilds (expanding a folder or a refresh that
+/// inserts rows above it). `None` when the row no longer exists.
+pub(crate) fn files_offset_keeping_row(
+    rows: &[FileRow],
+    rel: &str,
+    screen_row: usize,
+    fixed_rows: usize,
+) -> Option<usize> {
+    let index = rows.iter().position(|row| row.rel == rel)?;
+    let content_row = screen_row.saturating_sub(fixed_rows);
+    Some(index.saturating_sub(content_row))
+}
+
+/// Resets the Files scroll offset when the tree's root changes (the terminal
+/// `cd` re-roots the tree). Returns true when it reset.
+pub(crate) fn reset_files_scroll_on_reroot(
+    scroll: &mut ScrollOffsets,
+    previous_root: &mut Option<std::path::PathBuf>,
+    root: &Option<std::path::PathBuf>,
+) -> bool {
+    if previous_root.as_ref() == root.as_ref() {
+        return false;
+    }
+    *previous_root = root.clone();
+    scroll.set(PanelView::Files, 0);
+    true
 }
 
 /// Result of applying pointer motion to the panel's hover state.
@@ -263,6 +305,12 @@ pub(crate) fn run_panel_with_client(
             // view with no folders open, which is the sane default.
             let mut view = initial_view;
             let mut expanded: std::collections::HashSet<String> = std::collections::HashSet::new();
+            // The Files tree root seen on the previous frame; a change means
+            // the terminal re-rooted the tree (`cd`), so the offset resets.
+            let mut files_root: Option<std::path::PathBuf> = None;
+            // The clicked tree row, kept at the same screen row after the
+            // tree rebuilds from an expand/collapse.
+            let mut files_anchor: Option<(String, usize)> = None;
             // A click on a project updates both the stored selection and this
             // process's explicit choice, so selecting still works when the
             // panel was started with --project.
@@ -501,6 +549,21 @@ pub(crate) fn run_panel_with_client(
                             ..Default::default()
                         },
                     };
+                    if reset_files_scroll_on_reroot(&mut scroll, &mut files_root, &model.files.root)
+                    {
+                        files_anchor = None;
+                    }
+                    if let Some((rel, screen_row)) = files_anchor.take()
+                        && model.files.shown.is_none()
+                        && let Some(offset) = files_offset_keeping_row(
+                            &model.files.rows,
+                            &rel,
+                            screen_row,
+                            FILES_TREE_TOP_ROWS,
+                        )
+                    {
+                        scroll.set(PanelView::Files, offset);
+                    }
                 }
                 let pane_size = crate::viewer::terminal_size();
                 let pane_height = pane_size.map(|(rows, _)| rows);
@@ -652,13 +715,19 @@ pub(crate) fn run_panel_with_client(
                                     }
                                 }
                                 crate::mouse::Key::PageUp => {
-                                    if matches!(view, PanelView::Terminal | PanelView::Git) {
+                                    if matches!(
+                                        view,
+                                        PanelView::Terminal | PanelView::Files | PanelView::Git
+                                    ) {
                                         scroll.adjust(view, -10);
                                         needs_redraw = true;
                                     }
                                 }
                                 crate::mouse::Key::PageDown => {
-                                    if matches!(view, PanelView::Terminal | PanelView::Git) {
+                                    if matches!(
+                                        view,
+                                        PanelView::Terminal | PanelView::Files | PanelView::Git
+                                    ) {
                                         scroll.adjust(view, 10);
                                         needs_redraw = true;
                                     }
@@ -930,7 +999,10 @@ pub(crate) fn run_panel_with_client(
                 for input in actions {
                     let crate::mouse::PanelInput::Click(click) = input else {
                         if let crate::mouse::PanelInput::Scroll(direction) = input
-                            && matches!(view, PanelView::Terminal | PanelView::Git)
+                            && matches!(
+                                view,
+                                PanelView::Terminal | PanelView::Files | PanelView::Git
+                            )
                         {
                             match direction {
                                 crate::mouse::Scroll::Up => {
@@ -1143,7 +1215,10 @@ pub(crate) fn run_panel_with_client(
                         Some(PanelTarget::File { rel, is_dir }) => {
                             if *is_dir {
                                 // A directory folds; the tree is rebuilt from
-                                // the expanded set on the next pass.
+                                // the expanded set on the next pass, and the
+                                // clicked row is anchored to its screen row so
+                                // expanding never pushes it out of view.
+                                files_anchor = Some((rel.clone(), click.row));
                                 if !expanded.remove(rel) {
                                     expanded.insert(rel.clone());
                                 }

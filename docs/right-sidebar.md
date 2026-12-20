@@ -257,8 +257,10 @@ Workspace Explorer (Tab1)
   dim right-aligned `↑N ↓M` hint for rows hidden above/below (omitted when
   the pane is too narrow for it beside the icons); it is display-only and
   never moves a toolbar hit span. Fold/project expansion and selection
-  survive scrolling. Wheel scrolling is ignored in Tab2, which keeps its own
-  file viewer wheel.
+  survive scrolling. In Tab2 the wheel (three rows per notch) and
+  PageUp/PageDown scroll the file tree or inline file body inside the pane:
+  the toolbar, path header and a shown file's `◂ back` row stay fixed while
+  the rows scroll.
 - **Tab boundary:** Tab1 ignores `model.files` and renders only spaces,
   agents, history and projects. Tab2 shares the same panel process, toolbar
   and state, but renders only the file explorer and its viewer.
@@ -494,13 +496,13 @@ words so the terms match what the app shows.
   after completion so a rapid double-click cannot switch or resume multiple
   times. Rex actions run off the render loop; failures keep the frame and show
   a five-second notice in place of the shortcut footer. History scanning also
-  runs in the background with an mtime-keyed per-file cache. The mouse wheel scrolls the Tab1 middle content three rows per notch. The panel
-  also takes pointer motion (hand cursor only) and the small key set
+  runs in the background with an mtime-keyed per-file cache. The mouse wheel scrolls the active scrolling view — Tab1's middle content,
+  Tab2's file tree, Tab3's repository sections — three rows per notch. The
+  panel also takes pointer motion (hand cursor only) and the small key set
   documented in `docs/panel-mouse.md` (selection with arrows/`j`/`k` + Enter,
   `1`-`9`, PageUp/PageDown, `n`/`t`/`f`/`r`, Esc, Backspace); there is no drag.
   (The content-area viewer is a separate pane and handles wheel to scroll
-  its file; Tab2 ignores the workspace wheel.) The design and verification
-  are in `docs/panel-mouse.md`.
+  its file.) The design and verification are in `docs/panel-mouse.md`.
 
 ## One panel per tab (`--ensure-tabs`)
 
@@ -716,7 +718,8 @@ filled/reversed hover box).
   Rex via `com.superlogical.terminal.process`: `foreground.cwd`, else the
   first ancestor with a cwd. This is frex's rule: the tree shows where the
   terminal is, not a registered project. It is resolved every refresh tick,
-  so `cd` in the terminal re-roots the tree; when Rex cannot be asked (a
+  so `cd` in the terminal re-roots the tree (resetting the Files scroll
+  offset to the top); when Rex cannot be asked (a
   piped `panel --view files`), it falls back to the selected project's
   registered root, then the process's own cwd (the toolbar stays — it is
   how you get back). Directories come before files,
@@ -784,7 +787,13 @@ filled/reversed hover box).
   on its own; the expanded-folder set is kept across ticks, each frame's
   hit rows are re-derived from the row's `rel` (so a click follows a moved
    row), and if a refresh fails the last good rows stay on screen with a
-  `showing last tree` note instead of blanking to an error.
+  `showing last tree` note instead of blanking to an error. The tree scrolls
+  inside the pane instead of pushing the toolbar and path header into
+  scrollback: the toolbar (with its `↑N ↓M` overflow hint), path header and a
+  shown file's `◂ back` row stay fixed, the wheel and PageUp/PageDown move the
+  viewport, expanding a folder keeps the clicked row on its screen line,
+  collapsing clamps the offset to the shorter tree, and re-rooting (`cd`)
+  resets it to the top.
 - **Quick-open (`explorer_file_open`) shares the viewer.** The palette action
   uses the session's stored panel selection (or `args.project_id`); when
   neither exists it opens the project picker. It asks `rex-explorer files` for
@@ -799,8 +808,8 @@ filled/reversed hover box).
 - **Inline view is the fallback.** When Rex cannot be asked (a piped
   `panel --view files`, no `REX_BLOCK`), a clicked file is shown in the
   sidebar in place of the tree, with a line-number gutter and a `◂ back` row
-  — the pane is ~40 columns, so neither the list nor the file would be
-  readable side by side.
+  above the scrollable file body — the pane is ~40 columns, so neither the
+  list nor the file would be readable side by side.
 - **Bounds, not guesses.** The tree stops at depth 12 and 200 entries per
   directory, and refuses to re-enter a directory already on the current
   descent chain (canonical-path cycle check); a file is read up to 64 KiB

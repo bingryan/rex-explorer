@@ -4735,9 +4735,11 @@ fn tab3_branches_upstream_arrows_only_when_nonzero() {
 fn scroll_offsets_are_per_view() {
     let mut offsets = ScrollOffsets::default();
     assert_eq!(offsets.get(PanelView::Terminal), 0);
+    assert_eq!(offsets.get(PanelView::Files), 0);
     assert_eq!(offsets.get(PanelView::Git), 0);
     offsets.adjust(PanelView::Terminal, 10);
     assert_eq!(offsets.get(PanelView::Terminal), 10);
+    assert_eq!(offsets.get(PanelView::Files), 0, "Tab2 starts at 0");
     assert_eq!(offsets.get(PanelView::Git), 0, "Tab3 starts at 0");
     offsets.adjust(PanelView::Git, 5);
     assert_eq!(offsets.get(PanelView::Git), 5);
@@ -4746,7 +4748,17 @@ fn scroll_offsets_are_per_view() {
     assert_eq!(offsets.get(PanelView::Git), 2);
     assert_eq!(offsets.get(PanelView::Terminal), 10);
     offsets.adjust(PanelView::Files, 3);
-    assert_eq!(offsets.get(PanelView::Files), 10);
+    assert_eq!(offsets.get(PanelView::Files), 3, "Tab2 has its own offset");
+    assert_eq!(offsets.get(PanelView::Terminal), 10);
+    assert_eq!(offsets.get(PanelView::Git), 2);
+    offsets.adjust(PanelView::Files, -2);
+    assert_eq!(offsets.get(PanelView::Files), 1);
+    offsets.adjust(PanelView::Files, -50);
+    assert_eq!(offsets.get(PanelView::Files), 0, "clamps at the top");
+    offsets.adjust(PanelView::Files, 20);
+    offsets.clamp(PanelView::Files, 9);
+    assert_eq!(offsets.get(PanelView::Files), 9, "clamps at max_scroll");
+    assert_eq!(offsets.get(PanelView::Terminal), 10);
     assert_eq!(offsets.get(PanelView::Git), 2);
 }
 
@@ -5018,4 +5030,183 @@ fn tab3_worktree_menu_entries_removable_rules_and_effects() {
         matches!(effect, Some(WorktreeMenuEffect::OpenInNewTab { ref name, .. }) if name == "feat"),
         "open tab effect: {effect:?}"
     );
+}
+
+fn files_panel_model(root: std::path::PathBuf, expanded: &HashSet<String>) -> PanelModel {
+    PanelModel {
+        sessions: None,
+        projects: Vec::new(),
+        selected_name: Some("demo".to_string()),
+        selected: None,
+        view: PanelView::Files,
+        files: build_file_tree(root, expanded),
+        git: GitHeader::default(),
+    }
+}
+
+fn dir_fixture(names: &[String], children: &[&str]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    for name in names {
+        std::fs::create_dir(dir.path().join(name)).unwrap();
+    }
+    for name in children {
+        std::fs::write(dir.path().join(name).join("child.txt"), "x\n").unwrap();
+    }
+    dir
+}
+
+#[test]
+fn expanding_a_folder_near_the_bottom_keeps_the_clicked_row_visible() {
+    let names: Vec<String> = (0..12).map(|i| format!("d{i:02}")).collect();
+    let dir = dir_fixture(&names, &["d03"]);
+    let root = dir.path().to_path_buf();
+    let expanded = HashSet::new();
+    let height = 8usize;
+    let model = files_panel_model(root.clone(), &expanded);
+    let top = render_panel_frame_with(
+        &model,
+        false,
+        56,
+        Some(height),
+        &HashSet::new(),
+        &HashMap::new(),
+        0,
+    );
+    let target = PanelTarget::File {
+        rel: "d03".to_string(),
+        is_dir: true,
+    };
+    let clicked = top
+        .hits
+        .iter()
+        .find(|hit| hit.target == target)
+        .expect("folder near the bottom is visible");
+    assert_eq!(clicked.row, height - 2, "clicked row is near the bottom");
+
+    let mut expanded_after = expanded.clone();
+    expanded_after.insert("d03".to_string());
+    let expanded_model = files_panel_model(root.clone(), &expanded_after);
+    let offset = files_offset_keeping_row(
+        &expanded_model.files.rows,
+        "d03",
+        clicked.row,
+        FILES_TREE_TOP_ROWS,
+    )
+    .expect("clicked row still exists after expansion");
+    let after = render_panel_frame_with(
+        &expanded_model,
+        false,
+        56,
+        Some(height),
+        &HashSet::new(),
+        &HashMap::new(),
+        offset,
+    );
+    let after_hit = after
+        .hits
+        .iter()
+        .find(|hit| hit.target == target)
+        .expect("clicked folder stays visible after expansion");
+    assert_eq!(after_hit.row, clicked.row, "the row stays where it was");
+    assert_eq!(hit_at(&after, after_hit.row, 0), Some(&target));
+    assert!(after.text.contains("child.txt"), "{}", after.text);
+
+    // A refresh that inserts rows above the clicked folder shifts its index;
+    // the anchor adjustment moves the offset so the same screen row holds it.
+    std::fs::create_dir(root.join("d00a")).unwrap();
+    let shifted = files_panel_model(root.clone(), &expanded_after);
+    let shifted_offset =
+        files_offset_keeping_row(&shifted.files.rows, "d03", clicked.row, FILES_TREE_TOP_ROWS)
+            .expect("clicked row still exists after refresh");
+    assert_eq!(shifted_offset, offset + 1, "offset shifts with the row");
+    let shifted_frame = render_panel_frame_with(
+        &shifted,
+        false,
+        56,
+        Some(height),
+        &HashSet::new(),
+        &HashMap::new(),
+        shifted_offset,
+    );
+    let shifted_hit = shifted_frame
+        .hits
+        .iter()
+        .find(|hit| hit.target == target)
+        .expect("clicked folder is still visible");
+    assert_eq!(shifted_hit.row, clicked.row, "row stays on its screen line");
+}
+
+#[test]
+fn collapsing_a_folder_clamps_the_files_scroll_offset() {
+    let names: Vec<String> = (0..12).map(|i| format!("d{i:02}")).collect();
+    let dir = dir_fixture(&names, &["d11"]);
+    let root = dir.path().to_path_buf();
+    let mut expanded = HashSet::new();
+    expanded.insert("d11".to_string());
+    let expanded_model = files_panel_model(root.clone(), &expanded);
+    let height = 8usize;
+    let bottom = render_panel_frame_with(
+        &expanded_model,
+        false,
+        56,
+        Some(height),
+        &HashSet::new(),
+        &HashMap::new(),
+        999,
+    );
+    assert!(bottom.max_scroll > 7, "expanded tree can scroll further");
+
+    let mut offsets = ScrollOffsets::default();
+    offsets.set(PanelView::Files, bottom.max_scroll);
+    expanded.remove("d11");
+    let collapsed_model = files_panel_model(root, &expanded);
+    let collapsed = render_panel_frame_with(
+        &collapsed_model,
+        false,
+        56,
+        Some(height),
+        &HashSet::new(),
+        &HashMap::new(),
+        offsets.get(PanelView::Files),
+    );
+    assert_eq!(collapsed.max_scroll, 7, "collapsed tree shrinks");
+    offsets.clamp(PanelView::Files, collapsed.max_scroll);
+    assert_eq!(offsets.get(PanelView::Files), 7);
+    assert!(collapsed.text.lines().count() <= height);
+    assert!(collapsed.hits.iter().all(|hit| hit.row < height));
+}
+
+#[test]
+fn rerooting_the_files_tree_resets_its_scroll_offset() {
+    let mut offsets = ScrollOffsets::default();
+    offsets.set(PanelView::Files, 17);
+    offsets.set(PanelView::Terminal, 4);
+    let mut previous_root = None;
+    let root_a = Some(std::path::PathBuf::from("/tmp/rex-a"));
+    assert!(reset_files_scroll_on_reroot(
+        &mut offsets,
+        &mut previous_root,
+        &root_a
+    ));
+    assert_eq!(offsets.get(PanelView::Files), 0);
+    assert_eq!(
+        offsets.get(PanelView::Terminal),
+        4,
+        "other views keep theirs"
+    );
+
+    offsets.set(PanelView::Files, 9);
+    assert!(
+        !reset_files_scroll_on_reroot(&mut offsets, &mut previous_root, &root_a),
+        "same root leaves the offset alone"
+    );
+    assert_eq!(offsets.get(PanelView::Files), 9);
+
+    let root_b = Some(std::path::PathBuf::from("/tmp/rex-b"));
+    assert!(reset_files_scroll_on_reroot(
+        &mut offsets,
+        &mut previous_root,
+        &root_b
+    ));
+    assert_eq!(offsets.get(PanelView::Files), 0, "re-root resets to top");
 }

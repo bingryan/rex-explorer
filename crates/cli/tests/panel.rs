@@ -1420,6 +1420,232 @@ fn a_long_tree_row_is_cut_not_wrapped() {
 }
 
 #[test]
+fn files_view_clips_to_pane_height_with_fixed_toolbar_and_path_header() {
+    let dir = tempfile::tempdir().unwrap();
+    for index in 0..200 {
+        std::fs::write(dir.path().join(format!("entry-{index:03}.txt")), "x\n").unwrap();
+    }
+    let model = files_model(dir.path().to_path_buf(), &[], None);
+    let full = panel::render_panel_frame_with(
+        &model,
+        false,
+        56,
+        None,
+        &Default::default(),
+        &Default::default(),
+        0,
+    );
+    let full_lines: Vec<&str> = full.text.lines().collect();
+    assert!(full_lines.len() > 40, "fixture is taller than a tall pane");
+    let path_header = full_lines[2];
+    assert!(
+        path_header.ends_with(dir.path().file_name().unwrap().to_str().unwrap()),
+        "path header names the root: {path_header:?}"
+    );
+
+    for height in [6usize, 12, 40] {
+        let top = panel::render_panel_frame_with(
+            &model,
+            false,
+            56,
+            Some(height),
+            &Default::default(),
+            &Default::default(),
+            0,
+        );
+        let lines: Vec<&str> = top.text.lines().collect();
+        assert!(
+            lines.len() <= height,
+            "frame must not exceed pane height {height}: {} lines",
+            lines.len()
+        );
+        assert!(
+            lines[0].starts_with(full_lines[0].trim_end()),
+            "toolbar stays at line 0"
+        );
+        assert!(
+            matches!(
+                panel::hit_at(&top, 0, 1),
+                Some(panel::PanelTarget::Toolbar { .. })
+            ),
+            "toolbar hit stays on line 0"
+        );
+        assert_eq!(lines[2], path_header, "path header stays fixed");
+        assert!(top.max_scroll > 0, "tree taller than {height} rows scrolls");
+        assert!(lines[0].contains('↓'), "overflow hint shows rows below");
+
+        let bottom = panel::render_panel_frame_with(
+            &model,
+            false,
+            56,
+            Some(height),
+            &Default::default(),
+            &Default::default(),
+            top.max_scroll,
+        );
+        let bottom_lines: Vec<&str> = bottom.text.lines().collect();
+        assert!(bottom_lines.len() <= height);
+        assert!(bottom_lines[0].starts_with(full_lines[0].trim_end()));
+        assert!(bottom_lines[0].contains('↑'), "bottom hints rows above");
+        assert_eq!(bottom_lines[2], path_header, "path header stays fixed");
+        assert!(bottom.hits.iter().all(|hit| hit.row < height));
+
+        let clamped = panel::render_panel_frame_with(
+            &model,
+            false,
+            56,
+            Some(height),
+            &Default::default(),
+            &Default::default(),
+            999,
+        );
+        assert_eq!(clamped.text, bottom.text, "scroll offset clamps at the end");
+    }
+
+    // A shown file keeps its path header and back row fixed and scrolls its
+    // body inside the pane.
+    let body: String = (1..=30).map(|n| format!("line {n}\n")).collect();
+    std::fs::write(dir.path().join("big.txt"), body).unwrap();
+    let shown = panel::read_shown_file(dir.path(), "big.txt");
+    let model = files_model(dir.path().to_path_buf(), &[], Some(shown));
+    let height = 10;
+    let top = panel::render_panel_frame_with(
+        &model,
+        false,
+        56,
+        Some(height),
+        &Default::default(),
+        &Default::default(),
+        0,
+    );
+    assert!(top.max_scroll > 0, "long file body scrolls");
+    let top_lines: Vec<&str> = top.text.lines().collect();
+    assert_eq!(top_lines.len(), height);
+    assert!(top_lines[2].ends_with("big.txt"), "{:?}", top_lines[2]);
+    assert!(top_lines[3].contains("◂ back"), "{:?}", top_lines[3]);
+    let top_back = top
+        .hits
+        .iter()
+        .find(|hit| hit.target == panel::PanelTarget::FileBack)
+        .expect("back row is clickable");
+    assert_eq!(top_back.row, 3);
+
+    let bottom = panel::render_panel_frame_with(
+        &model,
+        false,
+        56,
+        Some(height),
+        &Default::default(),
+        &Default::default(),
+        top.max_scroll,
+    );
+    let bottom_lines: Vec<&str> = bottom.text.lines().collect();
+    assert_eq!(bottom_lines.len(), height);
+    assert!(bottom_lines[2].ends_with("big.txt"));
+    assert!(bottom_lines[3].contains("◂ back"));
+    assert_ne!(top_lines[4], bottom_lines[4], "file body scrolled");
+    assert_eq!(
+        bottom
+            .hits
+            .iter()
+            .find(|hit| hit.target == panel::PanelTarget::FileBack)
+            .map(|hit| hit.row),
+        Some(3),
+        "back row stays fixed while the body scrolls"
+    );
+    assert!(bottom.hits.iter().all(|hit| hit.row < height));
+}
+
+#[test]
+fn files_tree_scroll_moves_rows_and_hits_together() {
+    let dir = tempfile::tempdir().unwrap();
+    for index in 0..30 {
+        std::fs::write(dir.path().join(format!("file-{index:02}.txt")), "x\n").unwrap();
+    }
+    let model = files_model(dir.path().to_path_buf(), &[], None);
+    let full = panel::render_panel_frame_with(
+        &model,
+        false,
+        56,
+        None,
+        &Default::default(),
+        &Default::default(),
+        0,
+    );
+    let full_lines: Vec<&str> = full.text.lines().collect();
+    let target = panel::PanelTarget::File {
+        rel: "file-10.txt".to_string(),
+        is_dir: false,
+    };
+    let full_hit = full
+        .hits
+        .iter()
+        .find(|hit| hit.target == target)
+        .expect("file-10.txt is clickable");
+    assert_eq!(full_hit.row, 3 + 10, "toolbar, spacer, header, then rows");
+
+    let height = 12;
+    let top = panel::render_panel_frame_with(
+        &model,
+        false,
+        56,
+        Some(height),
+        &Default::default(),
+        &Default::default(),
+        0,
+    );
+    assert!(top.max_scroll > 4, "tree scrolls further than 4 rows");
+    let scrolled = panel::render_panel_frame_with(
+        &model,
+        false,
+        56,
+        Some(height),
+        &Default::default(),
+        &Default::default(),
+        4,
+    );
+    let moved = scrolled
+        .hits
+        .iter()
+        .find(|hit| hit.target == target)
+        .expect("file-10.txt visible after scrolling 4 rows");
+    assert_eq!(moved.row + 4, full_hit.row, "hit row follows scroll");
+    assert_eq!(
+        panel::hit_at(&scrolled, moved.row, 0),
+        Some(&target),
+        "hit maps to its scrolled row"
+    );
+    let scrolled_lines: Vec<&str> = scrolled.text.lines().collect();
+    assert_eq!(
+        scrolled_lines[moved.row], full_lines[full_hit.row],
+        "rendered row and hit agree after scrolling"
+    );
+    assert_eq!(scrolled_lines.len(), height);
+    assert!(scrolled_lines[0].starts_with(full_lines[0].trim_end()));
+
+    let maxed = panel::render_panel_frame_with(
+        &model,
+        false,
+        56,
+        Some(height),
+        &Default::default(),
+        &Default::default(),
+        top.max_scroll,
+    );
+    let clamped = panel::render_panel_frame_with(
+        &model,
+        false,
+        56,
+        Some(height),
+        &Default::default(),
+        &Default::default(),
+        top.max_scroll + 100,
+    );
+    assert_eq!(clamped.text, maxed.text);
+    assert_eq!(clamped.max_scroll, top.max_scroll);
+}
+
+#[test]
 fn tree_rows_carry_filetype_icons_and_open_closed_folder_icons() {
     let dir = tree_root();
     let model = files_model(dir.path().to_path_buf(), &[], None);
