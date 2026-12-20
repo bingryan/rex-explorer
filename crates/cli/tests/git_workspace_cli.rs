@@ -37,3 +37,26 @@ fn git_workspace_is_hidden_from_help() {
         "internal pane command should stay hidden: {stdout}"
     );
 }
+
+#[test]
+fn git_workspace_accepts_a_hyphen_prefixed_file_argument() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = bin()
+        .args([
+            "git-workspace",
+            "--session",
+            "session:test",
+            "--repo",
+            tmp.path().to_str().unwrap(),
+            "--file",
+            "-x.md",
+        ])
+        .output()
+        .expect("binary spawns");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("requires a tty"),
+        "-x.md must parse as the --file value, not a flag: {stderr:?}"
+    );
+}

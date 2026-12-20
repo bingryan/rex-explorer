@@ -122,7 +122,7 @@ enum Commands {
         #[arg(long)]
         sha: Option<String>,
         /// File to select
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         file: Option<String>,
     },
     /// Internal: interactive Git workspace pane (renders to a tty)
@@ -141,7 +141,7 @@ enum Commands {
         #[arg(long)]
         sha: Option<String>,
         /// File to select in the changes or commit view
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         file: Option<String>,
     },
     /// Removed in V3.2: rex-explorer is headless (error exit if invoked)

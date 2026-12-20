@@ -195,6 +195,7 @@ fn git_workspace_open_reuses_a_minimized_layer() {
     assert!(log.contains("\"state\":\"normal\""), "{log}");
     assert!(log.contains("\"focus\":true"), "{log}");
     drop(server);
+    let _ = std::fs::remove_file(socket::state_path(&block_id));
 }
 
 #[test]
@@ -257,6 +258,7 @@ fn git_workspace_open_reuses_a_normal_layer_and_navigates() {
     assert!(log.contains("session.set_layer_state"), "{log}");
     assert!(log.contains("\"focus\":true"), "{log}");
     drop(server);
+    let _ = std::fs::remove_file(socket::state_path(&block_id));
 }
 
 #[test]
@@ -320,6 +322,7 @@ fn git_workspace_open_creates_a_new_layer_when_missing() {
     );
     assert!(log.contains("\"shell\":\"none\""), "{log}");
     assert!(log.contains("\"bounds\":["), "{log}");
+    let _ = std::fs::remove_file(socket::state_path("block:new"));
 }
 
 #[test]
@@ -364,4 +367,53 @@ fn git_workspace_open_never_reuses_a_user_block_with_the_same_label() {
     let value: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(value["created"], true, "must create a fresh layer: {value}");
     assert_ne!(value["block_id"], block_id.as_str());
+    let _ = std::fs::remove_file(socket::state_path("block:new"));
+}
+
+#[test]
+fn git_workspace_open_accepts_a_hyphen_prefixed_file() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !git_available() {
+        return;
+    }
+    let block_id = format!("block:git-open-dash-{}", unique_suffix());
+    let view = json!({
+        "active_window_id": "window:w1",
+        "windows": [{
+            "window_id": "window:w1",
+            "layers": [{
+                "layer_id": "layer:tiled",
+                "kind": "tiled",
+                "bounds": [0, 0, 1, 1],
+                "blocks": [{"block_id": "block:term", "label": "shell"}]
+            }]
+        }]
+    });
+    let fx = fixture(&block_id, None, Some(view));
+    let out = command(
+        &fx,
+        &[
+            "git-workspace-open",
+            "--session",
+            "session:test",
+            "--repo",
+            fx.repo.to_str().unwrap(),
+            "--view",
+            "changes",
+            "--file",
+            "-x.md",
+            "--format",
+            "json",
+        ],
+    )
+    .output()
+    .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let log = log_text(&fx);
+    assert!(log.contains("\"-x.md\""), "file passed to new_layer: {log}");
+    let _ = std::fs::remove_file(socket::state_path("block:new"));
 }

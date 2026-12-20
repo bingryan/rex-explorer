@@ -574,8 +574,11 @@ pub fn read_state_for_block(block_id: &str) -> Option<Value> {
 /// Read the state file of the workspace in `window_id` (the sidebar's own
 /// window). Scans the small per-user runtime directory.
 pub fn state_for_window(window_id: &str) -> Option<Value> {
-    let dir = runtime_dir();
-    for entry in std::fs::read_dir(&dir).ok()?.flatten() {
+    state_for_window_in(&runtime_dir(), window_id)
+}
+
+fn state_for_window_in(dir: &Path, window_id: &str) -> Option<Value> {
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if !name.starts_with("s-") || !name.ends_with(".json") {
@@ -878,16 +881,20 @@ mod tests {
         let mut owner_state = state.clone();
         owner_state.window_id = Some("window:w1".into());
         owner_state.block_id = Some("block:git".into());
-        let path = state_path("block:git");
+        let isolated = tempfile::tempdir().unwrap();
+        let path = isolated.path().join("s-git.json");
         write_state_at(&path, &owner_state).unwrap();
+        assert_eq!(
+            state_for_window_in(isolated.path(), "window:w1").unwrap()["block_id"],
+            "block:git"
+        );
+        assert!(state_for_window_in(isolated.path(), "window:other").is_none());
+
+        let owner_path = write_owner_state("block:git", "window:w1", &root).unwrap();
         let read = read_state_for_block("block:git").expect("state readable by block");
         assert_eq!(read["window_id"], "window:w1");
         assert_eq!(read["block_id"], "block:git");
-        assert_eq!(
-            state_for_window("window:w1").unwrap()["block_id"],
-            "block:git"
-        );
-        assert!(state_for_window("window:other").is_none());
+        let _ = std::fs::remove_file(owner_path);
 
         let mut commit_state = state.clone();
         commit_state.view = ViewState::Commit {

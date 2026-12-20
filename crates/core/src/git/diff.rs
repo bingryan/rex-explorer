@@ -114,6 +114,17 @@ fn load_worktree(root: &Path, path: &RepoPath) -> Result<LoadedBlob, GitError> {
         return Ok(LoadedBlob::empty());
     }
     let truncated = meta.len() > MAX_DIFF_BYTES as u64;
+    // O_NOFOLLOW closes the swap race between the parent check / metadata
+    // and the open: a file swapped for a symlink fails instead of following.
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&full)?
+    };
+    #[cfg(not(unix))]
     let file = std::fs::File::open(&full)?;
     let mut bytes = Vec::with_capacity(meta.len().min(MAX_DIFF_BYTES as u64) as usize);
     file.take(MAX_DIFF_BYTES as u64).read_to_end(&mut bytes)?;
