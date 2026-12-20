@@ -50,6 +50,38 @@ impl ScrollOffsets {
     }
 }
 
+/// Result of applying pointer motion to the panel's hover state.
+struct HoverUpdate {
+    pointer_shape: &'static str,
+    pointer_changed: bool,
+    redraw: bool,
+}
+
+/// The frame row of the hit under `click`, if any.
+fn hit_row_at(hits: &[HitRow], click: crate::mouse::Click) -> Option<usize> {
+    hits.iter()
+        .find(|hit| hit.covers(click.row, click.col))
+        .map(|hit| hit.row)
+}
+
+/// Update the pointer shape and decide whether the hovered hit row changed.
+/// Only a row change needs a repaint (the bold tail-row highlight follows
+/// the row); motion within one row only updates the pointer cell.
+fn hover_update(
+    hits: &[HitRow],
+    click: crate::mouse::Click,
+    pointer_shape: &'static str,
+    hover_row: Option<usize>,
+) -> HoverUpdate {
+    let row = hit_row_at(hits, click);
+    let desired = if row.is_some() { "pointer" } else { "default" };
+    HoverUpdate {
+        pointer_shape: desired,
+        pointer_changed: desired != pointer_shape,
+        redraw: row != hover_row,
+    }
+}
+
 /// CLI entry for `panel [--project <ID_OR_NAME>] [--refresh N] [--color …]`.
 /// Same loop shape as `render::run_status_with_sections`; the frame is the
 /// composed panel instead of the bare status model.
@@ -534,7 +566,13 @@ pub(crate) fn run_panel_with_client(
                     match input {
                         crate::mouse::PanelInput::Hover(click)
                         | crate::mouse::PanelInput::Drag(click) => {
+                            let previous =
+                                mouse_at.and_then(|current| hit_row_at(&frame.hits, current));
+                            let next = hit_row_at(&frame.hits, click);
                             mouse_at = Some(click);
+                            if next != previous {
+                                needs_redraw = true;
+                            }
                         }
                         crate::mouse::PanelInput::Focus(true) => {
                             git_worker.status_now();
@@ -1127,6 +1165,7 @@ pub(crate) fn run_panel_with_client(
                     // to `secs` later; rebuild against the fresh state now.
                     continue;
                 }
+                let hover_hit_row = mouse_at.and_then(|click| hit_row_at(&last_hits, click));
                 // The wait between ticks *is* the channel: input wakes it at
                 // once. A follower polls the leader's cache file (and the
                 // leader lock, to take over if the leader exits) every
@@ -1142,17 +1181,16 @@ pub(crate) fn run_panel_with_client(
                     match input_rx.recv_timeout(step) {
                         Ok(crate::mouse::PanelInput::Hover(click))
                         | Ok(crate::mouse::PanelInput::Drag(click)) => {
+                            let update =
+                                hover_update(&last_hits, click, pointer_shape, hover_hit_row);
                             mouse_at = Some(click);
-                            let desired =
-                                if last_hits.iter().any(|hit| hit.covers(click.row, click.col)) {
-                                    "pointer"
-                                } else {
-                                    "default"
-                                };
-                            if desired != pointer_shape {
-                                write!(out, "\x1b]22;{desired}\x1b\\")?;
+                            if update.pointer_changed {
+                                write!(out, "\x1b]22;{}\x1b\\", update.pointer_shape)?;
                                 out.flush()?;
-                                pointer_shape = desired;
+                                pointer_shape = update.pointer_shape;
+                            }
+                            if update.redraw {
+                                break;
                             }
                         }
                         Ok(input) => {
@@ -1179,4 +1217,58 @@ pub(crate) fn run_panel_with_client(
         }
     }
     Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tail_hit(row: usize) -> HitRow {
+        HitRow::whole_row(
+            row,
+            PanelTarget::MoreGit {
+                section: "branches".into(),
+            },
+        )
+    }
+
+    #[test]
+    fn hover_redraws_only_when_the_hit_row_changes() {
+        let hits = vec![tail_hit(5), tail_hit(8)];
+        let click = |row, col| crate::mouse::Click { row, col };
+        let mut pointer = "default";
+        let mut hover_row = None;
+
+        // Enter a hit row: one redraw and the hand pointer.
+        let update = hover_update(&hits, click(5, 0), pointer, hover_row);
+        assert!(update.redraw, "enter triggers a redraw");
+        assert!(update.pointer_changed);
+        assert_eq!(update.pointer_shape, "pointer");
+        pointer = update.pointer_shape;
+        hover_row = Some(5);
+
+        // Motion within the same row: no redraw and no pointer change.
+        let update = hover_update(&hits, click(5, 12), pointer, hover_row);
+        assert!(!update.redraw, "motion within a row does not redraw");
+        assert!(!update.pointer_changed);
+        assert_eq!(update.pointer_shape, "pointer");
+
+        // Move to another hit row: one redraw, the pointer stays a hand.
+        let update = hover_update(&hits, click(8, 0), pointer, hover_row);
+        assert!(update.redraw, "changing hit row triggers a redraw");
+        assert!(!update.pointer_changed);
+        hover_row = Some(8);
+
+        // Leave to a row with no hit: one redraw and the default pointer.
+        let update = hover_update(&hits, click(2, 0), pointer, hover_row);
+        assert!(update.redraw, "leave triggers a redraw");
+        assert!(update.pointer_changed);
+        assert_eq!(update.pointer_shape, "default");
+        pointer = update.pointer_shape;
+        hover_row = None;
+
+        // Motion with no hit row: no redraw.
+        let update = hover_update(&hits, click(2, 1), pointer, hover_row);
+        assert!(!update.redraw, "motion outside hit rows does not redraw");
+        assert!(!update.pointer_changed);
+    }
 }
