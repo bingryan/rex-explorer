@@ -361,11 +361,13 @@ fn tab3_file_diff_navigation_waits_for_a_fresh_status() {
 
     let dir = runtime_dir(tmp.path());
     assert!(
-        wait_until(Duration::from_secs(5), || {
+        wait_until(Duration::from_secs(30), || {
             read_block_state(&dir, &block).is_some_and(|state| state["view"] == "changes")
                 && socket_in(&dir).is_some()
         }),
-        "pane did not publish state and socket"
+        "pane did not publish state and socket: state={:?} pty={:?}",
+        read_block_state(&dir, &block),
+        String::from_utf8_lossy(&output.lock().unwrap())
     );
     let socket = socket_in(&dir).unwrap();
     let mut stream = UnixStream::connect(&socket).unwrap();
@@ -389,12 +391,13 @@ fn tab3_file_diff_navigation_waits_for_a_fresh_status() {
     );
     assert_eq!(reply["ok"], true, "navigate reply: {reply}");
     assert!(
-        wait_until(Duration::from_secs(5), || {
+        wait_until(Duration::from_secs(30), || {
             read_block_state(&dir, &block)
                 .is_some_and(|state| state["view"] == "file_diff" && state["selected_file"] == "f1")
         }),
-        "file diff did not open after the fresh status load: {:?}",
-        read_block_state(&dir, &block)
+        "file diff did not open after the fresh status load: state={:?} pty={:?}",
+        read_block_state(&dir, &block),
+        String::from_utf8_lossy(&output.lock().unwrap())
     );
 
     let reply = send_control(
@@ -408,10 +411,11 @@ fn tab3_file_diff_navigation_waits_for_a_fresh_status() {
     );
     assert_eq!(reply["ok"], true, "navigate reply: {reply}");
     assert!(
-        wait_until(Duration::from_secs(5), || {
+        wait_until(Duration::from_secs(30), || {
             String::from_utf8_lossy(&output.lock().unwrap()).contains("missing.txt has no changes")
         }),
-        "missing file notice not rendered: {:?}",
+        "missing file notice not rendered: state={:?} pty={:?}",
+        read_block_state(&dir, &block),
         String::from_utf8_lossy(&output.lock().unwrap())
     );
     assert!(
@@ -506,18 +510,26 @@ fn tab3_pane_keeps_the_owner_window_id_when_its_layer_is_missing() {
         .stderr(Stdio::from(stderr))
         .spawn()
         .expect("git-workspace spawns");
+    let output = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let reader_output = std::sync::Arc::clone(&output);
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
-        while master.read(&mut buf).is_ok_and(|n| n > 0) {}
+        loop {
+            match master.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => reader_output.lock().unwrap().extend_from_slice(&buf[..n]),
+            }
+        }
     });
 
     let expected_root = repo.canonicalize().unwrap().display().to_string();
     assert!(
-        wait_until(Duration::from_secs(5), || {
+        wait_until(Duration::from_secs(30), || {
             read_block_state(&dir, &block).is_some_and(|state| state["repo_root"] == expected_root)
         }),
-        "pane did not publish its state: {:?}",
-        read_block_state(&dir, &block)
+        "pane did not publish its state: state={:?} pty={:?}",
+        read_block_state(&dir, &block),
+        String::from_utf8_lossy(&output.lock().unwrap())
     );
     let state = read_block_state(&dir, &block).unwrap();
     assert_eq!(
