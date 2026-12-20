@@ -4,7 +4,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use git_fixtures::*;
+use rex_explorer_core::git::diff::{DiffSide, load_side};
 use rex_explorer_core::git::exec::{GitAccess, GitCommand, TIMEOUT_PROBE};
+use rex_explorer_core::git::repo::RepoPath;
 use rex_explorer_core::git::{GIT_BIN_ENV, GitError};
 
 fn write_script(path: &Path, body: &str) {
@@ -157,6 +159,58 @@ fn executor_caps_stdout_and_reports_truncation() {
 }
 
 #[test]
+fn executor_returns_within_timeout_when_descendant_holds_stdout() {
+    let _lock = env_lock();
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = tmp.path().join("fake-git");
+    // The shell exits 0 immediately while a background child keeps stdout open.
+    write_script(&fake, "#!/bin/sh\nsleep 30 &\nexit 0\n");
+    let _env = EnvGuard::set(GIT_BIN_ENV, fake.to_str().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result = GitCommand::read(tmp.path(), ["status"])
+            .access(GitAccess::Read)
+            .timeout(Duration::from_millis(500))
+            .run();
+        let _ = tx.send(result);
+    });
+    let result = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("executor must not hang on a descendant holding stdout");
+    let err = result.expect_err("held stdout must expire at the deadline");
+    assert!(
+        matches!(err, GitError::Timeout { .. }),
+        "expected Timeout, got {err:?}"
+    );
+}
+
+#[test]
+fn executor_kill_on_cap_returns_truncated_output() {
+    let _lock = env_lock();
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = tmp.path().join("fake-git");
+    write_script(
+        &fake,
+        "#!/bin/sh\ndd if=/dev/zero bs=1024 count=128 2>/dev/null\nsleep 30\n",
+    );
+    let _env = EnvGuard::set(GIT_BIN_ENV, fake.to_str().unwrap());
+    let started = std::time::Instant::now();
+    let out = GitCommand::read(tmp.path(), ["cat-file", "blob", "x"])
+        .max_stdout(4096)
+        .kill_on_cap(true)
+        .timeout(Duration::from_secs(5))
+        .run()
+        .expect("capped read succeeds");
+    assert!(out.truncated);
+    assert_eq!(out.stdout.len(), 4096);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "capped read must not wait for the full timeout: {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
 fn executor_index_lock_is_lock_held_on_write() {
     let _lock = env_lock();
     if !git_available() {
@@ -181,4 +235,37 @@ fn executor_index_lock_is_lock_held_on_write() {
         }
         other => panic!("expected LockHeld, got {other:?}"),
     }
+}
+
+#[test]
+fn blob_read_stops_at_cap_without_waiting_for_timeout() {
+    let _lock = env_lock();
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = tmp.path().join("fake-git");
+    write_script(
+        &fake,
+        "#!/bin/sh\ndd if=/dev/zero bs=1024 count=128 2>/dev/null\nsleep 30\n",
+    );
+    let _env = EnvGuard::set(GIT_BIN_ENV, fake.to_str().unwrap());
+    let path = RepoPath::new("big.bin").unwrap();
+    let started = std::time::Instant::now();
+    let blob = load_side(
+        tmp.path(),
+        &DiffSide::Rev(
+            rex_explorer_core::git::repo::Oid::new("0123456789012345678901234567890123456789")
+                .unwrap(),
+        ),
+        &path,
+    )
+    .expect("oversized blob is a truncated result");
+    assert!(blob.truncated);
+    assert_eq!(
+        blob.bytes.len(),
+        rex_explorer_core::git::diff::MAX_DIFF_BYTES
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "blob read must stop at the cap: {:?}",
+        started.elapsed()
+    );
 }

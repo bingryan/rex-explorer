@@ -22,7 +22,7 @@ pub mod repo;
 pub mod status;
 
 pub use commit::{CommitDetail, CommitPage, GitCommit, LogQuery, log_page, show};
-pub use diff::{DiffPair, DiffSide, LoadedBlob, MAX_DIFF_BYTES, load_side};
+pub use diff::{DiffPair, DiffSide, LoadedBlob, MAX_DIFF_BYTES, load_side, load_side_with_timeout};
 pub use error::GitError;
 pub use exec::{GIT_BIN_ENV, GitAccess, GitCommand, GitOutput};
 pub use graph::{GraphBuilder, GraphCell, GraphRow, graph_rows};

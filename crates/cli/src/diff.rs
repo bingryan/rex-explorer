@@ -12,14 +12,18 @@ use std::time::Duration;
 use similar::{Algorithm, Change, ChangeTag, TextDiff};
 
 use rex_explorer_core::git::GitError;
-use rex_explorer_core::git::diff::load_side;
 pub use rex_explorer_core::git::diff::{DiffPair, DiffSide};
-use rex_explorer_core::git::exec::{GitCommand, TIMEOUT_PROBE};
+use rex_explorer_core::git::diff::{load_side, load_side_with_timeout};
+use rex_explorer_core::git::exec::GitCommand;
 use rex_explorer_core::git::repo::{Oid, RepoPath};
 
 /// Wall-clock cap for one text diff; `similar` falls back to an approximate
 /// edit script if a pathological file would otherwise take too long.
 const DIFF_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Tab2's Git probe cap (kept at the pre-Phase-1 800 ms budget so a slow
+/// repository cannot stall the viewer longer than before).
+const TAB2_GIT_TIMEOUT: Duration = Duration::from_millis(800);
 
 /// What one row of the diff view is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -244,12 +248,12 @@ pub fn file_diff(path: &Path) -> Option<FileDiff> {
     let parent = path.parent()?;
     let name = path.file_name()?.to_str()?;
     let top = GitCommand::read(parent, ["rev-parse", "--show-toplevel"])
-        .timeout(TIMEOUT_PROBE)
+        .timeout(TAB2_GIT_TIMEOUT)
         .run()
         .ok()?;
     let root = PathBuf::from(String::from_utf8(top.stdout).ok()?.trim());
     let prefix = GitCommand::read(parent, ["rev-parse", "--show-prefix"])
-        .timeout(TIMEOUT_PROBE)
+        .timeout(TAB2_GIT_TIMEOUT)
         .run()
         .ok()
         .and_then(|out| String::from_utf8(out.stdout).ok())
@@ -261,7 +265,7 @@ pub fn file_diff(path: &Path) -> Option<FileDiff> {
         return None;
     }
     let head = GitCommand::read(&root, ["rev-parse", "--verify", "--quiet", "HEAD"])
-        .timeout(TIMEOUT_PROBE)
+        .timeout(TAB2_GIT_TIMEOUT)
         .run()
         .ok()
         .and_then(|out| String::from_utf8(out.stdout).ok())
@@ -270,10 +274,12 @@ pub fn file_diff(path: &Path) -> Option<FileDiff> {
         old: head.map(DiffSide::Rev).unwrap_or(DiffSide::Empty),
         new: DiffSide::WorkTree,
     };
-    let old = load_side(&root, &pair.old, &rel)
+    let old = load_side_with_timeout(&root, &pair.old, &rel, TAB2_GIT_TIMEOUT)
         .map(|blob| blob.bytes)
         .unwrap_or_default();
-    let new = load_side(&root, &pair.new, &rel).ok()?.bytes;
+    let new = load_side_with_timeout(&root, &pair.new, &rel, TAB2_GIT_TIMEOUT)
+        .ok()?
+        .bytes;
     if old == new {
         return None;
     }

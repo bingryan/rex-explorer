@@ -9,6 +9,9 @@ use std::ffi::{OsStr, OsString};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use super::error::GitError;
@@ -52,6 +55,7 @@ pub struct GitCommand<'a> {
     max_stdout: usize,
     stdin: Option<Vec<u8>>,
     kind: GitAccess,
+    kill_on_cap: bool,
 }
 
 impl<'a> GitCommand<'a> {
@@ -64,6 +68,7 @@ impl<'a> GitCommand<'a> {
             max_stdout: DEFAULT_MAX_STDOUT,
             stdin: None,
             kind: GitAccess::Read,
+            kill_on_cap: false,
         }
     }
 
@@ -123,6 +128,13 @@ impl<'a> GitCommand<'a> {
         self
     }
 
+    /// Stop reading and kill the process group once stdout reaches
+    /// `max_stdout`, returning the capped output as a truncated success.
+    pub fn kill_on_cap(mut self, enabled: bool) -> Self {
+        self.kill_on_cap = enabled;
+        self
+    }
+
     /// Run the command and return its capped stdout.
     pub fn run(self) -> Result<GitOutput, GitError> {
         let display_args = self.display_args();
@@ -156,14 +168,16 @@ impl<'a> GitCommand<'a> {
             Err(err) => return Err(GitError::Io(err)),
         };
         let pid = child.id();
-        let stdout_rx = child
+        let kill_on_cap = self.kill_on_cap;
+        let capped = Arc::new(AtomicBool::new(false));
+        let stdout_reader = child
             .stdout
             .take()
-            .map(|pipe| spawn_reader(pipe, self.max_stdout));
-        let stderr_rx = child
+            .map(|pipe| spawn_reader(pipe, self.max_stdout, kill_on_cap, Arc::clone(&capped)));
+        let stderr_reader = child
             .stderr
             .take()
-            .map(|pipe| spawn_reader(pipe, MAX_STDERR));
+            .map(|pipe| spawn_reader(pipe, MAX_STDERR, false, Arc::new(AtomicBool::new(false))));
         let stdin_tx = match (self.stdin, child.stdin.take()) {
             (Some(bytes), Some(mut pipe)) => Some(std::thread::spawn(move || {
                 let _ = pipe.write_all(&bytes);
@@ -172,39 +186,49 @@ impl<'a> GitCommand<'a> {
         };
 
         let deadline = Instant::now() + self.timeout;
+        let timeout_err = || GitError::Timeout {
+            args: display_args.clone(),
+            after: self.timeout,
+        };
         let status = loop {
+            if kill_on_cap && capped.load(Ordering::SeqCst) {
+                kill_group(&mut child, pid);
+                let _ = child.wait();
+                drop(stdin_tx);
+                let Some((stdout, truncated)) = recv_reader(stdout_reader, deadline) else {
+                    return Err(timeout_err());
+                };
+                let _ = recv_reader(stderr_reader, deadline);
+                return Ok(GitOutput { stdout, truncated });
+            }
             match child.try_wait() {
                 Ok(Some(status)) => break status,
                 Ok(None) if Instant::now() >= deadline => {
-                    #[cfg(unix)]
-                    unsafe {
-                        libc::kill(-(pid as i32), libc::SIGKILL);
-                    }
-                    let _ = child.kill();
+                    kill_group(&mut child, pid);
                     let _ = child.wait();
-                    if let Some(tx) = stdin_tx {
-                        let _ = tx.join();
-                    }
-                    if let Some(rx) = stdout_rx {
-                        let _ = rx.join();
-                    }
-                    if let Some(rx) = stderr_rx {
-                        let _ = rx.join();
-                    }
-                    return Err(GitError::Timeout {
-                        args: display_args,
-                        after: self.timeout,
-                    });
+                    drop(stdin_tx);
+                    return Err(timeout_err());
                 }
                 Ok(None) => std::thread::sleep(Duration::from_millis(5)),
-                Err(err) => return Err(GitError::Io(err)),
+                Err(err) => {
+                    kill_group(&mut child, pid);
+                    return Err(GitError::Io(err));
+                }
             }
         };
         if let Some(tx) = stdin_tx {
             let _ = tx.join();
         }
-        let (stdout, truncated) = join_reader(stdout_rx);
-        let (stderr_bytes, _) = join_reader(stderr_rx);
+        // Readers must finish before the same deadline: a descendant that
+        // escaped the process group can keep the pipes open forever.
+        let Some((stdout, truncated)) = recv_reader(stdout_reader, deadline) else {
+            kill_group(&mut child, pid);
+            return Err(timeout_err());
+        };
+        let Some((stderr_bytes, _)) = recv_reader(stderr_reader, deadline) else {
+            kill_group(&mut child, pid);
+            return Err(timeout_err());
+        };
         let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
         if !status.success() {
             return Err(classify(self.repo, status.code(), &stderr));
@@ -228,11 +252,19 @@ fn git_bin() -> String {
         .unwrap_or_else(|| "git".to_string())
 }
 
+struct Reader {
+    rx: Receiver<(Vec<u8>, bool)>,
+    handle: std::thread::JoinHandle<()>,
+}
+
 fn spawn_reader<R: Read + Send + 'static>(
     mut pipe: R,
     cap: usize,
-) -> std::thread::JoinHandle<(Vec<u8>, bool)> {
-    std::thread::spawn(move || {
+    kill_on_cap: bool,
+    capped: Arc<AtomicBool>,
+) -> Reader {
+    let (tx, rx) = mpsc::channel();
+    let handle = std::thread::spawn(move || {
         let mut out = Vec::new();
         let mut truncated = false;
         let mut buf = [0u8; 8192];
@@ -242,25 +274,47 @@ fn spawn_reader<R: Read + Send + 'static>(
                 Ok(n) => {
                     let remaining = cap.saturating_sub(out.len());
                     if n > remaining {
-                        truncated = true;
                         out.extend_from_slice(&buf[..remaining]);
-                    } else {
-                        out.extend_from_slice(&buf[..n]);
+                        truncated = true;
+                        if kill_on_cap {
+                            capped.store(true, Ordering::SeqCst);
+                        }
+                        break;
                     }
+                    out.extend_from_slice(&buf[..n]);
                 }
                 Err(err) if err.kind() == ErrorKind::Interrupted => continue,
                 Err(_) => break,
             }
         }
-        (out, truncated)
-    })
+        let _ = tx.send((out, truncated));
+    });
+    Reader { rx, handle }
 }
 
-fn join_reader(handle: Option<std::thread::JoinHandle<(Vec<u8>, bool)>>) -> (Vec<u8>, bool) {
-    match handle {
-        Some(handle) => handle.join().unwrap_or_else(|_| (Vec::new(), false)),
-        None => (Vec::new(), false),
+/// Receive one reader result before `deadline`. On expiry the reader thread is
+/// detached: joining it could block on a pipe held by an escaped descendant.
+fn recv_reader(reader: Option<Reader>, deadline: Instant) -> Option<(Vec<u8>, bool)> {
+    let reader = reader?;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match reader.rx.recv_timeout(remaining) {
+        Ok(value) => {
+            let _ = reader.handle.join();
+            Some(value)
+        }
+        Err(_) => {
+            drop(reader);
+            None
+        }
     }
+}
+
+fn kill_group(child: &mut std::process::Child, pid: u32) {
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(-(pid as i32), libc::SIGKILL);
+    }
+    let _ = child.kill();
 }
 
 fn classify(repo: &Path, code: Option<i32>, stderr: &str) -> GitError {

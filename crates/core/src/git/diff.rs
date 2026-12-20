@@ -3,6 +3,7 @@
 use std::ffi::OsString;
 use std::io::{ErrorKind, Read};
 use std::path::Path;
+use std::time::Duration;
 
 use super::error::GitError;
 use super::exec::{GitCommand, TIMEOUT_QUERY};
@@ -46,30 +47,41 @@ impl LoadedBlob {
 /// Load one side of a diff at `path`. Missing paths/blobs load as empty
 /// (untracked, deleted, or absent-in-revision files).
 pub fn load_side(root: &Path, side: &DiffSide, path: &RepoPath) -> Result<LoadedBlob, GitError> {
+    load_side_with_timeout(root, side, path, TIMEOUT_QUERY)
+}
+
+/// Like [`load_side`] with an explicit timeout for the Git blob reads.
+pub fn load_side_with_timeout(
+    root: &Path,
+    side: &DiffSide,
+    path: &RepoPath,
+    timeout: Duration,
+) -> Result<LoadedBlob, GitError> {
     match side {
         DiffSide::Empty => Ok(LoadedBlob::empty()),
         DiffSide::WorkTree => load_worktree(root, path),
         DiffSide::Index => {
             let mut spec = OsString::from(":");
             spec.push(path.as_path().as_os_str());
-            load_git_blob(root, spec)
+            load_git_blob(root, spec, timeout)
         }
         DiffSide::Rev(oid) => {
             let mut spec = OsString::from(oid.as_str());
             spec.push(":");
             spec.push(path.as_path().as_os_str());
-            load_git_blob(root, spec)
+            load_git_blob(root, spec, timeout)
         }
     }
 }
 
-fn load_git_blob(root: &Path, spec: OsString) -> Result<LoadedBlob, GitError> {
+fn load_git_blob(root: &Path, spec: OsString, timeout: Duration) -> Result<LoadedBlob, GitError> {
     let out = GitCommand::new(root)
         .arg("cat-file")
         .arg("blob")
         .arg(spec)
         .max_stdout(MAX_DIFF_BYTES)
-        .timeout(TIMEOUT_QUERY)
+        .kill_on_cap(true)
+        .timeout(timeout)
         .run();
     match out {
         Ok(out) => Ok(LoadedBlob {
