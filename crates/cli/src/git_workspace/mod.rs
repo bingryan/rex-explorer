@@ -698,11 +698,11 @@ fn perform_action(
             if !in_changes {
                 return false;
             }
-            if !state
+            if state
                 .changes
                 .status
                 .as_ref()
-                .is_some_and(|status| !status.staged.is_empty())
+                .is_none_or(|status| status.staged.is_empty())
             {
                 return false;
             }
