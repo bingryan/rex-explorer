@@ -525,7 +525,16 @@ fn snapshot_directory(
 ) -> Result<DirWalk, GitError> {
     let mut records = Vec::new();
     let mut files = 0u64;
-    while let Some((full, rel)) = stack.pop() {
+    let mut unreadable = Vec::new();
+    let mut stack = vec![(
+        full.to_path_buf(),
+        dir_rel.to_string(),
+        Some(root_meta.clone()),
+    )];
+    let mut first = true;
+    while let Some((full, rel, known_meta)) = stack.pop() {
+        let is_root = first;
+        first = false;
         if !budget.take() {
             return Ok(DirWalk::Capped);
         }
@@ -544,16 +553,23 @@ fn snapshot_directory(
             } else {
                 format!("{rel}/")
             };
-            records.push(SnapshotRecord::Dir {
-                path: dir_rel.clone(),
-                mtime_ns: mtime_ns(&meta),
-                ino: inode(&meta),
-            });
-            let mut children: Vec<_> = std::fs::read_dir(&full)?.collect::<Result<_, _>>()?;
-            children.sort_by_key(|entry| os_bytes(entry.file_name().as_os_str()));
-            for child in children.into_iter().rev() {
-                let child_rel = join_rel(&dir_rel, &child.file_name());
-                stack.push((child.path(), child_rel));
+            match std::fs::read_dir(&full) {
+                Ok(entries) => {
+                    let mut children: Vec<_> = entries.collect::<Result<_, _>>()?;
+                    children.sort_by_key(|entry| os_bytes(entry.file_name().as_os_str()));
+                    records.push(dir_record(dir_rel.clone(), &meta));
+                    for child in children.into_iter().rev() {
+                        let child_rel = join_rel(&dir_rel, &child.file_name());
+                        stack.push((child.path(), child_rel, None));
+                    }
+                }
+                Err(_) if is_root => {
+                    return Ok(DirWalk::TopUnreadable(unreadable_record(dir_rel, &meta)));
+                }
+                Err(_) => {
+                    records.push(unreadable_record(dir_rel.clone(), &meta));
+                    unreadable.push(dir_rel);
+                }
             }
         } else {
             records.push(file_record(rel, &meta));
