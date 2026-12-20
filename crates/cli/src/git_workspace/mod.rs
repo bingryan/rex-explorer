@@ -181,7 +181,12 @@ impl Drop for RuntimeFilesGuard {
 
 fn paint(out: &mut impl Write, state: &GitWorkspaceState, sync: bool) -> std::io::Result<()> {
     let (rows, cols) = crate::viewer::terminal_size().unwrap_or((24, 80));
-    let frame = render::render_frame(state, cols, rows, true);
+    let frame = render::render_frame_with_palette(
+        state,
+        cols,
+        rows,
+        crate::git_palette::Palette::detect(true),
+    );
     crate::render::begin_synchronized(out, sync)?;
     out.write_all(frame.as_bytes())?;
     crate::render::end_synchronized(out, sync)

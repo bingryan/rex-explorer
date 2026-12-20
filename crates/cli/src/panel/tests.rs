@@ -562,6 +562,7 @@ fn render_live(
         0,
         false,
         feed,
+        crate::git_palette::Palette::from_enabled(color),
     )
 }
 
@@ -2344,6 +2345,7 @@ fn transient_action_notice_replaces_the_footer_line() {
         false,
         &crate::history::HistoryFeed::default(),
         Some("switch window: remote control is off"),
+        crate::git_palette::Palette::new(crate::git_palette::ColorDepth::None),
     );
     let last = frame.text.lines().last().unwrap_or_default();
     assert!(
@@ -2361,6 +2363,7 @@ fn transient_action_notice_replaces_the_footer_line() {
         false,
         &crate::history::HistoryFeed::default(),
         None,
+        crate::git_palette::Palette::new(crate::git_palette::ColorDepth::None),
     );
     let plain_last = plain.text.lines().last().unwrap_or_default();
     assert!(!plain_last.contains("switch window"), "{plain_last:?}");
@@ -2764,6 +2767,7 @@ fn tab3_commits_branches_tags_and_stashes_sections_render_fold_and_click() {
                 } else {
                     "●         ".to_string()
                 },
+                graph_lanes: Vec::new(),
             })
             .collect();
         info.branches = vec![
@@ -2771,12 +2775,14 @@ fn tab3_commits_branches_tags_and_stashes_sections_render_fold_and_click() {
                 name: "main".into(),
                 oid: "a".repeat(40),
                 current: true,
+                remote: false,
                 upstream: Some((2, 1)),
             },
             GitBranchRow {
                 name: "origin/main".into(),
                 oid: "b".repeat(40),
                 current: false,
+                remote: true,
                 upstream: None,
             },
         ];
@@ -2885,6 +2891,7 @@ fn tab3_git_view_clips_to_pane_height_and_scrolls_with_hits() {
                 subject: format!("subject {index}"),
                 author_time: now - 7200,
                 graph: "●         ".to_string(),
+                graph_lanes: Vec::new(),
             })
             .collect();
     }
@@ -3121,6 +3128,159 @@ fn tab3_changes_section_counts_cap_clicks_fold_and_highlight() {
         "folded hides counts: {}",
         folded.text
     );
+}
+
+#[test]
+fn tab3_renders_truecolor_and_ansi16_git_roles() {
+    use crate::git_palette::{ColorDepth, Palette};
+    let now = chrono::Utc::now().timestamp();
+    let mut header = panel_git_repo("repo", "main", Some((2, 1)), true);
+    if let GitHeader::Repository(info) = &mut header {
+        info.commits = vec![GitCommitRow {
+            oid: "a".repeat(40),
+            subject: "subject 0".into(),
+            author_time: now - 7200,
+            graph: "●         ".into(),
+            graph_lanes: Vec::new(),
+        }];
+        info.branches = vec![
+            GitBranchRow {
+                name: "main".into(),
+                oid: "a".repeat(40),
+                current: true,
+                remote: false,
+                upstream: Some((2, 1)),
+            },
+            GitBranchRow {
+                name: "origin/main".into(),
+                oid: "b".repeat(40),
+                current: false,
+                remote: true,
+                upstream: None,
+            },
+        ];
+        info.tags = vec![GitTagRow {
+            name: "v1.0".into(),
+            oid: "c".repeat(40),
+        }];
+        info.changes = GitChangesSummary {
+            staged: 1,
+            unstaged: 0,
+            untracked: 0,
+            conflicted: 0,
+            files: vec![GitChangeRow {
+                side: GitChangeSide::Staged,
+                kind: 'M',
+                path: "a.rs".into(),
+                old_path: None,
+            }],
+            selected_file: None,
+        };
+    }
+    let model = panel_git_model(header);
+    let expanded = HashSet::from(["git:branches".to_string(), "git:tags".to_string()]);
+    let render = |color: bool, palette: Palette| {
+        render_panel_frame_with_logos(
+            &model,
+            color,
+            60,
+            None,
+            &expanded,
+            &HashMap::new(),
+            0,
+            false,
+            &crate::history::HistoryFeed::default(),
+            palette,
+        )
+    };
+    let truecolor = render(true, Palette::new(ColorDepth::TrueColor));
+    let ansi16 = render(true, Palette::new(ColorDepth::Ansi16));
+    let none = render(false, Palette::new(ColorDepth::None));
+
+    assert!(
+        truecolor
+            .text
+            .contains("\x1b[1;38;2;68;201;140m  main\x1b[0m"),
+        "header branch bold local green: {:?}",
+        truecolor.text
+    );
+    assert!(
+        truecolor
+            .text
+            .contains("\x1b[38;2;171;125;255morigin/main\x1b[0m"),
+        "remote branch purple: {:?}",
+        truecolor.text
+    );
+    assert!(
+        truecolor.text.contains("\x1b[38;2;255;196;64mv1.0\x1b[0m"),
+        "tag amber: {:?}",
+        truecolor.text
+    );
+    assert!(
+        truecolor
+            .text
+            .contains("\x1b[38;2;120;170;255mccccccc\x1b[0m"),
+        "tag short sha blue: {:?}",
+        truecolor.text
+    );
+    assert!(
+        truecolor.text.contains("\x1b[1;38;2;232;182;80mM\x1b[0m"),
+        "changed file kind amber: {:?}",
+        truecolor.text
+    );
+    assert!(
+        truecolor.text.contains("\x1b[38;2;73;156;255m●\x1b[0m"),
+        "compact graph lane 0 blue: {:?}",
+        truecolor.text
+    );
+
+    assert!(
+        ansi16.text.contains("\x1b[1;36m  main\x1b[0m"),
+        "ANSI-16 header branch: {:?}",
+        ansi16.text
+    );
+    assert!(
+        ansi16.text.contains("\x1b[2morigin/main\x1b[0m"),
+        "ANSI-16 remote branch: {:?}",
+        ansi16.text
+    );
+    assert!(
+        ansi16.text.contains("\x1b[33mv1.0\x1b[0m"),
+        "{:?}",
+        ansi16.text
+    );
+    assert!(
+        ansi16.text.contains("\x1b[1;33mM\x1b[0m"),
+        "{:?}",
+        ansi16.text
+    );
+    assert!(
+        ansi16.text.contains("\x1b[36m●\x1b[0m"),
+        "ANSI-16 graph lane: {:?}",
+        ansi16.text
+    );
+
+    assert!(!none.text.contains('\x1b'), "no-color mode emits no SGR");
+    assert_eq!(
+        strip_panel_ansi(&truecolor.text),
+        strip_panel_ansi(&ansi16.text)
+    );
+    assert_eq!(
+        strip_panel_ansi(&truecolor.text),
+        strip_panel_ansi(&none.text)
+    );
+    assert_eq!(
+        truecolor.text.lines().count(),
+        none.text.lines().count(),
+        "color must not change row count"
+    );
+    for (colored, plain) in truecolor.text.lines().zip(none.text.lines()) {
+        assert_eq!(
+            crate::render::visible_len(colored),
+            crate::render::visible_len(plain),
+            "color must not shift visible widths"
+        );
+    }
 }
 
 fn strip_panel_ansi(text: &str) -> String {

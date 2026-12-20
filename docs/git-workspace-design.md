@@ -21,7 +21,7 @@ look and interaction; `graph.py` holds the lane allocator prototype).
 | D2 | Git execution is **rewritten** as one bounded executor in `core`; the three existing runners are migrated onto it. | user |
 | D3 | The diff model may change to support revision pairs. | user |
 | D4 | The reduced MVP scope in §14 is accepted. | user |
-| D5 | Visual style: terminal default fg/bg, ANSI 16 colors, thin rounded graph lines (`│ ─ ╭ ╮ ╯ ╰ ├ ┤ ┬ ┴ ┼`), bold only for title / selected / HEAD, dim metadata, text-link actions, title-row window controls. | user, spike v4 |
+| D5 | Visual style: terminal default fg/bg, GitLens-like truecolor palette when the terminal supports it (`COLORTERM=truecolor|24bit` or Rex) with the approved ANSI-16 mapping as fallback (table in §10.4), thin rounded graph lines (`│ ─ ╭ ╮ ╯ ╰ ├ ┤ ┬ ┴ ┼`), bold only for title / selected / HEAD / change letters, metadata in the palette's meta color, text-link actions, title-row window controls. | user, option B |
 | D6 | Native confirm and input go through UI-only Lua actions registered with `rex.action`. | spike |
 
 ---
@@ -605,25 +605,49 @@ history, blame and branch comparison are later phases (§14).
 
 ### 10.4 Rendering rules
 
-From the approved spike (D5):
+From the approved spike (D5), updated to the approved GitLens-like palette
+(option B). All roles go through one palette module
+(`crates/cli/src/git_palette.rs`); no inline SGR codes for these roles.
 
-- Default foreground/background; ANSI 16 colors; no custom backgrounds.
-- Bold: view title, commit subject in Detail, selected row, HEAD row.
-- Dim: section headings, metadata (time, SHA, author), hints, merge
-  subjects.
+Color depth: truecolor (`38;2;r;g;b`) when the terminal supports it
+(`COLORTERM` = `truecolor`/`24bit`, or Rex), otherwise the ANSI-16 mapping
+below. `--color never` or no tty emits no SGR.
+
+| Role | Truecolor RGB | ANSI-16 fallback |
+|---|---|---|
+| Graph lanes (cycle, 8) | `73,156,255` · `235,98,159` · `255,171,64` · `68,201,140` · `171,125,255` · `64,200,220` · `240,110,90` · `200,210,80` | `36` `35` `33` `32` `34` `31` `96` `95` `93` `92` (10-cycle) |
+| Local branch chip | `68,201,140` | `36` |
+| HEAD branch | `68,201,140` bold | `1;36` |
+| Remote branch chip | `171,125,255` | dim |
+| Tag chip | `255,196,64` | `33` |
+| Author name | stable FNV-1a hash of the UTF-8 name → one of the 8 lane colors | dim |
+| Short SHA | `120,170,255` | dim |
+| Relative time / secondary meta | `128,136,150` (replaces SGR dim for meta) | dim |
+| Selected row bar `▎` | `180,140,255` | `35` |
+| Change kind A / M / D / R / C / U (letter bold) | `98,209,128` / `232,182,80` / `240,98,98` / `110,170,255` / `110,170,255` / `240,98,98` | `32` / `33` / `31` / `36` / `36` / `31` |
+| `+n` / `−n` stats | `98,209,128` / `240,98,98` | `32` / `31` |
+| Notices: success / error / waiting | `98,209,128` / `240,98,98` / `232,182,80` | `32` / `31` / `33` |
+| Diff added / removed sign and tint | viewer's existing green/red tints | unchanged |
+
+- Default foreground/background; no custom backgrounds. Subjects stay
+  default foreground (bold when selected/HEAD, dim for merges). Section
+  headings stay SGR dim. Primary action links stay cyan.
+- Bold: view title, commit subject in Detail, selected row, HEAD row,
+  change-kind letters.
 - Two-column side padding, one blank row between regions, no full-width
   rules.
 - Actions are text links separated by ` · `; the primary action is cyan.
   No bracket buttons.
 - Footer: one hint line; a result notice replaces it for 2.5 s (green on
-  success, red on failure; failures also keep the full error in the
-  operation state, reachable by clicking the notice).
+  success, red on failure, amber while waiting; failures also keep the full
+  error in the operation state, reachable by clicking the notice).
 - Every row ends with `ESC[K`; frames use synchronized output
-  (`?2026h/l`), like the viewer.
+  (`?2026h/l`), like the viewer. Color must never shift visible widths.
 - Only visible rows are built; diffs and history are paged.
 - Width tiers: < 64 columns hides the metadata column; < 40 hides refs.
 - Color is never the only signal: change kinds carry a letter
-  (`A M D R U`), selection carries bold, HEAD carries `◉`.
+  (`A M D R U`), selection carries bold (and the `▎` bar in Graph), HEAD
+  carries `◉`.
 
 ### 10.5 Input
 

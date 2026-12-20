@@ -1,15 +1,17 @@
 //! Pure frame renderer for the Git workspace pane.
 //!
-//! Rules (design §10.4): default fg/bg, ANSI 16 colors only, bold for the view
-//! title, dim for metadata/hints, two-column side padding, one blank row
-//! between regions, every row ends with `ESC[K`. Dynamic text passes through
-//! [`sanitize_terminal_line`] before any styling is added.
+//! Rules (design §10.4 + D5): default fg/bg, palette colors (truecolor when
+//! supported, otherwise ANSI 16), bold for the view title / selected row /
+//! HEAD, metadata in the palette's meta color, two-column side padding, one
+//! blank row between regions, every row ends with `ESC[K`. Dynamic text passes
+//! through [`sanitize_terminal_line`] before any styling is added.
 
 use rex_explorer_core::git::commit::CommitDetail;
 use rex_explorer_core::git::refs::{GitRef, RefKind};
 use rex_explorer_core::git::repo::{Oid, RepoPath};
 use rex_explorer_core::git::status::FileChange;
 
+use crate::git_palette::{ColorDepth, NoticeKind, Palette, Style};
 use crate::render::sanitize_terminal_line;
 
 use super::state::{ChangeRow, ChangesDisplayRow, ChangesSide, GitWorkspaceState, Side, ViewState};
@@ -102,69 +104,26 @@ fn truncate_plain(text: &str, max: usize) -> String {
     out
 }
 
-fn bold(color: bool, text: &str) -> String {
-    if color {
-        format!("\x1b[1m{text}\x1b[0m")
-    } else {
-        text.to_string()
+/// Append `text` fitted to the remaining visible cells, painting it through
+/// `style`. Keeps colored rows aligned without re-implementing truncation.
+fn push_fitted(
+    palette: Palette,
+    out: &mut String,
+    used: &mut usize,
+    width: usize,
+    text: &str,
+    style: Style<'_>,
+) {
+    let remaining = width.saturating_sub(*used);
+    if remaining == 0 {
+        return;
     }
-}
-
-fn dim(color: bool, text: &str) -> String {
-    if color {
-        format!("\x1b[2m{text}\x1b[0m")
-    } else {
-        text.to_string()
+    let fitted = truncate_plain(text, remaining);
+    if fitted.is_empty() {
+        return;
     }
-}
-
-fn cyan(color: bool, text: &str) -> String {
-    if color {
-        format!("\x1b[36m{text}\x1b[0m")
-    } else {
-        text.to_string()
-    }
-}
-
-fn red(color: bool, text: &str) -> String {
-    if color {
-        format!("\x1b[31m{text}\x1b[0m")
-    } else {
-        text.to_string()
-    }
-}
-
-fn green(color: bool, text: &str) -> String {
-    if color {
-        format!("\x1b[32m{text}\x1b[0m")
-    } else {
-        text.to_string()
-    }
-}
-
-fn yellow(color: bool, text: &str) -> String {
-    if color {
-        format!("\x1b[33m{text}\x1b[0m")
-    } else {
-        text.to_string()
-    }
-}
-
-fn bold_cyan(color: bool, text: &str) -> String {
-    if color {
-        format!("\x1b[1;36m{text}\x1b[0m")
-    } else {
-        text.to_string()
-    }
-}
-
-fn lane_color(color: bool, lane: u16, text: &str) -> String {
-    if !color {
-        return text.to_string();
-    }
-    const CODES: [u8; 10] = [36, 35, 33, 32, 34, 31, 96, 95, 93, 92];
-    let code = CODES[lane as usize % CODES.len()];
-    format!("\x1b[{code}m{text}\x1b[0m")
+    *used += chars_len(&fitted);
+    out.push_str(&palette.paint(style, &fitted));
 }
 
 fn pad_len(cols: usize) -> usize {
@@ -186,6 +145,18 @@ fn finish_row(content: &str, cols: usize) -> String {
         ("", "")
     };
     format!("{}{content}{}\x1b[K", pad.0, pad.1)
+}
+
+/// Like [`finish_row`] but replaces the first left-padding cell with the
+/// selected-row bar. Visible width stays two cells, so alignment is unchanged.
+fn finish_selected_row(content: &str, cols: usize, palette: Palette) -> String {
+    if pad_len(cols) == 0 {
+        return format!("{content}\x1b[K");
+    }
+    format!(
+        "{}{content}{RIGHT_PAD}\x1b[K",
+        format_args!("{} ", palette.selected_bar("▎"))
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,7 +190,7 @@ pub fn title_control_at(cols: usize, col: usize) -> Option<TitleControl> {
     }
 }
 
-fn title_content(state: &GitWorkspaceState, cols: usize, color: bool) -> String {
+fn title_content(state: &GitWorkspaceState, cols: usize, palette: Palette) -> String {
     let width = content_width(cols);
     let controls_len = chars_len(TITLE_CONTROLS);
     if width <= controls_len + 1 {
@@ -236,16 +207,16 @@ fn title_content(state: &GitWorkspaceState, cols: usize, color: bool) -> String 
     let mut left_styled = String::new();
     let mut left_len = 0usize;
     let icon = ICON.to_string();
-    left_styled.push_str(&cyan(color, &icon));
+    left_styled.push_str(&palette.accent(&icon));
     left_len += 1;
     left_styled.push_str("  ");
     left_len += 2;
     let title_budget = max_left.saturating_sub(left_len);
     let title_text = truncate_plain(title, title_budget);
-    left_styled.push_str(&bold(color, &title_text));
+    left_styled.push_str(&palette.bold(&title_text));
     left_len += chars_len(&title_text);
 
-    let mut add_optional = |text: &str, styled_dim: bool| {
+    let mut add_optional = |text: &str, style: Style<'_>| {
         if text.is_empty() {
             return;
         }
@@ -256,61 +227,60 @@ fn title_content(state: &GitWorkspaceState, cols: usize, color: bool) -> String 
         let fitted = truncate_plain(text, remaining);
         left_styled.push_str("   ");
         left_len += 3;
-        if styled_dim {
-            left_styled.push_str(&dim(color, &fitted));
-        } else {
-            left_styled.push_str(&fitted);
-        }
+        left_styled.push_str(&palette.paint(style, &fitted));
         left_len += chars_len(&fitted);
     };
     if shows_metadata_column(cols) {
-        add_optional(&repo, true);
+        add_optional(&repo, Style::Meta);
     }
     if shows_refs(cols) {
-        add_optional(&branch, false);
+        add_optional(&branch, Style::Branch { head: true });
     }
 
     let pad = width.saturating_sub(left_len + controls_len);
     format!("{left_styled}{}{TITLE_CONTROLS}", " ".repeat(pad))
 }
 
-fn context_content(state: &GitWorkspaceState, cols: usize, color: bool) -> String {
+fn context_content(state: &GitWorkspaceState, cols: usize, palette: Palette) -> String {
     let width = content_width(cols);
     let root = sanitize_terminal_line(&state.repo.root.display().to_string());
     let branch = sanitize_terminal_line(&state.branch_label());
     let plain = truncate_plain(&format!("repo: {root}   branch: {branch}"), width);
-    dim(color, &plain)
+    palette.dim(&plain)
 }
 
-fn placeholder_content(state: &GitWorkspaceState, cols: usize, color: bool) -> String {
+fn placeholder_content(state: &GitWorkspaceState, cols: usize, palette: Palette) -> String {
     let width = content_width(cols);
     let target = sanitize_terminal_line(&state.view.placeholder_target());
     let title = state.view.title();
     let plain = truncate_plain(&format!("{title} — {target} (placeholder)"), width);
-    dim(color, &plain)
+    palette.dim(&plain)
 }
 
-fn footer_content(state: &GitWorkspaceState, cols: usize, color: bool) -> String {
+fn footer_content(state: &GitWorkspaceState, cols: usize, palette: Palette) -> String {
     let width = content_width(cols);
     if let Some(notice) = &state.notice {
         let text = sanitize_terminal_line(notice);
-        return red(color, &truncate_plain(&text, width));
+        return palette.notice(NoticeKind::Error, &truncate_plain(&text, width));
     }
     if let Some(active) = state.op.active_notice() {
-        return cyan(color, &truncate_plain(active, width));
+        return palette.notice(NoticeKind::Waiting, &truncate_plain(active, width));
     }
     if let Some(result) = &state.op.last_result {
         let text = sanitize_terminal_line(&result.message);
         let text = truncate_plain(&text, width);
-        return if result.ok {
-            green(color, &text)
-        } else {
-            red(color, &text)
-        };
+        return palette.notice(
+            if result.ok {
+                NoticeKind::Success
+            } else {
+                NoticeKind::Error
+            },
+            &text,
+        );
     }
     if matches!(state.view, ViewState::Graph { .. }) {
         if state.graph.loading_more {
-            return dim(color, &truncate_plain("loading more…", width));
+            return palette.dim(&truncate_plain("loading more…", width));
         }
         if state.graph.generation.is_some() && !state.graph.has_more {
             let text = if state.graph.shallow {
@@ -318,7 +288,7 @@ fn footer_content(state: &GitWorkspaceState, cols: usize, color: bool) -> String
             } else {
                 "end of history"
             };
-            return dim(color, &truncate_plain(text, width));
+            return palette.dim(&truncate_plain(text, width));
         }
     }
     let hint = match state.view {
@@ -327,7 +297,7 @@ fn footer_content(state: &GitWorkspaceState, cols: usize, color: bool) -> String
         ViewState::Graph { .. } => GRAPH_FOOTER_HINT,
         ViewState::Commit { .. } => COMMIT_FOOTER_HINT,
     };
-    dim(color, &truncate_plain(hint, width))
+    palette.dim(&truncate_plain(hint, width))
 }
 
 fn plural_files(count: usize) -> String {
@@ -338,15 +308,30 @@ fn plural_files(count: usize) -> String {
     }
 }
 
-fn changes_header_content(state: &GitWorkspaceState, cols: usize, color: bool) -> String {
+fn changes_header_content(state: &GitWorkspaceState, cols: usize, palette: Palette) -> String {
     let width = content_width(cols);
     let branch = sanitize_terminal_line(&state.branch_label());
     let (count, additions, deletions) = state.changes_summary();
-    let plain = format!(
-        "{branch}  {} · +{additions} −{deletions}",
-        plural_files(count)
+    let files = plural_files(count);
+    let plus = format!("+{additions}");
+    let minus = format!("−{deletions}");
+    let mut out = String::new();
+    let mut used = 0usize;
+    push_fitted(
+        palette,
+        &mut out,
+        &mut used,
+        width,
+        &branch,
+        Style::Branch { head: true },
     );
-    bold(color, &truncate_plain(&plain, width))
+    push_fitted(palette, &mut out, &mut used, width, "  ", Style::Meta);
+    push_fitted(palette, &mut out, &mut used, width, &files, Style::Meta);
+    push_fitted(palette, &mut out, &mut used, width, " · ", Style::Meta);
+    push_fitted(palette, &mut out, &mut used, width, &plus, Style::Plus);
+    push_fitted(palette, &mut out, &mut used, width, " ", Style::Default);
+    push_fitted(palette, &mut out, &mut used, width, &minus, Style::Minus);
+    out
 }
 
 /// Whether a Changes action is enabled for the current selection/state.
@@ -413,7 +398,7 @@ fn changes_action_list(state: &GitWorkspaceState) -> Vec<(ChangesAction, &'stati
 fn changes_actions_layout(
     state: &GitWorkspaceState,
     cols: usize,
-    color: bool,
+    palette: Palette,
 ) -> (String, Vec<(ChangesAction, usize, usize)>) {
     let width = content_width(cols);
     let pad = pad_len(cols);
@@ -432,16 +417,16 @@ fn changes_actions_layout(
         spans.push((*action, col, col + len));
         if *enabled {
             if *action == ChangesAction::Stage {
-                content.push_str(&cyan(color, label));
+                content.push_str(&palette.accent(label));
             } else {
                 content.push_str(label);
             }
         } else {
-            content.push_str(&dim(color, label));
+            content.push_str(&palette.dim(label));
         }
         col += len;
         if index + 1 < total {
-            content.push_str(&dim(color, " · "));
+            content.push_str(&palette.dim(" · "));
             col += 3;
         }
     }
@@ -458,7 +443,7 @@ pub fn changes_action_at(
     if row != CHANGES_ACTIONS_ROW {
         return None;
     }
-    let (_, spans) = changes_actions_layout(state, cols, false);
+    let (_, spans) = changes_actions_layout(state, cols, Palette::new(ColorDepth::None));
     spans
         .into_iter()
         .find(|(action, start, end)| {
@@ -513,25 +498,33 @@ pub fn changes_row_at(
 fn changes_row_content(
     row: &ChangesDisplayRow,
     selected: Option<&ChangeRow>,
-    color: bool,
+    palette: Palette,
 ) -> String {
     match row {
         ChangesDisplayRow::Group { side, count } => {
-            dim(color, &format!("{} {count}", side.label()))
+            palette.dim(&format!("{} {count}", side.label()))
         }
         ChangesDisplayRow::File(file) => {
-            let mut text = format!("{}  {}", file.kind.letter(), file.display_path());
-            let stats = file.stats_label();
-            if !stats.is_empty() {
-                text.push_str("  ");
-                text.push_str(&stats);
-            }
-            let text = sanitize_terminal_line(&text);
+            let letter = file.kind.letter();
+            let path = sanitize_terminal_line(&file.display_path());
+            let mut out = String::new();
+            out.push_str(&palette.change(letter, &letter.to_string()));
+            out.push_str("  ");
             if selected == Some(file) {
-                bold(color, &text)
+                out.push_str(&palette.bold(&path));
             } else {
-                text
+                out.push_str(&path);
             }
+            if file.binary {
+                out.push_str("  ");
+                out.push_str(&palette.meta("bin"));
+            } else if let (Some(additions), Some(deletions)) = (file.additions, file.deletions) {
+                out.push_str("  ");
+                out.push_str(&palette.plus(&format!("+{additions}")));
+                out.push(' ');
+                out.push_str(&palette.minus(&format!("−{deletions}")));
+            }
+            out
         }
     }
 }
@@ -539,53 +532,61 @@ fn changes_row_content(
 fn changes_preview_heading(
     state: &GitWorkspaceState,
     selected: Option<&ChangeRow>,
-    color: bool,
+    palette: Palette,
 ) -> String {
     let Some(selected) = selected else {
         return String::new();
     };
-    let mut text = format!("Diff · {}", selected.display_path());
+    let mut out = String::new();
+    out.push_str(&palette.meta("Diff · "));
+    out.push_str(&palette.meta(&sanitize_terminal_line(&selected.display_path())));
     if let Some(diff) = &state.changes.preview.file {
-        text.push_str(&format!(" · +{} −{}", diff.additions, diff.deletions));
+        out.push_str(&palette.meta(" · "));
+        out.push_str(&palette.plus(&format!("+{}", diff.additions)));
+        out.push(' ');
+        out.push_str(&palette.minus(&format!("−{}", diff.deletions)));
     }
-    dim(color, &sanitize_terminal_line(&text))
+    out
 }
 
 fn changes_preview_rows(
     state: &GitWorkspaceState,
     width: usize,
     max_rows: usize,
-    color: bool,
+    palette: Palette,
 ) -> Vec<String> {
     if max_rows == 0 {
         return Vec::new();
     }
     if state.selected_change().is_none() {
-        return vec![dim(
-            color,
-            &truncate_plain("Select a file to preview its diff", width),
-        )];
+        return vec![palette.dim(&truncate_plain("Select a file to preview its diff", width))];
     }
     let preview = &state.changes.preview;
     if preview.loading {
-        return vec![dim(color, &truncate_plain("Loading diff…", width))];
+        return vec![palette.dim(&truncate_plain("Loading diff…", width))];
     }
     if let Some(error) = &preview.error {
         let text = sanitize_terminal_line(error);
-        return vec![red(color, &truncate_plain(&text, width))];
+        return vec![palette.notice(NoticeKind::Error, &truncate_plain(&text, width))];
     }
     match &preview.file {
         Some(diff) => {
+            let color = palette.depth() != ColorDepth::None;
             crate::viewer::paint_diff_rows(&diff.header_path(), &diff.lines, 0, max_rows, color)
                 .into_iter()
                 .map(|line| crate::viewer::clip_line(&line, width))
                 .collect()
         }
-        None => vec![dim(color, &truncate_plain("No diff to show", width))],
+        None => vec![palette.dim(&truncate_plain("No diff to show", width))],
     }
 }
 
-fn changes_body(state: &GitWorkspaceState, cols: usize, rows: usize, color: bool) -> Vec<String> {
+fn changes_body(
+    state: &GitWorkspaceState,
+    cols: usize,
+    rows: usize,
+    palette: Palette,
+) -> Vec<String> {
     let rows = rows.max(1);
     let body_rows = if rows >= 2 { rows - 1 } else { rows };
     let target = body_rows.saturating_sub(CHANGES_HEADER_ROW);
@@ -595,9 +596,9 @@ fn changes_body(state: &GitWorkspaceState, cols: usize, rows: usize, color: bool
     let width = content_width(cols);
     let mut out: Vec<String> = Vec::with_capacity(target);
     // Row 3: header.
-    out.push(changes_header_content(state, cols, color));
+    out.push(changes_header_content(state, cols, palette));
     // Row 4: action links.
-    let (actions, _) = changes_actions_layout(state, cols, color);
+    let (actions, _) = changes_actions_layout(state, cols, palette);
     out.push(actions);
     // Row 5: red error notice (last good data stays rendered below).
     let error_row = state
@@ -606,7 +607,10 @@ fn changes_body(state: &GitWorkspaceState, cols: usize, rows: usize, color: bool
         .as_ref()
         .map(|error| {
             let text = sanitize_terminal_line(error);
-            red(color, &truncate_plain(&format!("error: {text}"), width))
+            palette.notice(
+                NoticeKind::Error,
+                &truncate_plain(&format!("error: {text}"), width),
+            )
         })
         .unwrap_or_default();
     out.push(error_row);
@@ -615,11 +619,11 @@ fn changes_body(state: &GitWorkspaceState, cols: usize, rows: usize, color: bool
     let display = state.changes_display_rows();
     if state.changes.status.is_none() {
         let message = if state.changes.loading {
-            dim(color, &truncate_plain("Loading changes…", width))
+            palette.dim(&truncate_plain("Loading changes…", width))
         } else if state.changes.error.is_some() {
             String::new()
         } else {
-            dim(color, &truncate_plain("Loading changes…", width))
+            palette.dim(&truncate_plain("Loading changes…", width))
         };
         if out.len() < target {
             out.push(message);
@@ -632,7 +636,7 @@ fn changes_body(state: &GitWorkspaceState, cols: usize, rows: usize, color: bool
     }
     if display.is_empty() {
         if out.len() < target {
-            out.push(dim(color, &truncate_plain("Working tree clean", width)));
+            out.push(palette.dim(&truncate_plain("Working tree clean", width)));
         }
         while out.len() < target {
             out.push(String::new());
@@ -648,7 +652,7 @@ fn changes_body(state: &GitWorkspaceState, cols: usize, rows: usize, color: bool
         }
         let content = display
             .get(scroll + offset)
-            .map(|row| changes_row_content(row, selected.as_ref(), color))
+            .map(|row| changes_row_content(row, selected.as_ref(), palette))
             .unwrap_or_default();
         out.push(content);
     }
@@ -657,11 +661,11 @@ fn changes_body(state: &GitWorkspaceState, cols: usize, rows: usize, color: bool
         out.push(String::new());
     }
     if out.len() < target {
-        out.push(changes_preview_heading(state, selected.as_ref(), color));
+        out.push(changes_preview_heading(state, selected.as_ref(), palette));
     }
     let max_preview = target.saturating_sub(out.len());
     if max_preview > 0 {
-        let lines = changes_preview_rows(state, width, max_preview, color);
+        let lines = changes_preview_rows(state, width, max_preview, palette);
         for index in 0..max_preview {
             out.push(lines.get(index).cloned().unwrap_or_default());
         }
@@ -694,7 +698,7 @@ fn file_diff_action_list(state: &GitWorkspaceState) -> Vec<(ChangesAction, &'sta
 fn file_diff_actions_layout(
     state: &GitWorkspaceState,
     cols: usize,
-    color: bool,
+    palette: Palette,
 ) -> (String, Vec<(ChangesAction, usize, usize)>) {
     let width = content_width(cols);
     let pad = pad_len(cols);
@@ -713,16 +717,16 @@ fn file_diff_actions_layout(
         spans.push((*action, col, col + len));
         if *enabled {
             if *action == ChangesAction::Stage || *action == ChangesAction::Back {
-                content.push_str(&cyan(color, label));
+                content.push_str(&palette.accent(label));
             } else {
                 content.push_str(label);
             }
         } else {
-            content.push_str(&dim(color, label));
+            content.push_str(&palette.dim(label));
         }
         col += len;
         if index + 1 < total {
-            content.push_str(&dim(color, " · "));
+            content.push_str(&palette.dim(" · "));
             col += 3;
         }
     }
@@ -739,7 +743,7 @@ pub fn file_diff_action_at(
     if row != CHANGES_ACTIONS_ROW {
         return None;
     }
-    let (_, spans) = file_diff_actions_layout(state, cols, false);
+    let (_, spans) = file_diff_actions_layout(state, cols, Palette::new(ColorDepth::None));
     spans
         .into_iter()
         .find(|(action, start, end)| {
@@ -755,7 +759,7 @@ fn file_diff_action_enabled(state: &GitWorkspaceState, action: ChangesAction) ->
         .is_some_and(|(_, _, enabled)| enabled)
 }
 
-fn file_diff_header_content(state: &GitWorkspaceState, cols: usize, color: bool) -> String {
+fn file_diff_header_content(state: &GitWorkspaceState, cols: usize, palette: Palette) -> String {
     let width = content_width(cols);
     let path = match &state.file_diff.file {
         Some(file) => file.header_path(),
@@ -765,14 +769,38 @@ fn file_diff_header_content(state: &GitWorkspaceState, cols: usize, color: bool)
         },
     };
     let path = sanitize_terminal_line(&path);
-    let mut plain = path;
+    let mut out = String::new();
+    let mut used = 0usize;
+    push_fitted(palette, &mut out, &mut used, width, &path, Style::Bold);
     if let Some(file) = &state.file_diff.file {
-        plain.push_str(&format!("  +{} −{}", file.additions, file.deletions));
+        push_fitted(palette, &mut out, &mut used, width, "  ", Style::Default);
+        push_fitted(
+            palette,
+            &mut out,
+            &mut used,
+            width,
+            &format!("+{}", file.additions),
+            Style::Plus,
+        );
+        push_fitted(palette, &mut out, &mut used, width, " ", Style::Default);
+        push_fitted(
+            palette,
+            &mut out,
+            &mut used,
+            width,
+            &format!("−{}", file.deletions),
+            Style::Minus,
+        );
     }
-    bold(color, &truncate_plain(&plain, width))
+    out
 }
 
-fn file_diff_body(state: &GitWorkspaceState, cols: usize, rows: usize, color: bool) -> Vec<String> {
+fn file_diff_body(
+    state: &GitWorkspaceState,
+    cols: usize,
+    rows: usize,
+    palette: Palette,
+) -> Vec<String> {
     let rows = rows.max(1);
     let body_rows = if rows >= 2 { rows - 1 } else { rows };
     let target = body_rows.saturating_sub(CHANGES_HEADER_ROW);
@@ -781,8 +809,8 @@ fn file_diff_body(state: &GitWorkspaceState, cols: usize, rows: usize, color: bo
     }
     let width = content_width(cols);
     let mut out: Vec<String> = Vec::with_capacity(target);
-    out.push(file_diff_header_content(state, cols, color));
-    let (actions, _) = file_diff_actions_layout(state, cols, color);
+    out.push(file_diff_header_content(state, cols, palette));
+    let (actions, _) = file_diff_actions_layout(state, cols, palette);
     out.push(actions);
     let error_row = state
         .file_diff
@@ -790,7 +818,10 @@ fn file_diff_body(state: &GitWorkspaceState, cols: usize, rows: usize, color: bo
         .as_ref()
         .map(|error| {
             let text = sanitize_terminal_line(error);
-            red(color, &truncate_plain(&format!("error: {text}"), width))
+            palette.notice(
+                NoticeKind::Error,
+                &truncate_plain(&format!("error: {text}"), width),
+            )
         })
         .unwrap_or_default();
     out.push(error_row);
@@ -800,13 +831,14 @@ fn file_diff_body(state: &GitWorkspaceState, cols: usize, rows: usize, color: bo
     };
     let max_lines = target.saturating_sub(out.len());
     if max_lines > 0 {
+        let color = palette.depth() != ColorDepth::None;
         if state.file_diff.loading && state.file_diff.file.is_none() {
-            out.push(dim(color, &truncate_plain("Loading diff…", width)));
+            out.push(palette.dim(&truncate_plain("Loading diff…", width)));
         } else if let Some(error) = &state.file_diff.error
             && state.file_diff.file.is_none()
         {
             let text = sanitize_terminal_line(error);
-            out.push(red(color, &truncate_plain(&text, width)));
+            out.push(palette.notice(NoticeKind::Error, &truncate_plain(&text, width)));
         } else if let Some(file) = &state.file_diff.file {
             let painted = crate::viewer::paint_diff_rows(
                 &file.header_path(),
@@ -819,7 +851,7 @@ fn file_diff_body(state: &GitWorkspaceState, cols: usize, rows: usize, color: bo
                 out.push(crate::viewer::clip_line(&line, width));
             }
         } else {
-            out.push(dim(color, &truncate_plain("No diff to show", width)));
+            out.push(palette.dim(&truncate_plain("No diff to show", width)));
         }
     }
     while out.len() < target {
@@ -856,7 +888,7 @@ fn format_date(timestamp: i64) -> String {
         .unwrap_or_default()
 }
 
-fn ref_chips(refs: &[&GitRef], head: Option<&Oid>, color: bool) -> (String, usize) {
+fn ref_chips(refs: &[&GitRef], head: Option<&Oid>, palette: Palette) -> (String, usize) {
     let mut styled = String::new();
     let mut len = 0usize;
     for git_ref in refs {
@@ -876,11 +908,11 @@ fn ref_chips(refs: &[&GitRef], head: Option<&Oid>, color: bool) -> (String, usiz
         };
         let is_head = head.is_some_and(|head| head == &git_ref.target);
         let chip = match git_ref.kind {
-            RefKind::LocalBranch if is_head => bold_cyan(color, &plain),
-            RefKind::LocalBranch => cyan(color, &plain),
-            RefKind::Head => bold_cyan(color, &plain),
-            RefKind::RemoteBranch => dim(color, &plain),
-            RefKind::Tag => yellow(color, &plain),
+            RefKind::LocalBranch if is_head => palette.branch(true, &plain),
+            RefKind::LocalBranch => palette.branch(false, &plain),
+            RefKind::Head => palette.branch(true, &plain),
+            RefKind::RemoteBranch => palette.remote(&plain),
+            RefKind::Tag => palette.tag(&plain),
         };
         if len > 0 {
             styled.push(' ');
@@ -895,23 +927,23 @@ fn ref_chips(refs: &[&GitRef], head: Option<&Oid>, color: bool) -> (String, usiz
 fn graph_prefix(
     state: &GitWorkspaceState,
     row: &rex_explorer_core::git::graph::GraphRow,
-    color: bool,
+    palette: Palette,
 ) -> (String, usize) {
     let mut styled = String::new();
     let mut len = 0usize;
     for cell in row.cells.iter().take(GRAPH_MAX_LANES) {
         let glyph = cell.glyph.to_string();
-        styled.push_str(&lane_color(color, cell.lane, &glyph));
+        styled.push_str(&palette.lane(cell.lane, &glyph));
         len += 1;
         if let Some(right) = cell.right {
-            styled.push_str(&lane_color(color, right, "─"));
+            styled.push_str(&palette.lane(right, "─"));
         } else {
             styled.push(' ');
         }
         len += 1;
     }
     if row.cells.len() > GRAPH_MAX_LANES {
-        styled.push_str(&dim(color, "…"));
+        styled.push_str(&palette.dim("…"));
         len += 1;
     }
     let target = state.graph.max_cells.min(GRAPH_MAX_LANES) * 2 + usize::from(state.graph.overflow);
@@ -926,15 +958,15 @@ fn graph_row_content(
     state: &GitWorkspaceState,
     row: &rex_explorer_core::git::graph::GraphRow,
     cols: usize,
-    color: bool,
-) -> String {
+    palette: Palette,
+) -> (String, bool) {
     let width = content_width(cols);
-    let (prefix, prefix_len) = graph_prefix(state, row, color);
+    let (prefix, prefix_len) = graph_prefix(state, row, palette);
     let Some(index) = row.commit else {
-        return prefix;
+        return (prefix, false);
     };
     let Some(commit) = state.graph.commits.get(index) else {
-        return prefix;
+        return (prefix, false);
     };
     let selected = matches!(
         &state.view,
@@ -943,17 +975,16 @@ fn graph_row_content(
     let is_head = state.graph.head.as_ref() == Some(&commit.id);
     let (refs_styled, refs_len) = if shows_refs(cols) {
         let refs = state.graph.refs_for(&commit.id);
-        ref_chips(&refs, state.graph.head.as_ref(), color)
+        ref_chips(&refs, state.graph.head.as_ref(), palette)
     } else {
         (String::new(), 0)
     };
+    let author = sanitize_terminal_line(&commit.author_name);
+    let author_display = truncate_plain(&author, 12);
+    let rel = rel_time(chrono::Utc::now().timestamp(), commit.author_time);
+    let sha = short_sha(&commit.id);
     let right_plain = if shows_metadata_column(cols) {
-        let now = chrono::Utc::now().timestamp();
-        format!(
-            "{}  {}",
-            rel_time(now, commit.author_time),
-            short_sha(&commit.id)
-        )
+        format!("{author_display}  {rel}  {sha}")
     } else {
         String::new()
     };
@@ -966,9 +997,9 @@ fn graph_row_content(
     let subject_plain = sanitize_terminal_line(&commit.subject);
     let subject_text = truncate_plain(&subject_plain, subject_budget);
     let subject_styled = if selected || is_head {
-        bold(color, &subject_text)
+        palette.bold(&subject_text)
     } else if commit.parents.len() > 1 {
-        dim(color, &subject_text)
+        palette.dim(&subject_text)
     } else {
         subject_text.clone()
     };
@@ -981,9 +1012,13 @@ fn graph_row_content(
     let line_len = prefix_len + refs_len + refs_sep + chars_len(&subject_text);
     if right_len > 0 && line_len + 2 + right_len <= width {
         line.push_str(&" ".repeat(width - line_len - right_len));
-        line.push_str(&dim(color, &right_plain));
+        line.push_str(&palette.author(&author, &author_display));
+        line.push_str(&palette.meta("  "));
+        line.push_str(&palette.meta(&rel));
+        line.push_str(&palette.meta("  "));
+        line.push_str(&palette.sha(&sha));
     }
-    line
+    (line, selected)
 }
 
 fn graph_action_list(state: &GitWorkspaceState) -> Vec<(GraphAction, &'static str, bool)> {
@@ -997,7 +1032,7 @@ fn graph_action_list(state: &GitWorkspaceState) -> Vec<(GraphAction, &'static st
 fn graph_actions_layout(
     state: &GitWorkspaceState,
     cols: usize,
-    color: bool,
+    palette: Palette,
 ) -> (String, Vec<(GraphAction, usize, usize)>) {
     let width = content_width(cols);
     let pad = pad_len(cols);
@@ -1016,16 +1051,16 @@ fn graph_actions_layout(
         spans.push((*action, col, col + len));
         if *enabled {
             if *action == GraphAction::OpenDetails {
-                content.push_str(&cyan(color, label));
+                content.push_str(&palette.accent(label));
             } else {
                 content.push_str(label);
             }
         } else {
-            content.push_str(&dim(color, label));
+            content.push_str(&palette.dim(label));
         }
         col += len;
         if index + 1 < total {
-            content.push_str(&dim(color, " · "));
+            content.push_str(&palette.dim(" · "));
             col += 3;
         }
     }
@@ -1041,7 +1076,7 @@ pub fn graph_action_at(
     if row != GRAPH_ACTIONS_ROW {
         return None;
     }
-    let (_, spans) = graph_actions_layout(state, cols, false);
+    let (_, spans) = graph_actions_layout(state, cols, Palette::new(ColorDepth::None));
     spans
         .into_iter()
         .find(|(action, start, end)| {
@@ -1084,61 +1119,100 @@ pub fn graph_row_at(state: &GitWorkspaceState, rows: usize, row: usize) -> Optio
         .map(|commit| commit.id.clone())
 }
 
-fn graph_detail_rows(state: &GitWorkspaceState, cols: usize, color: bool) -> Vec<String> {
+fn graph_detail_rows(state: &GitWorkspaceState, cols: usize, palette: Palette) -> Vec<String> {
     let width = content_width(cols);
     let Some(commit) = state.selected_graph_commit() else {
-        return vec![dim(color, &truncate_plain("Select a commit", width))];
+        return vec![palette.dim(&truncate_plain("Select a commit", width))];
     };
     let mut rows = Vec::with_capacity(GRAPH_DETAIL_ROWS);
-    rows.push(bold(
-        color,
-        &truncate_plain(&sanitize_terminal_line(&commit.subject), width),
-    ));
-    let meta = format!(
-        "{} · {} · {}",
-        sanitize_terminal_line(&commit.author_name),
-        format_date(commit.author_time),
-        short_sha(&commit.id)
+    rows.push(palette.bold(&truncate_plain(
+        &sanitize_terminal_line(&commit.subject),
+        width,
+    )));
+    let author = sanitize_terminal_line(&commit.author_name);
+    let date = format_date(commit.author_time);
+    let sha = short_sha(&commit.id);
+    let mut meta = String::new();
+    let mut used = 0usize;
+    push_fitted(
+        palette,
+        &mut meta,
+        &mut used,
+        width,
+        &author,
+        Style::Author(&author),
     );
-    rows.push(dim(color, &truncate_plain(&meta, width)));
+    push_fitted(palette, &mut meta, &mut used, width, " · ", Style::Meta);
+    push_fitted(palette, &mut meta, &mut used, width, &date, Style::Meta);
+    push_fitted(palette, &mut meta, &mut used, width, " · ", Style::Meta);
+    push_fitted(palette, &mut meta, &mut used, width, &sha, Style::Sha);
+    rows.push(meta);
     if shows_refs(cols) {
         let refs = state.graph.refs_for(&commit.id);
-        let (chips, _) = ref_chips(&refs, state.graph.head.as_ref(), color);
+        let (chips, _) = ref_chips(&refs, state.graph.head.as_ref(), palette);
         rows.push(crate::viewer::clip_line(&chips, width));
     } else {
         rows.push(String::new());
     }
-    let parents = if commit.parents.is_empty() {
-        "root commit".to_string()
+    let mut parents = String::new();
+    let mut used = 0usize;
+    if commit.parents.is_empty() {
+        push_fitted(
+            palette,
+            &mut parents,
+            &mut used,
+            width,
+            "root commit",
+            Style::Meta,
+        );
     } else {
-        let parts: Vec<String> = commit
-            .parents
-            .iter()
-            .map(|parent| {
-                let subject = state
-                    .graph
-                    .commit(parent)
-                    .map(|commit| sanitize_terminal_line(&commit.subject))
-                    .unwrap_or_default();
-                if subject.is_empty() {
-                    short_sha(parent)
-                } else {
-                    format!("{} {}", short_sha(parent), subject)
-                }
-            })
-            .collect();
-        let joined = parts.join(" · ");
-        if commit.parents.len() > 1 {
-            format!("{MERGE_GLYPH} {joined}")
+        let prefix = if commit.parents.len() > 1 {
+            format!("{MERGE_GLYPH} ")
         } else {
-            format!("parent {joined}")
+            "parent ".to_string()
+        };
+        push_fitted(
+            palette,
+            &mut parents,
+            &mut used,
+            width,
+            &prefix,
+            Style::Meta,
+        );
+        for (index, parent) in commit.parents.iter().enumerate() {
+            if index > 0 {
+                push_fitted(palette, &mut parents, &mut used, width, " · ", Style::Meta);
+            }
+            let sha = short_sha(parent);
+            push_fitted(palette, &mut parents, &mut used, width, &sha, Style::Sha);
+            let subject = state
+                .graph
+                .commit(parent)
+                .map(|commit| sanitize_terminal_line(&commit.subject))
+                .unwrap_or_default();
+            if !subject.is_empty() {
+                push_fitted(palette, &mut parents, &mut used, width, " ", Style::Default);
+                push_fitted(
+                    palette,
+                    &mut parents,
+                    &mut used,
+                    width,
+                    &subject,
+                    Style::Meta,
+                );
+            }
         }
-    };
-    rows.push(dim(color, &truncate_plain(&parents, width)));
+    }
+    rows.push(parents);
     rows
 }
 
-fn graph_body(state: &GitWorkspaceState, cols: usize, rows: usize, color: bool) -> Vec<String> {
+fn graph_body(
+    state: &GitWorkspaceState,
+    cols: usize,
+    rows: usize,
+    palette: Palette,
+) -> Vec<(String, bool)> {
     let rows = rows.max(1);
     let body_rows = if rows >= 2 { rows - 1 } else { rows };
     let target = body_rows.saturating_sub(GRAPH_ACTIONS_ROW);
@@ -1146,9 +1220,9 @@ fn graph_body(state: &GitWorkspaceState, cols: usize, rows: usize, color: bool) 
         return Vec::new();
     }
     let width = content_width(cols);
-    let mut out: Vec<String> = Vec::with_capacity(target);
-    let (actions, _) = graph_actions_layout(state, cols, color);
-    out.push(actions);
+    let mut out: Vec<(String, bool)> = Vec::with_capacity(target);
+    let (actions, _) = graph_actions_layout(state, cols, palette);
+    out.push((actions, false));
     let list_height = graph_list_height(rows);
     let top = match &state.view {
         ViewState::Graph { top, .. } => *top,
@@ -1156,44 +1230,45 @@ fn graph_body(state: &GitWorkspaceState, cols: usize, rows: usize, color: bool) 
     };
     if state.graph.rows.is_empty() {
         let message = if state.graph.loading {
-            dim(color, &truncate_plain("Loading history…", width))
+            palette.dim(&truncate_plain("Loading history…", width))
         } else if let Some(error) = &state.graph.error {
-            red(
-                color,
+            palette.notice(
+                NoticeKind::Error,
                 &truncate_plain(&format!("error: {}", sanitize_terminal_line(error)), width),
             )
         } else {
-            dim(color, &truncate_plain("No commits", width))
+            palette.dim(&truncate_plain("No commits", width))
         };
-        out.push(message);
+        out.push((message, false));
     } else {
         for offset in 0..list_height {
             if out.len() >= target {
                 break;
             }
             let index = top + offset;
-            let content = state
+            let (content, selected) = state
                 .graph
                 .rows
                 .get(index)
                 .map(|row| {
-                    crate::viewer::clip_line(&graph_row_content(state, row, cols, color), width)
+                    let (content, selected) = graph_row_content(state, row, cols, palette);
+                    (crate::viewer::clip_line(&content, width), selected)
                 })
                 .unwrap_or_default();
-            out.push(content);
+            out.push((content, selected));
         }
     }
     if out.len() < target {
-        out.push(String::new());
+        out.push((String::new(), false));
     }
-    for line in graph_detail_rows(state, cols, color) {
+    for line in graph_detail_rows(state, cols, palette) {
         if out.len() >= target {
             break;
         }
-        out.push(line);
+        out.push((line, false));
     }
     while out.len() < target {
-        out.push(String::new());
+        out.push((String::new(), false));
     }
     out.truncate(target);
     out
@@ -1258,25 +1333,50 @@ fn commit_change_path(change: &FileChange) -> String {
     }
 }
 
-fn commit_file_text(change: &FileChange) -> String {
-    let stats = if change.binary {
-        "bin".to_string()
-    } else {
-        match (change.additions, change.deletions) {
-            (Some(a), Some(d)) => format!("+{a} −{d}"),
-            _ => String::new(),
-        }
-    };
-    let mut text = format!(
-        "{}  {}",
-        change_letter(change.kind),
-        commit_change_path(change)
+fn commit_file_row(change: &FileChange, width: usize, selected: bool, palette: Palette) -> String {
+    let letter = change_letter(change.kind);
+    let path = sanitize_terminal_line(&commit_change_path(change));
+    let mut out = String::new();
+    let mut used = 0usize;
+    push_fitted(
+        palette,
+        &mut out,
+        &mut used,
+        width,
+        &letter.to_string(),
+        Style::Change(letter),
     );
-    if !stats.is_empty() {
-        text.push_str("  ");
-        text.push_str(&stats);
+    push_fitted(palette, &mut out, &mut used, width, "  ", Style::Default);
+    let path_style = if selected {
+        Style::Bold
+    } else {
+        Style::Default
+    };
+    push_fitted(palette, &mut out, &mut used, width, &path, path_style);
+    if change.binary {
+        push_fitted(palette, &mut out, &mut used, width, "  ", Style::Default);
+        push_fitted(palette, &mut out, &mut used, width, "bin", Style::Meta);
+    } else if let (Some(additions), Some(deletions)) = (change.additions, change.deletions) {
+        push_fitted(palette, &mut out, &mut used, width, "  ", Style::Default);
+        push_fitted(
+            palette,
+            &mut out,
+            &mut used,
+            width,
+            &format!("+{additions}"),
+            Style::Plus,
+        );
+        push_fitted(palette, &mut out, &mut used, width, " ", Style::Default);
+        push_fitted(
+            palette,
+            &mut out,
+            &mut used,
+            width,
+            &format!("−{deletions}"),
+            Style::Minus,
+        );
     }
-    sanitize_terminal_line(&text)
+    out
 }
 
 fn commit_action_list(state: &GitWorkspaceState) -> Vec<(CommitAction, String, bool)> {
@@ -1304,7 +1404,7 @@ fn commit_action_list(state: &GitWorkspaceState) -> Vec<(CommitAction, String, b
 fn commit_actions_layout(
     state: &GitWorkspaceState,
     cols: usize,
-    color: bool,
+    palette: Palette,
 ) -> (String, Vec<(CommitAction, usize, usize)>) {
     let width = content_width(cols);
     let pad = pad_len(cols);
@@ -1323,16 +1423,16 @@ fn commit_actions_layout(
         spans.push((*action, col, col + len));
         if *enabled {
             if matches!(action, CommitAction::OpenDiff | CommitAction::Back) {
-                content.push_str(&cyan(color, label));
+                content.push_str(&palette.accent(label));
             } else {
                 content.push_str(label);
             }
         } else {
-            content.push_str(&dim(color, label));
+            content.push_str(&palette.dim(label));
         }
         col += len;
         if index + 1 < total {
-            content.push_str(&dim(color, " · "));
+            content.push_str(&palette.dim(" · "));
             col += 3;
         }
     }
@@ -1348,7 +1448,7 @@ pub fn commit_action_at(
     if row != COMMIT_ACTIONS_ROW {
         return None;
     }
-    let (_, spans) = commit_actions_layout(state, cols, false);
+    let (_, spans) = commit_actions_layout(state, cols, Palette::new(ColorDepth::None));
     spans
         .into_iter()
         .find(|(action, start, end)| {
@@ -1455,7 +1555,12 @@ pub fn commit_file_at(
         .map(|change| change.path.clone())
 }
 
-fn commit_body(state: &GitWorkspaceState, cols: usize, rows: usize, color: bool) -> Vec<String> {
+fn commit_body(
+    state: &GitWorkspaceState,
+    cols: usize,
+    rows: usize,
+    palette: Palette,
+) -> Vec<String> {
     let rows = rows.max(1);
     let body_rows = if rows >= 2 { rows - 1 } else { rows };
     let target = body_rows.saturating_sub(COMMIT_ACTIONS_ROW);
@@ -1464,16 +1569,19 @@ fn commit_body(state: &GitWorkspaceState, cols: usize, rows: usize, color: bool)
     }
     let width = content_width(cols);
     let mut out: Vec<String> = Vec::with_capacity(target);
-    let (actions, _) = commit_actions_layout(state, cols, color);
+    let (actions, _) = commit_actions_layout(state, cols, palette);
     out.push(actions);
     let detail = state.commit.detail.as_ref();
     let subject_line = match detail {
-        Some(detail) => bold(
-            color,
-            &truncate_plain(&sanitize_terminal_line(&detail.commit.subject), width),
+        Some(detail) => palette.bold(&truncate_plain(
+            &sanitize_terminal_line(&detail.commit.subject),
+            width,
+        )),
+        None if state.commit.loading => palette.dim(&truncate_plain("Loading commit…", width)),
+        None => palette.notice(
+            NoticeKind::Error,
+            &truncate_plain("commit no longer reachable", width),
         ),
-        None if state.commit.loading => dim(color, &truncate_plain("Loading commit…", width)),
-        None => red(color, &truncate_plain("commit no longer reachable", width)),
     };
     out.push(subject_line);
     let meta_line = match detail {
@@ -1489,18 +1597,29 @@ fn commit_body(state: &GitWorkspaceState, cols: usize, rows: usize, color: bool)
             } else {
                 String::new()
             };
-            let text = format!(
-                "{author}{email} · {} · {}",
-                format_date(detail.commit.author_time),
-                short_sha(&detail.commit.id)
+            let date = format_date(detail.commit.author_time);
+            let sha = short_sha(&detail.commit.id);
+            let mut meta = String::new();
+            let mut used = 0usize;
+            push_fitted(
+                palette,
+                &mut meta,
+                &mut used,
+                width,
+                &author,
+                Style::Author(&author),
             );
-            dim(color, &truncate_plain(&text, width))
+            if !email.is_empty() {
+                push_fitted(palette, &mut meta, &mut used, width, &email, Style::Meta);
+            }
+            push_fitted(palette, &mut meta, &mut used, width, " · ", Style::Meta);
+            push_fitted(palette, &mut meta, &mut used, width, &date, Style::Meta);
+            push_fitted(palette, &mut meta, &mut used, width, " · ", Style::Meta);
+            push_fitted(palette, &mut meta, &mut used, width, &sha, Style::Sha);
+            meta
         }
         None => match &state.commit.error {
-            Some(error) => dim(
-                color,
-                &truncate_plain(&sanitize_terminal_line(error), width),
-            ),
+            Some(error) => palette.dim(&truncate_plain(&sanitize_terminal_line(error), width)),
             None => String::new(),
         },
     };
@@ -1513,7 +1632,7 @@ fn commit_body(state: &GitWorkspaceState, cols: usize, rows: usize, color: bool)
                 .iter()
                 .filter(|git_ref| git_ref.target == detail.commit.id)
                 .collect();
-            let (chips, _) = ref_chips(&refs, Some(&detail.commit.id), color);
+            let (chips, _) = ref_chips(&refs, Some(&detail.commit.id), palette);
             crate::viewer::clip_line(&chips, width)
         }
         _ => String::new(),
@@ -1522,13 +1641,10 @@ fn commit_body(state: &GitWorkspaceState, cols: usize, rows: usize, color: bool)
 
     let Some(detail) = detail else {
         if !state.commit.loading && target > out.len() {
-            out.push(dim(
-                color,
-                &truncate_plain(
-                    "The commit may have been garbage-collected or the repository changed.",
-                    width,
-                ),
-            ));
+            out.push(palette.dim(&truncate_plain(
+                "The commit may have been garbage-collected or the repository changed.",
+                width,
+            )));
         }
         while out.len() < target {
             out.push(String::new());
@@ -1553,6 +1669,7 @@ fn commit_body(state: &GitWorkspaceState, cols: usize, rows: usize, color: bool)
         if start < end {
             let offset = start - info.preview_start;
             let count = end - start;
+            let color = palette.depth() != ColorDepth::None;
             let painted = crate::viewer::paint_diff_rows(
                 &file.header_path(),
                 &file.lines,
@@ -1582,18 +1699,13 @@ fn commit_body(state: &GitWorkspaceState, cols: usize, rows: usize, color: bool)
         } else if info.merge_note
             && logical == info.body_lines.len() + usize::from(info.body_present)
         {
-            dim(color, &truncate_plain("changes vs first parent", width))
+            palette.dim(&truncate_plain("changes vs first parent", width))
         } else if logical >= info.files_start && logical < info.files_start + info.files_count {
             if detail.files.is_empty() {
-                dim(color, &truncate_plain("No changed files", width))
+                palette.dim(&truncate_plain("No changed files", width))
             } else {
                 let change = &detail.files[logical - info.files_start];
-                let text = truncate_plain(&commit_file_text(change), width);
-                if selected_file == Some(&change.path) {
-                    bold(color, &text)
-                } else {
-                    text
-                }
+                commit_file_row(change, width, selected_file == Some(&change.path), palette)
             }
         } else if logical == info.files_start + info.files_count && !detail.files.is_empty() {
             String::new()
@@ -1602,15 +1714,15 @@ fn commit_body(state: &GitWorkspaceState, cols: usize, rows: usize, color: bool)
                 .selected_commit_file()
                 .map(|change| format!("Diff · {}", commit_change_path(change)))
                 .unwrap_or_else(|| "Diff".to_string());
-            dim(color, &truncate_plain(&text, width))
+            palette.dim(&truncate_plain(&text, width))
         } else if logical >= info.preview_start {
             if let Some((_, line)) = preview_cache.iter().find(|(index, _)| *index == logical) {
                 line.clone()
             } else if state.commit.preview.loading {
-                dim(color, &truncate_plain("Loading diff…", width))
+                palette.dim(&truncate_plain("Loading diff…", width))
             } else if let Some(error) = &state.commit.preview.error {
-                red(
-                    color,
+                palette.notice(
+                    NoticeKind::Error,
                     &truncate_plain(&sanitize_terminal_line(error), width),
                 )
             } else if state
@@ -1622,7 +1734,7 @@ fn commit_body(state: &GitWorkspaceState, cols: usize, rows: usize, color: bool)
             {
                 String::new()
             } else {
-                dim(color, &truncate_plain("No diff to show", width))
+                palette.dim(&truncate_plain("No diff to show", width))
             }
         } else {
             String::new()
@@ -1637,7 +1749,20 @@ fn commit_body(state: &GitWorkspaceState, cols: usize, rows: usize, color: bool)
 }
 
 /// Render one full frame at `cols` x `rows`. The frame starts with a clear +
+/// home cursor, then one row per line ending in `ESC[K`.
 pub fn render_frame(state: &GitWorkspaceState, cols: usize, rows: usize, color: bool) -> String {
+    render_frame_with_palette(state, cols, rows, Palette::from_enabled(color))
+}
+
+/// Render one full frame with an explicit palette (truecolor, ANSI-16, or
+/// no color). Used by the pane with [`Palette::detect`] and by tests that
+/// pin both color modes.
+pub fn render_frame_with_palette(
+    state: &GitWorkspaceState,
+    cols: usize,
+    rows: usize,
+    palette: Palette,
+) -> String {
     let cols = cols.max(1);
     let rows = rows.max(1);
     let body_rows = if rows >= 2 { rows - 1 } else { rows };
@@ -1646,12 +1771,12 @@ pub fn render_frame(state: &GitWorkspaceState, cols: usize, rows: usize, color: 
         // Top padding row; only the title row below it is a drag handle.
         body.push(finish_row("", cols));
     }
-    body.push(finish_row(&title_content(state, cols, color), cols));
+    body.push(finish_row(&title_content(state, cols, palette), cols));
     if body.len() < body_rows {
         body.push(finish_row("", cols));
     }
     if matches!(state.view, ViewState::Changes { .. }) {
-        for content in changes_body(state, cols, rows, color) {
+        for content in changes_body(state, cols, rows, palette) {
             if body.len() >= body_rows {
                 break;
             }
@@ -1661,7 +1786,7 @@ pub fn render_frame(state: &GitWorkspaceState, cols: usize, rows: usize, color: 
             body.push(finish_row("", cols));
         }
     } else if matches!(state.view, ViewState::FileDiff { .. }) {
-        for content in file_diff_body(state, cols, rows, color) {
+        for content in file_diff_body(state, cols, rows, palette) {
             if body.len() >= body_rows {
                 break;
             }
@@ -1671,17 +1796,21 @@ pub fn render_frame(state: &GitWorkspaceState, cols: usize, rows: usize, color: 
             body.push(finish_row("", cols));
         }
     } else if matches!(state.view, ViewState::Graph { .. }) {
-        for content in graph_body(state, cols, rows, color) {
+        for (content, selected) in graph_body(state, cols, rows, palette) {
             if body.len() >= body_rows {
                 break;
             }
-            body.push(finish_row(&content, cols));
+            if selected {
+                body.push(finish_selected_row(&content, cols, palette));
+            } else {
+                body.push(finish_row(&content, cols));
+            }
         }
         while body.len() < body_rows {
             body.push(finish_row("", cols));
         }
     } else if matches!(state.view, ViewState::Commit { .. }) {
-        for content in commit_body(state, cols, rows, color) {
+        for content in commit_body(state, cols, rows, palette) {
             if body.len() >= body_rows {
                 break;
             }
@@ -1692,17 +1821,17 @@ pub fn render_frame(state: &GitWorkspaceState, cols: usize, rows: usize, color: 
         }
     } else {
         if body.len() < body_rows {
-            body.push(finish_row(&context_content(state, cols, color), cols));
+            body.push(finish_row(&context_content(state, cols, palette), cols));
         }
         if body.len() < body_rows {
-            body.push(finish_row(&placeholder_content(state, cols, color), cols));
+            body.push(finish_row(&placeholder_content(state, cols, palette), cols));
         }
         while body.len() < body_rows {
             body.push(finish_row("", cols));
         }
     }
     if rows >= 2 {
-        body.push(finish_row(&footer_content(state, cols, color), cols));
+        body.push(finish_row(&footer_content(state, cols, palette), cols));
     }
     body.truncate(rows);
     format!("{CLEAR}{}", body.join("\r\n"))
@@ -1994,7 +2123,7 @@ mod tests {
         // Selected row is bold.
         let selected_row = rows_of(&frame)
             .into_iter()
-            .find(|row| row.contains("M  b.rs  +3 −1"))
+            .find(|row| strip_ansi(row).contains("M  b.rs  +3 −1"))
             .unwrap();
         assert!(
             selected_row.contains("\x1b[1m"),
@@ -2171,7 +2300,10 @@ mod tests {
         let frame = render_frame(&state, 100, 24, true);
         assert!(frame.contains("error: status timed out"), "{frame}");
         assert!(frame.contains("\x1b[31m"), "error is red");
-        assert!(frame.contains("M  b.rs"), "last good data kept: {frame}");
+        assert!(
+            strip_ansi(&frame).contains("M  b.rs"),
+            "last good data kept: {frame}"
+        );
 
         state.changes.preview = DiffPreview {
             file: Some(FileDiff {
@@ -2848,5 +2980,228 @@ mod tests {
             file_diff_action_at(&state, cols, CHANGES_ACTIONS_ROW, back_col),
             Some(ChangesAction::Back)
         );
+    }
+
+    fn has_sgr(text: &str) -> bool {
+        let mut chars = text.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch != '\x1b' || chars.peek() != Some(&'[') {
+                continue;
+            }
+            chars.next();
+            let mut digits = false;
+            for next in chars.by_ref() {
+                if next.is_ascii_digit() || next == ';' {
+                    digits = true;
+                } else {
+                    if next == 'm' && digits {
+                        return true;
+                    }
+                    break;
+                }
+            }
+        }
+        false
+    }
+
+    fn assert_modes_share_plain_text(state: &GitWorkspaceState, cols: usize, rows: usize) {
+        let truecolor =
+            render_frame_with_palette(state, cols, rows, Palette::new(ColorDepth::TrueColor));
+        let ansi16 = render_frame_with_palette(state, cols, rows, Palette::new(ColorDepth::Ansi16));
+        let none = render_frame_with_palette(state, cols, rows, Palette::new(ColorDepth::None));
+        assert_eq!(
+            strip_ansi(&truecolor),
+            strip_ansi(&ansi16),
+            "color depth must not change visible text"
+        );
+        assert_eq!(
+            strip_ansi(&truecolor),
+            strip_ansi(&none),
+            "no-color mode keeps the same visible text"
+        );
+        assert!(!has_sgr(&none), "no-color mode must emit no SGR: {none:?}");
+        for frame in [&truecolor, &ansi16, &none] {
+            for row in rows_of(frame) {
+                assert!(row.ends_with("\x1b[K"), "row missing ESC[K: {row:?}");
+            }
+        }
+    }
+
+    fn graph_palette_state() -> GitWorkspaceState {
+        let id = graph_oid('a');
+        let commit = graph_commit('a', &['b'], "subject", 1_704_067_200);
+        let parent_commit = graph_commit('b', &[], "parent subject", 1_704_067_140);
+        let refs = vec![
+            GitRef {
+                name: "main".into(),
+                kind: RefKind::LocalBranch,
+                target: id.clone(),
+            },
+            GitRef {
+                name: "origin/main".into(),
+                kind: RefKind::RemoteBranch,
+                target: id.clone(),
+            },
+            GitRef {
+                name: "v1.0".into(),
+                kind: RefKind::Tag,
+                target: id.clone(),
+            },
+        ];
+        let mut state = graph_state(vec![commit, parent_commit], refs, Some(id));
+        state.graph.rows = vec![GraphRow {
+            cells: vec![
+                GraphCell {
+                    glyph: '├',
+                    lane: 0,
+                    right: Some(1),
+                },
+                GraphCell {
+                    glyph: '╮',
+                    lane: 1,
+                    right: None,
+                },
+            ],
+            commit: Some(0),
+        }];
+        state.graph.max_cells = 2;
+        state
+    }
+
+    #[test]
+    fn graph_renders_truecolor_roles_in_both_depths() {
+        let state = graph_palette_state();
+        assert_modes_share_plain_text(&state, 80, 24);
+
+        let truecolor =
+            render_frame_with_palette(&state, 80, 24, Palette::new(ColorDepth::TrueColor));
+        assert!(
+            truecolor.contains("\x1b[38;2;73;156;255m├"),
+            "{truecolor:?}"
+        );
+        assert!(
+            truecolor.contains("\x1b[38;2;235;98;159m─"),
+            "gap column follows its lane: {truecolor:?}"
+        );
+        assert!(
+            truecolor.contains("\x1b[1;38;2;68;201;140m"),
+            "HEAD branch is bold local green"
+        );
+        assert!(truecolor.contains("\x1b[38;2;171;125;255m"), "remote chip");
+        assert!(truecolor.contains("\x1b[38;2;255;196;64m"), "tag chip");
+        let author_lane = crate::git_palette::author_lane_index("Ada");
+        let (r, g, b) = crate::git_palette::LANE_RGB[author_lane];
+        assert!(
+            truecolor.contains(&format!("\x1b[38;2;{r};{g};{b}mAda\x1b[0m")),
+            "author hashed to lane color"
+        );
+        assert!(
+            truecolor.contains("\x1b[38;2;120;170;255maaaaaaa\x1b[0m"),
+            "short sha blue"
+        );
+        assert!(truecolor.contains("\x1b[38;2;128;136;150m"), "meta gray");
+        assert!(
+            truecolor.contains("\x1b[38;2;180;140;255m▎\x1b[0m "),
+            "selected row bar"
+        );
+
+        let ansi16 = render_frame_with_palette(&state, 80, 24, Palette::new(ColorDepth::Ansi16));
+        assert!(ansi16.contains("\x1b[36m├"), "{ansi16:?}");
+        assert!(ansi16.contains("\x1b[35m─"), "{ansi16:?}");
+        assert!(ansi16.contains("\x1b[1;36m"), "HEAD branch bold cyan");
+        assert!(ansi16.contains("\x1b[33m"), "tag yellow");
+        assert!(ansi16.contains("\x1b[35m▎\x1b[0m "), "selected bar magenta");
+        assert!(ansi16.contains("\x1b[2maaaaaaa\x1b[0m"), "sha dim");
+    }
+
+    #[test]
+    fn changes_renders_truecolor_kinds_stats_and_notices_in_both_depths() {
+        let mut state = changes_state();
+        assert_modes_share_plain_text(&state, 100, 32);
+
+        let truecolor =
+            render_frame_with_palette(&state, 100, 32, Palette::new(ColorDepth::TrueColor));
+        assert!(
+            truecolor.contains("\x1b[1;38;2;232;182;80mM\x1b[0m"),
+            "modified kind amber bold"
+        );
+        assert!(
+            truecolor.contains("\x1b[1;38;2;110;170;255mR\x1b[0m"),
+            "renamed kind blue bold"
+        );
+        assert!(
+            truecolor.contains("\x1b[1;38;2;240;98;98mU\x1b[0m"),
+            "untracked/conflicted kind red bold"
+        );
+        assert!(
+            truecolor.contains("\x1b[38;2;98;209;128m+2\x1b[0m"),
+            "additions green"
+        );
+        assert!(
+            truecolor.contains("\x1b[38;2;240;98;98m−1\x1b[0m"),
+            "deletions red"
+        );
+        assert!(
+            truecolor.contains("\x1b[1;38;2;68;201;140mmain\x1b[0m"),
+            "header branch bold local green"
+        );
+
+        let ansi16 = render_frame_with_palette(&state, 100, 32, Palette::new(ColorDepth::Ansi16));
+        assert!(ansi16.contains("\x1b[1;33mM\x1b[0m"), "{ansi16:?}");
+        assert!(ansi16.contains("\x1b[1;36mR\x1b[0m"), "{ansi16:?}");
+        assert!(ansi16.contains("\x1b[1;31mU\x1b[0m"), "{ansi16:?}");
+        assert!(ansi16.contains("\x1b[32m+2\x1b[0m"), "{ansi16:?}");
+        assert!(ansi16.contains("\x1b[31m−1\x1b[0m"), "{ansi16:?}");
+
+        state.notice = Some("boom".into());
+        let error = render_frame_with_palette(&state, 100, 32, Palette::new(ColorDepth::TrueColor));
+        assert!(error.contains("\x1b[38;2;240;98;98mboom\x1b[0m"));
+        state.notice = None;
+        state.op.dialog_open = true;
+        let waiting =
+            render_frame_with_palette(&state, 100, 32, Palette::new(ColorDepth::TrueColor));
+        assert!(waiting.contains("\x1b[38;2;232;182;80m"));
+    }
+
+    #[test]
+    fn commit_detail_renders_truecolor_author_sha_files_and_stats() {
+        let mut commit = graph_commit('c', &['b'], "Fix parser crash", 1_704_067_200);
+        commit.author_name = "Ada".into();
+        let files = vec![change(
+            "src/lib.rs",
+            None,
+            ChangeKind::Modified,
+            Some(2),
+            Some(1),
+            false,
+        )];
+        let state = commit_detail_state(commit, files);
+        assert_modes_share_plain_text(&state, 100, 30);
+
+        let truecolor =
+            render_frame_with_palette(&state, 100, 30, Palette::new(ColorDepth::TrueColor));
+        let author_lane = crate::git_palette::author_lane_index("Ada");
+        let (r, g, b) = crate::git_palette::LANE_RGB[author_lane];
+        assert!(
+            truecolor.contains(&format!("\x1b[38;2;{r};{g};{b}mAda\x1b[0m")),
+            "author color: {truecolor:?}"
+        );
+        assert!(
+            truecolor.contains("\x1b[38;2;120;170;255mccccccc\x1b[0m"),
+            "commit sha blue"
+        );
+        assert!(
+            truecolor.contains("\x1b[1;38;2;232;182;80mM\x1b[0m"),
+            "file kind amber"
+        );
+        assert!(truecolor.contains("\x1b[38;2;98;209;128m+2\x1b[0m"));
+        assert!(truecolor.contains("\x1b[38;2;240;98;98m−1\x1b[0m"));
+
+        let ansi16 = render_frame_with_palette(&state, 100, 30, Palette::new(ColorDepth::Ansi16));
+        assert!(ansi16.contains("\x1b[2mAda\x1b[0m"), "{ansi16:?}");
+        assert!(ansi16.contains("\x1b[2mccccccc\x1b[0m"), "{ansi16:?}");
+        assert!(ansi16.contains("\x1b[1;33mM\x1b[0m"), "{ansi16:?}");
+        assert!(ansi16.contains("\x1b[32m+2\x1b[0m"), "{ansi16:?}");
+        assert!(ansi16.contains("\x1b[31m−1\x1b[0m"), "{ansi16:?}");
     }
 }

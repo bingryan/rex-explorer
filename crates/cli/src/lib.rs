@@ -4,6 +4,7 @@ pub mod diff;
 pub mod doctor;
 pub mod events;
 pub mod git_cmd;
+pub mod git_palette;
 pub mod git_workspace;
 pub mod history;
 pub mod history_sources;

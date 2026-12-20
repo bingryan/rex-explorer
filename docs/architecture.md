@@ -105,7 +105,8 @@ docs/                current documentation; historical notes under docs/archive
   `block size` with an environment/pty fallback (`docs/right-sidebar.md`).
 - **Git workspace pane:** `crates/cli/src/git_workspace/` is the floating
   layer's interactive pane (`rex-explorer git-workspace`, hidden from help).
-  It renders its own primary-screen frame with ANSI 16 colors and `ESC[K` per
+  It renders its own primary-screen frame with the shared Git palette
+  (truecolor when supported, ANSI-16 fallback) and `ESC[K` per
   row, owns the Changes view (grouped status, line stats, diff preview,
   Stage/Unstage/Discard…/Commit…/Open diff actions), File Diff view (full
   scroll, same work-tree actions for work-tree pairs; revision pairs are

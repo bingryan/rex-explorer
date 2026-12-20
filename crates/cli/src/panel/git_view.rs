@@ -86,6 +86,9 @@ pub struct GitCommitRow {
     pub subject: String,
     pub author_time: i64,
     pub graph: String,
+    /// Lane index per char of `graph`, parallel to its chars (`None` for
+    /// spaces and the overflow ellipsis).
+    pub graph_lanes: Vec<Option<u16>>,
 }
 
 /// One row of the Tab3 BRANCHES section.
@@ -94,6 +97,8 @@ pub struct GitBranchRow {
     pub name: String,
     pub oid: String,
     pub current: bool,
+    /// True for `refs/remotes/*` rows (painted with the remote chip color).
+    pub remote: bool,
     pub upstream: Option<(u32, u32)>,
 }
 
@@ -265,25 +270,40 @@ struct GitSections {
     stashes: Vec<GitStashRow>,
 }
 
-/// Compact graph prefix for one row, capped at 4 lanes then `…`.
-fn compact_graph(rows: &[GraphRow], max_cells: usize, overflow: bool) -> Vec<(usize, String)> {
+/// Compact graph prefix for one row, capped at 4 lanes then `…`. Returns the
+/// plain string plus the lane index per character for coloring.
+fn compact_graph(
+    rows: &[GraphRow],
+    max_cells: usize,
+    overflow: bool,
+) -> Vec<(usize, String, Vec<Option<u16>>)> {
     let width = max_cells * 2 + usize::from(overflow);
     rows.iter()
         .filter_map(|row| {
             let index = row.commit?;
             let mut text = String::new();
+            let mut lanes = Vec::new();
             for cell in row.cells.iter().take(4) {
                 text.push(cell.glyph);
-                text.push(if cell.right.is_some() { '─' } else { ' ' });
+                lanes.push(Some(cell.lane));
+                if let Some(right) = cell.right {
+                    text.push('─');
+                    lanes.push(Some(right));
+                } else {
+                    text.push(' ');
+                    lanes.push(None);
+                }
             }
             if row.cells.len() > 4 {
                 text.push('…');
+                lanes.push(None);
             }
             let len = text.chars().count();
             if len < width {
                 text.push_str(&" ".repeat(width - len));
+                lanes.extend(std::iter::repeat_n(None, width - len));
             }
-            Some((index, text))
+            Some((index, text, lanes))
         })
         .collect()
 }
@@ -365,13 +385,14 @@ fn load_sections(ctx: &RepositoryContext) -> GitSections {
             .unwrap_or(0);
         let overflow = rows.iter().any(|row| row.cells.len() > 4);
         let graph_rows = compact_graph(&rows, max_cells, overflow);
-        for (index, graph) in graph_rows {
+        for (index, graph, graph_lanes) in graph_rows {
             if let Some(commit) = page.commits.get(index) {
                 sections.commits.push(GitCommitRow {
                     oid: commit.id.as_str().to_string(),
                     subject: commit.subject.clone(),
                     author_time: commit.author_time,
                     graph,
+                    graph_lanes,
                 });
             }
         }
@@ -400,6 +421,7 @@ fn load_sections(ctx: &RepositoryContext) -> GitSections {
                 name: git_ref.name.clone(),
                 oid: git_ref.target.as_str().to_string(),
                 current,
+                remote: kind == RefKind::RemoteBranch,
                 upstream,
             });
         }
@@ -722,10 +744,13 @@ mod tests {
         };
         let rendered = compact_graph(&[row, short], 4, true);
         assert_eq!(rendered.len(), 2);
-        let (_, first) = &rendered[0];
+        let (_, first, first_lanes) = &rendered[0];
         assert_eq!(first.matches('│').count(), 4, "{first:?}");
         assert!(first.contains('…'), "{first:?}");
-        let (_, second) = &rendered[1];
+        assert_eq!(first_lanes.len(), first.chars().count());
+        assert_eq!(first_lanes[0], Some(0));
+        assert_eq!(first_lanes[2], Some(1));
+        let (_, second, _) = &rendered[1];
         assert_eq!(second.chars().count(), first.chars().count(), "{second:?}");
     }
 

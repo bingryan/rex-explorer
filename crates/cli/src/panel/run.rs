@@ -59,6 +59,7 @@ pub(crate) fn run_panel_with_client(
         }
     };
     let colorize = color.resolve(io::stdout().is_terminal());
+    let git_palette = crate::git_palette::Palette::detect(colorize);
     let mut side = side;
     // Rex's Kitty graphics support lets each window row show its real native
     // logo asset. Pipe/plain runs and other terminals keep the text glyphs.
@@ -109,6 +110,7 @@ pub(crate) fn run_panel_with_client(
                 0,
                 kitty_logos,
                 &crate::history::recent_history(20),
+                git_palette,
             );
             crate::render::begin_synchronized(&mut out, synchronized)?;
             if kitty_logos {
@@ -445,6 +447,7 @@ pub(crate) fn run_panel_with_client(
                         kitty_logos,
                         &history,
                         action_notice.as_ref().map(|(message, _)| message.as_str()),
+                        git_palette,
                     )
                 };
                 // Close a stale context menu if the project disappeared

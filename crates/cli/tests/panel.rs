@@ -2027,6 +2027,7 @@ fn kitty_logos_draw_real_placeholders_without_shifting_columns() {
         0,
         true,
         &rex_explorer_cli::history::HistoryFeed::default(),
+        rex_explorer_cli::git_palette::Palette::from_enabled(true),
     );
     assert!(frame.text.contains("\u{10EEEE}"), "{:?}", frame.text);
     assert!(
@@ -2087,6 +2088,7 @@ fn kitty_toolbar_draws_six_icons_without_moving_spans() {
         0,
         true,
         &rex_explorer_cli::history::HistoryFeed::default(),
+        rex_explorer_cli::git_palette::Palette::from_enabled(true),
     );
     let first = kitty_frame.text.lines().next().unwrap();
     assert_eq!(
@@ -2854,6 +2856,7 @@ fn history_section_lists_recent_transcripts_below_sessions() {
             rows: history.clone(),
             today: Default::default(),
         },
+        rex_explorer_cli::git_palette::Palette::from_enabled(false),
     );
     let spaces_at = frame.text.find("SPACES").unwrap();
     let agents_at = frame.text.find("AGENTS").unwrap();
@@ -2899,6 +2902,7 @@ fn history_section_lists_recent_transcripts_below_sessions() {
             rows: history,
             today: Default::default(),
         },
+        rex_explorer_cli::git_palette::Palette::from_enabled(true),
     );
     let claude_row = kitty
         .text
@@ -3311,6 +3315,7 @@ fn history_rows_show_usage_and_today_summary_line() {
             0,
             false,
             feed,
+            rex_explorer_cli::git_palette::Palette::from_enabled(color),
         )
     };
     let frame = render(&feed, 80, false);
