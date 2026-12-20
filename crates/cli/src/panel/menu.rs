@@ -83,57 +83,218 @@ pub(crate) enum ProjectMenuEffect {
     Remove(String),
 }
 
-/// Build the popup box for `menu`: colored/plain rows, plus the local row
-/// indices of every selectable entry and the entry's index in that menu.
-/// All rows are the same visible width and fit `width`.
-pub(crate) fn build_project_menu_box(
-    menu: &ProjectMenu,
+/// Worktree right-click menu opened from a Tab3 WORKTREES row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WorktreeMenu {
+    pub(crate) repo_root: std::path::PathBuf,
+    pub(crate) path: std::path::PathBuf,
+    pub(crate) name: String,
+    pub(crate) branch: Option<String>,
+    pub(crate) removable: bool,
+    pub(crate) selected: usize,
+    pub(crate) anchor: crate::mouse::Click,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WorktreeMenuEffect {
+    OpenInNewTab {
+        path: std::path::PathBuf,
+        name: String,
+    },
+    Remove {
+        repo_root: std::path::PathBuf,
+        path: std::path::PathBuf,
+        name: String,
+        branch: Option<String>,
+    },
+    CopyPath {
+        path: std::path::PathBuf,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorktreeMenuKind {
+    OpenInNewTab,
+    Remove,
+    CopyPath,
+    Cancel,
+}
+
+fn worktree_menu_items(removable: bool) -> Vec<(MenuEntry, WorktreeMenuKind)> {
+    let plain = |label: &str, kind: WorktreeMenuKind| {
+        (
+            MenuEntry {
+                label: label.to_string(),
+                destructive: false,
+            },
+            kind,
+        )
+    };
+    let mut items = vec![plain("Open in new tab", WorktreeMenuKind::OpenInNewTab)];
+    if removable {
+        items.push((
+            MenuEntry {
+                label: "Remove…".to_string(),
+                destructive: true,
+            },
+            WorktreeMenuKind::Remove,
+        ));
+    }
+    items.push(plain("Copy path", WorktreeMenuKind::CopyPath));
+    items.push(plain("Cancel", WorktreeMenuKind::Cancel));
+    items
+}
+
+/// Build the popup box for a worktree menu.
+pub(crate) fn build_worktree_menu_box(
+    menu: &WorktreeMenu,
+    width: usize,
+    color: bool,
+) -> (Vec<String>, Vec<(usize, usize)>) {
+    let items = worktree_menu_items(menu.removable);
+    let entries: Vec<MenuEntry> = items.iter().map(|(entry, _)| entry.clone()).collect();
+    build_menu_box_lines(
+        &format!("Worktree · {}", menu.name),
+        &[],
+        &entries,
+        Some(menu.selected),
+        width,
+        color,
+    )
+}
+
+fn worktree_menu_activate(menu: &WorktreeMenu, index: usize) -> (Option<WorktreeMenuEffect>, bool) {
+    let items = worktree_menu_items(menu.removable);
+    let Some((_, kind)) = items.get(index) else {
+        return (None, false);
+    };
+    match kind {
+        WorktreeMenuKind::OpenInNewTab => (
+            Some(WorktreeMenuEffect::OpenInNewTab {
+                path: menu.path.clone(),
+                name: menu.name.clone(),
+            }),
+            true,
+        ),
+        WorktreeMenuKind::Remove => (
+            Some(WorktreeMenuEffect::Remove {
+                repo_root: menu.repo_root.clone(),
+                path: menu.path.clone(),
+                name: menu.name.clone(),
+                branch: menu.branch.clone(),
+            }),
+            true,
+        ),
+        WorktreeMenuKind::CopyPath => (
+            Some(WorktreeMenuEffect::CopyPath {
+                path: menu.path.clone(),
+            }),
+            true,
+        ),
+        WorktreeMenuKind::Cancel => (None, true),
+    }
+}
+
+pub(crate) fn apply_worktree_menu_overlay(
+    frame: &mut PanelFrame,
+    menu: &WorktreeMenu,
+    color: bool,
+    width: usize,
+) {
+    let (menu_lines, item_rows) = build_worktree_menu_box(menu, width, color);
+    apply_menu_overlay(frame, &menu_lines, &item_rows, menu.anchor, width);
+}
+
+/// Feed one input while a worktree context menu is open. Mirrors the project
+/// menu handling: inputs never reach the panel underneath.
+pub(crate) fn handle_worktree_menu_input(
+    menu: &mut Option<WorktreeMenu>,
+    frame: &PanelFrame,
+    input: crate::mouse::PanelInput,
+    mouse_at: &mut Option<crate::mouse::Click>,
+    needs_redraw: &mut bool,
+) -> Option<WorktreeMenuEffect> {
+    let mut current = menu.take()?;
+    let count = worktree_menu_items(current.removable).len();
+    let mut keep = true;
+    let mut effect = None;
+    let is_hover = matches!(
+        input,
+        crate::mouse::PanelInput::Hover(_) | crate::mouse::PanelInput::Drag(_)
+    );
+    match input {
+        crate::mouse::PanelInput::Hover(click) | crate::mouse::PanelInput::Drag(click) => {
+            *mouse_at = Some(click);
+        }
+        crate::mouse::PanelInput::Focus(_)
+        | crate::mouse::PanelInput::Release
+        | crate::mouse::PanelInput::Scroll(_) => {}
+        crate::mouse::PanelInput::Wake | crate::mouse::PanelInput::StructuralWake => {
+            *needs_redraw = true;
+        }
+        crate::mouse::PanelInput::Key(key) => match key {
+            crate::mouse::Key::Up | crate::mouse::Key::Char('k') => {
+                current.selected = if current.selected == 0 {
+                    count - 1
+                } else {
+                    current.selected - 1
+                };
+                *needs_redraw = true;
+            }
+            crate::mouse::Key::Down | crate::mouse::Key::Char('j') => {
+                current.selected = (current.selected + 1) % count;
+                *needs_redraw = true;
+            }
+            crate::mouse::Key::Enter => {
+                let (next, close) = worktree_menu_activate(&current, current.selected);
+                effect = next;
+                if close {
+                    keep = false;
+                }
+            }
+            crate::mouse::Key::Escape => keep = false,
+            _ => {}
+        },
+        crate::mouse::PanelInput::Click(click) => match hit_at(frame, click.row, click.col) {
+            Some(PanelTarget::MenuItem { index }) => {
+                let index = *index;
+                let (next, close) = worktree_menu_activate(&current, index);
+                effect = next;
+                if close {
+                    keep = false;
+                }
+            }
+            _ => keep = false,
+        },
+        crate::mouse::PanelInput::RightClick(click) => {
+            *mouse_at = Some(click);
+            keep = false;
+        }
+    }
+    if effect.is_some() {
+        keep = false;
+    }
+    if keep {
+        *menu = Some(current);
+    }
+    if !is_hover {
+        *needs_redraw = true;
+    }
+    effect
+}
+
+fn build_menu_box_lines(
+    title: &str,
+    body: &[String],
+    entries: &[MenuEntry],
+    selected: Option<usize>,
     width: usize,
     color: bool,
 ) -> (Vec<String>, Vec<(usize, usize)>) {
     let width = width.max(1);
-    let (title, body, entries, selected): (String, Vec<String>, Vec<MenuEntry>, Option<usize>) =
-        match &menu.mode {
-            ProjectMenuMode::Actions {
-                project,
-                favorite,
-                selected,
-            } => (
-                format!("Actions · {project}"),
-                Vec::new(),
-                project_menu_entries(*favorite),
-                Some(*selected),
-            ),
-            ProjectMenuMode::ConfirmRemove { project, selected } => (
-                "Remove project".to_string(),
-                vec![
-                    format!("Remove \"{project}\"?"),
-                    "Files on disk are NOT deleted.".to_string(),
-                ],
-                vec![
-                    MenuEntry {
-                        label: "Cancel".to_string(),
-                        destructive: false,
-                    },
-                    MenuEntry {
-                        label: "Remove Registration".to_string(),
-                        destructive: true,
-                    },
-                ],
-                Some(*selected),
-            ),
-            ProjectMenuMode::Rename { project, input } => (
-                "Rename project".to_string(),
-                vec![
-                    format!("Current: {project}"),
-                    format!("> {input}_"),
-                    "Enter save · Esc cancel".to_string(),
-                ],
-                Vec::new(),
-                None,
-            ),
-        };
-    let title_len = crate::render::visible_len(&title);
+    let title = title.to_string();
+    let body = body.to_vec();
+    let entries = entries.to_vec();
     let entry_width = entries
         .iter()
         .map(|entry| 2 + crate::render::visible_len(&entry.label))
@@ -146,7 +307,7 @@ pub(crate) fn build_project_menu_box(
         .unwrap_or(0);
     let needed = (entry_width + 4)
         .max(body_width + 4)
-        .max(title_len + 5)
+        .max(title_len(&title) + 5)
         .max(24);
     let box_width = width.min(needed);
     let inner = box_width.saturating_sub(4);
@@ -192,6 +353,100 @@ pub(crate) fn build_project_menu_box(
     (lines, item_rows)
 }
 
+fn title_len(title: &str) -> usize {
+    crate::render::visible_len(title)
+}
+
+fn apply_menu_overlay(
+    frame: &mut PanelFrame,
+    menu_lines: &[String],
+    item_rows: &[(usize, usize)],
+    anchor: crate::mouse::Click,
+    width: usize,
+) {
+    let mut lines: Vec<String> = frame.text.split('\n').map(str::to_string).collect();
+    let height = lines.len();
+    if height == 0 || menu_lines.is_empty() {
+        return;
+    }
+    let cols = width.max(1);
+    let box_width = crate::render::visible_len(&menu_lines[0]);
+    let visible_count = menu_lines.len().min(height);
+    let start_row = anchor.row.min(height.saturating_sub(visible_count));
+    let start_col = anchor.col.min(cols.saturating_sub(box_width));
+    frame
+        .hits
+        .retain(|hit| hit.row < start_row || hit.row >= start_row + visible_count);
+    for (local, line) in menu_lines.iter().take(visible_count).enumerate() {
+        let row = start_row + local;
+        let right_pad = cols.saturating_sub(start_col + box_width);
+        lines[row] = format!("{}{}{}", " ".repeat(start_col), line, " ".repeat(right_pad));
+    }
+    frame.text = lines.join("\n");
+    for &(local, index) in item_rows {
+        if local < visible_count {
+            frame.hits.push(HitRow::span(
+                start_row + local,
+                start_col,
+                (start_col + box_width).min(cols.max(start_col + 1)),
+                PanelTarget::MenuItem { index },
+            ));
+        }
+    }
+}
+
+/// Build the popup box for `menu`: colored/plain rows, plus the local row
+/// indices of every selectable entry and the entry's index in that menu.
+/// All rows are the same visible width and fit `width`.
+pub(crate) fn build_project_menu_box(
+    menu: &ProjectMenu,
+    width: usize,
+    color: bool,
+) -> (Vec<String>, Vec<(usize, usize)>) {
+    let (title, body, entries, selected): (String, Vec<String>, Vec<MenuEntry>, Option<usize>) =
+        match &menu.mode {
+            ProjectMenuMode::Actions {
+                project,
+                favorite,
+                selected,
+            } => (
+                format!("Actions · {project}"),
+                Vec::new(),
+                project_menu_entries(*favorite),
+                Some(*selected),
+            ),
+            ProjectMenuMode::ConfirmRemove { project, selected } => (
+                "Remove project".to_string(),
+                vec![
+                    format!("Remove \"{project}\"?"),
+                    "Files on disk are NOT deleted.".to_string(),
+                ],
+                vec![
+                    MenuEntry {
+                        label: "Cancel".to_string(),
+                        destructive: false,
+                    },
+                    MenuEntry {
+                        label: "Remove Registration".to_string(),
+                        destructive: true,
+                    },
+                ],
+                Some(*selected),
+            ),
+            ProjectMenuMode::Rename { project, input } => (
+                "Rename project".to_string(),
+                vec![
+                    format!("Current: {project}"),
+                    format!("> {input}_"),
+                    "Enter save · Esc cancel".to_string(),
+                ],
+                Vec::new(),
+                None,
+            ),
+        };
+    build_menu_box_lines(&title, &body, &entries, selected, width, color)
+}
+
 /// Draw `menu` over `frame` and replace the covered hits with menu-item
 /// targets. Rows the popup covers are blanked so stale clicks cannot fire
 /// through it; the popup is clamped to the pane's current width and height.
@@ -202,35 +457,7 @@ pub(crate) fn apply_project_menu_overlay(
     width: usize,
 ) {
     let (menu_lines, item_rows) = build_project_menu_box(menu, width, color);
-    let mut lines: Vec<String> = frame.text.split('\n').map(str::to_string).collect();
-    let height = lines.len();
-    if height == 0 || menu_lines.is_empty() {
-        return;
-    }
-    let cols = width.max(1);
-    let box_width = crate::render::visible_len(&menu_lines[0]);
-    let visible_count = menu_lines.len().min(height);
-    let start_row = menu.anchor.row.min(height.saturating_sub(visible_count));
-    let start_col = menu.anchor.col.min(cols.saturating_sub(box_width));
-    frame
-        .hits
-        .retain(|hit| hit.row < start_row || hit.row >= start_row + visible_count);
-    for (local, line) in menu_lines.iter().take(visible_count).enumerate() {
-        let row = start_row + local;
-        let right_pad = cols.saturating_sub(start_col + box_width);
-        lines[row] = format!("{}{}{}", " ".repeat(start_col), line, " ".repeat(right_pad));
-    }
-    frame.text = lines.join("\n");
-    for (local, index) in item_rows {
-        if local < visible_count {
-            frame.hits.push(HitRow::span(
-                start_row + local,
-                start_col,
-                (start_col + box_width).min(cols.max(start_col + 1)),
-                PanelTarget::MenuItem { index },
-            ));
-        }
-    }
+    apply_menu_overlay(frame, &menu_lines, &item_rows, menu.anchor, width);
 }
 
 /// Activate a selectable menu row. Returns the panel effect (if any) and

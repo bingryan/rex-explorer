@@ -813,6 +813,82 @@ pub(crate) fn open_git_graph(
     Ok(())
 }
 
+/// Open a worktree in a new Rex tab of the same session, labeled with the
+/// worktree's name and rooted at its path.
+pub(crate) fn open_worktree_tab(
+    path: &std::path::Path,
+    name: &str,
+    session_id: Option<&str>,
+) -> anyhow::Result<()> {
+    let session = session_id
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("opening a worktree tab needs a Rex session id"))?;
+    let program = resolve_rex_bin();
+    let path_text = path.display().to_string();
+    let out = std::process::Command::new(&program)
+        .args([
+            "window", "new", name, "-s", session, "--cwd", &path_text, "--json",
+        ])
+        .output()
+        .map_err(|e| anyhow::anyhow!("failed to run `{program}`: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        anyhow::bail!(
+            "`rex window new` failed: {}",
+            if detail.is_empty() {
+                format!("exit status {}", out.status)
+            } else {
+                detail
+            }
+        );
+    }
+    Ok(())
+}
+
+/// Confirm and remove a clean worktree from the Tab3 menu. The per-repository
+/// lock is held for the write; cancellation changes nothing.
+pub(crate) fn remove_worktree_with_confirm(
+    repo_root: &std::path::Path,
+    path: &std::path::Path,
+    name: &str,
+    branch: Option<&str>,
+    session_id: Option<&str>,
+) -> anyhow::Result<()> {
+    let session = session_id
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("removing a worktree needs a Rex session id"))?;
+    let branch_text = branch.unwrap_or("(detached)");
+    let request = crate::git_workspace::ops::ConfirmRequest {
+        title: format!("Remove worktree {name}?"),
+        detail: Some(format!(
+            "Deletes the directory {}. Only clean worktrees can be removed. The branch {branch_text} is kept.",
+            path.display()
+        )),
+        confirm: "Remove worktree".to_string(),
+        danger: true,
+    };
+    if !crate::git_workspace::ops::run_confirm(session, &request) {
+        return Ok(());
+    }
+    let ctx = rex_explorer_core::git::repo::discover(repo_root)?;
+    let dir = crate::git_workspace::socket::runtime_dir();
+    crate::lock::ensure_private_dir(&dir)?;
+    let lock_path = crate::git_workspace::ops::repo_lock_path(&ctx.root);
+    let _guard = crate::lock::acquire(&lock_path, std::time::Duration::from_millis(250)).map_err(
+        |error| {
+            if error.to_string().contains("held") {
+                anyhow::anyhow!(crate::git_workspace::ops::LOCK_HELD_MESSAGE)
+            } else {
+                anyhow::anyhow!(error.to_string())
+            }
+        },
+    )?;
+    rex_explorer_core::git::worktree::remove_worktree(&ctx, path)?;
+    Ok(())
+}
+
 /// The rendered column count from `rex block call --block <own> size`.
 pub fn parse_block_columns(json: &str) -> Option<usize> {
     let value: serde_json::Value = serde_json::from_str(json).ok()?;

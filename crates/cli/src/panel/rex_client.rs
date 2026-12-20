@@ -212,6 +212,29 @@ pub(crate) enum ActionJob {
         repo: std::path::PathBuf,
         session_id: Option<String>,
     },
+    OpenGitWorktree {
+        repo: std::path::PathBuf,
+        session_id: Option<String>,
+    },
+    OpenGitWorktrees {
+        repo: std::path::PathBuf,
+        session_id: Option<String>,
+    },
+    OpenWorktreeTab {
+        path: std::path::PathBuf,
+        name: String,
+        session_id: Option<String>,
+    },
+    RemoveWorktree {
+        repo_root: std::path::PathBuf,
+        path: std::path::PathBuf,
+        name: String,
+        branch: Option<String>,
+        session_id: Option<String>,
+    },
+    CopyPath {
+        path: String,
+    },
 }
 
 impl ActionJob {
@@ -244,6 +267,11 @@ impl ActionJob {
             ActionJob::OpenGitWorkspace { .. } => "open git workspace",
             ActionJob::OpenGitCommit { .. } => "open git commit",
             ActionJob::OpenGitGraph { .. } => "open git graph",
+            ActionJob::OpenGitWorktree { .. } => "open git worktree",
+            ActionJob::OpenGitWorktrees { .. } => "open git worktrees",
+            ActionJob::OpenWorktreeTab { .. } => "open worktree tab",
+            ActionJob::RemoveWorktree { .. } => "remove worktree",
+            ActionJob::CopyPath { .. } => "copy path",
         }
     }
 }
@@ -442,6 +470,58 @@ fn run_job(client: &dyn RexClient, job: ActionJob) -> ActionResult {
         ActionJob::OpenGitGraph { repo, session_id } => ActionResult::Done {
             error: result_error(client.open_git_graph(&repo, session_id.as_deref())),
         },
+        ActionJob::OpenGitWorktree { repo, session_id } => ActionResult::Done {
+            error: result_error(client.open_git_workspace(
+                &repo,
+                session_id.as_deref(),
+                None,
+                None,
+            )),
+        },
+        ActionJob::OpenGitWorktrees { repo, session_id } => ActionResult::Done {
+            error: result_error(client.open_git_workspace(
+                &repo,
+                session_id.as_deref(),
+                None,
+                None,
+            )),
+        },
+        ActionJob::OpenWorktreeTab {
+            path,
+            name,
+            session_id,
+        } => ActionResult::Done {
+            error: result_error(crate::panel::actions::open_worktree_tab(
+                &path,
+                &name,
+                session_id.as_deref(),
+            )),
+        },
+        ActionJob::RemoveWorktree {
+            repo_root,
+            path,
+            name,
+            branch,
+            session_id,
+        } => ActionResult::Done {
+            error: result_error(crate::panel::actions::remove_worktree_with_confirm(
+                &repo_root,
+                &path,
+                &name,
+                branch.as_deref(),
+                session_id.as_deref(),
+            )),
+        },
+        ActionJob::CopyPath { path } => {
+            let copied = crate::git_workspace::ops::copy_to_clipboard(&path);
+            ActionResult::Done {
+                error: if copied {
+                    None
+                } else {
+                    Some("could not copy path".to_string())
+                },
+            }
+        }
     }
 }
 

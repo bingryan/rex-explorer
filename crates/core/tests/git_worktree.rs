@@ -399,3 +399,18 @@ fn prune_worktrees_removes_only_missing_directories() {
     assert!(worktrees.iter().any(|w| w.path == kept));
     assert!(kept.join("a.txt").is_file());
 }
+
+#[test]
+fn repo_stamp_changes_when_worktree_admin_dir_changes() {
+    if !require_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = init_repo_with_commit(&tmp);
+    let before = rex_explorer_core::git::repo::RepoStamp::compute(&root);
+    let wt = tmp.path().join("wt");
+    let ctx = discover(&root).unwrap();
+    add_worktree(&ctx, &wt, NewWorktree::NewBranch("stamp".into())).unwrap();
+    let after = rex_explorer_core::git::repo::RepoStamp::compute(&root);
+    assert_ne!(before, after);
+}
