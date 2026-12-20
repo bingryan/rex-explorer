@@ -381,9 +381,11 @@ impl Palette {
         let mut used = 0usize;
         for (text, style) in &sanitized {
             let mut chunk = String::new();
+            let mut overflowed = false;
             for ch in text.chars() {
                 let cells = visible_len(&ch.to_string());
                 if used + cells > room {
+                    overflowed = true;
                     break;
                 }
                 chunk.push(ch);
@@ -392,7 +394,7 @@ impl Palette {
             if !chunk.is_empty() {
                 out.push_str(&self.paint(*style, &chunk));
             }
-            if used >= room {
+            if overflowed || used >= room {
                 break;
             }
         }
@@ -588,6 +590,18 @@ mod tests {
             ColorDepth::detect_from(true, None, Some("Apple_Terminal"), Some("xterm-256color")),
             ColorDepth::Ansi16
         );
+    }
+
+    #[test]
+    fn fitted_segments_stop_after_a_wide_char_overflow() {
+        let p = Palette::new(ColorDepth::None);
+        let cjk = p.segments_fitted(6, &[("ab漢字", Style::Default), ("cd", Style::Meta)]);
+        assert_eq!(cjk, "ab漢…", "must not pull c after 字 overflowed");
+        assert!(crate::render::visible_len(&cjk) <= 6);
+
+        let emoji = p.segments_fitted(6, &[("ab😀😀", Style::Default), ("cd", Style::Meta)]);
+        assert_eq!(emoji, "ab😀…", "must not pull c after the emoji overflowed");
+        assert!(crate::render::visible_len(&emoji) <= 6);
     }
 
     #[test]
