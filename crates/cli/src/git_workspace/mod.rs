@@ -743,7 +743,7 @@ pub fn run(
     let _mouse = crate::mouse::MouseMode::enable()?;
     let stop = Arc::new(AtomicBool::new(false));
     let (input_tx, input_rx) = std::sync::mpsc::channel::<crate::mouse::PanelInput>();
-    crate::mouse::spawn_input_reader(stop.clone(), input_tx);
+    let input_drain = crate::mouse::spawn_input_reader_with_drain(stop.clone(), input_tx);
     // SAFETY: the handler only stores to an atomic.
     unsafe {
         libc::signal(libc::SIGWINCH, on_resize as *const () as libc::sighandler_t);
@@ -1130,16 +1130,30 @@ pub fn run(
                     break 'serve;
                 }
                 Ok(layer::LayerEvent::ResizeFinished) => {
-                    if let Some(bounds) = layers.finish_resize()
-                        && let Some(layer_id) = layers.layer_id().map(str::to_string)
-                    {
-                        submit_resize(
-                            Arc::clone(&rex),
-                            session.clone(),
-                            layer_id,
-                            bounds,
-                            layer_tx.clone(),
-                        );
+                    // The move landed: discard every motion event already
+                    // read or buffered on the tty (they may be in the old
+                    // coordinate frame), keep a release, then adopt the
+                    // landed origin for subsequent events.
+                    let mut drained = input_drain.drain_and_pause();
+                    let mut end_reason = None;
+                    while let Ok(input) = input_rx.try_recv() {
+                        match input {
+                            crate::mouse::PanelInput::Drag(_)
+                            | crate::mouse::PanelInput::Hover(_) => drained += 1,
+                            crate::mouse::PanelInput::Release => end_reason = Some("release"),
+                            crate::mouse::PanelInput::Focus(false) => {
+                                end_reason.get_or_insert("focus-out");
+                            }
+                            _ => {}
+                        }
+                    }
+                    input_drain.resume();
+                    layers.trace_drain(drained);
+                    if let Some(reason) = end_reason {
+                        layers.trace_mouse_event("release", None);
+                        layers.drag_end(reason);
+                    } else {
+                        layers.finish_resize();
                     }
                 }
                 Ok(layer::LayerEvent::StreamEnded) => {}

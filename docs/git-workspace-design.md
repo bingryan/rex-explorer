@@ -90,7 +90,9 @@ All results are from live tests in a Rex 1.0.1 session.
    are relative to the pane, which moves with the layer. Applying motion
    deltas while a `resize_layer` is still in flight overshoots (observed x
    jumping 0.14 → 0.383). Rule: on motion, if a move is in flight, drop the
-   event; otherwise move by `(x − grab_x, y − grab_y)` cells.
+   event; otherwise move by `(x − grab_x, y − grab_y)` cells. When the move
+   lands, drain motion events already read or buffered on the tty so the
+   next event resolves against the landed origin only.
 4. **Every rendered row ends with `ESC[K`.** Without it, switching views
    leaves stale cells from the previous frame.
 5. **The layer has no modal mask.** Rex dialogs draw above it, but the pane
@@ -236,9 +238,13 @@ asks its own block for its rendered size with
 layer's size in cells, and divides by the current bounds fraction
 (`window_cells = layer_cells / bounds_fraction`). The pty size from
 `terminal_size()` is only the fallback when Rex cannot be asked. While a
-resize is in flight the latest motion is coalesced and replayed against the
-landed origin (choosing the candidate closest to the last accepted absolute
-cursor position); `session_view_changed` bounds read during a drag are
+resize is in flight motion events are dropped (their pane coordinates may
+be in either frame). When `ResizeFinished` arrives the pane drains and
+discards motion events already read or buffered — both the input channel
+and bytes currently readable on the tty (non-blocking until EAGAIN), keeping
+a release if one is present and ending the drag. The next motion event
+resolves against the landed origin only: `abs = landed_origin + p`,
+`target = abs − grab`. `session_view_changed` bounds read during a drag are
 deferred until release.
 
 **Drag trace (debug only).** Set `REX_EXPLORER_DRAG_TRACE=<path>` in the
@@ -254,14 +260,16 @@ pane start and the record type:
   has no coordinates, as for release).
 - `start` — drag start: `grab` col/row, `window` cells (cols, rows) and
   `source` (`rex`/`fallback`), current `origin` cells, `bounds`.
-- `decide` — per motion: `in_flight` yes/no, `candidates` (`landed` and
-  `previous` origins), `chosen` origin, `target` origin, `applied` origin,
-  whether the deadband `suppressed` it, whether `edge_push` fired.
+- `decide` — per motion: `in_flight` yes/no, the `origin` used, `target`
+  origin (or `-` when dropped in flight), `applied` origin, whether the
+  deadband `suppressed` it (or `dropped` in flight), whether `edge_push`
+  fired.
 - `req` — each drag `resize_layer` request: target `origin` cells and
   `bounds`.
 - `land` — each `ResizeFinished`: `elapsed_ms` since its request, landed
   `origin` cells, read-back `bounds` (or `-`).
-- `pending` — coalesced motion stored, replaced, or replayed with pane col/row.
+- `drain` — each `ResizeFinished`: `count` of queued or tty motion events
+  discarded.
 - `end` — drag end reason: `release`, `cancel`, or `focus-out`.
 
 Unset, the pane opens no file and formats no records. The trace changes no

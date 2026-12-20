@@ -18,8 +18,11 @@
 //! a shell writes, and the pane's tty is the only place they go.
 
 use std::io::{Read, Write};
-use std::sync::Arc;
+use std::os::unix::io::AsRawFd;
+use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 /// `DECSET` with `1006` (SGR coordinates), `1004` (focus events), and
 /// `1000`/`1002`/`1003` (mouse tracking), plus `?25l` hiding the terminal
@@ -571,6 +574,232 @@ pub fn spawn_reader(stop: Arc<AtomicBool>, sink: std::sync::mpsc::Sender<Click>)
             }
         }
     });
+}
+
+/// How the drainable input reader hands control to the pane while a layer
+/// move lands. `Requested` asks the reader to discard tty motion; `Paused`
+/// means the tty was drained and the reader is waiting for the pane to empty
+/// its input channel and call [`InputDrainer::resume`].
+enum DrainPhase {
+    Idle,
+    Requested,
+    Paused(usize),
+}
+
+struct InputDrainShared {
+    phase: Mutex<DrainPhase>,
+    cv: Condvar,
+    wake: UnixStream,
+}
+
+/// Handle that lets the pane drain bytes currently readable on the tty
+/// without racing its input reader thread. Used when a layer move lands:
+/// motion events buffered in the old coordinate frame must be discarded.
+pub struct InputDrainer {
+    shared: Arc<InputDrainShared>,
+}
+
+impl InputDrainer {
+    /// Ask the reader to discard motion events currently readable on the tty,
+    /// and keep it paused until [`Self::resume`]. Returns the number of tty
+    /// motion events discarded.
+    pub fn drain_and_pause(&self) -> usize {
+        let mut phase = self
+            .shared
+            .phase
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        *phase = DrainPhase::Requested;
+        let _ = (&self.shared.wake).write(&[1u8]);
+        let deadline = Instant::now() + Duration::from_millis(200);
+        loop {
+            match *phase {
+                DrainPhase::Paused(count) => return count,
+                _ => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        *phase = DrainPhase::Idle;
+                        self.shared.cv.notify_all();
+                        return 0;
+                    }
+                    let (guard, timeout) = self
+                        .shared
+                        .cv
+                        .wait_timeout(phase, remaining)
+                        .unwrap_or_else(|error| error.into_inner());
+                    phase = guard;
+                    if timeout.timed_out() {
+                        *phase = DrainPhase::Idle;
+                        self.shared.cv.notify_all();
+                        return 0;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Let the reader resume after the pane drained its input channel.
+    pub fn resume(&self) {
+        let mut phase = self
+            .shared
+            .phase
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        *phase = DrainPhase::Idle;
+        self.shared.cv.notify_all();
+    }
+}
+
+/// Non-blocking (poll-zero) drain of bytes currently readable on stdin,
+/// dropping motion events and forwarding everything else (notably a release)
+/// to `sink`. Runs on the reader thread, which is the only stdin reader.
+fn drain_tty_motion(parser: &mut SgrReader, sink: &std::sync::mpsc::Sender<PanelInput>) -> usize {
+    let mut count = 0usize;
+    let mut buf = [0u8; 256];
+    loop {
+        let mut pfd = libc::pollfd {
+            fd: libc::STDIN_FILENO,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `poll` reads the single descriptor in `pfd` and writes its
+        // `revents`; `pfd` is a valid local and the timeout is zero.
+        let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if ready <= 0 || pfd.revents & libc::POLLIN == 0 {
+            break;
+        }
+        // SAFETY: `read` writes at most `buf.len()` bytes into `buf`, a valid
+        // mutable buffer, and reads from our own stdin descriptor. Poll said
+        // readable and the tty is in VMIN=1 mode, so this does not block.
+        let n = unsafe { libc::read(libc::STDIN_FILENO, buf.as_mut_ptr().cast(), buf.len()) };
+        if n < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if n == 0 {
+            break;
+        }
+        for input in parser.feed_inputs(&buf[..n as usize]) {
+            match input {
+                PanelInput::Drag(_) | PanelInput::Hover(_) => count += 1,
+                other => {
+                    if sink.send(other).is_err() {
+                        return count;
+                    }
+                }
+            }
+        }
+    }
+    count
+}
+
+/// Like [`spawn_input_reader`], but returns a handle that can ask the reader
+/// to drain motion events currently readable on the tty when a layer move
+/// lands. The reader pauses after draining until [`InputDrainer::resume`],
+/// so the pane can empty its input channel without racing new reads.
+pub fn spawn_input_reader_with_drain(
+    stop: Arc<AtomicBool>,
+    sink: std::sync::mpsc::Sender<PanelInput>,
+) -> InputDrainer {
+    let (wake_rx, wake_tx) = UnixStream::pair().expect("input wake socket");
+    let shared = Arc::new(InputDrainShared {
+        phase: Mutex::new(DrainPhase::Idle),
+        cv: Condvar::new(),
+        wake: wake_tx,
+    });
+    let reader_shared = Arc::clone(&shared);
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 256];
+        let mut wake_buf = [0u8; 64];
+        let mut parser = SgrReader::new();
+        while !stop.load(Ordering::Relaxed) {
+            let requested = {
+                let phase = reader_shared
+                    .phase
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                matches!(*phase, DrainPhase::Requested)
+            };
+            if requested {
+                let count = drain_tty_motion(&mut parser, &sink);
+                let mut phase = reader_shared
+                    .phase
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                if matches!(*phase, DrainPhase::Requested) {
+                    *phase = DrainPhase::Paused(count);
+                    reader_shared.cv.notify_all();
+                    while matches!(*phase, DrainPhase::Paused(_)) {
+                        phase = reader_shared
+                            .cv
+                            .wait(phase)
+                            .unwrap_or_else(|error| error.into_inner());
+                    }
+                }
+                continue;
+            }
+            // A lone ESC could be the Escape key or the first byte of a split
+            // arrow/report sequence; give the rest 40 ms to arrive.
+            let timeout = if parser.has_lone_escape() { 40 } else { -1 };
+            let mut fds = [
+                libc::pollfd {
+                    fd: libc::STDIN_FILENO,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: wake_rx.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            // SAFETY: `poll` reads the two descriptors in `fds` and writes
+            // their `revents`; `fds` is a valid local array.
+            let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
+            if ready < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if ready == 0 {
+                if let Some(escape) = parser.take_lone_escape()
+                    && sink.send(escape).is_err()
+                {
+                    return;
+                }
+                continue;
+            }
+            if fds[1].revents & libc::POLLIN != 0 {
+                let _ = (&wake_rx).read(&mut wake_buf);
+                continue;
+            }
+            if fds[0].revents & (libc::POLLIN | libc::POLLHUP) != 0 {
+                // SAFETY: `read` writes at most `buf.len()` bytes into `buf`,
+                // a valid mutable buffer, and reads from our own stdin.
+                let n =
+                    unsafe { libc::read(libc::STDIN_FILENO, buf.as_mut_ptr().cast(), buf.len()) };
+                if n < 0 {
+                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+                if n == 0 {
+                    break;
+                }
+                for input in parser.feed_inputs(&buf[..n as usize]) {
+                    if sink.send(input).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    InputDrainer { shared }
 }
 
 /// Spawn a thread that reads stdin and sends clicks and wheel notches
