@@ -13,9 +13,6 @@ fn path(raw: &str) -> RepoPath {
 
 fn init_with_commit(dir: &std::path::Path) {
     init_empty_repo(dir);
-    git_ok(dir, &["config", "user.name", "Test Author"]);
-    git_ok(dir, &["config", "user.email", "test@example.com"]);
-    git_ok(dir, &["config", "commit.gpgsign", "false"]);
     commit_file(dir, "a.txt", "a\n", "init", 1_704_067_200);
 }
 
@@ -140,9 +137,6 @@ fn unstage_after_pane_commit_probes_head_at_write_time() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("repo");
     init_empty_repo(&root);
-    git_ok(&root, &["config", "user.name", "Test Author"]);
-    git_ok(&root, &["config", "user.email", "test@example.com"]);
-    git_ok(&root, &["config", "commit.gpgsign", "false"]);
     // Context captured while the repository still has an unborn HEAD.
     let ctx = discover(&root).unwrap();
     std::fs::write(root.join("a"), "one\n").unwrap();
@@ -274,9 +268,6 @@ fn discard_literal_glob_filename_leaves_siblings_untouched() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("repo");
     init_empty_repo(&root);
-    git_ok(&root, &["config", "user.name", "Test Author"]);
-    git_ok(&root, &["config", "user.email", "test@example.com"]);
-    git_ok(&root, &["config", "commit.gpgsign", "false"]);
     std::fs::create_dir_all(root.join("pages")).unwrap();
     for name in ["[id].tsx", "i.tsx", "d.tsx"] {
         std::fs::write(root.join("pages").join(name), format!("original {name}\n")).unwrap();
@@ -337,9 +328,6 @@ fn discard_literal_star_filename_leaves_matching_sibling_untouched() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("repo");
     init_empty_repo(&root);
-    git_ok(&root, &["config", "user.name", "Test Author"]);
-    git_ok(&root, &["config", "user.email", "test@example.com"]);
-    git_ok(&root, &["config", "commit.gpgsign", "false"]);
     for name in ["*.rs", "foo.rs"] {
         std::fs::write(root.join(name), format!("original {name}\n")).unwrap();
     }
@@ -370,9 +358,6 @@ fn discard_literal_magic_prefix_filename_leaves_other_files_untouched() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("repo");
     init_empty_repo(&root);
-    git_ok(&root, &["config", "user.name", "Test Author"]);
-    git_ok(&root, &["config", "user.email", "test@example.com"]);
-    git_ok(&root, &["config", "commit.gpgsign", "false"]);
     for name in [":(top)", "other.txt"] {
         std::fs::write(root.join(name), format!("original {name}\n")).unwrap();
     }

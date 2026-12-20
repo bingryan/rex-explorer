@@ -86,6 +86,9 @@ pub fn git_ok(dir: &Path, args: &[&str]) -> String {
 pub fn init_empty_repo(dir: &Path) {
     std::fs::create_dir_all(dir).unwrap();
     git_ok(dir, &["init", "-q", "-b", "main"]);
+    git_ok(dir, &["config", "user.name", "Test"]);
+    git_ok(dir, &["config", "user.email", "test@example.com"]);
+    git_ok(dir, &["config", "commit.gpgsign", "false"]);
 }
 
 /// Commit with fixed author/committer identity and timestamp.

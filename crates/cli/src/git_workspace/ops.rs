@@ -1019,6 +1019,9 @@ mod tests {
         let root = tmp.path().join("repo");
         std::fs::create_dir_all(&root).unwrap();
         git_ok(&root, &["init", "-q", "-b", "main"]);
+        git_ok(&root, &["config", "user.name", "Test"]);
+        git_ok(&root, &["config", "user.email", "test@example.com"]);
+        git_ok(&root, &["config", "commit.gpgsign", "false"]);
         std::fs::write(root.join("a.txt"), "a\n").unwrap();
         git_ok(&root, &["add", "a.txt"]);
         git_ok(&root, &["commit", "-q", "-m", "init"]);
@@ -1387,7 +1390,7 @@ esac
         let bin_yes = fake_rex(
             tmp.path(),
             &format!(
-                "CONFIRM_YES=1\n{}",
+                "#!/bin/sh\nCONFIRM_YES=1\n{}",
                 script.trim_start_matches("#!/bin/sh\n")
             ),
         );
