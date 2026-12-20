@@ -587,7 +587,8 @@ pub fn render_panel_frame(
 /// Render the panel with an optional pane height, project expansion state
 /// and workspace scroll offset. Tab1 keeps the toolbar fixed at the top, the
 /// selected-project context at the bottom, and scrolls only the middle
-/// SESSIONS/PROJECTS content; Tab2 keeps its own full-area file view.
+/// SESSIONS/PROJECTS content; Tab3 scrolls its repository sections the same
+/// way; Tab2 keeps its own full-area file view.
 pub fn render_panel_frame_with(
     model: &PanelModel,
     color: bool,
@@ -678,29 +679,39 @@ pub(crate) fn render_panel_frame_with_logos_and_status(
             max_scroll: 0,
         };
     }
-    if model.view == PanelView::Git {
-        render_git(model, color, rule_width, collapsed, &mut lines, &mut hits);
-        return PanelFrame {
-            text: lines.join("\n"),
-            hits,
-            max_scroll: 0,
-        };
-    }
-
-    let (content, content_hits) = workspace_content(
-        model,
-        color,
-        rule_width,
-        collapsed,
-        project_open,
-        kitty_logos,
-        history,
-    );
-    let footer = match status {
-        Some(message) if !message.trim().is_empty() => {
-            paint(color, "31", &cut_to(&format!(" ! {message}"), rule_width))
-        }
-        _ => shortcut_hint_line(color, rule_width),
+    let (content, content_hits) = if model.view == PanelView::Git {
+        let mut content = Vec::new();
+        let mut content_hits = Vec::new();
+        render_git(
+            model,
+            color,
+            rule_width,
+            collapsed,
+            &mut content,
+            &mut content_hits,
+        );
+        (content, content_hits)
+    } else {
+        workspace_content(
+            model,
+            color,
+            rule_width,
+            collapsed,
+            project_open,
+            kitty_logos,
+            history,
+        )
+    };
+    // Tab3 scrolls its own sections without the Tab1 shortcut footer.
+    let footer = if model.view == PanelView::Git {
+        None
+    } else {
+        Some(match status {
+            Some(message) if !message.trim().is_empty() => {
+                paint(color, "31", &cut_to(&format!(" ! {message}"), rule_width))
+            }
+            _ => shortcut_hint_line(color, rule_width),
+        })
     };
     let top_len = lines.len();
 
@@ -712,7 +723,9 @@ pub(crate) fn render_panel_frame_with_logos_and_status(
             hit.row += top_len;
             hit
         }));
-        lines.push(footer);
+        if let Some(footer) = footer {
+            lines.push(footer);
+        }
         return PanelFrame {
             text: lines.join("\n"),
             hits,
@@ -720,7 +733,7 @@ pub(crate) fn render_panel_frame_with_logos_and_status(
         };
     };
 
-    let footer_len = usize::from(pane_height > top_len);
+    let footer_len = usize::from(footer.is_some() && pane_height > top_len);
     let available = pane_height.saturating_sub(top_len + footer_len);
     let max_scroll = content.len().saturating_sub(available);
     let effective = scroll.min(max_scroll);
@@ -741,7 +754,9 @@ pub(crate) fn render_panel_frame_with_logos_and_status(
             hits.push(hit);
         }
     }
-    if footer_len > 0 {
+    if footer_len > 0
+        && let Some(footer) = footer
+    {
         let bottom_start = pane_height.saturating_sub(footer_len);
         while lines.len() < bottom_start {
             lines.push(String::new());

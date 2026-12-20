@@ -539,13 +539,13 @@ pub(crate) fn run_panel_with_client(
                                     }
                                 }
                                 crate::mouse::Key::PageUp => {
-                                    if view == PanelView::Terminal {
+                                    if matches!(view, PanelView::Terminal | PanelView::Git) {
                                         workspace_scroll = workspace_scroll.saturating_sub(10);
                                         needs_redraw = true;
                                     }
                                 }
                                 crate::mouse::Key::PageDown => {
-                                    if view == PanelView::Terminal {
+                                    if matches!(view, PanelView::Terminal | PanelView::Git) {
                                         workspace_scroll = workspace_scroll.saturating_add(10);
                                         needs_redraw = true;
                                     }
@@ -748,7 +748,7 @@ pub(crate) fn run_panel_with_client(
                 for input in actions {
                     let crate::mouse::PanelInput::Click(click) = input else {
                         if let crate::mouse::PanelInput::Scroll(scroll) = input
-                            && view == PanelView::Terminal
+                            && matches!(view, PanelView::Terminal | PanelView::Git)
                         {
                             match scroll {
                                 crate::mouse::Scroll::Up => {

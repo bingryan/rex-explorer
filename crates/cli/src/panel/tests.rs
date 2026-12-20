@@ -2875,6 +2875,111 @@ fn tab3_commits_branches_tags_and_stashes_sections_render_fold_and_click() {
 }
 
 #[test]
+fn tab3_git_view_clips_to_pane_height_and_scrolls_with_hits() {
+    let now = chrono::Utc::now().timestamp();
+    let mut header = panel_git_repo("repo", "main", Some((2, 1)), false);
+    if let GitHeader::Repository(info) = &mut header {
+        info.commits = (0..25)
+            .map(|index| GitCommitRow {
+                oid: format!("{index:040x}"),
+                subject: format!("subject {index}"),
+                author_time: now - 7200,
+                graph: "●         ".to_string(),
+            })
+            .collect();
+    }
+    let model = panel_git_model(header);
+    let collapsed = HashSet::new();
+    let full = render_panel_frame_with(&model, false, 60, None, &collapsed, &Default::default(), 0);
+    let full_lines: Vec<&str> = full.text.lines().collect();
+    assert!(full_lines.len() > 20, "fixture is taller than a short pane");
+
+    for height in [8usize, 10, 14] {
+        let top = render_panel_frame_with(
+            &model,
+            false,
+            60,
+            Some(height),
+            &collapsed,
+            &Default::default(),
+            0,
+        );
+        let top_lines: Vec<&str> = top.text.lines().collect();
+        assert!(
+            top_lines.len() <= height,
+            "frame must not exceed pane height {height}: {} lines",
+            top_lines.len()
+        );
+        assert!(
+            top_lines[0].starts_with(full_lines[0].trim_end()),
+            "toolbar stays at line 0"
+        );
+        assert!(
+            top.max_scroll > 0,
+            "content taller than {height} rows must be scrollable"
+        );
+        assert!(
+            matches!(hit_at(&top, 0, 1), Some(&PanelTarget::Toolbar { .. })),
+            "toolbar hit stays on line 0"
+        );
+        assert_eq!(top_lines[2], full_lines[2], "top starts at first row");
+    }
+
+    let height = 10;
+    let top = render_panel_frame_with(
+        &model,
+        false,
+        60,
+        Some(height),
+        &collapsed,
+        &Default::default(),
+        0,
+    );
+    let scrolled = render_panel_frame_with(
+        &model,
+        false,
+        60,
+        Some(height),
+        &collapsed,
+        &Default::default(),
+        3,
+    );
+    let full_target = PanelTarget::OpenGitCommit {
+        repo: std::path::PathBuf::from("/work/repo"),
+        oid: format!("{:040x}", 1),
+    };
+    let top_hit = top
+        .hits
+        .iter()
+        .find(|hit| hit.target == full_target)
+        .expect("visible commit hit");
+    let moved = scrolled
+        .hits
+        .iter()
+        .find(|hit| hit.target == full_target)
+        .expect("same commit still visible after scrolling 3 rows");
+    assert_eq!(moved.row + 3, top_hit.row, "hit row follows scroll");
+    assert_eq!(
+        hit_at(&scrolled, moved.row, 0),
+        Some(&full_target),
+        "hit maps to its scrolled row"
+    );
+    let scrolled_lines: Vec<&str> = scrolled.text.lines().collect();
+    assert_eq!(
+        scrolled_lines[moved.row], full_lines[top_hit.row],
+        "rendered row and hit agree after scrolling"
+    );
+    assert!(
+        scrolled_lines[0].contains('\u{e702}'),
+        "toolbar row stays on line 0 after scrolling"
+    );
+    assert!(
+        scrolled.hits.iter().all(|hit| hit.row < height),
+        "no hit outside the pane"
+    );
+}
+
+#[test]
 fn tab3_header_omits_upstream_arrows_and_marker_when_absent() {
     let model = panel_git_model(panel_git_repo("clean", "main", None, false));
     let frame = render_panel_frame(&model, false, 60, &HashSet::new());
