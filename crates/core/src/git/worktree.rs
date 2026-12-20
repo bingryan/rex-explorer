@@ -3,10 +3,20 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
+use std::ffi::OsString;
+
 use super::error::GitError;
-use super::exec::GitCommand;
+use super::exec::{GitCommand, TIMEOUT_PROBE};
 use super::repo::{Oid, RepositoryContext};
 use super::status::parse_status;
+
+/// How `add_worktree` chooses the new worktree's checkout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NewWorktree {
+    NewBranch(String),
+    ExistingBranch(String),
+    Detached(Oid),
+}
 
 /// One worktree record from `git worktree list --porcelain -z`.
 #[derive(Debug, Clone, PartialEq, Eq)]

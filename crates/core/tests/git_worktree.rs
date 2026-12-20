@@ -2,7 +2,10 @@ mod git_fixtures;
 
 use git_fixtures::*;
 use rex_explorer_core::git::repo::discover;
-use rex_explorer_core::git::worktree::{list_worktrees, parse_worktree_list, worktree_summary};
+use rex_explorer_core::git::worktree::{
+    NewWorktree, add_worktree, list_worktrees, parse_worktree_list, prune_worktrees,
+    remove_worktree, worktree_summary,
+};
 
 fn require_git() -> bool {
     if git_available() {

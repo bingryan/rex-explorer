@@ -33,7 +33,10 @@ pub use repo::{
     Head, Oid, RepoPath, RepoStamp, RepositoryContext, Upstream, decorations, discover,
 };
 pub use status::{ChangeKind, FileChange, GitStatus};
-pub use worktree::{Worktree, WorktreeSummary, list_worktrees, worktree_summary};
+pub use worktree::{
+    NewWorktree, Worktree, WorktreeSummary, add_worktree, list_worktrees, prune_worktrees,
+    remove_worktree, worktree_summary,
+};
 pub use write::{commit, discard, stage, unstage};
 
 /// Current branch for `root`, when it can be resolved without spawning a
