@@ -185,6 +185,52 @@ fn executor_returns_within_timeout_when_descendant_holds_stdout() {
 }
 
 #[test]
+fn executor_capped_output_without_kill_keeps_draining() {
+    let _lock = env_lock();
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = tmp.path().join("fake-git");
+    // 1 MiB of output: closing the pipe at the cap would SIGPIPE dd (141).
+    write_script(
+        &fake,
+        "#!/bin/sh\ndd if=/dev/zero bs=1024 count=1024 2>/dev/null\nexit 0\n",
+    );
+    let _env = EnvGuard::set(GIT_BIN_ENV, fake.to_str().unwrap());
+    let out = GitCommand::read(tmp.path(), ["cat-file", "blob", "x"])
+        .max_stdout(4096)
+        .timeout(Duration::from_secs(5))
+        .run()
+        .expect("capped read must succeed, not SIGPIPE the writer");
+    assert!(out.truncated);
+    assert_eq!(out.stdout.len(), 4096);
+}
+
+#[test]
+fn executor_stdin_writer_is_bounded_by_the_deadline() {
+    let _lock = env_lock();
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = tmp.path().join("fake-git");
+    // The child exits 0 while a descendant holds stdin and stdout open. A
+    // 1 MiB write blocks in the pipe; the join must respect the deadline.
+    write_script(&fake, "#!/bin/sh\nsleep 30 &\nexit 0\n");
+    let _env = EnvGuard::set(GIT_BIN_ENV, fake.to_str().unwrap());
+    let started = std::time::Instant::now();
+    let err = GitCommand::read(tmp.path(), ["status"])
+        .stdin(vec![b'x'; 1024 * 1024])
+        .timeout(Duration::from_millis(400))
+        .run()
+        .expect_err("held pipes must expire at the deadline");
+    assert!(
+        matches!(err, GitError::Timeout { .. }),
+        "expected Timeout, got {err:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "stdin join must be bounded: {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
 fn executor_kill_on_cap_returns_truncated_output() {
     let _lock = env_lock();
     let tmp = tempfile::tempdir().unwrap();

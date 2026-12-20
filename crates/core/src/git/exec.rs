@@ -217,7 +217,7 @@ impl<'a> GitCommand<'a> {
             }
         };
         if let Some(tx) = stdin_tx {
-            let _ = tx.join();
+            join_until(tx, deadline);
         }
         // Readers must finish before the same deadline: a descendant that
         // escaped the process group can keep the pipes open forever.
@@ -278,8 +278,12 @@ fn spawn_reader<R: Read + Send + 'static>(
                         truncated = true;
                         if kill_on_cap {
                             capped.store(true, Ordering::SeqCst);
+                            break;
                         }
-                        break;
+                        // Keep draining and discarding: closing the pipe
+                        // early would SIGPIPE the writer and turn a
+                        // truncated success into Failed{code:141}.
+                        continue;
                     }
                     out.extend_from_slice(&buf[..n]);
                 }
@@ -290,6 +294,18 @@ fn spawn_reader<R: Read + Send + 'static>(
         let _ = tx.send((out, truncated));
     });
     Reader { rx, handle }
+}
+
+/// Wait for a helper thread until `deadline`; on expiry detach it rather
+/// than blocking on a pipe a descendant may hold open.
+fn join_until(handle: std::thread::JoinHandle<()>, deadline: Instant) {
+    while !handle.is_finished() {
+        if Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let _ = handle.join();
 }
 
 /// Receive one reader result before `deadline`. On expiry the reader thread is
