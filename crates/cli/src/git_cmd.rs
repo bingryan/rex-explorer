@@ -258,9 +258,8 @@ pub fn run(cmd: GitCommands, format: Format) -> Result<()> {
             let worktrees = list_worktrees(&ctx).map_err(|e| git_error("worktrees", e))?;
             let rows: Vec<Value> = worktrees
                 .iter()
-                .map(|worktree| -> Result<Value, GitError> {
-                    let summary = worktree_summary(&worktree.path)?;
-                    Ok(json!({
+                .map(|worktree| match worktree_summary(&worktree.path) {
+                    Ok(summary) => json!({
                         "path": worktree.path.display().to_string(),
                         "head": worktree.head.as_ref().map(|oid| oid.as_str()),
                         "branch": worktree.branch,
@@ -274,10 +273,26 @@ pub fn run(cmd: GitCommands, format: Format) -> Result<()> {
                         "ahead": summary.ahead,
                         "behind": summary.behind,
                         "missing": summary.missing,
-                    }))
+                        "summary_error": false,
+                    }),
+                    Err(_) => json!({
+                        "path": worktree.path.display().to_string(),
+                        "head": worktree.head.as_ref().map(|oid| oid.as_str()),
+                        "branch": worktree.branch,
+                        "detached": worktree.detached,
+                        "bare": worktree.bare,
+                        "locked": worktree.locked,
+                        "prunable": worktree.prunable,
+                        "is_main": worktree.is_main,
+                        "is_current": worktree.is_current,
+                        "dirty_count": null,
+                        "ahead": null,
+                        "behind": null,
+                        "missing": false,
+                        "summary_error": true,
+                    }),
                 })
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|error| git_error("worktrees", error))?;
+                .collect();
             match format {
                 Format::Json => {
                     let value = json!({

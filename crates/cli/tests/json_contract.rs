@@ -1369,7 +1369,8 @@ fn git_worktrees_json_shape() {
                 "locked",
                 "missing",
                 "path",
-                "prunable"
+                "prunable",
+                "summary_error"
             ]
         );
         assert!(worktree["path"].is_string(), "{worktree}");
@@ -1385,6 +1386,7 @@ fn git_worktrees_json_shape() {
         assert!(worktree["ahead"].is_u64() || worktree["ahead"].is_null());
         assert!(worktree["behind"].is_u64() || worktree["behind"].is_null());
         assert!(worktree["missing"].is_boolean());
+        assert_eq!(worktree["summary_error"], false, "{worktree}");
     }
     let main = worktrees
         .iter()
@@ -1401,6 +1403,61 @@ fn git_worktrees_json_shape() {
     assert_eq!(feature["dirty_count"], 0);
     assert_eq!(feature["detached"], false);
     assert_eq!(feature["missing"], false);
+}
+
+#[test]
+fn git_worktrees_json_keeps_row_when_one_summary_fails() {
+    if !git_available() {
+        eprintln!("skipping: git binary not available");
+        return;
+    }
+    let (tmp, repo, _oid) = git_fixture();
+    let linked = tmp.path().join("linked");
+    git_ok(
+        tmp.path(),
+        &[
+            "-C",
+            repo.to_str().unwrap(),
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feature",
+            linked.to_str().unwrap(),
+        ],
+    );
+    // Break the linked worktree's git link so its status summary fails.
+    std::fs::remove_file(linked.join(".git")).unwrap();
+
+    let home = tempfile::tempdir().unwrap();
+    let v = run_json(
+        home.path(),
+        &[
+            "git",
+            "worktrees",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--format",
+            "json",
+        ],
+    );
+    let worktrees = v["worktrees"].as_array().unwrap();
+    assert_eq!(worktrees.len(), 2, "{v}");
+    let main = worktrees
+        .iter()
+        .find(|worktree| worktree["is_main"] == true)
+        .expect("main worktree");
+    assert_eq!(main["summary_error"], false, "{main}");
+    assert!(main["dirty_count"].is_u64(), "{main}");
+    let broken = worktrees
+        .iter()
+        .find(|worktree| worktree["branch"] == "feature")
+        .expect("linked worktree row kept");
+    assert_eq!(broken["summary_error"], true, "{broken}");
+    assert!(broken["dirty_count"].is_null(), "{broken}");
+    assert!(broken["ahead"].is_null(), "{broken}");
+    assert!(broken["behind"].is_null(), "{broken}");
+    assert_eq!(broken["missing"], false, "{broken}");
 }
 
 #[test]

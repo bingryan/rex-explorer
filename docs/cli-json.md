@@ -809,10 +809,11 @@ Worktree record:
 | `prunable`    | string \| null | prune reason when the admin entry is stale |
 | `is_main`     | boolean        | first record (the main worktree) |
 | `is_current`  | boolean        | path matches the repository context root |
-| `dirty_count` | number         | staged + unstaged + untracked + conflicted entries |
-| `ahead`       | number \| null | commits ahead of upstream, `null` without upstream |
-| `behind`      | number \| null | commits behind upstream, `null` without upstream |
+| `dirty_count` | number \| null | staged + unstaged + untracked + conflicted entries; `null` when `summary_error` is `true` |
+| `ahead`       | number \| null | commits ahead of upstream, `null` without upstream or when `summary_error` is `true` |
+| `behind`      | number \| null | commits behind upstream, `null` without upstream or when `summary_error` is `true` |
 | `missing`     | boolean        | worktree directory no longer exists on disk |
+| `summary_error` | boolean      | `true` when the per-worktree status summary failed; the row is still listed with `null` counts |
 
 ```json
 {
@@ -831,7 +832,8 @@ Worktree record:
       "dirty_count": 0,
       "ahead": null,
       "behind": null,
-      "missing": false
+      "missing": false,
+      "summary_error": false
     }
   ]
 }
