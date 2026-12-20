@@ -15,14 +15,17 @@ use rex_explorer_core::git::commit::{CommitDetail, CommitPage, LogQuery, log_pag
 use rex_explorer_core::git::diff::DiffPair;
 use rex_explorer_core::git::exec::{GitCommand, TIMEOUT_PROBE};
 use rex_explorer_core::git::refs::{GitRef, refs};
-use rex_explorer_core::git::repo::{Oid, RepoPath, RepositoryContext, is_shallow};
+use rex_explorer_core::git::repo::{Oid, RepoPath, RepositoryContext, discover, is_shallow};
 use rex_explorer_core::git::status::{GitStatus, status};
+use rex_explorer_core::git::worktree::{
+    NewWorktree, add_worktree, list_worktrees, prune_worktrees, remove_worktree, worktree_summary,
+};
 use rex_explorer_core::git::write;
 
 use serde_json::{Value, json};
 
 use super::socket;
-use super::state::{GitWorkspaceState, GraphSearch};
+use super::state::{GitWorkspaceState, GraphSearch, ViewState, WorktreeRow};
 use crate::lock;
 
 /// User-visible error when another workspace window holds the repository lock.
@@ -45,11 +48,52 @@ fn short_hash(raw: &str) -> u64 {
     hash
 }
 
+/// Resolve the common git directory for a work tree root: `.git` may be a
+/// directory or a `gitdir:` file pointing into `<common>/worktrees/<name>`,
+/// and the common directory is named by its `commondir` file.
+fn common_git_dir(repo_root: &Path) -> PathBuf {
+    let entry = repo_root.join(".git");
+    let git_dir = if entry.is_dir() {
+        entry
+    } else if entry.is_file() {
+        match std::fs::read_to_string(&entry) {
+            Ok(raw) => match raw.strip_prefix("gitdir:") {
+                Some(path) => {
+                    let trimmed = path.trim();
+                    let path = Path::new(trimmed);
+                    if path.is_absolute() {
+                        path.to_path_buf()
+                    } else {
+                        repo_root.join(path)
+                    }
+                }
+                None => entry,
+            },
+            Err(_) => entry,
+        }
+    } else {
+        return std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+    };
+    let common = match std::fs::read_to_string(git_dir.join("commondir")) {
+        Ok(raw) if !raw.trim().is_empty() => {
+            let path = Path::new(raw.trim());
+            if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                git_dir.join(path)
+            }
+        }
+        _ => git_dir,
+    };
+    std::fs::canonicalize(&common).unwrap_or(common)
+}
+
 /// Per-repository pid lock path (design §6.3):
-/// `<runtime dir>/rex-explorer-git-<hash(repo_root)>.lock`.
+/// `<runtime dir>/rex-explorer-git-<hash(common git dir)>.lock`. Keying by
+/// the common git dir makes worktrees of one repository serialize.
 pub fn repo_lock_path(repo_root: &Path) -> PathBuf {
-    let canonical = std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
-    let hash = short_hash(&canonical.to_string_lossy());
+    let common = common_git_dir(repo_root);
+    let hash = short_hash(&common.to_string_lossy());
     socket::runtime_dir().join(format!("rex-explorer-git-{hash:016x}.lock"))
 }
 
@@ -72,6 +116,18 @@ pub enum WriteJob {
         repo: RepositoryContext,
         message: String,
     },
+    AddWorktree {
+        repo: RepositoryContext,
+        path: PathBuf,
+        mode: NewWorktree,
+    },
+    RemoveWorktree {
+        repo: RepositoryContext,
+        path: PathBuf,
+    },
+    PruneWorktrees {
+        repo: RepositoryContext,
+    },
 }
 
 impl WriteJob {
@@ -80,7 +136,18 @@ impl WriteJob {
             WriteJob::Stage { repo, .. }
             | WriteJob::Unstage { repo, .. }
             | WriteJob::Discard { repo, .. }
-            | WriteJob::Commit { repo, .. } => &repo.root,
+            | WriteJob::Commit { repo, .. }
+            | WriteJob::AddWorktree { repo, .. }
+            | WriteJob::RemoveWorktree { repo, .. }
+            | WriteJob::PruneWorktrees { repo } => &repo.root,
+        }
+    }
+
+    /// Worktree the workspace should switch to after a successful write.
+    pub fn switch_target(&self) -> Option<PathBuf> {
+        match self {
+            WriteJob::AddWorktree { path, .. } => Some(path.clone()),
+            _ => None,
         }
     }
 
@@ -91,6 +158,14 @@ impl WriteJob {
             WriteJob::Unstage { paths, .. } => format!("unstaged {} file(s)", paths.len()),
             WriteJob::Discard { paths, .. } => format!("discarded {} file(s)", paths.len()),
             WriteJob::Commit { .. } => "committed".to_string(),
+            WriteJob::AddWorktree { path, .. } => format!(
+                "created worktree {} · Open in new tab (t)",
+                worktree_name(path)
+            ),
+            WriteJob::RemoveWorktree { path, .. } => {
+                format!("removed worktree {}", worktree_name(path))
+            }
+            WriteJob::PruneWorktrees { .. } => "pruned stale worktrees".to_string(),
         }
     }
 
@@ -108,9 +183,18 @@ impl WriteJob {
                 };
             }
             WriteJob::Commit { repo, message } => write::commit(&repo, &message),
+            WriteJob::AddWorktree { repo, path, mode } => add_worktree(&repo, &path, mode),
+            WriteJob::RemoveWorktree { repo, path } => remove_worktree(&repo, &path),
+            WriteJob::PruneWorktrees { repo } => prune_worktrees(&repo),
         };
         result.map(|()| label).map_err(|error| error.to_string())
     }
+}
+
+fn worktree_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
 }
 
 /// Result of one queued job.
@@ -118,6 +202,7 @@ impl WriteJob {
 pub struct WriteCompletion {
     pub label: String,
     pub result: Result<(), String>,
+    pub switch_to: Option<PathBuf>,
 }
 
 /// One background writer thread per pane.
@@ -133,14 +218,17 @@ impl GitWriter {
         std::thread::spawn(move || {
             while let Ok(job) = job_rx.recv() {
                 let fallback = job.label();
+                let switch_to = job.switch_target();
                 let result = run_locked(job);
                 let label = match &result {
                     Ok(label) => label.clone(),
                     Err(_) => fallback,
                 };
+                let ok = result.is_ok();
                 let completion = WriteCompletion {
                     label,
                     result: result.map(|_| ()),
+                    switch_to: if ok { switch_to } else { None },
                 };
                 if result_tx.send(completion).is_err() {
                     break;
@@ -257,6 +345,10 @@ pub enum ReadJob {
         repo: RepositoryContext,
         oid: Oid,
     },
+    Worktrees {
+        generation: u64,
+        repo: RepositoryContext,
+    },
 }
 
 /// Result of one background read.
@@ -287,6 +379,73 @@ pub enum ReadResult {
         oid: Oid,
         result: Result<(CommitDetail, Vec<GitRef>), String>,
     },
+    Worktrees {
+        generation: u64,
+        repo_root: PathBuf,
+        result: Result<Vec<WorktreeRow>, String>,
+    },
+}
+
+fn worktree_head_time(path: &Path, oid: Option<&str>) -> i64 {
+    let Some(oid) = oid else { return 0 };
+    if !path.is_dir() {
+        return 0;
+    }
+    GitCommand::read(path, ["log", "-1", "--format=%ct", oid])
+        .timeout(TIMEOUT_PROBE)
+        .run()
+        .ok()
+        .filter(|out| !out.truncated)
+        .and_then(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .parse::<i64>()
+                .ok()
+        })
+        .unwrap_or(0)
+}
+
+fn load_worktree_rows(repo: &RepositoryContext) -> Result<Vec<WorktreeRow>, String> {
+    let list = list_worktrees(repo).map_err(|error| error.to_string())?;
+    let mut rows = Vec::with_capacity(list.len());
+    for worktree in list {
+        let name = worktree
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| worktree.path.display().to_string());
+        let parent = worktree
+            .path
+            .parent()
+            .and_then(|parent| parent.file_name())
+            .map(|name| name.to_string_lossy().into_owned());
+        let head = worktree.head.as_ref().map(|oid| oid.as_str().to_string());
+        let summary = worktree_summary(&worktree.path);
+        let head_time = if summary.missing {
+            0
+        } else {
+            worktree_head_time(&worktree.path, head.as_deref())
+        };
+        rows.push(WorktreeRow {
+            path: worktree.path,
+            name,
+            parent,
+            head,
+            branch: worktree.branch,
+            detached: worktree.detached,
+            bare: worktree.bare,
+            locked: worktree.locked,
+            prunable: worktree.prunable,
+            is_main: worktree.is_main,
+            is_current: worktree.is_current,
+            dirty_count: summary.dirty_count,
+            ahead: summary.ahead,
+            behind: summary.behind,
+            missing: summary.missing,
+            head_time,
+        });
+    }
+    Ok(rows)
 }
 
 /// One background reader thread per pane; reads never run on the render
@@ -327,6 +486,15 @@ impl GitReader {
                             generation,
                             repo_root,
                             oid,
+                            result,
+                        }
+                    }
+                    ReadJob::Worktrees { generation, repo } => {
+                        let repo_root = repo.root.clone();
+                        let result = load_worktree_rows(&repo);
+                        ReadResult::Worktrees {
+                            generation,
+                            repo_root,
                             result,
                         }
                     }
@@ -500,9 +668,20 @@ pub fn begin_write(state: &mut GitWorkspaceState, now: Instant) -> Result<(), St
 /// the repository generation so the current view's queries refresh.
 pub fn finish_write(state: &mut GitWorkspaceState, completion: WriteCompletion, now: Instant) {
     state.op.running = false;
+    let ok = completion.result.is_ok();
     match completion.result {
         Ok(()) => state.op.set_notice(true, completion.label, now),
         Err(error) => state.op.set_notice(false, error, now),
+    }
+    if ok
+        && let Some(path) = completion.switch_to
+        && let Ok(ctx) = discover(&path)
+    {
+        state.switch_repo(ctx);
+        state.view = ViewState::Worktrees {
+            selected: Some(path),
+            scroll: 0,
+        };
     }
     state.bump_generation();
 }
@@ -559,6 +738,99 @@ pub fn find_commit_input_request() -> InputRequest {
         title: "Find commit".to_string(),
         placeholder: Some("Search subject, author, or SHA".to_string()),
         value: None,
+    }
+}
+
+/// Branch-name input for the New worktree flow.
+pub fn new_worktree_branch_request() -> InputRequest {
+    InputRequest {
+        title: "New worktree branch".to_string(),
+        placeholder: Some("feature/name".to_string()),
+        value: None,
+    }
+}
+
+/// Path input for the New worktree flow, prefilled with the default path.
+pub fn new_worktree_path_request(default_path: &str) -> InputRequest {
+    InputRequest {
+        title: "New worktree path".to_string(),
+        placeholder: Some(default_path.to_string()),
+        value: Some(default_path.to_string()),
+    }
+}
+
+/// Turn a branch name into a path-friendly slug (`feature/name` →
+/// `feature-name`).
+pub fn branch_slug(branch: &str) -> String {
+    let mut slug = String::new();
+    let mut last_dash = false;
+    for ch in branch.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            slug.push(ch);
+            last_dash = false;
+        } else if !last_dash && !slug.is_empty() {
+            slug.push('-');
+            last_dash = true;
+        }
+    }
+    let slug = slug.trim_matches('-').to_string();
+    if slug.is_empty() {
+        "worktree".to_string()
+    } else {
+        slug
+    }
+}
+
+/// Default worktree path: `<repo-parent>/<repo-name>-<branch-slug>`.
+pub fn default_worktree_path(repo_root: &Path, branch: &str) -> String {
+    let parent = repo_root.parent().unwrap_or(repo_root);
+    let name = repo_root
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "repo".to_string());
+    parent
+        .join(format!("{name}-{}", branch_slug(branch)))
+        .display()
+        .to_string()
+}
+
+pub fn new_worktree_confirmation(path: &str, branch: &str) -> ConfirmRequest {
+    ConfirmRequest {
+        title: format!("Create worktree {path} on new branch {branch}?"),
+        detail: None,
+        confirm: "Create worktree".to_string(),
+        danger: false,
+    }
+}
+
+pub fn remove_worktree_confirmation(
+    name: &str,
+    path: &Path,
+    branch: Option<&str>,
+) -> ConfirmRequest {
+    let branch = branch.unwrap_or("(detached)");
+    ConfirmRequest {
+        title: format!("Remove worktree {name}?"),
+        detail: Some(format!(
+            "Deletes the directory {}. Only clean worktrees can be removed. The branch {branch} is kept.",
+            path.display()
+        )),
+        confirm: "Remove worktree".to_string(),
+        danger: true,
+    }
+}
+
+pub fn prune_confirmation(count: usize) -> ConfirmRequest {
+    let entries = if count == 1 {
+        "1 stale worktree entry".to_string()
+    } else {
+        format!("{count} stale worktree entries")
+    };
+    ConfirmRequest {
+        title: "Prune worktrees?".to_string(),
+        detail: Some(format!("Removes {entries} whose directories are gone.")),
+        confirm: format!("Prune {entries}"),
+        danger: false,
     }
 }
 
@@ -730,6 +1002,63 @@ pub fn copy_to_clipboard(text: &str) -> bool {
     false
 }
 
+/// Open a worktree in a new Rex tab of the same session (`rex window new`).
+pub fn open_worktree_tab(path: &Path, name: &str, session: &str) -> Result<(), String> {
+    let program = resolve_rex_bin();
+    let path_text = path.display().to_string();
+    let out = Command::new(&program)
+        .args([
+            "window", "new", name, "-s", session, "--cwd", &path_text, "--json",
+        ])
+        .output()
+        .map_err(|error| format!("failed to run `{program}`: {error}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        return Err(format!(
+            "`rex window new` failed: {}",
+            if detail.is_empty() {
+                format!("exit status {}", out.status)
+            } else {
+                detail
+            }
+        ));
+    }
+    Ok(())
+}
+
+/// Serial worker for opening a worktree in a new tab so the render loop never
+/// blocks on the Rex CLI.
+pub struct TabWorker {
+    tx: mpsc::Sender<(PathBuf, String, String)>,
+    rx: mpsc::Receiver<Result<(), String>>,
+}
+
+impl TabWorker {
+    pub fn spawn() -> Self {
+        let (tx, job_rx) = mpsc::channel::<(PathBuf, String, String)>();
+        let (result_tx, rx) = mpsc::channel::<Result<(), String>>();
+        std::thread::spawn(move || {
+            while let Ok((path, name, session)) = job_rx.recv() {
+                let result = open_worktree_tab(&path, &name, &session);
+                if result_tx.send(result).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { tx, rx }
+    }
+
+    pub fn submit(&self, path: PathBuf, name: String, session: String) -> bool {
+        self.tx.send((path, name, session)).is_ok()
+    }
+
+    pub fn try_recv(&self) -> Option<Result<(), String>> {
+        self.rx.try_recv().ok()
+    }
+}
+
 /// Footer notice produced by a finished clipboard copy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClipboardNotice {
@@ -840,6 +1169,19 @@ pub enum DialogJob {
         repo: RepositoryContext,
     },
     FindCommit,
+    NewWorktree {
+        repo: RepositoryContext,
+    },
+    RemoveWorktree {
+        repo: RepositoryContext,
+        path: PathBuf,
+        name: String,
+        branch: Option<String>,
+    },
+    PruneWorktrees {
+        repo: RepositoryContext,
+        prunable: usize,
+    },
 }
 
 /// What the pane should do after a dialog flow finishes.
@@ -855,6 +1197,18 @@ pub enum DialogOutcome {
     },
     FindCommit {
         query: String,
+    },
+    AddWorktree {
+        repo: RepositoryContext,
+        path: PathBuf,
+        mode: NewWorktree,
+    },
+    RemoveWorktree {
+        repo: RepositoryContext,
+        path: PathBuf,
+    },
+    PruneWorktrees {
+        repo: RepositoryContext,
     },
     Cancelled,
     Failed(String),
@@ -875,6 +1229,57 @@ pub fn run_dialog_job_with_bin(bin: &str, session: &str, job: DialogJob) -> Dial
             match run_input_with_bin(bin, session, &find_commit_input_request()) {
                 Some(query) => DialogOutcome::FindCommit { query },
                 None => DialogOutcome::Cancelled,
+            }
+        }
+        DialogJob::NewWorktree { repo } => {
+            let Some(branch) = run_input_with_bin(bin, session, &new_worktree_branch_request())
+            else {
+                return DialogOutcome::Cancelled;
+            };
+            let branch = branch.trim().to_string();
+            if branch.is_empty() {
+                return DialogOutcome::Cancelled;
+            }
+            let default_path = default_worktree_path(&repo.root, &branch);
+            let Some(path_text) =
+                run_input_with_bin(bin, session, &new_worktree_path_request(&default_path))
+            else {
+                return DialogOutcome::Cancelled;
+            };
+            let path_text = path_text.trim().to_string();
+            if path_text.is_empty() {
+                return DialogOutcome::Cancelled;
+            }
+            let request = new_worktree_confirmation(&path_text, &branch);
+            if run_confirm_with_bin(bin, session, &request) {
+                DialogOutcome::AddWorktree {
+                    repo,
+                    path: PathBuf::from(path_text),
+                    mode: NewWorktree::NewBranch(branch),
+                }
+            } else {
+                DialogOutcome::Cancelled
+            }
+        }
+        DialogJob::RemoveWorktree {
+            repo,
+            path,
+            name,
+            branch,
+        } => {
+            let request = remove_worktree_confirmation(&name, &path, branch.as_deref());
+            if run_confirm_with_bin(bin, session, &request) {
+                DialogOutcome::RemoveWorktree { repo, path }
+            } else {
+                DialogOutcome::Cancelled
+            }
+        }
+        DialogJob::PruneWorktrees { repo, prunable } => {
+            let request = prune_confirmation(prunable);
+            if run_confirm_with_bin(bin, session, &request) {
+                DialogOutcome::PruneWorktrees { repo }
+            } else {
+                DialogOutcome::Cancelled
             }
         }
         DialogJob::Commit { repo } => {
@@ -970,6 +1375,20 @@ pub fn finish_dialog(
                 cursor: None,
                 needs_resolve: true,
             });
+        }
+        DialogOutcome::AddWorktree { repo, path, mode } => {
+            let _ = submit_write(
+                state,
+                writer,
+                WriteJob::AddWorktree { repo, path, mode },
+                now,
+            );
+        }
+        DialogOutcome::RemoveWorktree { repo, path } => {
+            let _ = submit_write(state, writer, WriteJob::RemoveWorktree { repo, path }, now);
+        }
+        DialogOutcome::PruneWorktrees { repo } => {
+            let _ = submit_write(state, writer, WriteJob::PruneWorktrees { repo }, now);
         }
         DialogOutcome::Cancelled => {}
         DialogOutcome::Failed(error) => state.op.set_notice(false, error, now),
@@ -1206,6 +1625,7 @@ mod tests {
             WriteCompletion {
                 label: "staged 1 file(s)".into(),
                 result: Ok(()),
+                switch_to: None,
             },
             now,
         );
@@ -1523,5 +1943,281 @@ esac
         let commit = commit_confirmation(3, "feat: x");
         assert_eq!(commit.title, "Commit 3 staged files?");
         assert!(commit.confirm.contains("feat: x"));
+    }
+
+    #[test]
+    fn worktree_requests_and_default_path() {
+        let branch = new_worktree_branch_request();
+        assert_eq!(branch.title, "New worktree branch");
+        assert_eq!(branch.placeholder.as_deref(), Some("feature/name"));
+        assert_eq!(branch.value, None);
+
+        let root = Path::new("/work/myrepo");
+        assert_eq!(
+            default_worktree_path(root, "feature/name"),
+            "/work/myrepo-feature-name"
+        );
+        assert_eq!(branch_slug("fix//weird  name"), "fix-weird-name");
+        let path = new_worktree_path_request("/work/myrepo-feature-name");
+        assert_eq!(path.value.as_deref(), Some("/work/myrepo-feature-name"));
+
+        let create = new_worktree_confirmation("/work/myrepo-feature-name", "feature/name");
+        assert_eq!(
+            create.title,
+            "Create worktree /work/myrepo-feature-name on new branch feature/name?"
+        );
+        assert!(!create.danger);
+
+        let remove = remove_worktree_confirmation(
+            "feat",
+            Path::new("/work/myrepo-feat"),
+            Some("feature/name"),
+        );
+        assert_eq!(remove.title, "Remove worktree feat?");
+        assert!(remove.danger);
+        let detail = remove.detail.as_deref().unwrap();
+        assert!(
+            detail.contains("Deletes the directory /work/myrepo-feat."),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("Only clean worktrees can be removed."),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("The branch feature/name is kept."),
+            "{detail}"
+        );
+
+        let prune = prune_confirmation(2);
+        assert!(!prune.danger);
+        assert!(
+            prune
+                .detail
+                .as_deref()
+                .unwrap()
+                .contains("2 stale worktree entries")
+        );
+    }
+
+    #[test]
+    fn new_worktree_dialog_chain_cancel_paths_write_nothing() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let (_repo_tmp, ctx) = test_repo();
+        let writer = GitWriter::spawn();
+
+        // Cancel at the branch input.
+        let cancel_first = fake_rex(
+            tmp.path(),
+            "#!/bin/sh\nprintf '{\"why\":\"cancelled\"}\\n'\n",
+        );
+        let outcome = run_dialog_job_with_bin(
+            cancel_first.to_str().unwrap(),
+            "session:s",
+            DialogJob::NewWorktree { repo: ctx.clone() },
+        );
+        assert!(matches!(outcome, DialogOutcome::Cancelled), "{outcome:?}");
+        let mut state = test_state(ctx.clone());
+        finish_dialog(&mut state, outcome, &writer, Instant::now());
+        assert!(
+            writer.recv_timeout(Duration::from_millis(100)).is_err(),
+            "cancelled branch input must not submit a write"
+        );
+
+        // Cancel at the path input (second input dialog).
+        let counter = tmp.path().join("calls");
+        let cancel_second = fake_rex(
+            tmp.path(),
+            &format!(
+                r#"#!/bin/sh
+case " $* " in
+  *" explorer_git_input "*)
+    n=$(cat {counter:?} 2>/dev/null || echo 0)
+    n=$((n + 1))
+    echo "$n" > {counter:?}
+    if [ "$n" -eq 1 ]; then
+      printf '{{"text":"feature/name"}}\n'
+    else
+      printf '{{"why":"cancelled"}}\n'
+    fi ;;
+  *) exit 1 ;;
+esac
+"#
+            ),
+        );
+        let outcome = run_dialog_job_with_bin(
+            cancel_second.to_str().unwrap(),
+            "session:s",
+            DialogJob::NewWorktree { repo: ctx.clone() },
+        );
+        assert!(matches!(outcome, DialogOutcome::Cancelled), "{outcome:?}");
+        let mut state = test_state(ctx.clone());
+        finish_dialog(&mut state, outcome, &writer, Instant::now());
+        assert!(
+            writer.recv_timeout(Duration::from_millis(100)).is_err(),
+            "cancelled path input must not submit a write"
+        );
+
+        // Cancel at the confirmation.
+        let _ = std::fs::remove_file(&counter);
+        let cancel_confirm = fake_rex(
+            tmp.path(),
+            &format!(
+                r#"#!/bin/sh
+case " $* " in
+  *" explorer_git_input "*)
+    n=$(cat {counter:?} 2>/dev/null || echo 0)
+    n=$((n + 1))
+    echo "$n" > {counter:?}
+    if [ "$n" -eq 1 ]; then
+      printf '{{"text":"feature/name"}}\n'
+    else
+      printf '{{"text":"/tmp/wt-feature"}}\n'
+    fi ;;
+  *" explorer_git_confirm "*)
+    printf '{{"confirmed":false,"why":"cancelled"}}\n' ;;
+  *) exit 1 ;;
+esac
+"#
+            ),
+        );
+        let outcome = run_dialog_job_with_bin(
+            cancel_confirm.to_str().unwrap(),
+            "session:s",
+            DialogJob::NewWorktree { repo: ctx.clone() },
+        );
+        assert!(matches!(outcome, DialogOutcome::Cancelled), "{outcome:?}");
+        let mut state = test_state(ctx.clone());
+        finish_dialog(&mut state, outcome, &writer, Instant::now());
+        assert!(
+            writer.recv_timeout(Duration::from_millis(100)).is_err(),
+            "cancelled confirmation must not submit a write"
+        );
+
+        // All yes returns the add-worktree outcome.
+        let _ = std::fs::remove_file(&counter);
+        let accept = fake_rex(
+            tmp.path(),
+            &format!(
+                r#"#!/bin/sh
+case " $* " in
+  *" explorer_git_input "*)
+    n=$(cat {counter:?} 2>/dev/null || echo 0)
+    n=$((n + 1))
+    echo "$n" > {counter:?}
+    if [ "$n" -eq 1 ]; then
+      printf '{{"text":"feature/name"}}\n'
+    else
+      printf '{{"text":"/tmp/wt-feature"}}\n'
+    fi ;;
+  *" explorer_git_confirm "*)
+    printf '{{"confirmed":true}}\n' ;;
+  *) exit 1 ;;
+esac
+"#
+            ),
+        );
+        let outcome = run_dialog_job_with_bin(
+            accept.to_str().unwrap(),
+            "session:s",
+            DialogJob::NewWorktree { repo: ctx.clone() },
+        );
+        match outcome {
+            DialogOutcome::AddWorktree { path, mode, .. } => {
+                assert_eq!(path, PathBuf::from("/tmp/wt-feature"));
+                assert_eq!(mode, NewWorktree::NewBranch("feature/name".into()));
+            }
+            other => panic!("expected AddWorktree, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn remove_and_prune_confirm_cancel_first_and_only_proceed_when_confirmed() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let (_repo_tmp, ctx) = test_repo();
+        let writer = GitWriter::spawn();
+
+        let cancel = fake_rex(
+            tmp.path(),
+            "#!/bin/sh\nprintf '{\"confirmed\":false,\"why\":\"cancelled\"}\\n'\n",
+        );
+        let outcome = run_dialog_job_with_bin(
+            cancel.to_str().unwrap(),
+            "session:s",
+            DialogJob::RemoveWorktree {
+                repo: ctx.clone(),
+                path: PathBuf::from("/tmp/feat"),
+                name: "feat".into(),
+                branch: Some("feature/x".into()),
+            },
+        );
+        assert!(matches!(outcome, DialogOutcome::Cancelled), "{outcome:?}");
+        let mut state = test_state(ctx.clone());
+        finish_dialog(&mut state, outcome, &writer, Instant::now());
+        assert!(
+            writer.recv_timeout(Duration::from_millis(100)).is_err(),
+            "cancelled remove must not submit a write"
+        );
+
+        let yes = fake_rex(tmp.path(), "#!/bin/sh\nprintf '{\"confirmed\":true}\\n'\n");
+        let outcome = run_dialog_job_with_bin(
+            yes.to_str().unwrap(),
+            "session:s",
+            DialogJob::RemoveWorktree {
+                repo: ctx.clone(),
+                path: PathBuf::from("/tmp/feat"),
+                name: "feat".into(),
+                branch: None,
+            },
+        );
+        assert!(
+            matches!(outcome, DialogOutcome::RemoveWorktree { .. }),
+            "{outcome:?}"
+        );
+
+        let outcome = run_dialog_job_with_bin(
+            yes.to_str().unwrap(),
+            "session:s",
+            DialogJob::PruneWorktrees {
+                repo: ctx.clone(),
+                prunable: 2,
+            },
+        );
+        assert!(
+            matches!(outcome, DialogOutcome::PruneWorktrees { .. }),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn lock_key_is_the_common_git_dir_across_worktrees() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let (_repo_tmp, ctx) = test_repo();
+        let linked = tmp.path().join("linked");
+        add_worktree(&ctx, &linked, NewWorktree::NewBranch("linked".into())).unwrap();
+        let linked_ctx = discover(&linked).unwrap();
+        assert_eq!(
+            repo_lock_path(&ctx.root),
+            repo_lock_path(&linked_ctx.root),
+            "two worktrees of one repo share the lock"
+        );
+
+        lock::ensure_private_dir(&socket::runtime_dir()).unwrap();
+        let _held = lock::acquire(&repo_lock_path(&ctx.root), Duration::from_millis(0)).unwrap();
+        std::fs::write(linked.join("b.txt"), "b\n").unwrap();
+        let blocked = run_locked(WriteJob::Stage {
+            repo: linked_ctx,
+            paths: vec![RepoPath::new("b.txt").unwrap()],
+        });
+        assert_eq!(blocked, Err(LOCK_HELD_MESSAGE.to_string()));
     }
 }

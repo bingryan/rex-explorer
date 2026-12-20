@@ -144,6 +144,7 @@ fn target_json(
                 .ok_or_else(|| anyhow::anyhow!("--view commit requires --sha"))?;
             json!({ "kind": "commit", "sha": sha.as_str() })
         }
+        OpenView::Worktrees => json!({ "kind": "worktrees" }),
     };
     Ok((target, validated_sha, validated_file))
 }
@@ -275,6 +276,7 @@ pub fn open(
             OpenView::FileDiff => "file-diff",
             OpenView::Graph => "graph",
             OpenView::Commit => "commit",
+            OpenView::Worktrees => "worktrees",
         }
         .to_string(),
         "--side".to_string(),

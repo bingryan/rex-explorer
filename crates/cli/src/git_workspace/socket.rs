@@ -191,6 +191,7 @@ pub enum NavigateTarget {
     FileDiff { file: RepoPath, side: Side },
     Graph { selected: Option<Oid> },
     Commit { id: Oid },
+    Worktrees,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -296,6 +297,7 @@ pub fn parse_request(line: &str) -> Result<ControlRequest, String> {
                     let id = Oid::new(sha).map_err(|error| error.to_string())?;
                     NavigateTarget::Commit { id }
                 }
+                "worktrees" => NavigateTarget::Worktrees,
                 other => return Err(format!("unknown target kind: {other}")),
             };
             Ok(ControlRequest::Navigate(NavigateRequest { repo, target }))
@@ -530,6 +532,7 @@ pub fn state_json(state: &GitWorkspaceState) -> Value {
             Some(path.display_lossy()),
             state.file_diff_target().map(|(side, _)| side.as_str()),
         ),
+        ViewState::Worktrees { .. } => ("worktrees", None, None, None),
     };
     json!({
         "repo_root": state.repo.root.display().to_string(),

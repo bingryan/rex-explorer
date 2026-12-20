@@ -55,6 +55,11 @@ pub(crate) trait RexClient: Send + Sync {
         repo: &std::path::Path,
         session_id: Option<&str>,
     ) -> anyhow::Result<()>;
+    fn open_git_worktrees(
+        &self,
+        repo: &std::path::Path,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<()>;
 }
 
 /// Production implementation backed by the Rex CLI.
@@ -146,6 +151,14 @@ impl RexClient for SystemRexClient {
         session_id: Option<&str>,
     ) -> anyhow::Result<()> {
         open_git_graph(repo, session_id)
+    }
+
+    fn open_git_worktrees(
+        &self,
+        repo: &std::path::Path,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<()> {
+        open_git_worktrees(repo, session_id)
     }
 }
 
@@ -479,12 +492,7 @@ fn run_job(client: &dyn RexClient, job: ActionJob) -> ActionResult {
             )),
         },
         ActionJob::OpenGitWorktrees { repo, session_id } => ActionResult::Done {
-            error: result_error(client.open_git_workspace(
-                &repo,
-                session_id.as_deref(),
-                None,
-                None,
-            )),
+            error: result_error(client.open_git_worktrees(&repo, session_id.as_deref())),
         },
         ActionJob::OpenWorktreeTab {
             path,

@@ -32,6 +32,7 @@ fn view_needs_status(state: &GitWorkspaceState) -> bool {
     match &state.view {
         ViewState::Changes { .. } => true,
         ViewState::FileDiff { pair, .. } => GitWorkspaceState::side_for_pair(pair).is_some(),
+        ViewState::Worktrees { .. } => true,
         _ => false,
     }
 }
@@ -54,6 +55,7 @@ pub enum OpenView {
     FileDiff,
     Graph,
     Commit,
+    Worktrees,
 }
 
 /// Which side of the changes a `--file` selection targets.
@@ -120,6 +122,10 @@ fn initial_view(
                 scroll: 0,
             })
         }
+        OpenView::Worktrees => Ok(ViewState::Worktrees {
+            selected: None,
+            scroll: 0,
+        }),
     }
 }
 
@@ -142,6 +148,10 @@ fn view_for_target(target: &socket::NavigateTarget) -> ViewState {
         socket::NavigateTarget::Commit { id } => ViewState::Commit {
             id: id.clone(),
             selected_file: None,
+            scroll: 0,
+        },
+        socket::NavigateTarget::Worktrees => ViewState::Worktrees {
+            selected: None,
             scroll: 0,
         },
     }
@@ -699,6 +709,106 @@ fn perform_graph_action(
     }
 }
 
+fn perform_worktrees_action(
+    state: &mut GitWorkspaceState,
+    _writer: &ops::GitWriter,
+    dialog_tx: &std::sync::mpsc::Sender<ops::DialogOutcome>,
+    session: &str,
+    tab_worker: &ops::TabWorker,
+    action: render::WorktreesAction,
+    now: Instant,
+) -> bool {
+    match action {
+        render::WorktreesAction::Switch => {
+            let Some(row) = state.selected_worktree().cloned() else {
+                return false;
+            };
+            if row.is_current
+                || row.bare
+                || row.missing
+                || row.prunable.is_some()
+                || row.path == state.repo.root
+            {
+                return false;
+            }
+            match discover(&row.path) {
+                Ok(ctx) => {
+                    state.switch_repo(ctx);
+                    state.view = ViewState::Changes {
+                        filter: ChangesFilter::All,
+                        selected: None,
+                        scroll: 0,
+                    };
+                    state.bump_generation();
+                    true
+                }
+                Err(error) => {
+                    ops::show_notice(
+                        state,
+                        false,
+                        format!("cannot switch to worktree: {error}"),
+                        now,
+                    );
+                    true
+                }
+            }
+        }
+        render::WorktreesAction::OpenInNewTab => {
+            let Some(row) = state.selected_worktree().cloned() else {
+                return false;
+            };
+            if row.missing || row.prunable.is_some() {
+                return false;
+            }
+            if !tab_worker.submit(row.path.clone(), row.name.clone(), session.to_string()) {
+                ops::show_notice(state, false, "cannot open a new tab right now", now);
+                return true;
+            }
+            false
+        }
+        render::WorktreesAction::NewWorktree => {
+            let job = ops::DialogJob::NewWorktree {
+                repo: state.repo.clone(),
+            };
+            let _ = ops::start_dialog(state, dialog_tx, session, job, now);
+            true
+        }
+        render::WorktreesAction::Remove => {
+            let Some(row) = state.selected_worktree().cloned() else {
+                return false;
+            };
+            if !render::worktree_removable(&row) {
+                return false;
+            }
+            let job = ops::DialogJob::RemoveWorktree {
+                repo: state.repo.clone(),
+                path: row.path,
+                name: row.name,
+                branch: row.branch,
+            };
+            let _ = ops::start_dialog(state, dialog_tx, session, job, now);
+            true
+        }
+        render::WorktreesAction::Prune => {
+            let prunable = state
+                .worktrees
+                .rows
+                .iter()
+                .filter(|row| row.prunable.is_some())
+                .count();
+            if prunable == 0 {
+                return false;
+            }
+            let job = ops::DialogJob::PruneWorktrees {
+                repo: state.repo.clone(),
+                prunable,
+            };
+            let _ = ops::start_dialog(state, dialog_tx, session, job, now);
+            true
+        }
+    }
+}
+
 fn perform_commit_action(
     state: &mut GitWorkspaceState,
     action: render::CommitAction,
@@ -819,6 +929,7 @@ pub fn run(
     let worker = layer::LayerWorker::spawn(Arc::clone(&rex), session.clone());
     let writer = ops::GitWriter::spawn();
     let clipboard = ops::ClipboardWorker::spawn();
+    let tab_worker = ops::TabWorker::spawn();
     let reader = ops::GitReader::spawn();
     let (dialog_tx, dialog_rx) = std::sync::mpsc::channel::<ops::DialogOutcome>();
     let mut last_stamp = Some(RepoStamp::compute(&state.repo.root));
@@ -832,6 +943,7 @@ pub fn run(
     let mut loaded_diff: Option<DiffKey> = None;
     let mut submitted_graph: Option<(u64, usize)> = None;
     let mut submitted_commit: Option<(u64, Oid)> = None;
+    let mut submitted_worktrees: Option<u64> = None;
     let mut last_needs_changes = false;
     let mut view_read_in_flight = false;
     let mut view_read_pending = false;
@@ -885,6 +997,7 @@ pub fn run(
             let stamp = RepoStamp::compute(&state.repo.root);
             if Some(&stamp) != last_stamp.as_ref() {
                 last_stamp = Some(stamp);
+                state.worktrees.generation = None;
                 state.bump_generation();
                 last_status_refresh = Instant::now();
             }
@@ -957,6 +1070,23 @@ pub fn run(
                     }
                 }
             }
+        }
+        let needs_worktrees = match &state.view {
+            ViewState::Worktrees { .. } => state.worktrees.generation != Some(state.generation),
+            ViewState::Changes { .. } => state.worktrees.generation.is_none(),
+            _ => false,
+        };
+        if needs_worktrees
+            && submitted_worktrees != Some(state.generation)
+            && reader.submit(ops::ReadJob::Worktrees {
+                generation: state.generation,
+                repo: state.repo.clone(),
+            })
+        {
+            submitted_worktrees = Some(state.generation);
+            state.worktrees.loading = state.worktrees.rows.is_empty();
+            state.worktrees.error = None;
+            query_redraw = true;
         }
         if matches!(state.view, ViewState::Graph { .. }) && submitted_graph.is_none() {
             let search_pending = state
@@ -1136,6 +1266,36 @@ pub fn run(
                             if let Some(search) = &mut state.graph_search {
                                 search.pending = false;
                             }
+                            query_redraw = true;
+                        }
+                    }
+                }
+                ops::ReadResult::Worktrees {
+                    generation,
+                    repo_root,
+                    result,
+                } => {
+                    if submitted_worktrees == Some(generation) {
+                        submitted_worktrees = None;
+                    }
+                    if generation != state.generation || repo_root != state.repo.root {
+                        continue;
+                    }
+                    match result {
+                        Ok(rows) => {
+                            state.worktrees.rows = rows;
+                            state.worktrees.loading = false;
+                            state.worktrees.error = None;
+                            state.worktrees.generation = Some(generation);
+                            state.resolve_worktree_selection();
+                            let (rows, _) = crate::viewer::terminal_size().unwrap_or((24, 80));
+                            state.reveal_selected_worktree(render::worktrees_list_height(rows));
+                            query_redraw = true;
+                        }
+                        Err(error) => {
+                            state.worktrees.loading = false;
+                            state.worktrees.error = Some(error);
+                            state.worktrees.generation = Some(generation);
                             query_redraw = true;
                         }
                     }
@@ -1348,6 +1508,19 @@ pub fn run(
             sync_state(own_block.as_deref(), &state);
             paint(&mut out, &state, sync)?;
         }
+        while let Some(result) = tab_worker.try_recv() {
+            match result {
+                Ok(()) => ops::show_notice(
+                    &mut state,
+                    true,
+                    "opened worktree in new tab",
+                    Instant::now(),
+                ),
+                Err(error) => ops::show_notice(&mut state, false, error, Instant::now()),
+            }
+            sync_state(own_block.as_deref(), &state);
+            paint(&mut out, &state, sync)?;
+        }
         state.op.expire_notice(Instant::now());
         while let Ok(message) = control_rx.try_recv() {
             let result: std::result::Result<(), String> = match message.request {
@@ -1495,7 +1668,14 @@ pub fn run(
                                 }
                             }
                         } else if matches!(state.view, ViewState::Changes { .. }) {
-                            if let Some(action) =
+                            if render::changes_worktrees_link_at(&state, cols, click.row, click.col)
+                            {
+                                state.push_view(ViewState::Worktrees {
+                                    selected: None,
+                                    scroll: 0,
+                                });
+                                redraw = true;
+                            } else if let Some(action) =
                                 render::changes_action_at(&state, cols, click.row, click.col)
                             {
                                 redraw = perform_action(
@@ -1550,6 +1730,26 @@ pub fn run(
                             {
                                 *selected_file = Some(path);
                                 state.commit.preview = state::DiffPreview::default();
+                                redraw = true;
+                            }
+                        } else if matches!(state.view, ViewState::Worktrees { .. }) {
+                            if let Some(action) =
+                                render::worktrees_action_at(&state, cols, click.row, click.col)
+                            {
+                                redraw = perform_worktrees_action(
+                                    &mut state,
+                                    &writer,
+                                    &dialog_tx,
+                                    &session,
+                                    &tab_worker,
+                                    action,
+                                    Instant::now(),
+                                );
+                            } else if let Some(path) =
+                                render::worktree_row_at(&state, rows, click.row)
+                                && let ViewState::Worktrees { selected, .. } = &mut state.view
+                            {
+                                *selected = Some(path);
                                 redraw = true;
                             }
                         }
@@ -1616,6 +1816,10 @@ pub fn run(
                                 state.commit.preview = state::DiffPreview::default();
                             }
                             changed
+                        } else if matches!(state.view, ViewState::Worktrees { .. }) {
+                            let changed = state.move_worktree_selection(delta);
+                            state.reveal_selected_worktree(render::worktrees_list_height(rows));
+                            changed
                         } else {
                             let changed = state.move_selection(delta);
                             state.reveal_selected_change(render::changes_list_height(rows));
@@ -1634,6 +1838,16 @@ pub fn run(
                                 &mut state,
                                 render::CommitAction::OpenDiff,
                                 &clipboard,
+                            )
+                        } else if matches!(state.view, ViewState::Worktrees { .. }) {
+                            perform_worktrees_action(
+                                &mut state,
+                                &writer,
+                                &dialog_tx,
+                                &session,
+                                &tab_worker,
+                                render::WorktreesAction::Switch,
+                                Instant::now(),
                             )
                         } else {
                             perform_action(
@@ -1692,6 +1906,46 @@ pub fn run(
                                 state.reveal_selected_graph(render::graph_list_height(rows));
                             }
                             true
+                        } else if matches!(state.view, ViewState::Worktrees { .. }) {
+                            perform_worktrees_action(
+                                &mut state,
+                                &writer,
+                                &dialog_tx,
+                                &session,
+                                &tab_worker,
+                                render::WorktreesAction::NewWorktree,
+                                Instant::now(),
+                            )
+                        } else {
+                            false
+                        }
+                    }
+                    input::Intent::NewTab => {
+                        if matches!(state.view, ViewState::Worktrees { .. }) {
+                            perform_worktrees_action(
+                                &mut state,
+                                &writer,
+                                &dialog_tx,
+                                &session,
+                                &tab_worker,
+                                render::WorktreesAction::OpenInNewTab,
+                                Instant::now(),
+                            )
+                        } else {
+                            false
+                        }
+                    }
+                    input::Intent::Prune => {
+                        if matches!(state.view, ViewState::Worktrees { .. }) {
+                            perform_worktrees_action(
+                                &mut state,
+                                &writer,
+                                &dialog_tx,
+                                &session,
+                                &tab_worker,
+                                render::WorktreesAction::Prune,
+                                Instant::now(),
+                            )
                         } else {
                             false
                         }
@@ -1720,14 +1974,28 @@ pub fn run(
                         render::ChangesAction::Commit,
                         Instant::now(),
                     ),
-                    input::Intent::Discard => perform_action(
-                        &mut state,
-                        &writer,
-                        &dialog_tx,
-                        &session,
-                        render::ChangesAction::Discard,
-                        Instant::now(),
-                    ),
+                    input::Intent::Discard => {
+                        if matches!(state.view, ViewState::Worktrees { .. }) {
+                            perform_worktrees_action(
+                                &mut state,
+                                &writer,
+                                &dialog_tx,
+                                &session,
+                                &tab_worker,
+                                render::WorktreesAction::Remove,
+                                Instant::now(),
+                            )
+                        } else {
+                            perform_action(
+                                &mut state,
+                                &writer,
+                                &dialog_tx,
+                                &session,
+                                render::ChangesAction::Discard,
+                                Instant::now(),
+                            )
+                        }
+                    }
                     input::Intent::Refresh | input::Intent::Wake => {
                         state.bump_generation();
                         true
@@ -2382,5 +2650,91 @@ mod tests {
             Ok(Some(diff))
         ));
         assert!(state.changes.preview.file.is_some());
+    }
+
+    #[test]
+    fn worktrees_switch_action_switches_repository_and_clears_back_stack() {
+        let available = std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false);
+        if !available {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(dir)
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "-c",
+                    "init.defaultBranch=main",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .expect("git spawns");
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        };
+        git(&root, &["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("a.txt"), "a\n").unwrap();
+        git(&root, &["add", "a.txt"]);
+        git(&root, &["commit", "-q", "-m", "init"]);
+        let main_ctx = discover(&root).unwrap();
+        let linked = tmp.path().join("linked");
+        rex_explorer_core::git::worktree::add_worktree(
+            &main_ctx,
+            &linked,
+            rex_explorer_core::git::worktree::NewWorktree::NewBranch("linked".into()),
+        )
+        .unwrap();
+        let linked_ctx = discover(&linked).unwrap();
+
+        let mut state = GitWorkspaceState::with_view(
+            main_ctx.clone(),
+            ViewState::Worktrees {
+                selected: Some(linked_ctx.root.clone()),
+                scroll: 0,
+            },
+        );
+        state.worktrees.rows = vec![
+            state::WorktreeRow {
+                path: main_ctx.root.clone(),
+                name: "repo".into(),
+                is_main: true,
+                is_current: true,
+                ..Default::default()
+            },
+            state::WorktreeRow {
+                path: linked_ctx.root.clone(),
+                name: "linked".into(),
+                branch: Some("linked".into()),
+                is_current: false,
+                ..Default::default()
+            },
+        ];
+        let writer = ops::GitWriter::spawn();
+        let tab_worker = ops::TabWorker::spawn();
+        let (dialog_tx, _dialog_rx) = std::sync::mpsc::channel();
+        let changed = perform_worktrees_action(
+            &mut state,
+            &writer,
+            &dialog_tx,
+            "session:s",
+            &tab_worker,
+            render::WorktreesAction::Switch,
+            Instant::now(),
+        );
+        assert!(changed);
+        assert_eq!(state.repo.root, linked_ctx.root);
+        assert!(matches!(state.view, ViewState::Changes { .. }));
+        assert!(state.back.is_empty());
     }
 }

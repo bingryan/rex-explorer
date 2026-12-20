@@ -2008,6 +2008,18 @@ impl RexClient for FakeRex {
         Ok(())
     }
 
+    fn open_git_worktrees(
+        &self,
+        repo: &std::path::Path,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<()> {
+        self.log(format!(
+            "open-git-worktrees {} {session_id:?}",
+            repo.display()
+        ));
+        Ok(())
+    }
+
     fn open_in_viewer(
         &self,
         root: &std::path::Path,

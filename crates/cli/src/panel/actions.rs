@@ -813,6 +813,27 @@ pub(crate) fn open_git_graph(
     Ok(())
 }
 
+/// Open the Git workspace's Worktrees view.
+pub(crate) fn open_git_worktrees(
+    repo: &std::path::Path,
+    session_id: Option<&str>,
+) -> anyhow::Result<()> {
+    let session = session_id
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!("opening the Git workspace needs a session: the panel's own is unknown")
+        })?;
+    crate::git_workspace::open::open(
+        session,
+        repo,
+        crate::git_workspace::OpenView::Worktrees,
+        None,
+        None,
+        crate::git_workspace::OpenSide::Unstaged,
+    )?;
+    Ok(())
+}
+
 /// Open a worktree in a new Rex tab of the same session, labeled with the
 /// worktree's name and rooted at its path.
 pub(crate) fn open_worktree_tab(
