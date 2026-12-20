@@ -50,7 +50,7 @@ pub fn acquire(path: &Path, timeout: std::time::Duration) -> anyhow::Result<Lock
         .write(true)
         .create(true)
         .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)?;
     let deadline = std::time::Instant::now() + timeout;
     loop {
