@@ -18,6 +18,8 @@ pub const TITLE_CONTROLS: &str = "—   ⤢   ✕";
 const FOOTER_HINT: &str = "b back · r refresh · q close";
 const CHANGES_FOOTER_HINT: &str =
     "s stage · u unstage · d discard · c commit · Enter diff · r refresh · q close";
+const FILE_DIFF_FOOTER_HINT: &str =
+    "s stage · u unstage · d discard · b back · r refresh · q close";
 /// Fixed rows of the Changes view (0-based terminal rows).
 pub const CHANGES_HEADER_ROW: usize = 3;
 pub const CHANGES_ACTIONS_ROW: usize = 4;
@@ -31,6 +33,7 @@ pub enum ChangesAction {
     Discard,
     Commit,
     OpenDiff,
+    Back,
 }
 const CLEAR: &str = "\x1b[2J\x1b[H";
 
@@ -246,10 +249,10 @@ fn footer_content(state: &GitWorkspaceState, cols: usize, color: bool) -> String
             red(color, &text)
         };
     }
-    let hint = if matches!(state.view, ViewState::Changes { .. }) {
-        CHANGES_FOOTER_HINT
-    } else {
-        FOOTER_HINT
+    let hint = match state.view {
+        ViewState::Changes { .. } => CHANGES_FOOTER_HINT,
+        ViewState::FileDiff { .. } => FILE_DIFF_FOOTER_HINT,
+        _ => FOOTER_HINT,
     };
     dim(color, &truncate_plain(hint, width))
 }
@@ -292,6 +295,7 @@ pub fn changes_action_enabled(state: &GitWorkspaceState, action: ChangesAction) 
             .as_ref()
             .is_some_and(|status| !status.staged.is_empty()),
         ChangesAction::OpenDiff => selected.is_some(),
+        ChangesAction::Back => matches!(state.view, ViewState::FileDiff { .. }),
     }
 }
 
@@ -596,6 +600,162 @@ fn changes_body(state: &GitWorkspaceState, cols: usize, rows: usize, color: bool
     out
 }
 
+fn file_diff_action_list(state: &GitWorkspaceState) -> Vec<(ChangesAction, &'static str, bool)> {
+    let target = state.file_diff_target();
+    let mut list = Vec::new();
+    if let Some((side, _)) = &target {
+        list.push((ChangesAction::Stage, "Stage", *side != ChangesSide::Staged));
+        list.push((
+            ChangesAction::Unstage,
+            "Unstage",
+            *side == ChangesSide::Staged,
+        ));
+        if *side != ChangesSide::Untracked {
+            list.push((ChangesAction::Discard, "Discard…", true));
+        }
+    }
+    list.push((ChangesAction::Back, "Back", true));
+    list
+}
+
+fn file_diff_actions_layout(
+    state: &GitWorkspaceState,
+    cols: usize,
+    color: bool,
+) -> (String, Vec<(ChangesAction, usize, usize)>) {
+    let width = content_width(cols);
+    let pad = pad_len(cols);
+    let max_col = pad + width;
+    let mut content = String::new();
+    let mut spans = Vec::new();
+    let mut col = pad;
+    let actions = file_diff_action_list(state);
+    let total = actions.len();
+    for (index, (action, label, enabled)) in actions.iter().enumerate() {
+        let len = chars_len(label);
+        let sep_len = if index + 1 < total { 3 } else { 0 };
+        if col + len + sep_len > max_col {
+            break;
+        }
+        spans.push((*action, col, col + len));
+        if *enabled {
+            if *action == ChangesAction::Stage || *action == ChangesAction::Back {
+                content.push_str(&cyan(color, label));
+            } else {
+                content.push_str(label);
+            }
+        } else {
+            content.push_str(&dim(color, label));
+        }
+        col += len;
+        if index + 1 < total {
+            content.push_str(&dim(color, " · "));
+            col += 3;
+        }
+    }
+    (content, spans)
+}
+
+/// Which action link (if any) occupies `col` on `row` in the File Diff view.
+pub fn file_diff_action_at(
+    state: &GitWorkspaceState,
+    cols: usize,
+    row: usize,
+    col: usize,
+) -> Option<ChangesAction> {
+    if row != CHANGES_ACTIONS_ROW {
+        return None;
+    }
+    let (_, spans) = file_diff_actions_layout(state, cols, false);
+    spans
+        .into_iter()
+        .find(|(action, start, end)| {
+            col >= *start && col < *end && file_diff_action_enabled(state, *action)
+        })
+        .map(|(action, _, _)| action)
+}
+
+fn file_diff_action_enabled(state: &GitWorkspaceState, action: ChangesAction) -> bool {
+    file_diff_action_list(state)
+        .into_iter()
+        .find(|(candidate, _, _)| *candidate == action)
+        .is_some_and(|(_, _, enabled)| enabled)
+}
+
+fn file_diff_header_content(state: &GitWorkspaceState, cols: usize, color: bool) -> String {
+    let width = content_width(cols);
+    let path = match &state.file_diff.file {
+        Some(file) => file.header_path(),
+        None => match &state.view {
+            ViewState::FileDiff { path, .. } => path.display_lossy(),
+            _ => String::new(),
+        },
+    };
+    let path = sanitize_terminal_line(&path);
+    let mut plain = path;
+    if let Some(file) = &state.file_diff.file {
+        plain.push_str(&format!("  +{} −{}", file.additions, file.deletions));
+    }
+    bold(color, &truncate_plain(&plain, width))
+}
+
+fn file_diff_body(state: &GitWorkspaceState, cols: usize, rows: usize, color: bool) -> Vec<String> {
+    let rows = rows.max(1);
+    let body_rows = if rows >= 2 { rows - 1 } else { rows };
+    let target = body_rows.saturating_sub(CHANGES_HEADER_ROW);
+    if target == 0 {
+        return Vec::new();
+    }
+    let width = content_width(cols);
+    let mut out: Vec<String> = Vec::with_capacity(target);
+    out.push(file_diff_header_content(state, cols, color));
+    let (actions, _) = file_diff_actions_layout(state, cols, color);
+    out.push(actions);
+    let error_row = state
+        .file_diff
+        .error
+        .as_ref()
+        .map(|error| {
+            let text = sanitize_terminal_line(error);
+            red(color, &truncate_plain(&format!("error: {text}"), width))
+        })
+        .unwrap_or_default();
+    out.push(error_row);
+    let scroll = match &state.view {
+        ViewState::FileDiff { scroll, .. } => *scroll,
+        _ => 0,
+    };
+    let max_lines = target.saturating_sub(out.len());
+    if max_lines > 0 {
+        if state.file_diff.loading && state.file_diff.file.is_none() {
+            out.push(dim(color, &truncate_plain("Loading diff…", width)));
+        } else if let Some(error) = &state.file_diff.error
+            && state.file_diff.file.is_none()
+        {
+            let text = sanitize_terminal_line(error);
+            out.push(red(color, &truncate_plain(&text, width)));
+        } else if let Some(file) = &state.file_diff.file {
+            let painted = crate::viewer::paint_diff_rows(
+                &file.header_path(),
+                &file.lines,
+                scroll,
+                max_lines,
+                color,
+            );
+            for line in painted {
+                out.push(crate::viewer::clip_line(&line, width));
+            }
+        } else {
+            out.push(dim(color, &truncate_plain("No diff to show", width)));
+        }
+    }
+    while out.len() < target {
+        out.push(String::new());
+    }
+    out.truncate(target);
+    out
+}
+
 /// Render one full frame at `cols` x `rows`. The frame starts with a clear +
 /// home, separates rows with `\r\n`, and every row ends with `ESC[K`.
 pub fn render_frame(state: &GitWorkspaceState, cols: usize, rows: usize, color: bool) -> String {
@@ -614,6 +774,16 @@ pub fn render_frame(state: &GitWorkspaceState, cols: usize, rows: usize, color: 
     }
     if matches!(state.view, ViewState::Changes { .. }) {
         for content in changes_body(state, cols, rows, color) {
+            if body.len() >= body_rows {
+                break;
+            }
+            body.push(finish_row(&content, cols));
+        }
+        while body.len() < body_rows {
+            body.push(finish_row("", cols));
+        }
+    } else if matches!(state.view, ViewState::FileDiff { .. }) {
+        for content in file_diff_body(state, cols, rows, color) {
             if body.len() >= body_rows {
                 break;
             }
@@ -1114,5 +1284,120 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn file_diff_view_renders_scroll_actions_and_back() {
+        let mut state = changes_state();
+        let pair = state.pair_for(ChangesSide::Unstaged);
+        state.push_view(ViewState::FileDiff {
+            pair,
+            path: RepoPath::new("b.rs").unwrap(),
+            scroll: 2,
+        });
+        state.file_diff.file = Some(FileDiff {
+            rel: "b.rs".into(),
+            old_rel: None,
+            lines: vec![
+                DiffLine {
+                    kind: DiffKind::HunkHeader,
+                    old_no: None,
+                    new_no: None,
+                    text: "@@ -1,2 +1,2 @@".into(),
+                },
+                DiffLine {
+                    kind: DiffKind::Context,
+                    old_no: Some(1),
+                    new_no: Some(1),
+                    text: "first line".into(),
+                },
+                DiffLine {
+                    kind: DiffKind::Added,
+                    old_no: None,
+                    new_no: Some(2),
+                    text: "added line".into(),
+                },
+            ],
+            additions: 1,
+            deletions: 0,
+        });
+        let frame = render_frame(&state, 100, 12, false);
+        let rows = rows_of(&frame);
+        assert!(rows[1].contains("File Diff"), "title: {:?}", rows[1]);
+        assert!(
+            rows[CHANGES_HEADER_ROW].contains("b.rs"),
+            "{:?}",
+            rows[CHANGES_HEADER_ROW]
+        );
+        assert!(
+            rows[CHANGES_HEADER_ROW].contains("+1 −0"),
+            "{:?}",
+            rows[CHANGES_HEADER_ROW]
+        );
+        let actions = rows[CHANGES_ACTIONS_ROW];
+        assert!(actions.contains("Stage"), "{actions:?}");
+        assert!(actions.contains("Discard…"), "{actions:?}");
+        assert!(actions.contains("Back"), "{actions:?}");
+        assert!(!actions.contains("Commit…"), "{actions:?}");
+        let body = rows[CHANGES_LIST_START..].join("\n");
+        assert!(
+            !body.contains("first line"),
+            "scrolled past first line: {body}"
+        );
+        assert!(body.contains("added line"), "third line visible: {body}");
+
+        // Back restores the Changes selection and scroll.
+        let mut state = changes_state();
+        if let ViewState::Changes { scroll, .. } = &mut state.view {
+            *scroll = 2;
+        }
+        let pair = state.pair_for(ChangesSide::Unstaged);
+        state.push_view(ViewState::FileDiff {
+            pair,
+            path: RepoPath::new("b.rs").unwrap(),
+            scroll: 0,
+        });
+        assert!(state.back());
+        assert!(matches!(
+            &state.view,
+            ViewState::Changes { selected: Some((Side::Unstaged, path)), scroll: 2, .. }
+                if path == &RepoPath::new("b.rs").unwrap()
+        ));
+    }
+
+    #[test]
+    fn file_diff_actions_depend_on_work_tree_side() {
+        let mut state = changes_state();
+        let pair = state.pair_for(ChangesSide::Staged);
+        state.push_view(ViewState::FileDiff {
+            pair,
+            path: RepoPath::new("a.rs").unwrap(),
+            scroll: 0,
+        });
+        let frame = render_frame(&state, 100, 12, false);
+        let actions = rows_of(&frame)[CHANGES_ACTIONS_ROW];
+        assert!(actions.contains("Unstage"), "{actions:?}");
+        assert!(actions.contains("Stage"), "{actions:?}");
+        assert!(file_diff_action_enabled(&state, ChangesAction::Unstage));
+        assert!(!file_diff_action_enabled(&state, ChangesAction::Stage));
+
+        let untracked_pair = state.pair_for(ChangesSide::Untracked);
+        state.view = ViewState::FileDiff {
+            pair: untracked_pair,
+            path: RepoPath::new("untracked.txt").unwrap(),
+            scroll: 0,
+        };
+        let frame = render_frame(&state, 100, 12, false);
+        let actions = rows_of(&frame)[CHANGES_ACTIONS_ROW];
+        assert!(!actions.contains("Discard…"), "Discard hidden: {actions:?}");
+        assert!(file_diff_action_enabled(&state, ChangesAction::Stage));
+
+        let cols = 100;
+        let plain = strip_ansi(actions);
+        let back_col = plain.find("Back").unwrap();
+        assert_eq!(
+            file_diff_action_at(&state, cols, CHANGES_ACTIONS_ROW, back_col),
+            Some(ChangesAction::Back)
+        );
     }
 }

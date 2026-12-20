@@ -382,6 +382,7 @@ fn perform_action(
             let _ = ops::start_dialog(state, dialog_tx, session, job, now);
             true
         }
+        render::ChangesAction::Back => state.back(),
         render::ChangesAction::Commit => {
             if !in_changes {
                 return false;
@@ -845,6 +846,18 @@ pub fn run(
                                 }
                                 redraw = true;
                             }
+                        } else if matches!(state.view, ViewState::FileDiff { .. })
+                            && let Some(action) =
+                                render::file_diff_action_at(&state, cols, click.row, click.col)
+                        {
+                            redraw = perform_action(
+                                &mut state,
+                                &writer,
+                                &dialog_tx,
+                                &session,
+                                action,
+                                Instant::now(),
+                            );
                         }
                         redraw
                     }
