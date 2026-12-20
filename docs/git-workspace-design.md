@@ -71,7 +71,7 @@ All results are from live tests in a Rex 1.0.1 session.
 | Minimize / restore, process survives | ✅ | `session.set_layer_state`; minimized layer keeps bounds and stack position. |
 | Resize by dragging a corner | ✅ native | Pane receives SIGWINCH and repaints. |
 | Close | ✅ native | Cmd+W. Also `session.close_layer` from the pane. |
-| Move by dragging | ❌ native, ✅ pane-implemented | Rex has no layer drag. The pane reads button-motion on its title rows and calls `session.resize_layer`. |
+| Move by dragging | ❌ native, ✅ pane-implemented | Rex has no layer drag. The pane reads button-motion on its title row and calls `session.resize_layer`. |
 | Read back bounds after user resize / move | ✅ | `session.view` → `windows[].layers[].bounds/state`; changes emit `session_view_changed`. |
 | Switch window | ✅ | Layer collapses to a chip at the bottom right of the Rex window; clicking it restores the layer with unchanged state and bounds. |
 | Agent terminal under the layer | ✅ untouched | Tiled layout unchanged. While the layer has focus the terminal gets no keys (normal floating-window behavior). |
@@ -219,7 +219,7 @@ Title row: `<icon>  Commit Graph   <repo>   <branch>          —   ⤢   ✕`
 
 | Control | Call |
 |---|---|
-| Drag title row or the padding row above it | `session.resize_layer` with the throttle rule in §3.1 |
+| Drag title row (row 1) | `session.resize_layer` with the throttle rule in §3.1 |
 | `—` | `session.set_layer_state {state:"minimized"}` |
 | `⤢` | toggle between saved bounds and `[0.02, 0.03, 0.96, 0.94]` |
 | `✕`, Esc, `q` | `session.close_layer` |
@@ -594,7 +594,7 @@ From the approved spike (D5):
 ### 10.5 Input
 
 - Mouse: click (row select, link activate), wheel (scroll 3 rows), button
-  motion on title rows (drag).
+  motion on the title row (drag).
 - Keys: `↑/↓` and `j/k` select, `Enter` open, `b`/`Backspace` back, `s`
   stage, `u` unstage, `c` commit, `y` copy SHA, `r` refresh, `Esc`/`q`
   close.

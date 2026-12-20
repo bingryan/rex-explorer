@@ -1643,8 +1643,7 @@ pub fn render_frame(state: &GitWorkspaceState, cols: usize, rows: usize, color: 
     let body_rows = if rows >= 2 { rows - 1 } else { rows };
     let mut body: Vec<String> = Vec::with_capacity(rows);
     if body_rows >= 2 {
-        // Top padding row; together with the title row below it, this is the
-        // drag handle for the floating layer.
+        // Top padding row; only the title row below it is a drag handle.
         body.push(finish_row("", cols));
     }
     body.push(finish_row(&title_content(state, cols, color), cols));

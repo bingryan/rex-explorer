@@ -1354,8 +1354,6 @@ pub fn run(
                                     layers.drag_start(click.col, click.row, cols, rows);
                                 }
                             }
-                        } else if click.row == 0 {
-                            layers.drag_start(click.col, click.row, cols, rows);
                         } else if matches!(state.view, ViewState::Changes { .. }) {
                             if let Some(action) =
                                 render::changes_action_at(&state, cols, click.row, click.col)

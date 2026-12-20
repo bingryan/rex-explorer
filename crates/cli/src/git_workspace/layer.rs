@@ -485,8 +485,19 @@ fn approx_bounds(a: Bounds, b: Bounds) -> bool {
     a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-9)
 }
 
-/// Safety cap on consecutive top-edge push steps without a new motion event.
+/// Safety cap on consecutive top-edge push steps while the pointer reports
+/// pane row 0.
 const MAX_EDGE_PUSH_STEPS: u32 = 200;
+/// A one-cell reversal is ignored until a second event confirms it or it
+/// persists this long.
+const FLIP_CONFIRM_DELAY: Duration = Duration::from_millis(80);
+
+#[derive(Debug, Clone, Copy)]
+struct FlipCandidate {
+    target: i64,
+    first_seen: Instant,
+    count: u32,
+}
 
 #[derive(Debug, Clone, Copy)]
 struct DragState {
@@ -502,17 +513,17 @@ struct DragState {
     origin_row: i64,
     previous_col: i64,
     previous_row: i64,
-    last_abs_x: f64,
-    last_abs_y: f64,
     requested_col: i64,
     requested_row: i64,
     in_flight: bool,
     pending_p: Option<(f64, f64, Instant)>,
-    /// Whether the last accepted motion event reported the pane's top row.
-    last_y_zero: bool,
-    /// Whether the top-edge push should keep stepping after each landed move.
-    edge_push: bool,
-    /// Consecutive push steps since the last new motion event.
+    /// Direction of the last applied move on each axis, if any.
+    last_col_dir: i64,
+    last_row_dir: i64,
+    /// Unconfirmed one-cell reversal candidate per axis.
+    pending_col_flip: Option<FlipCandidate>,
+    pending_row_flip: Option<FlipCandidate>,
+    /// Consecutive top-edge push steps while the pointer stays at row 0.
     push_steps: u32,
 }
 
@@ -546,55 +557,79 @@ impl DragState {
     }
 
     /// Target origin from a motion event captured while a resize was in
-    /// flight. It may have been produced before the move landed (relative to
-    /// `previous_origin`) or after it landed (relative to `origin`); pick the
-    /// candidate closest to the last accepted cursor position.
+    /// flight. The pane coordinates were reported while the layer was still
+    /// at the previous origin, so resolve them against that origin.
     fn replay_target(&mut self, x: f64, y: f64) -> (i64, i64) {
-        let new_x = self.origin_col as f64 + x;
-        let new_y = self.origin_row as f64 + y;
-        let old_x = self.previous_col as f64 + x;
-        let old_y = self.previous_row as f64 + y;
-        let dist_new = (new_x - self.last_abs_x).powi(2) + (new_y - self.last_abs_y).powi(2);
-        let dist_old = (old_x - self.last_abs_x).powi(2) + (old_y - self.last_abs_y).powi(2);
-        let (abs_x, abs_y) = if dist_new <= dist_old {
-            (new_x, new_y)
-        } else {
-            (old_x, old_y)
-        };
+        let abs_x = self.previous_col as f64 + x;
+        let abs_y = self.previous_row as f64 + y;
         self.resolve_motion(y, abs_x, abs_y)
     }
 
     /// Resolve one motion event at pane `(x, y)` against an absolute cursor
-    /// position. Only the top edge needs edge push: the drag handle is the
-    /// pane's top two rows, and pane-relative mouse reports cannot go above
-    /// row 0, so upward travel stalls once the pointer leaves the top edge
-    /// (the terminal either clamps `y` to 0 or stops reporting motion).
-    /// Left, right and down have room inside the pane, so they never need a
-    /// synthetic push.
+    /// position. The drag handle is the title row (row 1) only, so an event
+    /// at pane row 0 unambiguously means the pointer moved above the grab
+    /// row. Its absolute position maps to one row above the current origin,
+    /// so each new row-0 event requests one more upward step; a stale event
+    /// replayed against its original origin maps back to the landed origin
+    /// and does not push twice. Once the layer moves up under the pointer
+    /// the pane row grows back to >= 1 and the push stops by itself.
     fn resolve_motion(&mut self, y: f64, abs_x: f64, abs_y: f64) -> (i64, i64) {
-        self.last_abs_x = abs_x;
-        self.last_abs_y = abs_y;
-        self.push_steps = 0;
         let col = (abs_x - self.grab_x).round() as i64;
         let raw_row = (abs_y - self.grab_y).round() as i64;
-        if y == 0.0 {
-            let previous_at_top = self.last_y_zero;
-            self.last_y_zero = true;
-            if raw_row < self.origin_row || previous_at_top {
-                self.edge_push = true;
+        let row = if y == 0.0 {
+            if raw_row < self.origin_row {
+                if self.push_steps >= MAX_EDGE_PUSH_STEPS {
+                    self.origin_row
+                } else {
+                    self.push_steps += 1;
+                    raw_row
+                }
+            } else {
+                raw_row
             }
         } else {
-            self.last_y_zero = false;
-            self.edge_push = false;
+            self.push_steps = 0;
+            raw_row
+        };
+        self.clamp_origin(col, row)
+    }
+
+    /// Apply the one-cell reversal deadband to one axis. A target exactly
+    /// one cell opposite to the last applied move is held at the current
+    /// origin until a second event confirms it or it persists 80 ms.
+    fn accept_axis(
+        pending: &mut Option<FlipCandidate>,
+        last_dir: i64,
+        origin: i64,
+        target: i64,
+        now: Instant,
+    ) -> i64 {
+        let delta = target - origin;
+        if last_dir == 0 || delta != -last_dir {
+            *pending = None;
+            return target;
         }
-        if self.edge_push {
-            if self.origin_row <= 0 {
-                self.edge_push = false;
-                return self.clamp_origin(col, 0);
+        match pending {
+            Some(candidate) if candidate.target == target => {
+                candidate.count += 1;
+                if candidate.count >= 2
+                    || now.saturating_duration_since(candidate.first_seen) >= FLIP_CONFIRM_DELAY
+                {
+                    *pending = None;
+                    target
+                } else {
+                    origin
+                }
             }
-            return self.clamp_origin(col, self.origin_row - 1);
+            _ => {
+                *pending = Some(FlipCandidate {
+                    target,
+                    first_seen: now,
+                    count: 1,
+                });
+                origin
+            }
         }
-        self.clamp_origin(col, raw_row)
     }
 }
 
@@ -707,10 +742,14 @@ impl LayerController {
         self.pending_save = Some((self.saved_bounds, now));
     }
 
-    /// Start a drag from the title row (or its top padding row) at `(x, y)`.
-    /// `pane_cols`/`pane_rows` are the pane's own terminal size, used only
-    /// when Rex has not reported the pane's rendered cells yet.
+    /// Start a drag from the title row (row 1) at `(x, y)`. The padding row
+    /// above it is not a grab zone. `pane_cols`/`pane_rows` are the pane's
+    /// own terminal size, used only when Rex has not reported the pane's
+    /// rendered cells yet.
     pub fn drag_start(&mut self, x: usize, y: usize, pane_cols: usize, pane_rows: usize) -> bool {
+        if y != 1 {
+            return false;
+        }
         let Some(layer) = &self.layer else {
             return false;
         };
@@ -739,14 +778,14 @@ impl LayerController {
             origin_row: 0,
             previous_col: 0,
             previous_row: 0,
-            last_abs_x: 0.0,
-            last_abs_y: 0.0,
             requested_col: 0,
             requested_row: 0,
             in_flight: false,
             pending_p: None,
-            last_y_zero: y == 0,
-            edge_push: false,
+            last_col_dir: 0,
+            last_row_dir: 0,
+            pending_col_flip: None,
+            pending_row_flip: None,
             push_steps: 0,
         };
         let origin_col = (bounds[0] * window_cols).round() as i64;
@@ -758,8 +797,6 @@ impl LayerController {
         drag.previous_row = origin_row;
         drag.requested_col = origin_col;
         drag.requested_row = origin_row;
-        drag.last_abs_x = origin_col as f64 + x as f64;
-        drag.last_abs_y = origin_row as f64 + y as f64;
         self.drag = Some(drag);
         self.pending_view = None;
         true
@@ -779,7 +816,6 @@ impl LayerController {
     pub fn drag_move(&mut self, x: usize, y: usize, now: Instant) -> Option<Bounds> {
         let (col, row) = {
             let drag = self.drag.as_mut()?;
-            drag.push_steps = 0;
             if drag.in_flight {
                 drag.pending_p = Some((x as f64, y as f64, now));
                 return None;
@@ -791,8 +827,33 @@ impl LayerController {
 
     fn issue_move(&mut self, col: i64, row: i64, now: Instant) -> Option<Bounds> {
         let drag = self.drag.as_mut()?;
-        if drag.in_flight || (col == drag.origin_col && row == drag.origin_row) {
+        if drag.in_flight {
             return None;
+        }
+        let col = DragState::accept_axis(
+            &mut drag.pending_col_flip,
+            drag.last_col_dir,
+            drag.origin_col,
+            col,
+            now,
+        );
+        let row = DragState::accept_axis(
+            &mut drag.pending_row_flip,
+            drag.last_row_dir,
+            drag.origin_row,
+            row,
+            now,
+        );
+        if col == drag.origin_col && row == drag.origin_row {
+            return None;
+        }
+        let delta_col = col - drag.origin_col;
+        let delta_row = row - drag.origin_row;
+        if delta_col != 0 {
+            drag.last_col_dir = delta_col.signum();
+        }
+        if delta_row != 0 {
+            drag.last_row_dir = delta_row.signum();
         }
         drag.in_flight = true;
         drag.requested_col = col;
@@ -837,16 +898,6 @@ impl LayerController {
             let pending = if let Some((x, y, now)) = drag.pending_p.take() {
                 let (target_col, target_row) = drag.replay_target(x, y);
                 Some((target_col, target_row, now))
-            } else if drag.edge_push {
-                if drag.origin_row <= 0 || drag.push_steps >= MAX_EDGE_PUSH_STEPS {
-                    drag.edge_push = false;
-                    None
-                } else {
-                    drag.push_steps += 1;
-                    let col = (drag.last_abs_x - drag.grab_x).round() as i64;
-                    let (col, row) = drag.clamp_origin(col, drag.origin_row - 1);
-                    Some((col, row, Instant::now()))
-                }
             } else {
                 None
             };
@@ -1549,17 +1600,23 @@ mod tests {
         let window = (168, 50);
         let layer = (80, 20);
         let origin = (20, 10);
-        let grab = (30usize, 10usize);
+        let grab = (30usize, 1usize);
         for chrome in [(0i64, 0i64), (1, 1)] {
             let base = (
                 origin.0 + chrome.0 + grab.0 as i64,
                 origin.1 + chrome.1 + grab.1 as i64,
             );
+            // Top-edge pushes are event-driven and one move is in flight at a
+            // time, so hold the pointer at the final cell long enough for the
+            // layer to settle under it at the highest latency.
+            let mut up: Vec<(i64, i64)> = (1..=8).map(|i| (base.0, base.1 - i)).collect();
+            let up_end = *up.last().unwrap();
+            up.extend(std::iter::repeat_n(up_end, 120));
             let paths: Vec<(&str, Vec<(i64, i64)>)> = vec![
                 ("right", (1..=20).map(|i| (base.0 + i, base.1)).collect()),
                 ("left", (1..=20).map(|i| (base.0 - i, base.1)).collect()),
                 ("down", (1..=8).map(|i| (base.0, base.1 + i)).collect()),
-                ("up", (1..=8).map(|i| (base.0, base.1 - i)).collect()),
+                ("up", up),
                 (
                     "diagonal",
                     (1..=8).map(|i| (base.0 + i, base.1 + i)).collect(),
@@ -1645,6 +1702,160 @@ mod tests {
     }
 
     #[test]
+    fn one_cell_reversal_waits_for_confirmation() {
+        let mut ctl = LayerController::new(DEFAULT_BOUNDS);
+        ctl.set_pane_cells(50, 20);
+        ctl.set_initial_layer(own_layer());
+        let t0 = Instant::now();
+        assert!(ctl.drag_start(10, 1, 50, 20));
+        // Move right 5 cells.
+        assert!(ctl.drag_move(15, 1, t0).is_some());
+        ctl.finish_resize();
+        let origin = (ctl.current_bounds[0] * 100.0).round() as i64;
+        // One cell back left is ignored on the first event.
+        assert!(
+            ctl.drag_move(9, 1, t0 + Duration::from_millis(10))
+                .is_none()
+        );
+        // The same target on a second event is confirmed.
+        let confirmed = ctl
+            .drag_move(9, 1, t0 + Duration::from_millis(20))
+            .expect("confirmed reversal");
+        assert!((confirmed[0] * 100.0).round() as i64 == origin - 1);
+        ctl.finish_resize();
+        // A two-cell reversal the other way applies immediately.
+        let larger = ctl
+            .drag_move(12, 1, t0 + Duration::from_millis(30))
+            .expect("larger reversal");
+        assert!((larger[0] * 100.0).round() as i64 == origin + 1);
+    }
+
+    #[test]
+    fn grab_on_padding_row_does_not_start_a_drag() {
+        let mut ctl = LayerController::new(DEFAULT_BOUNDS);
+        ctl.set_initial_layer(own_layer());
+        assert!(!ctl.drag_start(10, 0, 50, 20));
+        assert!(ctl.drag_move(20, 1, Instant::now()).is_none());
+    }
+
+    #[test]
+    fn title_row_horizontal_and_vertical_drags_keep_the_other_axis_fixed() {
+        let window = (168, 50);
+        let layer = (80, 20);
+        let origin = (20, 10);
+        let grab = (30usize, 1usize);
+        for chrome in [(0i64, 0i64), (1, 1)] {
+            let base = (
+                origin.0 + chrome.0 + grab.0 as i64,
+                origin.1 + chrome.1 + grab.1 as i64,
+            );
+            for latency in [0usize, 1, 3, 8] {
+                let path: Vec<(i64, i64)> = (1..=20).map(|i| (base.0 + i, base.1)).collect();
+                let result = simulate_drag(
+                    sim_setup(window, layer, origin, grab, chrome),
+                    latency,
+                    &path,
+                );
+                assert!(
+                    result.actual_origins.iter().all(|o| o.1 == origin.1),
+                    "horizontal title drag changed y: chrome={chrome:?} latency={latency} {:?}",
+                    result.actual_origins
+                );
+                assert!(
+                    result.requested_origins.iter().all(|o| o.1 == origin.1),
+                    "horizontal title drag requested y change: chrome={chrome:?} latency={latency}"
+                );
+
+                let path: Vec<(i64, i64)> = (1..=8).map(|i| (base.0, base.1 + i)).collect();
+                let result = simulate_drag(
+                    sim_setup(window, layer, origin, grab, chrome),
+                    latency,
+                    &path,
+                );
+                assert!(
+                    result.actual_origins.iter().all(|o| o.0 == origin.0),
+                    "vertical title drag changed x: chrome={chrome:?} latency={latency} {:?}",
+                    result.actual_origins
+                );
+                assert!(
+                    result.requested_origins.iter().all(|o| o.0 == origin.0),
+                    "vertical title drag requested x change: chrome={chrome:?} latency={latency}"
+                );
+            }
+        }
+    }
+
+    fn axis_reversals(points: &[(i64, i64)], axis: usize) -> usize {
+        let mut last_dir = 0i64;
+        let mut reversals = 0usize;
+        for pair in points.windows(2) {
+            let delta = if axis == 0 {
+                pair[1].0 - pair[0].0
+            } else {
+                pair[1].1 - pair[0].1
+            };
+            if delta != 0 {
+                let dir = delta.signum();
+                if last_dir != 0 && dir != last_dir {
+                    reversals += 1;
+                }
+                last_dir = dir;
+            }
+        }
+        reversals
+    }
+
+    #[test]
+    fn slow_drag_right_then_down_has_no_reversals() {
+        let window = (168, 50);
+        let layer = (80, 20);
+        let origin = (20, 10);
+        let grab = (30usize, 1usize);
+        for chrome in [(0i64, 0i64), (1, 1)] {
+            let base = (
+                origin.0 + chrome.0 + grab.0 as i64,
+                origin.1 + chrome.1 + grab.1 as i64,
+            );
+            let mut path: Vec<(i64, i64)> = (1..=20).map(|i| (base.0 + i, base.1)).collect();
+            path.extend((1..=10).map(|i| (base.0 + 20, base.1 + i)));
+            for latency in [0usize, 1, 3, 8] {
+                let result = simulate_drag(
+                    sim_setup(window, layer, origin, grab, chrome),
+                    latency,
+                    &path,
+                );
+                assert_eq!(
+                    result.final_origin,
+                    (origin.0 + 20, origin.1 + 10),
+                    "final origin chrome={chrome:?} latency={latency}"
+                );
+                assert_eq!(
+                    axis_reversals(&result.actual_origins, 0),
+                    0,
+                    "x reversed chrome={chrome:?} latency={latency}: {:?}",
+                    result.actual_origins
+                );
+                assert_eq!(
+                    axis_reversals(&result.actual_origins, 1),
+                    0,
+                    "y reversed chrome={chrome:?} latency={latency}: {:?}",
+                    result.actual_origins
+                );
+                assert_eq!(
+                    axis_reversals(&result.requested_origins, 0),
+                    0,
+                    "requested x reversed chrome={chrome:?} latency={latency}"
+                );
+                assert_eq!(
+                    axis_reversals(&result.requested_origins, 1),
+                    0,
+                    "requested y reversed chrome={chrome:?} latency={latency}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn drag_simulator_pushes_up_at_the_top_edge() {
         let window = (168, 50);
         let layer = (80, 20);
@@ -1654,52 +1865,95 @@ mod tests {
             for chrome in [(0i64, 0i64), (1, 1)] {
                 for latency in [0usize, 1, 3, 8] {
                     let label = format!("edge={edge:?} chrome={chrome:?} latency={latency}");
-
-                    // Straight up from a row-0 grab. The first motion event
-                    // is still on the top row; the rest leave the pane.
-                    let grab = (30usize, 0usize);
-                    let base = (
-                        origin.0 + chrome.0 + grab.0 as i64,
-                        origin.1 + chrome.1 + grab.1 as i64,
-                    );
-                    let mut path = vec![(base.0, base.1)];
-                    path.extend((1..=15).map(|i| (base.0, base.1 - i)));
-                    let setup = SimSetup {
-                        edge,
-                        ..sim_setup(window, layer, origin, grab, chrome)
-                    };
-                    let result = simulate_drag(setup, latency, &path);
-                    assert_eq!(result.final_origin, (origin.0, 0), "row0 grab {label}");
-                    assert_monotonic_up_and_in_bounds(&result, window, layer, &label);
-                    assert_eq!(
-                        snap_origin(result.final_bounds, window),
-                        result.final_origin,
-                        "bounds disagree on row0 grab {label}"
-                    );
-
-                    // Straight up from a row-1 grab.
                     let grab = (30usize, 1usize);
                     let base = (
                         origin.0 + chrome.0 + grab.0 as i64,
                         origin.1 + chrome.1 + grab.1 as i64,
                     );
+
+                    // Straight up to the window top from the title row. Clamp
+                    // mode reports row 0 while above; Drop mode stops reporting.
+                    let mut path: Vec<(i64, i64)> =
+                        (1..=15).map(|i| (base.0, base.1 - i)).collect();
+                    let top = *path.last().unwrap();
+                    path.extend(std::iter::repeat_n(top, 140));
                     let setup = SimSetup {
                         edge,
                         ..sim_setup(window, layer, origin, grab, chrome)
                     };
-                    let path: Vec<(i64, i64)> = (1..=15).map(|i| (base.0, base.1 - i)).collect();
                     let result = simulate_drag(setup, latency, &path);
-                    assert_eq!(result.final_origin, (origin.0, 0), "row1 grab {label}");
+                    if edge == EdgeMode::Clamp {
+                        assert_eq!(result.final_origin, (origin.0, 0), "to top {label}");
+                    } else {
+                        assert!(
+                            result.final_origin.1 >= 0 && result.final_origin.1 < origin.1,
+                            "drop did not move up cleanly on {label}: {:?}",
+                            result.final_origin
+                        );
+                    }
+                    for &(_, row) in result
+                        .actual_origins
+                        .iter()
+                        .chain(result.requested_origins.iter())
+                    {
+                        assert!(row >= 0, "overshot top on {label}: {row}");
+                    }
                     assert_monotonic_up_and_in_bounds(&result, window, layer, &label);
+                    assert_eq!(
+                        snap_origin(result.final_bounds, window),
+                        result.final_origin,
+                        "bounds disagree on to top {label}"
+                    );
+
+                    // Up past the top edge, then back inside to the original
+                    // grab position: the layer reaches the target and stops
+                    // there, with no overshoot past the top or below origin.
+                    let mut path: Vec<(i64, i64)> =
+                        (1..=15).map(|i| (base.0, base.1 - i)).collect();
+                    path.extend((1..=15).map(|i| (base.0, base.1 - 15 + i)));
+                    let back_inside = *path.last().unwrap();
+                    path.extend(std::iter::repeat_n(back_inside, 140));
+                    let setup = SimSetup {
+                        edge,
+                        ..sim_setup(window, layer, origin, grab, chrome)
+                    };
+                    let result = simulate_drag(setup, latency, &path);
+                    assert_eq!(
+                        result.final_origin,
+                        (origin.0, origin.1),
+                        "back inside {label}"
+                    );
+                    for &(_, row) in result
+                        .actual_origins
+                        .iter()
+                        .chain(result.requested_origins.iter())
+                    {
+                        assert!(
+                            (0..=origin.1).contains(&row),
+                            "overshoot on {label}: row={row} origins={:?}",
+                            result.actual_origins
+                        );
+                    }
+                    assert_eq!(
+                        snap_origin(result.final_bounds, window),
+                        result.final_origin,
+                        "bounds disagree on back inside {label}"
+                    );
 
                     // Up-left diagonal: horizontal tracking continues from
                     // the absolute model while the top edge pushes up.
-                    let path: Vec<(i64, i64)> =
+                    let mut path: Vec<(i64, i64)> =
                         (1..=15).map(|i| (base.0 - i, base.1 - i)).collect();
+                    let end = *path.last().unwrap();
+                    path.extend(std::iter::repeat_n(end, 140));
+                    let setup = SimSetup {
+                        edge,
+                        ..sim_setup(window, layer, origin, grab, chrome)
+                    };
                     let result = simulate_drag(setup, latency, &path);
                     let travel_left = 15;
-                    assert_eq!(result.final_origin.1, 0, "diagonal {label}");
                     if edge == EdgeMode::Clamp {
+                        assert_eq!(result.final_origin.1, 0, "diagonal {label}");
                         assert_eq!(
                             result.final_origin.0,
                             (origin.0 - travel_left).clamp(0, max_col),
@@ -1742,28 +1996,13 @@ mod tests {
                         result.final_origin
                     );
                     assert_monotonic_up_and_in_bounds(&result, window, layer, &label);
-
-                    // Up to the window top: stops at row 0 without overshoot.
-                    let path: Vec<(i64, i64)> = (1..=10).map(|i| (base.0, base.1 - i)).collect();
-                    let setup = SimSetup {
-                        edge,
-                        ..sim_setup(window, layer, origin, grab, chrome)
-                    };
-                    let result = simulate_drag(setup, latency, &path);
-                    assert_eq!(result.final_origin, (origin.0, 0), "to top {label}");
-                    assert_eq!(
-                        result.requested_origins.last(),
-                        Some(&(origin.0, 0)),
-                        "push did not stop at the top {label}"
-                    );
-                    assert_monotonic_up_and_in_bounds(&result, window, layer, &label);
                 }
             }
         }
     }
 
     #[test]
-    fn edge_push_stops_after_cap_without_new_motion() {
+    fn edge_push_caps_consecutive_row_zero_events() {
         let window = (168, 1000);
         let layer = (80, 20);
         let origin = (20, 500);
@@ -1781,21 +2020,91 @@ mod tests {
             bounds,
             state: LayerState::Normal,
         });
-        assert!(ctl.drag_start(30, 0, layer.0, layer.1));
+        assert!(ctl.drag_start(30, 1, layer.0, layer.1));
         let now = Instant::now();
-        assert!(ctl.drag_move(30, 0, now).is_some(), "push starts");
-        let mut steps = 1u32;
-        while ctl.finish_resize().is_some() {
-            steps += 1;
-            assert!(
-                steps <= MAX_EDGE_PUSH_STEPS + 1,
-                "edge push never hit the safety cap"
-            );
+        let mut pushes = 0u32;
+        for _ in 0..(MAX_EDGE_PUSH_STEPS + 20) {
+            if ctl.drag_move(30, 0, now).is_some() {
+                pushes += 1;
+            }
+            ctl.finish_resize();
         }
-        assert_eq!(steps, MAX_EDGE_PUSH_STEPS + 1);
+        assert_eq!(pushes, MAX_EDGE_PUSH_STEPS);
         assert!(!ctl.resize_in_flight());
         let row = (ctl.current_bounds[1] * window.1 as f64).round() as i64;
-        assert_eq!(row, origin.1 - steps as i64);
+        assert_eq!(row, origin.1 - MAX_EDGE_PUSH_STEPS as i64);
         assert!(row > 0, "cap should stop before the window top: {row}");
+    }
+
+    #[test]
+    fn smooth_random_drags_never_reverse_more_than_the_pointer() {
+        let window = (168, 50);
+        let layer = (120, 30);
+        let origin = (20, 10);
+        let grab = (40usize, 1usize);
+        for chrome in [(0i64, 0i64), (1, 1)] {
+            for latency in [0usize, 1, 3] {
+                let mut seed = 0x1234_5678_9abc_def0u64;
+                for case in 0..40 {
+                    let mut next = || {
+                        seed = seed
+                            .wrapping_mul(6364136223846793005)
+                            .wrapping_add(1442695040888963407);
+                        (seed >> 33) as i64
+                    };
+                    let base = (
+                        origin.0 + chrome.0 + grab.0 as i64,
+                        origin.1 + chrome.1 + grab.1 as i64,
+                    );
+                    let mut cursor = base;
+                    let mut points = vec![cursor];
+                    let mut dx = 0i64;
+                    let mut dy = 0i64;
+                    for _ in 0..60 {
+                        let r = next() % 100;
+                        if r < 8 {
+                            dx = (next() % 3) - 1;
+                            dy = (next() % 3) - 1;
+                        } else if r < 14 {
+                            dx = -dx;
+                            dy = -dy;
+                        }
+                        if cursor.0 + dx < origin.0 + 5
+                            || cursor.0 + dx > origin.0 + layer.0 as i64 - 5
+                        {
+                            dx = -dx;
+                        }
+                        if cursor.1 + dy < origin.1 + 3
+                            || cursor.1 + dy > origin.1 + layer.1 as i64 - 3
+                        {
+                            dy = -dy;
+                        }
+                        cursor.0 += dx;
+                        cursor.1 += dy;
+                        points.push(cursor);
+                    }
+                    let path = points[1..].to_vec();
+                    let result = simulate_drag(
+                        sim_setup(window, layer, origin, grab, chrome),
+                        latency,
+                        &path,
+                    );
+                    for axis in 0..2 {
+                        let pointer_rev = axis_reversals(&points, axis);
+                        let actual_rev = axis_reversals(&result.actual_origins, axis);
+                        let requested_rev = axis_reversals(&result.requested_origins, axis);
+                        assert!(
+                            actual_rev <= pointer_rev,
+                            "case={case} axis={axis} actual reversals {actual_rev} > pointer {pointer_rev} chrome={chrome:?} latency={latency} points={points:?} origins={:?}",
+                            result.actual_origins
+                        );
+                        assert!(
+                            requested_rev <= pointer_rev,
+                            "case={case} axis={axis} requested reversals {requested_rev} > pointer {pointer_rev} chrome={chrome:?} latency={latency}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
