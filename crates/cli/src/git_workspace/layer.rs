@@ -921,6 +921,20 @@ mod tests {
     }
 
     #[test]
+    fn motion_without_a_title_press_never_moves_the_layer() {
+        let mut ctl = LayerController::new(DEFAULT_BOUNDS);
+        ctl.set_initial_layer(own_layer());
+        let t0 = Instant::now();
+        // Hover and drag motion before any title-row left press are ignored.
+        assert!(ctl.drag_move(20, 1, t0).is_none());
+        assert!(ctl.drag_start(10, 1, 50, 20));
+        assert!(ctl.drag_move(20, 1, t0).is_some());
+        // A release cancels the drag; later motion cannot move the layer.
+        ctl.drag_cancel();
+        assert!(ctl.drag_move(40, 1, t0).is_none());
+    }
+
+    #[test]
     fn drag_clamps_inside_the_window() {
         let mut ctl = LayerController::new(DEFAULT_BOUNDS);
         ctl.set_initial_layer(own_layer());

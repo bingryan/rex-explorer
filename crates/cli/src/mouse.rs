@@ -21,11 +21,16 @@ use std::io::{Read, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// `DECSET` with `1006, 1003, 1000` (SGR coordinates, all motion, button
-/// events) plus `?25l` hiding the terminal cursor: a live panel is painted
-/// output, not a prompt, and the visible cursor box under the frame looked
-/// like an input.
-const MOUSE_ON: &[u8] = b"\x1b[?1006h\x1b[?1004h\x1b[?1003h\x1b[?1002h\x1b[?1000h\x1b[?25l";
+/// `DECSET` with `1006` (SGR coordinates), `1004` (focus events), and
+/// `1000`/`1002`/`1003` (mouse tracking), plus `?25l` hiding the terminal
+/// cursor: a live panel is painted output, not a prompt, and the visible
+/// cursor box under the frame looked like an input.
+///
+/// 1000/1002/1003 are one mutually exclusive setting in the terminal: the
+/// last one set wins. 1003 must therefore come last so no-button motion
+/// (hover, SGR `b=35`) and button-motion (drag, SGR `b=32`) both reach the
+/// pane; ending with 1000 would leave plain press/release tracking only.
+const MOUSE_ON: &[u8] = b"\x1b[?1006h\x1b[?1004h\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?25l";
 /// The same modes off, the hand pointer reset, and the cursor visible again
 /// on exit.
 const MOUSE_OFF: &[u8] =
@@ -966,9 +971,17 @@ mod tests {
 
     #[test]
     fn mouse_mode_tracks_motion_and_resets_the_pointer() {
-        assert!(MOUSE_ON.windows(7).any(|w| w == b"\x1b[?1003"));
-        assert!(MOUSE_ON.windows(7).any(|w| w == b"\x1b[?1002"));
-        assert!(MOUSE_ON.windows(7).any(|w| w == b"\x1b[?1004"));
+        // 1000/1002/1003 are mutually exclusive; the last mode set wins, so
+        // the last tracking mode in MOUSE_ON must be 1003 (all motion).
+        let modes: Vec<u16> = parse_decset_modes(MOUSE_ON);
+        let last_tracking = modes
+            .iter()
+            .rev()
+            .find(|mode| matches!(**mode, 1000 | 1002 | 1003))
+            .copied();
+        assert_eq!(last_tracking, Some(1003), "modes: {modes:?}");
+        assert!(modes.contains(&1006), "SGR coordinates: {modes:?}");
+        assert!(modes.contains(&1004), "focus events: {modes:?}");
         assert!(MOUSE_OFF.windows(8).any(|w| w == b"\x1b[?1002l"));
         assert!(MOUSE_OFF.windows(8).any(|w| w == b"\x1b[?1004l"));
         assert!(
@@ -977,5 +990,30 @@ mod tests {
                 .any(|w| w == b"\x1b]22;default\x1b\\"),
             "leaving the panel must not leave a hand pointer behind"
         );
+    }
+
+    /// Parse every `ESC [ ? <mode> h` set in `bytes` in the order written.
+    fn parse_decset_modes(bytes: &[u8]) -> Vec<u16> {
+        let mut modes = Vec::new();
+        let mut i = 0;
+        while i + 3 < bytes.len() {
+            if &bytes[i..i + 3] == b"\x1b[?" {
+                let mut j = i + 3;
+                let mut mode = 0u16;
+                let mut digits = 0;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    mode = mode * 10 + u16::from(bytes[j] - b'0');
+                    digits += 1;
+                    j += 1;
+                }
+                if digits > 0 && j < bytes.len() && bytes[j] == b'h' {
+                    modes.push(mode);
+                    i = j + 1;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        modes
     }
 }

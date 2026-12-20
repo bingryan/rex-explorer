@@ -48,7 +48,7 @@ allow).
 | Piece | Location | Reuse for Git Workspace |
 |---|---|---|
 | Panel model / render / hit regions | `panel/model.rs`, `panel/render.rs`, `panel/input.rs` | Tab3 sidebar section follows the same pattern. `PanelView` gains `Git`; `ToolbarAction` gains `ViewGit`. |
-| SGR mouse + key reader | `mouse.rs` (`SgrReader`, `MouseMode`) | Reused by the workspace pane. Needs button-motion (`?1002h`) support for title drag. |
+| SGR mouse + key reader | `mouse.rs` (`SgrReader`, `MouseMode`) | Reused by the workspace pane. Enables `?1003h` last so both hover and button-motion (title drag) arrive. |
 | Viewer pane process + Unix socket | `viewer.rs` (`socket_path`, `ViewRequest`) | Pattern reused for the workspace pane's control socket. The viewer itself is read-only and is **not** the workspace pane. |
 | `RexClient` / `ActionWorker` / `ActionGate` | `panel/rex_client.rs` | Serializes Rex UI jobs inside one panel process with a 400 ms navigation debounce. Not suitable for Git writes (see §6.3). The sidebar keeps using it for its own Rex calls. |
 | Event watcher | `events.rs` | Leader panel streams `rex events --all --json`. The workspace pane runs its own session-scoped stream (§5.6). |
@@ -819,6 +819,11 @@ plugin runtime tests unchanged; panel lifecycle tests unchanged;
 Open from sidebar, drag, corner resize, minimize/restore, window switch,
 Cmd+W, commit flow with real dialogs, two windows on one repo (lock
 message).
+
+Title-bar drag and hover must be checked with a real pointer (trackpad or
+mouse) in the live pane, not with synthetic SGR bytes sent via `rex send`:
+synthetic reports bypass the terminal's mouse-tracking mode, so they still
+"work" even when the terminal never emits motion events.
 
 ---
 
