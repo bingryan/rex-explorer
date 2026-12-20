@@ -214,7 +214,19 @@ pub fn run(
                     remove_runtime_files(&session, own_block.as_deref());
                     break 'serve;
                 }
-                Ok(layer::LayerEvent::ResizeFinished) => layers.finish_resize(),
+                Ok(layer::LayerEvent::ResizeFinished) => {
+                    if let Some(bounds) = layers.finish_resize()
+                        && let Some(layer_id) = layers.layer_id().map(str::to_string)
+                    {
+                        submit_resize(
+                            Arc::clone(&rex),
+                            session.clone(),
+                            layer_id,
+                            bounds,
+                            layer_tx.clone(),
+                        );
+                    }
+                }
                 Ok(layer::LayerEvent::StreamEnded) => {}
                 Err(_) => break,
             }
@@ -301,7 +313,7 @@ pub fn run(
                         }
                         false
                     }
-                    input::Intent::Focus(false) => {
+                    input::Intent::Focus(false) | input::Intent::Release => {
                         layers.drag_cancel();
                         false
                     }

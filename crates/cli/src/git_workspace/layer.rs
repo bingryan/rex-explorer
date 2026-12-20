@@ -350,7 +350,6 @@ fn approx_bounds(a: Bounds, b: Bounds) -> bool {
 struct DragState {
     grab_x: f64,
     grab_y: f64,
-    start_bounds: Bounds,
     window_cols: f64,
     window_rows: f64,
 }
@@ -363,6 +362,8 @@ pub struct LayerController {
     pub maximized: bool,
     drag: Option<DragState>,
     resize_in_flight: bool,
+    inflight_delta: (f64, f64),
+    pending_move: Option<(f64, f64, Instant)>,
     pending_save: Option<(Bounds, Instant)>,
 }
 
@@ -376,6 +377,8 @@ impl LayerController {
             maximized: false,
             drag: None,
             resize_in_flight: false,
+            inflight_delta: (0.0, 0.0),
+            pending_move: None,
             pending_save: None,
         }
     }
@@ -392,6 +395,8 @@ impl LayerController {
         self.layer = Some(layer);
         self.drag = None;
         self.resize_in_flight = false;
+        self.inflight_delta = (0.0, 0.0);
+        self.pending_move = None;
         self.pending_save = None;
     }
 
@@ -411,6 +416,8 @@ impl LayerController {
             self.layer = None;
             self.drag = None;
             self.resize_in_flight = false;
+            self.inflight_delta = (0.0, 0.0);
+            self.pending_move = None;
             return;
         };
         let previous = self.current_bounds;
@@ -453,37 +460,52 @@ impl LayerController {
         self.drag = Some(DragState {
             grab_x: x as f64,
             grab_y: y as f64,
-            start_bounds: bounds,
             window_cols,
             window_rows,
         });
+        self.pending_move = None;
         true
     }
 
     pub fn drag_cancel(&mut self) {
         self.drag = None;
+        self.pending_move = None;
     }
 
-    /// Apply a drag motion. Returns the new bounds only when a resize should
-    /// be sent: while a previous `resize_layer` is still in flight the motion
-    /// is dropped (design §3.1 constraint 3).
+    /// Apply a drag motion. The pane coordinates move with the layer, so
+    /// each landed move shifts them back toward `grab_x`/`grab_y`; the new
+    /// bounds are therefore `current_bounds + (x - grab_x, y - grab_y)`
+    /// cells. While a previous `resize_layer` is in flight the latest target
+    /// is remembered and coalesced to one pending move, replayed on
+    /// `finish_resize` (design §3.1 constraint 3).
     pub fn drag_move(&mut self, x: usize, y: usize, now: Instant) -> Option<Bounds> {
+        self.drag?;
         if self.resize_in_flight {
+            self.pending_move = Some((x as f64, y as f64, now));
             return None;
         }
+        self.begin_move(x as f64, y as f64, now)
+    }
+
+    fn begin_move(&mut self, x: f64, y: f64, now: Instant) -> Option<Bounds> {
         let drag = self.drag?;
-        let dx = x as f64 - drag.grab_x;
-        let dy = y as f64 - drag.grab_y;
+        let dx = x - drag.grab_x;
+        let dy = y - drag.grab_y;
+        let current = self.current_bounds;
         let next = clamp_bounds([
-            drag.start_bounds[0] + dx / drag.window_cols,
-            drag.start_bounds[1] + dy / drag.window_rows,
-            drag.start_bounds[2],
-            drag.start_bounds[3],
+            current[0] + dx / drag.window_cols,
+            current[1] + dy / drag.window_rows,
+            current[2],
+            current[3],
         ]);
-        if approx_bounds(next, self.current_bounds) {
+        if approx_bounds(next, current) {
             return None;
         }
         self.resize_in_flight = true;
+        self.inflight_delta = (
+            (next[0] - current[0]) * drag.window_cols,
+            (next[1] - current[1]) * drag.window_rows,
+        );
         self.current_bounds = next;
         self.maximized = false;
         self.saved_bounds = next;
@@ -491,8 +513,15 @@ impl LayerController {
         Some(next)
     }
 
-    pub fn finish_resize(&mut self) {
+    /// A resize landed. Replay the latest coalesced motion, if any. Its
+    /// coordinates were captured before the layer moved, so shift them by
+    /// the landed delta to get the cursor's current pane position.
+    pub fn finish_resize(&mut self) -> Option<Bounds> {
         self.resize_in_flight = false;
+        let delta = std::mem::replace(&mut self.inflight_delta, (0.0, 0.0));
+        let (x, y, now) = self.pending_move.take()?;
+        self.drag?;
+        self.begin_move(x - delta.0, y - delta.1, now)
     }
 
     pub fn resize_in_flight(&self) -> bool {
@@ -734,7 +763,7 @@ mod tests {
     }
 
     #[test]
-    fn drag_throttle_drops_motion_while_resize_is_in_flight() {
+    fn drag_throttle_coalesces_and_replays_pending_move() {
         let mut ctl = LayerController::new(DEFAULT_BOUNDS);
         ctl.set_initial_layer(own_layer());
         // bounds w=0.5 over a 50-col pane -> a 100-col window.
@@ -743,16 +772,29 @@ mod tests {
         let first = ctl.drag_move(20, 1, t0).expect("first motion");
         assert!((first[0] - 0.3).abs() < 1e-9, "moved 10/100: {first:?}");
         assert!(ctl.resize_in_flight());
+        // Motion while in flight is remembered, not dropped.
+        assert!(
+            ctl.drag_move(25, 1, t0).is_none(),
+            "no resize while in flight"
+        );
         assert!(
             ctl.drag_move(30, 1, t0).is_none(),
-            "motion while in flight must be dropped"
+            "latest target coalesces"
         );
-        ctl.finish_resize();
-        let third = ctl.drag_move(30, 1, t0).expect("motion after completion");
+        // The first move landed: the pane shifted right 10 cells, so the
+        // cursor that was reported at pane x=30 is now at pane x=20, which
+        // is 10 cells right of the fixed grab point -> another +0.1.
+        let second = ctl.finish_resize().expect("pending move replays");
         assert!(
-            (third[0] - 0.4).abs() < 1e-9,
-            "second delta is from grab point: {third:?}"
+            (second[0] - 0.4).abs() < 1e-9,
+            "layer ends under the cursor, no snap-back: {second:?}"
         );
+        assert!(ctl.resize_in_flight());
+        assert!(ctl.finish_resize().is_none());
+        // After the move lands the pane coordinates sit near the grab point;
+        // further motion continues from the current bounds.
+        ctl.drag_cancel();
+        assert!(ctl.drag_move(40, 1, t0).is_none(), "release cancels drag");
     }
 
     #[test]

@@ -18,6 +18,7 @@ pub enum Intent {
     ScrollDown,
     Click(Click),
     Drag(Click),
+    Release,
     Hover(Click),
     Focus(bool),
     Wake,
@@ -30,6 +31,7 @@ pub fn map_input(input: PanelInput) -> Intent {
         PanelInput::RightClick(_) => Intent::None,
         PanelInput::Hover(click) => Intent::Hover(click),
         PanelInput::Drag(click) => Intent::Drag(click),
+        PanelInput::Release => Intent::Release,
         PanelInput::Focus(gained) => Intent::Focus(gained),
         PanelInput::Scroll(Scroll::Up) => Intent::ScrollUp,
         PanelInput::Scroll(Scroll::Down) => Intent::ScrollDown,
@@ -94,6 +96,7 @@ mod tests {
             map_input(PanelInput::Hover(Click { row: 1, col: 4 })),
             Intent::Hover(Click { row: 1, col: 4 })
         );
+        assert_eq!(map_input(PanelInput::Release), Intent::Release);
         assert_eq!(map_input(PanelInput::Scroll(Scroll::Up)), Intent::ScrollUp);
         assert_eq!(
             map_input(PanelInput::Scroll(Scroll::Down)),
@@ -106,12 +109,13 @@ mod tests {
     #[test]
     fn raw_sgr_stream_maps_to_drag_and_focus_intents() {
         let mut parser = SgrReader::new();
-        let inputs = parser.feed_inputs(b"\x1b[<32;8;5M\x1b[I\x1b[O");
+        let inputs = parser.feed_inputs(b"\x1b[<32;8;5M\x1b[<0;8;5m\x1b[I\x1b[O");
         let intents: Vec<Intent> = inputs.into_iter().map(map_input).collect();
         assert_eq!(
             intents,
             vec![
                 Intent::Drag(Click { row: 4, col: 7 }),
+                Intent::Release,
                 Intent::Focus(true),
                 Intent::Focus(false),
             ]

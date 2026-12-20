@@ -436,7 +436,7 @@ pub(crate) fn run_panel_with_client(
                         | crate::mouse::PanelInput::Drag(click) => {
                             mouse_at = Some(click);
                         }
-                        crate::mouse::PanelInput::Focus(_) => {}
+                        crate::mouse::PanelInput::Focus(_) | crate::mouse::PanelInput::Release => {}
                         crate::mouse::PanelInput::Key(key) => {
                             if help_open {
                                 if matches!(

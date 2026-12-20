@@ -298,8 +298,9 @@ pub(crate) fn handle_project_menu_input(
         crate::mouse::PanelInput::Hover(click) | crate::mouse::PanelInput::Drag(click) => {
             *mouse_at = Some(click);
         }
-        crate::mouse::PanelInput::Focus(_) => {}
-        crate::mouse::PanelInput::Scroll(_) => {}
+        crate::mouse::PanelInput::Focus(_)
+        | crate::mouse::PanelInput::Release
+        | crate::mouse::PanelInput::Scroll(_) => {}
         crate::mouse::PanelInput::Wake | crate::mouse::PanelInput::StructuralWake => {
             *needs_redraw = true;
         }

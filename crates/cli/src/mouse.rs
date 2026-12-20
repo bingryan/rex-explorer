@@ -84,6 +84,9 @@ pub enum PanelInput {
     /// Left-button motion (drag) at a 0-based cell. The workspace pane uses
     /// this to drag its floating layer; the panel treats it as hover.
     Drag(Click),
+    /// Left-button release. The workspace pane uses it to cancel a drag so a
+    /// later body drag cannot move the layer.
+    Release,
     /// Terminal focus gained (`ESC[I`) or lost (`ESC[O`).
     Focus(bool),
     Scroll(Scroll),
@@ -105,6 +108,7 @@ pub enum PanelInput {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SgrEvent {
     LeftPress { x: usize, y: usize },
+    LeftRelease,
     RightPress { x: usize, y: usize },
     Move { x: usize, y: usize },
     Drag { x: usize, y: usize },
@@ -120,7 +124,7 @@ enum SgrEvent {
 /// scroll; middle, horizontal wheel, extra buttons, and every release are
 /// discarded.
 fn parse_sgr(payload: &[u8], final_byte: u8) -> Option<SgrEvent> {
-    if final_byte != b'M' {
+    if final_byte != b'M' && final_byte != b'm' {
         return None;
     }
     let text = std::str::from_utf8(payload).ok()?;
@@ -138,6 +142,10 @@ fn parse_sgr(payload: &[u8], final_byte: u8) -> Option<SgrEvent> {
     // Modifier bits are 4 (shift), 8 (meta), 16 (ctrl); strip them and
     // look at the remaining button code. 64 is wheel up, 65 wheel down.
     let base = button & !0b11100;
+    if final_byte == b'm' {
+        // Only a left-button release matters (it ends a title drag).
+        return (base & 0b11 == 0 && base & 32 == 0).then_some(SgrEvent::LeftRelease);
+    }
     match base {
         64 => return Some(SgrEvent::Wheel(Scroll::Up)),
         65 => return Some(SgrEvent::Wheel(Scroll::Down)),
@@ -180,6 +188,7 @@ pub struct SgrReader {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RawEvent {
     LeftPress { x: usize, y: usize },
+    Release,
     RightPress { x: usize, y: usize },
     Move { x: usize, y: usize },
     Drag { x: usize, y: usize },
@@ -223,6 +232,7 @@ impl SgrReader {
                             if let Some(event) = parse_sgr(&bytes[start..end], final_byte) {
                                 out.push(match event {
                                     SgrEvent::LeftPress { x, y } => RawEvent::LeftPress { x, y },
+                                    SgrEvent::LeftRelease => RawEvent::Release,
                                     SgrEvent::RightPress { x, y } => RawEvent::RightPress { x, y },
                                     SgrEvent::Move { x, y } => RawEvent::Move { x, y },
                                     SgrEvent::Drag { x, y } => RawEvent::Drag { x, y },
@@ -321,6 +331,7 @@ impl SgrReader {
             .into_iter()
             .filter_map(|event| match event {
                 RawEvent::LeftPress { x, y } => Some(SgrEvent::LeftPress { x, y }),
+                RawEvent::Release => None,
                 RawEvent::RightPress { x, y } => Some(SgrEvent::RightPress { x, y }),
                 RawEvent::Move { x, y } => Some(SgrEvent::Move { x, y }),
                 RawEvent::Drag { x, y } => Some(SgrEvent::Drag { x, y }),
@@ -345,7 +356,8 @@ impl SgrReader {
                     row: y - 1,
                     col: x - 1,
                 }),
-                SgrEvent::RightPress { .. }
+                SgrEvent::LeftRelease
+                | SgrEvent::RightPress { .. }
                 | SgrEvent::Move { .. }
                 | SgrEvent::Drag { .. }
                 | SgrEvent::Wheel(_) => None,
@@ -361,6 +373,7 @@ impl SgrReader {
             .filter_map(|event| match event {
                 SgrEvent::Wheel(scroll) => Some(scroll),
                 SgrEvent::LeftPress { .. }
+                | SgrEvent::LeftRelease
                 | SgrEvent::RightPress { .. }
                 | SgrEvent::Move { .. }
                 | SgrEvent::Drag { .. } => None,
@@ -423,6 +436,7 @@ impl SgrReader {
                     row: y - 1,
                     col: x - 1,
                 }),
+                RawEvent::Release => PanelInput::Release,
                 RawEvent::RightPress { x, y } => PanelInput::RightClick(Click {
                     row: y - 1,
                     col: x - 1,
@@ -853,6 +867,20 @@ mod tests {
                 PanelInput::Scroll(Scroll::Up),
             ]
         );
+    }
+
+    #[test]
+    fn left_release_is_reported_and_other_releases_are_dropped() {
+        let mut parser = SgrReader::new();
+        assert_eq!(
+            parser.feed_inputs(b"\x1b[<0;6;4m"),
+            vec![PanelInput::Release]
+        );
+        assert!(SgrReader::clicks(b"\x1b[<0;6;4m").is_empty());
+        assert!(SgrReader::scrolls(b"\x1b[<0;6;4m").is_empty());
+        assert!(parser.feed_inputs(b"\x1b[<2;6;4m").is_empty(), "right");
+        assert!(parser.feed_inputs(b"\x1b[<1;6;4m").is_empty(), "middle");
+        assert!(parser.feed_inputs(b"\x1b[<32;6;4m").is_empty(), "motion");
     }
 
     #[test]
