@@ -4,8 +4,8 @@ use git_fixtures::*;
 use rex_explorer_core::git::repo::Oid;
 use rex_explorer_core::git::repo::discover;
 use rex_explorer_core::git::worktree::{
-    NewWorktree, add_worktree, ignored_entries, list_worktrees, parse_ignored_entries,
-    parse_worktree_list, prune_worktrees, remove_worktree, worktree_summary,
+    IgnoredDigest, NewWorktree, add_worktree, ignored_entries, list_worktrees,
+    parse_ignored_entries, parse_worktree_list, prune_worktrees, remove_worktree, worktree_summary,
 };
 
 fn require_git() -> bool {
@@ -329,13 +329,13 @@ fn remove_worktree_refuses_main_current_dirty_untracked_and_locked() {
     let root = init_repo_with_commit(&tmp);
     let ctx = discover(&root).unwrap();
 
-    let main_err = remove_worktree(&ctx, &root, 0).unwrap_err();
+    let main_err = remove_worktree(&ctx, &root, IgnoredDigest::default()).unwrap_err();
     assert!(main_err.to_string().contains("main worktree"), "{main_err}");
 
     let wt = tmp.path().join("wt");
     add_worktree(&ctx, &wt, NewWorktree::NewBranch("work".into())).unwrap();
     let wt_ctx = discover(&wt).unwrap();
-    let current_err = remove_worktree(&wt_ctx, &wt, 0).unwrap_err();
+    let current_err = remove_worktree(&wt_ctx, &wt, IgnoredDigest::default()).unwrap_err();
     assert!(
         current_err.to_string().contains("current worktree"),
         "{current_err}"
@@ -343,7 +343,7 @@ fn remove_worktree_refuses_main_current_dirty_untracked_and_locked() {
 
     // Dirty tracked file.
     std::fs::write(wt.join("a.txt"), "changed\n").unwrap();
-    let dirty_err = remove_worktree(&ctx, &wt, 0).unwrap_err();
+    let dirty_err = remove_worktree(&ctx, &wt, IgnoredDigest::default()).unwrap_err();
     assert!(
         dirty_err.to_string().contains("uncommitted changes"),
         "{dirty_err}"
@@ -352,7 +352,7 @@ fn remove_worktree_refuses_main_current_dirty_untracked_and_locked() {
 
     // Untracked file.
     std::fs::write(wt.join("untracked.txt"), "x\n").unwrap();
-    let untracked_err = remove_worktree(&ctx, &wt, 0).unwrap_err();
+    let untracked_err = remove_worktree(&ctx, &wt, IgnoredDigest::default()).unwrap_err();
     assert!(
         untracked_err.to_string().contains("uncommitted changes"),
         "{untracked_err}"
@@ -361,12 +361,13 @@ fn remove_worktree_refuses_main_current_dirty_untracked_and_locked() {
 
     // Locked.
     git_ok(&root, &["worktree", "lock", wt.to_str().unwrap()]);
-    let locked_err = remove_worktree(&ctx, &wt, 0).unwrap_err();
+    let locked_err = remove_worktree(&ctx, &wt, IgnoredDigest::default()).unwrap_err();
     assert!(locked_err.to_string().contains("locked"), "{locked_err}");
     git_ok(&root, &["worktree", "unlock", wt.to_str().unwrap()]);
 
     // Clean removal succeeds and keeps the branch.
-    remove_worktree(&ctx, &wt, 0).unwrap();
+    let ignored = ignored_entries(&wt).unwrap();
+    remove_worktree(&ctx, &wt, ignored.digest).unwrap();
     assert!(!wt.exists());
     let worktrees = list_worktrees(&ctx).unwrap();
     assert_eq!(worktrees.len(), 1);
@@ -435,7 +436,8 @@ fn worktree_summary_errors_and_remove_refuses_failed_summary() {
     // Break the linked worktree's git link so its summary errors.
     std::fs::remove_file(wt.join(".git")).unwrap();
     assert!(worktree_summary(&wt).is_err());
-    let err = remove_worktree(&ctx, &wt, 0).unwrap_err();
+    let err =
+        remove_worktree(&ctx, &wt, ignored_entries(&wt).unwrap_or_default().digest).unwrap_err();
     assert!(
         !err.to_string().is_empty(),
         "remove must propagate the summary error"
@@ -448,7 +450,14 @@ fn ignored_entries_are_counted_with_examples_and_capped_display() {
     let parsed =
         parse_ignored_entries(b"? untracked\0! .env\0! target/\0! node_modules/\0! extra.log\0");
     assert_eq!(parsed.count, 4);
-    assert_eq!(parsed.examples, vec![".env", "target/", "node_modules/"]);
+    assert_eq!(
+        parsed
+            .examples
+            .iter()
+            .map(|e| e.path.as_str())
+            .collect::<Vec<_>>(),
+        vec![".env", "target/", "node_modules/"]
+    );
     assert_eq!(parsed.count_label(), "4");
 
     let many: String = (0..201).map(|_| "! x\0").collect();
@@ -478,13 +487,119 @@ fn ignored_entries_are_counted_with_examples_and_capped_display() {
     let ignored = ignored_entries(&wt).unwrap();
     assert_eq!(ignored.count, 2, "{ignored:?}");
     assert!(
-        ignored.examples.contains(&".env".to_string()),
+        ignored.examples.iter().any(|e| e.path == ".env"),
         "{ignored:?}"
     );
-    assert!(
-        ignored.examples.contains(&"ignored/".to_string()),
-        "{ignored:?}"
+    let dir = ignored
+        .examples
+        .iter()
+        .find(|e| e.path == "ignored/")
+        .expect("ignored directory example");
+    assert!(dir.directory, "{ignored:?}");
+    assert_eq!(dir.files, 1, "{ignored:?}");
+    assert!(!dir.large, "{ignored:?}");
+}
+
+#[test]
+fn ignored_directory_examples_show_bounded_file_counts() {
+    let small = rex_explorer_core::git::worktree::IgnoredExample {
+        path: "target/".into(),
+        directory: true,
+        files: 1234,
+        large: false,
+    };
+    assert_eq!(small.label(), "target/ (directory, 1 234 files)");
+    let large = rex_explorer_core::git::worktree::IgnoredExample {
+        path: "target/".into(),
+        directory: true,
+        files: 10_000,
+        large: true,
+    };
+    assert_eq!(large.label(), "target/ (directory, 10 000+ files)");
+    let file = rex_explorer_core::git::worktree::IgnoredExample {
+        path: ".env".into(),
+        directory: false,
+        files: 0,
+        large: false,
+    };
+    assert_eq!(file.label(), ".env");
+}
+
+#[test]
+fn remove_worktree_aborts_when_ignored_directory_contents_change() {
+    if !require_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = init_repo_with_commit(&tmp);
+    commit_file(&root, ".gitignore", "target/\n", "ignore", 1_700_000_060);
+    let ctx = discover(&root).unwrap();
+    let wt = tmp.path().join("wt");
+    add_worktree(&ctx, &wt, NewWorktree::NewBranch("ignored-dir".into())).unwrap();
+    std::fs::create_dir(wt.join("target")).unwrap();
+    std::fs::write(wt.join("target/a.txt"), "a\n").unwrap();
+    let before = ignored_entries(&wt).unwrap();
+
+    // Same ignored entry count, new file inside the ignored directory.
+    std::fs::write(wt.join("target/c.txt"), "c\n").unwrap();
+    let err = remove_worktree(&ctx, &wt, before.digest).unwrap_err();
+    assert!(err.to_string().contains("confirm removal again"), "{err}");
+    assert!(wt.join("target/c.txt").is_file(), "worktree stays intact");
+    assert!(wt.join("target/a.txt").is_file(), "worktree stays intact");
+}
+
+#[test]
+fn remove_worktree_aborts_when_ignored_entry_set_changes_with_same_count() {
+    if !require_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = init_repo_with_commit(&tmp);
+    commit_file(
+        &root,
+        ".gitignore",
+        "*.env\n*.log\n",
+        "ignore",
+        1_700_000_060,
     );
+    let ctx = discover(&root).unwrap();
+    let wt = tmp.path().join("wt");
+    add_worktree(&ctx, &wt, NewWorktree::NewBranch("ignored-swap".into())).unwrap();
+    std::fs::write(wt.join(".env"), "SECRET=1\n").unwrap();
+    let before = ignored_entries(&wt).unwrap();
+
+    // Count stays the same: one ignored file is replaced by another.
+    std::fs::remove_file(wt.join(".env")).unwrap();
+    std::fs::write(wt.join("x.log"), "x\n").unwrap();
+    let err = remove_worktree(&ctx, &wt, before.digest).unwrap_err();
+    assert!(err.to_string().contains("confirm removal again"), "{err}");
+    assert!(wt.join("x.log").is_file(), "worktree stays intact");
+}
+
+#[test]
+fn remove_worktree_removes_when_ignored_contents_are_unchanged() {
+    if !require_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = init_repo_with_commit(&tmp);
+    commit_file(
+        &root,
+        ".gitignore",
+        "target/\n*.env\n",
+        "ignore",
+        1_700_000_060,
+    );
+    let ctx = discover(&root).unwrap();
+    let wt = tmp.path().join("wt");
+    add_worktree(&ctx, &wt, NewWorktree::NewBranch("ignored-ok".into())).unwrap();
+    std::fs::write(wt.join(".env"), "SECRET=1\n").unwrap();
+    std::fs::create_dir(wt.join("target")).unwrap();
+    std::fs::write(wt.join("target/a.txt"), "a\n").unwrap();
+    let before = ignored_entries(&wt).unwrap();
+
+    remove_worktree(&ctx, &wt, before.digest).unwrap();
+    assert!(!wt.exists(), "unchanged ignored contents still remove");
 }
 
 #[test]
@@ -499,19 +614,17 @@ fn remove_worktree_aborts_when_ignored_files_grew_since_confirmation() {
     let wt = tmp.path().join("wt");
     add_worktree(&ctx, &wt, NewWorktree::NewBranch("ignored".into())).unwrap();
     std::fs::write(wt.join(".env"), "SECRET=1\n").unwrap();
-
-    let err = remove_worktree(&ctx, &wt, 0).unwrap_err();
-    assert!(err.to_string().contains("confirm removal again"), "{err}");
-    assert!(wt.join(".env").is_file(), "worktree directory stays intact");
+    let before = ignored_entries(&wt).unwrap();
 
     std::fs::write(wt.join("second.env"), "SECRET=2\n").unwrap();
-    let err = remove_worktree(&ctx, &wt, 1).unwrap_err();
+    let err = remove_worktree(&ctx, &wt, before.digest).unwrap_err();
     assert!(err.to_string().contains("confirm removal again"), "{err}");
     assert!(
         wt.join("second.env").is_file(),
         "worktree directory stays intact"
     );
 
-    remove_worktree(&ctx, &wt, 2).unwrap();
+    let ignored = ignored_entries(&wt).unwrap();
+    remove_worktree(&ctx, &wt, ignored.digest).unwrap();
     assert!(!wt.exists());
 }

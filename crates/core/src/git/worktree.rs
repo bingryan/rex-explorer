@@ -2,6 +2,7 @@
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use std::ffi::OsString;
 
@@ -46,15 +47,60 @@ pub struct WorktreeSummary {
 pub const IGNORED_DISPLAY_CAP: u64 = 200;
 /// Example paths included in the remove confirmation.
 pub const MAX_IGNORED_EXAMPLES: usize = 3;
+/// Entry cap for one ignored directory's bounded walk summary.
+pub const IGNORED_WALK_MAX_ENTRIES: usize = 10_000;
+/// Time cap for one ignored directory's bounded walk summary.
+const IGNORED_WALK_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Fingerprint of the ignored entries snapshot shown in the remove dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct IgnoredDigest(pub u64);
+
+/// One ignored entry shown as an example in the remove confirmation.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct IgnoredExample {
+    pub path: String,
+    pub directory: bool,
+    /// Files inside the directory from the bounded walk; 0 for files.
+    pub files: u64,
+    /// True when the directory walk hit its entry or time cap.
+    pub large: bool,
+}
+
+impl IgnoredExample {
+    /// Dialog label: files stay bare, directories show their bounded count.
+    pub fn label(&self) -> String {
+        if !self.directory {
+            return self.path.clone();
+        }
+        if self.large {
+            format!(
+                "{} (directory, {}+ files)",
+                self.path,
+                format_count(IGNORED_WALK_MAX_ENTRIES as u64)
+            )
+        } else {
+            format!(
+                "{} (directory, {} {})",
+                self.path,
+                format_count(self.files),
+                if self.files == 1 { "file" } else { "files" }
+            )
+        }
+    }
+}
 
 /// Ignored entries present in a worktree (`! <path>` porcelain v2 records).
 /// `count` is the exact total found in the bounded status output; the confirm
 /// dialog displays `200+` above [`IGNORED_DISPLAY_CAP`]. `examples` keeps up to
-/// [`MAX_IGNORED_EXAMPLES`] relative paths for the dialog.
+/// [`MAX_IGNORED_EXAMPLES`] entries for the dialog. `digest` fingerprints the
+/// sorted entry list plus each ignored directory's bounded walk summary so the
+/// locked write can abort on any change.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct IgnoredEntries {
     pub count: u64,
-    pub examples: Vec<String>,
+    pub examples: Vec<IgnoredExample>,
+    pub digest: IgnoredDigest,
 }
 
 impl IgnoredEntries {
@@ -68,26 +114,147 @@ impl IgnoredEntries {
     }
 }
 
+fn format_count(value: u64) -> String {
+    let digits = value.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(' ');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+fn ignored_paths(raw: &[u8]) -> Vec<String> {
+    raw.split(|byte| *byte == 0)
+        .filter_map(|token| token.strip_prefix(b"! "))
+        .map(|path| String::from_utf8_lossy(path).into_owned())
+        .collect()
+}
+
+struct SnapshotEntry {
+    path: String,
+    directory: bool,
+    files: u64,
+    newest_mtime_ns: u128,
+    large: bool,
+}
+
+fn snapshot_examples(entries: &[SnapshotEntry]) -> Vec<IgnoredExample> {
+    entries
+        .iter()
+        .take(MAX_IGNORED_EXAMPLES)
+        .map(|entry| IgnoredExample {
+            path: entry.path.clone(),
+            directory: entry.directory,
+            files: entry.files,
+            large: entry.large,
+        })
+        .collect()
+}
+
+fn digest_snapshot(entries: &[SnapshotEntry]) -> IgnoredDigest {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    fn bytes(hash: &mut u64, data: &[u8]) {
+        for byte in data {
+            *hash ^= u64::from(*byte);
+            *hash = hash.wrapping_mul(PRIME);
+        }
+    }
+    let mut sorted: Vec<&SnapshotEntry> = entries.iter().collect();
+    sorted.sort_by(|left, right| left.path.cmp(&right.path));
+    let mut hash = OFFSET;
+    bytes(&mut hash, &(sorted.len() as u64).to_le_bytes());
+    for entry in sorted {
+        bytes(&mut hash, entry.path.as_bytes());
+        bytes(&mut hash, &[0xff, u8::from(entry.directory)]);
+        bytes(&mut hash, &entry.files.to_le_bytes());
+        bytes(&mut hash, &entry.newest_mtime_ns.to_le_bytes());
+        bytes(&mut hash, &[u8::from(entry.large)]);
+    }
+    IgnoredDigest(hash)
+}
+
 /// Parse `git status --porcelain=v2 --ignored=matching -z` records, counting
 /// ignored entries and keeping up to three examples.
 pub fn parse_ignored_entries(raw: &[u8]) -> IgnoredEntries {
-    let mut ignored = IgnoredEntries::default();
-    for token in raw.split(|byte| *byte == 0) {
-        let Some(path) = token.strip_prefix(b"! ") else {
-            continue;
-        };
-        ignored.count += 1;
-        if ignored.examples.len() < MAX_IGNORED_EXAMPLES {
-            ignored
-                .examples
-                .push(String::from_utf8_lossy(path).into_owned());
-        }
+    let paths = ignored_paths(raw);
+    let entries: Vec<SnapshotEntry> = paths
+        .iter()
+        .map(|path| SnapshotEntry {
+            path: path.clone(),
+            directory: path.ends_with('/'),
+            files: 0,
+            newest_mtime_ns: 0,
+            large: false,
+        })
+        .collect();
+    IgnoredEntries {
+        count: paths.len() as u64,
+        examples: snapshot_examples(&entries),
+        digest: digest_snapshot(&entries),
     }
-    ignored
 }
 
-/// Count ignored entries in the worktree at `path`. Git failures, timeouts,
-/// and truncated output are errors so callers can fail closed.
+struct DirSummary {
+    files: u64,
+    newest_mtime_ns: u128,
+    large: bool,
+}
+
+fn walk_ignored_dir(root: &Path) -> DirSummary {
+    let deadline = Instant::now() + IGNORED_WALK_TIMEOUT;
+    let mut summary = DirSummary {
+        files: 0,
+        newest_mtime_ns: 0,
+        large: false,
+    };
+    let mut visited = 0usize;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if visited >= IGNORED_WALK_MAX_ENTRIES || Instant::now() >= deadline {
+            summary.large = true;
+            break;
+        }
+        let Ok(read) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut children: Vec<_> = read.filter_map(Result::ok).collect();
+        children.sort_by_key(|entry| entry.file_name());
+        for child in children {
+            if visited >= IGNORED_WALK_MAX_ENTRIES || Instant::now() >= deadline {
+                summary.large = true;
+                break;
+            }
+            visited += 1;
+            let Ok(meta) = child.metadata() else {
+                continue;
+            };
+            if let Ok(modified) = meta.modified() {
+                let nanos = modified
+                    .duration_since(UNIX_EPOCH)
+                    .map(|duration| duration.as_nanos())
+                    .unwrap_or(0);
+                summary.newest_mtime_ns = summary.newest_mtime_ns.max(nanos);
+            }
+            if meta.is_dir() {
+                stack.push(child.path());
+            } else {
+                summary.files += 1;
+            }
+        }
+        if summary.large {
+            break;
+        }
+    }
+    summary
+}
+
+/// Snapshot ignored entries in the worktree at `path`, including a bounded
+/// walk summary for each ignored directory. Git failures, timeouts, and
+/// truncated output are errors so callers can fail closed.
 pub fn ignored_entries(path: &Path) -> Result<IgnoredEntries, GitError> {
     if !path.is_dir() {
         return Err(failed(format!(
@@ -109,7 +276,33 @@ pub fn ignored_entries(path: &Path) -> Result<IgnoredEntries, GitError> {
     if out.truncated {
         return Err(parse_error("ignored entries output truncated"));
     }
-    Ok(parse_ignored_entries(&out.stdout))
+    let paths = ignored_paths(&out.stdout);
+    let mut entries = Vec::with_capacity(paths.len());
+    for relative in &paths {
+        let full = path.join(relative);
+        let directory = relative.ends_with('/')
+            || std::fs::symlink_metadata(&full)
+                .map(|meta| meta.is_dir())
+                .unwrap_or(false);
+        let (files, newest_mtime_ns, large) = if directory {
+            let summary = walk_ignored_dir(&full);
+            (summary.files, summary.newest_mtime_ns, summary.large)
+        } else {
+            (0, 0, false)
+        };
+        entries.push(SnapshotEntry {
+            path: relative.clone(),
+            directory,
+            files,
+            newest_mtime_ns,
+            large,
+        });
+    }
+    Ok(IgnoredEntries {
+        count: paths.len() as u64,
+        examples: snapshot_examples(&entries),
+        digest: digest_snapshot(&entries),
+    })
 }
 
 fn path_from_bytes(bytes: &[u8]) -> PathBuf {
@@ -467,13 +660,14 @@ pub fn add_worktree(
 }
 
 /// Remove a clean, unlocked, non-main, non-current worktree without
-/// `--force`. The branch is kept. `expected_ignored` is the ignored-entry
-/// count shown in the confirmation dialog: if the count grew before the
-/// write, the removal aborts and asks for a new confirmation.
+/// `--force`. The branch is kept. `expected_ignored` is the digest of the
+/// ignored-entry snapshot shown in the confirmation dialog: if anything in
+/// that snapshot changed before the write, the removal aborts and asks for a
+/// new confirmation.
 pub fn remove_worktree(
     ctx: &RepositoryContext,
     path: &Path,
-    expected_ignored: u64,
+    expected_ignored: IgnoredDigest,
 ) -> Result<(), GitError> {
     if !path.is_absolute() {
         return Err(failed(format!(
@@ -524,9 +718,9 @@ pub fn remove_worktree(
         )));
     }
     let ignored = ignored_entries(&worktree.path)?;
-    if ignored.count > expected_ignored {
+    if ignored.digest != expected_ignored {
         return Err(failed(format!(
-            "ignored files in worktree changed since confirmation ({} now); confirm removal again: {}",
+            "ignored entries in worktree changed since confirmation ({} now); confirm removal again: {}",
             ignored.count_label(),
             worktree.path.display()
         )));
