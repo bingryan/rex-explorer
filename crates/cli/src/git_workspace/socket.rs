@@ -112,7 +112,12 @@ fn prepare_parent(path: &Path) -> std::io::Result<()> {
 /// Per-block control socket in the per-user runtime directory. The name is
 /// hashed and short so the path stays under the `sun_path` limit.
 pub fn socket_path(block_id: &str) -> PathBuf {
-    runtime_dir().join(format!("g-{:016x}.sock", short_hash(block_id)))
+    socket_path_in(&runtime_dir(), block_id)
+}
+
+/// Control socket path under an explicit runtime directory (tests and helpers).
+pub fn socket_path_in(dir: &Path, block_id: &str) -> PathBuf {
+    dir.join(format!("g-{:016x}.sock", short_hash(block_id)))
 }
 
 /// Per-block state file in the per-user runtime directory (one workspace
@@ -589,8 +594,18 @@ pub fn write_owner_state(
     window_id: &str,
     repo_root: &Path,
 ) -> std::io::Result<PathBuf> {
-    ensure_runtime_dir()?;
-    let path = state_path(block_id);
+    write_owner_state_in(&runtime_dir(), block_id, window_id, repo_root)
+}
+
+/// Write the owner stub under an explicit runtime directory (tests and helpers).
+pub fn write_owner_state_in(
+    dir: &Path,
+    block_id: &str,
+    window_id: &str,
+    repo_root: &Path,
+) -> std::io::Result<PathBuf> {
+    ensure_private_dir(dir)?;
+    let path = state_path_in(dir, block_id);
     write_owner_state_at(&path, block_id, window_id, repo_root)?;
     Ok(path)
 }

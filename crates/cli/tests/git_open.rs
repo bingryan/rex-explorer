@@ -96,6 +96,8 @@ struct Fixture {
     home: PathBuf,
     log: PathBuf,
     rex: PathBuf,
+    xdg_runtime: PathBuf,
+    runtime: PathBuf,
 }
 
 fn fixture(block_id: &str, state: Option<&str>, view: Option<Value>) -> Fixture {
@@ -107,12 +109,21 @@ fn fixture(block_id: &str, state: Option<&str>, view: Option<Value>) -> Fixture 
     let log = tmp.path().join("rex.log");
     let view = view.unwrap_or_else(|| view_fixture(block_id, state));
     let rex = fake_rex(tmp.path(), &view, &log);
+    // Keep the runtime path short: the control socket must fit in `sun_path`
+    // (104 bytes on macOS), and `tempdir()/runtime/rex-explorer/g-*.sock` is
+    // already over the limit.
+    let xdg_runtime = tmp.path().to_path_buf();
+    std::fs::set_permissions(&xdg_runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let runtime = xdg_runtime.join("rex-explorer");
+    socket::ensure_private_dir(&runtime).unwrap();
     Fixture {
         _tmp: tmp,
         repo,
         home,
         log,
         rex,
+        xdg_runtime,
+        runtime,
     }
 }
 
@@ -120,8 +131,8 @@ fn command(fx: &Fixture, args: &[&str]) -> Command {
     let mut cmd = bin();
     cmd.env("REX_EXPLORER_REX_BIN", &fx.rex)
         .env("HOME", &fx.home)
+        .env("XDG_RUNTIME_DIR", &fx.xdg_runtime)
         .env_remove("XDG_DATA_HOME")
-        .env_remove("XDG_RUNTIME_DIR")
         .env_remove("REX_EXPLORER_DRAG_TRACE")
         .args(args);
     cmd
@@ -216,7 +227,7 @@ fn open_new_layer_with_view(sidebar: Option<[f64; 4]>) -> (Fixture, Value) {
         String::from_utf8_lossy(&out.stderr)
     );
     let request = new_layer_request(&fx);
-    let _ = std::fs::remove_file(socket::state_path("block:new"));
+    let _ = std::fs::remove_file(socket::state_path_in(&fx.runtime, "block:new"));
     (fx, request)
 }
 
@@ -302,7 +313,7 @@ fn git_workspace_open_saved_bounds_win_over_sidebar_rule() {
     );
     let request = new_layer_request(&fx);
     assert_eq!(request["bounds"], json!([0.2, 0.1, 0.5, 0.6]));
-    let _ = std::fs::remove_file(socket::state_path("block:new"));
+    let _ = std::fs::remove_file(socket::state_path_in(&fx.runtime, "block:new"));
 }
 
 #[test]
@@ -341,7 +352,7 @@ fn git_workspace_open_invalid_saved_bounds_fall_back_to_sidebar_rule() {
     );
     let request = new_layer_request(&fx);
     assert_eq!(request["bounds"], json!([0.02, 0.06, 0.68, 0.84]));
-    let _ = std::fs::remove_file(socket::state_path("block:new"));
+    let _ = std::fs::remove_file(socket::state_path_in(&fx.runtime, "block:new"));
 }
 
 #[test]
@@ -352,9 +363,10 @@ fn git_workspace_open_reuses_a_minimized_layer() {
     }
     let block_id = format!("block:git-open-min-{}", unique_suffix());
     let fx = fixture(&block_id, Some("minimized"), None);
-    socket::write_owner_state(&block_id, "window:w1", &fx.repo).unwrap();
+    socket::write_owner_state_in(&fx.runtime, &block_id, "window:w1", &fx.repo).unwrap();
     let (tx, rx) = std::sync::mpsc::channel::<ControlMessage>();
-    let server = socket::ControlServer::bind_at(socket::socket_path(&block_id), tx).unwrap();
+    let server =
+        socket::ControlServer::bind_at(socket::socket_path_in(&fx.runtime, &block_id), tx).unwrap();
 
     let child = command(
         &fx,
@@ -409,7 +421,7 @@ fn git_workspace_open_reuses_a_minimized_layer() {
     assert!(log.contains("\"state\":\"normal\""), "{log}");
     assert!(log.contains("\"focus\":true"), "{log}");
     drop(server);
-    let _ = std::fs::remove_file(socket::state_path(&block_id));
+    let _ = std::fs::remove_file(socket::state_path_in(&fx.runtime, &block_id));
 }
 
 #[test]
@@ -420,9 +432,10 @@ fn git_workspace_open_reuses_a_normal_layer_and_navigates() {
     }
     let block_id = format!("block:git-open-normal-{}", unique_suffix());
     let fx = fixture(&block_id, None, None);
-    socket::write_owner_state(&block_id, "window:w1", &fx.repo).unwrap();
+    socket::write_owner_state_in(&fx.runtime, &block_id, "window:w1", &fx.repo).unwrap();
     let (tx, rx) = std::sync::mpsc::channel::<ControlMessage>();
-    let server = socket::ControlServer::bind_at(socket::socket_path(&block_id), tx).unwrap();
+    let server =
+        socket::ControlServer::bind_at(socket::socket_path_in(&fx.runtime, &block_id), tx).unwrap();
     let sha = "0123456789abcdef0123456789abcdef01234567";
 
     let child = command(
@@ -472,7 +485,7 @@ fn git_workspace_open_reuses_a_normal_layer_and_navigates() {
     assert!(log.contains("session.set_layer_state"), "{log}");
     assert!(log.contains("\"focus\":true"), "{log}");
     drop(server);
-    let _ = std::fs::remove_file(socket::state_path(&block_id));
+    let _ = std::fs::remove_file(socket::state_path_in(&fx.runtime, &block_id));
 }
 
 #[test]
@@ -540,7 +553,7 @@ fn git_workspace_open_creates_a_new_layer_when_missing() {
         !log.contains("REX_EXPLORER_DRAG_TRACE"),
         "trace env unset: {log}"
     );
-    let _ = std::fs::remove_file(socket::state_path("block:new"));
+    let _ = std::fs::remove_file(socket::state_path_in(&fx.runtime, "block:new"));
 }
 
 #[test]
@@ -591,7 +604,7 @@ fn git_workspace_open_forwards_drag_trace_env_to_new_layer() {
         )),
         "trace env must reach new_layer options: {log}"
     );
-    let _ = std::fs::remove_file(socket::state_path("block:new"));
+    let _ = std::fs::remove_file(socket::state_path_in(&fx.runtime, "block:new"));
 }
 
 #[test]
@@ -636,7 +649,7 @@ fn git_workspace_open_never_reuses_a_user_block_with_the_same_label() {
     let value: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(value["created"], true, "must create a fresh layer: {value}");
     assert_ne!(value["block_id"], block_id.as_str());
-    let _ = std::fs::remove_file(socket::state_path("block:new"));
+    let _ = std::fs::remove_file(socket::state_path_in(&fx.runtime, "block:new"));
 }
 
 #[test]
@@ -684,5 +697,5 @@ fn git_workspace_open_accepts_a_hyphen_prefixed_file() {
     );
     let log = log_text(&fx);
     assert!(log.contains("\"-x.md\""), "file passed to new_layer: {log}");
-    let _ = std::fs::remove_file(socket::state_path("block:new"));
+    let _ = std::fs::remove_file(socket::state_path_in(&fx.runtime, "block:new"));
 }
