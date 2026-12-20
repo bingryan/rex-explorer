@@ -483,6 +483,7 @@ pub(crate) fn run_panel_with_client(
                         &history,
                         action_notice.as_ref().map(|(message, _)| message.as_str()),
                         git_palette,
+                        mouse_at.map(|click| (click.row, click.col)),
                     )
                 };
                 // Close a stale context menu if the project disappeared
@@ -855,6 +856,12 @@ pub(crate) fn run_panel_with_client(
                         }
                         Some(PanelTarget::FoldGit { section }) => {
                             let key = format!("git:{section}");
+                            if !collapsed.remove(&key) {
+                                collapsed.insert(key);
+                            }
+                        }
+                        Some(PanelTarget::MoreGit { section }) => {
+                            let key = format!("git:{section}:all");
                             if !collapsed.remove(&key) {
                                 collapsed.insert(key);
                             }

@@ -86,6 +86,9 @@ pub enum PanelTarget {
     },
     /// Toggle a Tab3 section (CHANGES, COMMITS, BRANCHES, TAGS, STASHES).
     FoldGit { section: String },
+    /// Expand (`+N more`) or collapse (`◂ show less`) a Tab3 BRANCHES/TAGS
+    /// preview to its full list or back to two rows.
+    MoreGit { section: String },
     /// Open a commit in the Git workspace's Commit Detail view.
     OpenGitCommit {
         repo: std::path::PathBuf,
@@ -640,6 +643,7 @@ pub fn render_panel_frame_with_logos(
         history,
         None,
         palette,
+        None,
     )
 }
 
@@ -658,6 +662,7 @@ pub(crate) fn render_panel_frame_with_logos_and_status(
     history: &crate::history::HistoryFeed,
     status: Option<&str>,
     palette: Palette,
+    hover: Option<(usize, usize)>,
 ) -> PanelFrame {
     let rule_width = rule_width.max(1);
     let mut lines: Vec<String> = Vec::new();
@@ -687,6 +692,10 @@ pub(crate) fn render_panel_frame_with_logos_and_status(
     let (content, content_hits) = if model.view == PanelView::Git {
         let mut content = Vec::new();
         let mut content_hits = Vec::new();
+        let hover_content_row = hover.and_then(|(row, _)| {
+            row.checked_sub(lines.len())
+                .map(|offset| offset.saturating_add(scroll))
+        });
         render_git(
             model,
             palette,
@@ -694,6 +703,7 @@ pub(crate) fn render_panel_frame_with_logos_and_status(
             collapsed,
             &mut content,
             &mut content_hits,
+            hover_content_row,
         );
         (content, content_hits)
     } else {
@@ -2194,6 +2204,60 @@ fn render_git_commits(
     }
 }
 
+/// BRANCHES order: current first, then other locals by committer date, then
+/// remotes by committer date.
+fn ordered_branches(info: &GitHeaderInfo) -> Vec<&GitBranchRow> {
+    let mut current = Vec::new();
+    let mut locals = Vec::new();
+    let mut remotes = Vec::new();
+    for branch in &info.branches {
+        if branch.current {
+            current.push(branch);
+        } else if branch.remote {
+            remotes.push(branch);
+        } else {
+            locals.push(branch);
+        }
+    }
+    locals.sort_by_key(|branch| std::cmp::Reverse(branch.commit_time));
+    remotes.sort_by_key(|branch| std::cmp::Reverse(branch.commit_time));
+    current.into_iter().chain(locals).chain(remotes).collect()
+}
+
+/// TAGS order: most recent tagger/committer date first.
+fn ordered_tags(info: &GitHeaderInfo) -> Vec<&GitTagRow> {
+    let mut tags: Vec<&GitTagRow> = info.tags.iter().collect();
+    tags.sort_by_key(|tag| std::cmp::Reverse(tag.time));
+    tags
+}
+
+/// The dim `+N more` / `◂ show less` row under a BRANCHES/TAGS preview,
+/// painted with the link color while hovered.
+fn render_git_more_row(
+    palette: Palette,
+    width: usize,
+    lines: &mut Vec<String>,
+    hits: &mut Vec<HitRow>,
+    section: &str,
+    label: &str,
+    hover_content_row: Option<usize>,
+) {
+    let row_index = lines.len();
+    let text = cut_to(&format!("  {label}"), width);
+    let line = if hover_content_row == Some(row_index) {
+        palette.accent(&text)
+    } else {
+        palette.dim(&text)
+    };
+    lines.push(line);
+    hits.push(HitRow::whole_row(
+        row_index,
+        PanelTarget::MoreGit {
+            section: section.to_string(),
+        },
+    ));
+}
+
 /// Tab3's content: Repository header, CHANGES, COMMITS, and the ref sections.
 /// Non-repo roots show a dim note instead of an empty pane.
 pub(crate) fn render_git(
@@ -2203,6 +2267,7 @@ pub(crate) fn render_git(
     collapsed: &HashSet<String>,
     lines: &mut Vec<String>,
     hits: &mut Vec<HitRow>,
+    hover_content_row: Option<usize>,
 ) {
     let width = rule_width.max(1);
     let color = palette.depth() != ColorDepth::None;
@@ -2280,8 +2345,11 @@ pub(crate) fn render_git(
             }
             lines.push(String::new());
 
-            // BRANCHES / TAGS / STASHES (folded by default).
-            let branches_open = collapsed.contains("git:branches");
+            // BRANCHES / TAGS (open by default with a 2-row preview; the
+            // heading folds the whole section). STASHES stays folded by
+            // default with its existing presence-opens state.
+            let branches_folded = collapsed.contains("git:branches");
+            let branches_expanded = collapsed.contains("git:branches:all");
             let heading_row = lines.len();
             lines.push(with_meta(
                 color,
@@ -2295,8 +2363,32 @@ pub(crate) fn render_git(
                     section: "branches".to_string(),
                 },
             ));
-            if branches_open {
-                for branch in &info.branches {
+            if !branches_folded {
+                let ordered = ordered_branches(info);
+                let has_other_locals = ordered
+                    .iter()
+                    .any(|branch| !branch.current && !branch.remote);
+                let preview: Vec<&GitBranchRow> = if has_other_locals {
+                    ordered
+                        .iter()
+                        .copied()
+                        .filter(|branch| !branch.remote)
+                        .take(2)
+                        .collect()
+                } else {
+                    ordered.iter().copied().take(2).collect()
+                };
+                let shown: &[&GitBranchRow] = if branches_expanded {
+                    &ordered
+                } else {
+                    &preview
+                };
+                let hidden = if branches_expanded {
+                    0
+                } else {
+                    info.branches.len().saturating_sub(preview.len())
+                };
+                for branch in shown {
                     let name = sanitize_terminal_text(&branch.name);
                     let mut segments: Vec<(String, Style<'_>)> = Vec::new();
                     if branch.current {
@@ -2334,10 +2426,32 @@ pub(crate) fn render_git(
                         },
                     ));
                 }
+                if branches_expanded && info.branches.len() > 2 {
+                    render_git_more_row(
+                        palette,
+                        width,
+                        lines,
+                        hits,
+                        "branches",
+                        "◂ show less",
+                        hover_content_row,
+                    );
+                } else if hidden > 0 {
+                    render_git_more_row(
+                        palette,
+                        width,
+                        lines,
+                        hits,
+                        "branches",
+                        &format!("+{hidden} more"),
+                        hover_content_row,
+                    );
+                }
             }
             lines.push(String::new());
 
-            let tags_open = collapsed.contains("git:tags");
+            let tags_folded = collapsed.contains("git:tags");
+            let tags_expanded = collapsed.contains("git:tags:all");
             let heading_row = lines.len();
             lines.push(with_meta(
                 color,
@@ -2351,8 +2465,16 @@ pub(crate) fn render_git(
                     section: "tags".to_string(),
                 },
             ));
-            if tags_open {
-                for tag in &info.tags {
+            if !tags_folded {
+                let ordered = ordered_tags(info);
+                let preview: Vec<&GitTagRow> = ordered.iter().copied().take(2).collect();
+                let shown: &[&GitTagRow] = if tags_expanded { &ordered } else { &preview };
+                let hidden = if tags_expanded {
+                    0
+                } else {
+                    info.tags.len().saturating_sub(preview.len())
+                };
+                for tag in shown {
                     let short: String = tag.oid.chars().take(7).collect();
                     let name = sanitize_terminal_text(&tag.name);
                     let plain = format!("  {name}  {short}");
@@ -2370,6 +2492,27 @@ pub(crate) fn render_git(
                             oid: tag.oid.clone(),
                         },
                     ));
+                }
+                if tags_expanded && info.tags.len() > 2 {
+                    render_git_more_row(
+                        palette,
+                        width,
+                        lines,
+                        hits,
+                        "tags",
+                        "◂ show less",
+                        hover_content_row,
+                    );
+                } else if hidden > 0 {
+                    render_git_more_row(
+                        palette,
+                        width,
+                        lines,
+                        hits,
+                        "tags",
+                        &format!("+{hidden} more"),
+                        hover_content_row,
+                    );
                 }
             }
             lines.push(String::new());

@@ -108,6 +108,8 @@ pub struct GitBranchRow {
     /// True for `refs/remotes/*` rows (painted with the remote chip color).
     pub remote: bool,
     pub upstream: Option<(u32, u32)>,
+    /// Tip commit committer date (unix seconds).
+    pub commit_time: i64,
 }
 
 /// One row of the Tab3 TAGS section.
@@ -115,6 +117,8 @@ pub struct GitBranchRow {
 pub struct GitTagRow {
     pub name: String,
     pub oid: String,
+    /// Tagger date for annotated tags, else the commit's committer date.
+    pub time: i64,
 }
 
 /// One row of the Tab3 STASHES section.
@@ -396,6 +400,52 @@ fn compact_graph(
         .collect()
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+struct RefTimes {
+    committer: Option<i64>,
+    tagger: Option<i64>,
+    peeled_committer: Option<i64>,
+}
+
+/// Committer/tagger timestamps keyed by full ref name.
+fn ref_times(ctx: &RepositoryContext) -> HashMap<String, RefTimes> {
+    let mut map = HashMap::new();
+    let Ok(out) = GitCommand::read(
+        &ctx.root,
+        [
+            "for-each-ref",
+            "--format=%(refname)%1f%(committerdate:unix)%1f%(taggerdate:unix)%1f%(*committerdate:unix)",
+            "refs/heads",
+            "refs/remotes",
+            "refs/tags",
+        ],
+    )
+    .run()
+    else {
+        return map;
+    };
+    if out.truncated {
+        return map;
+    }
+    let parse = |value: Option<&str>| value.and_then(|text| text.trim().parse::<i64>().ok());
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split('\x1f');
+        let Some(name) = parts.next() else { continue };
+        map.insert(
+            name.to_string(),
+            RefTimes {
+                committer: parse(parts.next()),
+                tagger: parse(parts.next()),
+                peeled_committer: parse(parts.next()),
+            },
+        );
+    }
+    map
+}
+
 fn branch_upstreams(ctx: &RepositoryContext) -> HashMap<String, (u32, u32)> {
     let mut map = HashMap::new();
     let Ok(out) = GitCommand::read(
@@ -490,6 +540,7 @@ fn load_sections(ctx: &RepositoryContext) -> GitSections {
         _ => None,
     };
     let upstreams = branch_upstreams(ctx);
+    let times = ref_times(ctx);
     for kind in [RefKind::LocalBranch, RefKind::RemoteBranch] {
         for git_ref in refs.iter().filter(|git_ref| git_ref.kind == kind) {
             let current =
@@ -505,19 +556,33 @@ fn load_sections(ctx: &RepositoryContext) -> GitSections {
             } else {
                 None
             };
+            let full_name = match kind {
+                RefKind::LocalBranch => format!("refs/heads/{}", git_ref.name),
+                _ => format!("refs/remotes/{}", git_ref.name),
+            };
+            let commit_time = times
+                .get(&full_name)
+                .and_then(|time| time.committer.or(time.peeled_committer))
+                .unwrap_or(0);
             sections.branches.push(GitBranchRow {
                 name: git_ref.name.clone(),
                 oid: git_ref.target.as_str().to_string(),
                 current,
                 remote: kind == RefKind::RemoteBranch,
                 upstream,
+                commit_time,
             });
         }
     }
     for git_ref in refs.iter().filter(|git_ref| git_ref.kind == RefKind::Tag) {
+        let time = times
+            .get(&format!("refs/tags/{}", git_ref.name))
+            .and_then(|time| time.tagger.or(time.committer).or(time.peeled_committer))
+            .unwrap_or(0);
         sections.tags.push(GitTagRow {
             name: git_ref.name.clone(),
             oid: git_ref.target.as_str().to_string(),
+            time,
         });
     }
     sections
@@ -897,9 +962,12 @@ mod tests {
             .expect("feature branch");
         assert!(!feature.current);
         assert_eq!(feature.oid, feature_oid);
+        assert!(main.commit_time > 0, "branch committer date");
+        assert!(feature.commit_time > 0);
         assert_eq!(sections.tags.len(), 1);
         assert_eq!(sections.tags[0].name, "v1.0");
         assert_eq!(sections.tags[0].oid, feature_oid);
+        assert!(sections.tags[0].time > 0, "tag date");
         assert_eq!(sections.stashes.len(), 1);
         assert!(
             sections.stashes[0].subject.contains("wip stash"),
@@ -918,6 +986,76 @@ mod tests {
         if let (Some(remote), Some(local)) = (first_remote, last_local) {
             assert!(local < remote, "local branches precede remotes");
         }
+    }
+
+    #[test]
+    fn load_sections_reads_branch_committer_and_tag_tagger_dates() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        git_ok(&root, &["init", "-q", "-b", "main"]);
+        let run = |args: &[&str], date: &str| {
+            let out = std::process::Command::new("git")
+                .current_dir(&root)
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .env("GIT_AUTHOR_DATE", date)
+                .env("GIT_COMMITTER_DATE", date)
+                .args(args)
+                .output()
+                .expect("git spawns");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(
+            &["commit", "-q", "--allow-empty", "-m", "one"],
+            "2020-01-01T00:00:00Z",
+        );
+        run(&["tag", "-a", "v-old", "-m", "old"], "2020-01-02T00:00:00Z");
+        run(
+            &["commit", "-q", "--allow-empty", "-m", "two"],
+            "2021-01-01T00:00:00Z",
+        );
+        run(&["tag", "-a", "v-new", "-m", "new"], "2022-01-01T00:00:00Z");
+        run(&["tag", "light"], "2021-01-01T00:00:00Z");
+
+        let ctx = discover(&root).unwrap();
+        let sections = load_sections(&ctx);
+        let tag_time = |name: &str| {
+            sections
+                .tags
+                .iter()
+                .find(|tag| tag.name == name)
+                .unwrap()
+                .time
+        };
+        let old = tag_time("v-old");
+        let new = tag_time("v-new");
+        let light = tag_time("light");
+        assert!(new > old, "annotated tagger date: {new} > {old}");
+        assert!(
+            light > old,
+            "lightweight tag uses commit committer date: {light} > {old}"
+        );
+        assert_eq!(new, 1_640_995_200, "2022-01-01 tagger date");
+        let main = sections
+            .branches
+            .iter()
+            .find(|branch| branch.name == "main")
+            .unwrap();
+        assert_eq!(main.commit_time, 1_609_459_200, "2021-01-01 commit date");
     }
 
     #[test]
