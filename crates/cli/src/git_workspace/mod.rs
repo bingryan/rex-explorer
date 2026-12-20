@@ -35,20 +35,59 @@ pub(crate) fn is_floating_layer(layer: &serde_json::Value) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum OpenView {
     Changes,
+    FileDiff,
     Graph,
     Commit,
 }
 
-fn initial_view(view: OpenView, sha: Option<&str>, file: Option<&str>) -> Result<ViewState> {
+/// Which side of the changes a `--file` selection targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum OpenSide {
+    Staged,
+    Unstaged,
+}
+
+impl OpenSide {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OpenSide::Staged => "staged",
+            OpenSide::Unstaged => "unstaged",
+        }
+    }
+}
+
+impl From<OpenSide> for Side {
+    fn from(side: OpenSide) -> Self {
+        match side {
+            OpenSide::Staged => Side::Staged,
+            OpenSide::Unstaged => Side::Unstaged,
+        }
+    }
+}
+
+fn initial_view(
+    view: OpenView,
+    sha: Option<&str>,
+    file: Option<&str>,
+    side: OpenSide,
+) -> Result<ViewState> {
     match view {
         OpenView::Changes => {
             let selected = match file {
-                Some(path) => Some((Side::Unstaged, RepoPath::new(path)?)),
+                Some(path) => Some((side.into(), RepoPath::new(path)?)),
                 None => None,
             };
             Ok(ViewState::Changes {
                 filter: ChangesFilter::All,
                 selected,
+                scroll: 0,
+            })
+        }
+        OpenView::FileDiff => {
+            let path = file.ok_or_else(|| anyhow::anyhow!("--view file-diff requires --file"))?;
+            Ok(ViewState::Changes {
+                filter: ChangesFilter::All,
+                selected: Some((side.into(), RepoPath::new(path)?)),
                 scroll: 0,
             })
         }
@@ -68,16 +107,24 @@ fn initial_view(view: OpenView, sha: Option<&str>, file: Option<&str>) -> Result
     }
 }
 
-fn view_for_target(target: socket::NavigateTarget) -> ViewState {
+fn view_for_target(target: &socket::NavigateTarget) -> ViewState {
     match target {
         socket::NavigateTarget::Changes { file, side } => ViewState::Changes {
             filter: ChangesFilter::All,
-            selected: file.map(|path| (side, path)),
+            selected: file.clone().map(|path| (*side, path)),
             scroll: 0,
         },
-        socket::NavigateTarget::Graph { selected } => ViewState::Graph { selected, top: 0 },
+        socket::NavigateTarget::FileDiff { file, side } => ViewState::Changes {
+            filter: ChangesFilter::All,
+            selected: Some((*side, file.clone())),
+            scroll: 0,
+        },
+        socket::NavigateTarget::Graph { selected } => ViewState::Graph {
+            selected: selected.clone(),
+            top: 0,
+        },
         socket::NavigateTarget::Commit { id } => ViewState::Commit {
-            id,
+            id: id.clone(),
             selected_file: None,
             scroll: 0,
         },
@@ -411,6 +458,7 @@ pub fn run(
     view: OpenView,
     sha: Option<&str>,
     file: Option<&str>,
+    side: OpenSide,
 ) -> Result<()> {
     if session.trim().is_empty() {
         bail!("git-workspace requires --session");
@@ -419,8 +467,13 @@ pub fn run(
         bail!("git-workspace requires a tty");
     }
     let repo_ctx = discover(repo).context("discovering the repository")?;
-    let initial = initial_view(view, sha, file)?;
+    let initial = initial_view(view, sha, file, side)?;
     let mut state = GitWorkspaceState::with_view(repo_ctx, initial);
+    if view == OpenView::FileDiff
+        && let Some(path) = file
+    {
+        state.pending_file_diff = Some(RepoPath::new(path)?);
+    }
 
     let rex: Arc<dyn layer::RexLayer> = Arc::new(layer::SystemRexLayer::new());
     let bounds_file = layer::bounds_path(&crate::data_dir());
@@ -589,6 +642,7 @@ pub fn run(
                     }
                     if apply_changes_result(&mut state, generation, &repo_root, result) {
                         loaded_changes_gen = Some(generation);
+                        state.resolve_pending_file_diff();
                         query_redraw = true;
                     }
                 }
@@ -735,7 +789,11 @@ pub fn run(
                     paint(&mut out, &state, sync).map_err(|error| error.to_string())
                 }
                 socket::ControlRequest::Navigate(nav) => {
-                    let target_view = view_for_target(nav.target);
+                    let pending = match &nav.target {
+                        socket::NavigateTarget::FileDiff { file, .. } => Some(file.clone()),
+                        _ => None,
+                    };
+                    let target_view = view_for_target(&nav.target);
                     if state.repo.root == nav.repo.root {
                         state.navigate(target_view);
                     } else {
@@ -743,6 +801,8 @@ pub fn run(
                         state.view = target_view;
                         last_stamp = Some(RepoStamp::compute(&state.repo.root));
                     }
+                    state.pending_file_diff = pending;
+                    state.resolve_pending_file_diff();
                     sync_state(own_block.as_deref(), &state);
                     paint(&mut out, &state, sync).map_err(|error| error.to_string())
                 }

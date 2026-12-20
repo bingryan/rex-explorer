@@ -178,6 +178,7 @@ fn peer_uid(_stream: &UnixStream) -> std::io::Result<u32> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NavigateTarget {
     Changes { file: Option<RepoPath>, side: Side },
+    FileDiff { file: RepoPath, side: Side },
     Graph { selected: Option<Oid> },
     Commit { id: Oid },
 }
@@ -192,6 +193,16 @@ pub struct NavigateRequest {
 pub enum ControlRequest {
     Navigate(NavigateRequest),
     Refresh,
+}
+
+fn parse_side(value: Option<&Value>) -> Result<Side, String> {
+    match value {
+        Some(Value::String(side)) if side == "staged" => Ok(Side::Staged),
+        Some(Value::String(side)) if side == "unstaged" => Ok(Side::Unstaged),
+        Some(Value::String(side)) => Err(format!("unknown side: {side}")),
+        Some(_) => Err("target.side must be a string".to_string()),
+        None => Ok(Side::Unstaged),
+    }
 }
 
 /// Parse and validate one request line. Errors are human-readable reply text.
@@ -244,14 +255,18 @@ pub fn parse_request(line: &str) -> Result<ControlRequest, String> {
                         Some(Value::Null) | None => None,
                         Some(_) => return Err("target.file must be a string".to_string()),
                     };
-                    let side = match target_object.get("side") {
-                        Some(Value::String(side)) if side == "staged" => Side::Staged,
-                        Some(Value::String(side)) if side == "unstaged" => Side::Unstaged,
-                        Some(Value::String(side)) => return Err(format!("unknown side: {side}")),
-                        Some(_) => return Err("target.side must be a string".to_string()),
-                        None => Side::Unstaged,
-                    };
+                    let side = parse_side(target_object.get("side"))?;
                     NavigateTarget::Changes { file, side }
+                }
+                "file_diff" | "file-diff" => {
+                    let file = match target_object.get("file") {
+                        Some(Value::String(file)) => {
+                            RepoPath::new(file).map_err(|error| error.to_string())?
+                        }
+                        _ => return Err("file_diff target requires file".to_string()),
+                    };
+                    let side = parse_side(target_object.get("side"))?;
+                    NavigateTarget::FileDiff { file, side }
                 }
                 "graph" => {
                     let selected = match target_object.get("sha") {
@@ -737,6 +752,21 @@ mod tests {
                 nav.target,
                 NavigateTarget::Commit {
                     id: Oid::new(sha).unwrap()
+                }
+            ),
+            other => panic!("expected navigate, got {other:?}"),
+        }
+
+        let file_diff = parse_request(&format!(
+            r#"{{"v":1,"op":"navigate","repo_root":{root_str:?},"target":{{"kind":"file_diff","file":"src/a.rs","side":"staged"}}}}"#
+        ))
+        .unwrap();
+        match file_diff {
+            ControlRequest::Navigate(nav) => assert_eq!(
+                nav.target,
+                NavigateTarget::FileDiff {
+                    file: RepoPath::new("src/a.rs").unwrap(),
+                    side: Side::Staged,
                 }
             ),
             other => panic!("expected navigate, got {other:?}"),

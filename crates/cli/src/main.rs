@@ -124,6 +124,9 @@ enum Commands {
         /// File to select
         #[arg(long, allow_hyphen_values = true)]
         file: Option<String>,
+        /// Side of the changes the file selection targets
+        #[arg(long, value_enum, default_value = "unstaged")]
+        side: rex_explorer_cli::git_workspace::OpenSide,
     },
     /// Internal: interactive Git workspace pane (renders to a tty)
     #[command(hide = true)]
@@ -143,6 +146,9 @@ enum Commands {
         /// File to select in the changes or commit view
         #[arg(long, allow_hyphen_values = true)]
         file: Option<String>,
+        /// Side of the changes the file selection targets
+        #[arg(long, value_enum, default_value = "unstaged")]
+        side: rex_explorer_cli::git_workspace::OpenSide,
     },
     /// Removed in V3.2: rex-explorer is headless (error exit if invoked)
     Tui,
@@ -441,6 +447,7 @@ fn main() -> Result<()> {
             view,
             sha,
             file,
+            side,
         }) => {
             return rex_explorer_cli::git_workspace::open::run(
                 &session,
@@ -448,6 +455,7 @@ fn main() -> Result<()> {
                 view,
                 sha.as_deref(),
                 file.as_deref(),
+                side,
             );
         }
         Some(Commands::GitWorkspace {
@@ -456,6 +464,7 @@ fn main() -> Result<()> {
             view,
             sha,
             file,
+            side,
         }) => {
             return rex_explorer_cli::git_workspace::run(
                 session,
@@ -463,6 +472,7 @@ fn main() -> Result<()> {
                 view,
                 sha.as_deref(),
                 file.as_deref(),
+                side,
             );
         }
         Some(Commands::Git { cmd }) => {

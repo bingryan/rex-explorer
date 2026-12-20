@@ -73,9 +73,18 @@ pub enum PanelTarget {
     /// The `+N more` / `◂ show fewer` row of HISTORY: toggle the preview
     /// between the five-row summary and every row the feed carries.
     MoreHistory,
-    /// Clicking the Repository header in Tab3 opens or reuses the floating
-    /// Git workspace for that work tree (Changes view).
+    /// Clicking the Repository header or CHANGES title in Tab3 opens or
+    /// reuses the floating Git workspace for that work tree (Changes view).
     OpenGit { repo: std::path::PathBuf },
+    /// Clicking a file row in Tab3's CHANGES section opens the workspace on
+    /// that file's File Diff view.
+    OpenGitFile {
+        repo: std::path::PathBuf,
+        path: String,
+        side: super::git_view::GitChangeSide,
+    },
+    /// Toggle a Tab3 section (currently CHANGES) open or closed.
+    FoldGit { section: String },
 }
 
 /// What a toolbar icon asks for. Kept separate from `PanelTarget` so the
@@ -663,7 +672,7 @@ pub(crate) fn render_panel_frame_with_logos_and_status(
         };
     }
     if model.view == PanelView::Git {
-        render_git(model, color, rule_width, &mut lines, &mut hits);
+        render_git(model, color, rule_width, collapsed, &mut lines, &mut hits);
         return PanelFrame {
             text: lines.join("\n"),
             hits,
@@ -1888,12 +1897,13 @@ pub(crate) fn fit_path(path: &str, width: usize) -> String {
 /// The dirty marker on the Repository header in Tab3.
 pub(crate) const DIRTY_MARKER: &str = "●";
 
-/// Tab3's content: only the Repository header for now. Non-repo roots show a
-/// dim note instead of an empty pane.
+/// Tab3's content: Repository header plus the CHANGES section. Non-repo roots
+/// show a dim note instead of an empty pane.
 pub(crate) fn render_git(
     model: &PanelModel,
     color: bool,
     rule_width: usize,
+    collapsed: &HashSet<String>,
     lines: &mut Vec<String>,
     hits: &mut Vec<HitRow>,
 ) {
@@ -1930,6 +1940,65 @@ pub(crate) fn render_git(
                     repo: info.root.clone(),
                 },
             ));
+
+            // CHANGES section (open by default).
+            let changes = &info.changes;
+            let folded = collapsed.contains("git:changes");
+            let marker = if folded { "▸" } else { "▾" };
+            let heading = format!("  {marker} CHANGES {}", changes.total());
+            let heading_row = lines.len();
+            lines.push(paint(color, "2", &cut_to(&heading, width)));
+            hits.push(HitRow::span(
+                heading_row,
+                2,
+                3,
+                PanelTarget::FoldGit {
+                    section: "changes".to_string(),
+                },
+            ));
+            hits.push(HitRow::whole_row(
+                heading_row,
+                PanelTarget::OpenGit {
+                    repo: info.root.clone(),
+                },
+            ));
+            if folded {
+                return;
+            }
+            let mut counts = format!(
+                "  Staged {}  Unstaged {}  Untracked {}",
+                changes.staged, changes.unstaged, changes.untracked
+            );
+            if changes.conflicted > 0 {
+                counts.push_str(&format!("  Conflicted {}", changes.conflicted));
+            }
+            lines.push(paint(color, "2", &cut_to(&counts, width)));
+            for row in changes.files.iter().take(10) {
+                let display = row.display_path();
+                let prefix = format!("  {}  ", row.kind);
+                let budget = width.saturating_sub(crate::render::visible_len(&prefix));
+                let fitted = fit_path(&display, budget);
+                let plain = sanitize_terminal_text(&format!("{prefix}{fitted}"));
+                let row_index = lines.len();
+                let highlighted = changes
+                    .selected_file
+                    .as_deref()
+                    .is_some_and(|selected| selected == row.path);
+                let line = if highlighted {
+                    paint(color, "1", &plain)
+                } else {
+                    plain
+                };
+                lines.push(line);
+                hits.push(HitRow::whole_row(
+                    row_index,
+                    PanelTarget::OpenGitFile {
+                        repo: info.root.clone(),
+                        path: row.path.clone(),
+                        side: row.side,
+                    },
+                ));
+            }
         }
     }
 }

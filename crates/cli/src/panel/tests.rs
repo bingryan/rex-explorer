@@ -1971,8 +1971,17 @@ impl RexClient for FakeRex {
         &self,
         repo: &std::path::Path,
         session_id: Option<&str>,
+        file: Option<&str>,
+        side: Option<&str>,
     ) -> anyhow::Result<()> {
-        self.log(format!("open-git {} {session_id:?}", repo.display()));
+        if file.is_some() {
+            self.log(format!(
+                "open-git {} {session_id:?} {file:?} {side:?}",
+                repo.display()
+            ));
+        } else {
+            self.log(format!("open-git {} {session_id:?}", repo.display()));
+        }
         Ok(())
     }
 
@@ -2688,6 +2697,7 @@ fn panel_git_repo(name: &str, head: &str, upstream: Option<(u32, u32)>, dirty: b
         head: head.to_string(),
         upstream,
         dirty,
+        changes: Default::default(),
     })
 }
 
@@ -2754,6 +2764,127 @@ fn tab3_non_repo_shows_a_dim_note_and_no_click_target() {
             .any(|hit| matches!(hit.target, PanelTarget::OpenGit { .. })),
         "non-repo header must not be clickable"
     );
+}
+
+#[test]
+fn tab3_changes_section_counts_cap_clicks_fold_and_highlight() {
+    let mut header = panel_git_repo("repo", "main", None, true);
+    let files: Vec<GitChangeRow> = (0..12)
+        .map(|index| GitChangeRow {
+            side: if index == 0 {
+                GitChangeSide::Staged
+            } else {
+                GitChangeSide::Untracked
+            },
+            kind: if index == 0 { 'M' } else { 'U' },
+            path: format!("f{index}.txt"),
+            old_path: None,
+        })
+        .collect();
+    if let GitHeader::Repository(info) = &mut header {
+        info.changes = GitChangesSummary {
+            staged: 1,
+            unstaged: 2,
+            untracked: 1,
+            conflicted: 0,
+            files,
+            selected_file: Some("f1.txt".into()),
+        };
+    }
+    let model = panel_git_model(header);
+    let frame = render_panel_frame(&model, true, 60, &HashSet::new());
+    let plain = strip_panel_ansi(&frame.text);
+    assert!(plain.contains("CHANGES 4"), "{plain}");
+    assert!(
+        plain.contains("Staged 1  Unstaged 2  Untracked 1"),
+        "{plain}"
+    );
+    assert!(plain.contains("f0.txt"), "{plain}");
+    assert!(plain.contains("f9.txt"), "{plain}");
+    assert!(!plain.contains("f10.txt"), "10-file cap: {plain}");
+    // Highlight the workspace state file's selected_file (bold).
+    let selected_line = plain
+        .lines()
+        .find(|line| line.contains("f1.txt"))
+        .expect("f1 row");
+    assert!(selected_line.contains("f1.txt"));
+    let raw_selected = frame
+        .text
+        .lines()
+        .find(|line| strip_panel_ansi(line).contains("f1.txt"))
+        .unwrap();
+    assert!(
+        raw_selected.contains("\x1b[1m"),
+        "selected row bold: {raw_selected:?}"
+    );
+
+    // Click targets: file row opens File Diff with its side; title opens
+    // Changes; the marker toggles the fold.
+    let file_target = PanelTarget::OpenGitFile {
+        repo: std::path::PathBuf::from("/work/repo"),
+        path: "f1.txt".to_string(),
+        side: GitChangeSide::Untracked,
+    };
+    let click = click_for_target(&frame, &file_target).expect("file row hit");
+    assert_eq!(hit_at(&frame, click.row, click.col), Some(&file_target));
+    assert!(
+        click_for_target(
+            &frame,
+            &PanelTarget::OpenGit {
+                repo: std::path::PathBuf::from("/work/repo")
+            }
+        )
+        .is_some(),
+        "title/header opens Changes"
+    );
+    let fold = click_for_target(
+        &frame,
+        &PanelTarget::FoldGit {
+            section: "changes".to_string(),
+        },
+    )
+    .expect("fold marker hit");
+    assert_eq!(
+        hit_at(&frame, fold.row, fold.col),
+        Some(&PanelTarget::FoldGit {
+            section: "changes".to_string()
+        })
+    );
+
+    let mut collapsed = HashSet::new();
+    collapsed.insert("git:changes".to_string());
+    let folded = render_panel_frame(&model, false, 60, &collapsed);
+    assert!(folded.text.contains("▸ CHANGES 4"), "{}", folded.text);
+    assert!(
+        !folded.text.contains("f0.txt"),
+        "folded hides files: {}",
+        folded.text
+    );
+    assert!(
+        !folded.text.contains("Staged 1"),
+        "folded hides counts: {}",
+        folded.text
+    );
+}
+
+fn strip_panel_ansi(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for c in chars.by_ref() {
+                    if c.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 #[test]
@@ -2876,6 +3007,8 @@ fn git_header_click_job_runs_through_the_action_worker() {
         ActionJob::OpenGitWorkspace {
             repo: std::path::PathBuf::from("/work/sandx"),
             session_id: Some("session:s".to_string()),
+            file: None,
+            side: None,
         }
     ));
     let done = wait_completion(&worker, &wake_rx);

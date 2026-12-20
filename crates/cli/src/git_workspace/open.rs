@@ -13,9 +13,9 @@ use serde_json::{Value, json};
 
 use rex_explorer_core::git::repo::{Oid, RepoPath, discover};
 
-use super::OpenView;
 use super::layer::{self, DEFAULT_BOUNDS, WORKSPACE_LABEL};
 use super::socket;
+use super::{OpenSide, OpenView};
 
 #[derive(Debug, Serialize)]
 pub struct OpenOutput {
@@ -111,6 +111,7 @@ fn target_json(
     view: OpenView,
     sha: Option<&str>,
     file: Option<&str>,
+    side: OpenSide,
 ) -> Result<(Value, Option<Oid>, Option<RepoPath>)> {
     let validated_sha = sha.map(Oid::new).transpose()?;
     let validated_file = file.map(RepoPath::new).transpose()?;
@@ -118,8 +119,18 @@ fn target_json(
         OpenView::Changes => json!({
             "kind": "changes",
             "file": validated_file.as_ref().map(|path| path.display_lossy()),
-            "side": "unstaged",
+            "side": side.as_str(),
         }),
+        OpenView::FileDiff => {
+            let file = validated_file
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("--view file-diff requires --file"))?;
+            json!({
+                "kind": "file_diff",
+                "file": file.display_lossy(),
+                "side": side.as_str(),
+            })
+        }
         OpenView::Graph => {
             let mut target = json!({ "kind": "graph" });
             if let Some(sha) = &validated_sha {
@@ -196,13 +207,14 @@ pub fn open(
     view: OpenView,
     sha: Option<&str>,
     file: Option<&str>,
+    side: OpenSide,
 ) -> Result<OpenOutput> {
     if session.trim().is_empty() {
         bail!("git-workspace-open requires --session");
     }
     let repo_ctx = discover(repo).context("discovering the repository")?;
     let root = repo_ctx.root.display().to_string();
-    let (target, validated_sha, validated_file) = target_json(view, sha, file)?;
+    let (target, validated_sha, validated_file) = target_json(view, sha, file, side)?;
     let rex = Rex::new();
 
     let view_reply = rex.call(session, "session.view", json!({ "session_id": session }))?;
@@ -260,10 +272,13 @@ pub fn open(
         "--view".to_string(),
         match view {
             OpenView::Changes => "changes",
+            OpenView::FileDiff => "file-diff",
             OpenView::Graph => "graph",
             OpenView::Commit => "commit",
         }
         .to_string(),
+        "--side".to_string(),
+        side.as_str().to_string(),
     ];
     if let Some(sha) = &validated_sha {
         command.push("--sha".to_string());
@@ -325,7 +340,8 @@ pub fn run(
     view: OpenView,
     sha: Option<&str>,
     file: Option<&str>,
+    side: OpenSide,
 ) -> Result<()> {
-    let output = open(session, repo, view, sha, file)?;
+    let output = open(session, repo, view, sha, file, side)?;
     crate::output::print_json(&output)
 }

@@ -278,6 +278,8 @@ pub struct GitWorkspaceState {
     pub changes: ChangesState,
     /// File Diff view data (B4b).
     pub file_diff: FileDiffView,
+    /// A sidebar file click waiting for status to resolve its pair.
+    pub pending_file_diff: Option<RepoPath>,
 }
 
 impl GitWorkspaceState {
@@ -297,6 +299,7 @@ impl GitWorkspaceState {
             op: OperationState::default(),
             changes: ChangesState::default(),
             file_diff: FileDiffView::default(),
+            pending_file_diff: None,
         }
     }
 
@@ -341,6 +344,7 @@ impl GitWorkspaceState {
         self.view = default_view();
         self.changes = ChangesState::default();
         self.file_diff = FileDiffView::default();
+        self.pending_file_diff = None;
     }
 
     pub fn bump_generation(&mut self) -> u64 {
@@ -529,6 +533,32 @@ impl GitWorkspaceState {
         };
         let side = Self::side_for_pair(pair)?;
         Some((side, path.clone()))
+    }
+
+    /// If a sidebar file click is pending and the current status resolves
+    /// its row, open its File Diff view with the right pair.
+    pub fn resolve_pending_file_diff(&mut self) -> bool {
+        let Some(path) = self.pending_file_diff.clone() else {
+            return false;
+        };
+        let Some(row) = self.selected_change() else {
+            if self.changes.status.is_some() {
+                self.pending_file_diff = None;
+            }
+            return false;
+        };
+        if row.path != path {
+            self.pending_file_diff = None;
+            return false;
+        }
+        let pair = self.pair_for(row.side);
+        self.pending_file_diff = None;
+        self.push_view(ViewState::FileDiff {
+            pair,
+            path: row.path,
+            scroll: 0,
+        });
+        true
     }
 
     /// Move the Changes selection by `delta` file rows. Returns whether the

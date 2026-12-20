@@ -749,19 +749,24 @@ pub(crate) fn run_toolbar_action(
 pub(crate) fn open_git_workspace(
     repo: &std::path::Path,
     session_id: Option<&str>,
+    file: Option<&str>,
+    side: Option<&str>,
 ) -> anyhow::Result<()> {
     let session = session_id
         .filter(|id| !id.trim().is_empty())
         .ok_or_else(|| {
             anyhow::anyhow!("opening the Git workspace needs a session: the panel's own is unknown")
         })?;
-    crate::git_workspace::open::open(
-        session,
-        repo,
-        crate::git_workspace::OpenView::Changes,
-        None,
-        None,
-    )?;
+    let view = if file.is_some() {
+        crate::git_workspace::OpenView::FileDiff
+    } else {
+        crate::git_workspace::OpenView::Changes
+    };
+    let side = match side {
+        Some("staged") => crate::git_workspace::OpenSide::Staged,
+        _ => crate::git_workspace::OpenSide::Unstaged,
+    };
+    crate::git_workspace::open::open(session, repo, view, None, file, side)?;
     Ok(())
 }
 

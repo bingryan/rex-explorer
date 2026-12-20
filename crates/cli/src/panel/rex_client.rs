@@ -41,6 +41,8 @@ pub(crate) trait RexClient: Send + Sync {
         &self,
         repo: &std::path::Path,
         session_id: Option<&str>,
+        file: Option<&str>,
+        side: Option<&str>,
     ) -> anyhow::Result<()>;
 }
 
@@ -112,8 +114,10 @@ impl RexClient for SystemRexClient {
         &self,
         repo: &std::path::Path,
         session_id: Option<&str>,
+        file: Option<&str>,
+        side: Option<&str>,
     ) -> anyhow::Result<()> {
-        open_git_workspace(repo, session_id)
+        open_git_workspace(repo, session_id, file, side)
     }
 }
 
@@ -168,6 +172,8 @@ pub(crate) enum ActionJob {
     OpenGitWorkspace {
         repo: std::path::PathBuf,
         session_id: Option<String>,
+        file: Option<String>,
+        side: Option<String>,
     },
 }
 
@@ -374,8 +380,18 @@ fn run_job(client: &dyn RexClient, job: ActionJob) -> ActionResult {
             let _ = client.focus_own_terminal(session_id.as_deref());
             ActionResult::Done { error: None }
         }
-        ActionJob::OpenGitWorkspace { repo, session_id } => ActionResult::Done {
-            error: result_error(client.open_git_workspace(&repo, session_id.as_deref())),
+        ActionJob::OpenGitWorkspace {
+            repo,
+            session_id,
+            file,
+            side,
+        } => ActionResult::Done {
+            error: result_error(client.open_git_workspace(
+                &repo,
+                session_id.as_deref(),
+                file.as_deref(),
+                side.as_deref(),
+            )),
         },
     }
 }

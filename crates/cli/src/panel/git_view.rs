@@ -11,9 +11,67 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use rex_explorer_core::git::repo::{Head, RepoStamp, RepositoryContext, discover};
-use rex_explorer_core::git::status::status;
+use rex_explorer_core::git::status::{ChangeKind, status};
 
 use crate::mouse::PanelInput;
+
+/// Which changes group a Tab3 CHANGES row belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitChangeSide {
+    Staged,
+    Unstaged,
+    Untracked,
+    Conflicted,
+}
+
+impl GitChangeSide {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GitChangeSide::Staged => "staged",
+            GitChangeSide::Unstaged => "unstaged",
+            GitChangeSide::Untracked => "untracked",
+            GitChangeSide::Conflicted => "conflicted",
+        }
+    }
+}
+
+/// One file row in Tab3's CHANGES section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitChangeRow {
+    pub side: GitChangeSide,
+    pub kind: char,
+    /// Current path (the workspace's selected_file / open target).
+    pub path: String,
+    /// Previous path for a rename/copy.
+    pub old_path: Option<String>,
+}
+
+impl GitChangeRow {
+    pub fn display_path(&self) -> String {
+        match &self.old_path {
+            Some(old) if old != &self.path => format!("{old} → {}", self.path),
+            _ => self.path.clone(),
+        }
+    }
+}
+
+/// Tab3 CHANGES counts and the first 10 files.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GitChangesSummary {
+    pub staged: usize,
+    pub unstaged: usize,
+    pub untracked: usize,
+    pub conflicted: usize,
+    pub files: Vec<GitChangeRow>,
+    /// Selected file from the workspace state file in this window.
+    pub selected_file: Option<String>,
+}
+
+impl GitChangesSummary {
+    pub fn total(&self) -> usize {
+        self.staged + self.unstaged + self.untracked + self.conflicted
+    }
+}
 
 /// One repository header in Tab3.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +86,8 @@ pub struct GitHeaderInfo {
     pub upstream: Option<(u32, u32)>,
     /// Working tree has staged, unstaged, untracked, or conflicted changes.
     pub dirty: bool,
+    /// Tab3 CHANGES counts and up to 10 files.
+    pub changes: GitChangesSummary,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -51,18 +111,79 @@ pub fn head_display(head: &Head) -> String {
 /// the stamp).
 pub const HEADER_STATUS_INTERVAL: Duration = Duration::from_secs(5);
 
-fn status_dirty(ctx: &RepositoryContext) -> bool {
-    status(ctx)
-        .map(|st| {
-            !(st.staged.is_empty()
-                && st.unstaged.is_empty()
-                && st.untracked.is_empty()
-                && st.conflicted.is_empty())
-        })
-        .unwrap_or(false)
+fn status_summary(ctx: &RepositoryContext) -> (bool, GitChangesSummary) {
+    let Some(status) = status(ctx).ok() else {
+        return (false, GitChangesSummary::default());
+    };
+    let dirty = !(status.staged.is_empty()
+        && status.unstaged.is_empty()
+        && status.untracked.is_empty()
+        && status.conflicted.is_empty());
+    let mut summary = GitChangesSummary {
+        staged: status.staged.len(),
+        unstaged: status.unstaged.len(),
+        untracked: status.untracked.len(),
+        conflicted: status.conflicted.len(),
+        files: Vec::new(),
+        selected_file: None,
+    };
+    const MAX_FILES: usize = 10;
+    let kind_letter = |kind: ChangeKind| match kind {
+        ChangeKind::Added => 'A',
+        ChangeKind::Modified => 'M',
+        ChangeKind::Deleted => 'D',
+        ChangeKind::Renamed => 'R',
+        ChangeKind::Copied => 'C',
+        ChangeKind::TypeChanged => 'T',
+    };
+    for change in &status.staged {
+        if summary.files.len() >= MAX_FILES {
+            break;
+        }
+        summary.files.push(GitChangeRow {
+            side: GitChangeSide::Staged,
+            kind: kind_letter(change.kind),
+            path: change.path.display_lossy(),
+            old_path: change.old_path.as_ref().map(|path| path.display_lossy()),
+        });
+    }
+    for change in &status.unstaged {
+        if summary.files.len() >= MAX_FILES {
+            break;
+        }
+        summary.files.push(GitChangeRow {
+            side: GitChangeSide::Unstaged,
+            kind: kind_letter(change.kind),
+            path: change.path.display_lossy(),
+            old_path: change.old_path.as_ref().map(|path| path.display_lossy()),
+        });
+    }
+    for path in &status.untracked {
+        if summary.files.len() >= MAX_FILES {
+            break;
+        }
+        summary.files.push(GitChangeRow {
+            side: GitChangeSide::Untracked,
+            kind: 'U',
+            path: path.display_lossy(),
+            old_path: None,
+        });
+    }
+    for path in &status.conflicted {
+        if summary.files.len() >= MAX_FILES {
+            break;
+        }
+        summary.files.push(GitChangeRow {
+            side: GitChangeSide::Conflicted,
+            kind: 'U',
+            path: path.display_lossy(),
+            old_path: None,
+        });
+    }
+    (dirty, summary)
 }
 
-fn header_info(ctx: &RepositoryContext, dirty: bool) -> GitHeaderInfo {
+fn header_info(ctx: &RepositoryContext, dirty: bool, changes: GitChangesSummary) -> GitHeaderInfo {
     let name = ctx
         .root
         .file_name()
@@ -75,6 +196,7 @@ fn header_info(ctx: &RepositoryContext, dirty: bool) -> GitHeaderInfo {
         head: head_display(&ctx.head),
         upstream,
         dirty,
+        changes,
     }
 }
 
@@ -84,8 +206,8 @@ pub fn header_for(path: &Path) -> GitHeader {
     let Ok(ctx) = discover(path) else {
         return GitHeader::NotRepository;
     };
-    let dirty = status_dirty(&ctx);
-    GitHeader::Repository(header_info(&ctx, dirty))
+    let (dirty, changes) = status_summary(&ctx);
+    GitHeader::Repository(header_info(&ctx, dirty, changes))
 }
 
 /// Process-free stamp gate around [`header_for`], plus a slower bounded
@@ -138,16 +260,25 @@ impl GitHeaderCache {
             return self.header.clone();
         }
         if !root_changed && !stamp_changed && self.ctx.is_some() {
-            if let GitHeader::Repository(info) = &mut self.header {
-                info.dirty = self.ctx.as_ref().is_some_and(status_dirty);
+            if let Some(ctx) = &self.ctx
+                && let GitHeader::Repository(info) = &mut self.header
+            {
+                let (dirty, changes) = status_summary(ctx);
+                info.dirty = dirty;
+                let selected = info.changes.selected_file.take();
+                info.changes = changes;
+                info.changes.selected_file = selected;
             }
             self.last_status = Some(now);
             return self.header.clone();
         }
         let (header, ctx) = match discover(&root) {
             Ok(ctx) => {
-                let dirty = status_dirty(&ctx);
-                (GitHeader::Repository(header_info(&ctx, dirty)), Some(ctx))
+                let (dirty, changes) = status_summary(&ctx);
+                (
+                    GitHeader::Repository(header_info(&ctx, dirty, changes)),
+                    Some(ctx),
+                )
             }
             Err(_) => (GitHeader::NotRepository, None),
         };

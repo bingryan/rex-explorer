@@ -363,6 +363,16 @@ pub(crate) fn run_panel_with_client(
                 } else {
                     list_sessions(session_id)
                 };
+                // The panel's own Rex window, from the session snapshot, for
+                // highlighting the workspace state file's selected file.
+                let own_window_id = own_block().and_then(|own| {
+                    sessions.as_ref().and_then(|list| {
+                        list.iter()
+                            .flat_map(|session| session.tabs.iter())
+                            .find(|tab| tab.blocks.iter().any(|block| block.block_id == own))
+                            .map(|tab| tab.window_id.clone())
+                    })
+                });
                 if io::stdout().is_terminal() {
                     event_watch.sync(session_refresh.is_leader(), || {
                         crate::events::RexEvents::spawn(&resolve_rex_bin(), input_tx.clone())
@@ -381,6 +391,16 @@ pub(crate) fn run_panel_with_client(
                 };
                 if view == PanelView::Git {
                     model.git = bg_header;
+                    if let GitHeader::Repository(info) = &mut model.git
+                        && let Some(window_id) = &own_window_id
+                        && let Some(state) =
+                            crate::git_workspace::socket::state_for_window(window_id)
+                    {
+                        info.changes.selected_file = state
+                            .get("selected_file")
+                            .and_then(|value| value.as_str())
+                            .map(str::to_string);
+                    }
                 }
                 if view == PanelView::Files {
                     // The tree is rebuilt every tick: a file written by the
@@ -797,6 +817,12 @@ pub(crate) fn run_panel_with_client(
                                 collapsed.insert("history".to_string());
                             }
                         }
+                        Some(PanelTarget::FoldGit { section }) => {
+                            let key = format!("git:{section}");
+                            if !collapsed.remove(&key) {
+                                collapsed.insert(key);
+                            }
+                        }
                         Some(PanelTarget::SelectSession { session_id }) => {
                             let _ = action_gate.submit(
                                 &action_worker,
@@ -958,6 +984,19 @@ pub(crate) fn run_panel_with_client(
                                 ActionJob::OpenGitWorkspace {
                                     repo: repo.clone(),
                                     session_id: session_id.map(str::to_string),
+                                    file: None,
+                                    side: None,
+                                },
+                            );
+                        }
+                        Some(PanelTarget::OpenGitFile { repo, path, side }) => {
+                            let _ = action_gate.submit(
+                                &action_worker,
+                                ActionJob::OpenGitWorkspace {
+                                    repo: repo.clone(),
+                                    session_id: session_id.map(str::to_string),
+                                    file: Some(path.clone()),
+                                    side: Some(side.as_str().to_string()),
                                 },
                             );
                         }
