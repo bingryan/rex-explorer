@@ -216,6 +216,44 @@ fn submit_resize(
     });
 }
 
+/// Split inputs buffered while a landed layer move drains the tty: motion
+/// belongs to the old coordinate frame and is discarded, a release or
+/// focus-out ends the drag, and every other input stays queued in arrival
+/// order for the main loop to handle once the reader resumes.
+fn drain_resize_inputs(
+    rx: &std::sync::mpsc::Receiver<crate::mouse::PanelInput>,
+    queued: &mut std::collections::VecDeque<crate::mouse::PanelInput>,
+) -> (usize, Option<&'static str>) {
+    let mut drained = 0usize;
+    let mut end_reason = None;
+    while let Ok(input) = rx.try_recv() {
+        match input {
+            crate::mouse::PanelInput::Drag(_) | crate::mouse::PanelInput::Hover(_) => {
+                drained += 1;
+            }
+            crate::mouse::PanelInput::Release => end_reason = Some("release"),
+            crate::mouse::PanelInput::Focus(false) => {
+                end_reason.get_or_insert("focus-out");
+            }
+            other => queued.push_back(other),
+        }
+    }
+    (drained, end_reason)
+}
+
+/// Take the next input, draining inputs queued by a resize before waiting on
+/// the reader channel again.
+fn next_input(
+    queued: &mut std::collections::VecDeque<crate::mouse::PanelInput>,
+    rx: &std::sync::mpsc::Receiver<crate::mouse::PanelInput>,
+    timeout: Duration,
+) -> std::result::Result<crate::mouse::PanelInput, std::sync::mpsc::RecvTimeoutError> {
+    if let Some(input) = queued.pop_front() {
+        return Ok(input);
+    }
+    rx.recv_timeout(timeout)
+}
+
 fn apply_changes_result(
     state: &mut GitWorkspaceState,
     generation: u64,
@@ -816,6 +854,7 @@ pub fn run(
     let stop = Arc::new(AtomicBool::new(false));
     let (input_tx, input_rx) = std::sync::mpsc::channel::<crate::mouse::PanelInput>();
     let input_drain = crate::mouse::spawn_input_reader_with_drain(stop.clone(), input_tx);
+    let mut queued_inputs = std::collections::VecDeque::new();
     // SAFETY: the handler only stores to an atomic.
     unsafe {
         libc::signal(libc::SIGWINCH, on_resize as *const () as libc::sighandler_t);
@@ -1185,23 +1224,19 @@ pub fn run(
                     break 'serve;
                 }
                 Ok(layer::LayerEvent::ResizeFinished) => {
+                    // Only a move still in flight belongs to the old frame.
+                    // If the drag already ended, buffered inputs are current
+                    // and must not be drained.
+                    if !layers.resize_in_flight() {
+                        continue;
+                    }
                     // The move landed: discard every motion event already
                     // read or buffered on the tty (they may be in the old
-                    // coordinate frame), keep a release, then adopt the
-                    // landed origin for subsequent events.
+                    // coordinate frame), keep a release, queue all other
+                    // inputs in order, then adopt the landed origin.
                     let mut drained = input_drain.drain_and_pause();
-                    let mut end_reason = None;
-                    while let Ok(input) = input_rx.try_recv() {
-                        match input {
-                            crate::mouse::PanelInput::Drag(_)
-                            | crate::mouse::PanelInput::Hover(_) => drained += 1,
-                            crate::mouse::PanelInput::Release => end_reason = Some("release"),
-                            crate::mouse::PanelInput::Focus(false) => {
-                                end_reason.get_or_insert("focus-out");
-                            }
-                            _ => {}
-                        }
-                    }
+                    let (buffered, end_reason) = drain_resize_inputs(&input_rx, &mut queued_inputs);
+                    drained += buffered;
                     input_drain.resume();
                     layers.trace_drain(drained);
                     if let Some(reason) = end_reason {
@@ -1360,7 +1395,7 @@ pub fn run(
             }
             paint(&mut out, &state, sync)?;
         }
-        match input_rx.recv_timeout(Duration::from_millis(20)) {
+        match next_input(&mut queued_inputs, &input_rx, Duration::from_millis(20)) {
             Ok(input) => {
                 let intent = input::map_input(input);
                 let redraw = match intent {
@@ -2166,6 +2201,60 @@ mod tests {
         assert!(failed);
         assert_eq!(state.changes.error.as_deref(), Some("status timed out"));
         assert!(state.changes.status.is_some(), "last good data kept");
+    }
+
+    #[test]
+    fn queued_key_and_click_after_a_resize_drain_are_handled_once_in_order() {
+        use crate::mouse::{Click, Key, PanelInput, Scroll};
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(PanelInput::Drag(Click { row: 1, col: 5 })).unwrap();
+        tx.send(PanelInput::Key(Key::Char('q'))).unwrap();
+        tx.send(PanelInput::Click(Click { row: 3, col: 2 }))
+            .unwrap();
+        tx.send(PanelInput::Hover(Click { row: 4, col: 1 }))
+            .unwrap();
+        tx.send(PanelInput::Scroll(Scroll::Down)).unwrap();
+        tx.send(PanelInput::Release).unwrap();
+        tx.send(PanelInput::Click(Click { row: 1, col: 70 }))
+            .unwrap();
+        tx.send(PanelInput::Focus(true)).unwrap();
+        tx.send(PanelInput::Key(Key::Char('r'))).unwrap();
+
+        let mut queued = std::collections::VecDeque::new();
+        let (drained, end_reason) = drain_resize_inputs(&rx, &mut queued);
+        assert_eq!(drained, 2, "drag and hover are motion");
+        assert_eq!(end_reason, Some("release"));
+        assert_eq!(
+            queued.iter().copied().collect::<Vec<_>>(),
+            vec![
+                PanelInput::Key(Key::Char('q')),
+                PanelInput::Click(Click { row: 3, col: 2 }),
+                PanelInput::Scroll(Scroll::Down),
+                PanelInput::Click(Click { row: 1, col: 70 }),
+                PanelInput::Focus(true),
+                PanelInput::Key(Key::Char('r')),
+            ]
+        );
+
+        // A later tty input waits behind the queued ones; each is returned once.
+        tx.send(PanelInput::Key(Key::Char('n'))).unwrap();
+        let mut handled = Vec::new();
+        while let Ok(input) = next_input(&mut queued, &rx, Duration::from_millis(10)) {
+            handled.push(input);
+        }
+        assert_eq!(
+            handled,
+            vec![
+                PanelInput::Key(Key::Char('q')),
+                PanelInput::Click(Click { row: 3, col: 2 }),
+                PanelInput::Scroll(Scroll::Down),
+                PanelInput::Click(Click { row: 1, col: 70 }),
+                PanelInput::Focus(true),
+                PanelInput::Key(Key::Char('r')),
+                PanelInput::Key(Key::Char('n')),
+            ]
+        );
     }
 
     #[test]
