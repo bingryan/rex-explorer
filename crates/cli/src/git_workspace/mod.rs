@@ -1,7 +1,7 @@
 //! The interactive Git workspace pane (`rex-explorer git-workspace`).
 //!
-//! Phase 2 shell: state, placeholder views, rendering, and input. Layer
-//! self-management and the control socket arrive in the next commits.
+//! Phase 2 shell: state, placeholder views, rendering, input, layer
+//! self-management, and the sidebar control socket.
 
 use std::io::{IsTerminal, Write};
 use std::path::Path;
@@ -16,6 +16,7 @@ use rex_explorer_core::git::repo::{Oid, RepoPath, discover};
 pub mod input;
 pub mod layer;
 pub mod render;
+pub mod socket;
 pub mod state;
 
 use state::{ChangesFilter, GitWorkspaceState, Side, ViewState};
@@ -54,6 +55,28 @@ fn initial_view(view: OpenView, sha: Option<&str>, file: Option<&str>) -> Result
                 scroll: 0,
             })
         }
+    }
+}
+
+fn view_for_target(target: socket::NavigateTarget) -> ViewState {
+    match target {
+        socket::NavigateTarget::Changes { file, side } => ViewState::Changes {
+            filter: ChangesFilter::All,
+            selected: file.map(|path| (side, path)),
+            scroll: 0,
+        },
+        socket::NavigateTarget::Graph { selected } => ViewState::Graph { selected, top: 0 },
+        socket::NavigateTarget::Commit { id } => ViewState::Commit {
+            id,
+            selected_file: None,
+            scroll: 0,
+        },
+    }
+}
+
+fn sync_state(session: &str, state: &GitWorkspaceState) {
+    if let Err(error) = socket::write_state(session, state) {
+        eprintln!("git-workspace: cannot write state file: {error}");
     }
 }
 
@@ -123,6 +146,18 @@ pub fn run(
         None => None,
     };
 
+    let (control_tx, control_rx) = std::sync::mpsc::channel::<socket::ControlMessage>();
+    let _control_server = match own_block.as_deref() {
+        Some(block) => match socket::ControlServer::spawn(block, control_tx) {
+            Ok(server) => Some(server),
+            Err(error) => {
+                eprintln!("git-workspace: cannot listen on control socket: {error}");
+                None
+            }
+        },
+        None => None,
+    };
+
     let _mouse = crate::mouse::MouseMode::enable()?;
     let stop = Arc::new(AtomicBool::new(false));
     let (input_tx, input_rx) = std::sync::mpsc::channel::<crate::mouse::PanelInput>();
@@ -135,6 +170,7 @@ pub fn run(
 
     let mut out = std::io::stdout();
     let sync = crate::render::synchronized_output(true);
+    sync_state(&session, &state);
     paint(&mut out, &state, sync)?;
 
     'serve: loop {
@@ -154,6 +190,27 @@ pub fn run(
                 Ok(layer::LayerEvent::StreamEnded) => {}
                 Err(_) => break,
             }
+        }
+        while let Ok(message) = control_rx.try_recv() {
+            let result: std::result::Result<(), String> = match message.request {
+                socket::ControlRequest::Refresh => {
+                    state.bump_generation();
+                    sync_state(&session, &state);
+                    paint(&mut out, &state, sync).map_err(|error| error.to_string())
+                }
+                socket::ControlRequest::Navigate(nav) => {
+                    let target_view = view_for_target(nav.target);
+                    if state.repo.root == nav.repo.root {
+                        state.navigate(target_view);
+                    } else {
+                        state.switch_repo(nav.repo);
+                        state.view = target_view;
+                    }
+                    sync_state(&session, &state);
+                    paint(&mut out, &state, sync).map_err(|error| error.to_string())
+                }
+            };
+            let _ = message.reply.send(result);
         }
         if let Some(bounds) = layers.poll_save(Instant::now()) {
             let _ = layer::save_bounds(&bounds_file, bounds);
@@ -237,6 +294,7 @@ pub fn run(
                     _ => false,
                 };
                 if redraw {
+                    sync_state(&session, &state);
                     paint(&mut out, &state, sync)?;
                 }
             }
@@ -247,6 +305,7 @@ pub fn run(
     if let Some(bounds) = layers.poll_save(Instant::now() + layer::SAVE_DEBOUNCE) {
         let _ = layer::save_bounds(&bounds_file, bounds);
     }
+    let _ = std::fs::remove_file(socket::state_path(&session));
     stop.store(true, Ordering::Relaxed);
     Ok(())
 }
