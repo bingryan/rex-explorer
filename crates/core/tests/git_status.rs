@@ -171,3 +171,35 @@ fn status_is_clean_on_clean_repo() {
     assert!(st.untracked.is_empty());
     assert!(st.conflicted.is_empty());
 }
+
+#[test]
+fn status_staged_rename_then_worktree_edit_has_no_unstaged_old_path() {
+    if !require_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    init_empty_repo(root);
+    commit_file(root, "old.txt", "one\ntwo\n", "init", 1_704_067_200);
+    git_ok(root, &["mv", "--", "old.txt", "new.txt"]);
+    std::fs::write(root.join("new.txt"), "one\ntwo\nthree\n").unwrap();
+    let ctx = discover(root).unwrap();
+    let st = status(&ctx).expect("status");
+    assert_eq!(st.staged.len(), 1, "{:?}", st.staged);
+    assert_eq!(st.staged[0].kind, ChangeKind::Renamed);
+    assert_eq!(st.staged[0].path.as_path(), std::path::Path::new("new.txt"));
+    assert_eq!(
+        st.staged[0].old_path.as_ref().map(|p| p.as_path()),
+        Some(std::path::Path::new("old.txt"))
+    );
+    assert_eq!(st.unstaged.len(), 1, "{:?}", st.unstaged);
+    assert_eq!(st.unstaged[0].kind, ChangeKind::Modified);
+    assert_eq!(
+        st.unstaged[0].path.as_path(),
+        std::path::Path::new("new.txt")
+    );
+    assert_eq!(
+        st.unstaged[0].old_path, None,
+        "unstaged modification must not carry the staged rename's old path"
+    );
+}

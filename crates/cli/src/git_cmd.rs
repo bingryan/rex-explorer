@@ -57,10 +57,9 @@ fn git_error(what: &str, err: GitError) -> anyhow::Error {
     anyhow::anyhow!("git {what} failed: {}: {}", err.kind(), err)
 }
 
-fn time_json(secs: i64) -> String {
+fn time_json(secs: i64) -> Option<String> {
     chrono::DateTime::<chrono::Utc>::from_timestamp(secs, 0)
         .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
-        .unwrap_or_default()
 }
 
 fn head_json(head: &Head) -> Value {
@@ -232,7 +231,7 @@ pub fn run(cmd: GitCommands, format: Format) -> Result<()> {
                         "{} <{}> {}",
                         detail.commit.author_name,
                         detail.commit.author_email.as_deref().unwrap_or(""),
-                        time_json(detail.commit.author_time)
+                        time_json(detail.commit.author_time).unwrap_or_default()
                     );
                     if let Some(body) = &detail.commit.body {
                         println!("\n{body}");

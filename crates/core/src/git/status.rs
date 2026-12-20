@@ -160,9 +160,14 @@ pub fn parse_status(raw: &[u8]) -> Result<GitStatus, GitError> {
                     });
                 }
                 if let Some(kind) = y {
+                    let old_path = if matches!(kind, ChangeKind::Renamed | ChangeKind::Copied) {
+                        Some(old_path)
+                    } else {
+                        None
+                    };
                     status.unstaged.push(FileChange {
                         path,
-                        old_path: Some(old_path),
+                        old_path,
                         kind,
                         additions: None,
                         deletions: None,

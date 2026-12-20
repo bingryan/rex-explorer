@@ -1348,6 +1348,57 @@ fn git_refs_json_shape() {
 }
 
 #[test]
+fn git_log_out_of_range_author_time_is_null() {
+    if !git_available() {
+        eprintln!("skipping: git binary not available");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git_ok(&repo, &["init", "-q", "-b", "main"]);
+    let tree = git_ok(&repo, &["mktree"]);
+    let tree = tree.trim();
+    let commit = format!(
+        "tree {tree}\nauthor A <a@b> 999999999999999999 +0000\ncommitter A <a@b> 999999999999999999 +0000\n\nhuge\n"
+    );
+    let out = std::process::Command::new("git")
+        .current_dir(&repo)
+        .args(["hash-object", "-t", "commit", "-w", "--stdin"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            use std::io::Write;
+            child.stdin.take().unwrap().write_all(commit.as_bytes())?;
+            child.wait_with_output()
+        })
+        .expect("hash-object");
+    assert!(out.status.success(), "{out:?}");
+    let oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    git_ok(&repo, &["update-ref", "refs/heads/main", &oid]);
+    let home = tempfile::tempdir().unwrap();
+    let v = run_json(
+        home.path(),
+        &[
+            "git",
+            "log",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--limit",
+            "1",
+            "--format",
+            "json",
+        ],
+    );
+    let commit = &v["commits"][0];
+    assert!(
+        commit["author_time"].is_null(),
+        "out-of-range timestamp must serialize as null: {commit}"
+    );
+}
+
+#[test]
 fn git_json_failures_report_error_kind_and_empty_stdout() {
     if !git_available() {
         eprintln!("skipping: git binary not available");

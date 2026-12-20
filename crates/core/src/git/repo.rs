@@ -168,6 +168,7 @@ pub fn discover(path: &Path) -> Result<RepositoryContext, GitError> {
     })?;
     let root = PathBuf::from(root);
     let git_dir = PathBuf::from(abs_git_dir);
+    check_object_format(&root)?;
     let head = read_head(&root)?;
     let upstream = read_upstream(&root)?;
     Ok(RepositoryContext {
@@ -176,6 +177,30 @@ pub fn discover(path: &Path) -> Result<RepositoryContext, GitError> {
         head,
         upstream,
     })
+}
+
+/// Only SHA-1 object ids are supported by the domain model (`Oid` is 40 hex).
+fn check_object_format(root: &Path) -> Result<(), GitError> {
+    let out = match GitCommand::read(root, ["rev-parse", "--show-object-format"])
+        .timeout(TIMEOUT_PROBE)
+        .run()
+    {
+        Ok(out) => out,
+        Err(GitError::Failed { .. }) => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if out.truncated {
+        return Err(GitError::Parse {
+            what: "discover",
+            detail: "rev-parse object format output truncated".to_string(),
+        });
+    }
+    let format = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if format.is_empty() || format == "sha1" {
+        Ok(())
+    } else {
+        Err(GitError::UnsupportedObjectFormat(format))
+    }
 }
 
 fn read_head(root: &Path) -> Result<Head, GitError> {

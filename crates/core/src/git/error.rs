@@ -10,6 +10,8 @@ pub enum GitError {
     GitNotFound,
     #[error("not a git repository: {}", .path.display())]
     NotARepository { path: PathBuf },
+    #[error("unsupported object format {0}")]
+    UnsupportedObjectFormat(String),
     #[error("git {args} timed out after {after:?}")]
     Timeout { args: String, after: Duration },
     #[error("git lock held: {}", .lock.display())]
@@ -30,6 +32,7 @@ impl GitError {
         match self {
             GitError::GitNotFound => "GitNotFound",
             GitError::NotARepository { .. } => "NotARepository",
+            GitError::UnsupportedObjectFormat(_) => "UnsupportedObjectFormat",
             GitError::Timeout { .. } => "Timeout",
             GitError::LockHeld { .. } => "LockHeld",
             GitError::Conflict { .. } => "Conflict",

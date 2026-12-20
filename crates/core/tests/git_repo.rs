@@ -252,3 +252,30 @@ fn oid_and_repo_path_validation() {
     };
     assert_eq!(ctx.root, std::path::PathBuf::from("/tmp/x"));
 }
+
+#[test]
+fn discover_rejects_sha256_object_format() {
+    if !require_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("sha256");
+    std::fs::create_dir_all(&repo).unwrap();
+    let init = git_raw(
+        &repo,
+        &["init", "-q", "-b", "main", "--object-format=sha256"],
+    );
+    if !init.status.success() {
+        eprintln!("skipping: git lacks --object-format=sha256");
+        return;
+    }
+    let err = discover(&repo).expect_err("sha256 repositories are unsupported");
+    match &err {
+        GitError::UnsupportedObjectFormat(format) => assert_eq!(format, "sha256"),
+        other => panic!("expected UnsupportedObjectFormat, got {other:?}"),
+    }
+    assert!(
+        err.to_string().contains("unsupported object format sha256"),
+        "error message: {err}"
+    );
+}
