@@ -1985,6 +1985,28 @@ impl RexClient for FakeRex {
         Ok(())
     }
 
+    fn open_git_commit(
+        &self,
+        repo: &std::path::Path,
+        session_id: Option<&str>,
+        oid: &str,
+    ) -> anyhow::Result<()> {
+        self.log(format!(
+            "open-git-commit {} {session_id:?} {oid}",
+            repo.display()
+        ));
+        Ok(())
+    }
+
+    fn open_git_graph(
+        &self,
+        repo: &std::path::Path,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<()> {
+        self.log(format!("open-git-graph {} {session_id:?}", repo.display()));
+        Ok(())
+    }
+
     fn open_in_viewer(
         &self,
         root: &std::path::Path,
@@ -2698,6 +2720,10 @@ fn panel_git_repo(name: &str, head: &str, upstream: Option<(u32, u32)>, dirty: b
         upstream,
         dirty,
         changes: Default::default(),
+        commits: Vec::new(),
+        branches: Vec::new(),
+        tags: Vec::new(),
+        stashes: Vec::new(),
     })
 }
 
@@ -2721,6 +2747,131 @@ fn tab3_renders_repository_header_with_branch_upstream_and_dirty_marker() {
     };
     let click = click_for_target(&frame, &target).expect("git header hit");
     assert_eq!(hit_at(&frame, click.row, click.col), Some(&target));
+}
+
+#[test]
+fn tab3_commits_branches_tags_and_stashes_sections_render_fold_and_click() {
+    let now = chrono::Utc::now().timestamp();
+    let mut header = panel_git_repo("repo", "main", Some((2, 1)), false);
+    if let GitHeader::Repository(info) = &mut header {
+        info.commits = (0..25)
+            .map(|index| GitCommitRow {
+                oid: format!("{index:040x}"),
+                subject: format!("subject {index}"),
+                author_time: now - 7200,
+                graph: if index == 0 {
+                    "│ │ │ │ … ".to_string()
+                } else {
+                    "●         ".to_string()
+                },
+            })
+            .collect();
+        info.branches = vec![
+            GitBranchRow {
+                name: "main".into(),
+                oid: "a".repeat(40),
+                current: true,
+                upstream: Some((2, 1)),
+            },
+            GitBranchRow {
+                name: "origin/main".into(),
+                oid: "b".repeat(40),
+                current: false,
+                upstream: None,
+            },
+        ];
+        info.tags = vec![GitTagRow {
+            name: "v1.0".into(),
+            oid: "c".repeat(40),
+        }];
+        info.stashes = vec![GitStashRow {
+            name: "stash@{0}".into(),
+            subject: "wip stash".into(),
+            author_time: now - 3600,
+        }];
+    }
+    let model = panel_git_model(header);
+    let collapsed = HashSet::new();
+    let frame = render_panel_frame(&model, false, 60, &collapsed);
+    let plain = strip_panel_ansi(&frame.text);
+    assert!(plain.contains("COMMITS"), "{plain}");
+    assert!(plain.contains("BRANCHES"), "{plain}");
+    assert!(plain.contains("TAGS"), "{plain}");
+    assert!(plain.contains("STASHES"), "{plain}");
+    assert!(plain.contains("│ │ │ │ …"), "compact graph: {plain}");
+    assert!(plain.contains("subject 0"), "{plain}");
+    assert!(plain.contains("subject 19"), "{plain}");
+    assert!(!plain.contains("subject 20"), "capped at 20: {plain}");
+    assert!(plain.contains("2h"), "rel-time shown when wide: {plain}");
+    assert!(plain.contains("Show graph"), "{plain}");
+    assert!(!plain.contains("origin/main"), "branches folded by default");
+    assert!(!plain.contains("v1.0"), "tags folded by default");
+    assert!(!plain.contains("wip stash"), "stashes folded by default");
+
+    let commit_target = PanelTarget::OpenGitCommit {
+        repo: std::path::PathBuf::from("/work/repo"),
+        oid: format!("{:040x}", 0),
+    };
+    let click = click_for_target(&frame, &commit_target).expect("commit row hit");
+    assert_eq!(hit_at(&frame, click.row, click.col), Some(&commit_target));
+    let graph_target = PanelTarget::OpenGitGraph {
+        repo: std::path::PathBuf::from("/work/repo"),
+    };
+    let click = click_for_target(&frame, &graph_target).expect("show graph hit");
+    assert_eq!(hit_at(&frame, click.row, click.col), Some(&graph_target));
+    for section in ["commits", "branches", "tags", "stashes"] {
+        let target = PanelTarget::FoldGit {
+            section: section.to_string(),
+        };
+        let click = click_for_target(&frame, &target).unwrap_or_else(|| panic!("fold {section}"));
+        assert_eq!(hit_at(&frame, click.row, click.col), Some(&target));
+    }
+
+    // Unfold branches, tags and stashes (presence in the set = open).
+    let mut expanded = HashSet::new();
+    expanded.insert("git:branches".to_string());
+    expanded.insert("git:tags".to_string());
+    expanded.insert("git:stashes".to_string());
+    let frame = render_panel_frame(&model, false, 60, &expanded);
+    let plain = strip_panel_ansi(&frame.text);
+    assert!(plain.contains("● main  ↑2 ↓1"), "{plain}");
+    assert!(plain.contains("origin/main"), "{plain}");
+    assert!(plain.contains("v1.0  ccccccc"), "{plain}");
+    assert!(plain.contains("stash@{0}  wip stash  1h"), "{plain}");
+    let origin_target = PanelTarget::OpenGitCommit {
+        repo: std::path::PathBuf::from("/work/repo"),
+        oid: "b".repeat(40),
+    };
+    let click = click_for_target(&frame, &origin_target).expect("remote branch hit");
+    assert_eq!(hit_at(&frame, click.row, click.col), Some(&origin_target));
+    let tag_target = PanelTarget::OpenGitCommit {
+        repo: std::path::PathBuf::from("/work/repo"),
+        oid: "c".repeat(40),
+    };
+    let click = click_for_target(&frame, &tag_target).expect("tag hit");
+    assert_eq!(hit_at(&frame, click.row, click.col), Some(&tag_target));
+    let stash_row = frame
+        .text
+        .split('\n')
+        .position(|line| line.contains("stash@{0}"))
+        .expect("stash row");
+    assert_eq!(hit_at(&frame, stash_row, 0), None, "stash is display only");
+
+    // Folded COMMITS hides rows and Show graph.
+    let folded = HashSet::from(["git:commits".to_string()]);
+    let frame = render_panel_frame(&model, false, 60, &folded);
+    let plain = strip_panel_ansi(&frame.text);
+    assert!(!plain.contains("subject 0"), "{plain}");
+    assert!(!plain.contains("Show graph"), "{plain}");
+
+    // Narrow hides rel-time.
+    let narrow = render_panel_frame(&model, false, 30, &collapsed);
+    let row = narrow
+        .text
+        .split('\n')
+        .find(|line| line.contains("subject 0"))
+        .expect("narrow commit row");
+    assert!(!row.contains("2h"), "rel-time hidden when narrow: {row:?}");
 }
 
 #[test]
@@ -3022,6 +3173,43 @@ fn git_header_click_job_runs_through_the_action_worker() {
             .iter()
             .any(|call| call == "open-git /work/sandx Some(\"session:s\")"),
         "calls: {:?}",
+        fake.calls()
+    );
+    assert!(gate.submit(
+        &worker,
+        ActionJob::OpenGitCommit {
+            repo: std::path::PathBuf::from("/work/sandx"),
+            session_id: Some("session:s".to_string()),
+            oid: "a".repeat(40),
+        }
+    ));
+    let done = wait_completion(&worker, &wake_rx);
+    assert!(!done.navigation);
+    gate.complete(&done, std::time::Instant::now());
+    assert!(gate.submit(
+        &worker,
+        ActionJob::OpenGitGraph {
+            repo: std::path::PathBuf::from("/work/sandx"),
+            session_id: Some("session:s".to_string()),
+        }
+    ));
+    let done = wait_completion(&worker, &wake_rx);
+    assert!(!done.navigation);
+    gate.complete(&done, std::time::Instant::now());
+    assert!(
+        fake.calls().iter().any(|call| call
+            == &format!(
+                "open-git-commit /work/sandx Some(\"session:s\") {}",
+                "a".repeat(40)
+            )),
+        "commit call: {:?}",
+        fake.calls()
+    );
+    assert!(
+        fake.calls()
+            .iter()
+            .any(|call| call == "open-git-graph /work/sandx Some(\"session:s\")"),
+        "graph call: {:?}",
         fake.calls()
     );
 }

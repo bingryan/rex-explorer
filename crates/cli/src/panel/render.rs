@@ -83,8 +83,15 @@ pub enum PanelTarget {
         path: String,
         side: super::git_view::GitChangeSide,
     },
-    /// Toggle a Tab3 section (currently CHANGES) open or closed.
+    /// Toggle a Tab3 section (CHANGES, COMMITS, BRANCHES, TAGS, STASHES).
     FoldGit { section: String },
+    /// Open a commit in the Git workspace's Commit Detail view.
+    OpenGitCommit {
+        repo: std::path::PathBuf,
+        oid: String,
+    },
+    /// Open the Git workspace's Commit Graph view (selecting HEAD).
+    OpenGitGraph { repo: std::path::PathBuf },
 }
 
 /// What a toolbar icon asks for. Kept separate from `PanelTarget` so the
@@ -1962,44 +1969,216 @@ pub(crate) fn render_git(
                     repo: info.root.clone(),
                 },
             ));
-            if folded {
-                return;
+            if !folded {
+                let mut counts = format!(
+                    "  Staged {}  Unstaged {}  Untracked {}",
+                    changes.staged, changes.unstaged, changes.untracked
+                );
+                if changes.conflicted > 0 {
+                    counts.push_str(&format!("  Conflicted {}", changes.conflicted));
+                }
+                lines.push(paint(color, "2", &cut_to(&counts, width)));
+                for row in changes.files.iter().take(10) {
+                    let display = row.display_path();
+                    let prefix = format!("  {}  ", row.kind);
+                    let budget = width.saturating_sub(crate::render::visible_len(&prefix));
+                    let fitted = fit_path(&display, budget);
+                    let plain = sanitize_terminal_text(&format!("{prefix}{fitted}"));
+                    let row_index = lines.len();
+                    let highlighted = changes
+                        .selected_file
+                        .as_deref()
+                        .is_some_and(|selected| selected == row.path);
+                    let line = if highlighted {
+                        paint(color, "1", &plain)
+                    } else {
+                        plain
+                    };
+                    lines.push(line);
+                    hits.push(HitRow::whole_row(
+                        row_index,
+                        PanelTarget::OpenGitFile {
+                            repo: info.root.clone(),
+                            path: row.path.clone(),
+                            side: row.side,
+                        },
+                    ));
+                }
             }
-            let mut counts = format!(
-                "  Staged {}  Unstaged {}  Untracked {}",
-                changes.staged, changes.unstaged, changes.untracked
-            );
-            if changes.conflicted > 0 {
-                counts.push_str(&format!("  Conflicted {}", changes.conflicted));
-            }
-            lines.push(paint(color, "2", &cut_to(&counts, width)));
-            for row in changes.files.iter().take(10) {
-                let display = row.display_path();
-                let prefix = format!("  {}  ", row.kind);
-                let budget = width.saturating_sub(crate::render::visible_len(&prefix));
-                let fitted = fit_path(&display, budget);
-                let plain = sanitize_terminal_text(&format!("{prefix}{fitted}"));
-                let row_index = lines.len();
-                let highlighted = changes
-                    .selected_file
-                    .as_deref()
-                    .is_some_and(|selected| selected == row.path);
-                let line = if highlighted {
-                    paint(color, "1", &plain)
-                } else {
-                    plain
-                };
-                lines.push(line);
+
+            // COMMITS section (open by default): compact graph, 20 commits.
+            let folded = collapsed.contains("git:commits");
+            let marker = if folded { "▸" } else { "▾" };
+            let heading_row = lines.len();
+            lines.push(paint(
+                color,
+                "2",
+                &cut_to(&format!("  {marker} COMMITS"), width),
+            ));
+            hits.push(HitRow::span(
+                heading_row,
+                2,
+                3,
+                PanelTarget::FoldGit {
+                    section: "commits".to_string(),
+                },
+            ));
+            if !folded {
+                let now = chrono::Utc::now().timestamp();
+                for (index, row) in info.commits.iter().take(20).enumerate() {
+                    let subject = sanitize_terminal_text(&row.subject);
+                    let rel = panel_rel_time(now, row.author_time);
+                    let mut plain = format!("  {}  {}", row.graph, subject);
+                    if width >= 40 {
+                        plain.push_str("  ");
+                        plain.push_str(&rel);
+                    }
+                    let row_index = lines.len();
+                    let line = if index == 0 {
+                        paint(color, "1", &cut_to(&plain, width))
+                    } else {
+                        cut_to(&plain, width)
+                    };
+                    lines.push(line);
+                    hits.push(HitRow::whole_row(
+                        row_index,
+                        PanelTarget::OpenGitCommit {
+                            repo: info.root.clone(),
+                            oid: row.oid.clone(),
+                        },
+                    ));
+                }
+                let show_row = lines.len();
+                lines.push(paint(color, "2", &cut_to("  Show graph", width)));
                 hits.push(HitRow::whole_row(
-                    row_index,
-                    PanelTarget::OpenGitFile {
+                    show_row,
+                    PanelTarget::OpenGitGraph {
                         repo: info.root.clone(),
-                        path: row.path.clone(),
-                        side: row.side,
                     },
                 ));
             }
+
+            // BRANCHES / TAGS / STASHES (folded by default).
+            let branches_open = collapsed.contains("git:branches");
+            let marker = if branches_open { "▾" } else { "▸" };
+            let heading_row = lines.len();
+            lines.push(paint(
+                color,
+                "2",
+                &cut_to(&format!("  {marker} BRANCHES"), width),
+            ));
+            hits.push(HitRow::span(
+                heading_row,
+                2,
+                3,
+                PanelTarget::FoldGit {
+                    section: "branches".to_string(),
+                },
+            ));
+            if branches_open {
+                for branch in &info.branches {
+                    let mut plain = if branch.current {
+                        format!("  {} {}", DIRTY_MARKER, branch.name)
+                    } else {
+                        format!("    {}", branch.name)
+                    };
+                    if let Some((ahead, behind)) = branch.upstream {
+                        plain.push_str(&format!("  ↑{ahead} ↓{behind}"));
+                    }
+                    let row_index = lines.len();
+                    let line = if branch.current {
+                        paint(color, "1", &cut_to(&plain, width))
+                    } else {
+                        cut_to(&plain, width)
+                    };
+                    lines.push(line);
+                    hits.push(HitRow::whole_row(
+                        row_index,
+                        PanelTarget::OpenGitCommit {
+                            repo: info.root.clone(),
+                            oid: branch.oid.clone(),
+                        },
+                    ));
+                }
+            }
+
+            let tags_open = collapsed.contains("git:tags");
+            let marker = if tags_open { "▾" } else { "▸" };
+            let heading_row = lines.len();
+            lines.push(paint(
+                color,
+                "2",
+                &cut_to(&format!("  {marker} TAGS"), width),
+            ));
+            hits.push(HitRow::span(
+                heading_row,
+                2,
+                3,
+                PanelTarget::FoldGit {
+                    section: "tags".to_string(),
+                },
+            ));
+            if tags_open {
+                for tag in &info.tags {
+                    let short: String = tag.oid.chars().take(7).collect();
+                    let plain = sanitize_terminal_text(&format!("  {}  {short}", tag.name));
+                    let row_index = lines.len();
+                    lines.push(cut_to(&plain, width));
+                    hits.push(HitRow::whole_row(
+                        row_index,
+                        PanelTarget::OpenGitCommit {
+                            repo: info.root.clone(),
+                            oid: tag.oid.clone(),
+                        },
+                    ));
+                }
+            }
+
+            let stashes_open = collapsed.contains("git:stashes");
+            let marker = if stashes_open { "▾" } else { "▸" };
+            let heading_row = lines.len();
+            lines.push(paint(
+                color,
+                "2",
+                &cut_to(&format!("  {marker} STASHES"), width),
+            ));
+            hits.push(HitRow::span(
+                heading_row,
+                2,
+                3,
+                PanelTarget::FoldGit {
+                    section: "stashes".to_string(),
+                },
+            ));
+            if stashes_open {
+                let now = chrono::Utc::now().timestamp();
+                for stash in &info.stashes {
+                    let rel = panel_rel_time(now, stash.author_time);
+                    let plain = sanitize_terminal_text(&format!(
+                        "  {}  {}  {rel}",
+                        stash.name, stash.subject
+                    ));
+                    lines.push(paint(color, "2", &cut_to(&plain, width)));
+                }
+            }
         }
+    }
+}
+
+fn panel_rel_time(now: i64, timestamp: i64) -> String {
+    let delta = (now - timestamp).max(0);
+    if delta < 60 {
+        "now".to_string()
+    } else if delta < 3600 {
+        format!("{}m", delta / 60)
+    } else if delta < 86_400 {
+        format!("{}h", delta / 3600)
+    } else if delta < 30 * 86_400 {
+        format!("{}d", delta / 86_400)
+    } else if delta < 365 * 86_400 {
+        format!("{}mo", delta / (30 * 86_400))
+    } else {
+        format!("{}y", delta / (365 * 86_400))
     }
 }
 

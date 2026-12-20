@@ -770,6 +770,49 @@ pub(crate) fn open_git_workspace(
     Ok(())
 }
 
+/// Open a commit in the Git workspace's Commit Detail view.
+pub(crate) fn open_git_commit(
+    repo: &std::path::Path,
+    session_id: Option<&str>,
+    oid: &str,
+) -> anyhow::Result<()> {
+    let session = session_id
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!("opening the Git workspace needs a session: the panel's own is unknown")
+        })?;
+    crate::git_workspace::open::open(
+        session,
+        repo,
+        crate::git_workspace::OpenView::Commit,
+        Some(oid),
+        None,
+        crate::git_workspace::OpenSide::Unstaged,
+    )?;
+    Ok(())
+}
+
+/// Open the Git workspace's Commit Graph view (selecting HEAD).
+pub(crate) fn open_git_graph(
+    repo: &std::path::Path,
+    session_id: Option<&str>,
+) -> anyhow::Result<()> {
+    let session = session_id
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!("opening the Git workspace needs a session: the panel's own is unknown")
+        })?;
+    crate::git_workspace::open::open(
+        session,
+        repo,
+        crate::git_workspace::OpenView::Graph,
+        None,
+        None,
+        crate::git_workspace::OpenSide::Unstaged,
+    )?;
+    Ok(())
+}
+
 /// The rendered column count from `rex block call --block <own> size`.
 pub fn parse_block_columns(json: &str) -> Option<usize> {
     let value: serde_json::Value = serde_json::from_str(json).ok()?;

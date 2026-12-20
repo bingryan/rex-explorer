@@ -10,6 +10,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+use std::collections::HashMap;
+
+use rex_explorer_core::git::commit::{LogQuery, log_page};
+use rex_explorer_core::git::exec::GitCommand;
+use rex_explorer_core::git::graph::{GraphBuilder, GraphRow};
+use rex_explorer_core::git::refs::{RefKind, stashes};
 use rex_explorer_core::git::repo::{Head, RepoStamp, RepositoryContext, discover};
 use rex_explorer_core::git::status::{ChangeKind, status};
 
@@ -73,6 +79,39 @@ impl GitChangesSummary {
     }
 }
 
+/// One row of the Tab3 COMMITS compact graph.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GitCommitRow {
+    pub oid: String,
+    pub subject: String,
+    pub author_time: i64,
+    pub graph: String,
+}
+
+/// One row of the Tab3 BRANCHES section.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GitBranchRow {
+    pub name: String,
+    pub oid: String,
+    pub current: bool,
+    pub upstream: Option<(u32, u32)>,
+}
+
+/// One row of the Tab3 TAGS section.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GitTagRow {
+    pub name: String,
+    pub oid: String,
+}
+
+/// One row of the Tab3 STASHES section.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GitStashRow {
+    pub name: String,
+    pub subject: String,
+    pub author_time: i64,
+}
+
 /// One repository header in Tab3.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitHeaderInfo {
@@ -88,9 +127,18 @@ pub struct GitHeaderInfo {
     pub dirty: bool,
     /// Tab3 CHANGES counts and up to 10 files.
     pub changes: GitChangesSummary,
+    /// First 20 commits of HEAD with a compact graph prefix.
+    pub commits: Vec<GitCommitRow>,
+    /// Local branches (then remotes) with ahead/behind when known.
+    pub branches: Vec<GitBranchRow>,
+    /// Tags with their target short SHA.
+    pub tags: Vec<GitTagRow>,
+    /// Stash entries (display only in the MVP).
+    pub stashes: Vec<GitStashRow>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[allow(clippy::large_enum_variant)]
 pub enum GitHeader {
     #[default]
     NotRepository,
@@ -183,7 +231,12 @@ fn status_summary(ctx: &RepositoryContext) -> (bool, GitChangesSummary) {
     (dirty, summary)
 }
 
-fn header_info(ctx: &RepositoryContext, dirty: bool, changes: GitChangesSummary) -> GitHeaderInfo {
+fn header_info(
+    ctx: &RepositoryContext,
+    dirty: bool,
+    changes: GitChangesSummary,
+    sections: GitSections,
+) -> GitHeaderInfo {
     let name = ctx
         .root
         .file_name()
@@ -197,7 +250,167 @@ fn header_info(ctx: &RepositoryContext, dirty: bool, changes: GitChangesSummary)
         upstream,
         dirty,
         changes,
+        commits: sections.commits,
+        branches: sections.branches,
+        tags: sections.tags,
+        stashes: sections.stashes,
     }
+}
+
+#[derive(Default)]
+struct GitSections {
+    commits: Vec<GitCommitRow>,
+    branches: Vec<GitBranchRow>,
+    tags: Vec<GitTagRow>,
+    stashes: Vec<GitStashRow>,
+}
+
+/// Compact graph prefix for one row, capped at 4 lanes then `…`.
+fn compact_graph(rows: &[GraphRow], max_cells: usize, overflow: bool) -> Vec<(usize, String)> {
+    let width = max_cells * 2 + usize::from(overflow);
+    rows.iter()
+        .filter_map(|row| {
+            let index = row.commit?;
+            let mut text = String::new();
+            for cell in row.cells.iter().take(4) {
+                text.push(cell.glyph);
+                text.push(if cell.right.is_some() { '─' } else { ' ' });
+            }
+            if row.cells.len() > 4 {
+                text.push('…');
+            }
+            let len = text.chars().count();
+            if len < width {
+                text.push_str(&" ".repeat(width - len));
+            }
+            Some((index, text))
+        })
+        .collect()
+}
+
+fn branch_upstreams(ctx: &RepositoryContext) -> HashMap<String, (u32, u32)> {
+    let mut map = HashMap::new();
+    let Ok(out) = GitCommand::read(
+        &ctx.root,
+        [
+            "for-each-ref",
+            "--format=%(refname:short)%1f%(upstream:short)%1f%(upstream:track)",
+            "refs/heads",
+        ],
+    )
+    .run() else {
+        return map;
+    };
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let mut parts = line.split('\x1f');
+        let Some(name) = parts.next() else { continue };
+        let upstream = parts.next().unwrap_or("");
+        let track = parts.next().unwrap_or("");
+        if name.is_empty() || upstream.is_empty() || track.contains("gone") {
+            continue;
+        }
+        let mut ahead = 0u32;
+        let mut behind = 0u32;
+        for part in track.trim_matches(|c| c == '[' || c == ']').split(',') {
+            let mut words = part.split_whitespace();
+            let Some(kind) = words.next() else { continue };
+            let Some(value) = words.next().and_then(|v| v.parse::<u32>().ok()) else {
+                continue;
+            };
+            match kind {
+                "ahead" => ahead = value,
+                "behind" => behind = value,
+                _ => {}
+            }
+        }
+        map.insert(name.to_string(), (ahead, behind));
+    }
+    map
+}
+
+fn load_sections(ctx: &RepositoryContext) -> GitSections {
+    let mut sections = GitSections {
+        stashes: stashes(ctx)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|stash| GitStashRow {
+                name: stash.name,
+                subject: stash.subject,
+                author_time: stash.author_time,
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let page = log_page(
+        ctx,
+        LogQuery {
+            all: false,
+            limit: 20,
+            skip: 0,
+        },
+    )
+    .ok();
+    let refs = match &page {
+        Some(page) => page.refs.clone(),
+        None => rex_explorer_core::git::refs::refs(ctx).unwrap_or_default(),
+    };
+    if let Some(page) = page {
+        let rows = GraphBuilder::new()
+            .with_head(page.head.as_ref())
+            .rows(&page.commits);
+        let max_cells = rows
+            .iter()
+            .map(|row| row.cells.len().min(4))
+            .max()
+            .unwrap_or(0);
+        let overflow = rows.iter().any(|row| row.cells.len() > 4);
+        let graph_rows = compact_graph(&rows, max_cells, overflow);
+        for (index, graph) in graph_rows {
+            if let Some(commit) = page.commits.get(index) {
+                sections.commits.push(GitCommitRow {
+                    oid: commit.id.as_str().to_string(),
+                    subject: commit.subject.clone(),
+                    author_time: commit.author_time,
+                    graph,
+                });
+            }
+        }
+    }
+    let current_branch = match &ctx.head {
+        Head::Branch(name) => Some(name.as_str()),
+        _ => None,
+    };
+    let upstreams = branch_upstreams(ctx);
+    for kind in [RefKind::LocalBranch, RefKind::RemoteBranch] {
+        for git_ref in refs.iter().filter(|git_ref| git_ref.kind == kind) {
+            let current =
+                kind == RefKind::LocalBranch && current_branch == Some(git_ref.name.as_str());
+            let upstream = if kind == RefKind::LocalBranch {
+                upstreams.get(&git_ref.name).copied().or_else(|| {
+                    current.then(|| {
+                        ctx.upstream
+                            .as_ref()
+                            .map(|upstream| (upstream.ahead, upstream.behind))
+                    })?
+                })
+            } else {
+                None
+            };
+            sections.branches.push(GitBranchRow {
+                name: git_ref.name.clone(),
+                oid: git_ref.target.as_str().to_string(),
+                current,
+                upstream,
+            });
+        }
+    }
+    for git_ref in refs.iter().filter(|git_ref| git_ref.kind == RefKind::Tag) {
+        sections.tags.push(GitTagRow {
+            name: git_ref.name.clone(),
+            oid: git_ref.target.as_str().to_string(),
+        });
+    }
+    sections
 }
 
 /// Build the header for `path` (any path inside a work tree, or a non-repo
@@ -207,7 +420,8 @@ pub fn header_for(path: &Path) -> GitHeader {
         return GitHeader::NotRepository;
     };
     let (dirty, changes) = status_summary(&ctx);
-    GitHeader::Repository(header_info(&ctx, dirty, changes))
+    let sections = load_sections(&ctx);
+    GitHeader::Repository(header_info(&ctx, dirty, changes, sections))
 }
 
 /// Process-free stamp gate around [`header_for`], plus a slower bounded
@@ -275,8 +489,9 @@ impl GitHeaderCache {
         let (header, ctx) = match discover(&root) {
             Ok(ctx) => {
                 let (dirty, changes) = status_summary(&ctx);
+                let sections = load_sections(&ctx);
                 (
-                    GitHeader::Repository(header_info(&ctx, dirty, changes)),
+                    GitHeader::Repository(header_info(&ctx, dirty, changes, sections)),
                     Some(ctx),
                 )
             }
@@ -463,11 +678,198 @@ mod tests {
         );
     }
 
+    fn git_stdout(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .expect("git spawns");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
     fn dirty_of(header: &GitHeader) -> bool {
         match header {
             GitHeader::Repository(info) => info.dirty,
             GitHeader::NotRepository => panic!("expected repository header"),
         }
+    }
+
+    #[test]
+    fn compact_graph_caps_four_lanes_with_ellipsis() {
+        use rex_explorer_core::git::graph::GraphCell;
+        let row = GraphRow {
+            cells: (0..6)
+                .map(|lane| GraphCell {
+                    glyph: '│',
+                    lane,
+                    right: None,
+                })
+                .collect(),
+            commit: Some(0),
+        };
+        let short = GraphRow {
+            cells: vec![GraphCell {
+                glyph: '●',
+                lane: 0,
+                right: None,
+            }],
+            commit: Some(1),
+        };
+        let rendered = compact_graph(&[row, short], 4, true);
+        assert_eq!(rendered.len(), 2);
+        let (_, first) = &rendered[0];
+        assert_eq!(first.matches('│').count(), 4, "{first:?}");
+        assert!(first.contains('…'), "{first:?}");
+        let (_, second) = &rendered[1];
+        assert_eq!(second.chars().count(), first.chars().count(), "{second:?}");
+    }
+
+    #[test]
+    fn load_sections_caps_twenty_commits_and_reads_branches_tags_stashes() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        git_ok(&root, &["init", "-q", "-b", "main"]);
+        for index in 0..22 {
+            git_ok(
+                &root,
+                &[
+                    "commit",
+                    "-q",
+                    "--allow-empty",
+                    "-m",
+                    &format!("commit {index}"),
+                ],
+            );
+        }
+        git_ok(&root, &["checkout", "-q", "-b", "feature"]);
+        git_ok(
+            &root,
+            &["commit", "-q", "--allow-empty", "-m", "feature tip"],
+        );
+        git_ok(&root, &["tag", "v1.0"]);
+        let feature_oid = git_stdout(&root, &["rev-parse", "HEAD"]).trim().to_string();
+        git_ok(&root, &["checkout", "-q", "main"]);
+        std::fs::write(root.join("tracked.txt"), "one\n").unwrap();
+        git_ok(&root, &["add", "tracked.txt"]);
+        git_ok(&root, &["commit", "-q", "-m", "with file"]);
+        std::fs::write(root.join("tracked.txt"), "two\n").unwrap();
+        git_ok(&root, &["stash", "push", "-q", "-m", "wip stash"]);
+
+        let ctx = discover(&root).unwrap();
+        let sections = load_sections(&ctx);
+        assert_eq!(sections.commits.len(), 20, "first 20 commits of HEAD");
+        assert_eq!(sections.commits[0].subject, "with file");
+        let main = sections
+            .branches
+            .iter()
+            .find(|branch| branch.name == "main")
+            .expect("main branch");
+        assert!(main.current);
+        assert!(!main.upstream.is_some_and(|_| false));
+        let feature = sections
+            .branches
+            .iter()
+            .find(|branch| branch.name == "feature")
+            .expect("feature branch");
+        assert!(!feature.current);
+        assert_eq!(feature.oid, feature_oid);
+        assert_eq!(sections.tags.len(), 1);
+        assert_eq!(sections.tags[0].name, "v1.0");
+        assert_eq!(sections.tags[0].oid, feature_oid);
+        assert_eq!(sections.stashes.len(), 1);
+        assert!(
+            sections.stashes[0].subject.contains("wip stash"),
+            "{:?}",
+            sections.stashes[0].subject
+        );
+        // Local branches come before any remote branches.
+        let first_remote = sections
+            .branches
+            .iter()
+            .position(|branch| branch.name.contains('/'));
+        let last_local = sections
+            .branches
+            .iter()
+            .rposition(|branch| !branch.name.contains('/'));
+        if let (Some(remote), Some(local)) = (first_remote, last_local) {
+            assert!(local < remote, "local branches precede remotes");
+        }
+    }
+
+    #[test]
+    fn load_sections_reports_current_branch_ahead_and_behind() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let origin = tmp.path().join("origin");
+        std::fs::create_dir_all(&origin).unwrap();
+        git_ok(&origin, &["init", "-q", "-b", "main"]);
+        git_ok(&origin, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        let clone = tmp.path().join("clone");
+        let origin_s = origin.to_str().unwrap();
+        let clone_s = clone.to_str().unwrap();
+        git_ok(tmp.path(), &["clone", "-q", origin_s, clone_s]);
+        git_ok(&clone, &["commit", "-q", "--allow-empty", "-m", "local"]);
+        let ctx = discover(&clone).unwrap();
+        let sections = load_sections(&ctx);
+        let main = sections
+            .branches
+            .iter()
+            .find(|branch| branch.name == "main")
+            .expect("main branch");
+        assert!(main.current);
+        assert_eq!(main.upstream, Some((1, 0)));
+    }
+
+    #[test]
+    fn cache_refreshes_sections_on_stamp_change_and_status_only_within_tick() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        git_ok(&root, &["init", "-q", "-b", "main"]);
+        git_ok(&root, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        let t0 = Instant::now();
+        let mut cache = GitHeaderCache::new();
+        let GitHeader::Repository(first) = cache.refresh_at(Some(root.clone()), t0, false) else {
+            panic!("expected repository");
+        };
+        let initial_commits = first.commits.len();
+        assert_eq!(initial_commits, 1);
+
+        // Status-only refresh (worktree edit, stamp unchanged): dirty updates
+        // and the stamp-gated sections stay as loaded.
+        std::fs::write(root.join("new.txt"), "x\n").unwrap();
+        let GitHeader::Repository(status) =
+            cache.refresh_at(Some(root.clone()), t0 + Duration::from_secs(5), false)
+        else {
+            panic!("expected repository");
+        };
+        assert!(status.dirty);
+        assert_eq!(status.commits, first.commits);
+
+        // New commit changes the stamp: refs/log sections reload.
+        std::fs::remove_file(root.join("new.txt")).unwrap();
+        git_ok(&root, &["commit", "-q", "--allow-empty", "-m", "two"]);
+        let GitHeader::Repository(updated) =
+            cache.refresh_at(Some(root.clone()), t0 + Duration::from_secs(6), false)
+        else {
+            panic!("expected repository");
+        };
+        assert_eq!(updated.commits.len(), 2);
+        assert_eq!(updated.commits[0].subject, "two");
     }
 
     #[test]

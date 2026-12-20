@@ -1000,6 +1000,25 @@ pub(crate) fn run_panel_with_client(
                                 },
                             );
                         }
+                        Some(PanelTarget::OpenGitCommit { repo, oid }) => {
+                            let _ = action_gate.submit(
+                                &action_worker,
+                                ActionJob::OpenGitCommit {
+                                    repo: repo.clone(),
+                                    session_id: session_id.map(str::to_string),
+                                    oid: oid.clone(),
+                                },
+                            );
+                        }
+                        Some(PanelTarget::OpenGitGraph { repo }) => {
+                            let _ = action_gate.submit(
+                                &action_worker,
+                                ActionJob::OpenGitGraph {
+                                    repo: repo.clone(),
+                                    session_id: session_id.map(str::to_string),
+                                },
+                            );
+                        }
                         Some(PanelTarget::FileBack) => shown = None,
                         // Menu items are handled before the normal click path.
                         Some(PanelTarget::MenuItem { .. }) => {}
