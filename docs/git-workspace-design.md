@@ -1,0 +1,832 @@
+# Git Workspace — Phase 0 Technical Design
+
+**Status:** Draft for review (2026-12-20)
+**Input:** `Git Workspace Implementation Specification.md` (hereafter "spec")
+**Rex version verified:** 1.0.1, `api_revision` 31
+**Scope of this document:** Phase 0 deliverables (spec §15) — existing
+capability audit, Rex UI capability report, technical design, file list,
+revised MVP scope, and the spec changes this design depends on.
+
+No product code has been written for this phase. The spike scripts that
+back the UI findings lived in `/tmp/rexspike/` (`native.py` is the approved
+look and interaction; `graph.py` holds the lane allocator prototype).
+
+---
+
+## 1. Decisions already taken
+
+| # | Decision | Source |
+|---|---|---|
+| D1 | Main Content is a **floating Rex Layer** holding one interactive pane, not the Tab2 detach + split model. | user, spike |
+| D2 | Git execution is **rewritten** as one bounded executor in `core`; the three existing runners are migrated onto it. | user |
+| D3 | The diff model may change to support revision pairs. | user |
+| D4 | The reduced MVP scope in §14 is accepted. | user |
+| D5 | Visual style: terminal default fg/bg, ANSI 16 colors, thin rounded graph lines (`│ ─ ╭ ╮ ╯ ╰ ├ ┤ ┼`), bold only for title / selected / HEAD, dim metadata, text-link actions, title-row window controls. | user, spike v4 |
+| D6 | Native confirm and input go through UI-only Lua actions registered with `rex.action`. | spike |
+
+---
+
+## 2. Existing capability audit
+
+### 2.1 Git code today
+
+| Location | What it does | Gaps against spec §7 |
+|---|---|---|
+| `crates/core/src/git.rs` | `current_branch` (reads `.git/HEAD`, no process); `repo_status` (porcelain count, ahead/behind) through private `git_stdout`. | 2 s fixed timeout; stderr discarded; kills the child only, not its process group; no output cap; every failure collapses to `None`, so "not a repo", "git missing", "timeout" and "lock held" are indistinguishable. |
+| `crates/cli/src/diff.rs` | Working tree vs `HEAD` for one file: reads the HEAD blob with `git show`, diffs in-process with `similar` (Patience, indent heuristic), emits `DiffLine { kind, old_no, new_no, text }`. | Copy of the core runner with an 800 ms timeout. One revision pair only. Whole file, never folded into hunks. No rename / binary metadata. |
+| `crates/official-plugins/src/git.rs` + `lib.rs::run_bounded` | Plugin facts `git.status_line`, `git.repo_status`; section `git.repositories`; actions `git.action.status`, `git.action.fetch`. | Best runner of the three: process group (`process_group(0)` + `kill(-pid, 9)`), stderr captured, output capped. It lives in a crate that `core` must not depend on. |
+
+**Plugin decision:** keep the official Git plugin unchanged in this work. It
+feeds the status pane and the `repositories` JSON contract, and owns the
+only network action (`fetch`). Nothing in the Git Workspace reads plugin
+facts. Moving the plugin onto the core executor is a later, separate change
+(the plugin crate would need a `core` dependency, which the layer rules
+allow).
+
+### 2.2 UI infrastructure today
+
+| Piece | Location | Reuse for Git Workspace |
+|---|---|---|
+| Panel model / render / hit regions | `panel/model.rs`, `panel/render.rs`, `panel/input.rs` | Tab3 sidebar section follows the same pattern. `PanelView` gains `Git`; `ToolbarAction` gains `ViewGit`. |
+| SGR mouse + key reader | `mouse.rs` (`SgrReader`, `MouseMode`) | Reused by the workspace pane. Needs button-motion (`?1002h`) support for title drag. |
+| Viewer pane process + Unix socket | `viewer.rs` (`socket_path`, `ViewRequest`) | Pattern reused for the workspace pane's control socket. The viewer itself is read-only and is **not** the workspace pane. |
+| `RexClient` / `ActionWorker` / `ActionGate` | `panel/rex_client.rs` | Serializes Rex UI jobs inside one panel process with a 400 ms navigation debounce. Not suitable for Git writes (see §6.3). The sidebar keeps using it for its own Rex calls. |
+| Event watcher | `events.rs` | Leader panel streams `rex events --all --json`. The workspace pane runs its own session-scoped stream (§5.6). |
+| Pid lock | `lock.rs` | Reused for the per-repository write lock (§6.3). |
+| Sanitizers | `render.rs::sanitize_terminal_text/line` | Mandatory at every Git output boundary: subjects, author names, branch names, paths, diff text. |
+| Syntax highlight | `viewer.rs` (syntect) | Reused for diff rows. |
+
+---
+
+## 3. Rex UI capability report
+
+All results are from live tests in a Rex 1.0.1 session.
+
+| Capability | Result | How |
+|---|---|---|
+| Create a floating layer with a running pane | ✅ | `rex run --split … --json` then `session.float_block`; or `session.new_layer` with a layout node. |
+| Mouse click, wheel, keys inside the layer pane | ✅ | SGR 1006 reporting from the pane's own tty. |
+| Focus in / out events | ✅ | `?1004h`; Rex delivers `ESC[I` / `ESC[O`. |
+| 24-bit color, bold, dim, Nerd Font glyphs, box drawing | ✅ | Rendered by Rex; `rex capture` drops Private Use Area glyphs but they display. |
+| Minimize / restore, process survives | ✅ | `session.set_layer_state`; minimized layer keeps bounds and stack position. |
+| Resize by dragging a corner | ✅ native | Pane receives SIGWINCH and repaints. |
+| Close | ✅ native | Cmd+W. Also `session.close_layer` from the pane. |
+| Move by dragging | ❌ native, ✅ pane-implemented | Rex has no layer drag. The pane reads button-motion on its title rows and calls `session.resize_layer`. |
+| Read back bounds after user resize / move | ✅ | `session.view` → `windows[].layers[].bounds/state`; changes emit `session_view_changed`. |
+| Switch window | ✅ | Layer collapses to a chip at the bottom right of the Rex window; clicking it restores the layer with unchanged state and bounds. |
+| Agent terminal under the layer | ✅ untouched | Tiled layout unchanged. While the layer has focus the terminal gets no keys (normal floating-window behavior). |
+| `rex.ui.pick` / `rex.ui.input` from `rex do -e '<script>'` | ❌ | Returns `{"why":"unsupported"}` immediately, with or without `-C <app client>`. |
+| `rex.ui.pick` / `rex.ui.input` inside an action registered with `rex.action` in `init.lua`, invoked by `rex do --json -s <session> <action> --args …` | ✅ | Dialog shows on Rex.app; the CLI blocks until the user answers and returns the action's table as JSON. Pick, input, and input → pick chained all worked; focus returned to the layer afterwards. |
+
+### 3.1 Constraints that follow
+
+1. **Dialogs need registered actions.** The Lua adapter must register the
+   Git dialog actions at `setup()`. A pane cannot create a dialog ad hoc.
+2. **Every `rex` CLI call is a client connect + disconnect.** The spike
+   produced ~2,400 connect/disconnect events in a few minutes. The pane must
+   not poll `session.view`; it listens to one event stream and only calls
+   the API for actions it actually takes.
+3. **Drag must be throttled to one in-flight move.** Pane mouse coordinates
+   are relative to the pane, which moves with the layer. Applying motion
+   deltas while a `resize_layer` is still in flight overshoots (observed x
+   jumping 0.14 → 0.383). Rule: on motion, if a move is in flight, drop the
+   event; otherwise move by `(x − grab_x, y − grab_y)` cells.
+4. **Every rendered row ends with `ESC[K`.** Without it, switching views
+   leaves stale cells from the previous frame.
+5. **The layer has no modal mask.** Rex dialogs draw above it, but the pane
+   must itself refuse a second dialog while one is open.
+
+---
+
+## 4. Architecture
+
+```text
+Rex window
+├── tiled layout
+│   ├── agent terminal(s)                (never touched)
+│   └── rex-explorer panel  (Tab3 = Git) sidebar: navigation + summary
+│
+└── floating layer "Git"                  one per Rex window, on demand
+    └── rex-explorer git-workspace        interactive pane process
+            │  owns: workspace UI state, Git queries, Git writes
+            │  control socket  /tmp/rex-explorer-git-<block>.sock
+            │
+            ├── core::git           executor, models, graph, diff sources
+            ├── rex events -s <session> --json   (one stream)
+            └── rex do <explorer_git_confirm|explorer_git_input>  (dialogs)
+
+Lua adapter: registers explorer_git_open / _confirm / _input (UI only)
+```
+
+### 4.1 Process responsibilities
+
+| Process | Owns | Does not do |
+|---|---|---|
+| Sidebar panel (`rex-explorer panel`, Tab3) | Section fold state, sidebar selection, sidebar scroll; a cheap repository summary (header, change counts, last N commits). | Any Git write. Any dialog. Holding the full graph. |
+| Workspace pane (`rex-explorer git-workspace`) | `GitWorkspaceState`: repository context, active view, navigation stack, selection, scroll, operation state. All Git writes. All dialogs. Layer self-management (drag, maximize, minimize, close). | Rendering the sidebar. |
+| Lua adapter | `explorer_git_open`, `explorer_git_confirm`, `explorer_git_input`. | Git commands, Git parsing, Git state. |
+
+This gives the spec's "Sidebar and Detail must not start conflicting Git
+operations" (§10.5) a structural answer: only one process type writes.
+
+### 4.2 Sidebar ↔ workspace communication
+
+The sidebar opens or reuses the workspace and sends it navigation requests
+over the workspace pane's control socket. Messages are line-delimited JSON,
+one object per line, the same style as `viewer.rs::ViewRequest`.
+
+```json
+{"v":1,"op":"navigate","repo_root":"/abs/path","target":{"kind":"commit","sha":"<40 hex>"}}
+{"v":1,"op":"navigate","repo_root":"/abs/path","target":{"kind":"changes","file":"crates/core/src/git.rs","side":"unstaged"}}
+{"v":1,"op":"navigate","repo_root":"/abs/path","target":{"kind":"graph"}}
+{"v":1,"op":"refresh"}
+```
+
+The workspace pane answers each line with one line:
+`{"ok":true}` or `{"ok":false,"error":"..."}`.
+
+The workspace pane tells the sidebar what it shows by writing a small state
+file `$XDG_RUNTIME_DIR|/tmp/rex-explorer-git-<session>.json`
+(`{repo_root, view, selected_sha, selected_file, generation}`). The sidebar
+reads it on its existing refresh tick to highlight the matching row. This is
+the same mechanism the panel already uses for session snapshots, so there
+is no new push channel.
+
+Sockets and state files are created with mode `0600` in a per-user
+directory, and requests are validated: `repo_root` must be an absolute path
+that is a Git work tree the sidebar already lists; `sha` must be 40 hex
+characters; `file` must be a relative path without `..` that resolves under
+`repo_root`.
+
+---
+
+## 5. Floating layer lifecycle
+
+### 5.1 Identity
+
+- One workspace layer **per Rex window**. The block label is fixed:
+  `rex-explorer git`.
+- The pane finds its own layer by scanning `session.view` for the layer
+  whose `blocks[]` contains `$REX_BLOCK`, once at start and again after any
+  `session_view_changed` event that mentions it.
+
+### 5.2 Open (`explorer_git_open` action, or sidebar click)
+
+1. Look in `session.view` for a floating layer in the target window whose
+   block label is `rex-explorer git`.
+2. Found and `minimized` → `session.set_layer_state {state:"normal", focus:true}`.
+   Found and normal → `set_layer_state {focus:true}`. Then send the
+   `navigate` request over the socket.
+3. Not found → `session.new_layer` with a block node running
+   `rex-explorer git-workspace --session <id> --repo <root> [--target …]`,
+   bounds from §5.4, `focus: true`.
+
+`session.new_layer` is preferred over `rex run` + `float_block`: it creates
+the block directly in the layer, so the tiled layout never briefly changes.
+The block flavor and command shape for `new_layer` must be confirmed in
+Phase 1 (the spike used `rex run` + `float_block`).
+
+### 5.3 Window controls (pane-implemented)
+
+Title row: `<icon>  Commit Graph   <repo>   <branch>          —   ⤢   ✕`
+
+| Control | Call |
+|---|---|
+| Drag title row or the padding row above it | `session.resize_layer` with the throttle rule in §3.1 |
+| `—` | `session.set_layer_state {state:"minimized"}` |
+| `⤢` | toggle between saved bounds and `[0.02, 0.03, 0.96, 0.94]` |
+| `✕`, Esc, `q` | `session.close_layer` |
+| Corner resize, Cmd+W | Rex native; the pane only handles SIGWINCH |
+
+Bounds are clamped so the layer stays inside the window.
+
+### 5.4 Bounds persistence
+
+- Default: `[0.14, 0.08, 0.58, 0.80]` (centered, palette-like).
+- After a drag or resize settles (no change for 500 ms), the pane saves the
+  bounds as a UI preference, keyed by nothing but "git workspace". No
+  per-repository bounds.
+- Storage: the existing config/state directory as a small JSON file. No
+  SQLite migration in the MVP (spec §6 allows SQLite for preferences; it is
+  not needed yet).
+
+### 5.5 Window and session switching
+
+- Verified: switching windows collapses the layer to a chip; restoring
+  keeps everything. No extra work.
+- The pane is bound to one session id at start (`--session`). It never acts
+  on another session: every `rex` call passes `-s <its session>`, and
+  incoming socket requests carry no session field that could override it.
+  This covers spec §10.7.
+
+### 5.6 Event stream
+
+The pane runs `rex events -s <session> --json` in a reader thread and reacts
+to:
+
+- `session_view_changed` → re-read its own layer (bounds, state) once;
+- `block_closed` for its own block → exit cleanly.
+
+All other events are ignored. If the stream fails, the pane keeps working;
+it only loses bounds read-back until the next restart.
+
+---
+
+## 6. Git core
+
+### 6.1 Module layout
+
+`crates/core/src/git.rs` becomes a directory. `current_branch` and
+`repo_status` keep their public signatures so callers do not change in the
+first step.
+
+```text
+crates/core/src/git/
+├── mod.rs          re-exports; current_branch, repo_status (unchanged API)
+├── exec.rs         GitCommand executor
+├── error.rs        GitError
+├── repo.rs         RepositoryContext, discovery, head, upstream
+├── status.rs       porcelain v2 parser → GitStatus
+├── refs.rs         branches, tags, stashes
+├── commit.rs       GitCommit, log parsing, show
+├── graph.rs        lane allocation → GraphRow
+├── diff.rs         revision pair, name-status, numstat, blob loading
+└── write.rs        stage, unstage, discard, commit (MVP); argument builders
+```
+
+### 6.2 Executor (`exec.rs`)
+
+```rust
+pub struct GitCommand<'a> {
+    repo: &'a Path,              // always `git -C <repo>`
+    args: Vec<OsString>,         // argument array, never a shell string
+    timeout: Duration,
+    max_stdout: usize,
+    stdin: Option<Vec<u8>>,      // commit message via `-F -`
+    kind: GitAccess,             // Read | Write
+}
+
+pub struct GitOutput { pub stdout: Vec<u8>, pub truncated: bool }
+
+impl GitCommand<'_> {
+    pub fn run(self) -> Result<GitOutput, GitError>;
+}
+```
+
+Behavior:
+
+- Environment: `GIT_TERMINAL_PROMPT=0`, `GIT_OPTIONAL_LOCKS=0` for reads,
+  `LC_ALL=C` so stderr matching is stable, `GIT_PAGER=cat`,
+  `GIT_EDITOR=true` (no editor ever opens).
+- Binary: `REX_EXPLORER_GIT_BIN` override, kept.
+- `process_group(0)` on spawn; on timeout `libc::kill(-pgid, SIGKILL)` then
+  reap. `core` gains a `libc` dependency (already in the workspace).
+- stdout and stderr drained on threads; stdout capped at `max_stdout`
+  (truncation reported, not an error); stderr kept up to 8 KiB for errors.
+- Timeouts by class: probes 2 s, list/show/diff 5 s, log page 5 s, writes
+  30 s (hooks may run).
+
+`GitError` (thiserror):
+
+```rust
+pub enum GitError {
+    GitNotFound,
+    NotARepository { path: PathBuf },
+    Timeout { args: String, after: Duration },
+    LockHeld { lock: PathBuf },            // stderr contains "index.lock"
+    Conflict { stderr: String },           // merge/revert/cherry-pick conflicts
+    Failed { code: Option<i32>, stderr: String },
+    Parse { what: &'static str, detail: String },
+    Io(std::io::Error),
+}
+```
+
+The existing `Option`-returning probes keep their behavior by mapping any
+error to `None`.
+
+### 6.3 Read / write boundary
+
+- **Reads** run on a worker thread in the workspace pane. Each read is
+  tagged with the **repository generation** it was issued under.
+- **Writes** go through one `GitWriter` in the workspace pane: a single
+  thread with a queue, so writes never overlap within the pane.
+- **Cross-process guard:** a write also takes a per-repository pid lock
+  (`lock.rs`) at `<runtime dir>/rex-explorer-git-<hash(repo_root)>.lock`.
+  This covers two workspace panes in two windows pointing at the same
+  repository. If the lock is held, the action fails visibly with
+  "another rex-explorer window is writing to this repository".
+- Git's own `index.lock` remains the final guard and maps to
+  `GitError::LockHeld`.
+
+### 6.4 Repository generation and stale state
+
+```text
+stamp = (mtime+size of .git/index, content of .git/HEAD, mtime of .git/refs, mtime of .git/packed-refs)
+```
+
+- The pane computes the stamp on a 1 s tick (cheap `stat`/small reads, no
+  process) and after every write it performs.
+- Stamp changed → `generation += 1` → re-run the queries the current view
+  needs.
+- A query result whose generation is older than the current one is dropped.
+- A write finishing → `generation += 1` immediately, even if the stamp has
+  not changed yet (covers mtime granularity).
+- Refresh keeps the current view and selection (spec §6 rule 6). If the
+  selected commit or file no longer exists, the view shows a recoverable
+  empty state ("commit no longer reachable — back").
+
+Worktrees: the stamp resolves `.git` files (`gitdir:`) the same way
+`current_branch` does.
+
+### 6.5 Commands used by the MVP
+
+| Need | Command |
+|---|---|
+| Status | `status --porcelain=v2 --branch -z --untracked-files=all` |
+| Line stats | `diff --numstat -z` (unstaged), `diff --cached --numstat -z` (staged) |
+| Log page | `log --date-order --format=%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%D%x1f%s%x1e -n 200 [--skip N] --all` |
+| Commit body | `show -s --format=%B <sha>` |
+| Commit files | `show --format= --name-status -M -z <sha>` and `--numstat -z` |
+| Merge commit files | same with `--first-parent` diff against parent 1 (shown as "changes vs first parent") |
+| Blob | `cat-file blob <rev>:<path>` (`:<path>` for the index) |
+| Refs | `for-each-ref --format=... refs/heads refs/remotes refs/tags` |
+| Stashes | `stash list --format=%gd%x1f%at%x1f%s` |
+| Stage / unstage | `add -- <paths>` / `restore --staged -- <paths>` |
+| Discard (tracked only) | `restore --worktree -- <paths>` |
+| Commit | `commit -F -` (message on stdin) |
+
+All path arguments come after `--`. Paths from porcelain v2 `-z` are used
+as-is (no unquoting needed). Every path is validated to stay under the
+repository root before it is passed to a write.
+
+Ordering: the spike used `--topo-order`, which made relative times jump
+around. The MVP uses `--date-order`, which keeps parents after children
+(the allocator needs that) and reads closer to GitLens.
+
+---
+
+## 7. Data model
+
+```rust
+pub struct RepositoryContext { pub root: PathBuf, pub git_dir: PathBuf, pub head: Head, pub upstream: Option<Upstream> }
+pub enum Head { Branch(String), Detached(Oid), Unborn(String) }
+pub struct Upstream { pub name: String, pub ahead: u32, pub behind: u32 }
+
+pub struct GitStatus { pub staged: Vec<FileChange>, pub unstaged: Vec<FileChange>, pub untracked: Vec<RepoPath>, pub conflicted: Vec<RepoPath> }
+pub struct FileChange { pub path: RepoPath, pub old_path: Option<RepoPath>, pub kind: ChangeKind, pub additions: Option<u32>, pub deletions: Option<u32>, pub binary: bool }
+pub enum ChangeKind { Added, Modified, Deleted, Renamed, Copied, TypeChanged }
+
+pub struct Oid(String);                         // 40 hex, validated
+pub struct RepoPath(PathBuf);                   // relative, normalized, no `..`
+
+pub struct GitCommit { pub id: Oid, pub parents: Vec<Oid>, pub author_name: String, pub author_email: Option<String>, pub author_time: i64, pub subject: String, pub body: Option<String> }
+pub enum RefKind { Head, LocalBranch, RemoteBranch, Tag }
+pub struct GitRef { pub name: String, pub kind: RefKind, pub target: Oid }
+pub struct CommitPage { pub commits: Vec<GitCommit>, pub refs: Vec<GitRef>, pub head: Option<Oid>, pub has_more: bool }
+```
+
+- Branches and tags are `GitRef` records pointing at commits, not strings
+  on `GitCommit` (spec §8). Decorations are a lookup `Oid → [GitRef]`.
+- Commit Graph and Commit Detail read the same `GitCommit` (spec §5.3).
+- `RepoPath` is always relative to `RepositoryContext::root`.
+- Agent-aware Git (spec §12) needs nothing now. Nothing here assumes the
+  author is an agent.
+
+---
+
+## 8. Commit graph
+
+### 8.1 Lane allocation (proven in the spike)
+
+Input: commits in `--date-order` (children before parents).
+
+State: `lanes: Vec<Option<Oid>>` — each lane holds the commit it is waiting
+for — and a color per lane.
+
+For each commit `c`:
+
+1. `lane` = first lane waiting for `c`, else the first free lane, else a new
+   lane.
+2. Every other lane also waiting for `c` **converges** into `lane`
+   (`╯` / `╰` on the commit row) and is freed.
+3. Emit the commit row: `│` for every live lane; the node at `lane`
+   (`◉` HEAD, `○` merge, `●` other).
+4. `lanes[lane] = first parent` (or free if root).
+5. For each extra parent: if a lane already waits for it, connect to it
+   (`┤` / `├`); otherwise allocate a free lane, avoiding `lane` (`╮` / `╭`).
+   If there were extra parents, emit one **connector row** before the next
+   commit.
+6. Horizontal runs crossing a live lane draw `┼` in the crossed lane's
+   color.
+7. Trim trailing free lanes.
+
+Colors follow the lane, never the author (spec §5.3 rule 5).
+
+### 8.2 Output
+
+```rust
+pub struct GraphCell { pub glyph: char, pub lane: u16 }
+pub struct GraphRow { pub cells: Vec<GraphCell>, pub commit: Option<usize> } // None = connector row
+```
+
+The graph module is pure (no I/O) and unit-tested against fixture DAGs.
+The renderer maps `lane` to an ANSI color.
+
+### 8.3 Pagination
+
+- Load 200 commits per page. Rows are computed incrementally: the
+  allocator state after page N is kept, so page N+1 continues the lanes.
+- The next page loads when the viewport comes within 40 rows of the end.
+- Width cap: 10 lanes (20 cells) in the workspace, 4 lanes in the sidebar
+  compact graph. Lanes beyond the cap render as one dim `…` column.
+
+### 8.4 Sidebar compact graph
+
+The sidebar shows the first 20 commits of `HEAD` only (`log --first-parent`
+is not used; merges still show their extra parent), capped at 4 lanes, one
+line per commit: `graph  subject  rel-time`. It reuses the same allocator.
+
+---
+
+## 9. Diff model
+
+`crates/cli/src/diff.rs` keeps the `similar`-based renderer and its row
+types. What changes is where the two texts come from:
+
+```rust
+pub enum DiffSide { WorkTree, Index, Rev(Oid), Empty }
+pub struct DiffPair { pub old: DiffSide, pub new: DiffSide }
+// Working tree vs index (unstaged): (Index, WorkTree)
+// Index vs HEAD (staged):           (Rev(HEAD), Index)
+// Commit vs first parent:           (Rev(parent), Rev(commit))
+// Working tree vs HEAD (Tab2 today): (Rev(HEAD), WorkTree)
+```
+
+- Blob loading moves to `core::git::diff` (through the executor). The
+  working tree side keeps the existing `File::take(MAX_FILE_BYTES)` read.
+- Hunk folding is added as an option: `context: Option<usize>`. Tab2 keeps
+  `None` (whole file, current behavior). The Git workspace uses `Some(3)`.
+- Binary or over-limit files produce a `DiffSummary` row ("binary file",
+  "file larger than 64 KiB — not shown") instead of text.
+- Renames: the pair carries `old_path` and `new_path`, and the header shows
+  `old → new`.
+- Tab2's existing callers move to `DiffPair { Rev(HEAD), WorkTree }` with
+  no behavior change. Regression tests pin this.
+
+---
+
+## 10. Workspace pane
+
+### 10.1 Command
+
+```text
+rex-explorer git-workspace --session <session-id> --repo <path> [--view changes|graph|commit] [--sha <oid>] [--file <path>]
+```
+
+Internal command, not part of the public CLI JSON contract (it renders to a
+tty). It refuses to start without a tty.
+
+### 10.2 State
+
+```rust
+struct GitWorkspaceState {
+    repo: RepositoryContext,
+    generation: u64,
+    view: ViewState,                 // active view + its selection/scroll
+    back: Vec<ViewState>,            // navigation stack
+    op: OperationState,              // running write, open dialog, last result
+    layer: LayerState,               // layer id, bounds, saved bounds, drag
+}
+enum ViewState {
+    Changes { filter: ChangesFilter, selected: Option<(Side, RepoPath)>, scroll: usize },
+    Graph   { selected: Option<Oid>, top: usize },
+    Commit  { id: Oid, selected_file: Option<RepoPath>, scroll: usize },
+    FileDiff{ pair: DiffPair, path: RepoPath, scroll: usize },
+}
+```
+
+- Every internal jump pushes the current `ViewState`; Back (`b`, `◂ back`
+  link, `Backspace`) pops it. Back restores selection and scroll exactly.
+- A sidebar `navigate` request replaces the stack's top rather than
+  growing it without bound (stack capped at 50).
+- Switching repository clears the stack (spec §6 rule 5).
+- Forward navigation (spec §16 mentions it) is **not** in the MVP.
+
+### 10.3 Views in the MVP
+
+| View | Content | Actions |
+|---|---|---|
+| Changes (default) | Header: branch, `N files · +A −D`. Groups Staged / Unstaged / Untracked / Conflicted, each row `status  path  +a −d`. Selected file's diff preview below (hunks, 3 lines of context). | Stage, Unstage, Discard…, Commit…, Open diff |
+| Commit Graph | Full graph (§8), refs inline (`branch` cyan, `tag` yellow, HEAD bold), dim relative time + short SHA on the right (hidden below 64 columns). Bottom detail strip for the selected commit. | Open details, Copy SHA |
+| Commit Detail | Subject (bold, the visual lead), author · date · SHA (dim), refs, parents as links, body, changed files with stats, diff preview of the selected file. | Copy SHA, Open diff, Go to parent, Back |
+| File Diff | One file, one `DiffPair`, full scroll. | Stage / Unstage / Discard… (work tree pairs only), Back |
+
+Revert, cherry-pick, compare-with-HEAD, checkout, merge, rebase, stash, file
+history, blame and branch comparison are later phases (§14).
+
+### 10.4 Rendering rules
+
+From the approved spike (D5):
+
+- Default foreground/background; ANSI 16 colors; no custom backgrounds.
+- Bold: view title, commit subject in Detail, selected row, HEAD row.
+- Dim: section headings, metadata (time, SHA, author), hints, merge
+  subjects.
+- Two-column side padding, one blank row between regions, no full-width
+  rules.
+- Actions are text links separated by ` · `; the primary action is cyan.
+  No bracket buttons.
+- Footer: one hint line; a result notice replaces it for 2.5 s (green on
+  success, red on failure; failures also keep the full error in the
+  operation state, reachable by clicking the notice).
+- Every row ends with `ESC[K`; frames use synchronized output
+  (`?2026h/l`), like the viewer.
+- Only visible rows are built; diffs and history are paged.
+- Width tiers: < 64 columns hides the metadata column; < 40 hides refs.
+- Color is never the only signal: change kinds carry a letter
+  (`A M D R U`), selection carries bold, HEAD carries `◉`.
+
+### 10.5 Input
+
+- Mouse: click (row select, link activate), wheel (scroll 3 rows), button
+  motion on title rows (drag).
+- Keys: `↑/↓` and `j/k` select, `Enter` open, `b`/`Backspace` back, `s`
+  stage, `u` unstage, `c` commit, `y` copy SHA, `r` refresh, `Esc`/`q`
+  close.
+- `mouse.rs` gains button-motion parsing (`b=32`) and focus events.
+
+---
+
+## 11. Native dialogs
+
+### 11.1 Lua actions (UI only)
+
+Registered in `M.setup` next to the existing actions:
+
+```lua
+rex.action({
+  name = "explorer_git_confirm",
+  title = "Git: Confirm",            -- not meant for the palette; hidden keyword
+  args = { title = "string", detail = "string?", confirm = "string", danger = "boolean?" },
+  run = function(ctx, args)
+    local answer, why = rex.ui.pick({
+      title = args.title,
+      placeholder = args.detail or "",
+      items = {
+        { id = "confirm", title = args.confirm, icon = "terminal" },
+        { id = "cancel",  title = "Cancel",     icon = "folder" },
+      },
+    })
+    return { confirmed = (answer == "confirm"), why = why }
+  end,
+})
+
+rex.action({
+  name = "explorer_git_input",
+  title = "Git: Input",
+  args = { title = "string", placeholder = "string?", value = "string?" },
+  run = function(ctx, args)
+    local text, why = rex.ui.input({ title = args.title, placeholder = args.placeholder or "", value = args.value or "" })
+    return { text = text, why = why }
+  end,
+})
+
+rex.action({
+  name = "explorer_git_open",
+  title = "Git: Open Workspace",
+  args = { view = "string?" },
+  run = function(ctx, args) -- shells out to `rex-explorer git-workspace-open --session ... --json`
+  end,
+})
+```
+
+Each `run` is wrapped in `pcall` and returns a table on every path, per the
+adapter's existing rules. The Lua code never sees Git data beyond the
+display strings it is given.
+
+### 11.2 Pane side
+
+- Dialog calls run on a background thread:
+  `rex do --json --autostart=false -s <session> explorer_git_confirm --args <json>`.
+- While a dialog is open: footer shows `waiting for confirmation…`; any
+  other action that needs a dialog or a write is refused with a notice.
+- **Only `confirmed: true` proceeds.** Cancel, Esc, `why` set, non-zero
+  exit, unparsable output → treated as "no".
+- The confirm text names the scope, e.g. title `Discard changes in 3 files?`,
+  detail `This cannot be undone. Untracked files are not affected.`,
+  confirm `Discard 3 files`.
+
+### 11.3 Flows
+
+| Action | Risk (spec §11) | Flow |
+|---|---|---|
+| Stage / Unstage | medium | No dialog. Runs immediately; result notice. |
+| Discard | high | Confirm → `restore --worktree` on tracked paths only. Untracked files are never in the path list. |
+| Commit | medium | Input (message) → confirm (`Commit N staged files?`, confirm text shows the subject) → `commit -F -`. Empty message → no commit. Nothing staged → action disabled. |
+
+Commit runs hooks; a hook failure is a `GitError::Failed` with its stderr
+shown, never a success.
+
+---
+
+## 12. Sidebar Tab3
+
+- New toolbar icon after Files: `\u{e702}` (git), `ToolbarAction::ViewGit`,
+  `PanelView::Git`. A matching white PNG is added to the Kitty toolbar set.
+- The view reuses the Files rule for "which repository": the focused
+  terminal's cwd, resolved to its work tree root; else the selected
+  project's root.
+- Sections:
+  - Repository header (not foldable): name, branch, ↑ahead ↓behind, dirty
+    marker.
+  - CHANGES `N` (open): Staged / Unstaged / Untracked counts, then up to 10
+    files. Click → workspace File Diff.
+  - COMMITS (open): compact graph, 20 commits. Click → workspace Commit
+    Detail. "Show graph" row → workspace Graph.
+  - BRANCHES, TAGS, STASHES (folded): names only in the MVP; clicking a
+    branch or tag opens its commit in the workspace.
+- Data comes from `core::git` on the panel's existing background refresh,
+  gated by the same repository stamp (§6.4), so an unchanged repository
+  costs no `git` processes per tick.
+- Fold state, selection and scroll are panel UI state, stored like the
+  existing session fold state.
+
+---
+
+## 13. File list
+
+### New
+
+| File | Purpose |
+|---|---|
+| `crates/core/src/git/{mod,exec,error,repo,status,refs,commit,graph,diff,write}.rs` | Git domain (§6–8). `git.rs` moves into `git/mod.rs`. |
+| `crates/core/tests/git_fixtures.rs` | Fixture repositories built with the `git` binary in a tempdir. |
+| `crates/cli/src/git_workspace/mod.rs` | `git-workspace` entry, main loop. |
+| `crates/cli/src/git_workspace/state.rs` | `GitWorkspaceState`, navigation stack, generation. |
+| `crates/cli/src/git_workspace/render.rs` | Views, hit regions, width tiers. |
+| `crates/cli/src/git_workspace/input.rs` | Key/mouse mapping to intents. |
+| `crates/cli/src/git_workspace/layer.rs` | Find own layer, drag throttle, min/max/close, bounds persistence, event stream. |
+| `crates/cli/src/git_workspace/ops.rs` | `GitWriter` thread, repo lock, dialog calls. |
+| `crates/cli/src/git_workspace/socket.rs` | Control socket + state file. |
+| `crates/cli/src/panel/git.rs` | Tab3 sidebar section. |
+| `docs/git-workspace.md` | User-facing doc (replaces this design once shipped). |
+
+### Modified
+
+| File | Change |
+|---|---|
+| `crates/core/Cargo.toml` | add `libc`. |
+| `crates/cli/src/diff.rs` | `DiffPair` sources, hunk folding option, binary/oversize summary; blob loading via core. |
+| `crates/cli/src/viewer.rs` | Call the new diff API with `(Rev(HEAD), WorkTree)`; no behavior change. |
+| `crates/cli/src/mouse.rs` | Button-motion and focus-event parsing. |
+| `crates/cli/src/main.rs` | `git-workspace` and `git-workspace-open` subcommands; `git` read-only JSON subcommands (§13.1). |
+| `crates/cli/src/panel/{model,render,input,run}.rs` | `PanelView::Git`, `ToolbarAction::ViewGit`, Tab3 wiring. |
+| `crates/cli/src/kitty.rs` + assets | Git toolbar icon. |
+| `lua/rex-explorer/init.lua` | `explorer_git_open`, `explorer_git_confirm`, `explorer_git_input`. |
+| `lua/tests/test_rex_explorer.lua` | Tests for the three actions (fake `rex.ui`). |
+| `docs/cli-json.md`, `docs/right-sidebar.md`, `docs/rex-integration.md`, `docs/architecture.md` | Document Tab3, the workspace pane, the new actions and JSON. |
+
+### Unchanged
+
+`crates/official-plugins/*`, `plugins/git/*`, `crates/plugin-api/*`
+(Frozen v1), `crates/plugin-runtime/*`, `crates/storage/*` (no migration).
+
+### 13.1 Read-only CLI JSON (spec §14)
+
+Added for testing and for Lua, following `docs/cli-json.md` rules (one JSON
+document on stdout, `null` for absent optionals, non-zero exit + stderr on
+failure):
+
+```text
+rex-explorer git status  --repo <path> --format json
+rex-explorer git log     --repo <path> [--limit N] [--skip N] --format json
+rex-explorer git show    --repo <path> --sha <oid> --format json
+rex-explorer git refs    --repo <path> --format json
+```
+
+Writes are **not** exposed as CLI commands in the MVP. They exist only in
+the workspace pane, behind its dialogs and lock. Each JSON shape gets a
+contract test in `crates/cli/tests/json_contract.rs`.
+
+---
+
+## 14. Revised scope and phases
+
+| Phase | Delivers | Exit criteria |
+|---|---|---|
+| **1 — Git core** | Executor, errors, status, refs, log page, show, lane allocator, diff sources, repository stamp. Migrate `repo_status` and `diff.rs` onto it. Read-only JSON commands. | Fixture tests (§15) green; Tab2 diff regression tests unchanged; `make check`. |
+| **2 — Workspace shell** | `git-workspace` pane, layer lifecycle (§5), drag/min/max/close, event stream, socket, Lua `explorer_git_open`, Tab3 toolbar icon with Repository header only. | Opens, reuses, survives window switch; bounds persist; sidebar click navigates. |
+| **3 — Changes MVP** | Tab3 CHANGES section; Changes view; File Diff; stage/unstage; discard with confirm; commit with input + confirm; writer thread + repo lock. | Spec §17 "Changes Workspace", "File Diff", "write operations go through ActionWorker" items. |
+| **4 — Commit Graph + Detail** | Tab3 COMMITS compact graph; Graph view with pagination; Commit Detail; navigation stack; Copy SHA; BRANCHES/TAGS/STASHES lists. | Spec §17 "Commit Detail", "Commit Graph", "Commit Navigation", Branch/Tag/Stash query items. |
+| 5 — Commit actions | Compare with HEAD, revert, cherry-pick, checkout (with conflict detection reported, no resolver UI). | — |
+| 6 — Advanced views | File History (`log --follow`), Branch Comparison (three explicit modes), Blame. | — |
+| 7 — Polish | Narrow layouts, large-repo tuning, forward navigation, SQLite preferences if needed. | — |
+
+Phases 1–4 are the MVP agreed in D4.
+
+---
+
+## 15. Test plan
+
+### Fixtures (`core`, real `git`)
+
+Built in a tempdir by a helper that commits with fixed author/committer
+dates so ordering is deterministic. Base topology (the spike's
+`demo-repo`):
+
+```text
+main: A─B─E───M1─H─M2─M3─J─L      tags v0.1.0 (B), v0.2.0 (M1), v0.3.0 (J)
+         ╲   ╱          ╱
+feature/graph C─D─G     │
+         ╲             ╱
+feature/diff F─I─M(main)─K
+hotfix/lock: H─N (merged as M2)
+feature/stash: J─S
+```
+
+Cases: valid repo, non-repo directory, bare repository, worktree (`.git`
+file), detached HEAD, unborn branch, missing upstream, shallow clone,
+missing git binary (`REX_EXPLORER_GIT_BIN=/nonexistent`), timeout (fake git
+script that sleeps; process group killed — assert no child survives),
+`index.lock` present → `LockHeld`, staged / unstaged / untracked / renamed /
+deleted / binary / >64 KiB files, paths with spaces and non-ASCII,
+filenames starting with `-`.
+
+### Graph
+
+Pure unit tests on synthetic DAGs: linear, one branch, merge, octopus
+(3 parents), criss-cross merge, lane reuse after close, crossing edges,
+10-lane cap, pagination continuity (rows of page 1+2 equal rows of one
+400-commit run).
+
+### Workspace state
+
+Navigation push/pop restores selection and scroll; repository switch clears
+the stack; stale query (old generation) is dropped; refresh keeps view;
+vanished commit → empty state; dialog refusal while busy; only
+`confirmed: true` proceeds.
+
+### Layer (fake `RexClient`-style trait)
+
+Find own layer from a `session.view` fixture; open reuses minimized layer;
+drag throttle drops motion while a move is in flight; bounds clamp; close
+on `block_closed`.
+
+### Lua
+
+The three actions with a fake `rex.ui`: confirm / cancel / error paths all
+return tables; no Git command is ever spawned from Lua.
+
+### Regression
+
+Tab1 does not enumerate files; Tab2 tree, viewer and HEAD diff unchanged;
+plugin runtime tests unchanged; panel lifecycle tests unchanged;
+`make check`.
+
+### Manual (live Rex, documented in `scripts/`)
+
+Open from sidebar, drag, corner resize, minimize/restore, window switch,
+Cmd+W, commit flow with real dialogs, two windows on one repo (lock
+message).
+
+---
+
+## 16. Spec changes this design needs
+
+| Spec section | Change |
+|---|---|
+| §2.3 | Replace the open capability questions with §3 of this document. Floating Layer is the chosen surface. |
+| §3.2 "Sidebar and Main Content must stay in two-way sync" | Sidebar → workspace via socket; workspace → sidebar via state file read on the sidebar's tick (§4.2). Not instant in the reverse direction (≤ one tick). |
+| §4.2 / §7 "All write operations must run serially through ActionWorker" | Writes are serialized by the workspace pane's `GitWriter` plus a per-repository lock. `ActionWorker` stays for Rex UI jobs in the panel. |
+| §5.1 Diff "Reuse the Tab2 Diff Viewer first" | Reuse the diff **model and renderer** (`diff.rs`), not the viewer pane process. |
+| §5.1 Commit & Push, Amend | Out of MVP. |
+| §6 Navigation | Back only in the MVP; Forward moved to Phase 7. |
+| §10 "Detail actions may trigger Rex native Input / Confirmation" | Only through registered Lua actions (§11). |
+| §11 "Discard must never delete untracked files" | Kept; MVP has no "delete untracked" action at all. |
+| §14 write CLI commands | Not exposed in the MVP (§13.1). |
+| §16 "Detail Navigation Back / Forward" | Back only. |
+
+---
+
+## 17. Open questions and risks
+
+1. **`session.new_layer` with a command block.** The spike used
+   `rex run` + `float_block`. Creating the block directly in the layer needs
+   the right flavor/options for a command (`rex api describe` lists a
+   `block` node with `flavor`, `options`, `label`). To be confirmed at the
+   start of Phase 2; fallback is the spike's two-step path.
+2. **Dialog placement with several Rex clients.** Tested with one Rex.app
+   client. With two clients on one session it is unknown which shows the
+   dialog.
+3. **`explorer_git_confirm` in the palette.** Registered actions appear in
+   the command palette. Running it from there is harmless (it only returns
+   a value) but clutters the list; check whether `rex.action` supports a
+   hidden flag, otherwise give it a clear title.
+4. **Drag smoothness.** Each move is one `rex api call` process. Acceptable
+   in the spike; if it is not on slower machines, keep the title-bar buttons
+   and drop drag.
+5. **Large repositories.** `status --untracked-files=all` can be slow in big
+   trees; the probe timeout and a "status timed out" state must be visible,
+   not silent.
+6. **Kitty toolbar icon.** A new white PNG must match the existing set's
+   size and weight.
