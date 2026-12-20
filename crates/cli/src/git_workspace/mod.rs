@@ -24,6 +24,22 @@ pub mod state;
 
 use state::{ChangesFilter, GitWorkspaceState, Side, ViewState};
 
+/// How often the pane re-runs the bounded status query while visible and
+/// showing a work-tree view (same interval as the sidebar's dirty marker).
+const STATUS_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+
+fn view_needs_status(state: &GitWorkspaceState) -> bool {
+    match &state.view {
+        ViewState::Changes { .. } => true,
+        ViewState::FileDiff { pair, .. } => GitWorkspaceState::side_for_pair(pair).is_some(),
+        _ => false,
+    }
+}
+
+fn status_refresh_due(visible: bool, needs_status: bool, elapsed: Duration) -> bool {
+    visible && needs_status && elapsed >= STATUS_REFRESH_INTERVAL
+}
+
 /// One shared predicate for floating layers (design §5.1): only
 /// `kind == "floating"` layers can hold the workspace pane. Used by the
 /// pane, the open path, and the sidebar's layer walk.
@@ -505,6 +521,7 @@ pub fn run(
     let (dialog_tx, dialog_rx) = std::sync::mpsc::channel::<ops::DialogOutcome>();
     let mut last_stamp = Some(RepoStamp::compute(&state.repo.root));
     let mut last_stamp_check = Instant::now();
+    let mut last_status_refresh = Instant::now();
     let mut requested_changes_gen: Option<u64> = None;
     let mut submitted_changes_gen: Option<u64> = None;
     let mut loaded_changes_gen: Option<u64> = None;
@@ -564,7 +581,19 @@ pub fn run(
             if Some(&stamp) != last_stamp.as_ref() {
                 last_stamp = Some(stamp);
                 state.bump_generation();
+                last_status_refresh = Instant::now();
             }
+        }
+        // Bounded slow status refresh for work-tree edits, which are
+        // invisible to the repository stamp. Only while visible and showing
+        // a work-tree view; the git query still runs on the reader worker.
+        if status_refresh_due(
+            layers.is_visible(),
+            view_needs_status(&state),
+            last_status_refresh.elapsed(),
+        ) {
+            last_status_refresh = Instant::now();
+            state.bump_generation();
         }
         let mut query_redraw = false;
         let needs_changes = changes_view_needs_query(&state);
@@ -939,7 +968,15 @@ pub fn run(
                         layers.drag_cancel();
                         false
                     }
-                    input::Intent::Focus(true) => false,
+                    input::Intent::Focus(true) => {
+                        if layers.is_visible() && view_needs_status(&state) {
+                            last_status_refresh = Instant::now();
+                            state.bump_generation();
+                            true
+                        } else {
+                            false
+                        }
+                    }
                     input::Intent::Back => state.back(),
                     input::Intent::SelectUp => {
                         let (rows, _) = crate::viewer::terminal_size().unwrap_or((24, 80));
@@ -1063,6 +1100,52 @@ mod tests {
             untracked: vec![],
             conflicted: vec![],
         }
+    }
+
+    #[test]
+    fn status_refresh_gating_follows_visibility_and_view() {
+        let mut state = test_state();
+        assert!(view_needs_status(&state), "Changes needs status");
+        assert!(!status_refresh_due(false, true, Duration::from_secs(6)));
+        assert!(!status_refresh_due(true, true, Duration::from_secs(4)));
+        assert!(status_refresh_due(true, true, Duration::from_secs(5)));
+
+        let worktree_pair = state.pair_for(state::ChangesSide::Unstaged);
+        state.push_view(ViewState::FileDiff {
+            pair: worktree_pair,
+            path: RepoPath::new("a.rs").unwrap(),
+            scroll: 0,
+        });
+        assert!(
+            view_needs_status(&state),
+            "work-tree File Diff needs status"
+        );
+
+        let revision_pair = DiffPair {
+            old: DiffSide::Rev(Oid::new(&"a".repeat(40)).unwrap()),
+            new: DiffSide::Rev(Oid::new(&"b".repeat(40)).unwrap()),
+        };
+        state.push_view(ViewState::FileDiff {
+            pair: revision_pair,
+            path: RepoPath::new("a.rs").unwrap(),
+            scroll: 0,
+        });
+        assert!(
+            !view_needs_status(&state),
+            "revision File Diff is read-only and needs no status"
+        );
+
+        state.push_view(ViewState::Graph {
+            selected: None,
+            top: 0,
+        });
+        assert!(!view_needs_status(&state));
+        state.push_view(ViewState::Commit {
+            id: Oid::new(&"a".repeat(40)).unwrap(),
+            selected_file: None,
+            scroll: 0,
+        });
+        assert!(!view_needs_status(&state));
     }
 
     #[test]

@@ -514,6 +514,14 @@ impl LayerController {
             .is_some_and(|layer| layer.state == LayerState::Minimized)
     }
 
+    /// Whether the pane is currently on screen (its layer is normal, or the
+    /// layer is unknown). Minimized panes do not run background refreshes.
+    pub fn is_visible(&self) -> bool {
+        self.layer
+            .as_ref()
+            .is_none_or(|layer| layer.state == LayerState::Normal)
+    }
+
     /// Re-read of the layer after a `session_view_changed` event.
     pub fn on_view_changed(&mut self, own: Option<OwnLayer>, now: Instant) {
         let Some(new) = own else {
@@ -926,6 +934,16 @@ mod tests {
         assert!((far_right[1] - 0.4).abs() < 1e-9, "{far_right:?}");
         assert!(far_right[0] + far_right[2] <= 1.0 + 1e-9);
         assert!(far_right[1] + far_right[3] <= 1.0 + 1e-9);
+    }
+
+    #[test]
+    fn visibility_follows_the_layer_state() {
+        let mut ctl = LayerController::new(DEFAULT_BOUNDS);
+        assert!(ctl.is_visible(), "unknown layer is treated as visible");
+        ctl.set_initial_layer(own_layer());
+        assert!(ctl.is_visible());
+        ctl.note_minimized();
+        assert!(!ctl.is_visible(), "minimized pane is not visible");
     }
 
     #[test]
