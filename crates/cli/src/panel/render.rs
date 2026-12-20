@@ -401,6 +401,10 @@ pub(crate) const TOOLBAR_LEADING_COLS: usize = 1;
 /// Terminal rows moved per wheel notch while scrolling the workspace content.
 pub(crate) const PANEL_SCROLL_STEP: usize = 3;
 
+/// Fixed rows above Tab2's scrollable tree content: toolbar, spacer, path
+/// header.
+pub(crate) const FILES_TREE_TOP_ROWS: usize = 3;
+
 /// Minimum time after a navigation click completes before another navigation
 /// click is allowed. Rapid double-clicks otherwise run `switch_session` (or
 /// resume a HISTORY transcript) several times for one intended gesture.
@@ -592,7 +596,8 @@ pub fn render_panel_frame(
 /// and workspace scroll offset. Tab1 keeps the toolbar fixed at the top, the
 /// selected-project context at the bottom, and scrolls only the middle
 /// SESSIONS/PROJECTS content; Tab3 scrolls its repository sections the same
-/// way; Tab2 keeps its own full-area file view.
+/// way; Tab2 keeps the toolbar and path header fixed and scrolls the file
+/// tree or inline file body inside the pane.
 pub fn render_panel_frame_with(
     model: &PanelModel,
     color: bool,
@@ -679,17 +684,23 @@ pub(crate) fn render_panel_frame_with_logos_and_status(
         hits.push(HitRow::span(0, start, end, PanelTarget::Toolbar { action }));
     }
     // The file view replaces the content area: the toolbar stays (it is how
-    // the person gets back), and the sessions/projects/status sections do
-    // not render at all, so the tree gets the whole pane.
-    if model.view == PanelView::Files {
-        render_files(model, color, rule_width, &mut lines, &mut hits);
-        return PanelFrame {
-            text: lines.join("\n"),
-            hits,
-            max_scroll: 0,
-        };
-    }
-    let (content, content_hits) = if model.view == PanelView::Git {
+    // the person gets back), the path header (and a shown file's back row)
+    // stays fixed beneath it, and the tree or file body scrolls inside the
+    // pane through the same viewport path Tab1/Tab3 use.
+    let (content, content_hits) = if model.view == PanelView::Files {
+        let mut content = Vec::new();
+        let mut content_hits = Vec::new();
+        render_files(
+            model,
+            color,
+            rule_width,
+            &mut lines,
+            &mut hits,
+            &mut content,
+            &mut content_hits,
+        );
+        (content, content_hits)
+    } else if model.view == PanelView::Git {
         let mut content = Vec::new();
         let mut content_hits = Vec::new();
         let hover_content_row = hover.and_then(|(row, _)| {
@@ -717,15 +728,13 @@ pub(crate) fn render_panel_frame_with_logos_and_status(
             history,
         )
     };
-    // Tab3 scrolls its own sections without the Tab1 shortcut footer, but a
-    // failed open/action notice still needs a visible line.
-    let footer = if model.view == PanelView::Git {
+    // Tab2/Tab3 scroll their own content without the Tab1 shortcut footer;
+    // Tab3 still shows a failed open/action notice as a visible line.
+    let footer = if matches!(model.view, PanelView::Git | PanelView::Files) {
         match status {
-            Some(message) if !message.trim().is_empty() => Some(paint(
-                color,
-                "31",
-                &cut_to(&format!(" ! {message}"), rule_width),
-            )),
+            Some(message) if model.view == PanelView::Git && !message.trim().is_empty() => Some(
+                paint(color, "31", &cut_to(&format!(" ! {message}"), rule_width)),
+            ),
             _ => None,
         }
     } else {
@@ -2616,22 +2625,25 @@ pub(crate) fn render_files(
     model: &PanelModel,
     color: bool,
     rule_width: usize,
-    lines: &mut Vec<String>,
-    hits: &mut Vec<HitRow>,
+    header: &mut Vec<String>,
+    header_hits: &mut Vec<HitRow>,
+    content: &mut Vec<String>,
+    content_hits: &mut Vec<HitRow>,
 ) {
     let tree = &model.files;
     let Some(root) = &tree.root else {
-        lines.push(section_header(color, "FILES"));
-        lines.push(paint(color, "2", "  (no project selected)"));
+        header.push(section_header(color, "FILES"));
+        content.push(paint(color, "2", "  (no project selected)"));
         return;
     };
-    // A shown file takes the whole content area, under its own path header.
+    // A shown file takes the whole content area, under its own path header;
+    // the path header and back row sit above the scrollable file body.
     if let Some(shown) = &tree.shown {
-        lines.push(file_path_header(color, &root.join(&shown.rel), rule_width));
-        lines.push(paint(color, "2", "  ◂ back"));
-        hits.push(HitRow::whole_row(lines.len() - 1, PanelTarget::FileBack));
+        header.push(file_path_header(color, &root.join(&shown.rel), rule_width));
+        header.push(paint(color, "2", "  ◂ back"));
+        header_hits.push(HitRow::whole_row(header.len() - 1, PanelTarget::FileBack));
         if let Some(error) = &shown.error {
-            lines.push(paint(color, "33", &format!("  {error}")));
+            content.push(paint(color, "33", &format!("  {error}")));
             return;
         }
         for (index, line) in shown.lines.iter().enumerate() {
@@ -2639,21 +2651,21 @@ pub(crate) fn render_files(
             // it makes a long file navigable by eye.
             let gutter = format!("{:>4} ", index + 1);
             let room = rule_width.saturating_sub(gutter.len());
-            lines.push(paint(color, "2", &gutter) + &cut_to(line, room));
+            content.push(paint(color, "2", &gutter) + &cut_to(line, room));
         }
         if shown.lines.is_empty() {
-            lines.push(paint(color, "2", "  (empty file)"));
+            content.push(paint(color, "2", "  (empty file)"));
         }
         return;
     }
 
-    lines.push(file_path_header(color, root, rule_width));
+    header.push(file_path_header(color, root, rule_width));
     // A failed refresh keeps the last good rows (refresh_file_tree) and
     // appends the reason; only a tree with no rows at all is error-only.
     if let Some(error) = &tree.error
         && tree.rows.is_empty()
     {
-        lines.push(paint(
+        content.push(paint(
             color,
             "33",
             &cut_to(&format!("  {error}"), rule_width),
@@ -2661,7 +2673,7 @@ pub(crate) fn render_files(
         return;
     }
     if tree.rows.is_empty() {
-        lines.push(paint(color, "2", "  (empty directory)"));
+        content.push(paint(color, "2", "  (empty directory)"));
         return;
     }
     for row in &tree.rows {
@@ -2705,17 +2717,17 @@ pub(crate) fn render_files(
             paint(color, "33", suffix)
         };
         let text = format!("{indent}{icon_text}{label_text}{suffix_text}");
-        hits.push(HitRow::whole_row(
-            lines.len(),
+        content_hits.push(HitRow::whole_row(
+            content.len(),
             PanelTarget::File {
                 rel: row.rel.clone(),
                 is_dir: row.is_dir,
             },
         ));
-        lines.push(text);
+        content.push(text);
     }
     if let Some(error) = &tree.error {
-        lines.push(paint(
+        content.push(paint(
             color,
             "33",
             &cut_to(&format!("  {error}"), rule_width),
