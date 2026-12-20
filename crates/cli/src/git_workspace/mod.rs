@@ -419,7 +419,7 @@ fn perform_action(
             let Some((side, path)) = target else {
                 return false;
             };
-            if side == state::ChangesSide::Untracked {
+            if side != state::ChangesSide::Unstaged {
                 return false;
             }
             let job = ops::DialogJob::Discard {

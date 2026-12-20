@@ -288,7 +288,7 @@ pub fn changes_action_enabled(state: &GitWorkspaceState, action: ChangesAction) 
             .is_some_and(|row| row.side == ChangesSide::Staged),
         ChangesAction::Discard => selected
             .as_ref()
-            .is_some_and(|row| row.side != ChangesSide::Untracked),
+            .is_some_and(|row| row.side == ChangesSide::Unstaged),
         ChangesAction::Commit => state
             .changes
             .status
@@ -313,10 +313,10 @@ fn changes_action_list(state: &GitWorkspaceState) -> Vec<(ChangesAction, &'stati
             changes_action_enabled(state, ChangesAction::Unstage),
         ),
     ];
-    // Discard is hidden entirely for untracked selections.
-    if !selected
+    // Discard is only meaningful on the unstaged side; hidden elsewhere.
+    if selected
         .as_ref()
-        .is_some_and(|row| row.side == ChangesSide::Untracked)
+        .is_some_and(|row| row.side == ChangesSide::Unstaged)
     {
         list.push((
             ChangesAction::Discard,
@@ -610,7 +610,7 @@ fn file_diff_action_list(state: &GitWorkspaceState) -> Vec<(ChangesAction, &'sta
             "Unstage",
             *side == ChangesSide::Staged,
         ));
-        if *side != ChangesSide::Untracked {
+        if *side == ChangesSide::Unstaged {
             list.push((ChangesAction::Discard, "Discard…", true));
         }
     }
@@ -1132,6 +1132,78 @@ mod tests {
         // Commit is disabled when nothing is staged.
         state.changes.status.as_mut().unwrap().staged.clear();
         assert!(!changes_action_enabled(&state, ChangesAction::Commit));
+    }
+
+    #[test]
+    fn discard_is_only_available_on_unstaged_rows() {
+        let mut state = changes_state();
+        // MM: staged and unstaged modification of the same file.
+        state.changes.status.as_mut().unwrap().unstaged.push(change(
+            "a.rs",
+            None,
+            ChangeKind::Modified,
+            Some(1),
+            Some(0),
+            false,
+        ));
+
+        // Staged side of an MM file: no discard action.
+        state.view = ViewState::Changes {
+            filter: ChangesFilter::All,
+            selected: Some((Side::Staged, RepoPath::new("a.rs").unwrap())),
+            scroll: 0,
+        };
+        assert!(!changes_action_enabled(&state, ChangesAction::Discard));
+        let frame = render_frame(&state, 100, 30, false);
+        let plain = strip_ansi(&rows_of(&frame).join("\n"));
+        assert!(
+            !plain.contains("Discard…"),
+            "Discard hidden on staged MM row: {plain}"
+        );
+
+        // M staged-only row: no discard action.
+        state
+            .changes
+            .status
+            .as_mut()
+            .unwrap()
+            .unstaged
+            .retain(|row| row.path != RepoPath::new("a.rs").unwrap());
+        assert!(!changes_action_enabled(&state, ChangesAction::Discard));
+        let frame = render_frame(&state, 100, 30, false);
+        let plain = strip_ansi(&rows_of(&frame).join("\n"));
+        assert!(
+            !plain.contains("Discard…"),
+            "Discard hidden on staged-only row: {plain}"
+        );
+
+        // Unstaged row: discard is enabled and shown.
+        state.view = ViewState::Changes {
+            filter: ChangesFilter::All,
+            selected: Some((Side::Unstaged, RepoPath::new("b.rs").unwrap())),
+            scroll: 0,
+        };
+        assert!(changes_action_enabled(&state, ChangesAction::Discard));
+        let frame = render_frame(&state, 100, 30, false);
+        let plain = strip_ansi(&rows_of(&frame).join("\n"));
+        assert!(
+            plain.contains("Discard…"),
+            "Discard shown on unstaged row: {plain}"
+        );
+
+        // File Diff of a staged pair must not offer Discard either.
+        let staged_pair = state.pair_for(ChangesSide::Staged);
+        state.push_view(ViewState::FileDiff {
+            pair: staged_pair,
+            path: RepoPath::new("a.rs").unwrap(),
+            scroll: 0,
+        });
+        let frame = render_frame(&state, 100, 12, false);
+        let actions = strip_ansi(rows_of(&frame)[CHANGES_ACTIONS_ROW]);
+        assert!(
+            !actions.contains("Discard…"),
+            "Discard hidden in staged File Diff: {actions:?}"
+        );
     }
 
     #[test]

@@ -94,7 +94,14 @@ impl WriteJob {
         let result = match self {
             WriteJob::Stage { repo, paths } => write::stage(&repo, &paths),
             WriteJob::Unstage { repo, paths } => write::unstage(&repo, &paths),
-            WriteJob::Discard { repo, paths } => write::discard(&repo, &paths),
+            WriteJob::Discard { repo, paths } => {
+                let before = status(&repo).map_err(|error| error.to_string())?;
+                write::discard(&repo, &paths).map_err(|error| error.to_string())?;
+                return match status(&repo) {
+                    Ok(after) => Ok(discard_label(&before, &after, &paths)),
+                    Err(_) => Ok(label),
+                };
+            }
             WriteJob::Commit { repo, message } => write::commit(&repo, &message),
         };
         result.map(|()| label).map_err(|error| error.to_string())
@@ -120,9 +127,16 @@ impl GitWriter {
         let (result_tx, rx) = mpsc::channel::<WriteCompletion>();
         std::thread::spawn(move || {
             while let Ok(job) = job_rx.recv() {
-                let label = job.label();
+                let fallback = job.label();
                 let result = run_locked(job);
-                let completion = WriteCompletion { label, result };
+                let label = match &result {
+                    Ok(label) => label.clone(),
+                    Err(_) => fallback,
+                };
+                let completion = WriteCompletion {
+                    label,
+                    result: result.map(|_| ()),
+                };
                 if result_tx.send(completion).is_err() {
                     break;
                 }
@@ -147,7 +161,54 @@ impl GitWriter {
     }
 }
 
-fn run_locked(job: WriteJob) -> Result<(), String> {
+fn path_signature(status: &GitStatus, path: &RepoPath) -> Vec<String> {
+    let mut out = Vec::new();
+    for (side, changes) in [("staged", &status.staged), ("unstaged", &status.unstaged)] {
+        for change in changes {
+            if change.path == *path || change.old_path.as_ref() == Some(path) {
+                out.push(format!(
+                    "{side}:{:?}:{}:{:?}:{:?}:{:?}:{}",
+                    change.kind,
+                    change.path,
+                    change.old_path,
+                    change.additions,
+                    change.deletions,
+                    change.binary
+                ));
+            }
+        }
+    }
+    if status.untracked.contains(path) {
+        out.push("untracked".to_string());
+    }
+    if status.conflicted.contains(path) {
+        out.push("conflicted".to_string());
+    }
+    out
+}
+
+/// Report what `git restore --worktree` actually changed by comparing the
+/// path's status before and after the write.
+fn discard_label(before: &GitStatus, after: &GitStatus, paths: &[RepoPath]) -> String {
+    let changed = paths
+        .iter()
+        .filter(|path| path_signature(before, path) != path_signature(after, path))
+        .count();
+    let total = paths.len();
+    if changed == 0 {
+        if total == 1 {
+            "no changes discarded (1 file unchanged)".to_string()
+        } else {
+            format!("no changes discarded ({total} files unchanged)")
+        }
+    } else if changed == total {
+        format!("discarded {total} file(s)")
+    } else {
+        format!("discarded {changed} of {total} file(s)")
+    }
+}
+
+fn run_locked(job: WriteJob) -> Result<String, String> {
     let dir = socket::runtime_dir();
     lock::ensure_private_dir(&dir).map_err(|error| error.to_string())?;
     let lock_path = repo_lock_path(job.repo_root());
@@ -158,7 +219,7 @@ fn run_locked(job: WriteJob) -> Result<(), String> {
             error.to_string()
         }
     })?;
-    job.execute().map(|_| ())
+    job.execute()
 }
 
 /// One background read job. Results carry the generation they were issued
@@ -741,6 +802,67 @@ mod tests {
                 .any(|c| c.path == RepoPath::new("d.txt").unwrap()),
             "blocked write must not touch the index"
         );
+    }
+
+    #[test]
+    fn discard_notice_reports_what_git_actually_changed() {
+        if !git_available() {
+            return;
+        }
+        let (_tmp, ctx) = test_repo();
+        let writer = GitWriter::spawn();
+        let a = RepoPath::new("a.txt").unwrap();
+
+        // Unstaged edit: discard restores the file and reports one file.
+        std::fs::write(ctx.root.join("a.txt"), "changed\n").unwrap();
+        assert!(writer.submit(WriteJob::Discard {
+            repo: ctx.clone(),
+            paths: vec![a.clone()],
+        }));
+        let completion = writer.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(completion.result.is_ok(), "{completion:?}");
+        assert_eq!(completion.label, "discarded 1 file(s)");
+        assert_eq!(
+            std::fs::read_to_string(ctx.root.join("a.txt")).unwrap(),
+            "a\n"
+        );
+
+        // Staged-only modification: restore --worktree changes nothing, and
+        // the notice says so instead of claiming a file was discarded.
+        std::fs::write(ctx.root.join("a.txt"), "staged\n").unwrap();
+        git_ok(&ctx.root, &["add", "a.txt"]);
+        assert!(writer.submit(WriteJob::Discard {
+            repo: ctx.clone(),
+            paths: vec![a.clone()],
+        }));
+        let completion = writer.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(completion.result.is_ok(), "{completion:?}");
+        assert!(
+            completion.label.contains("no changes discarded"),
+            "unchanged path must be reported: {:?}",
+            completion.label
+        );
+        assert_eq!(
+            std::fs::read_to_string(ctx.root.join("a.txt")).unwrap(),
+            "staged\n"
+        );
+
+        // MM: discarding the unstaged side clears only the worktree edit.
+        std::fs::write(ctx.root.join("a.txt"), "unstaged\n").unwrap();
+        assert!(writer.submit(WriteJob::Discard {
+            repo: ctx.clone(),
+            paths: vec![a],
+        }));
+        let completion = writer.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(completion.result.is_ok(), "{completion:?}");
+        assert_eq!(completion.label, "discarded 1 file(s)");
+        assert_eq!(
+            std::fs::read_to_string(ctx.root.join("a.txt")).unwrap(),
+            "staged\n"
+        );
+        let st = status(&ctx).unwrap();
+        assert_eq!(st.staged.len(), 1, "staged edit kept: {st:?}");
+        assert!(st.unstaged.is_empty(), "unstaged edit discarded: {st:?}");
     }
 
     #[test]
