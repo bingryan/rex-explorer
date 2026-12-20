@@ -20,6 +20,7 @@ pub mod graph;
 pub mod refs;
 pub mod repo;
 pub mod status;
+pub mod write;
 
 pub use commit::{CommitDetail, CommitPage, GitCommit, LogQuery, log_page, show};
 pub use diff::{DiffPair, DiffSide, LoadedBlob, MAX_DIFF_BYTES, load_side, load_side_with_timeout};
@@ -31,6 +32,7 @@ pub use repo::{
     Head, Oid, RepoPath, RepoStamp, RepositoryContext, Upstream, decorations, discover,
 };
 pub use status::{ChangeKind, FileChange, GitStatus};
+pub use write::{commit, discard, stage, unstage};
 
 /// Current branch for `root`, when it can be resolved without spawning a
 /// process: a symbolic `HEAD` (`ref: refs/heads/<name>`) or a worktree

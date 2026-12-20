@@ -1,0 +1,177 @@
+mod git_fixtures;
+
+use git_fixtures::*;
+use rex_explorer_core::git::GitError;
+use rex_explorer_core::git::repo::{RepoPath, discover};
+use rex_explorer_core::git::status::status;
+use rex_explorer_core::git::write::{commit, discard, stage, unstage};
+
+fn path(raw: &str) -> RepoPath {
+    RepoPath::new(raw).unwrap()
+}
+
+fn init_with_commit(dir: &std::path::Path) {
+    init_empty_repo(dir);
+    git_ok(dir, &["config", "user.name", "Test Author"]);
+    git_ok(dir, &["config", "user.email", "test@example.com"]);
+    git_ok(dir, &["config", "commit.gpgsign", "false"]);
+    commit_file(dir, "a.txt", "a\n", "init", 1_704_067_200);
+}
+
+#[test]
+fn stage_unstage_and_unborn_head() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    let ctx = discover(&root).unwrap();
+    std::fs::write(root.join("-dash.txt"), "dash\n").unwrap();
+    stage(&ctx, &[path("-dash.txt")]).unwrap();
+    let st = status(&ctx).unwrap();
+    assert_eq!(st.staged.len(), 1, "file is staged");
+    assert!(st.untracked.is_empty());
+    // Unborn HEAD: rm --cached, file stays on disk as untracked.
+    unstage(&ctx, &[path("-dash.txt")]).unwrap();
+    let st = status(&ctx).unwrap();
+    assert!(st.staged.is_empty(), "file is unstaged");
+    assert_eq!(st.untracked, vec![path("-dash.txt")]);
+    assert!(root.join("-dash.txt").exists());
+}
+
+#[test]
+fn unstage_uses_restore_on_a_born_head() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_with_commit(&root);
+    let ctx = discover(&root).unwrap();
+    std::fs::write(root.join("b.txt"), "b\n").unwrap();
+    stage(&ctx, &[path("b.txt")]).unwrap();
+    assert_eq!(status(&ctx).unwrap().staged.len(), 1);
+    unstage(&ctx, &[path("b.txt")]).unwrap();
+    let st = status(&ctx).unwrap();
+    assert!(st.staged.is_empty());
+    assert_eq!(st.untracked, vec![path("b.txt")]);
+}
+
+#[test]
+fn discard_restores_a_tracked_file_and_refuses_untracked() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_with_commit(&root);
+    let ctx = discover(&root).unwrap();
+    std::fs::write(root.join("a.txt"), "changed\n").unwrap();
+    std::fs::write(root.join("untracked.txt"), "keep me\n").unwrap();
+
+    let err = discard(&ctx, &[path("untracked.txt")]).expect_err("untracked must be refused");
+    assert!(err.to_string().contains("untracked"), "{err}");
+    assert!(
+        root.join("untracked.txt").exists(),
+        "untracked file must survive a refused discard"
+    );
+
+    let err = discard(&ctx, &[path("missing.txt")]).expect_err("unknown path must be refused");
+    assert!(err.to_string().contains("unknown"), "{err}");
+
+    discard(&ctx, &[path("a.txt")]).unwrap();
+    assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "a\n");
+    assert!(root.join("untracked.txt").exists());
+}
+
+#[test]
+fn commit_accepts_quotes_newlines_and_non_ascii() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_with_commit(&root);
+    let ctx = discover(&root).unwrap();
+    std::fs::write(root.join("a.txt"), "changed\n").unwrap();
+    stage(&ctx, &[path("a.txt")]).unwrap();
+    let message = "fix: \"quoted\" subject\n\nline two — café\n";
+    commit(&ctx, message).unwrap();
+    let body = git_ok(&root, &["log", "-1", "--format=%B"]);
+    assert!(body.contains("\"quoted\" subject"), "{body:?}");
+    assert!(body.contains("line two — café"), "{body:?}");
+}
+
+#[test]
+fn commit_rejects_empty_message_and_empty_index() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_with_commit(&root);
+    let ctx = discover(&root).unwrap();
+    let err = commit(&ctx, "  \n\t ").expect_err("whitespace message");
+    assert!(err.to_string().contains("empty"), "{err}");
+    std::fs::write(root.join("a.txt"), "changed\n").unwrap();
+    stage(&ctx, &[path("a.txt")]).unwrap();
+    let err = commit(&ctx, "   ").expect_err("whitespace message with staged file");
+    assert!(err.to_string().contains("empty"), "{err}");
+    unstage(&ctx, &[path("a.txt")]).unwrap();
+    let err = commit(&ctx, "nothing here").expect_err("empty index");
+    assert!(err.to_string().contains("nothing staged"), "{err}");
+}
+
+#[test]
+fn commit_failing_hook_surfaces_stderr_and_does_not_commit() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_with_commit(&root);
+    let ctx = discover(&root).unwrap();
+    let before = git_ok(&root, &["rev-parse", "HEAD"]).trim().to_string();
+    let hook = root.join(".git/hooks/pre-commit");
+    std::fs::write(&hook, "#!/bin/sh\necho 'hook says no' >&2\nexit 1\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::write(root.join("a.txt"), "changed\n").unwrap();
+    stage(&ctx, &[path("a.txt")]).unwrap();
+    let err = commit(&ctx, "should fail").expect_err("hook failure must fail");
+    let text = err.to_string();
+    assert!(text.contains("hook says no"), "{text}");
+    let after = git_ok(&root, &["rev-parse", "HEAD"]).trim().to_string();
+    assert_eq!(before, after, "failed hook must not create a commit");
+}
+
+#[test]
+fn index_lock_maps_to_lock_held() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_with_commit(&root);
+    let ctx = discover(&root).unwrap();
+    std::fs::write(root.join("b.txt"), "b\n").unwrap();
+    let lock = root.join(".git/index.lock");
+    std::fs::write(&lock, "locked").unwrap();
+    let err = stage(&ctx, &[path("b.txt")]).expect_err("index.lock must fail");
+    assert!(
+        matches!(err, GitError::LockHeld { .. }),
+        "expected LockHeld, got {err:?}"
+    );
+    let _ = std::fs::remove_file(lock);
+}
