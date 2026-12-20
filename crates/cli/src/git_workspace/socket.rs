@@ -4,14 +4,14 @@
 //! line. The state file records what the pane shows so the sidebar can
 //! highlight the matching row on its next tick.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -283,6 +283,13 @@ pub struct ControlMessage {
     pub reply: mpsc::Sender<Result<(), String>>,
 }
 
+/// Maximum size of one line-delimited request.
+pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
+/// A connection idle for this long is closed.
+pub const CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum concurrent control connections.
+pub const MAX_CONNECTIONS: usize = 4;
+
 /// Running socket listener. Dropping it stops the thread and removes the
 /// socket file.
 pub struct ControlServer {
@@ -309,6 +316,7 @@ impl ControlServer {
         listener.set_nonblocking(true)?;
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
+        let active = Arc::new(AtomicUsize::new(0));
         let thread = std::thread::spawn(move || {
             while !thread_stop.load(Ordering::Relaxed) {
                 match listener.accept() {
@@ -317,11 +325,19 @@ impl ControlServer {
                             drop(stream);
                             continue;
                         }
+                        if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+                            active.fetch_sub(1, Ordering::SeqCst);
+                            drop(stream);
+                            continue;
+                        }
                         let connection_sink = sink.clone();
                         let connection_stop = Arc::clone(&thread_stop);
+                        let guard = ActiveGuard(Arc::clone(&active));
                         std::thread::spawn(move || {
+                            let _guard = guard;
                             let _ = stream.set_nonblocking(false);
                             let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
                             handle_connection(stream, &connection_sink, &connection_stop);
                         });
                     }
@@ -350,56 +366,103 @@ impl Drop for ControlServer {
     }
 }
 
+struct ActiveGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 fn handle_connection(stream: UnixStream, sink: &mpsc::Sender<ControlMessage>, stop: &AtomicBool) {
-    let Ok(read_stream) = stream.try_clone() else {
-        return;
-    };
-    let mut writer = stream;
-    let mut reader = BufReader::new(read_stream);
-    let mut line = String::new();
-    loop {
+    serve_connection(stream, sink, stop, CONNECTION_IDLE_TIMEOUT);
+}
+
+/// Read line-delimited requests, keeping partial lines across read timeouts.
+/// A line over [`MAX_REQUEST_BYTES`] or an idle connection ends the stream.
+fn serve_connection(
+    mut stream: UnixStream,
+    sink: &mpsc::Sender<ControlMessage>,
+    stop: &AtomicBool,
+    idle_timeout: Duration,
+) {
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut last_activity = Instant::now();
+    'read: loop {
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        line.clear();
-        match reader.read_line(&mut line) {
+        if last_activity.elapsed() >= idle_timeout {
+            break;
+        }
+        match stream.read(&mut chunk) {
             Ok(0) => break,
-            Ok(_) => {}
+            Ok(n) => {
+                last_activity = Instant::now();
+                buffer.extend_from_slice(&chunk[..n]);
+                while let Some(pos) = buffer.iter().position(|byte| *byte == b'\n') {
+                    let mut line_bytes: Vec<u8> = buffer.drain(..=pos).collect();
+                    line_bytes.pop();
+                    if line_bytes.last() == Some(&b'\r') {
+                        line_bytes.pop();
+                    }
+                    if line_bytes.len() > MAX_REQUEST_BYTES {
+                        let payload = json!({
+                            "ok": false,
+                            "error": format!("request exceeds {MAX_REQUEST_BYTES} bytes"),
+                        });
+                        let _ = writeln!(stream, "{payload}");
+                        let _ = stream.flush();
+                        break 'read;
+                    }
+                    let line = String::from_utf8_lossy(&line_bytes).into_owned();
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    let reply = match parse_request(&line) {
+                        Ok(request) => {
+                            let (tx, rx) = mpsc::channel();
+                            if sink.send(ControlMessage { request, reply: tx }).is_err() {
+                                Err("workspace pane is not running".to_string())
+                            } else {
+                                match rx.recv_timeout(Duration::from_secs(2)) {
+                                    Ok(result) => result,
+                                    Err(_) => Err("workspace pane did not answer".to_string()),
+                                }
+                            }
+                        }
+                        Err(error) => Err(error),
+                    };
+                    let payload = match reply {
+                        Ok(()) => json!({"ok": true}),
+                        Err(error) => json!({"ok": false, "error": error}),
+                    };
+                    if writeln!(stream, "{payload}").is_err() {
+                        break 'read;
+                    }
+                    let _ = stream.flush();
+                }
+                if buffer.len() > MAX_REQUEST_BYTES {
+                    let payload = json!({
+                        "ok": false,
+                        "error": format!("request exceeds {MAX_REQUEST_BYTES} bytes"),
+                    });
+                    let _ = writeln!(stream, "{payload}");
+                    let _ = stream.flush();
+                    break;
+                }
+            }
             Err(error)
                 if matches!(
                     error.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                continue;
-            }
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) => {}
             Err(_) => break,
         }
-        if line.trim().is_empty() {
-            continue;
-        }
-        let reply = match parse_request(&line) {
-            Ok(request) => {
-                let (tx, rx) = mpsc::channel();
-                if sink.send(ControlMessage { request, reply: tx }).is_err() {
-                    Err("workspace pane is not running".to_string())
-                } else {
-                    match rx.recv_timeout(Duration::from_secs(2)) {
-                        Ok(result) => result,
-                        Err(_) => Err("workspace pane did not answer".to_string()),
-                    }
-                }
-            }
-            Err(error) => Err(error),
-        };
-        let payload = match reply {
-            Ok(()) => json!({"ok": true}),
-            Err(error) => json!({"ok": false, "error": error}),
-        };
-        if writeln!(writer, "{payload}").is_err() {
-            break;
-        }
-        let _ = writer.flush();
     }
 }
 
@@ -479,6 +542,7 @@ mod tests {
     use super::*;
     use crate::git_workspace::state::ChangesFilter;
     use rex_explorer_core::git::repo::Head;
+    use std::io::{BufRead, BufReader};
     use std::process::Command;
 
     fn git_available() -> bool {
@@ -762,5 +826,102 @@ mod tests {
         );
         assert_eq!(value["selected_file"], "a.txt");
         assert_eq!(value["generation"], 4);
+    }
+
+    #[test]
+    fn partial_request_survives_read_timeouts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("split.sock");
+        let (tx, rx) = mpsc::channel::<ControlMessage>();
+        let server = ControlServer::bind_at(path.clone(), tx).unwrap();
+        let mut stream = UnixStream::connect(&path).unwrap();
+        let request = r#"{"v":1,"op":"refresh"}"#;
+        let (first, second) = request.split_at(request.len() / 2);
+        stream.write_all(first.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        // Several 50 ms read timeouts pass before the rest of the line.
+        std::thread::sleep(Duration::from_millis(200));
+        stream.write_all(second.as_bytes()).unwrap();
+        stream.write_all(b"\n").unwrap();
+        stream.flush().unwrap();
+        let message = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("request split across timeouts must be parsed");
+        assert_eq!(message.request, ControlRequest::Refresh);
+        message.reply.send(Ok(())).unwrap();
+        let mut reader = std::io::BufReader::new(stream);
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
+        assert_eq!(line.trim(), r#"{"ok":true}"#);
+        drop(server);
+    }
+
+    #[test]
+    fn oversized_request_is_rejected_and_connection_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("big.sock");
+        let (tx, rx) = mpsc::channel::<ControlMessage>();
+        let server = ControlServer::bind_at(path.clone(), tx).unwrap();
+        let mut stream = UnixStream::connect(&path).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut payload = vec![b' '; MAX_REQUEST_BYTES + 1];
+        payload.extend_from_slice(b"\n");
+        let _ = stream.write_all(&payload);
+        let _ = stream.flush();
+        let mut reply = String::new();
+        let _ = stream.read_to_string(&mut reply);
+        assert!(
+            reply.contains("request exceeds"),
+            "expected size error, got {reply:?}"
+        );
+        assert!(
+            rx.recv_timeout(Duration::from_millis(100)).is_err(),
+            "oversized request must not reach the pane"
+        );
+        drop(server);
+    }
+
+    #[test]
+    fn idle_connection_is_closed() {
+        let (server_end, mut client_end) = UnixStream::pair().unwrap();
+        let (tx, _rx) = mpsc::channel::<ControlMessage>();
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            serve_connection(server_end, &tx, &thread_stop, Duration::from_millis(120));
+        });
+        client_end
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut buf = [0u8; 1];
+        let n = client_end.read(&mut buf).unwrap_or(0);
+        assert_eq!(n, 0, "idle connection must be closed (EOF)");
+        stop.store(true, Ordering::Relaxed);
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn concurrent_connections_are_capped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("cap.sock");
+        let (tx, _rx) = mpsc::channel::<ControlMessage>();
+        let server = ControlServer::bind_at(path.clone(), tx).unwrap();
+        let mut held = Vec::new();
+        for _ in 0..MAX_CONNECTIONS {
+            held.push(UnixStream::connect(&path).unwrap());
+        }
+        // Let the accept loop pick up all four.
+        std::thread::sleep(Duration::from_millis(150));
+        let mut extra = UnixStream::connect(&path).unwrap();
+        extra
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let mut buf = [0u8; 1];
+        let n = extra.read(&mut buf).unwrap_or(0);
+        assert_eq!(n, 0, "fifth connection must be dropped");
+        drop(held);
+        drop(server);
     }
 }
