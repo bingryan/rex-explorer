@@ -122,7 +122,7 @@ lifecycle details.
 ### Git workspace pane
 
 `explorer_git_open` shells out to
-`rex-explorer git-workspace-open --session <id> --repo <cwd> --view <changes|file-diff|graph|commit> [--sha <oid>] [--file <path>] [--side staged|unstaged] --format json`,
+`rex-explorer git-workspace-open --session <id> --repo <cwd> --view <changes|file-diff|graph|commit|worktrees> [--sha <oid>] [--file <path>] [--side staged|unstaged] --format json`,
 which finds the active window's floating layer labelled `rex-explorer git`
 whose block id is recorded in a workspace state file for that window (a
 label-only match never reuses a user block): minimized layers are restored
@@ -131,13 +131,19 @@ request over the pane's control socket. When no layer exists it creates one
 with `session.new_layer` running `rex-explorer git-workspace --session <id>
 --repo <root> --view …` directly (no tty shell wrapper). The pane
 (`crates/cli/src/git_workspace/`) owns its workspace state, Changes, File
-Diff, Commit Graph and Commit Detail views, rendering, input, layer
-drag/minimize/maximize/close controls,
+Diff, Commit Graph, Commit Detail and Worktrees views, rendering, input,
+layer drag/minimize/maximize/close controls,
 debounced bounds preference, and the control socket plus per-block state
 file (`s-<hash(block)>.json`, recording `window_id` and `block_id`) in the
 private per-user runtime directory. The sidebar's Tab3 Repository header,
-CHANGES rows, COMMITS/BRANCHES/TAGS row clicks, and the Lua open action all
-call the open path.
+CHANGES rows, COMMITS/BRANCHES/TAGS row clicks, WORKTREES rows and heading,
+the Changes-header Worktrees link, and the Lua open action all call the open
+path. Worktree creation, removal (clean, non-main, non-current, no
+`--force`), pruning and switching run in the workspace pane behind the
+existing `explorer_git_input` / `explorer_git_confirm` dialogs and the
+per-repository lock keyed by the common git dir; Tab3's WORKTREES row menu
+also offers Open in new tab (`rex window new` in the same session) and
+Copy path. No new Lua action is required.
 
 The workspace pane has one `GitWriter` thread and one `GitReader` thread:
 writes serialize behind a per-repository `flock` lock (a held lock reports

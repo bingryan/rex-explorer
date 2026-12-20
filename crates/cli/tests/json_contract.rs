@@ -1317,6 +1317,93 @@ fn git_show_json_shape() {
 }
 
 #[test]
+fn git_worktrees_json_shape() {
+    if !git_available() {
+        eprintln!("skipping: git binary not available");
+        return;
+    }
+    let (tmp, repo, oid) = git_fixture();
+    let linked = tmp.path().join("linked");
+    git_ok(
+        tmp.path(),
+        &[
+            "-C",
+            repo.to_str().unwrap(),
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feature",
+            linked.to_str().unwrap(),
+        ],
+    );
+    let home = tempfile::tempdir().unwrap();
+    let v = run_json(
+        home.path(),
+        &[
+            "git",
+            "worktrees",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(sorted_keys(&v), ["root", "worktrees"]);
+    assert!(v["root"].is_string(), "{v}");
+    let worktrees = v["worktrees"].as_array().unwrap();
+    assert_eq!(worktrees.len(), 2, "{v}");
+    for worktree in worktrees {
+        assert_eq!(
+            sorted_keys(worktree),
+            [
+                "ahead",
+                "bare",
+                "behind",
+                "branch",
+                "detached",
+                "dirty_count",
+                "head",
+                "is_current",
+                "is_main",
+                "locked",
+                "missing",
+                "path",
+                "prunable"
+            ]
+        );
+        assert!(worktree["path"].is_string(), "{worktree}");
+        assert!(worktree["head"].is_string() || worktree["head"].is_null());
+        assert!(worktree["branch"].is_string() || worktree["branch"].is_null());
+        assert!(worktree["detached"].is_boolean());
+        assert!(worktree["bare"].is_boolean());
+        assert!(worktree["locked"].is_string() || worktree["locked"].is_null());
+        assert!(worktree["prunable"].is_string() || worktree["prunable"].is_null());
+        assert!(worktree["is_main"].is_boolean());
+        assert!(worktree["is_current"].is_boolean());
+        assert!(worktree["dirty_count"].is_u64());
+        assert!(worktree["ahead"].is_u64() || worktree["ahead"].is_null());
+        assert!(worktree["behind"].is_u64() || worktree["behind"].is_null());
+        assert!(worktree["missing"].is_boolean());
+    }
+    let main = worktrees
+        .iter()
+        .find(|worktree| worktree["is_main"] == true)
+        .expect("main worktree");
+    assert_eq!(main["is_current"], true);
+    assert_eq!(main["branch"], "main");
+    assert_eq!(main["head"], oid);
+    let feature = worktrees
+        .iter()
+        .find(|worktree| worktree["branch"] == "feature")
+        .expect("linked worktree");
+    assert_eq!(feature["is_current"], false);
+    assert_eq!(feature["dirty_count"], 0);
+    assert_eq!(feature["detached"], false);
+    assert_eq!(feature["missing"], false);
+}
+
+#[test]
 fn git_refs_json_shape() {
     if !git_available() {
         eprintln!("skipping: git binary not available");

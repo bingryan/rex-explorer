@@ -786,14 +786,65 @@ against their first parent).
 }
 ```
 
-On failure the four commands exit non-zero with empty stdout and stderr
+## git worktrees
+
+`rex-explorer git worktrees --repo <path> [--format json]` — worktrees of the
+repository with per-worktree dirty/upstream summaries. Read-only.
+
+| Field       | Type   | Notes |
+|-------------|--------|-------|
+| `root`      | string | resolved work tree root of `--repo` |
+| `worktrees` | array  | worktree records, main first |
+
+Worktree record:
+
+| Field         | Type           | Notes |
+|---------------|----------------|-------|
+| `path`        | string         | absolute worktree path |
+| `head`        | string \| null | 40-hex HEAD commit, `null` when unborn/bare |
+| `branch`      | string \| null | short branch name, `null` when detached/bare |
+| `detached`    | boolean        | |
+| `bare`        | boolean        | |
+| `locked`      | string \| null | lock reason (empty string when locked without one) |
+| `prunable`    | string \| null | prune reason when the admin entry is stale |
+| `is_main`     | boolean        | first record (the main worktree) |
+| `is_current`  | boolean        | path matches the repository context root |
+| `dirty_count` | number         | staged + unstaged + untracked + conflicted entries |
+| `ahead`       | number \| null | commits ahead of upstream, `null` without upstream |
+| `behind`      | number \| null | commits behind upstream, `null` without upstream |
+| `missing`     | boolean        | worktree directory no longer exists on disk |
+
+```json
+{
+  "root": "/abs/repo",
+  "worktrees": [
+    {
+      "path": "/abs/repo",
+      "head": "017dfeb70ff052f36579c4ae32a68d0b94cdf351",
+      "branch": "main",
+      "detached": false,
+      "bare": false,
+      "locked": null,
+      "prunable": null,
+      "is_main": true,
+      "is_current": true,
+      "dirty_count": 0,
+      "ahead": null,
+      "behind": null,
+      "missing": false
+    }
+  ]
+}
+```
+
+On failure the five commands exit non-zero with empty stdout and stderr
 `Error: git <subcommand> failed: <GitError kind>: <message>` (kinds:
 `GitNotFound`, `NotARepository`, `Timeout`, `LockHeld`, `Conflict`, `Failed`,
 `Parse`, `Io`).
 
 ## git-workspace-open
 
-`rex-explorer git-workspace-open --session <id> --repo <path> [--view changes|file-diff|graph|commit] [--sha <oid>] [--file <path>] [--side staged|unstaged] [--format json]`
+`rex-explorer git-workspace-open --session <id> --repo <path> [--view changes|file-diff|graph|commit|worktrees] [--sha <oid>] [--file <path>] [--side staged|unstaged] [--format json]`
 — find the active window's floating layer labelled `rex-explorer git`,
 restore and focus it, and send a `navigate` request over its control socket;
 when no such layer exists, create it with `session.new_layer` running
