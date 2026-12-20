@@ -81,6 +81,8 @@ evidence and adapt instead of guessing.
 | `explorer_session_switch` | picker / arg | Switch to a live session (optional `args.session_id`) |
 | `explorer_session_new` | input | Create a new named session and foreground it |
 | `explorer_git_open` | none | Open or reuse the floating Git workspace for the focused terminal's repository (optional `args.view`) |
+| `explorer_git_confirm` | confirm dialog | UI-only: `rex.ui.pick` confirm/cancel for the workspace pane; returns `{ confirmed, why }` on every path |
+| `explorer_git_input` | input dialog | UI-only: `rex.ui.input` text input for the workspace pane; returns `{ text, why }` on every path |
 | `explorer_plugin_<id>` | none | Run a plugin-declared action through `plugin run <id>` |
 
 `explorer_panel` has a default binding (`panel_key`). `explorer_panel_menu` has
@@ -120,18 +122,33 @@ lifecycle details.
 ### Git workspace pane
 
 `explorer_git_open` shells out to
-`rex-explorer git-workspace-open --session <id> --repo <cwd> --view <view> --format json`,
-which finds the active window's floating layer labelled `rex-explorer git`:
-minimized layers are restored and focused, normal layers are focused, and
-both receive a `navigate` request over the pane's control socket. When no
-layer exists it creates one with `session.new_layer` running
-`rex-explorer git-workspace --session <id> --repo <root> --view …` directly
-(no tty shell wrapper). The pane (`crates/cli/src/git_workspace/`) owns its
-workspace state, placeholder views, rendering, input, layer drag/minimize/
-maximize/close controls, debounced bounds preference, and the control socket
-plus per-session state file (`rex-explorer-git-<session>.json`). Its sidebar
-entry point is Tab3's Repository header; the `explorer_git_confirm` and
-`explorer_git_input` dialog actions arrive with the Changes phase.
+`rex-explorer git-workspace-open --session <id> --repo <cwd> --view <view> [--file <path>] [--side staged|unstaged] --format json`,
+which finds the active window's floating layer labelled `rex-explorer git`
+whose block id is recorded in a workspace state file for that window (a
+label-only match never reuses a user block): minimized layers are restored
+and focused, normal layers are focused, and both receive a `navigate`
+request over the pane's control socket. When no layer exists it creates one
+with `session.new_layer` running `rex-explorer git-workspace --session <id>
+--repo <root> --view …` directly (no tty shell wrapper). The pane
+(`crates/cli/src/git_workspace/`) owns its workspace state, Changes and File
+Diff views, rendering, input, layer drag/minimize/maximize/close controls,
+debounced bounds preference, and the control socket plus per-block state
+file (`s-<hash(block)>.json`, recording `window_id` and `block_id`) in the
+private per-user runtime directory. The sidebar's Tab3 Repository header and
+CHANGES rows both call the open path.
+
+The workspace pane has one `GitWriter` thread and one `GitReader` thread:
+writes serialize behind a per-repository pid lock (a held lock reports
+"another rex-explorer window is writing to this repository"), reads are
+tagged with the repository generation and stale results are dropped, and a
+1 s process-free `RepoStamp` tick triggers refreshes. Stage/Unstage run
+immediately; Discard asks `explorer_git_confirm` naming the file count and
+"Untracked files are not affected" (untracked paths are refused by core
+too); Commit asks `explorer_git_input` then `explorer_git_confirm` showing
+the subject, and only writes when both dialogs return yes. The dialog
+actions are UI-only (`pcall`-guarded, table on every path, never spawn git).
+`rex.action` exposes no hidden flag (`rex actions --json`), so their palette
+titles are explicit: `Git: Confirm` and `Git: Input`.
 
 `rex-explorer status --project <id> [--refresh N] [--color auto|always|never]`
 renders a primary-screen status pane: header (name, path, session),

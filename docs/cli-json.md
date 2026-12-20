@@ -793,7 +793,7 @@ On failure the four commands exit non-zero with empty stdout and stderr
 
 ## git-workspace-open
 
-`rex-explorer git-workspace-open --session <id> --repo <path> [--view changes|graph|commit] [--sha <oid>] [--file <path>] [--format json]`
+`rex-explorer git-workspace-open --session <id> --repo <path> [--view changes|file-diff|graph|commit] [--sha <oid>] [--file <path>] [--side staged|unstaged] [--format json]`
 — find the active window's floating layer labelled `rex-explorer git`,
 restore and focus it, and send a `navigate` request over its control socket;
 when no such layer exists, create it with `session.new_layer` running

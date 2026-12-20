@@ -652,12 +652,12 @@ filled/reversed hover box).
   now the Workspace Explorer: sessions, agents, history, projects and nested
   repositories (see **The Workspace Explorer (Tab1)** above). It contains no
   file tree, filenames or previews.
-- **Git (Tab3)** shows the Repository header only in this phase: repository
-  name, branch (detached short SHA or `unborn <branch>`), `↑ahead ↓behind`
-  when an upstream exists, and a dirty marker (`●`). The repository follows
-  the Files rule: the focused terminal's cwd resolved to its work tree root,
-  else the selected project's root; a non-repo cwd shows a dim
-  `not a git repository`. The repository resolution (`rex window ls` /
+- **Git (Tab3)** shows the Repository header and the CHANGES section:
+  repository name, branch (detached short SHA or `unborn <branch>`),
+  `↑ahead ↓behind` when an upstream exists, and a dirty marker (`●`). The
+  repository follows the Files rule: the focused terminal's cwd resolved to
+  its work tree root, else the selected project's root; a non-repo cwd shows
+  a dim `not a git repository`. The repository resolution (`rex window ls` /
   focused-block cwd) and the Git probes run on a background worker, never on
   the render loop; the focused-block cwd is cached and re-resolved on the
   existing Rex events, focus return, and project/view changes rather than
@@ -665,11 +665,18 @@ filled/reversed hover box).
   HEAD, refs), so history/refs changes cost no `git` process when unchanged;
   because work-tree edits do not move that stamp, the dirty marker also runs
   a bounded `status` on a 5 s timer and immediately when focus returns to the
-  panel — expect the `●` dirty marker to lag a work-tree edit by up to 5 s.
-  Clicking the header opens or reuses the floating Git
-  workspace layer for the Changes view (`git-workspace-open`, run on the
-  panel's `ActionWorker`). CHANGES, COMMITS, BRANCHES, TAGS and STASHES
-  sections arrive in later phases.
+  panel — expect the `●` dirty marker and CHANGES counts to lag a work-tree
+  edit by up to 5 s. Under the header, `▾ CHANGES N` (open by default, fold
+  state memory-only like the other sections) lists `Staged / Unstaged /
+  Untracked` counts (plus `Conflicted` when present) and up to 10 files as
+  `kind  path` (renames `old → new`, paths middle-ellipsized on narrow panes).
+  The row matching the workspace state file's `selected_file` in this panel's
+  window is bold. Clicking the header or `CHANGES` title opens or reuses the
+  floating Git workspace layer for the Changes view; clicking the fold marker
+  toggles the section; clicking a file row opens the workspace directly on
+  that file's File Diff view with its side (`git-workspace-open`, run on the
+  panel's `ActionWorker`). COMMITS, BRANCHES, TAGS and STASHES sections
+  arrive in later phases.
 - **Files** replaces the whole content area with the file tree of the
   terminal's current working directory — the focused pane of the panel's
   window (or the sibling pane when the panel itself has focus), asked of

@@ -106,15 +106,25 @@ docs/                current documentation; historical notes under docs/archive
 - **Git workspace pane:** `crates/cli/src/git_workspace/` is the floating
   layer's interactive pane (`rex-explorer git-workspace`, hidden from help).
   It renders its own primary-screen frame with ANSI 16 colors and `ESC[K` per
-  row, handles mouse drag on the title/padding rows and minimize/maximize/
-  close controls through `session.resize_layer` / `session.set_layer_state` /
-  `session.close_layer`, persists bounds after a 500 ms quiet period, and
-  listens to one session-scoped `rex events` stream instead of polling
-  `session.view`. A per-block Unix control socket (0600) accepts
-  `navigate`/`refresh` JSON lines from the sidebar and writes a per-session
-  state file (0600). `git-workspace-open` reuses or creates the layer through
-  `session.new_layer`; Tab3's Repository header and the Lua
-  `explorer_git_open` action both call it. Core Git reads come from
+  row, owns the Changes view (grouped status, line stats, diff preview,
+  Stage/Unstage/Discard…/Commit…/Open diff actions) and File Diff view (full
+  scroll, same work-tree actions, Back), handles mouse drag on the
+  title/padding rows and minimize/maximize/close controls through
+  `session.resize_layer` / `session.set_layer_state` /
+  `session.close_layer` (on a background worker), persists bounds after a
+  500 ms quiet period, and listens to one session-scoped `rex events` stream
+  instead of polling `session.view`. A per-block Unix control socket (0600)
+  in a private per-user runtime directory accepts `navigate`/`refresh` JSON
+  lines from the sidebar (64 KiB request cap, 5 s idle close, peer uid check)
+  and writes a per-block state file (0600, recording `window_id` and
+  `block_id`). `ops.rs` owns the single `GitWriter` thread (per-repository
+  pid lock), the `GitReader` thread (generation-tagged queries, stale results
+  dropped), `OperationState`, and the background dialog runner
+  (`rex do --json … explorer_git_confirm` / `explorer_git_input`).
+  `git-workspace-open` reuses or creates the layer through
+  `session.new_layer`; Tab3's Repository header, CHANGES rows, and the Lua
+  `explorer_git_open` action all call it. Core Git reads and writes
+  (`stage`/`unstage`/`discard`/`commit`) come from
   `crates/core/src/git/`.
 - **File viewer:** `crates/cli/src/viewer.rs` renders a line-numbered,
   syntax-highlighted viewport in a separate pane and accepts wheel scrolling.
