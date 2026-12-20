@@ -592,7 +592,7 @@ fn render_diff_view(
         let tint = match line.kind {
             DiffKind::Added => Some((24u8, 58u8, 35u8)),
             DiffKind::Removed => Some((66u8, 30u8, 35u8)),
-            DiffKind::Context => None,
+            DiffKind::Context | DiffKind::HunkHeader | DiffKind::Summary => None,
         };
         let painted = match (defaults, highlighter.as_mut()) {
             (Some(defaults), Some(highlighter)) => {
@@ -620,7 +620,7 @@ fn render_diff_view(
             match line.kind {
                 DiffKind::Added => "\x1b[38;2;126;231;135m+\x1b[0m".to_string(),
                 DiffKind::Removed => "\x1b[38;2;248;113;113m-\x1b[0m".to_string(),
-                DiffKind::Context => " ".to_string(),
+                DiffKind::Context | DiffKind::HunkHeader | DiffKind::Summary => " ".to_string(),
             }
         } else {
             sign.to_string()
@@ -630,7 +630,7 @@ fn render_diff_view(
             None if color => match line.kind {
                 DiffKind::Added => format!("\x1b[38;2;126;231;135m{}\x1b[0m", line.text),
                 DiffKind::Removed => format!("\x1b[38;2;248;113;113m{}\x1b[0m", line.text),
-                DiffKind::Context => line.text.clone(),
+                DiffKind::Context | DiffKind::HunkHeader | DiffKind::Summary => line.text.clone(),
             },
             None => line.text.clone(),
         };

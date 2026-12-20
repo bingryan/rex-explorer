@@ -13,6 +13,7 @@
 use std::path::Path;
 
 pub mod commit;
+pub mod diff;
 pub mod error;
 pub mod exec;
 pub mod graph;
@@ -21,6 +22,7 @@ pub mod repo;
 pub mod status;
 
 pub use commit::{CommitDetail, CommitPage, GitCommit, LogQuery, log_page, show};
+pub use diff::{DiffPair, DiffSide, LoadedBlob, MAX_DIFF_BYTES, load_side};
 pub use error::GitError;
 pub use exec::{GIT_BIN_ENV, GitAccess, GitCommand, GitOutput};
 pub use graph::{GraphBuilder, GraphCell, GraphRow, graph_rows};
