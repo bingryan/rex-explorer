@@ -11,6 +11,33 @@ fn bin() -> Command {
     Command::new(env!("CARGO_BIN_EXE_rex-explorer"))
 }
 
+fn open_test_pty(rows: u16, cols: u16) -> (std::fs::File, std::fs::File) {
+    let mut master_fd = 0;
+    let mut slave_fd = 0;
+    let mut winsize = libc::winsize {
+        ws_row: rows,
+        ws_col: cols,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let rc = unsafe {
+        libc::openpty(
+            &mut master_fd,
+            &mut slave_fd,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::addr_of_mut!(winsize),
+        )
+    };
+    assert_eq!(rc, 0, "openpty failed");
+    unsafe {
+        (
+            std::fs::File::from_raw_fd(master_fd),
+            std::fs::File::from_raw_fd(slave_fd),
+        )
+    }
+}
+
 #[test]
 fn git_workspace_refuses_without_a_tty() {
     let tmp = tempfile::tempdir().unwrap();
@@ -84,26 +111,7 @@ fn commit_view_fetches(
     wrapper: &Path,
     home: &Path,
 ) -> (String, usize) {
-    let mut master_fd = 0;
-    let mut slave_fd = 0;
-    let mut winsize = libc::winsize {
-        ws_row: 24,
-        ws_col: 100,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    let rc = unsafe {
-        libc::openpty(
-            &mut master_fd,
-            &mut slave_fd,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &mut winsize,
-        )
-    };
-    assert_eq!(rc, 0, "openpty failed");
-    let mut master = unsafe { std::fs::File::from_raw_fd(master_fd) };
-    let slave = unsafe { std::fs::File::from_raw_fd(slave_fd) };
+    let (mut master, slave) = open_test_pty(24, 100);
     let stdin = slave.try_clone().expect("dup stdin");
     let stdout = slave.try_clone().expect("dup stdout");
     let stderr = slave.try_clone().expect("dup stderr");
@@ -316,26 +324,7 @@ fn tab3_file_diff_navigation_waits_for_a_fresh_status() {
     .unwrap();
     std::fs::set_permissions(&fake_rex, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let mut master_fd = 0;
-    let mut slave_fd = 0;
-    let mut winsize = libc::winsize {
-        ws_row: 30,
-        ws_col: 100,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    let rc = unsafe {
-        libc::openpty(
-            &mut master_fd,
-            &mut slave_fd,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &mut winsize,
-        )
-    };
-    assert_eq!(rc, 0, "openpty failed");
-    let mut master = unsafe { std::fs::File::from_raw_fd(master_fd) };
-    let slave = unsafe { std::fs::File::from_raw_fd(slave_fd) };
+    let (mut master, slave) = open_test_pty(30, 100);
     let stdin = slave.try_clone().unwrap();
     let stdout = slave.try_clone().unwrap();
     let stderr = slave.try_clone().unwrap();
@@ -494,26 +483,7 @@ fn tab3_pane_keeps_the_owner_window_id_when_its_layer_is_missing() {
     std::fs::write(&state_path, owner.to_string()).unwrap();
     std::fs::set_permissions(&state_path, std::fs::Permissions::from_mode(0o600)).unwrap();
 
-    let mut master_fd = 0;
-    let mut slave_fd = 0;
-    let mut winsize = libc::winsize {
-        ws_row: 30,
-        ws_col: 100,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    let rc = unsafe {
-        libc::openpty(
-            &mut master_fd,
-            &mut slave_fd,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &mut winsize,
-        )
-    };
-    assert_eq!(rc, 0, "openpty failed");
-    let mut master = unsafe { std::fs::File::from_raw_fd(master_fd) };
-    let slave = unsafe { std::fs::File::from_raw_fd(slave_fd) };
+    let (mut master, slave) = open_test_pty(30, 100);
     let stdin = slave.try_clone().unwrap();
     let stdout = slave.try_clone().unwrap();
     let stderr = slave.try_clone().unwrap();
