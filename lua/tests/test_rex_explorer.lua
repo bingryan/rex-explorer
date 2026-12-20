@@ -3491,7 +3491,6 @@ test("explorer_git_confirm: yes, cancel, why and error paths all return tables",
   calls.pick_results = { { value = "cancel" } }
   eq(action.run(o.ctx, { title = "t", confirm = "c" }).confirmed, false, "cancel item is no")
 
-  calls.ui_picks = nil
   local original = rex.ui.pick
   rex.ui.pick = nil
   local broken = action.run(o.ctx, { title = "t", confirm = "c" })

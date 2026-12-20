@@ -146,7 +146,10 @@ immediately; Discard asks `explorer_git_confirm` naming the file count and
 "Untracked files are not affected" (untracked paths are refused by core
 too); Commit asks `explorer_git_input` then `explorer_git_confirm` showing
 the subject, and only writes when both dialogs return yes. The dialog
-actions are UI-only (`pcall`-guarded, table on every path, never spawn git).
+actions are UI-only (table on every path, argument prep `pcall`-guarded,
+never spawn git; the Rex UI call itself is not wrapped in `pcall` because
+Rex's picker yields across it — live-verified, a `pcall` turns a working
+dialog into `why = "failed"`).
 `rex.action` exposes no hidden flag (`rex actions --json`), so their palette
 titles are explicit: `Git: Confirm` and `Git: Input`.
 

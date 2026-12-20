@@ -962,20 +962,28 @@ end
 --- workspace (design §11.1). Returns `{ confirmed = boolean, why = ... }`
 --- on every path and never raises.
 function M.git_confirm(ctx, args)
-  args = args or {}
-  local ok, answer, why = pcall(function()
-    return rex.ui.pick({
+  -- Argument preparation is pcall-guarded; the Rex UI call itself must not
+  -- be wrapped in pcall because Rex's picker yields across it (live-verified:
+  -- pcall turns a working picker into `why = "failed"`).
+  local ok, spec = pcall(function()
+    args = args or {}
+    return {
       title = tostring(args.title or "Git: Confirm"),
       placeholder = tostring(args.detail or ""),
       items = {
         { id = "confirm", title = tostring(args.confirm or "Confirm"), icon = "terminal" },
         { id = "cancel", title = "Cancel", icon = "folder" },
       },
-    })
+    }
   end)
   if not ok then
-    return { confirmed = false, why = tostring(answer) }
+    return { confirmed = false, why = tostring(spec) }
   end
+  if type(rex) ~= "table" or type(rex.ui) ~= "table"
+    or type(rex.ui.pick) ~= "function" then
+    return { confirmed = false, why = "rex.ui.pick is not available" }
+  end
+  local answer, why = rex.ui.pick(spec)
   return { confirmed = answer == "confirm", why = why }
 end
 
@@ -983,17 +991,22 @@ end
 --- (design §11.1). Returns `{ text = string?, why = ... }` on every path
 --- and never raises.
 function M.git_input(ctx, args)
-  args = args or {}
-  local ok, text, why = pcall(function()
-    return rex.ui.input({
+  local ok, spec = pcall(function()
+    args = args or {}
+    return {
       title = tostring(args.title or "Git: Input"),
       placeholder = tostring(args.placeholder or ""),
       value = tostring(args.value or ""),
-    })
+    }
   end)
   if not ok then
-    return { text = nil, why = tostring(text) }
+    return { text = nil, why = tostring(spec) }
   end
+  if type(rex) ~= "table" or type(rex.ui) ~= "table"
+    or type(rex.ui.input) ~= "function" then
+    return { text = nil, why = "rex.ui.input is not available" }
+  end
+  local text, why = rex.ui.input(spec)
   return { text = text, why = why }
 end
 
@@ -1736,9 +1749,7 @@ function M.setup(opts)
     category = opts.category,
     args = { title = "string", detail = "string?", confirm = "string", danger = "boolean?" },
     run = function(ctx, args)
-      local ok, result = pcall(M.git_confirm, ctx, args)
-      if not ok then return { confirmed = false, why = tostring(result) } end
-      return result
+      return M.git_confirm(ctx, args)
     end,
   })
   rex.action({
@@ -1749,9 +1760,7 @@ function M.setup(opts)
     category = opts.category,
     args = { title = "string", placeholder = "string?", value = "string?" },
     run = function(ctx, args)
-      local ok, result = pcall(M.git_input, ctx, args)
-      if not ok then return { text = nil, why = tostring(result) } end
-      return result
+      return M.git_input(ctx, args)
     end,
   })
   -- Default toggle shortcut: Cmd+Shift+E on macOS, Ctrl+Shift+E on
