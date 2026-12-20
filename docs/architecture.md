@@ -138,7 +138,8 @@ docs/                current documentation; historical notes under docs/archive
   `session.new_layer`; Tab3's Repository header, CHANGES rows,
   COMMITS/BRANCHES/TAGS click targets, and the Lua `explorer_git_open` action
   all call it. Tab3 also renders compact COMMITS (first 20 of HEAD, 4-lane
-  cap), BRANCHES (local then remote, current bold with upstream
+  cap, 5-row preview with a tail row into the Commit Graph), BRANCHES (local
+  then remote, current bold with nonzero upstream
   ahead/behind), TAGS and display-only STASHES, all stamp-gated with CHANGES.
   Core Git reads and writes
   (`stage`/`unstage`/`discard`/`commit`) come from

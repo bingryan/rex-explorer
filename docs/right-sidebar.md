@@ -680,12 +680,17 @@ filled/reversed hover box).
   HEAD as a compact graph capped at 4 lanes (`…` when deeper), one line per
   commit `graph  subject  rel-time` (relative time hidden below 40 columns).
   Clicking a commit opens the workspace's Commit Graph position as a Commit
-  Detail view; a dim `Show graph` row opens the workspace Commit Graph view
-  (selecting HEAD). `BRANCHES`, `TAGS` and `STASHES` are folded by default;
-  unfolded, `BRANCHES` lists local then remote branches (current bold with
-  `●`, `↑a ↓b` when an upstream is known; click opens that tip's Commit
-  Detail), `TAGS` lists `name  short-sha` (click opens Commit Detail), and
-  `STASHES` lists `stash@{n}  message  rel-time` as display-only dim rows.
+  Detail view. The section previews 5 rows and ends with a dim tail row
+  `+N more in graph ›` (N = loaded − 5) that opens the workspace Commit
+  Graph view (selecting HEAD); with 5 or fewer commits it reads
+  `open graph ›`. Narrow widths shorten the tail to `+N in graph ›`, then
+  `+N ›`. `BRANCHES` and `TAGS` preview 2 rows by default with a dim
+  `+N more` / `◂ show less` row (both turn bold on hover, not accent);
+  `STASHES` is folded by default. `BRANCHES` lists local then remote
+  branches (current bold with `●`, `↑a ↓b` dim when an upstream exists and
+  ahead or behind is nonzero; click opens that tip's Commit Detail), `TAGS`
+  lists `name  short-sha` (click opens Commit Detail), and `STASHES` lists
+  `stash@{n}  message  rel-time` as display-only dim rows.
   Like CHANGES, the log/refs/stash queries run only when the `RepoStamp`
   changes (no git process on an unchanged stamp), and the 5 s dirty-status
   refresh updates only counts/dirty without re-running them.

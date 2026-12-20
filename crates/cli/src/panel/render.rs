@@ -2231,8 +2231,29 @@ fn ordered_tags(info: &GitHeaderInfo) -> Vec<&GitTagRow> {
     tags
 }
 
-/// The dim `+N more` / `◂ show less` row under a BRANCHES/TAGS preview,
-/// painted with the link color while hovered.
+/// A dim tail row (`+N more`, `◂ show less`, `+N more in graph ›`) that turns
+/// bold (default foreground) while hovered.
+fn render_git_tail_row(
+    palette: Palette,
+    width: usize,
+    lines: &mut Vec<String>,
+    hits: &mut Vec<HitRow>,
+    label: &str,
+    target: PanelTarget,
+    hover_content_row: Option<usize>,
+) {
+    let row_index = lines.len();
+    let text = cut_to(&format!("  {label}"), width);
+    let line = if hover_content_row == Some(row_index) {
+        palette.bold(&text)
+    } else {
+        palette.dim(&text)
+    };
+    lines.push(line);
+    hits.push(HitRow::whole_row(row_index, target));
+}
+
+/// The dim `+N more` / `◂ show less` row under a BRANCHES/TAGS preview.
 fn render_git_more_row(
     palette: Palette,
     width: usize,
@@ -2242,20 +2263,33 @@ fn render_git_more_row(
     label: &str,
     hover_content_row: Option<usize>,
 ) {
-    let row_index = lines.len();
-    let text = cut_to(&format!("  {label}"), width);
-    let line = if hover_content_row == Some(row_index) {
-        palette.accent(&text)
-    } else {
-        palette.dim(&text)
-    };
-    lines.push(line);
-    hits.push(HitRow::whole_row(
-        row_index,
+    render_git_tail_row(
+        palette,
+        width,
+        lines,
+        hits,
+        label,
         PanelTarget::MoreGit {
             section: section.to_string(),
         },
-    ));
+        hover_content_row,
+    );
+}
+
+/// The COMMITS preview tail: `+N more in graph ›` (shortened at narrow
+/// widths), or `open graph ›` when all commits already fit.
+fn commits_tail_label(loaded: usize, width: usize) -> String {
+    if loaded <= 5 {
+        return "open graph ›".to_string();
+    }
+    let hidden = loaded - 5;
+    if width >= 34 {
+        format!("+{hidden} more in graph ›")
+    } else if width >= 24 {
+        format!("+{hidden} in graph ›")
+    } else {
+        format!("+{hidden} ›")
+    }
 }
 
 /// Tab3's content: Repository header, CHANGES, COMMITS, and the ref sections.
@@ -2316,11 +2350,10 @@ pub(crate) fn render_git(
             }
             lines.push(String::new());
 
-            // COMMITS section (open by default): compact graph, 5-row preview
-            // of the same 20-row allocator run (lanes never change on expand).
+            // COMMITS section (open by default): compact graph with a 5-row
+            // preview and a tail row into the workspace Commit Graph.
             let commits: Vec<&GitCommitRow> = info.commits.iter().take(20).collect();
             let folded = collapsed.contains("git:commits");
-            let expanded = collapsed.contains("git:commits:all");
             let heading_row = lines.len();
             lines.push(with_meta(
                 color,
@@ -2336,42 +2369,18 @@ pub(crate) fn render_git(
             ));
             if !folded {
                 let preview: Vec<&GitCommitRow> = commits.iter().copied().take(5).collect();
-                let shown: &[&GitCommitRow] = if expanded { &commits } else { &preview };
-                let hidden = if expanded {
-                    0
-                } else {
-                    commits.len().saturating_sub(preview.len())
-                };
-                render_git_commits(info, shown, palette, width, lines, hits);
-                if expanded && commits.len() > 5 {
-                    render_git_more_row(
-                        palette,
-                        width,
-                        lines,
-                        hits,
-                        "commits",
-                        "◂ show less",
-                        hover_content_row,
-                    );
-                } else if hidden > 0 {
-                    render_git_more_row(
-                        palette,
-                        width,
-                        lines,
-                        hits,
-                        "commits",
-                        &format!("+{hidden} more"),
-                        hover_content_row,
-                    );
-                }
-                let graph_row = lines.len();
-                lines.push(palette.accent(&cut_to("  Open graph ›", width)));
-                hits.push(HitRow::whole_row(
-                    graph_row,
+                render_git_commits(info, &preview, palette, width, lines, hits);
+                render_git_tail_row(
+                    palette,
+                    width,
+                    lines,
+                    hits,
+                    &commits_tail_label(commits.len(), width),
                     PanelTarget::OpenGitGraph {
                         repo: info.root.clone(),
                     },
-                ));
+                    hover_content_row,
+                );
             }
             lines.push(String::new());
 
@@ -2434,8 +2443,10 @@ pub(crate) fn render_git(
                         }
                     };
                     segments.push((name, style));
-                    if let Some((ahead, behind)) = branch.upstream {
-                        segments.push((format!("  ↑{ahead} ↓{behind}"), Style::Upstream));
+                    if let Some((ahead, behind)) = branch.upstream
+                        && (ahead > 0 || behind > 0)
+                    {
+                        segments.push((format!("  ↑{ahead} ↓{behind}"), Style::Meta));
                     }
                     let plain: String = segments.iter().map(|(text, _)| text.as_str()).collect();
                     let row_index = lines.len();

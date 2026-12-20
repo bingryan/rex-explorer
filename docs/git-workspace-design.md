@@ -754,14 +754,21 @@ shown, never a success.
   terminal's cwd, resolved to its work tree root; else the selected
   project's root.
 - Sections:
-  - Repository header (not foldable): name, branch, ↑ahead ↓behind, dirty
-    marker.
+  - Repository header (not foldable): name, branch, ↑ahead ↓behind (only
+    when nonzero), dirty marker.
   - CHANGES `N` (open): Staged / Unstaged / Untracked counts, then up to 10
     files. Click → workspace File Diff.
-  - COMMITS (open): compact graph, 20 commits. Click → workspace Commit
-    Detail. "Show graph" row → workspace Graph.
-  - BRANCHES, TAGS, STASHES (folded): names only in the MVP; clicking a
-    branch or tag opens its commit in the workspace.
+  - COMMITS (open): compact graph, 5-row preview of the first 20 commits.
+    Click → workspace Commit Detail. A single dim tail row
+    `+N more in graph ›` (N = loaded − 5) opens the workspace Commit Graph;
+    when 5 or fewer commits are loaded it reads `open graph ›`. Narrow
+    widths shorten it to `+N in graph ›`, then `+N ›`. The tail row and the
+    BRANCHES/TAGS `+N more` / `◂ show less` rows are dim, turning bold on
+    hover rather than accent-colored.
+  - BRANCHES, TAGS, STASHES (open by default with a 2-row preview; STASHES
+    folded): branches show `↑a ↓b` dim only when an upstream exists and
+    ahead or behind is nonzero. Clicking a branch or tag opens its commit
+    in the workspace.
 - Data comes from `core::git` on the panel's existing background refresh,
   gated by the same repository stamp (§6.4), so an unchanged repository
   costs no `git` processes per tick.
