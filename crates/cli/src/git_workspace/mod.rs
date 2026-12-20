@@ -1250,6 +1250,21 @@ pub fn run(
                     }
                     state.pending_file_diff = pending;
                     state.resolve_pending_file_diff();
+                    if matches!(state.view, ViewState::Graph { selected: None, .. }) {
+                        state.resolve_graph_selection();
+                    }
+                    if let ViewState::Commit { id, .. } = &state.view {
+                        let target_id = id.clone();
+                        if state
+                            .commit
+                            .detail
+                            .as_ref()
+                            .is_none_or(|detail| detail.commit.id != target_id)
+                        {
+                            state.commit = state::CommitViewState::default();
+                            state.commit.loading = true;
+                        }
+                    }
                     sync_state(own_block.as_deref(), &state);
                     paint(&mut out, &state, sync).map_err(|error| error.to_string())
                 }
@@ -1585,7 +1600,7 @@ pub fn run(
 mod tests {
     use super::*;
     use crate::diff::{DiffKind, DiffLine, FileDiff};
-    use rex_explorer_core::git::commit::{CommitPage, GitCommit};
+    use rex_explorer_core::git::commit::{CommitDetail, CommitPage, GitCommit};
     use rex_explorer_core::git::diff::{DiffPair, DiffSide};
     use rex_explorer_core::git::repo::{Head, Oid, RepositoryContext};
     use rex_explorer_core::git::status::{ChangeKind, FileChange, GitStatus};
@@ -1751,6 +1766,141 @@ mod tests {
         let notice = state.op.last_result.as_ref().expect("not-found notice");
         assert!(!notice.ok);
         assert!(notice.message.contains("no commit matches"), "{notice:?}");
+    }
+
+    #[test]
+    fn graph_detail_diff_back_back_restores_selection_and_scroll() {
+        let oid = |c: char| Oid::new(&c.to_string().repeat(40)).unwrap();
+        let mut state = test_state();
+        state.view = ViewState::Graph {
+            selected: Some(oid('c')),
+            top: 7,
+        };
+        let mut commit = commit_with('c', "Commit C");
+        commit.id = oid('c');
+        commit.parents = vec![oid('b'), oid('a')];
+        let change = FileChange {
+            path: RepoPath::new("a.rs").unwrap(),
+            old_path: None,
+            kind: ChangeKind::Modified,
+            additions: Some(1),
+            deletions: Some(0),
+            binary: false,
+        };
+        state.graph.apply_page(
+            state.generation,
+            0,
+            CommitPage {
+                commits: vec![commit.clone()],
+                refs: vec![],
+                head: Some(oid('c')),
+                has_more: false,
+            },
+            false,
+        );
+        state.view = ViewState::Graph {
+            selected: Some(oid('c')),
+            top: 7,
+        };
+        // Graph -> Detail (Open details pushes the Graph view).
+        assert!(perform_graph_action(
+            &mut state,
+            render::GraphAction::OpenDetails,
+            Instant::now()
+        ));
+        assert!(matches!(
+            &state.view,
+            ViewState::Commit { id, .. } if id == &oid('c')
+        ));
+        state.apply_commit_detail(
+            CommitDetail {
+                commit,
+                files: vec![change],
+            },
+            vec![],
+            state.generation,
+        );
+        if let ViewState::Commit { scroll, .. } = &mut state.view {
+            *scroll = 3;
+        }
+        // Detail -> File Diff (Open diff pushes Detail).
+        assert!(perform_commit_action(
+            &mut state,
+            render::CommitAction::OpenDiff,
+            Instant::now()
+        ));
+        assert!(matches!(&state.view, ViewState::FileDiff { .. }));
+        assert!(state.back());
+        assert!(matches!(
+            &state.view,
+            ViewState::Commit { id, selected_file: Some(_), scroll: 3 }
+                if id == &oid('c')
+        ));
+        assert!(state.back());
+        assert!(matches!(
+            &state.view,
+            ViewState::Graph { selected: Some(selected), top: 7 }
+                if *selected == oid('c')
+        ));
+    }
+
+    #[test]
+    fn parent_links_push_detail_and_back_returns_to_child() {
+        let oid = |c: char| Oid::new(&c.to_string().repeat(40)).unwrap();
+        let mut state = test_state();
+        let mut child = commit_with('c', "Child");
+        child.id = oid('c');
+        child.parents = vec![oid('b'), oid('a')];
+        state.view = ViewState::Commit {
+            id: oid('c'),
+            selected_file: Some(RepoPath::new("a.rs").unwrap()),
+            scroll: 2,
+        };
+        state.apply_commit_detail(
+            CommitDetail {
+                commit: child,
+                files: vec![],
+            },
+            vec![],
+            state.generation,
+        );
+        assert!(perform_commit_action(
+            &mut state,
+            render::CommitAction::Parent(0),
+            Instant::now()
+        ));
+        assert!(matches!(
+            &state.view,
+            ViewState::Commit { id, .. } if id == &oid('b')
+        ));
+        assert!(state.back());
+        assert!(matches!(
+            &state.view,
+            ViewState::Commit { id, scroll: 2, .. } if id == &oid('c')
+        ));
+    }
+
+    #[test]
+    fn navigate_targets_map_to_graph_and_commit_views() {
+        let graph = view_for_target(&socket::NavigateTarget::Graph { selected: None });
+        assert!(matches!(
+            graph,
+            ViewState::Graph {
+                selected: None,
+                top: 0
+            }
+        ));
+        let commit = view_for_target(&socket::NavigateTarget::Commit {
+            id: Oid::new(&"a".repeat(40)).unwrap(),
+        });
+        assert!(matches!(
+            commit,
+            ViewState::Commit {
+                selected_file: None,
+                scroll: 0,
+                ..
+            }
+        ));
     }
 
     #[test]
