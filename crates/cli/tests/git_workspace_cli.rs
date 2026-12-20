@@ -31,7 +31,9 @@ fn git_workspace_is_hidden_from_help() {
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        !stdout.contains("git-workspace"),
+        !stdout
+            .lines()
+            .any(|line| line.trim_start().starts_with("git-workspace ")),
         "internal pane command should stay hidden: {stdout}"
     );
 }

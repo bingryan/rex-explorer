@@ -791,6 +791,27 @@ On failure the four commands exit non-zero with empty stdout and stderr
 `GitNotFound`, `NotARepository`, `Timeout`, `LockHeld`, `Conflict`, `Failed`,
 `Parse`, `Io`).
 
+## git-workspace-open
+
+`rex-explorer git-workspace-open --session <id> --repo <path> [--view changes|graph|commit] [--sha <oid>] [--file <path>] [--format json]`
+— find the active window's floating layer labelled `rex-explorer git`,
+restore and focus it, and send a `navigate` request over its control socket;
+when no such layer exists, create it with `session.new_layer` running
+`rex-explorer git-workspace` at the requested target.
+
+| Field      | Type    | Notes |
+|------------|---------|-------|
+| `layer_id` | string  | floating layer id |
+| `block_id` | string  | workspace pane block id |
+| `created`  | boolean | `true` when a new layer was created, `false` when reused |
+
+```json
+{ "layer_id": "layer:01a2919a-3fef-7432-a1b7-0464eaa393c9", "block_id": "block:01a2919a-3fd9-79fa-9bcd-2a33bc4973ab", "created": false }
+```
+
+Failure exits non-zero with empty stdout and a readable stderr; a window
+never gets a second workspace layer.
+
 ## Non-JSON commands
 
 These stay text-only by design:

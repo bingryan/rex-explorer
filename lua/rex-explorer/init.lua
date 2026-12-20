@@ -915,6 +915,49 @@ function M.open_file(ctx, args, opts)
   }
 end
 
+--- `explorer_git_open`: open or reuse the floating Git workspace layer for
+--- the focused terminal's repository. `args.view` optionally chooses
+--- changes/graph/commit. Returns { ok, layer_id, block_id, created, repo,
+--- session_id, view } or { ok = false, error }. Never raises.
+function M.open_git(ctx, args, opts)
+  ctx, args, opts = ctx or {}, args or {}, opts or {}
+  if type(ctx.session_id) ~= "string" or ctx.session_id == "" then
+    return cli.fail("explorer_git_open needs a Rex session; run it from a Rex window")
+  end
+  local repo, why = pane_cwd(ctx)
+  if repo == nil then
+    return cli.fail("can't find the focused terminal's directory: " .. tostring(why))
+  end
+  local view = "changes"
+  if args.view ~= nil and args.view ~= "" then view = tostring(args.view) end
+  local argv = {
+    "git-workspace-open",
+    "--session", tostring(ctx.session_id),
+    "--repo", repo,
+    "--view", view,
+    "--format", "json",
+  }
+  local opened, err = cli.run(argv, run_opts(opts))
+  if opened == nil then return cli.fail(err) end
+  if type(opened) ~= "table" or type(opened.layer_id) ~= "string"
+    or type(opened.block_id) ~= "string" then
+    return cli.fail({
+      kind = "decode",
+      detail = "the rex-explorer CLI did not return a git workspace layer",
+    })
+  end
+  cli.confirm("Git workspace " .. (opened.created and "opened" or "shown"))
+  return {
+    ok = true,
+    layer_id = opened.layer_id,
+    block_id = opened.block_id,
+    created = opened.created == true,
+    repo = repo,
+    session_id = ctx.session_id,
+    view = view,
+  }
+end
+
 --- `explorer_layout` (spec §4.1/§4.4): pick a project, find or make its
 --- session, and open the configured layout (shell left, status right) in a
 --- new window of it -- existing windows are left exactly as they are.
@@ -1628,6 +1671,19 @@ function M.setup(opts)
     category = opts.category,
     run = function(ctx, args)
       return M.new_session(ctx, args, opts)
+    end,
+  })
+  rex.action({
+    name = "explorer_git_open",
+    title = "Git: Open Workspace",
+    description = "Open or reuse the floating Git workspace for the focused terminal's repository",
+    keywords = "git workspace diff graph rex-explorer",
+    category = opts.category,
+    args = { view = "string?" },
+    run = function(ctx, args)
+      local ok, result = pcall(M.open_git, ctx, args, opts)
+      if not ok then return cli.fail(tostring(result)) end
+      return result
     end,
   })
   -- Default toggle shortcut: Cmd+Shift+E on macOS, Ctrl+Shift+E on

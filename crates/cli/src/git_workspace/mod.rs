@@ -15,6 +15,7 @@ use rex_explorer_core::git::repo::{Oid, RepoPath, discover};
 
 pub mod input;
 pub mod layer;
+pub mod open;
 pub mod render;
 pub mod socket;
 pub mod state;

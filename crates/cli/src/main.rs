@@ -107,6 +107,24 @@ enum Commands {
         #[command(subcommand)]
         cmd: git_cmd::GitCommands,
     },
+    /// Open or reuse the Git workspace layer for a session
+    GitWorkspaceOpen {
+        /// Rex session to open the workspace in
+        #[arg(long)]
+        session: String,
+        /// Repository path (any path inside the work tree)
+        #[arg(long)]
+        repo: PathBuf,
+        /// Initial view
+        #[arg(long, value_enum, default_value = "changes")]
+        view: rex_explorer_cli::git_workspace::OpenView,
+        /// Commit to show or select
+        #[arg(long)]
+        sha: Option<String>,
+        /// File to select
+        #[arg(long)]
+        file: Option<String>,
+    },
     /// Internal: interactive Git workspace pane (renders to a tty)
     #[command(hide = true)]
     GitWorkspace {
@@ -417,6 +435,21 @@ fn main() -> Result<()> {
         Some(Commands::View { path, root, diff }) => {
             return rex_explorer_cli::viewer::run(&path, root.as_deref(), diff);
         }
+        Some(Commands::GitWorkspaceOpen {
+            session,
+            repo,
+            view,
+            sha,
+            file,
+        }) => {
+            return rex_explorer_cli::git_workspace::open::run(
+                &session,
+                &repo,
+                view,
+                sha.as_deref(),
+                file.as_deref(),
+            );
+        }
         Some(Commands::GitWorkspace {
             session,
             repo,
@@ -595,6 +628,7 @@ fn main() -> Result<()> {
         | Commands::Upgrade { .. }
         | Commands::View { .. }
         | Commands::Git { .. }
+        | Commands::GitWorkspaceOpen { .. }
         | Commands::GitWorkspace { .. } => {
             unreachable!(
                 "config, version, doctor, setup, uninstall and upgrade are handled before app load"

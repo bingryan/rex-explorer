@@ -869,6 +869,8 @@ local function load_actions(overrides)
        id = "prj-a", name = "sandx", root_path = "/Users/x/Projects/sandx", favorite = true },
      files = overrides.files or FILES,
      open_file = overrides.open_file or OPEN_FILE,
+     git_open = overrides.git_open or {
+       layer_id = "layer:git", block_id = "block:git", created = true },
    }
   local outputs = {
     list = "LIST",
@@ -881,6 +883,7 @@ local function load_actions(overrides)
      favorite = "FAVORITE",
      files = "FILES",
      open_file = "OPEN_FILE",
+     git_open = "GIT_OPEN",
    }
   calls.json_results = {}
   for key, text in pairs(outputs) do calls.json_results[text] = text_for[key] end
@@ -892,6 +895,7 @@ local function load_actions(overrides)
     if joined:find("'repo' 'add'", 1, true) then return outputs.repo_add end
      -- setup's own pass over the plugins' palette actions (V3 §8.1).
      if joined:find("'plugin' 'actions'", 1, true) then return "[]" end
+     if joined:find("'git-workspace-open'", 1, true) then return outputs.git_open end
      if joined:find("'open-file'", 1, true) then return outputs.open_file end
      if joined:find("'files'", 1, true) then return outputs.files end
      if joined:find("'remove'", 1, true) then return outputs.remove end
@@ -1008,17 +1012,17 @@ test("setup without rex.bind registers actions but skips the shortcut", function
   local M = reload()
   M.setup({})
   eq(#calls.bindings, 0, "no binding without rex.bind")
-  eq(#calls.actions, 17, "actions still registered")
+  eq(#calls.actions, 18, "actions still registered")
   eq(M.degraded, false, "not degraded by the missing binding")
 end)
 
 test("setup registers the V3 action catalog", function()
   local M, calls = load_actions()
-  eq(#calls.actions, 17, "seventeen actions registered")
+  eq(#calls.actions, 18, "eighteen actions registered")
   local names = {}
   for i, a in ipairs(calls.actions) do names[i] = a.name end
   eq(table.concat(names, ","),
-    "explorer_open,explorer_open_repo,explorer_new,explorer_add_repo,explorer_remove,explorer_rename,explorer_favorite,explorer_panel,explorer_panel_select,explorer_panel_menu,explorer_status,explorer_file_open,explorer_layout,explorer_discover,explorer_refresh,explorer_session_switch,explorer_session_new",
+    "explorer_open,explorer_open_repo,explorer_new,explorer_add_repo,explorer_remove,explorer_rename,explorer_favorite,explorer_panel,explorer_panel_select,explorer_panel_menu,explorer_status,explorer_file_open,explorer_layout,explorer_discover,explorer_refresh,explorer_session_switch,explorer_session_new,explorer_git_open",
     "the V3 action names")
   eq(calls.actions[1].title, "Projects: Open…", "open title")
   eq(calls.actions[2].title, "Projects: Open Repository…", "open repo title")
@@ -1039,6 +1043,8 @@ test("setup registers the V3 action catalog", function()
   eq(calls.actions[16].args.session_id, "string?",
     "the switch declares an optional session id, so a key can name one")
   eq(calls.actions[17].title, "Projects: New Session…", "session new title")
+  eq(calls.actions[18].title, "Git: Open Workspace", "git open title")
+  eq(calls.actions[18].args.view, "string?", "git open declares its optional view")
   eq(calls.actions[1].args.project_id, "string?", "open declares its optional project id")
   eq(calls.actions[2].args.project_id, "string?", "open repo declares its optional project id")
   eq(calls.actions[2].args.repo, "string?", "open repo declares its optional repository")
@@ -2874,7 +2880,7 @@ test("setup: plugin actions are registered in the palette", function()
       end
     end,
   })
-  eq(#calls.actions, 19, "seventeen built-ins plus two plugin actions")
+  eq(#calls.actions, 20, "eighteen built-ins plus two plugin actions")
 
   local by_name = {}
   for _, a in ipairs(calls.actions) do by_name[a.name] = a end
@@ -2899,13 +2905,13 @@ test("setup: a failing action listing never blocks the built-in catalog", functi
       end
     end,
   })
-  eq(#calls.actions, 17, "the built-in catalog still registers")
+  eq(#calls.actions, 18, "the built-in catalog still registers")
   check(M.plugin_actions_error ~= nil, "the reason is kept for inspection")
 end)
 
 test("setup: no plugin actions is the normal case", function()
   local M, calls = load_actions()  -- the default router answers []
-  eq(#calls.actions, 17, "only the built-in catalog")
+  eq(#calls.actions, 18, "only the built-in catalog")
   eq(M.plugin_actions_error, nil, "an empty list is not an error")
 end)
 
@@ -3377,6 +3383,73 @@ test("explorer_file_open: an empty listing reports why and opens no picker", fun
   check(tostring(res.error):find("no files found in sandx", 1, true) ~= nil, "the reason")
   eq(#calls.ui_picks, 0, "no file picker")
   eq(#calls.ui_inputs, 1, "shown on the confirm line")
+end)
+
+
+
+-- ---------------------------------------------------------------------------
+-- explorer_git_open: open or reuse the floating Git workspace.
+-- ---------------------------------------------------------------------------
+
+test("explorer_git_open: uses the focused pane cwd and returns the layer", function()
+  local M, calls, o = load_actions()
+  calls.process = { foreground = { cwd = "/Users/x/Projects/sandx" } }
+  local res = M.open_git(o.ctx, { view = "graph" }, o.opts)
+  eq(res.ok, true, "ok")
+  eq(res.layer_id, "layer:git", "layer id")
+  eq(res.block_id, "block:git", "block id")
+  eq(res.created, true, "created")
+  eq(res.repo, "/Users/x/Projects/sandx", "repo from pane cwd")
+  eq(res.session_id, "session:here", "session id")
+  eq(res.view, "graph", "view passed through")
+  local joined = exec_joined(calls)
+  check(joined:find(
+    "'git-workspace-open' '--session' 'session:here' '--repo' '/Users/x/Projects/sandx' '--view' 'graph' '--format' 'json'",
+    1, true) ~= nil, "CLI argv: " .. joined)
+  eq(#calls.block_calls, 1, "pane read once")
+  eq(calls.block_calls[1].method, "process", "pane process facts")
+end)
+
+test("explorer_git_open: CLI failure is surfaced through the confirm line", function()
+  local M, calls, o = load_actions({
+    exec_for = function(argv)
+      if table.concat(argv, " "):find("'git-workspace-open'", 1, true) then
+        return { ok = false, stdout = "", stderr = "Error: not a git repository", code = 1 }
+      end
+    end,
+  })
+  calls.process = { foreground = { cwd = "/Users/x/Projects/plain" } }
+  local res = M.open_git(o.ctx, {}, o.opts)
+  eq(type(res), "table", "a result table, not a raise")
+  eq(res.ok, false, "ok false")
+  check(tostring(res.error):find("not a git repository", 1, true) ~= nil, "reason")
+  eq(#calls.ui_inputs, 1, "error shown")
+end)
+
+test("explorer_git_open: missing session and missing pane cwd fail cleanly", function()
+  local M, calls, o = load_actions()
+  local no_session = M.open_git({}, {}, o.opts)
+  eq(no_session.ok, false, "no session")
+  check(tostring(no_session.error):find("session", 1, true) ~= nil, "session error")
+  local no_cwd = M.open_git(o.ctx, {}, o.opts)
+  eq(no_cwd.ok, false, "no pane cwd")
+  check(tostring(no_cwd.error):find("directory", 1, true) ~= nil, "cwd error")
+end)
+
+test("explorer_git_open: registered action is pcall-guarded", function()
+  local _, calls, o = load_actions()
+  local action
+  for _, candidate in ipairs(calls.actions) do
+    if candidate.name == "explorer_git_open" then action = candidate end
+  end
+  check(action ~= nil, "action registered")
+  eq(action.args.view, "string?", "view arg")
+  calls.process = { foreground = { cwd = "/tmp" } }
+  calls.exec_throws = true
+  local res = action.run(o.ctx, { view = "changes" })
+  eq(type(res), "table", "a result table, not a raise")
+  eq(res.ok, false, "failed")
+  check(#calls.ui_inputs >= 1, "confirm line used")
 end)
 
 _G.rex = nil
