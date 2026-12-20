@@ -183,8 +183,35 @@ characters; `file` must be a relative path without `..` that resolves under
 
 `session.new_layer` is preferred over `rex run` + `float_block`: it creates
 the block directly in the layer, so the tiled layout never briefly changes.
-The block flavor and command shape for `new_layer` must be confirmed in
-Phase 1 (the spike used `rex run` + `float_block`).
+
+Confirmed against Rex 1.0.1 (`api_revision` 31, 2026-12-20): `session.new_layer`
+starts a command block directly. The working request (spiked with
+`/bin/sleep 30` in a throwaway session, then closed) was:
+
+```json
+{
+  "session_id": "session:<uuid>",
+  "window_id": "window:<uuid>",
+  "bounds": [0.14, 0.08, 0.58, 0.80],
+  "focus": true,
+  "layout": {
+    "block": {
+      "flavor": "com.superlogical.terminal.shell",
+      "label": "rex-explorer git",
+      "options": {
+        "shell": "none",
+        "command": ["/path/to/rex-explorer", "git-workspace", "--session", "session:<uuid>", "--repo", "/abs/repo"],
+        "cwd": "/abs/repo"
+      }
+    }
+  }
+}
+```
+
+Response: `{"layer_id":"layer:<uuid>","block_ids":["block:<uuid>"],"revision":N}`.
+The new layer is floating with the given bounds and the block label as
+requested; the tiled layout is untouched. `options.shell: "none"` runs the
+command directly, so no login shell rewrites the argument array.
 
 ### 5.3 Window controls (pane-implemented)
 
