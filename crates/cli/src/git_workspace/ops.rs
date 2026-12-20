@@ -39,6 +39,8 @@ pub const RUNNING_NOTICE: &str = "running git operation…";
 pub const NOTICE_TTL: Duration = Duration::from_millis(2500);
 /// Maximum wait for one `rex do` dialog call (the user may take a while).
 pub const DIALOG_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// Maximum wait for one terminal process query during worktree removal.
+const PROCESS_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn short_hash(raw: &str) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -932,7 +934,7 @@ fn same_worktree_path(left: &Path, right: &Path) -> bool {
 struct SessionTerminalCwd {
     window: String,
     block: String,
-    cwd: PathBuf,
+    cwds: Vec<PathBuf>,
 }
 
 fn rex_session_view_with_bin(bin: &str, session: &str) -> Result<Value, String> {
@@ -962,8 +964,12 @@ fn rex_session_view_with_bin(bin: &str, session: &str) -> Result<Value, String> 
         .map_err(|error| format!("invalid session.view JSON: {error}"))
 }
 
-fn process_cwd_with_bin(bin: &str, session: &str, block_id: &str) -> Option<PathBuf> {
-    let out = Command::new(bin)
+/// Query one terminal block's foreground and ancestor cwds. Any failure,
+/// timeout, invalid reply, or missing cwd is an error so callers can fail
+/// closed instead of assuming the block is outside the target worktree.
+fn process_cwds_with_bin(bin: &str, session: &str, block_id: &str) -> Result<Vec<PathBuf>, String> {
+    let mut command = Command::new(bin);
+    command
         .args([
             "--autostart=false",
             "-s",
@@ -973,16 +979,84 @@ fn process_cwd_with_bin(bin: &str, session: &str, block_id: &str) -> Option<Path
             "com.superlogical.terminal.process",
         ])
         .arg(json!({ "block_id": block_id }).to_string())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
     }
-    crate::panel::parse_process_cwd(&String::from_utf8_lossy(&out.stdout))
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("failed to run process query: {error}"))?;
+    let pid = child.id();
+    let stdout_rx = child.stdout.take().map(|pipe| read_pipe(pipe, 1024 * 1024));
+    let stderr_rx = child.stderr.take().map(|pipe| read_pipe(pipe, 64 * 1024));
+    let deadline = Instant::now() + PROCESS_QUERY_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() >= deadline => {
+                kill_dialog_child(&mut child, pid);
+                return Err("process query timed out".to_string());
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+            Err(error) => {
+                kill_dialog_child(&mut child, pid);
+                return Err(format!("process query failed: {error}"));
+            }
+        }
+    };
+    let remaining = deadline
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_millis(100));
+    let stdout = stdout_rx
+        .ok_or_else(|| "process query produced no stdout".to_string())?
+        .recv_timeout(remaining)
+        .map_err(|_| "process query output timed out".to_string())?;
+    if let Some(rx) = stderr_rx {
+        let _ = rx.recv_timeout(remaining);
+    }
+    if !status.success() {
+        return Err(format!("process query exited with {status}"));
+    }
+    let value: Value = serde_json::from_slice(&stdout)
+        .map_err(|error| format!("invalid process JSON: {error}"))?;
+    let mut cwds = Vec::new();
+    if let Some(cwd) = value
+        .get("foreground")
+        .and_then(|foreground| foreground.get("cwd"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|cwd| !cwd.is_empty())
+    {
+        cwds.push(PathBuf::from(cwd));
+    }
+    if let Some(ancestors) = value.get("ancestors").and_then(Value::as_array) {
+        for ancestor in ancestors {
+            if let Some(cwd) = ancestor
+                .get("cwd")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|cwd| !cwd.is_empty())
+            {
+                let path = PathBuf::from(cwd);
+                if !cwds.contains(&path) {
+                    cwds.push(path);
+                }
+            }
+        }
+    }
+    if cwds.is_empty() {
+        return Err("process query reported no cwd".to_string());
+    }
+    Ok(cwds)
 }
 
-/// The session's terminal blocks and their foreground cwds. One `session.view`
-/// query plus one process query per block, run off the render loop.
+/// The session's terminal blocks and their foreground/ancestor cwds. One
+/// `session.view` query plus one process query per block, run off the render
+/// loop. A failed process query is an error naming the tab.
 fn session_terminal_cwds_with_bin(
     bin: &str,
     session: &str,
@@ -1025,13 +1099,13 @@ fn session_terminal_cwds_with_bin(
                     .map(str::trim)
                     .filter(|label| !label.is_empty())
                     .unwrap_or(block_id);
-                let Some(cwd) = process_cwd_with_bin(bin, session, block_id) else {
-                    continue;
-                };
+                let cwds = process_cwds_with_bin(bin, session, block_id).map_err(|error| {
+                    format!("could not check tab {window_label} ({block_label}): {error}")
+                })?;
                 terminals.push(SessionTerminalCwd {
                     window: window_label.to_string(),
                     block: block_label.to_string(),
-                    cwd,
+                    cwds,
                 });
             }
         }
@@ -1055,15 +1129,18 @@ fn remove_worktree_refusal_with_bin(
         ));
     }
     let target = canonical_or_self(path);
-    for terminal in session_terminal_cwds_with_bin(bin, session)? {
-        let cwd = canonical_or_self(&terminal.cwd);
-        if cwd.starts_with(&target) {
-            return Err(format!(
-                "cannot remove worktree {name}: in use by tab {} ({}) at {}",
-                terminal.window,
-                terminal.block,
-                terminal.cwd.display()
-            ));
+    let terminals = session_terminal_cwds_with_bin(bin, session)
+        .map_err(|error| format!("cannot remove worktree {name}: {error}"))?;
+    for terminal in terminals {
+        for cwd in &terminal.cwds {
+            if canonical_or_self(cwd).starts_with(&target) {
+                return Err(format!(
+                    "cannot remove worktree {name}: in use by tab {} ({}) at {}",
+                    terminal.window,
+                    terminal.block,
+                    cwd.display()
+                ));
+            }
         }
     }
     Ok(())
@@ -2793,6 +2870,92 @@ esac
             cwd = wt_canonical.to_str().unwrap()
         );
         let rex = fake_rex(tmp.path(), &script);
+        let outcome = run_dialog_job_with_bin(
+            rex.to_str().unwrap(),
+            "session:s",
+            DialogJob::RemoveWorktree {
+                repo: ctx.clone(),
+                path: wt.clone(),
+                name: "feat".into(),
+                branch: Some("feature/x".into()),
+            },
+        );
+        match outcome {
+            DialogOutcome::Failed(reason) => {
+                assert!(reason.contains("tab work"), "{reason}");
+                assert!(reason.contains("shell"), "{reason}");
+            }
+            other => panic!("expected Failed refusal, got {other:?}"),
+        }
+        assert!(wt.is_dir(), "refused worktree stays intact");
+    }
+
+    #[test]
+    fn remove_worktree_refuses_when_an_ancestor_cwd_is_inside_the_target() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let (_repo_tmp, ctx) = test_repo();
+        let wt = tmp.path().join("feat");
+        add_worktree(&ctx, &wt, NewWorktree::NewBranch("feature/x".into())).unwrap();
+        let wt_canonical = std::fs::canonicalize(&wt).unwrap();
+        let script = format!(
+            r#"#!/bin/sh
+case " $* " in
+  *" session.view "*)
+    printf '%s\n' '{{"windows":[{{"window_id":"window:w1","label":"work","layers":[{{"blocks":[{{"block_id":"block:term","label":"shell"}}]}}]}}]}}' ;;
+  *" com.superlogical.terminal.process "*)
+    printf '%s\n' '{{"foreground":{{"cwd":"/tmp"}},"ancestors":[{{"cwd":"/tmp"}},{{"cwd":{cwd:?}}}]}}' ;;
+  *" explorer_git_confirm "*)
+    printf '{{"confirmed":true}}\n' ;;
+  *) exit 1 ;;
+esac
+"#,
+            cwd = wt_canonical.to_str().unwrap()
+        );
+        let rex = fake_rex(tmp.path(), &script);
+        let outcome = run_dialog_job_with_bin(
+            rex.to_str().unwrap(),
+            "session:s",
+            DialogJob::RemoveWorktree {
+                repo: ctx.clone(),
+                path: wt.clone(),
+                name: "feat".into(),
+                branch: Some("feature/x".into()),
+            },
+        );
+        match outcome {
+            DialogOutcome::Failed(reason) => {
+                assert!(reason.contains("tab work"), "{reason}");
+                assert!(reason.contains("shell"), "{reason}");
+            }
+            other => panic!("expected Failed refusal, got {other:?}"),
+        }
+        assert!(wt.is_dir(), "refused worktree stays intact");
+    }
+
+    #[test]
+    fn remove_worktree_refuses_when_a_terminal_process_query_fails() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let (_repo_tmp, ctx) = test_repo();
+        let wt = tmp.path().join("feat");
+        add_worktree(&ctx, &wt, NewWorktree::NewBranch("feature/x".into())).unwrap();
+        let script = r#"#!/bin/sh
+case " $* " in
+  *" session.view "*)
+    printf '%s\n' '{"windows":[{"window_id":"window:w1","label":"work","layers":[{"blocks":[{"block_id":"block:term","label":"shell"}]}]}]}' ;;
+  *" com.superlogical.terminal.process "*)
+    exit 1 ;;
+  *" explorer_git_confirm "*)
+    printf '{"confirmed":true}\n' ;;
+  *) exit 1 ;;
+esac
+"#;
+        let rex = fake_rex(tmp.path(), script);
         let outcome = run_dialog_job_with_bin(
             rex.to_str().unwrap(),
             "session:s",
