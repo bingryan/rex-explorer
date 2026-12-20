@@ -810,6 +810,29 @@ pub fn default_worktree_path(repo_root: &Path, branch: &str) -> String {
         .to_string()
 }
 
+fn main_worktree_root(repo: &RepositoryContext) -> PathBuf {
+    list_worktrees(repo)
+        .ok()
+        .and_then(|worktrees| worktrees.into_iter().find(|worktree| worktree.is_main))
+        .map(|worktree| worktree.path)
+        .unwrap_or_else(|| repo.root.clone())
+}
+
+/// Expand a leading `~/` (or bare `~`) to the user's home directory.
+fn expand_home_path(input: &str) -> PathBuf {
+    let trimmed = input.trim();
+    if trimmed == "~" {
+        if let Some(home) = dirs::home_dir() {
+            return home;
+        }
+    } else if let Some(rest) = trimmed.strip_prefix("~/")
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(rest);
+    }
+    PathBuf::from(trimmed)
+}
+
 pub fn new_worktree_confirmation(path: &str, branch: &str) -> ConfirmRequest {
     ConfirmRequest {
         title: format!("Create worktree {path} on new branch {branch}?"),
@@ -1200,13 +1223,33 @@ pub fn copy_to_clipboard(text: &str) -> bool {
     false
 }
 
+/// `rex window new` treats a leading `-` as a flag; a leading space keeps the
+/// label positional.
+fn window_label(name: &str) -> String {
+    if name.starts_with('-') {
+        format!(" {name}")
+    } else {
+        name.to_string()
+    }
+}
+
 /// Open a worktree in a new Rex tab of the same session (`rex window new`).
 pub fn open_worktree_tab(path: &Path, name: &str, session: &str) -> Result<(), String> {
-    let program = resolve_rex_bin();
+    open_worktree_tab_with_bin(&resolve_rex_bin(), path, name, session)
+}
+
+/// Same as [`open_worktree_tab`] with an explicit rex binary (test seam).
+pub fn open_worktree_tab_with_bin(
+    program: &str,
+    path: &Path,
+    name: &str,
+    session: &str,
+) -> Result<(), String> {
     let path_text = path.display().to_string();
-    let out = Command::new(&program)
+    let label = window_label(name);
+    let out = Command::new(program)
         .args([
-            "window", "new", name, "-s", session, "--cwd", &path_text, "--json",
+            "window", "new", &label, "-s", session, "--cwd", &path_text, "--json",
         ])
         .output()
         .map_err(|error| format!("failed to run `{program}`: {error}"))?;
@@ -1439,7 +1482,7 @@ pub fn run_dialog_job_with_bin(bin: &str, session: &str, job: DialogJob) -> Dial
             if branch.is_empty() {
                 return DialogOutcome::Cancelled;
             }
-            let default_path = default_worktree_path(&repo.root, &branch);
+            let default_path = default_worktree_path(&main_worktree_root(&repo), &branch);
             let Some(path_text) =
                 run_input_with_bin(bin, session, &new_worktree_path_request(&default_path))
             else {
@@ -1449,11 +1492,12 @@ pub fn run_dialog_job_with_bin(bin: &str, session: &str, job: DialogJob) -> Dial
             if path_text.is_empty() {
                 return DialogOutcome::Cancelled;
             }
-            let request = new_worktree_confirmation(&path_text, &branch);
+            let path = expand_home_path(&path_text);
+            let request = new_worktree_confirmation(&path.display().to_string(), &branch);
             if run_confirm_with_bin(bin, session, &request) {
                 DialogOutcome::AddWorktree {
                     repo,
-                    path: PathBuf::from(path_text),
+                    path,
                     mode: NewWorktree::NewBranch(branch),
                 }
             } else {
@@ -2298,6 +2342,113 @@ esac
                 .unwrap()
                 .contains("2 stale worktree entries")
         );
+    }
+
+    #[test]
+    fn open_worktree_tab_prefixes_hyphen_prefixed_labels() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("argv.log");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > {log:?}\nprintf '{{\"window_id\":\"window:1\"}}\\n'\n",
+            log = log.display().to_string()
+        );
+        let rex = fake_rex(tmp.path(), &script);
+        open_worktree_tab_with_bin(
+            rex.to_str().unwrap(),
+            Path::new("/tmp/wt-x"),
+            "-x",
+            "session:s",
+        )
+        .unwrap();
+        let args: Vec<String> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(&args[..3], ["window", "new", " -x"], "{args:?}");
+        assert!(args.iter().any(|arg| arg == "--cwd"), "{args:?}");
+
+        open_worktree_tab_with_bin(
+            rex.to_str().unwrap(),
+            Path::new("/tmp/wt"),
+            "feature",
+            "session:s",
+        )
+        .unwrap();
+        let args: Vec<String> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(&args[..3], ["window", "new", "feature"], "{args:?}");
+    }
+
+    #[test]
+    fn worktree_path_expands_home_and_defaults_from_the_main_worktree() {
+        if let Some(home) = dirs::home_dir() {
+            assert_eq!(expand_home_path("~/wt/feature"), home.join("wt/feature"));
+            assert_eq!(expand_home_path("~"), home);
+        }
+        assert_eq!(expand_home_path("/abs/wt"), PathBuf::from("/abs/wt"));
+        if !git_available() {
+            return;
+        }
+        let (repo_tmp, ctx) = test_repo();
+        let linked = repo_tmp.path().join("repo-feat-a");
+        add_worktree(&ctx, &linked, NewWorktree::NewBranch("feat-a".into())).unwrap();
+        let linked_ctx = discover(&linked).unwrap();
+        let main_root = main_worktree_root(&linked_ctx);
+        assert_eq!(main_root.file_name().unwrap(), "repo");
+        let default = PathBuf::from(default_worktree_path(&main_root, "feature-b"));
+        assert_eq!(default.file_name().unwrap(), "repo-feature-b");
+        assert_eq!(
+            default.parent().unwrap(),
+            std::fs::canonicalize(repo_tmp.path()).unwrap()
+        );
+    }
+
+    #[test]
+    fn new_worktree_dialog_expands_home_path() {
+        if !git_available() {
+            return;
+        }
+        let Some(home) = dirs::home_dir() else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let (_repo_tmp, ctx) = test_repo();
+        let counter = tmp.path().join("calls");
+        let script = format!(
+            r#"#!/bin/sh
+case " $* " in
+  *" explorer_git_input "*)
+    n=$(cat {counter:?} 2>/dev/null || echo 0)
+    n=$((n + 1))
+    echo "$n" > {counter:?}
+    if [ "$n" -eq 1 ]; then
+      printf '{{"text":"feature/home"}}\n'
+    else
+      printf '{{"text":"~/wt-home"}}\n'
+    fi ;;
+  *" explorer_git_confirm "*)
+    printf '{{"confirmed":true}}\n' ;;
+  *) exit 1 ;;
+esac
+"#,
+            counter = counter.to_str().unwrap()
+        );
+        let rex = fake_rex(tmp.path(), &script);
+        let outcome = run_dialog_job_with_bin(
+            rex.to_str().unwrap(),
+            "session:s",
+            DialogJob::NewWorktree { repo: ctx },
+        );
+        match outcome {
+            DialogOutcome::AddWorktree { path, .. } => {
+                assert_eq!(path, home.join("wt-home"));
+            }
+            other => panic!("expected AddWorktree, got {other:?}"),
+        }
     }
 
     #[test]

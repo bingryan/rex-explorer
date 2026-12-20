@@ -844,28 +844,7 @@ pub(crate) fn open_worktree_tab(
     let session = session_id
         .filter(|id| !id.trim().is_empty())
         .ok_or_else(|| anyhow::anyhow!("opening a worktree tab needs a Rex session id"))?;
-    let program = resolve_rex_bin();
-    let path_text = path.display().to_string();
-    let out = std::process::Command::new(&program)
-        .args([
-            "window", "new", name, "-s", session, "--cwd", &path_text, "--json",
-        ])
-        .output()
-        .map_err(|e| anyhow::anyhow!("failed to run `{program}`: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        let detail = if !stderr.is_empty() { stderr } else { stdout };
-        anyhow::bail!(
-            "`rex window new` failed: {}",
-            if detail.is_empty() {
-                format!("exit status {}", out.status)
-            } else {
-                detail
-            }
-        );
-    }
-    Ok(())
+    crate::git_workspace::ops::open_worktree_tab(path, name, session).map_err(anyhow::Error::msg)
 }
 
 /// Open the workspace Worktrees view with `path` selected and its Remove
