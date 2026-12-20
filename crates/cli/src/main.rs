@@ -3,7 +3,7 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
 use rex_explorer_cli::{
-    Format, PluginCommands, RepoCommands, collect, commands, plugin_cmd, rex_bridge,
+    Format, PluginCommands, RepoCommands, collect, commands, git_cmd, plugin_cmd, rex_bridge,
 };
 use rex_explorer_core::config::GlobalConfig;
 use rex_explorer_core::registry::Registry;
@@ -101,6 +101,11 @@ enum Commands {
     Plugin {
         #[command(subcommand)]
         cmd: PluginCommands,
+    },
+    /// Read-only Git queries (JSON contract)
+    Git {
+        #[command(subcommand)]
+        cmd: git_cmd::GitCommands,
     },
     /// Removed in V3.2: rex-explorer is headless (error exit if invoked)
     Tui,
@@ -393,6 +398,9 @@ fn main() -> Result<()> {
         Some(Commands::View { path, root, diff }) => {
             return rex_explorer_cli::viewer::run(&path, root.as_deref(), diff);
         }
+        Some(Commands::Git { cmd }) => {
+            return git_cmd::run(cmd, format);
+        }
         Some(Commands::Config { cmd }) => {
             print_config(cmd)?;
             return Ok(());
@@ -551,7 +559,8 @@ fn main() -> Result<()> {
         | Commands::Setup { .. }
         | Commands::Uninstall
         | Commands::Upgrade { .. }
-        | Commands::View { .. } => {
+        | Commands::View { .. }
+        | Commands::Git { .. } => {
             unreachable!(
                 "config, version, doctor, setup, uninstall and upgrade are handled before app load"
             )

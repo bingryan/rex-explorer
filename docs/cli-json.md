@@ -633,6 +633,164 @@ and Codex subagents are skipped; transcript copies are never created.
 `rex-explorer skill` prints the embedded agent guide (`skill/SKILL.md`) as
 Markdown text and exits 0.
 
+## git status
+
+`rex-explorer git status --repo <path> [--format json]` — repository context
+and working-tree status. `--repo` accepts any path inside the work tree.
+
+| Field        | Type              | Notes |
+|--------------|-------------------|-------|
+| `root`       | string            | work tree root |
+| `git_dir`    | string            | absolute git dir (worktree-specific for linked worktrees) |
+| `head`       | object            | `{kind, branch, oid}`; `kind` is `branch`, `detached`, or `unborn`; `branch` and `oid` are `null` when absent |
+| `upstream`   | object \| null    | `{name, ahead, behind}` or `null` when no upstream |
+| `staged`     | array             | `FileChange` records (index vs HEAD) |
+| `unstaged`   | array             | `FileChange` records (work tree vs index) |
+| `untracked`  | array of strings  | repository-relative paths |
+| `conflicted` | array of strings  | repository-relative paths |
+
+`FileChange` record:
+
+| Field       | Type           | Notes |
+|-------------|----------------|-------|
+| `path`      | string         | repository-relative path (new path for renames) |
+| `old_path`  | string \| null | previous path for renames/copies |
+| `kind`      | string         | `added`, `modified`, `deleted`, `renamed`, `copied`, or `type_changed` |
+| `additions` | number \| null | `null` for binary files or when no line stats apply |
+| `deletions` | number \| null | `null` for binary files or when no line stats apply |
+| `binary`    | boolean        | |
+
+```json
+{
+  "root": "/abs/repo",
+  "git_dir": "/abs/repo/.git",
+  "head": { "kind": "branch", "branch": "main", "oid": null },
+  "upstream": { "name": "origin/main", "ahead": 1, "behind": 0 },
+  "staged": [],
+  "unstaged": [
+    {
+      "path": "src/lib.rs",
+      "old_path": null,
+      "kind": "modified",
+      "additions": 2,
+      "deletions": 1,
+      "binary": false
+    }
+  ],
+  "untracked": ["notes.txt"],
+  "conflicted": []
+}
+```
+
+## git log
+
+`rex-explorer git log --repo <path> [--limit N] [--skip N] [--all] [--format json]`
+— one page of commits in `--date-order` (defaults: limit `200`, skip `0`;
+without `--all` only commits reachable from HEAD are included).
+
+| Field      | Type           | Notes |
+|------------|----------------|-------|
+| `commits`  | array          | `GitCommit` records |
+| `refs`     | array          | `GitRef` records (HEAD, local/remote branches, tags) |
+| `head`     | string \| null | 40-hex HEAD commit, `null` on an unborn branch |
+| `has_more` | boolean        | more commits exist after this page |
+
+`GitCommit` record:
+
+| Field          | Type           | Notes |
+|----------------|----------------|-------|
+| `id`           | string         | 40-hex commit id |
+| `parents`      | array of strings | 40-hex ids, ordered |
+| `author_name`  | string         | |
+| `author_email` | string \| null | |
+| `author_time`  | string         | RFC 3339 UTC |
+| `subject`      | string         | |
+| `body`         | string \| null | `null` in log pages; populated by `git show` |
+
+`GitRef` record: `{ "name": string, "kind": "head"|"local_branch"|"remote_branch"|"tag", "target": "<40 hex>" }`.
+
+```json
+{
+  "commits": [
+    {
+      "id": "017dfeb70ff052f36579c4ae32a68d0b94cdf351",
+      "parents": ["ef0eb35f3c4b032a91fec7b595fc4987a8945bff"],
+      "author_name": "Test Author",
+      "author_email": "test@example.com",
+      "author_time": "2024-01-01T00:16:00Z",
+      "subject": "commit L",
+      "body": null
+    }
+  ],
+  "refs": [
+    { "name": "HEAD", "kind": "head", "target": "017dfeb70ff052f36579c4ae32a68d0b94cdf351" },
+    { "name": "main", "kind": "local_branch", "target": "017dfeb70ff052f36579c4ae32a68d0b94cdf351" }
+  ],
+  "head": "017dfeb70ff052f36579c4ae32a68d0b94cdf351",
+  "has_more": false
+}
+```
+
+## git show
+
+`rex-explorer git show --repo <path> --sha <oid> [--format json]` — one
+commit with its full body and changed files (merge commits are diffed
+against their first parent).
+
+| Field    | Type  | Notes |
+|----------|-------|-------|
+| `commit` | object | `GitCommit` record (with `body` populated) |
+| `files`  | array | `FileChange` records |
+
+```json
+{
+  "commit": {
+    "id": "aeb587cc71652006c543d204487facd3f5f0d690",
+    "parents": ["3c6d7a874f4ab5eeded283243fda4547ca4af11f"],
+    "author_name": "Test Author",
+    "author_email": "test@example.com",
+    "author_time": "2024-01-01T00:14:00Z",
+    "subject": "commit K",
+    "body": null
+  },
+  "files": [
+    {
+      "path": "k.txt",
+      "old_path": null,
+      "kind": "added",
+      "additions": 1,
+      "deletions": 0,
+      "binary": false
+    }
+  ]
+}
+```
+
+## git refs
+
+`rex-explorer git refs --repo <path> [--format json]` — refs and stashes.
+
+| Field     | Type  | Notes |
+|-----------|-------|-------|
+| `refs`    | array | `GitRef` records (annotated tags peeled to the commit) |
+| `stashes` | array | `{name, author_time, subject}`; `name` is the reflog selector (`stash@{0}`), `author_time` RFC 3339 UTC |
+
+```json
+{
+  "refs": [
+    { "name": "v0.3.0", "kind": "tag", "target": "ef0eb35f3c4b032a91fec7b595fc4987a8945bff" }
+  ],
+  "stashes": [
+    { "name": "stash@{0}", "author_time": "2024-01-01T00:20:00Z", "subject": "On main: wip" }
+  ]
+}
+```
+
+On failure the four commands exit non-zero with empty stdout and stderr
+`Error: git <subcommand> failed: <GitError kind>: <message>` (kinds:
+`GitNotFound`, `NotARepository`, `Timeout`, `LockHeld`, `Conflict`, `Failed`,
+`Parse`, `Io`).
+
 ## Non-JSON commands
 
 These stay text-only by design:

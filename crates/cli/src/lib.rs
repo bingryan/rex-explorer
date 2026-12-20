@@ -3,6 +3,7 @@ pub mod commands;
 pub mod diff;
 pub mod doctor;
 pub mod events;
+pub mod git_cmd;
 pub mod history;
 pub mod history_sources;
 pub mod icons;
