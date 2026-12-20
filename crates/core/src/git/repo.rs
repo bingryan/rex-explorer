@@ -121,6 +121,18 @@ pub struct Upstream {
     pub behind: u32,
 }
 
+impl RepositoryContext {
+    /// Re-read HEAD and upstream in place (after a write or an external
+    /// stamp change). On error the previous values are kept.
+    pub fn refresh(&mut self) -> Result<(), GitError> {
+        let head = read_head(&self.root)?;
+        let upstream = read_upstream(&self.root)?;
+        self.head = head;
+        self.upstream = upstream;
+        Ok(())
+    }
+}
+
 /// Discover the repository containing `path`.
 pub fn discover(path: &Path) -> Result<RepositoryContext, GitError> {
     let out = GitCommand::read(

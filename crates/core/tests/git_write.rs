@@ -61,6 +61,45 @@ fn unstage_uses_restore_on_a_born_head() {
 }
 
 #[test]
+fn unstage_after_pane_commit_probes_head_at_write_time() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    git_ok(&root, &["config", "user.name", "Test Author"]);
+    git_ok(&root, &["config", "user.email", "test@example.com"]);
+    git_ok(&root, &["config", "commit.gpgsign", "false"]);
+    // Context captured while the repository still has an unborn HEAD.
+    let ctx = discover(&root).unwrap();
+    std::fs::write(root.join("a"), "one\n").unwrap();
+    stage(&ctx, &[path("a")]).unwrap();
+    commit(&ctx, "first").unwrap();
+
+    std::fs::write(root.join("a"), "two\n").unwrap();
+    stage(&ctx, &[path("a")]).unwrap();
+    unstage(&ctx, &[path("a")]).unwrap();
+    let st = status(&ctx).unwrap();
+    assert!(
+        st.staged.is_empty(),
+        "unstage must not stage a deletion: {st:?}"
+    );
+    assert_eq!(st.unstaged.len(), 1, "edit stays as unstaged: {st:?}");
+    assert!(
+        st.untracked.is_empty(),
+        "file must not become untracked: {st:?}"
+    );
+    assert_eq!(std::fs::read_to_string(root.join("a")).unwrap(), "two\n");
+
+    // A subsequent commit must not delete the file.
+    stage(&ctx, &[path("a")]).unwrap();
+    commit(&ctx, "second").unwrap();
+    assert_eq!(std::fs::read_to_string(root.join("a")).unwrap(), "two\n");
+}
+
+#[test]
 fn discard_restores_a_tracked_file_and_refuses_untracked() {
     let _lock = env_lock();
     if !git_available() {

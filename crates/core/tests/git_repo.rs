@@ -157,6 +157,41 @@ fn discover_reports_upstream_ahead_behind() {
 }
 
 #[test]
+fn refresh_updates_head_and_upstream_in_place() {
+    if !require_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let origin = tmp.path().join("origin");
+    init_empty_repo(&origin);
+    commit_file(&origin, "a.txt", "a\n", "init", 1_704_067_200);
+    let clone = tmp.path().join("clone");
+    git_ok(
+        tmp.path(),
+        &[
+            "clone",
+            "-q",
+            origin.to_str().unwrap(),
+            clone.to_str().unwrap(),
+        ],
+    );
+    let mut ctx = discover(&clone).unwrap();
+    commit_file(&clone, "b.txt", "b\n", "local", 1_704_067_260);
+    ctx.refresh().unwrap();
+    let upstream = ctx.upstream.expect("upstream configured");
+    assert_eq!((upstream.ahead, upstream.behind), (1, 0));
+
+    let unborn_tmp = tempfile::tempdir().unwrap();
+    let unborn = unborn_tmp.path().join("unborn");
+    init_empty_repo(&unborn);
+    let mut ctx = discover(&unborn).unwrap();
+    assert_eq!(ctx.head, Head::Unborn("main".to_string()));
+    commit_file(&unborn, "a.txt", "a\n", "first", 1_704_067_320);
+    ctx.refresh().unwrap();
+    assert_eq!(ctx.head, Head::Branch("main".to_string()));
+}
+
+#[test]
 fn stamp_changes_on_worktree_and_ref_mutations_and_not_on_status() {
     if !require_git() {
         return;

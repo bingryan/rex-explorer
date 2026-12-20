@@ -349,6 +349,7 @@ impl GitWorkspaceState {
 
     pub fn bump_generation(&mut self) -> u64 {
         self.generation = self.generation.wrapping_add(1);
+        let _ = self.repo.refresh();
         self.generation
     }
 

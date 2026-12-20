@@ -11,8 +11,8 @@ use std::ffi::OsString;
 use std::path::Component;
 
 use super::error::GitError;
-use super::exec::GitCommand;
-use super::repo::{Head, RepoPath, RepositoryContext};
+use super::exec::{GitCommand, TIMEOUT_PROBE};
+use super::repo::{RepoPath, RepositoryContext};
 use super::status;
 
 fn failed(message: impl Into<String>) -> GitError {
@@ -80,13 +80,29 @@ pub fn stage(ctx: &RepositoryContext, paths: &[RepoPath]) -> Result<(), GitError
     run_write(ctx, path_command(&["add"], &validated), None)
 }
 
+/// Probe HEAD at write time: a context captured at discovery can be stale
+/// after the pane commits, and picking `rm --cached` on a born HEAD would
+/// stage a deletion.
+fn head_is_unborn(root: &std::path::Path) -> Result<bool, GitError> {
+    match GitCommand::read(root, ["rev-parse", "--verify", "--quiet", "HEAD"])
+        .timeout(TIMEOUT_PROBE)
+        .run()
+    {
+        Ok(out) if !out.truncated => Ok(String::from_utf8_lossy(&out.stdout).trim().is_empty()),
+        Ok(_) => Ok(false),
+        Err(GitError::Failed { .. }) => Ok(true),
+        Err(err) => Err(err),
+    }
+}
+
 /// Unstage the given paths. On an unborn HEAD `git restore --staged` has no
 /// HEAD to restore from, so the index entries are removed with `rm --cached`.
 pub fn unstage(ctx: &RepositoryContext, paths: &[RepoPath]) -> Result<(), GitError> {
     let validated = validated_paths(ctx, paths)?;
-    let args = match &ctx.head {
-        Head::Unborn(_) => path_command(&["rm", "--cached"], &validated),
-        _ => path_command(&["restore", "--staged"], &validated),
+    let args = if head_is_unborn(&ctx.root)? {
+        path_command(&["rm", "--cached"], &validated)
+    } else {
+        path_command(&["restore", "--staged"], &validated)
     };
     run_write(ctx, args, None)
 }
