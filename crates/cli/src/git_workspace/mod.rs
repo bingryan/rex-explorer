@@ -254,6 +254,28 @@ fn apply_navigate(
     pending_remove
 }
 
+/// Apply a navigation request and update the pending worktree-remove action.
+/// Only a Worktrees navigate with the Remove action sets it; any other
+/// navigation clears it so navigating away and back never confirms.
+fn apply_navigate_with_pending_remove(
+    state: &mut GitWorkspaceState,
+    nav: socket::NavigateRequest,
+    last_stamp: &mut Option<RepoStamp>,
+    pending_worktree_remove: &mut Option<PathBuf>,
+) {
+    *pending_worktree_remove = apply_navigate(state, nav, last_stamp);
+}
+
+/// Clear a pending worktree remove once the pane leaves the Worktrees view.
+fn clear_pending_worktree_remove_outside_worktrees(
+    state: &GitWorkspaceState,
+    pending_worktree_remove: &mut Option<PathBuf>,
+) {
+    if !matches!(state.view, ViewState::Worktrees { .. }) {
+        *pending_worktree_remove = None;
+    }
+}
+
 /// Removes the pane's socket and state file on every exit path, including
 /// paint errors after SIGHUP/EIO.
 struct RuntimeFilesGuard {
@@ -1405,6 +1427,7 @@ pub fn run(
                             state.worktrees.loading = false;
                             state.worktrees.error = Some(error);
                             state.worktrees.generation = Some(generation);
+                            pending_worktree_remove = None;
                             query_redraw = true;
                         }
                     }
@@ -1472,6 +1495,7 @@ pub fn run(
                 }
             }
         }
+        clear_pending_worktree_remove_outside_worktrees(&state, &mut pending_worktree_remove);
         if let Some(path) = pending_worktree_remove.clone()
             && !state.op.dialog_open
             && !state.op.running
@@ -1708,9 +1732,12 @@ pub fn run(
                     paint(&mut out, &state, sync).map_err(|error| error.to_string())
                 }
                 socket::ControlRequest::Navigate(nav) => {
-                    if let Some(path) = apply_navigate(&mut state, nav, &mut last_stamp) {
-                        pending_worktree_remove = Some(path);
-                    }
+                    apply_navigate_with_pending_remove(
+                        &mut state,
+                        nav,
+                        &mut last_stamp,
+                        &mut pending_worktree_remove,
+                    );
                     sync_state(own_block.as_deref(), &state);
                     paint(&mut out, &state, sync).map_err(|error| error.to_string())
                 }
@@ -2826,6 +2853,60 @@ mod tests {
                 scroll: 0,
             }
         );
+    }
+
+    #[test]
+    fn navigating_away_and_back_clears_pending_worktree_remove() {
+        let mut state = test_state();
+        let target = PathBuf::from("/tmp/myrepo-feat");
+        let mut stamp = None;
+        let mut pending = None;
+        let remove_nav = socket::NavigateRequest {
+            repo: state.repo.clone(),
+            target: socket::NavigateTarget::Worktrees {
+                path: Some(target.clone()),
+                action: Some(socket::WorktreeTargetAction::Remove),
+            },
+        };
+        apply_navigate_with_pending_remove(
+            &mut state,
+            remove_nav.clone(),
+            &mut stamp,
+            &mut pending,
+        );
+        assert_eq!(pending, Some(target.clone()));
+
+        let away = socket::NavigateRequest {
+            repo: state.repo.clone(),
+            target: socket::NavigateTarget::Changes {
+                file: None,
+                side: Side::Unstaged,
+            },
+        };
+        apply_navigate_with_pending_remove(&mut state, away, &mut stamp, &mut pending);
+        let back = socket::NavigateRequest {
+            repo: state.repo.clone(),
+            target: socket::NavigateTarget::Worktrees {
+                path: None,
+                action: None,
+            },
+        };
+        apply_navigate_with_pending_remove(&mut state, back, &mut stamp, &mut pending);
+        assert_eq!(
+            pending, None,
+            "navigating away and back must not leave a stray remove confirmation"
+        );
+
+        // Leaving the Worktrees view through a UI action clears it too.
+        apply_navigate_with_pending_remove(&mut state, remove_nav, &mut stamp, &mut pending);
+        assert_eq!(pending, Some(target));
+        state.navigate(ViewState::Changes {
+            filter: ChangesFilter::All,
+            selected: None,
+            scroll: 0,
+        });
+        clear_pending_worktree_remove_outside_worktrees(&state, &mut pending);
+        assert_eq!(pending, None, "leaving the Worktrees view clears it");
     }
 
     #[test]
