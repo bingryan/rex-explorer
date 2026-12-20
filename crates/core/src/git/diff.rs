@@ -61,7 +61,7 @@ pub fn load_side_with_timeout(
         DiffSide::Empty => Ok(LoadedBlob::empty()),
         DiffSide::WorkTree => load_worktree(root, path),
         DiffSide::Index => {
-            let mut spec = OsString::from(":");
+            let mut spec = OsString::from(":0:");
             spec.push(path.as_path().as_os_str());
             load_git_blob(root, spec, timeout)
         }
@@ -95,12 +95,21 @@ fn load_git_blob(root: &Path, spec: OsString, timeout: Duration) -> Result<Loade
 }
 
 fn load_worktree(root: &Path, path: &RepoPath) -> Result<LoadedBlob, GitError> {
+    reject_symlink_parents(root, path)?;
     let full = root.join(path.as_path());
-    let meta = match std::fs::metadata(&full) {
+    let meta = match std::fs::symlink_metadata(&full) {
         Ok(meta) => meta,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(LoadedBlob::empty()),
         Err(err) => return Err(GitError::Io(err)),
     };
+    if meta.file_type().is_symlink() {
+        // Git stores the link target text, never the target's contents.
+        let target = std::fs::read_link(&full)?;
+        let mut bytes = path_bytes(&target);
+        let truncated = bytes.len() > MAX_DIFF_BYTES;
+        bytes.truncate(MAX_DIFF_BYTES);
+        return Ok(LoadedBlob { bytes, truncated });
+    }
     if !meta.is_file() {
         return Ok(LoadedBlob::empty());
     }
@@ -109,4 +118,41 @@ fn load_worktree(root: &Path, path: &RepoPath) -> Result<LoadedBlob, GitError> {
     let mut bytes = Vec::with_capacity(meta.len().min(MAX_DIFF_BYTES as u64) as usize);
     file.take(MAX_DIFF_BYTES as u64).read_to_end(&mut bytes)?;
     Ok(LoadedBlob { bytes, truncated })
+}
+
+fn path_bytes(path: &Path) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().to_vec()
+    }
+    #[cfg(not(unix))]
+    {
+        path.to_string_lossy().into_owned().into_bytes()
+    }
+}
+
+/// Reject a path whose parent directories under `root` contain a symlink, so
+/// a working-tree read can never escape the repository.
+fn reject_symlink_parents(root: &Path, path: &RepoPath) -> Result<(), GitError> {
+    let mut current = root.to_path_buf();
+    let components: Vec<_> = path.as_path().components().collect();
+    for component in components.iter().take(components.len().saturating_sub(1)) {
+        current.push(component.as_os_str());
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(GitError::Parse {
+                    what: "repo path",
+                    detail: format!(
+                        "path traverses a symlinked directory: {}",
+                        path.display_lossy()
+                    ),
+                });
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(GitError::Io(err)),
+        }
+    }
+    Ok(())
 }
