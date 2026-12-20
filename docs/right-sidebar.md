@@ -657,9 +657,16 @@ filled/reversed hover box).
   when an upstream exists, and a dirty marker (`●`). The repository follows
   the Files rule: the focused terminal's cwd resolved to its work tree root,
   else the selected project's root; a non-repo cwd shows a dim
-  `not a git repository`. Probes run on the panel's existing refresh tick
-  gated by the process-free `RepoStamp`, so an unchanged repository costs no
-  `git` process. Clicking the header opens or reuses the floating Git
+  `not a git repository`. The repository resolution (`rex window ls` /
+  focused-block cwd) and the Git probes run on a background worker, never on
+  the render loop; the focused-block cwd is cached and re-resolved on the
+  existing Rex events, focus return, and project/view changes rather than
+  every tick. The header is gated by the process-free `RepoStamp` (index,
+  HEAD, refs), so history/refs changes cost no `git` process when unchanged;
+  because work-tree edits do not move that stamp, the dirty marker also runs
+  a bounded `status` on a 5 s timer and immediately when focus returns to the
+  panel — expect the `●` dirty marker to lag a work-tree edit by up to 5 s.
+  Clicking the header opens or reuses the floating Git
   workspace layer for the Changes view (`git-workspace-open`, run on the
   panel's `ActionWorker`). CHANGES, COMMITS, BRANCHES, TAGS and STASHES
   sections arrive in later phases.

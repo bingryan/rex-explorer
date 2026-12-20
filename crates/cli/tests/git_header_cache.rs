@@ -126,3 +126,41 @@ fn git_header_cache_runs_no_git_process_when_stamp_is_unchanged() {
     }
     assert!(log.exists(), "changed stamp must probe git again");
 }
+
+#[test]
+fn work_tree_edit_refreshes_dirty_only_when_status_runs() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git_ok(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+    git_ok(&repo, &["add", "a.txt"]);
+    git_ok(&repo, &["commit", "-q", "-m", "init"]);
+
+    let mut cache = GitHeaderCache::new();
+    let clean = cache.refresh(Some(repo.clone()));
+    match &clean {
+        GitHeader::Repository(info) => assert!(!info.dirty, "clean tree"),
+        other => panic!("expected repository, got {other:?}"),
+    }
+
+    // Editing a tracked file moves no index/HEAD/refs stamp.
+    std::fs::write(repo.join("a.txt"), "changed\n").unwrap();
+    let gated = cache.refresh(Some(repo.clone()));
+    match &gated {
+        GitHeader::Repository(info) => {
+            assert!(!info.dirty, "stamp gate delays the dirty marker")
+        }
+        other => panic!("expected repository, got {other:?}"),
+    }
+
+    let forced = cache.refresh_status_now(Some(repo.clone()));
+    match forced {
+        GitHeader::Repository(info) => assert!(info.dirty, "work-tree edit marks dirty"),
+        other => panic!("expected repository, got {other:?}"),
+    }
+}

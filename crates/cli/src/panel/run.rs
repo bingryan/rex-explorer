@@ -478,7 +478,7 @@ pub(crate) fn run_panel_with_client(
                             mouse_at = Some(click);
                         }
                         crate::mouse::PanelInput::Focus(true) => {
-                            git_worker.trigger();
+                            git_worker.status_now();
                         }
                         crate::mouse::PanelInput::Focus(false)
                         | crate::mouse::PanelInput::Release => {}

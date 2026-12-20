@@ -8,9 +8,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use rex_explorer_core::git::repo::{Head, RepoStamp, discover};
+use rex_explorer_core::git::repo::{Head, RepoStamp, RepositoryContext, discover};
 use rex_explorer_core::git::status::status;
 
 use crate::mouse::PanelInput;
@@ -46,41 +46,58 @@ pub fn head_display(head: &Head) -> String {
     }
 }
 
-/// Build the header for `path` (any path inside a work tree, or a non-repo
-/// directory). Runs `git`; call through [`GitHeaderCache`] on refresh ticks.
-pub fn header_for(path: &Path) -> GitHeader {
-    let Ok(ctx) = discover(path) else {
-        return GitHeader::NotRepository;
-    };
-    let dirty = status(&ctx)
+/// How often the dirty marker re-runs a bounded `status` even when the
+/// index/HEAD/refs stamp has not changed (work-tree edits are invisible to
+/// the stamp).
+pub const HEADER_STATUS_INTERVAL: Duration = Duration::from_secs(5);
+
+fn status_dirty(ctx: &RepositoryContext) -> bool {
+    status(ctx)
         .map(|st| {
             !(st.staged.is_empty()
                 && st.unstaged.is_empty()
                 && st.untracked.is_empty()
                 && st.conflicted.is_empty())
         })
-        .unwrap_or(false);
+        .unwrap_or(false)
+}
+
+fn header_info(ctx: &RepositoryContext, dirty: bool) -> GitHeaderInfo {
     let name = ctx
         .root
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| ctx.root.display().to_string());
     let upstream = ctx.upstream.as_ref().map(|u| (u.ahead, u.behind));
-    GitHeader::Repository(GitHeaderInfo {
+    GitHeaderInfo {
         root: ctx.root.clone(),
         name,
         head: head_display(&ctx.head),
         upstream,
         dirty,
-    })
+    }
 }
 
-/// Process-free stamp gate around [`header_for`].
+/// Build the header for `path` (any path inside a work tree, or a non-repo
+/// directory). Runs `git`; call through [`GitHeaderCache`] on refresh ticks.
+pub fn header_for(path: &Path) -> GitHeader {
+    let Ok(ctx) = discover(path) else {
+        return GitHeader::NotRepository;
+    };
+    let dirty = status_dirty(&ctx);
+    GitHeader::Repository(header_info(&ctx, dirty))
+}
+
+/// Process-free stamp gate around [`header_for`], plus a slower bounded
+/// `status` refresh for the dirty marker so work-tree edits show up even
+/// when the index/HEAD/refs stamp is unchanged.
 #[derive(Debug, Default)]
 pub struct GitHeaderCache {
     root: Option<PathBuf>,
     stamp: Option<RepoStamp>,
+    ctx: Option<RepositoryContext>,
     header: GitHeader,
+    last_status: Option<Instant>,
 }
 
 impl GitHeaderCache {
@@ -89,24 +106,57 @@ impl GitHeaderCache {
     }
 
     /// Refresh for the current candidate root. When the root and its
-    /// [`RepoStamp`] are unchanged, the previous header is returned without
-    /// spawning `git`.
+    /// [`RepoStamp`] are unchanged and the 5 s status interval has not
+    /// elapsed, the previous header is returned without spawning `git`.
     pub fn refresh(&mut self, root: Option<PathBuf>) -> GitHeader {
+        self.refresh_at(root, Instant::now(), false)
+    }
+
+    /// Refresh and force the bounded dirty `status` probe now (used when
+    /// focus returns to the panel).
+    pub fn refresh_status_now(&mut self, root: Option<PathBuf>) -> GitHeader {
+        self.refresh_at(root, Instant::now(), true)
+    }
+
+    fn refresh_at(&mut self, root: Option<PathBuf>, now: Instant, force_status: bool) -> GitHeader {
         let Some(root) = root else {
             self.root = None;
             self.stamp = None;
+            self.ctx = None;
+            self.last_status = None;
             self.header = GitHeader::NotRepository;
             return self.header.clone();
         };
         let stamp = RepoStamp::compute(&root);
-        if self.root.as_ref() == Some(&root) && self.stamp.as_ref() == Some(&stamp) {
+        let root_changed = self.root.as_ref() != Some(&root);
+        let stamp_changed = self.stamp.as_ref() != Some(&stamp);
+        let status_due = force_status
+            || self
+                .last_status
+                .is_none_or(|at| now.saturating_duration_since(at) >= HEADER_STATUS_INTERVAL);
+        if !root_changed && !stamp_changed && !status_due {
             return self.header.clone();
         }
-        let header = header_for(&root);
+        if !root_changed && !stamp_changed && self.ctx.is_some() {
+            if let GitHeader::Repository(info) = &mut self.header {
+                info.dirty = self.ctx.as_ref().is_some_and(status_dirty);
+            }
+            self.last_status = Some(now);
+            return self.header.clone();
+        }
+        let (header, ctx) = match discover(&root) {
+            Ok(ctx) => {
+                let dirty = status_dirty(&ctx);
+                (GitHeader::Repository(header_info(&ctx, dirty)), Some(ctx))
+            }
+            Err(_) => (GitHeader::NotRepository, None),
+        };
         self.root = Some(root);
         self.stamp = Some(stamp);
-        self.header = header.clone();
-        header
+        self.ctx = ctx;
+        self.last_status = Some(now);
+        self.header = header;
+        self.header.clone()
     }
 }
 
@@ -131,8 +181,13 @@ pub struct PanelGitShared {
 /// when triggered (Rex events, focus, project/view changes) and runs the
 /// stamp-gated Git header probe off the render loop. Fresh results wake the
 /// panel through the input channel.
+enum GitTrigger {
+    RefreshRoot,
+    StatusNow,
+}
+
 pub struct PanelGitWorker {
-    trigger: mpsc::Sender<()>,
+    trigger: mpsc::Sender<GitTrigger>,
     shared: Arc<Mutex<PanelGitShared>>,
 }
 
@@ -143,7 +198,7 @@ impl PanelGitWorker {
         wake: mpsc::Sender<PanelInput>,
         stop: Arc<AtomicBool>,
     ) -> Self {
-        let (trigger, trigger_rx) = mpsc::channel::<()>();
+        let (trigger, trigger_rx) = mpsc::channel::<GitTrigger>();
         let thread_shared = Arc::clone(&shared);
         std::thread::spawn(move || {
             let mut cache = GitHeaderCache::new();
@@ -152,30 +207,31 @@ impl PanelGitWorker {
                 if stop.load(Ordering::Relaxed) {
                     return;
                 }
-                let triggered = if first {
-                    true
-                } else {
+                let mut refresh_root = first;
+                let mut force_status = false;
+                if !first {
                     match trigger_rx.recv_timeout(Duration::from_millis(250)) {
-                        Ok(()) => {
-                            while trigger_rx.try_recv().is_ok() {}
-                            true
+                        Ok(trigger) => {
+                            let mut handle = |trigger: GitTrigger| match trigger {
+                                GitTrigger::RefreshRoot => refresh_root = true,
+                                GitTrigger::StatusNow => force_status = true,
+                            };
+                            handle(trigger);
+                            while let Ok(trigger) = trigger_rx.try_recv() {
+                                handle(trigger);
+                            }
                         }
-                        Err(mpsc::RecvTimeoutError::Timeout) => false,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
                         Err(mpsc::RecvTimeoutError::Disconnected) => return,
                     }
-                };
-                let (project_ref, fallback_root, cached_live) = {
+                }
+                let (fallback_root, cached_live) = {
                     let Ok(guard) = thread_shared.lock() else {
                         return;
                     };
-                    (
-                        guard.project_ref.clone(),
-                        guard.fallback_root.clone(),
-                        guard.live_root.clone(),
-                    )
+                    (guard.fallback_root.clone(), guard.live_root.clone())
                 };
-                let _ = project_ref;
-                let live_root = if first || triggered {
+                let live_root = if refresh_root {
                     Some(crate::panel::viewer_bridge::live_terminal_dir(
                         session_id.as_deref(),
                     ))
@@ -187,7 +243,11 @@ impl PanelGitWorker {
                     .flatten()
                     .or(fallback_root)
                     .or_else(|| std::env::current_dir().ok());
-                let header = cache.refresh(root.clone());
+                let header = if force_status {
+                    cache.refresh_status_now(root.clone())
+                } else {
+                    cache.refresh(root.clone())
+                };
                 let changed = {
                     let Ok(mut guard) = thread_shared.lock() else {
                         return;
@@ -209,7 +269,12 @@ impl PanelGitWorker {
 
     /// Ask the worker to re-resolve the focused terminal's cwd now.
     pub fn trigger(&self) {
-        let _ = self.trigger.send(());
+        let _ = self.trigger.send(GitTrigger::RefreshRoot);
+    }
+
+    /// Force the bounded dirty `status` probe now (focus returned).
+    pub fn status_now(&self) {
+        let _ = self.trigger.send(GitTrigger::StatusNow);
     }
 
     pub fn shared(&self) -> Arc<Mutex<PanelGitShared>> {
