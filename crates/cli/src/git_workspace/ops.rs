@@ -6,11 +6,14 @@
 //! [`LOCK_HELD_MESSAGE`] instead of racing another window.
 
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use rex_explorer_core::git::repo::{RepoPath, RepositoryContext};
+use rex_explorer_core::git::status::status;
 use rex_explorer_core::git::write;
+use serde_json::{Value, json};
 
 use super::socket;
 use super::state::GitWorkspaceState;
@@ -239,6 +242,267 @@ pub fn finish_write(state: &mut GitWorkspaceState, completion: WriteCompletion, 
     state.bump_generation();
 }
 
+/// Arguments for the `explorer_git_confirm` Lua action (design §11.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmRequest {
+    pub title: String,
+    pub detail: Option<String>,
+    pub confirm: String,
+    pub danger: bool,
+}
+
+/// Arguments for the `explorer_git_input` Lua action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputRequest {
+    pub title: String,
+    pub placeholder: Option<String>,
+    pub value: Option<String>,
+}
+
+fn plural(count: usize, singular: &str) -> String {
+    if count == 1 {
+        format!("1 {singular}")
+    } else {
+        format!("{count} {singular}s")
+    }
+}
+
+/// Discard confirmation naming the file count and stating that untracked
+/// files are not affected (design §11.2/§11.3).
+pub fn discard_confirmation(paths: &[RepoPath]) -> ConfirmRequest {
+    let count = paths.len();
+    ConfirmRequest {
+        title: format!("Discard changes in {}?", plural(count, "file")),
+        detail: Some("This cannot be undone. Untracked files are not affected.".to_string()),
+        confirm: format!("Discard {}", plural(count, "file")),
+        danger: true,
+    }
+}
+
+/// Commit message input dialog.
+pub fn commit_input_request() -> InputRequest {
+    InputRequest {
+        title: "Commit message".to_string(),
+        placeholder: Some("Describe the change".to_string()),
+        value: None,
+    }
+}
+
+/// Commit confirmation after the message is known.
+pub fn commit_confirmation(staged_count: usize, subject: &str) -> ConfirmRequest {
+    ConfirmRequest {
+        title: format!("Commit {}?", plural(staged_count, "staged file")),
+        detail: None,
+        confirm: format!("Commit \"{subject}\""),
+        danger: false,
+    }
+}
+
+fn resolve_rex_bin() -> String {
+    crate::panel::resolve_rex_bin()
+}
+
+/// Run `rex do --json --autostart=false -s <session> <action> --args <json>`
+/// and parse its JSON result. Any failure is `None` (treated as "no").
+fn rex_do_json(bin: &str, session: &str, action: &str, args: &Value) -> Option<Value> {
+    let out = Command::new(bin)
+        .args([
+            "do",
+            "--json",
+            "--autostart=false",
+            "-s",
+            session,
+            action,
+            "--args",
+        ])
+        .arg(args.to_string())
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    serde_json::from_slice::<Value>(&out.stdout).ok()
+}
+
+/// A dialog result only proceeds when no `why` reason is set.
+fn why_set(value: &Value) -> bool {
+    match value.get("why") {
+        None | Some(Value::Null) => false,
+        Some(Value::String(reason)) => !reason.is_empty(),
+        Some(_) => true,
+    }
+}
+
+/// Run a confirm dialog. Only `confirmed: true` with no `why` proceeds.
+pub fn run_confirm_with_bin(bin: &str, session: &str, request: &ConfirmRequest) -> bool {
+    let args = json!({
+        "title": request.title,
+        "detail": request.detail,
+        "confirm": request.confirm,
+        "danger": request.danger,
+    });
+    let Some(value) = rex_do_json(bin, session, "explorer_git_confirm", &args) else {
+        return false;
+    };
+    if why_set(&value) {
+        return false;
+    }
+    value.get("confirmed").and_then(Value::as_bool) == Some(true)
+}
+
+pub fn run_confirm(session: &str, request: &ConfirmRequest) -> bool {
+    run_confirm_with_bin(&resolve_rex_bin(), session, request)
+}
+
+/// Run a text input dialog. Only non-empty text with no `why` proceeds.
+pub fn run_input_with_bin(bin: &str, session: &str, request: &InputRequest) -> Option<String> {
+    let args = json!({
+        "title": request.title,
+        "placeholder": request.placeholder,
+        "value": request.value,
+    });
+    let value = rex_do_json(bin, session, "explorer_git_input", &args)?;
+    if why_set(&value) {
+        return None;
+    }
+    let text = value.get("text").and_then(Value::as_str)?;
+    if text.trim().is_empty() {
+        return None;
+    }
+    Some(text.to_string())
+}
+
+pub fn run_input(session: &str, request: &InputRequest) -> Option<String> {
+    run_input_with_bin(&resolve_rex_bin(), session, request)
+}
+
+/// A background dialog flow (design §11.3).
+#[derive(Debug, Clone)]
+pub enum DialogJob {
+    Discard {
+        repo: RepositoryContext,
+        paths: Vec<RepoPath>,
+    },
+    Commit {
+        repo: RepositoryContext,
+    },
+}
+
+/// What the pane should do after a dialog flow finishes.
+#[derive(Debug, Clone)]
+pub enum DialogOutcome {
+    Discard {
+        repo: RepositoryContext,
+        paths: Vec<RepoPath>,
+    },
+    Commit {
+        repo: RepositoryContext,
+        message: String,
+    },
+    Cancelled,
+    Failed(String),
+}
+
+/// Execute one dialog flow with an explicit rex binary (test seam).
+pub fn run_dialog_job_with_bin(bin: &str, session: &str, job: DialogJob) -> DialogOutcome {
+    match job {
+        DialogJob::Discard { repo, paths } => {
+            let request = discard_confirmation(&paths);
+            if run_confirm_with_bin(bin, session, &request) {
+                DialogOutcome::Discard { repo, paths }
+            } else {
+                DialogOutcome::Cancelled
+            }
+        }
+        DialogJob::Commit { repo } => {
+            let Some(message) = run_input_with_bin(bin, session, &commit_input_request()) else {
+                return DialogOutcome::Cancelled;
+            };
+            let staged = match status(&repo) {
+                Ok(status) => status.staged.len(),
+                Err(error) => return DialogOutcome::Failed(error.to_string()),
+            };
+            if staged == 0 {
+                return DialogOutcome::Failed("nothing staged".to_string());
+            }
+            let subject = message.lines().next().unwrap_or("").trim().to_string();
+            let request = commit_confirmation(staged, &subject);
+            if run_confirm_with_bin(bin, session, &request) {
+                DialogOutcome::Commit { repo, message }
+            } else {
+                DialogOutcome::Cancelled
+            }
+        }
+    }
+}
+
+/// Execute one dialog flow using the resolved `rex` binary.
+pub fn run_dialog_job(session: &str, job: DialogJob) -> DialogOutcome {
+    run_dialog_job_with_bin(&resolve_rex_bin(), session, job)
+}
+
+/// Submit a write job after checking that no write/dialog is active.
+pub fn submit_write(
+    state: &mut GitWorkspaceState,
+    writer: &GitWriter,
+    job: WriteJob,
+    now: Instant,
+) -> Result<(), String> {
+    begin_write(state, now)?;
+    if !writer.submit(job) {
+        let message = "the git writer is not running".to_string();
+        state.op.running = false;
+        state.op.set_notice(false, message.clone(), now);
+        return Err(message);
+    }
+    Ok(())
+}
+
+/// Start a dialog flow on a background thread, refusing while busy.
+pub fn start_dialog(
+    state: &mut GitWorkspaceState,
+    dialog_tx: &mpsc::Sender<DialogOutcome>,
+    session: &str,
+    job: DialogJob,
+    now: Instant,
+) -> Result<(), String> {
+    if let Some(reason) = refuse_if_busy(state, now) {
+        return Err(reason);
+    }
+    state.op.dialog_open = true;
+    state.op.last_result = None;
+    state.op.result_at = None;
+    let tx = dialog_tx.clone();
+    let session = session.to_string();
+    std::thread::spawn(move || {
+        let outcome = run_dialog_job(&session, job);
+        let _ = tx.send(outcome);
+    });
+    Ok(())
+}
+
+/// Apply a finished dialog flow: clear the dialog state and either start the
+/// confirmed write or show the failure notice. Cancelled changes nothing.
+pub fn finish_dialog(
+    state: &mut GitWorkspaceState,
+    outcome: DialogOutcome,
+    writer: &GitWriter,
+    now: Instant,
+) {
+    state.op.dialog_open = false;
+    match outcome {
+        DialogOutcome::Discard { repo, paths } => {
+            let _ = submit_write(state, writer, WriteJob::Discard { repo, paths }, now);
+        }
+        DialogOutcome::Commit { repo, message } => {
+            let _ = submit_write(state, writer, WriteJob::Commit { repo, message }, now);
+        }
+        DialogOutcome::Cancelled => {}
+        DialogOutcome::Failed(error) => state.op.set_notice(false, error, now),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -421,5 +685,224 @@ mod tests {
         // The notice expires after 2.5 s.
         state.op.expire_notice(now + Duration::from_millis(2500));
         assert!(state.op.last_result.is_none());
+    }
+
+    fn write_script(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn fake_rex(dir: &Path, body: &str) -> PathBuf {
+        let script = dir.join("fake-rex");
+        write_script(&script, body);
+        script
+    }
+
+    #[test]
+    fn confirm_dialog_only_proceeds_on_confirmed_true_without_why() {
+        let tmp = tempfile::tempdir().unwrap();
+        let request = ConfirmRequest {
+            title: "Discard 1 file?".into(),
+            detail: Some("d".into()),
+            confirm: "Discard 1 file".into(),
+            danger: true,
+        };
+        let cases = [
+            (
+                r#"#!/bin/sh
+printf '{"confirmed":true}\n'
+"#,
+                true,
+            ),
+            (
+                r#"#!/bin/sh
+printf '{"confirmed":false,"why":"cancelled"}\n'
+"#,
+                false,
+            ),
+            (
+                r#"#!/bin/sh
+printf '{"confirmed":true,"why":"esc"}\n'
+"#,
+                false,
+            ),
+            (
+                r#"#!/bin/sh
+printf 'not json\n'
+"#,
+                false,
+            ),
+            (
+                r#"#!/bin/sh
+printf '{"confirmed":true}\n'
+exit 1
+"#,
+                false,
+            ),
+        ];
+        for (index, (body, expected)) in cases.iter().enumerate() {
+            let bin = fake_rex(tmp.path(), body);
+            assert_eq!(
+                run_confirm_with_bin(bin.to_str().unwrap(), "session:s", &request),
+                *expected,
+                "case {index}"
+            );
+        }
+    }
+
+    #[test]
+    fn input_dialog_only_proceeds_on_non_empty_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        let request = commit_input_request();
+        let cases = [
+            (
+                r#"#!/bin/sh
+printf '{"text":"feat: subject"}\n'
+"#,
+                Some("feat: subject"),
+            ),
+            (
+                r#"#!/bin/sh
+printf '{"text":""}\n'
+"#,
+                None,
+            ),
+            (
+                r#"#!/bin/sh
+printf '{"text":"   "}\n'
+"#,
+                None,
+            ),
+            (
+                r#"#!/bin/sh
+printf '{"text":null,"why":"cancelled"}\n'
+"#,
+                None,
+            ),
+            (
+                r#"#!/bin/sh
+printf '{"text":"msg","why":"esc"}\n'
+"#,
+                None,
+            ),
+            (
+                r#"#!/bin/sh
+printf '{"text":"msg"}\n'
+exit 2
+"#,
+                None,
+            ),
+        ];
+        for (index, (body, expected)) in cases.iter().enumerate() {
+            let bin = fake_rex(tmp.path(), body);
+            let got = run_input_with_bin(bin.to_str().unwrap(), "session:s", &request);
+            assert_eq!(got.as_deref(), *expected, "case {index}");
+        }
+    }
+
+    #[test]
+    fn commit_chain_only_writes_when_input_and_confirm_both_yes() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let (_repo_tmp, ctx) = test_repo();
+        std::fs::write(ctx.root.join("a.txt"), "changed\n").unwrap();
+        git_ok(&ctx.root, &["add", "a.txt"]);
+        let counter = tmp.path().join("calls");
+        // First call is the input dialog, second is the confirm dialog.
+        let script = format!(
+            r#"#!/bin/sh
+n=$(cat {counter:?} 2>/dev/null || echo 0)
+n=$((n + 1))
+echo "$n" > {counter:?}
+case " $* " in
+  *" explorer_git_input "*) printf '{{"text":"feat: subject"}}\n' ;;
+  *" explorer_git_confirm "*)
+    if [ "$n" -ge 2 ] && [ -n "$CONFIRM_YES" ]; then
+      printf '{{"confirmed":true}}\n'
+    else
+      printf '{{"confirmed":false,"why":"cancelled"}}\n'
+    fi ;;
+  *) exit 1 ;;
+esac
+"#
+        );
+        let bin = fake_rex(tmp.path(), &script);
+
+        // Confirm says no: no commit message flows back.
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::Commit { repo: ctx.clone() },
+        );
+        assert!(matches!(outcome, DialogOutcome::Cancelled), "{outcome:?}");
+        let confirm = std::fs::read_to_string(&counter).unwrap();
+        assert_eq!(confirm.trim(), "2", "input then confirm both ran");
+        let writer = GitWriter::spawn();
+        let mut state = test_state(ctx.clone());
+        finish_dialog(&mut state, outcome, &writer, Instant::now());
+        assert!(
+            writer.recv_timeout(Duration::from_millis(100)).is_err(),
+            "cancelled chain must not submit a write"
+        );
+
+        // Both yes: returns the message for the writer.
+        let _ = std::fs::remove_file(&counter);
+        let bin_yes = fake_rex(
+            tmp.path(),
+            &format!(
+                "CONFIRM_YES=1\n{}",
+                script.trim_start_matches("#!/bin/sh\n")
+            ),
+        );
+        let outcome = run_dialog_job_with_bin(
+            bin_yes.to_str().unwrap(),
+            "session:s",
+            DialogJob::Commit { repo: ctx.clone() },
+        );
+        match &outcome {
+            DialogOutcome::Commit { message, .. } => assert_eq!(message, "feat: subject"),
+            other => panic!("expected commit outcome, got {other:?}"),
+        }
+        let mut state = test_state(ctx.clone());
+        finish_dialog(&mut state, outcome, &writer, Instant::now());
+        let completion = writer
+            .recv_timeout(Duration::from_secs(5))
+            .expect("confirmed commit runs through the writer");
+        assert!(completion.result.is_ok(), "{completion:?}");
+        let subject = Command::new("git")
+            .current_dir(&ctx.root)
+            .args(["log", "-1", "--format=%s"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&subject.stdout).trim(),
+            "feat: subject"
+        );
+    }
+
+    #[test]
+    fn dialog_confirm_text_and_cancel_flow() {
+        let paths = vec![
+            RepoPath::new("a.txt").unwrap(),
+            RepoPath::new("b.txt").unwrap(),
+        ];
+        let request = discard_confirmation(&paths);
+        assert_eq!(request.title, "Discard changes in 2 files?");
+        assert!(request.confirm.contains("2 files"));
+        assert!(
+            request
+                .detail
+                .as_deref()
+                .unwrap()
+                .contains("Untracked files are not affected")
+        );
+        assert!(request.danger);
+
+        let commit = commit_confirmation(3, "feat: x");
+        assert_eq!(commit.title, "Commit 3 staged files?");
+        assert!(commit.confirm.contains("feat: x"));
     }
 }

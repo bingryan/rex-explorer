@@ -1012,17 +1012,17 @@ test("setup without rex.bind registers actions but skips the shortcut", function
   local M = reload()
   M.setup({})
   eq(#calls.bindings, 0, "no binding without rex.bind")
-  eq(#calls.actions, 18, "actions still registered")
+  eq(#calls.actions, 20, "actions still registered")
   eq(M.degraded, false, "not degraded by the missing binding")
 end)
 
 test("setup registers the V3 action catalog", function()
   local M, calls = load_actions()
-  eq(#calls.actions, 18, "eighteen actions registered")
+  eq(#calls.actions, 20, "twenty actions registered")
   local names = {}
   for i, a in ipairs(calls.actions) do names[i] = a.name end
   eq(table.concat(names, ","),
-    "explorer_open,explorer_open_repo,explorer_new,explorer_add_repo,explorer_remove,explorer_rename,explorer_favorite,explorer_panel,explorer_panel_select,explorer_panel_menu,explorer_status,explorer_file_open,explorer_layout,explorer_discover,explorer_refresh,explorer_session_switch,explorer_session_new,explorer_git_open",
+    "explorer_open,explorer_open_repo,explorer_new,explorer_add_repo,explorer_remove,explorer_rename,explorer_favorite,explorer_panel,explorer_panel_select,explorer_panel_menu,explorer_status,explorer_file_open,explorer_layout,explorer_discover,explorer_refresh,explorer_session_switch,explorer_session_new,explorer_git_open,explorer_git_confirm,explorer_git_input",
     "the V3 action names")
   eq(calls.actions[1].title, "Projects: Open…", "open title")
   eq(calls.actions[2].title, "Projects: Open Repository…", "open repo title")
@@ -1045,6 +1045,15 @@ test("setup registers the V3 action catalog", function()
   eq(calls.actions[17].title, "Projects: New Session…", "session new title")
   eq(calls.actions[18].title, "Git: Open Workspace", "git open title")
   eq(calls.actions[18].args.view, "string?", "git open declares its optional view")
+  eq(calls.actions[19].title, "Git: Confirm", "git confirm title")
+  eq(calls.actions[19].args.title, "string", "confirm title arg")
+  eq(calls.actions[19].args.detail, "string?", "confirm detail arg")
+  eq(calls.actions[19].args.confirm, "string", "confirm label arg")
+  eq(calls.actions[19].args.danger, "boolean?", "confirm danger arg")
+  eq(calls.actions[20].title, "Git: Input", "git input title")
+  eq(calls.actions[20].args.title, "string", "input title arg")
+  eq(calls.actions[20].args.placeholder, "string?", "input placeholder arg")
+  eq(calls.actions[20].args.value, "string?", "input value arg")
   eq(calls.actions[1].args.project_id, "string?", "open declares its optional project id")
   eq(calls.actions[2].args.project_id, "string?", "open repo declares its optional project id")
   eq(calls.actions[2].args.repo, "string?", "open repo declares its optional repository")
@@ -2880,7 +2889,7 @@ test("setup: plugin actions are registered in the palette", function()
       end
     end,
   })
-  eq(#calls.actions, 20, "eighteen built-ins plus two plugin actions")
+  eq(#calls.actions, 22, "twenty built-ins plus two plugin actions")
 
   local by_name = {}
   for _, a in ipairs(calls.actions) do by_name[a.name] = a end
@@ -2905,13 +2914,13 @@ test("setup: a failing action listing never blocks the built-in catalog", functi
       end
     end,
   })
-  eq(#calls.actions, 18, "the built-in catalog still registers")
+  eq(#calls.actions, 20, "the built-in catalog still registers")
   check(M.plugin_actions_error ~= nil, "the reason is kept for inspection")
 end)
 
 test("setup: no plugin actions is the normal case", function()
   local M, calls = load_actions()  -- the default router answers []
-  eq(#calls.actions, 18, "only the built-in catalog")
+  eq(#calls.actions, 20, "only the built-in catalog")
   eq(M.plugin_actions_error, nil, "an empty list is not an error")
 end)
 
@@ -3450,6 +3459,86 @@ test("explorer_git_open: registered action is pcall-guarded", function()
   eq(type(res), "table", "a result table, not a raise")
   eq(res.ok, false, "failed")
   check(#calls.ui_inputs >= 1, "confirm line used")
+end)
+
+-- ---------------------------------------------------------------------------
+-- explorer_git_confirm / explorer_git_input: UI-only dialogs (design §11).
+-- ---------------------------------------------------------------------------
+
+local function find_action(calls, name)
+  for _, action in ipairs(calls.actions) do
+    if action.name == name then return action end
+  end
+end
+
+test("explorer_git_confirm: yes, cancel, why and error paths all return tables", function()
+  local _, calls, o = load_actions()
+  local action = find_action(calls, "explorer_git_confirm")
+  check(action ~= nil, "confirm action registered")
+  calls.pick_results = { { value = "confirm" } }
+  local res = action.run(o.ctx, { title = "Discard 1 file?", detail = "d", confirm = "Discard" })
+  eq(type(res), "table", "yes is a table")
+  eq(res.confirmed, true, "yes proceeds")
+  eq(calls.ui_picks[1].title, "Discard 1 file?", "title passed")
+  eq(calls.ui_picks[1].placeholder, "d", "detail passed")
+  eq(calls.ui_picks[1].items[1].title, "Discard", "confirm label passed")
+
+  calls.pick_results = { { cancelled = true } }
+  local cancelled = action.run(o.ctx, { title = "t", confirm = "c" })
+  eq(cancelled.confirmed, false, "cancel is no")
+  eq(cancelled.why, "cancelled", "why preserved")
+
+  calls.pick_results = { { value = "cancel" } }
+  eq(action.run(o.ctx, { title = "t", confirm = "c" }).confirmed, false, "cancel item is no")
+
+  calls.ui_picks = nil
+  local original = rex.ui.pick
+  rex.ui.pick = nil
+  local broken = action.run(o.ctx, { title = "t", confirm = "c" })
+  rex.ui.pick = original
+  eq(type(broken), "table", "missing pick still returns a table")
+  eq(broken.confirmed, false, "missing pick is no")
+  check(tostring(broken.why) ~= nil, "error carried in why")
+
+  local exec_before = #calls.exec_calls
+  calls.pick_results = { { value = "confirm" } }
+  action.run(o.ctx, { title = "t", confirm = "c" })
+  eq(#calls.exec_calls, exec_before, "confirm never spawns git")
+end)
+
+test("explorer_git_input: text, empty, cancel and error paths all return tables", function()
+  local _, calls, o = load_actions()
+  local action = find_action(calls, "explorer_git_input")
+  check(action ~= nil, "input action registered")
+  calls.input_results = { { value = "feat: subject" } }
+  local res = action.run(o.ctx, { title = "Commit message", placeholder = "p", value = "v" })
+  eq(type(res), "table", "text is a table")
+  eq(res.text, "feat: subject", "text returned")
+  eq(calls.ui_inputs[1].title, "Commit message", "title passed")
+  eq(calls.ui_inputs[1].placeholder, "p", "placeholder passed")
+  eq(calls.ui_inputs[1].value, "v", "value passed")
+
+  calls.input_results = { { value = "" } }
+  local empty = action.run(o.ctx, { title = "t" })
+  eq(empty.text, "", "empty text preserved")
+
+  calls.input_results = { { cancelled = true } }
+  local cancelled = action.run(o.ctx, { title = "t" })
+  eq(cancelled.text, nil, "cancel has no text")
+  eq(cancelled.why, "cancelled", "why preserved")
+
+  local original = rex.ui.input
+  rex.ui.input = nil
+  local broken = action.run(o.ctx, { title = "t" })
+  rex.ui.input = original
+  eq(type(broken), "table", "missing input still returns a table")
+  eq(broken.text, nil, "missing input has no text")
+  check(tostring(broken.why) ~= nil, "error carried in why")
+
+  local exec_before = #calls.exec_calls
+  calls.input_results = { { value = "msg" } }
+  action.run(o.ctx, { title = "t" })
+  eq(#calls.exec_calls, exec_before, "input never spawns git")
 end)
 
 _G.rex = nil

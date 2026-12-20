@@ -191,6 +191,7 @@ pub fn run(
 
     let worker = layer::LayerWorker::spawn(Arc::clone(&rex), session.clone());
     let writer = ops::GitWriter::spawn();
+    let (_dialog_tx, dialog_rx) = std::sync::mpsc::channel::<ops::DialogOutcome>();
     let mut view_read_in_flight = false;
     let mut view_read_pending = false;
 
@@ -313,6 +314,11 @@ pub fn run(
                     }
                 }
             }
+        }
+        while let Ok(outcome) = dialog_rx.try_recv() {
+            ops::finish_dialog(&mut state, outcome, &writer, Instant::now());
+            sync_state(own_block.as_deref(), &state);
+            paint(&mut out, &state, sync)?;
         }
         while let Some(completion) = writer.try_recv() {
             ops::finish_write(&mut state, completion, Instant::now());
