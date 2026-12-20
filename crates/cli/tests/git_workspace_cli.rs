@@ -1,8 +1,9 @@
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::fd::FromRawFd;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -216,6 +217,65 @@ fn commit_view_peels_annotated_and_nested_tags_with_one_fetch() {
             std::fs::read_to_string(&log).unwrap_or_default()
         );
     }
+}
+
+fn runtime_dir(tmp: &Path) -> PathBuf {
+    let uid = unsafe { libc::geteuid() };
+    tmp.join(format!("rex-explorer-{uid}"))
+}
+
+fn read_block_state(dir: &Path, block: &str) -> Option<serde_json::Value> {
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("s-") || !name.ends_with(".json") {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        if value.get("block_id").and_then(|v| v.as_str()) == Some(block) {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn socket_in(dir: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.extension().and_then(|ext| ext.to_str()) == Some("sock")
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("g-"))
+        })
+}
+
+fn wait_until(timeout: Duration, mut check: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if check() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    check()
+}
+
+fn send_control(stream: &mut UnixStream, request: &serde_json::Value) -> serde_json::Value {
+    writeln!(stream, "{request}").unwrap();
+    stream.flush().unwrap();
+    let mut line = String::new();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    reader.read_line(&mut line).unwrap();
+    serde_json::from_str(&line).expect("control reply JSON")
 }
 
 #[test]

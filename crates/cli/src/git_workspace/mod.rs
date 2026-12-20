@@ -231,16 +231,23 @@ fn apply_changes_result(
             state.changes.status = Some(status);
             state.changes.head_oid = head_oid;
             state.changes.error = None;
+            state.changes.loaded_generation = Some(generation);
         }
         Err(error) => state.changes.error = Some(error),
     }
-    let selected_gone = matches!(
-        &state.view,
+    let selected_gone = match &state.view {
         ViewState::Changes {
-            selected: Some(_),
+            selected: Some((_, path)),
             ..
+        } => {
+            state.selected_change().is_none()
+                && state
+                    .pending_file_diff
+                    .as_ref()
+                    .is_none_or(|pending| &pending.path != path)
         }
-    ) && state.selected_change().is_none();
+        _ => false,
+    };
     if selected_gone && let ViewState::Changes { selected, .. } = &mut state.view {
         *selected = None;
     }
@@ -682,7 +689,10 @@ pub fn run(
     if view == OpenView::FileDiff
         && let Some(path) = file
     {
-        state.pending_file_diff = Some(RepoPath::new(path)?);
+        state.pending_file_diff = Some(state::PendingFileDiff {
+            path: RepoPath::new(path)?,
+            generation: state.generation,
+        });
     }
 
     let rex: Arc<dyn layer::RexLayer> = Arc::new(layer::SystemRexLayer::new());
@@ -999,7 +1009,7 @@ pub fn run(
                     }
                     if apply_changes_result(&mut state, generation, &repo_root, result) {
                         loaded_changes_gen = Some(generation);
-                        state.resolve_pending_file_diff();
+                        state.resolve_pending_file_diff(Instant::now());
                         query_redraw = true;
                     }
                 }

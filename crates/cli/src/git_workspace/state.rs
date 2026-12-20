@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::time::Instant;
 
 use rex_explorer_core::git::commit::{CommitDetail, CommitPage, GitCommit};
 use rex_explorer_core::git::diff::{DiffPair, DiffSide};
@@ -414,6 +415,16 @@ pub struct ChangesState {
     pub loading: bool,
     pub error: Option<String>,
     pub preview: DiffPreview,
+    /// Generation of the last successfully loaded status.
+    pub loaded_generation: Option<u64>,
+}
+
+/// A sidebar file click waiting for a fresh status to resolve its pair.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingFileDiff {
+    pub path: RepoPath,
+    /// Status generation at or after which the request was issued.
+    pub generation: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -442,7 +453,7 @@ pub struct GitWorkspaceState {
     /// File Diff view data (B4b).
     pub file_diff: FileDiffView,
     /// A sidebar file click waiting for status to resolve its pair.
-    pub pending_file_diff: Option<RepoPath>,
+    pub pending_file_diff: Option<PendingFileDiff>,
 }
 
 impl GitWorkspaceState {
@@ -826,29 +837,45 @@ impl GitWorkspaceState {
     }
 
     /// If a sidebar file click is pending and the current status resolves
-    /// its row, open its File Diff view with the right pair.
-    pub fn resolve_pending_file_diff(&mut self) -> bool {
-        let Some(path) = self.pending_file_diff.clone() else {
+    /// its row, open its File Diff view with the right pair. Drop the request
+    /// only after a status from its generation (or later) loaded and still
+    /// lacks the file, leaving a recoverable footer notice.
+    pub fn resolve_pending_file_diff(&mut self, now: Instant) -> bool {
+        let Some(pending) = self.pending_file_diff.clone() else {
             return false;
         };
-        let Some(row) = self.selected_change() else {
-            if self.changes.status.is_some() {
-                self.pending_file_diff = None;
-            }
-            return false;
-        };
-        if row.path != path {
+        if !matches!(
+            &self.view,
+            ViewState::Changes { selected: Some((_, path)), .. } if *path == pending.path
+        ) {
             self.pending_file_diff = None;
             return false;
         }
-        let pair = self.pair_for(row.side);
-        self.pending_file_diff = None;
-        self.push_view(ViewState::FileDiff {
-            pair,
-            path: row.path,
-            scroll: 0,
-        });
-        true
+        if let Some(row) = self.selected_change() {
+            let pair = self.pair_for(row.side);
+            self.pending_file_diff = None;
+            self.push_view(ViewState::FileDiff {
+                pair,
+                path: row.path,
+                scroll: 0,
+            });
+            return true;
+        }
+        if self
+            .changes
+            .loaded_generation
+            .is_some_and(|loaded| loaded >= pending.generation)
+        {
+            self.pending_file_diff = None;
+            super::ops::show_notice(
+                self,
+                false,
+                format!("{} has no changes", pending.path.display_lossy()),
+                now,
+            );
+            return true;
+        }
+        false
     }
 
     /// Default the Graph selection to HEAD (or the newest commit) when none
@@ -1466,5 +1493,102 @@ mod tests {
         assert_eq!(head_label(&Head::Branch("main".into())), "main");
         assert_eq!(head_label(&Head::Detached(oid(0xabcdef))), "0000000");
         assert_eq!(head_label(&Head::Unborn("main".into())), "unborn main");
+    }
+
+    fn status_with_unstaged_file(name: &str) -> GitStatus {
+        GitStatus {
+            staged: vec![],
+            unstaged: vec![rex_explorer_core::git::status::FileChange {
+                path: path(name),
+                old_path: None,
+                kind: ChangeKind::Modified,
+                additions: Some(1),
+                deletions: Some(0),
+                binary: false,
+            }],
+            untracked: vec![],
+            conflicted: vec![],
+        }
+    }
+
+    fn changes_selected(name: &str) -> ViewState {
+        ViewState::Changes {
+            filter: ChangesFilter::All,
+            selected: Some((Side::Unstaged, path(name))),
+            scroll: 0,
+        }
+    }
+
+    #[test]
+    fn pending_file_diff_waits_for_a_status_from_its_generation() {
+        let mut state = GitWorkspaceState::new(repo("r", "main"));
+        // Cached status predates the work-tree edit: it only knows a.rs.
+        state.changes.status = Some(status_with_unstaged_file("a.rs"));
+        state.changes.loaded_generation = Some(state.generation);
+        state.navigate(changes_selected("f1"));
+        let generation = state.bump_generation();
+        state.pending_file_diff = Some(PendingFileDiff {
+            path: path("f1"),
+            generation,
+        });
+        let now = Instant::now();
+        assert!(!state.resolve_pending_file_diff(now));
+        assert!(
+            state.pending_file_diff.is_some(),
+            "a stale status must not drop the request"
+        );
+        assert!(matches!(state.view, ViewState::Changes { .. }));
+
+        // Fresh status from the requested generation lists f1.
+        state.changes.status = Some(status_with_unstaged_file("f1"));
+        state.changes.loaded_generation = Some(generation);
+        assert!(state.resolve_pending_file_diff(now));
+        assert!(state.pending_file_diff.is_none());
+        match &state.view {
+            ViewState::FileDiff { pair, path: p, .. } => {
+                assert_eq!(p, &path("f1"));
+                assert_eq!(
+                    pair,
+                    &DiffPair {
+                        old: DiffSide::Index,
+                        new: DiffSide::WorkTree,
+                    }
+                );
+            }
+            other => panic!("expected FileDiff, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pending_file_diff_missing_after_fresh_status_shows_notice() {
+        let mut state = GitWorkspaceState::new(repo("r", "main"));
+        state.navigate(changes_selected("missing"));
+        let generation = state.bump_generation();
+        state.pending_file_diff = Some(PendingFileDiff {
+            path: path("missing"),
+            generation,
+        });
+        state.changes.status = Some(status_with_unstaged_file("a.rs"));
+        state.changes.loaded_generation = Some(generation);
+        assert!(state.resolve_pending_file_diff(Instant::now()));
+        assert!(state.pending_file_diff.is_none());
+        assert!(matches!(state.view, ViewState::Changes { .. }));
+        let notice = state.op.last_result.as_ref().expect("missing file notice");
+        assert!(!notice.ok);
+        assert_eq!(notice.message, "missing has no changes");
+    }
+
+    #[test]
+    fn pending_file_diff_resolves_immediately_from_cached_status() {
+        let mut state = GitWorkspaceState::new(repo("r", "main"));
+        state.changes.status = Some(status_with_unstaged_file("f1"));
+        state.changes.loaded_generation = Some(state.generation);
+        state.navigate(changes_selected("f1"));
+        state.pending_file_diff = Some(PendingFileDiff {
+            path: path("f1"),
+            generation: state.generation,
+        });
+        assert!(state.resolve_pending_file_diff(Instant::now()));
+        assert!(matches!(state.view, ViewState::FileDiff { .. }));
     }
 }

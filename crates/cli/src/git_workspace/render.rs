@@ -2091,6 +2091,7 @@ mod tests {
             loading: false,
             error: None,
             preview: DiffPreview::default(),
+            loaded_generation: None,
         };
         state.view = ViewState::Changes {
             filter: ChangesFilter::All,
