@@ -156,6 +156,135 @@ fn commit_failing_hook_surfaces_stderr_and_does_not_commit() {
 }
 
 #[test]
+fn discard_literal_glob_filename_leaves_siblings_untouched() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    git_ok(&root, &["config", "user.name", "Test Author"]);
+    git_ok(&root, &["config", "user.email", "test@example.com"]);
+    git_ok(&root, &["config", "commit.gpgsign", "false"]);
+    std::fs::create_dir_all(root.join("pages")).unwrap();
+    for name in ["[id].tsx", "i.tsx", "d.tsx"] {
+        std::fs::write(root.join("pages").join(name), format!("original {name}\n")).unwrap();
+    }
+    git_ok(&root, &["add", "-A"]);
+    commit_at(&root, "init", 1_704_067_200);
+    let ctx = discover(&root).unwrap();
+    for name in ["[id].tsx", "i.tsx", "d.tsx"] {
+        std::fs::write(root.join("pages").join(name), format!("edited {name}\n")).unwrap();
+    }
+
+    discard(&ctx, &[path("pages/[id].tsx")]).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("pages/[id].tsx")).unwrap(),
+        "original [id].tsx\n",
+        "literal [id].tsx must be restored"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("pages/i.tsx")).unwrap(),
+        "edited i.tsx\n",
+        "sibling i.tsx must keep its edit"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("pages/d.tsx")).unwrap(),
+        "edited d.tsx\n",
+        "sibling d.tsx must keep its edit"
+    );
+}
+
+#[test]
+fn stage_literal_bracket_filename_does_not_stage_glob_sibling() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_with_commit(&root);
+    let ctx = discover(&root).unwrap();
+    std::fs::write(root.join("[e].env"), "literal\n").unwrap();
+    std::fs::write(root.join("e.env"), "sibling\n").unwrap();
+
+    stage(&ctx, &[path("[e].env")]).unwrap();
+    let st = status(&ctx).unwrap();
+    assert_eq!(
+        st.staged.iter().map(|c| c.path.clone()).collect::<Vec<_>>(),
+        vec![path("[e].env")]
+    );
+    assert_eq!(st.untracked, vec![path("e.env")]);
+}
+
+#[test]
+fn discard_literal_star_filename_leaves_matching_sibling_untouched() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    git_ok(&root, &["config", "user.name", "Test Author"]);
+    git_ok(&root, &["config", "user.email", "test@example.com"]);
+    git_ok(&root, &["config", "commit.gpgsign", "false"]);
+    for name in ["*.rs", "foo.rs"] {
+        std::fs::write(root.join(name), format!("original {name}\n")).unwrap();
+    }
+    git_ok(&root, &["add", "-A"]);
+    commit_at(&root, "init", 1_704_067_200);
+    let ctx = discover(&root).unwrap();
+    for name in ["*.rs", "foo.rs"] {
+        std::fs::write(root.join(name), format!("edited {name}\n")).unwrap();
+    }
+
+    discard(&ctx, &[path("*.rs")]).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("*.rs")).unwrap(),
+        "original *.rs\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("foo.rs")).unwrap(),
+        "edited foo.rs\n"
+    );
+}
+
+#[test]
+fn discard_literal_magic_prefix_filename_leaves_other_files_untouched() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    git_ok(&root, &["config", "user.name", "Test Author"]);
+    git_ok(&root, &["config", "user.email", "test@example.com"]);
+    git_ok(&root, &["config", "commit.gpgsign", "false"]);
+    for name in [":(top)", "other.txt"] {
+        std::fs::write(root.join(name), format!("original {name}\n")).unwrap();
+    }
+    git_ok(&root, &["add", "-A"]);
+    commit_at(&root, "init", 1_704_067_200);
+    let ctx = discover(&root).unwrap();
+    for name in [":(top)", "other.txt"] {
+        std::fs::write(root.join(name), format!("edited {name}\n")).unwrap();
+    }
+
+    discard(&ctx, &[path(":(top)")]).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join(":(top)")).unwrap(),
+        "original :(top)\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("other.txt")).unwrap(),
+        "edited other.txt\n"
+    );
+}
+
+#[test]
 fn index_lock_maps_to_lock_held() {
     let _lock = env_lock();
     if !git_available() {

@@ -147,6 +147,7 @@ impl<'a> GitCommand<'a> {
             .env("LC_ALL", "C")
             .env("GIT_PAGER", "cat")
             .env("GIT_EDITOR", "true")
+            .env("GIT_LITERAL_PATHSPECS", "1")
             .stdin(if self.stdin.is_some() {
                 Stdio::piped()
             } else {
