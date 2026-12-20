@@ -2623,6 +2623,91 @@ esac
     }
 
     #[test]
+    fn finish_dialog_refuses_when_the_pane_switched_to_the_target() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let (_repo_tmp, ctx) = test_repo();
+        let wt = tmp.path().join("feat");
+        add_worktree(&ctx, &wt, NewWorktree::NewBranch("feature/x".into())).unwrap();
+        let wt_ctx = discover(&wt).unwrap();
+        let writer = GitWriter::spawn();
+        let mut state = test_state(wt_ctx);
+        let outcome = DialogOutcome::RemoveWorktree {
+            repo: ctx,
+            path: wt.clone(),
+            expected_ignored: 0,
+        };
+        finish_dialog(&mut state, outcome, &writer, Instant::now());
+        assert!(
+            writer.recv_timeout(Duration::from_millis(100)).is_err(),
+            "switched pane must not submit the write"
+        );
+        let notice = state.op.last_result.expect("refusal notice");
+        assert!(!notice.ok);
+        assert!(
+            notice.message.contains("current worktree"),
+            "{}",
+            notice.message
+        );
+        assert!(wt.is_dir(), "worktree stays intact");
+    }
+
+    #[test]
+    fn remove_worktree_rechecks_session_terminals_after_confirm() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let (_repo_tmp, ctx) = test_repo();
+        let wt = tmp.path().join("feat");
+        add_worktree(&ctx, &wt, NewWorktree::NewBranch("feature/x".into())).unwrap();
+        let wt_canonical = std::fs::canonicalize(&wt).unwrap();
+        let counter = tmp.path().join("view-calls");
+        let script = format!(
+            r#"#!/bin/sh
+case " $* " in
+  *" session.view "*)
+    n=$(cat {counter:?} 2>/dev/null || echo 0)
+    n=$((n + 1))
+    echo "$n" > {counter:?}
+    if [ "$n" -eq 1 ]; then
+      printf '{{"windows":[]}}\n'
+    else
+      printf '%s\n' '{{"windows":[{{"window_id":"window:w1","label":"late","layers":[{{"blocks":[{{"block_id":"block:term","label":"shell"}}]}}]}}]}}'
+    fi ;;
+  *" com.superlogical.terminal.process "*)
+    printf '%s\n' '{{"foreground":{{"cwd":{cwd:?}}}}}' ;;
+  *" explorer_git_confirm "*)
+    printf '{{"confirmed":true}}\n' ;;
+  *) exit 1 ;;
+esac
+"#,
+            counter = counter.to_str().unwrap(),
+            cwd = wt_canonical.to_str().unwrap()
+        );
+        let rex = fake_rex(tmp.path(), &script);
+        let outcome = run_dialog_job_with_bin(
+            rex.to_str().unwrap(),
+            "session:s",
+            DialogJob::RemoveWorktree {
+                repo: ctx.clone(),
+                path: wt.clone(),
+                name: "feat".into(),
+                branch: Some("feature/x".into()),
+            },
+        );
+        match outcome {
+            DialogOutcome::Failed(reason) => {
+                assert!(reason.contains("tab late"), "{reason}");
+            }
+            other => panic!("expected post-confirm Failed refusal, got {other:?}"),
+        }
+        assert!(wt.is_dir(), "refused worktree stays intact");
+    }
+
+    #[test]
     fn lock_key_is_the_common_git_dir_across_worktrees() {
         if !git_available() {
             return;

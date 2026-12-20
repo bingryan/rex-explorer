@@ -195,6 +195,14 @@ fn same_repo_path(left: &Path, right: &Path) -> bool {
     }
 }
 
+fn should_queue_navigate(
+    dialog_open: bool,
+    current_root: &Path,
+    nav: &socket::NavigateRequest,
+) -> bool {
+    dialog_open && nav.repo.root != current_root
+}
+
 fn apply_navigate(
     state: &mut GitWorkspaceState,
     nav: socket::NavigateRequest,
@@ -1684,11 +1692,8 @@ pub fn run(
             control_messages.append(&mut queued_navigates);
         }
         while let Ok(message) = control_rx.try_recv() {
-            if state.op.dialog_open
-                && matches!(
-                    &message.request,
-                    socket::ControlRequest::Navigate(nav) if nav.repo.root != state.repo.root
-                )
+            if let socket::ControlRequest::Navigate(nav) = &message.request
+                && should_queue_navigate(state.op.dialog_open, &state.repo.root, nav)
             {
                 queued_navigates.push(message);
                 continue;
@@ -2791,6 +2796,36 @@ mod tests {
             Ok(Some(diff))
         ));
         assert!(state.changes.preview.file.is_some());
+    }
+
+    #[test]
+    fn worktree_remove_navigation_selects_path_and_queues_repo_switch_in_dialog() {
+        let mut state = test_state();
+        let target = PathBuf::from("/tmp/myrepo-feat");
+        let nav = socket::NavigateRequest {
+            repo: state.repo.clone(),
+            target: socket::NavigateTarget::Worktrees {
+                path: Some(target.clone()),
+                action: Some(socket::WorktreeTargetAction::Remove),
+            },
+        };
+        assert!(!should_queue_navigate(false, &state.repo.root, &nav));
+        assert!(!should_queue_navigate(true, &state.repo.root, &nav));
+        let mut other = nav.clone();
+        other.repo.root = PathBuf::from("/tmp/other");
+        assert!(should_queue_navigate(true, &state.repo.root, &other));
+        assert!(!should_queue_navigate(false, &state.repo.root, &other));
+
+        let mut stamp = None;
+        let pending = apply_navigate(&mut state, nav, &mut stamp);
+        assert_eq!(pending, Some(target.clone()));
+        assert_eq!(
+            state.view,
+            ViewState::Worktrees {
+                selected: Some(target),
+                scroll: 0,
+            }
+        );
     }
 
     #[test]
