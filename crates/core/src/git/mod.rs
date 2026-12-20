@@ -14,9 +14,17 @@ use std::path::Path;
 
 pub mod error;
 pub mod exec;
+pub mod refs;
+pub mod repo;
+pub mod status;
 
 pub use error::GitError;
 pub use exec::{GIT_BIN_ENV, GitAccess, GitCommand, GitOutput};
+pub use refs::{GitRef, GitStash, RefKind};
+pub use repo::{
+    Head, Oid, RepoPath, RepoStamp, RepositoryContext, Upstream, decorations, discover,
+};
+pub use status::{ChangeKind, FileChange, GitStatus};
 
 /// Current branch for `root`, when it can be resolved without spawning a
 /// process: a symbolic `HEAD` (`ref: refs/heads/<name>`) or a worktree
