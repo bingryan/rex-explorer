@@ -22,6 +22,13 @@ pub mod state;
 
 use state::{ChangesFilter, GitWorkspaceState, Side, ViewState};
 
+/// One shared predicate for floating layers (design §5.1): only
+/// `kind == "floating"` layers can hold the workspace pane. Used by the
+/// pane, the open path, and the sidebar's layer walk.
+pub(crate) fn is_floating_layer(layer: &serde_json::Value) -> bool {
+    layer.get("kind").and_then(|value| value.as_str()) == Some("floating")
+}
+
 /// The initial view requested by the command line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum OpenView {
@@ -75,16 +82,35 @@ fn view_for_target(target: socket::NavigateTarget) -> ViewState {
     }
 }
 
-fn sync_state(session: &str, state: &GitWorkspaceState) {
-    if let Err(error) = socket::write_state(session, state) {
+fn sync_state(block: Option<&str>, state: &GitWorkspaceState) {
+    let Some(block) = block else {
+        return;
+    };
+    if let Err(error) = socket::write_state(block, state) {
         eprintln!("git-workspace: cannot write state file: {error}");
     }
 }
 
-fn remove_runtime_files(session: &str, own_block: Option<&str>) {
-    let _ = std::fs::remove_file(socket::state_path(session));
-    if let Some(block) = own_block {
-        let _ = std::fs::remove_file(socket::socket_path(block));
+/// Removes the pane's socket and state file on every exit path, including
+/// paint errors after SIGHUP/EIO.
+struct RuntimeFilesGuard {
+    block: Option<String>,
+}
+
+impl RuntimeFilesGuard {
+    fn new(block: Option<&str>) -> Self {
+        Self {
+            block: block.map(str::to_string),
+        }
+    }
+}
+
+impl Drop for RuntimeFilesGuard {
+    fn drop(&mut self) {
+        if let Some(block) = &self.block {
+            let _ = std::fs::remove_file(socket::state_path(block));
+            let _ = std::fs::remove_file(socket::socket_path(block));
+        }
     }
 }
 
@@ -146,12 +172,15 @@ pub fn run(
         .ok()
         .map(|b| b.trim().to_string())
         .filter(|b| !b.is_empty());
+    let _runtime_files = RuntimeFilesGuard::new(own_block.as_deref());
+    state.block_id = own_block.clone();
     let (layer_tx, layer_rx) = std::sync::mpsc::channel::<layer::LayerEvent>();
     let _event_stream = match own_block.as_deref() {
         Some(block) => {
             if let Ok(view) = rex.session_view(&session)
                 && let Some(own) = layer::find_own_layer(&view, block)
             {
+                state.window_id = Some(own.window_id.clone());
                 layers.set_initial_layer(own);
             }
             rex.spawn_events(&session, block, layer_tx.clone())
@@ -197,7 +226,7 @@ pub fn run(
 
     let mut out = std::io::stdout();
     let sync = crate::render::synchronized_output(true);
-    sync_state(&session, &state);
+    sync_state(own_block.as_deref(), &state);
     paint(&mut out, &state, sync)?;
 
     'serve: loop {
@@ -217,7 +246,6 @@ pub fn run(
                     }
                 }
                 Ok(layer::LayerEvent::BlockClosed) => {
-                    remove_runtime_files(&session, own_block.as_deref());
                     break 'serve;
                 }
                 Ok(layer::LayerEvent::ResizeFinished) => {
@@ -243,6 +271,9 @@ pub fn run(
                     view_read_in_flight = false;
                     if let Some(block) = own_block.as_deref() {
                         let own = layer::find_own_layer(&view, block);
+                        if let Some(own) = &own {
+                            state.window_id = Some(own.window_id.clone());
+                        }
                         layers.on_view_changed(own, Instant::now());
                         paint(&mut out, &state, sync)?;
                     }
@@ -285,7 +316,7 @@ pub fn run(
             let result: std::result::Result<(), String> = match message.request {
                 socket::ControlRequest::Refresh => {
                     state.bump_generation();
-                    sync_state(&session, &state);
+                    sync_state(own_block.as_deref(), &state);
                     paint(&mut out, &state, sync).map_err(|error| error.to_string())
                 }
                 socket::ControlRequest::Navigate(nav) => {
@@ -296,7 +327,7 @@ pub fn run(
                         state.switch_repo(nav.repo);
                         state.view = target_view;
                     }
-                    sync_state(&session, &state);
+                    sync_state(own_block.as_deref(), &state);
                     paint(&mut out, &state, sync).map_err(|error| error.to_string())
                 }
             };
@@ -313,7 +344,6 @@ pub fn run(
                 let intent = input::map_input(input);
                 let redraw = match intent {
                     input::Intent::Quit => {
-                        remove_runtime_files(&session, own_block.as_deref());
                         if let Some(layer_id) = layers.layer_id().map(str::to_string) {
                             worker.submit(layer::LayerJob::Close { layer_id });
                             let deadline = Instant::now() + Duration::from_secs(3);
@@ -354,7 +384,6 @@ pub fn run(
                                     }
                                 }
                                 Some(render::TitleControl::Close) => {
-                                    remove_runtime_files(&session, own_block.as_deref());
                                     if let Some(layer_id) = layers.layer_id().map(str::to_string) {
                                         worker.submit(layer::LayerJob::Close { layer_id });
                                         let deadline = Instant::now() + Duration::from_secs(3);
@@ -420,7 +449,7 @@ pub fn run(
                     _ => false,
                 };
                 if redraw {
-                    sync_state(&session, &state);
+                    sync_state(own_block.as_deref(), &state);
                     paint(&mut out, &state, sync)?;
                 }
             }
@@ -431,7 +460,6 @@ pub fn run(
     if let Some(bounds) = layers.poll_save(Instant::now() + layer::SAVE_DEBOUNCE) {
         let _ = layer::save_bounds(&bounds_file, bounds);
     }
-    remove_runtime_files(&session, own_block.as_deref());
     stop.store(true, Ordering::Relaxed);
     Ok(())
 }

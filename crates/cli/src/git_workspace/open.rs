@@ -61,6 +61,16 @@ struct FoundLayer {
     block_id: String,
 }
 
+/// A label match alone is not enough: a user block may carry the same label.
+/// Only a block whose state file records this block id and window is ours.
+fn is_workspace_block(block_id: &str, window_id: &str) -> bool {
+    let Some(state) = socket::read_state_for_block(block_id) else {
+        return false;
+    };
+    state.get("block_id").and_then(|v| v.as_str()) == Some(block_id)
+        && state.get("window_id").and_then(|v| v.as_str()) == Some(window_id)
+}
+
 fn find_layer(view: &Value, label: &str) -> Option<FoundLayer> {
     let windows = view.get("windows")?.as_array()?;
     let active_id = view.get("active_window_id").and_then(|v| v.as_str());
@@ -71,8 +81,9 @@ fn find_layer(view: &Value, label: &str) -> Option<FoundLayer> {
                 .find(|window| window.get("window_id").and_then(|v| v.as_str()) == Some(id))
         })
         .or_else(|| windows.first())?;
+    let window_id = window.get("window_id").and_then(|v| v.as_str());
     for layer in window.get("layers")?.as_array()? {
-        if layer.get("kind").and_then(|v| v.as_str()) == Some("tiled") {
+        if !super::is_floating_layer(layer) {
             continue;
         }
         let Some(layer_id) = layer.get("layer_id").and_then(|v| v.as_str()) else {
@@ -84,6 +95,7 @@ fn find_layer(view: &Value, label: &str) -> Option<FoundLayer> {
         for block in blocks {
             if block.get("label").and_then(|v| v.as_str()) == Some(label)
                 && let Some(block_id) = block.get("block_id").and_then(|v| v.as_str())
+                && window_id.is_some_and(|window_id| is_workspace_block(block_id, window_id))
             {
                 return Some(FoundLayer {
                     layer_id: layer_id.to_string(),
@@ -296,6 +308,9 @@ pub fn open(
         .filter(|id| !id.is_empty())
         .ok_or_else(|| anyhow::anyhow!("session.new_layer returned no block_ids"))?
         .to_string();
+    if let Err(error) = socket::write_owner_state(&block_id, window_id, &repo_ctx.root) {
+        eprintln!("git-workspace-open: cannot record workspace owner state: {error}");
+    }
     Ok(OpenOutput {
         layer_id,
         block_id,

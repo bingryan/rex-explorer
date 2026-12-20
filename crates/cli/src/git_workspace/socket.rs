@@ -115,9 +115,10 @@ pub fn socket_path(block_id: &str) -> PathBuf {
     runtime_dir().join(format!("g-{:016x}.sock", short_hash(block_id)))
 }
 
-/// Per-session state file in the per-user runtime directory.
-pub fn state_path(session_id: &str) -> PathBuf {
-    runtime_dir().join(format!("s-{:016x}.json", short_hash(session_id)))
+/// Per-block state file in the per-user runtime directory (one workspace
+/// layer per window, so identity is the block id, not the session).
+pub fn state_path(block_id: &str) -> PathBuf {
+    runtime_dir().join(format!("s-{:016x}.json", short_hash(block_id)))
 }
 
 /// Check the connecting peer's uid against the current user.
@@ -493,12 +494,13 @@ pub fn state_json(state: &GitWorkspaceState) -> Value {
         "selected_sha": selected_sha,
         "selected_file": selected_file,
         "generation": state.generation,
+        "window_id": state.window_id,
+        "block_id": state.block_id,
     })
 }
 
-pub fn write_state_at(path: &Path, state: &GitWorkspaceState) -> std::io::Result<()> {
+fn write_private_json(path: &Path, payload: &str) -> std::io::Result<()> {
     prepare_parent(path)?;
-    let payload = state_json(state).to_string();
     let unique = path.with_extension(format!(
         "{}.{}.tmp",
         std::process::id(),
@@ -530,11 +532,66 @@ pub fn write_state_at(path: &Path, state: &GitWorkspaceState) -> std::io::Result
     }
 }
 
-pub fn write_state(session_id: &str, state: &GitWorkspaceState) -> std::io::Result<PathBuf> {
+pub fn write_state_at(path: &Path, state: &GitWorkspaceState) -> std::io::Result<()> {
+    write_private_json(path, &state_json(state).to_string())
+}
+
+pub fn write_state(block_id: &str, state: &GitWorkspaceState) -> std::io::Result<PathBuf> {
     ensure_runtime_dir()?;
-    let path = state_path(session_id);
+    let path = state_path(block_id);
     write_state_at(&path, state)?;
     Ok(path)
+}
+
+/// Record that `block_id` in `window_id` is a rex-explorer workspace before
+/// the pane process has written its full state (prevents duplicate opens).
+pub fn write_owner_state(
+    block_id: &str,
+    window_id: &str,
+    repo_root: &Path,
+) -> std::io::Result<PathBuf> {
+    ensure_runtime_dir()?;
+    let path = state_path(block_id);
+    let payload = json!({
+        "repo_root": repo_root.display().to_string(),
+        "view": "changes",
+        "selected_sha": null,
+        "selected_file": null,
+        "generation": 0,
+        "window_id": window_id,
+        "block_id": block_id,
+    });
+    write_private_json(&path, &payload.to_string())?;
+    Ok(path)
+}
+
+/// Read the state file of one workspace block.
+pub fn read_state_for_block(block_id: &str) -> Option<Value> {
+    let raw = std::fs::read_to_string(state_path(block_id)).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// Read the state file of the workspace in `window_id` (the sidebar's own
+/// window). Scans the small per-user runtime directory.
+pub fn state_for_window(window_id: &str) -> Option<Value> {
+    let dir = runtime_dir();
+    for entry in std::fs::read_dir(&dir).ok()?.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("s-") || !name.ends_with(".json") {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        if value.get("window_id").and_then(|v| v.as_str()) == Some(window_id) {
+            return Some(value);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -601,9 +658,14 @@ mod tests {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
         );
-        let state = state_path("session:01a2919a-3f70-74e9-8a08-8082cd86b110");
+        let state = state_path("block:01a2919a-3f70-74e9-8a08-8082cd86b110");
         assert!(state.starts_with(&dir));
         assert!(state.to_string_lossy().ends_with(".json"));
+        assert_ne!(
+            state_path("block:a"),
+            state_path("block:b"),
+            "state files are keyed by block, not session"
+        );
         assert_ne!(
             socket_path("block:a"),
             socket_path("block:b"),
@@ -810,6 +872,22 @@ mod tests {
         assert!(value["selected_sha"].is_null());
         assert_eq!(value["selected_file"], "src/a.rs");
         assert_eq!(value["generation"], 0);
+        assert!(value["window_id"].is_null());
+        assert!(value["block_id"].is_null());
+
+        let mut owner_state = state.clone();
+        owner_state.window_id = Some("window:w1".into());
+        owner_state.block_id = Some("block:git".into());
+        let path = state_path("block:git");
+        write_state_at(&path, &owner_state).unwrap();
+        let read = read_state_for_block("block:git").expect("state readable by block");
+        assert_eq!(read["window_id"], "window:w1");
+        assert_eq!(read["block_id"], "block:git");
+        assert_eq!(
+            state_for_window("window:w1").unwrap()["block_id"],
+            "block:git"
+        );
+        assert!(state_for_window("window:other").is_none());
 
         let mut commit_state = state.clone();
         commit_state.view = ViewState::Commit {

@@ -362,8 +362,7 @@ pub fn find_own_layer(view: &Value, own_block: &str) -> Option<OwnLayer> {
             continue;
         };
         for layer in layers {
-            let kind = layer.get("kind").and_then(|v| v.as_str()).unwrap_or("");
-            if kind == "tiled" {
+            if !super::is_floating_layer(layer) {
                 continue;
             }
             let contains = layer

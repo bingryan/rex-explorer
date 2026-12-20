@@ -100,6 +100,9 @@ pub struct GitWorkspaceState {
     pub back: Vec<ViewState>,
     /// Footer notice (e.g. the control socket could not be bound).
     pub notice: Option<String>,
+    /// Rex window and block this workspace belongs to (one layer per window).
+    pub window_id: Option<String>,
+    pub block_id: Option<String>,
 }
 
 impl GitWorkspaceState {
@@ -114,6 +117,8 @@ impl GitWorkspaceState {
             view,
             back: Vec::new(),
             notice: None,
+            window_id: None,
+            block_id: None,
         }
     }
 

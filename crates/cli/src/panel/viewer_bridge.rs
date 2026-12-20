@@ -831,7 +831,7 @@ fn window_parts(window: &serde_json::Value) -> Option<(String, Option<String>, V
             // Floating layers (the Git workspace) never take the content
             // area's terminal slot; only the tiled layout's blocks are
             // viewer anchors or terminal siblings.
-            if layer.get("kind").and_then(|v| v.as_str()) == Some("floating") {
+            if crate::git_workspace::is_floating_layer(layer) {
                 continue;
             }
             collect_layer_blocks(layer, &mut ids);
