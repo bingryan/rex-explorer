@@ -604,7 +604,7 @@ does), and every other check stays report-only. With nothing stale it prints
 
 The panel's first line is a **toolbar** — one Font Awesome solid icon per
 action (the same glyph family throughout: `\u{f120}` terminal, `\u{f07b}`
-folder, `\u{f067}` plus, `\u{f0c9}` menu, `\u{f021}` refresh), clicked in
+folder, `\u{e702}` git, `\u{f067}` plus, `\u{f0c9}` menu, `\u{f021}` refresh), clicked in
 place. It borrows the native sidebar toolbar's proportions in terminal cells:
 one leading margin column, a 3-column button slot per action (` space + glyph
 + space`), a 1-column gap between slots (4-column ≈32 pt center pitch), and a
@@ -626,6 +626,7 @@ file tree's rows are the one exception (see below).
 |---|---|
 | `\u{f120}` terminal | Show **Workspace Explorer (Tab1)** — sessions, agents, history and projects — and put the terminal back in the content area (closing the viewer pane if it was open). **The default view.** |
 | `\u{f07b}` folder | Show **Files Explorer (Tab2)**: the file tree of the terminal's current working directory (the focused terminal's cwd, like frex's tree; falls back to the selected project's root, then the panel process's cwd). A file left open is dropped, so the icon always lands on the tree |
+| `\u{e702}` git | Show **Git (Tab3)**: the Repository header for the focused terminal's repository. Clicking the header opens or reuses the floating Git workspace in the Changes view |
 | `\u{f067}` plus | Create a new session with the layout (`explorer_session_new`) |
 | `\u{f0c9}` menu | Hide the panel (`explorer_panel`; the block detaches and the process keeps running) |
 | `\u{f021}` refresh | Redraw now, without waiting for the next tick |
@@ -638,9 +639,9 @@ file tree's rows are the one exception (see below).
 | A tree row (files view) | A directory expands/collapses (closed/open folder icon); a file opens its content in a viewer pane in the content area (above the terminal, like frex) |
 | The shown file's `◂ back` row | Fallback only (no Rex): return from the inline file view to the tree |
 
-### The two views
+### The three views
 
-The content area has two views, and the first two icons pick between them.
+The content area has three views, and the first three icons pick between them.
 The current view's icon is bright white while the other view and utility
 icons are dim white, matching the native white logos used in
 `SPACES`/`HISTORY`; the 3-column slot's padding stays uncoloured (no
@@ -651,6 +652,17 @@ filled/reversed hover box).
   now the Workspace Explorer: sessions, agents, history, projects and nested
   repositories (see **The Workspace Explorer (Tab1)** above). It contains no
   file tree, filenames or previews.
+- **Git (Tab3)** shows the Repository header only in this phase: repository
+  name, branch (detached short SHA or `unborn <branch>`), `↑ahead ↓behind`
+  when an upstream exists, and a dirty marker (`●`). The repository follows
+  the Files rule: the focused terminal's cwd resolved to its work tree root,
+  else the selected project's root; a non-repo cwd shows a dim
+  `not a git repository`. Probes run on the panel's existing refresh tick
+  gated by the process-free `RepoStamp`, so an unchanged repository costs no
+  `git` process. Clicking the header opens or reuses the floating Git
+  workspace layer for the Changes view (`git-workspace-open`, run on the
+  panel's `ActionWorker`). CHANGES, COMMITS, BRANCHES, TAGS and STASHES
+  sections arrive in later phases.
 - **Files** replaces the whole content area with the file tree of the
   terminal's current working directory — the focused pane of the panel's
   window (or the sibling pane when the panel itself has focus), asked of

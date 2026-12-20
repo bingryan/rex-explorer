@@ -80,6 +80,7 @@ evidence and adapt instead of guessing.
 | `explorer_panel_menu` | picker | Toggle sidebar or move it left/right |
 | `explorer_session_switch` | picker / arg | Switch to a live session (optional `args.session_id`) |
 | `explorer_session_new` | input | Create a new named session and foreground it |
+| `explorer_git_open` | none | Open or reuse the floating Git workspace for the focused terminal's repository (optional `args.view`) |
 | `explorer_plugin_<id>` | none | Run a plugin-declared action through `plugin run <id>` |
 
 `explorer_panel` has a default binding (`panel_key`). `explorer_panel_menu` has
@@ -115,6 +116,22 @@ managed by Rex. It supports Tab1 Workspace Explorer (`SPACES`, `AGENTS`,
 `HISTORY`, `PROJECTS`) and Tab2 Files plus a separate viewer pane. See
 `docs/right-sidebar.md` and `docs/panel-mouse.md` for layout, input, and
 lifecycle details.
+
+### Git workspace pane
+
+`explorer_git_open` shells out to
+`rex-explorer git-workspace-open --session <id> --repo <cwd> --view <view> --format json`,
+which finds the active window's floating layer labelled `rex-explorer git`:
+minimized layers are restored and focused, normal layers are focused, and
+both receive a `navigate` request over the pane's control socket. When no
+layer exists it creates one with `session.new_layer` running
+`rex-explorer git-workspace --session <id> --repo <root> --view …` directly
+(no tty shell wrapper). The pane (`crates/cli/src/git_workspace/`) owns its
+workspace state, placeholder views, rendering, input, layer drag/minimize/
+maximize/close controls, debounced bounds preference, and the control socket
+plus per-session state file (`rex-explorer-git-<session>.json`). Its sidebar
+entry point is Tab3's Repository header; the `explorer_git_confirm` and
+`explorer_git_input` dialog actions arrive with the Changes phase.
 
 `rex-explorer status --project <id> [--refresh N] [--color auto|always|never]`
 renders a primary-screen status pane: header (name, path, session),

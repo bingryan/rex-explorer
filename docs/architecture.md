@@ -39,8 +39,10 @@ crates/
  ├─ storage          SQLite persistence, append-only migrations, repositories
  ├─ cli              rex-explorer binary, commands, sidebar/viewer/status
  │                   renderers, Rex bridge, history scanner
- │  └─ src/panel/     panel model, sessions, render, run loop, RexClient
- │                    worker, input, menu, files, lifecycle, viewer bridge
+ │  ├─ src/panel/     panel model, sessions, render, run loop, RexClient
+ │  │                 worker, input, menu, files, lifecycle, viewer bridge
+ │  └─ src/git_workspace/  floating Git workspace pane: state, render,
+ │                    input, layer controls, control socket, open path
  ├─ plugin-api       manifest, capabilities, JSON-RPC protocol types
  ├─ plugin-runtime   plugin discovery/validation, process lifecycle, RPC,
  │                   contribution collection, permission policy
@@ -101,6 +103,19 @@ docs/                current documentation; historical notes under docs/archive
   `lifecycle.rs`, and `viewer_bridge.rs` cover context menus, hit/selection
   mapping, tab backfill, and viewer placement. Live width comes from Rex's
   `block size` with an environment/pty fallback (`docs/right-sidebar.md`).
+- **Git workspace pane:** `crates/cli/src/git_workspace/` is the floating
+  layer's interactive pane (`rex-explorer git-workspace`, hidden from help).
+  It renders its own primary-screen frame with ANSI 16 colors and `ESC[K` per
+  row, handles mouse drag on the title/padding rows and minimize/maximize/
+  close controls through `session.resize_layer` / `session.set_layer_state` /
+  `session.close_layer`, persists bounds after a 500 ms quiet period, and
+  listens to one session-scoped `rex events` stream instead of polling
+  `session.view`. A per-block Unix control socket (0600) accepts
+  `navigate`/`refresh` JSON lines from the sidebar and writes a per-session
+  state file (0600). `git-workspace-open` reuses or creates the layer through
+  `session.new_layer`; Tab3's Repository header and the Lua
+  `explorer_git_open` action both call it. Core Git reads come from
+  `crates/core/src/git/`.
 - **File viewer:** `crates/cli/src/viewer.rs` renders a line-numbered,
   syntax-highlighted viewport in a separate pane and accepts wheel scrolling.
   For files that differ from Git `HEAD`, `crates/cli/src/diff.rs` (using
