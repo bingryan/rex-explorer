@@ -2868,6 +2868,33 @@ fn tab3_commits_branches_tags_and_stashes_sections_render_fold_and_click() {
     expanded.insert("git:commits:all".to_string());
     let frame = render_panel_frame(&model, false, 60, &expanded);
     let plain = strip_panel_ansi(&frame.text);
+    assert!(plain.contains("subject 19"), "expanded commits: {plain}");
+    assert!(!plain.contains("subject 20"), "capped at 20: {plain}");
+    assert!(!plain.contains("+15 more"), "{plain}");
+    assert!(plain.contains("◂ show less"), "{plain}");
+    tab3_assert_heading(&frame, "COMMITS", 20, 60);
+    let show_less = click_for_target(&frame, &more_commits).expect("commits show less hit");
+    assert_eq!(
+        hit_at(&frame, show_less.row, show_less.col),
+        Some(&more_commits)
+    );
+    let graph_target = PanelTarget::OpenGitGraph {
+        repo: std::path::PathBuf::from("/work/repo"),
+    };
+    let graph_click = click_for_target(&frame, &graph_target).expect("expanded open graph hit");
+    assert_eq!(
+        hit_at(&frame, graph_click.row, graph_click.col),
+        Some(&graph_target)
+    );
+    let last_commit_row = frame
+        .text
+        .split('\n')
+        .position(|line| line.contains("subject 19"))
+        .expect("last expanded commit row");
+    assert!(
+        graph_click.row > last_commit_row,
+        "Open graph is the last row in the expanded state"
+    );
     assert!(plain.contains("● main  ↑2 ↓1"), "{plain}");
     assert!(plain.contains("origin/main"), "{plain}");
     assert!(plain.contains("v1.0  ccccccc"), "{plain}");
@@ -2930,6 +2957,169 @@ fn git_commit_fixture(index: usize) -> GitCommitRow {
         author_time: 1_700_000_000 - index as i64,
         graph: graph.to_string(),
         graph_lanes: Vec::new(),
+    }
+}
+
+#[test]
+fn tab3_commits_preview_five_rows_more_show_less_fold_and_hits() {
+    let graph_target = PanelTarget::OpenGitGraph {
+        repo: std::path::PathBuf::from("/work/repo"),
+    };
+    for total in [0usize, 3, 5] {
+        let mut header = panel_git_repo("repo", "main", None, false);
+        if let GitHeader::Repository(info) = &mut header {
+            info.commits = (0..total).map(git_commit_fixture).collect();
+        }
+        let model = panel_git_model(header);
+        let frame = render_panel_frame(&model, false, 60, &HashSet::new());
+        let plain = strip_panel_ansi(&frame.text);
+        tab3_assert_heading(&frame, "COMMITS", total, 60);
+        for index in 0..total {
+            assert!(
+                plain.contains(&format!("commit {index}")),
+                "total {total} misses {index}: {plain}"
+            );
+        }
+        assert!(!plain.contains("more"), "no +N more at {total}: {plain}");
+        assert!(
+            !plain.contains("show less"),
+            "no show less at {total}: {plain}"
+        );
+        assert!(plain.contains("Open graph ›"), "total {total}: {plain}");
+        let click = click_for_target(&frame, &graph_target).expect("open graph hit");
+        assert_eq!(hit_at(&frame, click.row, click.col), Some(&graph_target));
+        for index in 0..total {
+            let target = PanelTarget::OpenGitCommit {
+                repo: std::path::PathBuf::from("/work/repo"),
+                oid: format!("{index:040x}"),
+            };
+            let click = click_for_target(&frame, &target).expect("commit row hit");
+            assert_eq!(hit_at(&frame, click.row, click.col), Some(&target));
+        }
+    }
+
+    for total in [6usize, 20, 25] {
+        let mut header = panel_git_repo("repo", "main", None, false);
+        if let GitHeader::Repository(info) = &mut header {
+            info.commits = (0..total).map(git_commit_fixture).collect();
+        }
+        let model = panel_git_model(header);
+        let loaded = total.min(20);
+        let collapsed = HashSet::new();
+        let frame = render_panel_frame(&model, false, 60, &collapsed);
+        let plain = strip_panel_ansi(&frame.text);
+        tab3_assert_heading(&frame, "COMMITS", loaded, 60);
+        for index in 0..5 {
+            assert!(
+                plain.contains(&format!("commit {index}")),
+                "total {total} misses {index}: {plain}"
+            );
+        }
+        assert!(
+            !plain.contains("commit 5"),
+            "preview stops at 5 for {total}: {plain}"
+        );
+        let hidden = loaded - 5;
+        assert!(
+            plain.contains(&format!("+{hidden} more")),
+            "total {total}: {plain}"
+        );
+        assert!(!plain.contains("show less"), "{plain}");
+        assert!(plain.contains("Open graph ›"), "{plain}");
+
+        let more = PanelTarget::MoreGit {
+            section: "commits".into(),
+        };
+        let click = click_for_target(&frame, &more).expect("commits more hit");
+        assert_eq!(hit_at(&frame, click.row, click.col), Some(&more));
+        let graph_click = click_for_target(&frame, &graph_target).expect("open graph hit");
+        assert_eq!(
+            hit_at(&frame, graph_click.row, graph_click.col),
+            Some(&graph_target)
+        );
+        assert!(
+            click.row < graph_click.row,
+            "more row precedes Open graph for {total}"
+        );
+        for index in 0..5 {
+            let target = PanelTarget::OpenGitCommit {
+                repo: std::path::PathBuf::from("/work/repo"),
+                oid: format!("{index:040x}"),
+            };
+            let click = click_for_target(&frame, &target).expect("commit row hit");
+            assert_eq!(hit_at(&frame, click.row, click.col), Some(&target));
+        }
+        let preview_graphs: Vec<String> = (0..5)
+            .map(|index| {
+                let plain = strip_panel_ansi(&frame.text);
+                let subject = format!("commit {index}");
+                let line = plain
+                    .lines()
+                    .find(|line| line.contains(&subject))
+                    .expect("preview commit row");
+                line[..line.find(&subject).unwrap()].to_string()
+            })
+            .collect();
+
+        // Expanded: full loaded list, show less collapses, Open graph last.
+        let expanded = HashSet::from(["git:commits:all".to_string()]);
+        let frame = render_panel_frame(&model, false, 60, &expanded);
+        let plain = strip_panel_ansi(&frame.text);
+        tab3_assert_heading(&frame, "COMMITS", loaded, 60);
+        for index in 0..loaded {
+            assert!(
+                plain.contains(&format!("commit {index}")),
+                "expanded {total} misses {index}: {plain}"
+            );
+        }
+        assert!(!plain.contains("more"), "no +N more expanded: {plain}");
+        assert!(plain.contains("◂ show less"), "{plain}");
+        let show_less = click_for_target(&frame, &more).expect("show less hit");
+        assert_eq!(hit_at(&frame, show_less.row, show_less.col), Some(&more));
+        let graph_click = click_for_target(&frame, &graph_target).expect("expanded open graph hit");
+        assert_eq!(
+            hit_at(&frame, graph_click.row, graph_click.col),
+            Some(&graph_target)
+        );
+        let last = frame
+            .text
+            .split('\n')
+            .position(|line| line.contains(&format!("commit {}", loaded - 1)))
+            .expect("last expanded commit row");
+        assert!(
+            graph_click.row > last,
+            "Open graph last when expanded for {total}"
+        );
+        for index in 0..loaded {
+            let target = PanelTarget::OpenGitCommit {
+                repo: std::path::PathBuf::from("/work/repo"),
+                oid: format!("{index:040x}"),
+            };
+            let click = click_for_target(&frame, &target).expect("expanded commit row hit");
+            assert_eq!(hit_at(&frame, click.row, click.col), Some(&target));
+        }
+        for (index, preview_graph) in preview_graphs.iter().enumerate() {
+            let subject = format!("commit {index}");
+            let line = plain
+                .lines()
+                .find(|line| line.contains(&subject))
+                .expect("expanded commit row");
+            let expanded_graph = &line[..line.find(&subject).unwrap()];
+            assert_eq!(
+                preview_graph, expanded_graph,
+                "graph lanes of row {index} changed on expand for {total}"
+            );
+        }
+
+        // Fold: heading stays, rows/more/show-less/Open graph hidden.
+        let folded = HashSet::from(["git:commits".to_string()]);
+        let frame = render_panel_frame(&model, false, 60, &folded);
+        let plain = strip_panel_ansi(&frame.text);
+        tab3_assert_heading(&frame, "COMMITS", loaded, 60);
+        assert!(!plain.contains("commit 0"), "{plain}");
+        assert!(!plain.contains("more"), "{plain}");
+        assert!(!plain.contains("show less"), "{plain}");
+        assert!(!plain.contains("Open graph ›"), "{plain}");
     }
 }
 
