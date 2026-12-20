@@ -194,7 +194,7 @@ starts a command block directly. The working request (spiked with
 {
   "session_id": "session:<uuid>",
   "window_id": "window:<uuid>",
-  "bounds": [0.14, 0.08, 0.58, 0.80],
+  "bounds": [0.02, 0.06, 0.68, 0.84],
   "focus": true,
   "layout": {
     "block": {
@@ -277,7 +277,21 @@ drag behaviour.
 
 ### 5.4 Bounds persistence
 
-- Default: `[0.14, 0.08, 0.58, 0.80]` (centered, palette-like).
+- Default when no saved bounds exist (and for restore after maximize when
+  nothing was saved): width 68 %, height 84 %, centered in the content area
+  beside the sidebar, not the whole window.
+  - Right sidebar: `[0.02, 0.06, 0.68, 0.84]`
+  - Left sidebar: `[0.30, 0.06, 0.68, 0.84]`
+  - No sidebar in the window: `[0.16, 0.06, 0.68, 0.84]`
+
+  The open path detects the sidebar from the target window's tiled layout in
+  `session.view` (a block whose label/command is `rex-explorer panel`) and
+  its side from its rect (`x > 0.5` → right); the layer is centered in the
+  remaining content area. If the sidebar is wider than 30 % of the window,
+  keep `w = 0.68` and clamp `x` so the layer stays inside the window;
+  overlap is acceptable then.
+- Saved bounds (`git-workspace-bounds.json`) win when present and valid; an
+  invalid saved file falls back to the rule above.
 - After a drag or resize settles (no change for 500 ms), the pane saves the
   bounds as a UI preference, keyed by nothing but "git workspace". No
   per-repository bounds.

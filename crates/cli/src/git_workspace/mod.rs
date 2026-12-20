@@ -687,8 +687,11 @@ pub fn run(
 
     let rex: Arc<dyn layer::RexLayer> = Arc::new(layer::SystemRexLayer::new());
     let bounds_file = layer::bounds_path(&crate::data_dir());
-    let saved = layer::load_bounds(&bounds_file).unwrap_or(layer::DEFAULT_BOUNDS);
-    let mut layers = layer::LayerController::with_trace(saved, layer::DragTrace::from_env());
+    let saved = layer::load_bounds(&bounds_file);
+    let mut layers = layer::LayerController::with_trace(
+        saved.unwrap_or(layer::DEFAULT_BOUNDS),
+        layer::DragTrace::from_env(),
+    );
     let own_block = std::env::var("REX_BLOCK")
         .ok()
         .map(|b| b.trim().to_string())

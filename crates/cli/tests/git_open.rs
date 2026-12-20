@@ -131,6 +131,219 @@ fn log_text(fx: &Fixture) -> String {
     std::fs::read_to_string(&fx.log).unwrap_or_default()
 }
 
+fn data_root(home: &Path) -> PathBuf {
+    if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/rex-explorer")
+    } else {
+        home.join(".local/share/rex-explorer")
+    }
+}
+
+fn view_with_sidebar(sidebar: Option<[f64; 4]>) -> Value {
+    let mut blocks = vec![json!({"block_id": "block:term", "label": "shell"})];
+    let mut layout = json!({
+        "rect": [0, 0, 1, 1],
+        "block_id": "block:term"
+    });
+    if let Some(rect) = sidebar {
+        blocks.push(json!({
+            "block_id": "block:panel",
+            "label": "rex-explorer panel"
+        }));
+        layout = json!({
+            "rect": [0, 0, 1, 1],
+            "split": {
+                "direction": "horizontal",
+                "ratio": 0.72,
+                "before": {
+                    "rect": [0, 0, 1.0 - rect[2], 1],
+                    "block_id": "block:term"
+                },
+                "after": {
+                    "rect": rect,
+                    "block_id": "block:panel"
+                }
+            }
+        });
+    }
+    json!({
+        "active_window_id": "window:w1",
+        "windows": [{
+            "window_id": "window:w1",
+            "layers": [{
+                "layer_id": "layer:tiled",
+                "kind": "tiled",
+                "bounds": [0, 0, 1, 1],
+                "layout": layout,
+                "blocks": blocks
+            }]
+        }]
+    })
+}
+
+fn new_layer_request(fx: &Fixture) -> Value {
+    let log = log_text(fx);
+    let mut lines = log.lines();
+    while let Some(line) = lines.next() {
+        if line == "session.new_layer" {
+            let args = lines.next().expect("new_layer args after method");
+            return serde_json::from_str(args).expect("new_layer args JSON");
+        }
+    }
+    panic!("no session.new_layer call in log: {log}");
+}
+
+fn open_new_layer_with_view(sidebar: Option<[f64; 4]>) -> (Fixture, Value) {
+    let block_id = format!("block:git-open-bounds-{}", unique_suffix());
+    let fx = fixture(&block_id, None, Some(view_with_sidebar(sidebar)));
+    let out = command(
+        &fx,
+        &[
+            "git-workspace-open",
+            "--session",
+            "session:test",
+            "--repo",
+            fx.repo.to_str().unwrap(),
+            "--format",
+            "json",
+        ],
+    )
+    .output()
+    .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let request = new_layer_request(&fx);
+    let _ = std::fs::remove_file(socket::state_path("block:new"));
+    (fx, request)
+}
+
+#[test]
+fn git_workspace_open_default_bounds_avoid_right_sidebar() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !git_available() {
+        return;
+    }
+    let (_fx, request) = open_new_layer_with_view(Some([0.72, 0.0, 0.28, 1.0]));
+    assert_eq!(request["bounds"], json!([0.02, 0.06, 0.68, 0.84]));
+}
+
+#[test]
+fn git_workspace_open_default_bounds_avoid_left_sidebar() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !git_available() {
+        return;
+    }
+    let (_fx, request) = open_new_layer_with_view(Some([0.0, 0.0, 0.28, 1.0]));
+    assert_eq!(request["bounds"], json!([0.30, 0.06, 0.68, 0.84]));
+}
+
+#[test]
+fn git_workspace_open_default_bounds_center_without_sidebar() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !git_available() {
+        return;
+    }
+    let (_fx, request) = open_new_layer_with_view(None);
+    assert_eq!(request["bounds"], json!([0.16, 0.06, 0.68, 0.84]));
+}
+
+#[test]
+fn git_workspace_open_default_bounds_clamp_an_extra_wide_sidebar() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !git_available() {
+        return;
+    }
+    let (_fx, right) = open_new_layer_with_view(Some([0.60, 0.0, 0.40, 1.0]));
+    assert_eq!(right["bounds"], json!([0.0, 0.06, 0.68, 0.84]));
+    let (_fx, left) = open_new_layer_with_view(Some([0.0, 0.0, 0.40, 1.0]));
+    assert_eq!(left["bounds"], json!([0.32, 0.06, 0.68, 0.84]));
+}
+
+#[test]
+fn git_workspace_open_saved_bounds_win_over_sidebar_rule() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !git_available() {
+        return;
+    }
+    let block_id = format!("block:git-open-saved-{}", unique_suffix());
+    let fx = fixture(
+        &block_id,
+        None,
+        Some(view_with_sidebar(Some([0.72, 0.0, 0.28, 1.0]))),
+    );
+    let dir = data_root(&fx.home);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("git-workspace-bounds.json"),
+        r#"{"bounds":[0.2,0.1,0.5,0.6]}"#,
+    )
+    .unwrap();
+    let out = command(
+        &fx,
+        &[
+            "git-workspace-open",
+            "--session",
+            "session:test",
+            "--repo",
+            fx.repo.to_str().unwrap(),
+            "--format",
+            "json",
+        ],
+    )
+    .output()
+    .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let request = new_layer_request(&fx);
+    assert_eq!(request["bounds"], json!([0.2, 0.1, 0.5, 0.6]));
+    let _ = std::fs::remove_file(socket::state_path("block:new"));
+}
+
+#[test]
+fn git_workspace_open_invalid_saved_bounds_fall_back_to_sidebar_rule() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !git_available() {
+        return;
+    }
+    let block_id = format!("block:git-open-bad-saved-{}", unique_suffix());
+    let fx = fixture(
+        &block_id,
+        None,
+        Some(view_with_sidebar(Some([0.72, 0.0, 0.28, 1.0]))),
+    );
+    let dir = data_root(&fx.home);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("git-workspace-bounds.json"), "not json").unwrap();
+    let out = command(
+        &fx,
+        &[
+            "git-workspace-open",
+            "--session",
+            "session:test",
+            "--repo",
+            fx.repo.to_str().unwrap(),
+            "--format",
+            "json",
+        ],
+    )
+    .output()
+    .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let request = new_layer_request(&fx);
+    assert_eq!(request["bounds"], json!([0.02, 0.06, 0.68, 0.84]));
+    let _ = std::fs::remove_file(socket::state_path("block:new"));
+}
+
 #[test]
 fn git_workspace_open_reuses_a_minimized_layer() {
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());

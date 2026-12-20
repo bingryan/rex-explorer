@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use rex_explorer_core::git::repo::{Oid, RepoPath, discover};
 
-use super::layer::{self, DEFAULT_BOUNDS, WORKSPACE_LABEL};
+use super::layer::{self, WORKSPACE_LABEL};
 use super::socket;
 use super::{OpenSide, OpenView};
 
@@ -260,8 +260,8 @@ pub fn open(
         .and_then(|window| window.get("window_id").and_then(|v| v.as_str()))
         .ok_or_else(|| anyhow::anyhow!("the session has no windows to open a layer in"))?;
 
-    let bounds =
-        layer::load_bounds(&layer::bounds_path(&crate::data_dir())).unwrap_or(DEFAULT_BOUNDS);
+    let bounds = layer::load_bounds(&layer::bounds_path(&crate::data_dir()))
+        .unwrap_or_else(|| layer::default_bounds_for_window(&view_reply, window_id));
     let mut command = vec![
         current_exe(),
         "git-workspace".to_string(),

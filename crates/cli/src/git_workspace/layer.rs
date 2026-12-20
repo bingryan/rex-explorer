@@ -19,9 +19,13 @@ use serde_json::{Value, json};
 
 /// The block label the workspace layer carries.
 pub const WORKSPACE_LABEL: &str = "rex-explorer git";
-/// Default bounds when no preference has been saved.
-pub const DEFAULT_BOUNDS: Bounds = [0.14, 0.08, 0.58, 0.80];
-/// Maximized bounds toggled by the title-bar button.
+/// The panel block label used to detect the sidebar in a tiled layout.
+const PANEL_LABEL: &str = "rex-explorer panel";
+/// Default bounds when no preference has been saved and no sidebar is present
+/// (68 % width, 84 % height, centered in the whole window).
+pub const DEFAULT_BOUNDS: Bounds = [0.16, 0.06, 0.68, 0.84];
+/// Maximized bounds toggled by the title-bar button; restore returns to the
+/// saved bounds, or to the sidebar-aware default when none was saved.
 pub const MAXIMIZED_BOUNDS: Bounds = [0.02, 0.03, 0.96, 0.94];
 /// Quiet period before saving bounds.
 pub const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
