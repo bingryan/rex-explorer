@@ -485,6 +485,9 @@ fn approx_bounds(a: Bounds, b: Bounds) -> bool {
     a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-9)
 }
 
+/// Safety cap on consecutive top-edge push steps without a new motion event.
+const MAX_EDGE_PUSH_STEPS: u32 = 200;
+
 #[derive(Debug, Clone, Copy)]
 struct DragState {
     grab_x: f64,
@@ -505,6 +508,12 @@ struct DragState {
     requested_row: i64,
     in_flight: bool,
     pending_p: Option<(f64, f64, Instant)>,
+    /// Whether the last accepted motion event reported the pane's top row.
+    last_y_zero: bool,
+    /// Whether the top-edge push should keep stepping after each landed move.
+    edge_push: bool,
+    /// Consecutive push steps since the last new motion event.
+    push_steps: u32,
 }
 
 impl DragState {
@@ -533,9 +542,7 @@ impl DragState {
     fn live_target(&mut self, x: f64, y: f64) -> (i64, i64) {
         let abs_x = self.origin_col as f64 + x;
         let abs_y = self.origin_row as f64 + y;
-        self.last_abs_x = abs_x;
-        self.last_abs_y = abs_y;
-        self.target_from_abs(abs_x, abs_y)
+        self.resolve_motion(y, abs_x, abs_y)
     }
 
     /// Target origin from a motion event captured while a resize was in
@@ -554,15 +561,40 @@ impl DragState {
         } else {
             (old_x, old_y)
         };
-        self.last_abs_x = abs_x;
-        self.last_abs_y = abs_y;
-        self.target_from_abs(abs_x, abs_y)
+        self.resolve_motion(y, abs_x, abs_y)
     }
 
-    fn target_from_abs(&self, abs_x: f64, abs_y: f64) -> (i64, i64) {
+    /// Resolve one motion event at pane `(x, y)` against an absolute cursor
+    /// position. Only the top edge needs edge push: the drag handle is the
+    /// pane's top two rows, and pane-relative mouse reports cannot go above
+    /// row 0, so upward travel stalls once the pointer leaves the top edge
+    /// (the terminal either clamps `y` to 0 or stops reporting motion).
+    /// Left, right and down have room inside the pane, so they never need a
+    /// synthetic push.
+    fn resolve_motion(&mut self, y: f64, abs_x: f64, abs_y: f64) -> (i64, i64) {
+        self.last_abs_x = abs_x;
+        self.last_abs_y = abs_y;
+        self.push_steps = 0;
         let col = (abs_x - self.grab_x).round() as i64;
-        let row = (abs_y - self.grab_y).round() as i64;
-        self.clamp_origin(col, row)
+        let raw_row = (abs_y - self.grab_y).round() as i64;
+        if y == 0.0 {
+            let previous_at_top = self.last_y_zero;
+            self.last_y_zero = true;
+            if raw_row < self.origin_row || previous_at_top {
+                self.edge_push = true;
+            }
+        } else {
+            self.last_y_zero = false;
+            self.edge_push = false;
+        }
+        if self.edge_push {
+            if self.origin_row <= 0 {
+                self.edge_push = false;
+                return self.clamp_origin(col, 0);
+            }
+            return self.clamp_origin(col, self.origin_row - 1);
+        }
+        self.clamp_origin(col, raw_row)
     }
 }
 
@@ -713,6 +745,9 @@ impl LayerController {
             requested_row: 0,
             in_flight: false,
             pending_p: None,
+            last_y_zero: y == 0,
+            edge_push: false,
+            push_steps: 0,
         };
         let origin_col = (bounds[0] * window_cols).round() as i64;
         let origin_row = (bounds[1] * window_rows).round() as i64;
@@ -744,6 +779,7 @@ impl LayerController {
     pub fn drag_move(&mut self, x: usize, y: usize, now: Instant) -> Option<Bounds> {
         let (col, row) = {
             let drag = self.drag.as_mut()?;
+            drag.push_steps = 0;
             if drag.in_flight {
                 drag.pending_p = Some((x as f64, y as f64, now));
                 return None;
@@ -798,10 +834,22 @@ impl LayerController {
             drag.previous_row = old.1;
             drag.in_flight = false;
             let landed_bounds = read_back.map(|_| drag.bounds_for(col, row));
-            let pending = drag.pending_p.take().map(|(x, y, now)| {
+            let pending = if let Some((x, y, now)) = drag.pending_p.take() {
                 let (target_col, target_row) = drag.replay_target(x, y);
-                (target_col, target_row, now)
-            });
+                Some((target_col, target_row, now))
+            } else if drag.edge_push {
+                if drag.origin_row <= 0 || drag.push_steps >= MAX_EDGE_PUSH_STEPS {
+                    drag.edge_push = false;
+                    None
+                } else {
+                    drag.push_steps += 1;
+                    let col = (drag.last_abs_x - drag.grab_x).round() as i64;
+                    let (col, row) = drag.clamp_origin(col, drag.origin_row - 1);
+                    Some((col, row, Instant::now()))
+                }
+            } else {
+                None
+            };
             (pending, landed_bounds)
         };
         if let Some(bounds) = landed_bounds {
@@ -1124,7 +1172,8 @@ mod tests {
         assert!(ctl.drag_start(10, 1, 50, 24));
         let far_left = ctl.drag_move(0, 0, t0).expect("move");
         assert!(far_left[0] >= 0.0 && far_left[1] >= 0.0, "{far_left:?}");
-        ctl.finish_resize();
+        // Motion at the top row starts the edge push; drain it to the top.
+        while ctl.finish_resize().is_some() {}
         let far_right = ctl.drag_move(1000, 1000, t0).expect("move");
         assert!((far_right[0] - 0.5).abs() < 1e-9, "{far_right:?}");
         assert!((far_right[1] - 0.4).abs() < 1e-9, "{far_right:?}");
@@ -1349,26 +1398,65 @@ mod tests {
         )
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum EdgeMode {
+        /// The terminal clamps y to the pane's top row above the pane.
+        Clamp,
+        /// The terminal sends no motion events above the pane.
+        Drop,
+    }
+
     struct SimResult {
         final_origin: (i64, i64),
         actual_origins: Vec<(i64, i64)>,
         requested_origins: Vec<(i64, i64)>,
         final_bounds: Bounds,
+        requests_after_release: usize,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct SimSetup {
+        window: (usize, usize),
+        layer: (usize, usize),
+        origin: (i64, i64),
+        grab: (usize, usize),
+        chrome: (i64, i64),
+        edge: EdgeMode,
+        release_after_path: bool,
+    }
+
+    fn sim_setup(
+        window: (usize, usize),
+        layer: (usize, usize),
+        origin: (i64, i64),
+        grab: (usize, usize),
+        chrome: (i64, i64),
+    ) -> SimSetup {
+        SimSetup {
+            window,
+            layer,
+            origin,
+            grab,
+            chrome,
+            edge: EdgeMode::Clamp,
+            release_after_path: false,
+        }
     }
 
     /// Deterministic drag simulator: the terminal reports pane coordinates
     /// relative to the layer's actual origin (plus an optional chrome
     /// offset), and the fake Rex applies each resize after `latency` motion
     /// events, snapping the requested bounds to whole cells.
-    fn simulate_drag(
-        window: (usize, usize),
-        layer: (usize, usize),
-        origin: (i64, i64),
-        grab: (usize, usize),
-        chrome: (i64, i64),
-        latency: usize,
-        path: &[(i64, i64)],
-    ) -> SimResult {
+    fn simulate_drag(setup: SimSetup, latency: usize, path: &[(i64, i64)]) -> SimResult {
+        let SimSetup {
+            window,
+            layer,
+            origin,
+            grab,
+            chrome,
+            edge,
+            release_after_path,
+        } = setup;
         let bounds = [
             origin.0 as f64 / window.0 as f64,
             origin.1 as f64 / window.1 as f64,
@@ -1398,12 +1486,17 @@ mod tests {
                 if let Some(next) = ctl.finish_resize() {
                     let target = snap_origin(next, window);
                     requested_origins.push(target);
-                    pending.push((step + latency, target));
+                    pending.push((step + 1 + latency, target));
                 }
             }
             let pane_col = cursor_col - actual.0 - chrome.0;
             let pane_row = cursor_row - actual.1 - chrome.1;
-            assert!(pane_col >= 0 && pane_row >= 0, "negative pane coords");
+            let pane_row = match edge {
+                EdgeMode::Clamp => pane_row.max(0),
+                EdgeMode::Drop if pane_row < 0 => continue,
+                EdgeMode::Drop => pane_row,
+            };
+            assert!(pane_col >= 0, "negative pane col");
             let next = ctl.drag_move(
                 pane_col as usize,
                 pane_row as usize,
@@ -1415,6 +1508,10 @@ mod tests {
                 pending.push((step + 1 + latency, target));
             }
         }
+        if release_after_path {
+            ctl.drag_cancel();
+        }
+        let mut requests_after_release = 0usize;
         while !pending.is_empty() || ctl.resize_in_flight() {
             if !pending.is_empty() {
                 let pos = pending
@@ -1428,6 +1525,9 @@ mod tests {
                 actual_origins.push(actual);
             }
             if let Some(next) = ctl.finish_resize() {
+                if release_after_path {
+                    requests_after_release += 1;
+                }
                 let target = snap_origin(next, window);
                 requested_origins.push(target);
                 pending.push((usize::MAX, target));
@@ -1440,6 +1540,7 @@ mod tests {
             actual_origins,
             requested_origins,
             final_bounds: ctl.current_bounds,
+            requests_after_release,
         }
     }
 
@@ -1470,7 +1571,8 @@ mod tests {
             ];
             for (name, path) in &paths {
                 for latency in [0usize, 1, 3, 8] {
-                    let result = simulate_drag(window, layer, origin, grab, chrome, latency, path);
+                    let setup = sim_setup(window, layer, origin, grab, chrome);
+                    let result = simulate_drag(setup, latency, path);
                     let last = *path.last().unwrap();
                     let travel = (last.0 - base.0, last.1 - base.1);
                     let max_col = window.0 as i64 - layer.0 as i64;
@@ -1517,5 +1619,183 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn assert_monotonic_up_and_in_bounds(
+        result: &SimResult,
+        window: (usize, usize),
+        layer: (usize, usize),
+        label: &str,
+    ) {
+        let max_col = window.0 as i64 - layer.0 as i64;
+        for origins in [&result.actual_origins, &result.requested_origins] {
+            for pair in origins.windows(2) {
+                assert!(
+                    pair[1].0 <= pair[0].0 && pair[1].1 <= pair[0].1,
+                    "not moving up/left monotonically on {label}: {origins:?}"
+                );
+            }
+            for &(col, row) in origins {
+                assert!(
+                    (0..=max_col).contains(&col) && row >= 0,
+                    "origin out of window on {label}: col={col} row={row}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn drag_simulator_pushes_up_at_the_top_edge() {
+        let window = (168, 50);
+        let layer = (80, 20);
+        let origin = (20, 10);
+        let max_col = window.0 as i64 - layer.0 as i64;
+        for edge in [EdgeMode::Clamp, EdgeMode::Drop] {
+            for chrome in [(0i64, 0i64), (1, 1)] {
+                for latency in [0usize, 1, 3, 8] {
+                    let label = format!("edge={edge:?} chrome={chrome:?} latency={latency}");
+
+                    // Straight up from a row-0 grab. The first motion event
+                    // is still on the top row; the rest leave the pane.
+                    let grab = (30usize, 0usize);
+                    let base = (
+                        origin.0 + chrome.0 + grab.0 as i64,
+                        origin.1 + chrome.1 + grab.1 as i64,
+                    );
+                    let mut path = vec![(base.0, base.1)];
+                    path.extend((1..=15).map(|i| (base.0, base.1 - i)));
+                    let setup = SimSetup {
+                        edge,
+                        ..sim_setup(window, layer, origin, grab, chrome)
+                    };
+                    let result = simulate_drag(setup, latency, &path);
+                    assert_eq!(result.final_origin, (origin.0, 0), "row0 grab {label}");
+                    assert_monotonic_up_and_in_bounds(&result, window, layer, &label);
+                    assert_eq!(
+                        snap_origin(result.final_bounds, window),
+                        result.final_origin,
+                        "bounds disagree on row0 grab {label}"
+                    );
+
+                    // Straight up from a row-1 grab.
+                    let grab = (30usize, 1usize);
+                    let base = (
+                        origin.0 + chrome.0 + grab.0 as i64,
+                        origin.1 + chrome.1 + grab.1 as i64,
+                    );
+                    let setup = SimSetup {
+                        edge,
+                        ..sim_setup(window, layer, origin, grab, chrome)
+                    };
+                    let path: Vec<(i64, i64)> = (1..=15).map(|i| (base.0, base.1 - i)).collect();
+                    let result = simulate_drag(setup, latency, &path);
+                    assert_eq!(result.final_origin, (origin.0, 0), "row1 grab {label}");
+                    assert_monotonic_up_and_in_bounds(&result, window, layer, &label);
+
+                    // Up-left diagonal: horizontal tracking continues from
+                    // the absolute model while the top edge pushes up.
+                    let path: Vec<(i64, i64)> =
+                        (1..=15).map(|i| (base.0 - i, base.1 - i)).collect();
+                    let result = simulate_drag(setup, latency, &path);
+                    let travel_left = 15;
+                    assert_eq!(result.final_origin.1, 0, "diagonal {label}");
+                    if edge == EdgeMode::Clamp {
+                        assert_eq!(
+                            result.final_origin.0,
+                            (origin.0 - travel_left).clamp(0, max_col),
+                            "diagonal x {label}"
+                        );
+                    } else {
+                        assert!(
+                            result.final_origin.0 < origin.0,
+                            "diagonal dropped-edge x should still move left: {label}"
+                        );
+                        assert!(
+                            result.final_origin.0 >= origin.0 - travel_left,
+                            "diagonal x exceeded travel: {label}"
+                        );
+                    }
+                    assert_monotonic_up_and_in_bounds(&result, window, layer, &label);
+
+                    // Up then release: the push stops at release instead of
+                    // running to the window top.
+                    let path: Vec<(i64, i64)> = (1..=3).map(|i| (base.0, base.1 - i)).collect();
+                    let setup = SimSetup {
+                        edge,
+                        release_after_path: true,
+                        ..sim_setup(window, layer, origin, grab, chrome)
+                    };
+                    let result = simulate_drag(setup, latency, &path);
+                    assert_eq!(
+                        result.requests_after_release, 0,
+                        "push continued after release {label}"
+                    );
+                    assert_eq!(result.final_origin.0, origin.0, "release x {label}");
+                    assert!(
+                        result.final_origin.1 > 0 && result.final_origin.1 < origin.1,
+                        "release should stop before the top {label}: {:?}",
+                        result.final_origin
+                    );
+                    assert!(
+                        result.final_origin.1 >= origin.1 - 3,
+                        "release moved further than travel {label}: {:?}",
+                        result.final_origin
+                    );
+                    assert_monotonic_up_and_in_bounds(&result, window, layer, &label);
+
+                    // Up to the window top: stops at row 0 without overshoot.
+                    let path: Vec<(i64, i64)> = (1..=10).map(|i| (base.0, base.1 - i)).collect();
+                    let setup = SimSetup {
+                        edge,
+                        ..sim_setup(window, layer, origin, grab, chrome)
+                    };
+                    let result = simulate_drag(setup, latency, &path);
+                    assert_eq!(result.final_origin, (origin.0, 0), "to top {label}");
+                    assert_eq!(
+                        result.requested_origins.last(),
+                        Some(&(origin.0, 0)),
+                        "push did not stop at the top {label}"
+                    );
+                    assert_monotonic_up_and_in_bounds(&result, window, layer, &label);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn edge_push_stops_after_cap_without_new_motion() {
+        let window = (168, 1000);
+        let layer = (80, 20);
+        let origin = (20, 500);
+        let bounds = [
+            origin.0 as f64 / window.0 as f64,
+            origin.1 as f64 / window.1 as f64,
+            layer.0 as f64 / window.0 as f64,
+            layer.1 as f64 / window.1 as f64,
+        ];
+        let mut ctl = LayerController::new(bounds);
+        ctl.set_pane_cells(layer.0, layer.1);
+        ctl.set_initial_layer(OwnLayer {
+            window_id: "window:w".into(),
+            layer_id: "layer:l".into(),
+            bounds,
+            state: LayerState::Normal,
+        });
+        assert!(ctl.drag_start(30, 0, layer.0, layer.1));
+        let now = Instant::now();
+        assert!(ctl.drag_move(30, 0, now).is_some(), "push starts");
+        let mut steps = 1u32;
+        while ctl.finish_resize().is_some() {
+            steps += 1;
+            assert!(
+                steps <= MAX_EDGE_PUSH_STEPS + 1,
+                "edge push never hit the safety cap"
+            );
+        }
+        assert_eq!(steps, MAX_EDGE_PUSH_STEPS + 1);
+        assert!(!ctl.resize_in_flight());
+        let row = (ctl.current_bounds[1] * window.1 as f64).round() as i64;
+        assert_eq!(row, origin.1 - steps as i64);
+        assert!(row > 0, "cap should stop before the window top: {row}");
     }
 }
