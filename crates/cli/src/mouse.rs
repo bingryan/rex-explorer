@@ -25,10 +25,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// events) plus `?25l` hiding the terminal cursor: a live panel is painted
 /// output, not a prompt, and the visible cursor box under the frame looked
 /// like an input.
-const MOUSE_ON: &[u8] = b"\x1b[?1006h\x1b[?1003h\x1b[?1000h\x1b[?25l";
+const MOUSE_ON: &[u8] = b"\x1b[?1006h\x1b[?1004h\x1b[?1003h\x1b[?1002h\x1b[?1000h\x1b[?25l";
 /// The same modes off, the hand pointer reset, and the cursor visible again
 /// on exit.
-const MOUSE_OFF: &[u8] = b"\x1b[?25h\x1b]22;default\x1b\\\x1b[?1003l\x1b[?1000l\x1b[?1006l";
+const MOUSE_OFF: &[u8] =
+    b"\x1b[?25h\x1b]22;default\x1b\\\x1b[?1004l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?1006l";
 
 /// A mouse press at a 0-based terminal cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +81,11 @@ pub enum PanelInput {
     RightClick(Click),
     /// Pointer motion at a 0-based cell. Used only for the hand pointer.
     Hover(Click),
+    /// Left-button motion (drag) at a 0-based cell. The workspace pane uses
+    /// this to drag its floating layer; the panel treats it as hover.
+    Drag(Click),
+    /// Terminal focus gained (`ESC[I`) or lost (`ESC[O`).
+    Focus(bool),
     Scroll(Scroll),
     Key(Key),
     /// A Rex event said the panel's data changed; redraw without waiting
@@ -101,6 +107,7 @@ enum SgrEvent {
     LeftPress { x: usize, y: usize },
     RightPress { x: usize, y: usize },
     Move { x: usize, y: usize },
+    Drag { x: usize, y: usize },
     Wheel(Scroll),
 }
 
@@ -137,7 +144,11 @@ fn parse_sgr(payload: &[u8], final_byte: u8) -> Option<SgrEvent> {
         _ => {}
     }
     if base & 32 != 0 {
-        // Motion report (1003): 35 is no-button motion; 32..34 are drags.
+        // Motion report: 32 is left-button drag (1002/1003), 35 is
+        // no-button motion; right/middle drags stay hover-like.
+        if base & 0b11 == 0 {
+            return Some(SgrEvent::Drag { x, y });
+        }
         return Some(SgrEvent::Move { x, y });
     }
     match base {
@@ -171,8 +182,10 @@ enum RawEvent {
     LeftPress { x: usize, y: usize },
     RightPress { x: usize, y: usize },
     Move { x: usize, y: usize },
+    Drag { x: usize, y: usize },
     Wheel(Scroll),
     Key(Key),
+    Focus(bool),
 }
 
 impl SgrReader {
@@ -212,6 +225,7 @@ impl SgrReader {
                                     SgrEvent::LeftPress { x, y } => RawEvent::LeftPress { x, y },
                                     SgrEvent::RightPress { x, y } => RawEvent::RightPress { x, y },
                                     SgrEvent::Move { x, y } => RawEvent::Move { x, y },
+                                    SgrEvent::Drag { x, y } => RawEvent::Drag { x, y },
                                     SgrEvent::Wheel(scroll) => RawEvent::Wheel(scroll),
                                 });
                             }
@@ -250,15 +264,21 @@ impl SgrReader {
                             i += 1;
                             continue;
                         }
-                        let key = match &bytes[i..=j] {
-                            b"\x1b[A" => Some(Key::Up),
-                            b"\x1b[B" => Some(Key::Down),
-                            b"\x1b[5~" => Some(Key::PageUp),
-                            b"\x1b[6~" => Some(Key::PageDown),
-                            _ => None,
-                        };
-                        if let Some(key) = key {
-                            out.push(RawEvent::Key(key));
+                        match &bytes[i..=j] {
+                            b"\x1b[I" => out.push(RawEvent::Focus(true)),
+                            b"\x1b[O" => out.push(RawEvent::Focus(false)),
+                            _ => {
+                                let key = match &bytes[i..=j] {
+                                    b"\x1b[A" => Some(Key::Up),
+                                    b"\x1b[B" => Some(Key::Down),
+                                    b"\x1b[5~" => Some(Key::PageUp),
+                                    b"\x1b[6~" => Some(Key::PageDown),
+                                    _ => None,
+                                };
+                                if let Some(key) = key {
+                                    out.push(RawEvent::Key(key));
+                                }
+                            }
                         }
                         i = j + 1;
                         continue;
@@ -303,8 +323,9 @@ impl SgrReader {
                 RawEvent::LeftPress { x, y } => Some(SgrEvent::LeftPress { x, y }),
                 RawEvent::RightPress { x, y } => Some(SgrEvent::RightPress { x, y }),
                 RawEvent::Move { x, y } => Some(SgrEvent::Move { x, y }),
+                RawEvent::Drag { x, y } => Some(SgrEvent::Drag { x, y }),
                 RawEvent::Wheel(scroll) => Some(SgrEvent::Wheel(scroll)),
-                RawEvent::Key(_) => None,
+                RawEvent::Key(_) | RawEvent::Focus(_) => None,
             })
             .collect()
     }
@@ -324,7 +345,10 @@ impl SgrReader {
                     row: y - 1,
                     col: x - 1,
                 }),
-                SgrEvent::RightPress { .. } | SgrEvent::Move { .. } | SgrEvent::Wheel(_) => None,
+                SgrEvent::RightPress { .. }
+                | SgrEvent::Move { .. }
+                | SgrEvent::Drag { .. }
+                | SgrEvent::Wheel(_) => None,
             })
             .collect()
     }
@@ -338,7 +362,8 @@ impl SgrReader {
                 SgrEvent::Wheel(scroll) => Some(scroll),
                 SgrEvent::LeftPress { .. }
                 | SgrEvent::RightPress { .. }
-                | SgrEvent::Move { .. } => None,
+                | SgrEvent::Move { .. }
+                | SgrEvent::Drag { .. } => None,
             })
             .collect()
     }
@@ -406,8 +431,13 @@ impl SgrReader {
                     row: y - 1,
                     col: x - 1,
                 }),
+                RawEvent::Drag { x, y } => PanelInput::Drag(Click {
+                    row: y - 1,
+                    col: x - 1,
+                }),
                 RawEvent::Wheel(scroll) => PanelInput::Scroll(scroll),
                 RawEvent::Key(key) => PanelInput::Key(key),
+                RawEvent::Focus(gained) => PanelInput::Focus(gained),
             })
             .collect()
     }
@@ -835,12 +865,29 @@ mod tests {
         );
         assert!(SgrReader::clicks(b"\x1b[<35;7;5M").is_empty());
         assert!(SgrReader::scrolls(b"\x1b[<35;7;5M").is_empty());
-        // A drag (motion + left button, 32) also updates the pointer and is
-        // not a new press.
+        // A drag (motion + left button, 32) is reported as a drag, not a
+        // press, so the workspace pane can move its layer.
         assert_eq!(
             parser.feed_inputs(b"\x1b[<32;8;5M"),
-            vec![PanelInput::Hover(Click { row: 4, col: 7 })]
+            vec![PanelInput::Drag(Click { row: 4, col: 7 })]
         );
+        assert!(SgrReader::clicks(b"\x1b[<32;8;5M").is_empty());
+        assert!(SgrReader::scrolls(b"\x1b[<32;8;5M").is_empty());
+    }
+
+    #[test]
+    fn focus_events_parse_in_and_out() {
+        let mut parser = SgrReader::new();
+        assert_eq!(
+            parser.feed_inputs(b"\x1b[I\x1b[O"),
+            vec![PanelInput::Focus(true), PanelInput::Focus(false)]
+        );
+        assert!(SgrReader::clicks(b"\x1b[I\x1b[O").is_empty());
+        assert!(SgrReader::scrolls(b"\x1b[I\x1b[O").is_empty());
+        // Split across reads.
+        let mut split = SgrReader::new();
+        assert!(split.feed_inputs(b"\x1b[").is_empty());
+        assert_eq!(split.feed_inputs(b"O"), vec![PanelInput::Focus(false)]);
     }
 
     #[test]
@@ -892,6 +939,10 @@ mod tests {
     #[test]
     fn mouse_mode_tracks_motion_and_resets_the_pointer() {
         assert!(MOUSE_ON.windows(7).any(|w| w == b"\x1b[?1003"));
+        assert!(MOUSE_ON.windows(7).any(|w| w == b"\x1b[?1002"));
+        assert!(MOUSE_ON.windows(7).any(|w| w == b"\x1b[?1004"));
+        assert!(MOUSE_OFF.windows(8).any(|w| w == b"\x1b[?1002l"));
+        assert!(MOUSE_OFF.windows(8).any(|w| w == b"\x1b[?1004l"));
         assert!(
             MOUSE_OFF
                 .windows(b"\x1b]22;default\x1b\\".len())

@@ -420,9 +420,11 @@ pub(crate) fn run_panel_with_client(
                         continue;
                     }
                     match input {
-                        crate::mouse::PanelInput::Hover(click) => {
+                        crate::mouse::PanelInput::Hover(click)
+                        | crate::mouse::PanelInput::Drag(click) => {
                             mouse_at = Some(click);
                         }
+                        crate::mouse::PanelInput::Focus(_) => {}
                         crate::mouse::PanelInput::Key(key) => {
                             if help_open {
                                 if matches!(
@@ -965,7 +967,8 @@ pub(crate) fn run_panel_with_client(
                     }
                     let step = (tick - elapsed).min(std::time::Duration::from_millis(250));
                     match input_rx.recv_timeout(step) {
-                        Ok(crate::mouse::PanelInput::Hover(click)) => {
+                        Ok(crate::mouse::PanelInput::Hover(click))
+                        | Ok(crate::mouse::PanelInput::Drag(click)) => {
                             mouse_at = Some(click);
                             let desired =
                                 if last_hits.iter().any(|hit| hit.covers(click.row, click.col)) {

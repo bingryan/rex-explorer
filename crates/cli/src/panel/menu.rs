@@ -290,11 +290,15 @@ pub(crate) fn handle_project_menu_input(
     let mut current = menu.take()?;
     let mut keep = true;
     let mut effect = None;
-    let is_hover = matches!(input, crate::mouse::PanelInput::Hover(_));
+    let is_hover = matches!(
+        input,
+        crate::mouse::PanelInput::Hover(_) | crate::mouse::PanelInput::Drag(_)
+    );
     match input {
-        crate::mouse::PanelInput::Hover(click) => {
+        crate::mouse::PanelInput::Hover(click) | crate::mouse::PanelInput::Drag(click) => {
             *mouse_at = Some(click);
         }
+        crate::mouse::PanelInput::Focus(_) => {}
         crate::mouse::PanelInput::Scroll(_) => {}
         crate::mouse::PanelInput::Wake | crate::mouse::PanelInput::StructuralWake => {
             *needs_redraw = true;
