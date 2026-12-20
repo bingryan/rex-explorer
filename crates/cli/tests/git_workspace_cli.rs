@@ -2,6 +2,19 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::fd::FromRawFd;
 use std::os::unix::fs::PermissionsExt;
+
+/// Write an executable script atomically (temp, sync, chmod, rename) so a
+/// sibling test process forked mid-write cannot exec a file open for writing
+/// and hit ETXTBSY on Linux.
+fn write_script(path: &std::path::Path, body: &str) {
+    let tmp = path.with_extension("tmp");
+    let mut file = std::fs::File::create(&tmp).unwrap();
+    std::io::Write::write_all(&mut file, body.as_bytes()).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::rename(&tmp, path).unwrap();
+}
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -203,16 +216,13 @@ fn commit_view_peels_annotated_and_nested_tags_with_one_fetch() {
         let wrapper_with_log = tmp
             .path()
             .join(format!("git-wrapper-{}", label.replace(' ', "_")));
-        std::fs::write(
+        write_script(
             &wrapper_with_log,
-            format!(
+            &format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\nexec '{real_git}' \"$@\"\n",
                 log.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&wrapper_with_log, std::fs::Permissions::from_mode(0o755))
-            .unwrap();
+        );
         let (text, fetches) = commit_view_fetches(&repo, &sha, &log, &wrapper_with_log, &home);
         assert!(
             text.contains("root commit"),
@@ -314,15 +324,13 @@ fn tab3_file_diff_navigation_waits_for_a_fresh_status() {
     });
     std::fs::write(&view_path, view.to_string()).unwrap();
     let fake_rex = tmp.path().join("fake-rex");
-    std::fs::write(
+    write_script(
         &fake_rex,
-        format!(
+        &format!(
             "#!/bin/sh\ncase \" $* \" in\n  *\" session.view \"*) cat '{}' ;;\n  *\" block.method \"*) printf '{{\"columns\":100,\"rows\":30}}\\n' ;;\n  *\" events \"*) sleep 30 ;;\n  *) printf '{{}}\\n' ;;\nesac\n",
             view_path.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&fake_rex, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let (mut master, slave) = open_test_pty(30, 100);
     let stdin = slave.try_clone().unwrap();
@@ -469,15 +477,13 @@ fn tab3_pane_keeps_the_owner_window_id_when_its_layer_is_missing() {
     });
     std::fs::write(&view_path, view.to_string()).unwrap();
     let fake_rex = tmp.path().join("fake-rex");
-    std::fs::write(
+    write_script(
         &fake_rex,
-        format!(
+        &format!(
             "#!/bin/sh\ncase \" $* \" in\n  *\" session.view \"*) cat '{}' ;;\n  *\" block.method \"*) printf '{{\"columns\":100,\"rows\":30}}\\n' ;;\n  *\" events \"*) sleep 30 ;;\n  *) printf '{{}}\\n' ;;\nesac\n",
             view_path.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&fake_rex, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let dir = runtime_dir(tmp.path());
     std::fs::create_dir_all(&dir).unwrap();

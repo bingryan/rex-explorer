@@ -1005,17 +1005,63 @@ struct SessionTerminalCwd {
     cwds: Vec<PathBuf>,
 }
 
+/// Spawning a freshly replaced `rex` binary can transiently fail with ETXTBSY
+/// (`Text file busy`, errno 26) on Linux while the old writer still holds the
+/// file; retry briefly so an upgrade does not fail the command.
+const TXTBSY_ATTEMPTS: u32 = 8;
+const TXTBSY_DELAY: Duration = Duration::from_millis(25);
+
+fn is_txtbsy(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        error.raw_os_error() == Some(26)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = error;
+        false
+    }
+}
+
+fn spawn_with_txtbsy_retry(command: &mut Command) -> std::io::Result<std::process::Child> {
+    let mut attempt = 0;
+    loop {
+        match command.spawn() {
+            Ok(child) => return Ok(child),
+            Err(error) if is_txtbsy(&error) && attempt < TXTBSY_ATTEMPTS => {
+                attempt += 1;
+                std::thread::sleep(TXTBSY_DELAY);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn output_with_txtbsy_retry(command: &mut Command) -> std::io::Result<std::process::Output> {
+    let mut attempt = 0;
+    loop {
+        match command.output() {
+            Ok(output) => return Ok(output),
+            Err(error) if is_txtbsy(&error) && attempt < TXTBSY_ATTEMPTS => {
+                attempt += 1;
+                std::thread::sleep(TXTBSY_DELAY);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 fn rex_session_view_with_bin(bin: &str, session: &str) -> Result<Value, String> {
-    let out = Command::new(bin)
-        .args([
-            "--autostart=false",
-            "-s",
-            session,
-            "api",
-            "call",
-            "session.view",
-        ])
-        .output()
+    let mut command = Command::new(bin);
+    command.args([
+        "--autostart=false",
+        "-s",
+        session,
+        "api",
+        "call",
+        "session.view",
+    ]);
+    let out = output_with_txtbsy_retry(&mut command)
         .map_err(|error| format!("failed to run `{bin}`: {error}"))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -1055,8 +1101,7 @@ fn process_cwds_with_bin(bin: &str, session: &str, block_id: &str) -> Result<Vec
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    let mut child = command
-        .spawn()
+    let mut child = spawn_with_txtbsy_retry(&mut command)
         .map_err(|error| format!("failed to run process query: {error}"))?;
     let pid = child.id();
     let stdout_rx = child.stdout.take().map(|pipe| read_pipe(pipe, 1024 * 1024));
@@ -1275,7 +1320,7 @@ fn rex_do_json_with_timeout(
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    let mut child = command.spawn().ok()?;
+    let mut child = spawn_with_txtbsy_retry(&mut command).ok()?;
     let pid = child.id();
     let stdout_rx = child.stdout.take().map(|pipe| read_pipe(pipe, 1024 * 1024));
     let stderr_rx = child.stderr.take().map(|pipe| read_pipe(pipe, 64 * 1024));
@@ -1392,11 +1437,11 @@ pub fn open_worktree_tab_with_bin(
 ) -> Result<(), String> {
     let path_text = path.display().to_string();
     let label = window_label(name);
-    let out = Command::new(program)
-        .args([
-            "window", "new", &label, "-s", session, "--cwd", &path_text, "--json",
-        ])
-        .output()
+    let mut command = Command::new(program);
+    command.args([
+        "window", "new", &label, "-s", session, "--cwd", &path_text, "--json",
+    ]);
+    let out = output_with_txtbsy_retry(&mut command)
         .map_err(|error| format!("failed to run `{program}`: {error}"))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -2094,10 +2139,19 @@ mod tests {
         assert!(state.op.last_result.is_none());
     }
 
+    /// Write an executable script atomically: write and sync a temp file,
+    /// chmod it, then rename into place. Spawning a script that is still open
+    /// for writing in a forked sibling hits ETXTBSY on Linux.
     fn write_script(path: &Path, body: &str) {
+        use std::io::Write;
         use std::os::unix::fs::PermissionsExt;
-        std::fs::write(path, body).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tmp = path.with_extension("tmp");
+        let mut file = std::fs::File::create(&tmp).unwrap();
+        file.write_all(body.as_bytes()).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(&tmp, path).unwrap();
     }
 
     fn fake_rex(dir: &Path, body: &str) -> PathBuf {

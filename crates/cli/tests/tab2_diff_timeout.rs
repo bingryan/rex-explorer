@@ -35,8 +35,13 @@ fn tab2_file_diff_keeps_800ms_git_timeout() {
     run_git(root, &["commit", "-m", "init"]);
     std::fs::write(root.join("notes.txt"), "two\n").unwrap();
     let fake = tmp.path().join("fake-git");
-    std::fs::write(&fake, "#!/bin/sh\nsleep 5\n").unwrap();
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let fake_tmp = tmp.path().join("fake-git.tmp");
+    let mut file = std::fs::File::create(&fake_tmp).unwrap();
+    std::io::Write::write_all(&mut file, b"#!/bin/sh\nsleep 5\n").unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    std::fs::set_permissions(&fake_tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::rename(&fake_tmp, &fake).unwrap();
     let old = std::env::var_os("REX_EXPLORER_GIT_BIN");
     // Test-only env mutation; this binary holds ENV_LOCK for its only test.
     unsafe { std::env::set_var("REX_EXPLORER_GIT_BIN", &fake) };

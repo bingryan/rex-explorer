@@ -85,8 +85,13 @@ esac
         log = log.display().to_string(),
         view = view_path.display().to_string(),
     );
-    std::fs::write(&script, body).unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let tmp = dir.join("fake-rex.tmp");
+    let mut file = std::fs::File::create(&tmp).unwrap();
+    std::io::Write::write_all(&mut file, body.as_bytes()).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::rename(&tmp, &script).unwrap();
     script
 }
 

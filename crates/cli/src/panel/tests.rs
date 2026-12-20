@@ -2427,16 +2427,21 @@ impl Drop for RexBinGuard {
 }
 
 fn fake_rex(root: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     let script = root.join("fake-rex");
     let ls = root.join("ls.json");
     let windows = root.join("windows.json");
-    std::fs::write(
-        &script,
-        "#!/bin/sh\ndir=$(dirname \"$0\")\ncase \"$1 $2\" in\n  \"ls --json\") cat \"$dir/ls.json\" ;;\n  \"window ls\") cat \"$dir/windows.json\" ;;\n  *) exit 1 ;;\nesac\n",
+    let tmp = root.join("fake-rex.tmp");
+    let mut file = std::fs::File::create(&tmp).unwrap();
+    file.write_all(
+        b"#!/bin/sh\ndir=$(dirname \"$0\")\ncase \"$1 $2\" in\n  \"ls --json\") cat \"$dir/ls.json\" ;;\n  \"window ls\") cat \"$dir/windows.json\" ;;\n  *) exit 1 ;;\nesac\n",
     )
     .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::rename(&tmp, &script).unwrap();
     std::fs::write(&windows, r#"{"active_window_id":null,"windows":[]}"#).unwrap();
     (script, ls)
 }

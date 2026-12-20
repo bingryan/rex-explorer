@@ -276,12 +276,7 @@ fn open_json_does_not_invoke_rex_by_default() {
     let (home, _dir, _project) = fixture("no-rex");
     let scratch = tempfile::tempdir().unwrap();
     let rex = scratch.path().join("rex");
-    std::fs::write(&rex, "#!/bin/sh\necho 'REX WAS INVOKED' >&2\nexit 1\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&rex, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    write_script(&rex, "#!/bin/sh\necho 'REX WAS INVOKED' >&2\nexit 1\n");
 
     let out = run(home.path(), &["open", "no-rex", "--format", "json"]);
     assert!(out.success, "open --format json exits 0: {}", out.stderr);
@@ -376,12 +371,10 @@ fn list_json_open_field_reflects_bookkeeping() {
 
     // open --rex against a fake rex binary that prints a window_id.
     let fake_rex = home.path().join("fake-rex");
-    std::fs::write(
+    write_script(
         &fake_rex,
         "#!/bin/sh\necho '{\"window_id\":\"window:fake-1\"}'\n",
-    )
-    .unwrap();
-    make_executable(&fake_rex);
+    );
     let name = project["name"].as_str().unwrap().to_string();
     let out = bin()
         .env("HOME", home.path())
@@ -407,14 +400,25 @@ fn list_json_open_field_reflects_bookkeeping() {
     let _ = dir;
 }
 
+/// Write an executable script atomically (temp, sync, chmod, rename) so a
+/// sibling test process forked mid-write cannot exec a file open for writing
+/// and hit ETXTBSY on Linux.
 #[cfg(unix)]
-fn make_executable(path: &std::path::Path) {
+fn write_script(path: &std::path::Path, body: &str) {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let tmp = path.with_extension("tmp");
+    let mut file = std::fs::File::create(&tmp).unwrap();
+    std::io::Write::write_all(&mut file, body.as_bytes()).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::rename(&tmp, path).unwrap();
 }
 
 #[cfg(not(unix))]
-fn make_executable(_path: &std::path::Path) {}
+fn write_script(path: &std::path::Path, body: &str) {
+    std::fs::write(path, body).unwrap();
+}
 
 /// Snapshot of a `list --format json` row: project fields + `open`.
 fn assert_listed_project_shape(v: &Value) {
