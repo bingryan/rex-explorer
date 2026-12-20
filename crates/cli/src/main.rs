@@ -107,6 +107,25 @@ enum Commands {
         #[command(subcommand)]
         cmd: git_cmd::GitCommands,
     },
+    /// Internal: interactive Git workspace pane (renders to a tty)
+    #[command(hide = true)]
+    GitWorkspace {
+        /// Rex session the pane belongs to
+        #[arg(long)]
+        session: String,
+        /// Repository path (any path inside the work tree)
+        #[arg(long)]
+        repo: PathBuf,
+        /// Initial view
+        #[arg(long, value_enum, default_value = "changes")]
+        view: rex_explorer_cli::git_workspace::OpenView,
+        /// Commit to select (graph) or show (commit view)
+        #[arg(long)]
+        sha: Option<String>,
+        /// File to select in the changes or commit view
+        #[arg(long)]
+        file: Option<String>,
+    },
     /// Removed in V3.2: rex-explorer is headless (error exit if invoked)
     Tui,
     /// Manage repositories associated with a project
@@ -398,6 +417,21 @@ fn main() -> Result<()> {
         Some(Commands::View { path, root, diff }) => {
             return rex_explorer_cli::viewer::run(&path, root.as_deref(), diff);
         }
+        Some(Commands::GitWorkspace {
+            session,
+            repo,
+            view,
+            sha,
+            file,
+        }) => {
+            return rex_explorer_cli::git_workspace::run(
+                session,
+                &repo,
+                view,
+                sha.as_deref(),
+                file.as_deref(),
+            );
+        }
         Some(Commands::Git { cmd }) => {
             return git_cmd::run(cmd, format);
         }
@@ -560,7 +594,8 @@ fn main() -> Result<()> {
         | Commands::Uninstall
         | Commands::Upgrade { .. }
         | Commands::View { .. }
-        | Commands::Git { .. } => {
+        | Commands::Git { .. }
+        | Commands::GitWorkspace { .. } => {
             unreachable!(
                 "config, version, doctor, setup, uninstall and upgrade are handled before app load"
             )
