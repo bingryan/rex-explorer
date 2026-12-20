@@ -696,6 +696,22 @@ filled/reversed hover box).
   Like CHANGES, the log/refs/stash queries run only when the `RepoStamp`
   changes (no git process on an unchanged stamp), and the 5 s dirty-status
   refresh updates only counts/dirty without re-running them.
+  Between `BRANCHES` and `TAGS`, `WORKTREES N` appears only when the repo has
+  more than the main worktree (or a prunable entry). It previews 3 rows
+  (current first, then by most recent HEAD commit date) with `+N more` /
+  `◂ show less`; rows show the current `●` and bold name, branch (green),
+  detached short SHA (blue) or `bare` (dim), `● N` dirty count (amber),
+  `↑a ↓b` when nonzero, dim `locked`/`prunable` tags, and the parent dir dim
+  when two worktree names collide. Clicking a row switches the floating Git
+  workspace to that worktree (Changes view); clicking the `WORKTREES`
+  heading opens the workspace Worktrees view. Right-clicking a row opens the
+  context menu: Open in new tab (`rex window new` in the same session),
+  Remove… (only for clean, non-main, non-current worktrees; confirm dialog
+  then a locked `worktree remove` without `--force`), and Copy path. The
+  worktree admin dir mtime is part of `RepoStamp`; the 5 s status probe runs
+  at most one git process per worktree and only while the section is
+  visible and expanded. The Changes view header also carries a `Worktrees`
+  link when the repository has more than one worktree.
 - **Files** replaces the whole content area with the file tree of the
   terminal's current working directory — the focused pane of the panel's
   window (or the sibling pane when the panel itself has focus), asked of

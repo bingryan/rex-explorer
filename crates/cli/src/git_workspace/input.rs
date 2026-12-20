@@ -17,6 +17,8 @@ pub enum Intent {
     CopySha,
     Search,
     NextMatch,
+    NewTab,
+    Prune,
     ScrollUp,
     ScrollDown,
     Click(Click),
@@ -55,6 +57,8 @@ pub fn map_input(input: PanelInput) -> Intent {
             Key::Char('y') => Intent::CopySha,
             Key::Char('/') => Intent::Search,
             Key::Char('n') => Intent::NextMatch,
+            Key::Char('t') => Intent::NewTab,
+            Key::Char('p') => Intent::Prune,
             Key::Char(_) => Intent::None,
         },
     }
@@ -88,6 +92,8 @@ mod tests {
         assert_eq!(key('y'), Intent::CopySha);
         assert_eq!(key('/'), Intent::Search);
         assert_eq!(key('n'), Intent::NextMatch);
+        assert_eq!(key('t'), Intent::NewTab);
+        assert_eq!(key('p'), Intent::Prune);
         assert_eq!(key('x'), Intent::None);
     }
 

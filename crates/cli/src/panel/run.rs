@@ -356,6 +356,7 @@ pub(crate) fn run_panel_with_client(
             let mut action_gate = ActionGate::new();
             let mut help_open = false;
             let mut project_menu: Option<ProjectMenu> = None;
+            let mut worktree_menu: Option<WorktreeMenu> = None;
             let mut mouse_at: Option<crate::mouse::Click> = None;
             let mut pointer_shape: &'static str = "default";
             let mut last_hits: Vec<HitRow>;
@@ -478,6 +479,15 @@ pub(crate) fn run_panel_with_client(
                     }
                     last_bg_view = view;
                 }
+                {
+                    let mut guard = git_shared.lock().unwrap_or_else(|e| e.into_inner());
+                    let active = view == PanelView::Git && !collapsed.contains("git:worktrees");
+                    if guard.worktrees_active != active {
+                        guard.worktrees_active = active;
+                        drop(guard);
+                        git_worker.trigger();
+                    }
+                }
                 let sessions = if io::stdout().is_terminal() {
                     session_refresh.sessions(session_id, data_dir)
                 } else {
@@ -592,8 +602,21 @@ pub(crate) fn run_panel_with_client(
                         project_menu = None;
                     }
                 }
+                if let Some(menu) = &worktree_menu {
+                    let still_present = matches!(
+                        &model.git,
+                        GitHeader::Repository(info)
+                            if info.worktrees.iter().any(|worktree| worktree.path == menu.path)
+                    );
+                    if help_open || view != PanelView::Git || !still_present {
+                        worktree_menu = None;
+                    }
+                }
                 if let Some(menu) = &project_menu {
                     apply_project_menu_overlay(&mut frame, menu, colorize, rule_width);
+                }
+                if let Some(menu) = &worktree_menu {
+                    apply_worktree_menu_overlay(&mut frame, menu, colorize, rule_width);
                 }
                 // Keep the active view's offset inside the range the last
                 // frame actually had (folds/expansion can shrink content).
@@ -613,6 +636,7 @@ pub(crate) fn run_panel_with_client(
                 let mut needs_redraw = false;
                 let mut actions: Vec<crate::mouse::PanelInput> = Vec::new();
                 let mut menu_effects: Vec<ProjectMenuEffect> = Vec::new();
+                let mut worktree_effects: Vec<WorktreeMenuEffect> = Vec::new();
                 for input in pending {
                     if project_menu.is_some() {
                         if let Some(effect) = handle_project_menu_input(
@@ -623,6 +647,18 @@ pub(crate) fn run_panel_with_client(
                             &mut needs_redraw,
                         ) {
                             menu_effects.push(effect);
+                        }
+                        continue;
+                    }
+                    if worktree_menu.is_some() {
+                        if let Some(effect) = handle_worktree_menu_input(
+                            &mut worktree_menu,
+                            &frame,
+                            input,
+                            &mut mouse_at,
+                            &mut needs_redraw,
+                        ) {
+                            worktree_effects.push(effect);
                         }
                         continue;
                     }
@@ -784,9 +820,38 @@ pub(crate) fn run_panel_with_client(
                                         },
                                         anchor: click,
                                     });
+                                    worktree_menu = None;
                                     selected = None;
                                     needs_redraw = true;
                                 }
+                            } else if !help_open
+                                && view == PanelView::Git
+                                && let Some(PanelTarget::OpenGitWorktree { repo }) =
+                                    hit_at(&frame, click.row, click.col)
+                                && let GitHeader::Repository(info) = &model.git
+                                && let Some(worktree) = info
+                                    .worktrees
+                                    .iter()
+                                    .find(|worktree| &worktree.path == repo)
+                            {
+                                let removable = !worktree.is_main
+                                    && !worktree.is_current
+                                    && worktree.locked.is_none()
+                                    && worktree.prunable.is_none()
+                                    && !worktree.missing
+                                    && !worktree.summary_error
+                                    && worktree.dirty_count == 0;
+                                worktree_menu = Some(WorktreeMenu {
+                                    repo_root: info.root.clone(),
+                                    path: worktree.path.clone(),
+                                    name: worktree.name.clone(),
+                                    removable,
+                                    selected: 0,
+                                    anchor: click,
+                                });
+                                project_menu = None;
+                                selected = None;
+                                needs_redraw = true;
                             }
                         }
                         crate::mouse::PanelInput::Wake => {
@@ -806,6 +871,46 @@ pub(crate) fn run_panel_with_client(
                         other => {
                             needs_redraw = true;
                             actions.push(other);
+                        }
+                    }
+                }
+                for effect in worktree_effects {
+                    needs_redraw = true;
+                    match effect {
+                        WorktreeMenuEffect::OpenInNewTab { path, name } => {
+                            let _ = action_gate.submit(
+                                &action_worker,
+                                ActionJob::OpenWorktreeTab {
+                                    path,
+                                    name,
+                                    session_id: session_id.map(str::to_string),
+                                },
+                            );
+                        }
+                        WorktreeMenuEffect::Remove { repo_root, path } => {
+                            let submitted = action_gate.submit(
+                                &action_worker,
+                                ActionJob::OpenGitWorktreeRemove {
+                                    repo_root,
+                                    path,
+                                    session_id: session_id.map(str::to_string),
+                                },
+                            );
+                            if !submitted {
+                                action_notice = Some((
+                                    "cannot open worktree remove dialog: another action is running"
+                                        .to_string(),
+                                    std::time::Instant::now(),
+                                ));
+                            }
+                        }
+                        WorktreeMenuEffect::CopyPath { path } => {
+                            let _ = action_gate.submit(
+                                &action_worker,
+                                ActionJob::CopyPath {
+                                    path: path.display().to_string(),
+                                },
+                            );
                         }
                     }
                 }
@@ -1170,6 +1275,24 @@ pub(crate) fn run_panel_with_client(
                             let _ = action_gate.submit(
                                 &action_worker,
                                 ActionJob::OpenGitGraph {
+                                    repo: repo.clone(),
+                                    session_id: session_id.map(str::to_string),
+                                },
+                            );
+                        }
+                        Some(PanelTarget::OpenGitWorktree { repo }) => {
+                            let _ = action_gate.submit(
+                                &action_worker,
+                                ActionJob::OpenGitWorktree {
+                                    repo: repo.clone(),
+                                    session_id: session_id.map(str::to_string),
+                                },
+                            );
+                        }
+                        Some(PanelTarget::OpenGitWorktrees { repo }) => {
+                            let _ = action_gate.submit(
+                                &action_worker,
+                                ActionJob::OpenGitWorktrees {
                                     repo: repo.clone(),
                                     session_id: session_id.map(str::to_string),
                                 },

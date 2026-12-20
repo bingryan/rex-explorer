@@ -813,6 +813,56 @@ pub(crate) fn open_git_graph(
     Ok(())
 }
 
+/// Open the Git workspace's Worktrees view.
+pub(crate) fn open_git_worktrees(
+    repo: &std::path::Path,
+    session_id: Option<&str>,
+) -> anyhow::Result<()> {
+    let session = session_id
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!("opening the Git workspace needs a session: the panel's own is unknown")
+        })?;
+    crate::git_workspace::open::open(
+        session,
+        repo,
+        crate::git_workspace::OpenView::Worktrees,
+        None,
+        None,
+        crate::git_workspace::OpenSide::Unstaged,
+    )?;
+    Ok(())
+}
+
+/// Open a worktree in a new Rex tab of the same session, labeled with the
+/// worktree's name and rooted at its path.
+pub(crate) fn open_worktree_tab(
+    path: &std::path::Path,
+    name: &str,
+    session_id: Option<&str>,
+) -> anyhow::Result<()> {
+    let session = session_id
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("opening a worktree tab needs a Rex session id"))?;
+    crate::git_workspace::ops::open_worktree_tab(path, name, session).map_err(anyhow::Error::msg)
+}
+
+/// Open the workspace Worktrees view with `path` selected and its Remove
+/// confirmation started. The sidebar never removes worktrees itself.
+pub(crate) fn open_git_worktree_remove(
+    repo_root: &std::path::Path,
+    path: &std::path::Path,
+    session_id: Option<&str>,
+) -> anyhow::Result<()> {
+    let session = session_id
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!("removing a worktree needs a Rex session: the panel's own is unknown")
+        })?;
+    crate::git_workspace::open::open_worktree_remove(session, repo_root, path)?;
+    Ok(())
+}
+
 /// The rendered column count from `rex block call --block <own> size`.
 pub fn parse_block_columns(json: &str) -> Option<usize> {
     let value: serde_json::Value = serde_json::from_str(json).ok()?;

@@ -21,7 +21,7 @@ look and interaction; `graph.py` holds the lane allocator prototype).
 | D2 | Git execution is **rewritten** as one bounded executor in `core`; the three existing runners are migrated onto it. | user |
 | D3 | The diff model may change to support revision pairs. | user |
 | D4 | The reduced MVP scope in §14 is accepted. | user |
-| D5 | Visual style: terminal default fg/bg, GitLens-like truecolor palette when the terminal supports it (`COLORTERM=truecolor|24bit` or Rex) with the approved ANSI-16 mapping as fallback (table in §10.4), thin rounded graph lines (`│ ─ ╭ ╮ ╯ ╰ ├ ┤ ┬ ┴ ┼`), bold only for title / selected / HEAD / change letters, metadata in the palette's meta color, text-link actions, title-row window controls. | user, option B |
+| D5 | Visual style: terminal default fg/bg, GitLens-like truecolor palette when the terminal supports it (`COLORTERM=truecolor|24bit` or Rex) with the approved ANSI-16 mapping as fallback (table in §10.4), thin rounded graph lines (`│ ─ ╭ ╮ ╯ ╰ ├ ┤ ┬ ┴ ┼`), bold only for title / selected / HEAD / change letters, metadata in the palette's meta color, text-link actions, title-row window controls. WORKTREES rows use the same roles: current marker/name bold, branch green, detached short SHA blue, dirty count amber, upstream/tags/meta dim (follow-up §18). | user, option B |
 | D6 | Native confirm and input go through UI-only Lua actions registered with `rex.action`. | spike |
 
 ---
@@ -613,6 +613,7 @@ enum ViewState {
 | Commit Graph | Full graph (§8), refs inline (`branch` cyan, `tag` yellow, HEAD bold), dim relative time + short SHA on the right (hidden below 64 columns). Bottom detail strip for the selected commit. | Open details, Copy SHA |
 | Commit Detail | Subject (bold, the visual lead), author · date · SHA (dim), refs, parents as links, body, changed files with stats, diff preview of the selected file. | Copy SHA, Open diff, Go to parent, Back |
 | File Diff | One file, one `DiffPair`, full scroll. | Stage / Unstage / Discard… (work tree pairs only), Back |
+| Worktrees | Full worktree list: current marker, name, branch or detached short SHA, full path, dirty count, upstream arrows, locked/prunable tags. | Switch, Open in new tab, New worktree…, Remove…, Prune |
 
 Revert, cherry-pick, compare-with-HEAD, checkout, merge, rebase, stash, file
 history, blame and branch comparison are later phases (§14).
@@ -740,6 +741,9 @@ display strings it is given.
 | Stage / Unstage | medium | No dialog. Runs immediately; result notice. |
 | Discard | high | Confirm → `restore --worktree` on tracked paths only. Untracked files are never in the path list. |
 | Commit | medium | Input (message) → confirm (`Commit N staged files?`, confirm text shows the subject) → `commit -F -`. Empty message → no commit. Nothing staged → action disabled. |
+| New worktree | medium | Input (branch) → input (path, prefilled with `<repo-parent>/<repo-name>-<branch-slug>`) → confirm (`Create worktree <path> on new branch <name>?`) → `worktree add -b <branch> -- <path>`. All cancel paths write nothing. On success the workspace switches to the new worktree and the notice offers `Open in new tab`. |
+| Remove worktree | high | Confirm with `danger = true` (`Remove worktree <name>?`; detail names the directory and says only clean worktrees can be removed and the branch is kept) → `worktree remove -- <path>` without `--force`. Refuses main, current, locked, dirty, untracked, and missing worktrees before writing. |
+| Prune worktrees | low | Confirm (not danger) listing the number of prunable entries → `worktree prune`. |
 
 Commit runs hooks; a hook failure is a `GitError::Failed` with its stderr
 shown, never a success.
@@ -769,6 +773,20 @@ shown, never a success.
     folded): branches show `↑a ↓b` dim only when an upstream exists and
     ahead or behind is nonzero. Clicking a branch or tag opens its commit
     in the workspace.
+  - WORKTREES (open by default, 3-row preview): hidden when the repo has
+    only the main worktree and no prunable entries. Rows show current `●` +
+    bold name, branch (green) or detached short SHA (blue) or `bare` (dim),
+    `● N` dirty count (amber) when >0, `↑a ↓b` dim when nonzero, and dim
+    `locked` / `prunable` tags; colliding names show the parent dir dim.
+    Current first, then by most recent HEAD commit date. `+N more` /
+    `◂ show less` is persisted like BRANCHES/TAGS. Clicking a row switches
+    the workspace to that worktree (Changes view, repo-switch logic);
+    clicking the heading opens the workspace Worktrees view. Right-click
+    opens the panel context menu: Open in new tab, Remove… (clean,
+    non-main, non-current only), Copy path. The WORKTREES rows are gated by
+    the repository stamp (with `.git/worktrees` mtime included) and the 5 s
+    status probe runs at most one `git` process per worktree only while the
+    section is visible and expanded.
 - Data comes from `core::git` on the panel's existing background refresh,
   gated by the same repository stamp (§6.4), so an unchanged repository
   costs no `git` processes per tick.
@@ -784,6 +802,7 @@ shown, never a success.
 | File | Purpose |
 |---|---|
 | `crates/core/src/git/{mod,exec,error,repo,status,refs,commit,graph,diff,write}.rs` | Git domain (§6–8). `git.rs` moves into `git/mod.rs`. |
+| `crates/core/src/git/worktree.rs` | Worktree list/summary and add/remove/prune writes (§18). |
 | `crates/core/tests/git_fixtures.rs` | Fixture repositories built with the `git` binary in a tempdir. |
 | `crates/cli/src/git_workspace/mod.rs` | `git-workspace` entry, main loop. |
 | `crates/cli/src/git_workspace/state.rs` | `GitWorkspaceState`, navigation stack, generation. |
@@ -826,6 +845,7 @@ rex-explorer git status  --repo <path> --format json
 rex-explorer git log     --repo <path> [--limit N] [--skip N] --format json
 rex-explorer git show    --repo <path> --sha <oid> --format json
 rex-explorer git refs    --repo <path> --format json
+rex-explorer git worktrees --repo <path> --format json
 ```
 
 Writes are **not** exposed as CLI commands in the MVP. They exist only in
@@ -845,6 +865,7 @@ contract test in `crates/cli/tests/json_contract.rs`.
 | 5 — Commit actions | Compare with HEAD, revert, cherry-pick, checkout (with conflict detection reported, no resolver UI). | — |
 | 6 — Advanced views | File History (`log --follow`), Branch Comparison (three explicit modes), Blame. | — |
 | 7 — Polish | Narrow layouts, large-repo tuning, forward navigation, SQLite preferences if needed. | — |
+| Follow-up 1 — Worktrees | Worktree list/status, switch, open in new tab, create, remove clean, prune; Tab3 WORKTREES section and workspace Worktrees view. | §18. |
 
 Phases 1–4 are the MVP agreed in D4.
 
@@ -958,3 +979,37 @@ synthetic reports bypass the terminal's mouse-tracking mode, so they still
    large repositories may still need tuning in Phase 7.
 6. **Kitty toolbar icon — settled.** The git icon is already in the toolbar
    set (`\u{e702}`); no separate PNG is required by the shipped panel.
+
+---
+
+## 18. Worktrees (follow-up 1)
+
+Implemented on top of the MVP so one agent per Git worktree can be seen and
+navigated from the sidebar and workspace pane.
+
+- **Core** (`crates/core/src/git/worktree.rs`): `list_worktrees(ctx)` parses
+  `git worktree list --porcelain -z` (NUL fields, unknown keys ignored;
+  paths may contain spaces/newlines). `Worktree` records `path`, `head`,
+  `branch`, `detached`, `bare`, `locked`, `prunable`, `is_main` (first
+  record), and `is_current` (canonical path equals the context root).
+  `worktree_summary(path)` runs one `status --porcelain=v2 --branch -z` in
+  that worktree for dirty count and ahead/behind; a missing directory
+  returns `missing: true` instead of stopping the list. Writes all use
+  `GitAccess::Write` and argument arrays with `--` before paths:
+  `add_worktree` (new branch / existing branch / detached; validates an
+  absolute path that is absent or an empty directory and not inside an
+  existing worktree, `check-ref-format --branch`, and refuses a branch
+  already checked out elsewhere), `remove_worktree` (no `--force`; refuses
+  main, current, locked, prunable, dirty, and untracked worktrees before
+  calling git), and `prune_worktrees`. The repository stamp includes the
+  mtime of the common dir's `worktrees` directory.
+- **Sidebar Tab3** (§12) and **workspace Worktrees view** (§10.3/§11.3)
+  render the list and route every write through the workspace `GitWriter`
+  and the per-repository lock. The lock path hashes the **common git dir**
+  (resolved from `.git` / `gitdir:` / `commondir`), so two worktrees of one
+  repository serialize against each other.
+- **Read-only CLI JSON**: `rex-explorer git worktrees --repo <path> --format
+  json` exposes the same records (contract in `docs/cli-json.md`).
+- **Nested tags on older Git**: `refs()` peels tags that `for-each-ref`
+  leaves as `tag` on Git 2.39 with one batched `rev-parse <tag>^{}` for all
+  such tags in the same query instead of one process per tag.

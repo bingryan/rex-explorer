@@ -185,12 +185,32 @@ fn peer_uid(_stream: &UnixStream) -> std::io::Result<u32> {
     Ok(unsafe { libc::geteuid() })
 }
 
+/// Action the workspace should start for a navigated worktree row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorktreeTargetAction {
+    Remove,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NavigateTarget {
-    Changes { file: Option<RepoPath>, side: Side },
-    FileDiff { file: RepoPath, side: Side },
-    Graph { selected: Option<Oid> },
-    Commit { id: Oid },
+    Changes {
+        file: Option<RepoPath>,
+        side: Side,
+    },
+    FileDiff {
+        file: RepoPath,
+        side: Side,
+    },
+    Graph {
+        selected: Option<Oid>,
+    },
+    Commit {
+        id: Oid,
+    },
+    Worktrees {
+        path: Option<PathBuf>,
+        action: Option<WorktreeTargetAction>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -295,6 +315,33 @@ pub fn parse_request(line: &str) -> Result<ControlRequest, String> {
                         .ok_or_else(|| "commit target requires sha".to_string())?;
                     let id = Oid::new(sha).map_err(|error| error.to_string())?;
                     NavigateTarget::Commit { id }
+                }
+                "worktrees" => {
+                    let path = match target_object.get("path") {
+                        Some(Value::String(path)) => {
+                            let candidate = Path::new(path);
+                            if !candidate.is_absolute() {
+                                return Err(format!("target.path must be absolute: {path}"));
+                            }
+                            Some(candidate.to_path_buf())
+                        }
+                        Some(Value::Null) | None => None,
+                        Some(_) => return Err("target.path must be a string".to_string()),
+                    };
+                    let action = match target_object.get("action") {
+                        Some(Value::String(action)) if action == "remove" => {
+                            Some(WorktreeTargetAction::Remove)
+                        }
+                        Some(Value::String(action)) => {
+                            return Err(format!("unknown worktrees action: {action}"));
+                        }
+                        Some(Value::Null) | None => None,
+                        Some(_) => return Err("target.action must be a string".to_string()),
+                    };
+                    if action.is_some() && path.is_none() {
+                        return Err("worktrees action requires target.path".to_string());
+                    }
+                    NavigateTarget::Worktrees { path, action }
                 }
                 other => return Err(format!("unknown target kind: {other}")),
             };
@@ -530,6 +577,7 @@ pub fn state_json(state: &GitWorkspaceState) -> Value {
             Some(path.display_lossy()),
             state.file_diff_target().map(|(side, _)| side.as_str()),
         ),
+        ViewState::Worktrees { .. } => ("worktrees", None, None, None),
     };
     json!({
         "repo_root": state.repo.root.display().to_string(),
@@ -844,6 +892,38 @@ mod tests {
             ),
             other => panic!("expected navigate, got {other:?}"),
         }
+
+        let worktree_path = tmp.path().join("repo-feature");
+        let worktrees = parse_request(&format!(
+            r#"{{"v":1,"op":"navigate","repo_root":{root_str:?},"target":{{"kind":"worktrees","path":{path:?},"action":"remove"}}}}"#,
+            path = worktree_path.to_str().unwrap()
+        ))
+        .unwrap();
+        match worktrees {
+            ControlRequest::Navigate(nav) => assert_eq!(
+                nav.target,
+                NavigateTarget::Worktrees {
+                    path: Some(worktree_path),
+                    action: Some(WorktreeTargetAction::Remove),
+                }
+            ),
+            other => panic!("expected navigate, got {other:?}"),
+        }
+
+        let plain_worktrees = parse_request(&format!(
+            r#"{{"v":1,"op":"navigate","repo_root":{root_str:?},"target":{{"kind":"worktrees"}}}}"#
+        ))
+        .unwrap();
+        match plain_worktrees {
+            ControlRequest::Navigate(nav) => assert_eq!(
+                nav.target,
+                NavigateTarget::Worktrees {
+                    path: None,
+                    action: None,
+                }
+            ),
+            other => panic!("expected navigate, got {other:?}"),
+        }
     }
 
     #[test]
@@ -892,6 +972,33 @@ mod tests {
         ))
         .expect_err("bad target kind");
         assert!(bad_kind.contains("target kind"), "{bad_kind}");
+
+        let relative_worktree = parse_request(&format!(
+            r#"{{"v":1,"op":"navigate","repo_root":{root_str:?},"target":{{"kind":"worktrees","path":"relative/wt"}}}}"#
+        ))
+        .expect_err("relative worktree path");
+        assert!(
+            relative_worktree.contains("target.path must be absolute"),
+            "{relative_worktree}"
+        );
+
+        let bad_action = parse_request(&format!(
+            r#"{{"v":1,"op":"navigate","repo_root":{root_str:?},"target":{{"kind":"worktrees","path":"/tmp/wt","action":"explode"}}}}"#
+        ))
+        .expect_err("unknown action");
+        assert!(
+            bad_action.contains("unknown worktrees action"),
+            "{bad_action}"
+        );
+
+        let action_without_path = parse_request(&format!(
+            r#"{{"v":1,"op":"navigate","repo_root":{root_str:?},"target":{{"kind":"worktrees","action":"remove"}}}}"#
+        ))
+        .expect_err("action without path");
+        assert!(
+            action_without_path.contains("requires target.path"),
+            "{action_without_path}"
+        );
     }
 
     #[test]

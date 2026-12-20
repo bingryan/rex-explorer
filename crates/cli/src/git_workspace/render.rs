@@ -14,7 +14,9 @@ use rex_explorer_core::git::status::FileChange;
 use crate::git_palette::{ColorDepth, NoticeKind, Palette, Style};
 use crate::render::sanitize_terminal_line;
 
-use super::state::{ChangeRow, ChangesDisplayRow, ChangesSide, GitWorkspaceState, Side, ViewState};
+use super::state::{
+    ChangeRow, ChangesDisplayRow, ChangesSide, GitWorkspaceState, Side, ViewState, WorktreeRow,
+};
 
 pub const ICON: char = '\u{e702}';
 const LEFT_PAD: &str = "  ";
@@ -41,6 +43,9 @@ pub const COMMIT_SUBJECT_ROW: usize = 4;
 pub const COMMIT_META_ROW: usize = 5;
 pub const COMMIT_REFS_ROW: usize = 6;
 pub const COMMIT_CONTENT_START: usize = 7;
+/// Fixed rows of the Worktrees view.
+pub const WORKTREES_ACTIONS_ROW: usize = 3;
+pub const WORKTREES_LIST_START: usize = 4;
 const BRANCH_GLYPH: &str = "\u{e725}";
 const TAG_GLYPH: &str = "\u{f02b}";
 const MERGE_GLYPH: &str = "\u{f419}";
@@ -67,6 +72,15 @@ pub enum CommitAction {
     OpenDiff,
     Parent(usize),
     Back,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorktreesAction {
+    Switch,
+    OpenInNewTab,
+    NewWorktree,
+    Remove,
+    Prune,
 }
 const CLEAR: &str = "\x1b[2J\x1b[H";
 
@@ -293,6 +307,7 @@ fn footer_content(state: &GitWorkspaceState, cols: usize, palette: Palette) -> S
         ViewState::FileDiff { .. } => action_hints(&file_diff_action_list(state)),
         ViewState::Graph { .. } => GRAPH_FOOTER_HINT.to_string(),
         ViewState::Commit { .. } => COMMIT_FOOTER_HINT.to_string(),
+        ViewState::Worktrees { .. } => worktrees_hints(&worktrees_action_list(state)),
     };
     palette.dim(&truncate_plain(&hint, width))
 }
@@ -347,7 +362,50 @@ fn changes_header_content(state: &GitWorkspaceState, cols: usize, palette: Palet
     push_fitted(palette, &mut out, &mut used, width, &plus, Style::Plus);
     push_fitted(palette, &mut out, &mut used, width, " ", Style::Default);
     push_fitted(palette, &mut out, &mut used, width, &minus, Style::Minus);
+    if state.worktrees.rows.len() > 1 {
+        push_fitted(palette, &mut out, &mut used, width, "  ", Style::Meta);
+        push_fitted(
+            palette,
+            &mut out,
+            &mut used,
+            width,
+            "Worktrees",
+            Style::Accent,
+        );
+    }
     out
+}
+
+fn changes_header_plain_len(state: &GitWorkspaceState) -> usize {
+    let branch = sanitize_terminal_line(&state.branch_label());
+    let (count, additions, deletions) = state.changes_summary();
+    chars_len(&branch)
+        + 2
+        + chars_len(&plural_files(count))
+        + 3
+        + chars_len(&format!("+{additions}"))
+        + 1
+        + chars_len(&format!("−{deletions}"))
+}
+
+/// Whether the `Worktrees` link in the Changes header occupies `col`.
+pub fn changes_worktrees_link_at(
+    state: &GitWorkspaceState,
+    cols: usize,
+    row: usize,
+    col: usize,
+) -> bool {
+    if row != CHANGES_HEADER_ROW || state.worktrees.rows.len() <= 1 {
+        return false;
+    }
+    let width = content_width(cols);
+    let used = changes_header_plain_len(state);
+    let link = "Worktrees";
+    if used + 2 + chars_len(link) > width {
+        return false;
+    }
+    let start = pad_len(cols) + used + 2;
+    col >= start && col < start + chars_len(link)
 }
 
 /// Whether a Changes action is enabled for the current selection/state.
@@ -724,6 +782,315 @@ fn changes_body(
     }
     while out.len() < target {
         out.push(String::new());
+    }
+    out.truncate(target);
+    out
+}
+
+/// Whether a worktree row can be removed: clean, unlocked, non-main,
+/// non-current, and present on disk.
+pub fn worktree_removable(row: &WorktreeRow) -> bool {
+    !row.is_main
+        && !row.is_current
+        && row.locked.is_none()
+        && row.prunable.is_none()
+        && !row.missing
+        && !row.summary_error
+        && row.dirty_count == 0
+}
+
+fn worktrees_action_list(state: &GitWorkspaceState) -> Vec<(WorktreesAction, &'static str, bool)> {
+    let selected = state.selected_worktree();
+    let switchable = selected
+        .is_some_and(|row| !row.is_current && !row.bare && !row.missing && row.prunable.is_none());
+    let openable = selected.is_some_and(|row| !row.missing && row.prunable.is_none());
+    let removable = selected.is_some_and(worktree_removable);
+    let prunable = state
+        .worktrees
+        .rows
+        .iter()
+        .any(|row| row.prunable.is_some());
+    vec![
+        (WorktreesAction::Switch, "Switch", switchable),
+        (WorktreesAction::OpenInNewTab, "Open in new tab", openable),
+        (WorktreesAction::NewWorktree, "New worktree…", true),
+        (WorktreesAction::Remove, "Remove…", removable),
+        (WorktreesAction::Prune, "Prune", prunable),
+    ]
+}
+
+fn worktrees_hints(actions: &[(WorktreesAction, &'static str, bool)]) -> String {
+    let mut parts: Vec<&str> = actions
+        .iter()
+        .filter(|(_, _, enabled)| *enabled)
+        .map(|(action, _, _)| match action {
+            WorktreesAction::Switch => "Enter switch",
+            WorktreesAction::OpenInNewTab => "t new tab",
+            WorktreesAction::NewWorktree => "n new worktree",
+            WorktreesAction::Remove => "d remove",
+            WorktreesAction::Prune => "p prune",
+        })
+        .collect();
+    parts.push("r refresh");
+    parts.push("q close");
+    parts.join(" · ")
+}
+
+fn worktrees_actions_layout(
+    state: &GitWorkspaceState,
+    cols: usize,
+    palette: Palette,
+) -> (String, Vec<(WorktreesAction, usize, usize)>) {
+    let width = content_width(cols);
+    let pad = pad_len(cols);
+    let max_col = pad + width;
+    let mut content = String::new();
+    let mut spans = Vec::new();
+    let mut col = pad;
+    let actions = worktrees_action_list(state);
+    let total = actions.len();
+    for (index, (action, label, enabled)) in actions.iter().enumerate() {
+        let len = chars_len(label);
+        let sep_len = if index + 1 < total { 3 } else { 0 };
+        if col + len + sep_len > max_col {
+            break;
+        }
+        spans.push((*action, col, col + len));
+        if *enabled {
+            if *action == WorktreesAction::Switch {
+                content.push_str(&palette.accent(label));
+            } else {
+                content.push_str(label);
+            }
+        } else {
+            content.push_str(&palette.dim(label));
+        }
+        col += len;
+        if index + 1 < total {
+            content.push_str(&palette.dim(" · "));
+            col += 3;
+        }
+    }
+    (content, spans)
+}
+
+/// Which action link (if any) occupies `col` on `row` in the Worktrees view.
+pub fn worktrees_action_at(
+    state: &GitWorkspaceState,
+    cols: usize,
+    row: usize,
+    col: usize,
+) -> Option<WorktreesAction> {
+    if row != WORKTREES_ACTIONS_ROW {
+        return None;
+    }
+    let (_, spans) = worktrees_actions_layout(state, cols, Palette::new(ColorDepth::None));
+    let actions = worktrees_action_list(state);
+    spans
+        .into_iter()
+        .find(|(action, start, end)| {
+            col >= *start
+                && col < *end
+                && actions
+                    .iter()
+                    .any(|(candidate, _, enabled)| candidate == action && *enabled)
+        })
+        .map(|(action, _, _)| action)
+}
+
+pub fn worktrees_list_height(rows: usize) -> usize {
+    let rows = rows.max(1);
+    let body_rows = if rows >= 2 { rows - 1 } else { rows };
+    body_rows.saturating_sub(WORKTREES_LIST_START)
+}
+
+fn worktrees_scroll(state: &GitWorkspaceState) -> usize {
+    match &state.view {
+        ViewState::Worktrees { scroll, .. } => *scroll,
+        _ => 0,
+    }
+}
+
+/// Which worktree row (if any) occupies `row` in the Worktrees list.
+pub fn worktree_row_at(
+    state: &GitWorkspaceState,
+    rows: usize,
+    row: usize,
+) -> Option<std::path::PathBuf> {
+    if row < WORKTREES_LIST_START {
+        return None;
+    }
+    let height = worktrees_list_height(rows);
+    let offset = row - WORKTREES_LIST_START;
+    if offset >= height {
+        return None;
+    }
+    let index = worktrees_scroll(state) + offset;
+    state
+        .worktrees
+        .rows
+        .get(index)
+        .map(|worktree| worktree.path.clone())
+}
+
+fn worktree_row_content(
+    row: &WorktreeRow,
+    selected: bool,
+    palette: Palette,
+    cols: usize,
+) -> String {
+    let width = content_width(cols);
+    let mut out = String::new();
+    let mut used = 0usize;
+    if row.is_current {
+        push_fitted(
+            palette,
+            &mut out,
+            &mut used,
+            width,
+            "● ",
+            Style::Branch { head: true },
+        );
+    } else {
+        push_fitted(palette, &mut out, &mut used, width, "  ", Style::Default);
+    }
+    let name = sanitize_terminal_line(&row.name);
+    push_fitted(
+        palette,
+        &mut out,
+        &mut used,
+        width,
+        &name,
+        if row.is_current || selected {
+            Style::Bold
+        } else {
+            Style::Default
+        },
+    );
+    if row.bare {
+        push_fitted(palette, &mut out, &mut used, width, "  bare", Style::Dim);
+    } else if row.detached {
+        let short: String = row.head.as_deref().unwrap_or("").chars().take(7).collect();
+        if !short.is_empty() {
+            push_fitted(palette, &mut out, &mut used, width, "  ", Style::Default);
+            push_fitted(palette, &mut out, &mut used, width, &short, Style::Sha);
+        }
+    } else if let Some(branch) = &row.branch {
+        push_fitted(palette, &mut out, &mut used, width, "  ", Style::Default);
+        push_fitted(
+            palette,
+            &mut out,
+            &mut used,
+            width,
+            &sanitize_terminal_line(branch),
+            Style::Branch {
+                head: row.is_current,
+            },
+        );
+    }
+    push_fitted(palette, &mut out, &mut used, width, "  ", Style::Meta);
+    push_fitted(
+        palette,
+        &mut out,
+        &mut used,
+        width,
+        &sanitize_terminal_line(&row.path.display().to_string()),
+        Style::Meta,
+    );
+    if row.summary_error {
+        push_fitted(palette, &mut out, &mut used, width, "  ?", Style::Meta);
+    } else {
+        if row.dirty_count > 0 {
+            push_fitted(
+                palette,
+                &mut out,
+                &mut used,
+                width,
+                &format!("  ● {}", row.dirty_count),
+                Style::Notice(NoticeKind::Waiting),
+            );
+        }
+        if let (Some(ahead), Some(behind)) = (row.ahead, row.behind)
+            && (ahead > 0 || behind > 0)
+        {
+            push_fitted(
+                palette,
+                &mut out,
+                &mut used,
+                width,
+                &format!("  ↑{ahead} ↓{behind}"),
+                Style::Meta,
+            );
+        }
+    }
+    if row.locked.is_some() {
+        push_fitted(palette, &mut out, &mut used, width, "  locked", Style::Dim);
+    }
+    if row.prunable.is_some() {
+        push_fitted(
+            palette,
+            &mut out,
+            &mut used,
+            width,
+            "  prunable",
+            Style::Dim,
+        );
+    }
+    out
+}
+
+fn worktrees_body(
+    state: &GitWorkspaceState,
+    cols: usize,
+    rows: usize,
+    palette: Palette,
+) -> Vec<(String, bool)> {
+    let rows = rows.max(1);
+    let body_rows = if rows >= 2 { rows - 1 } else { rows };
+    let target = body_rows.saturating_sub(WORKTREES_ACTIONS_ROW);
+    if target == 0 {
+        return Vec::new();
+    }
+    let width = content_width(cols);
+    let mut out: Vec<(String, bool)> = Vec::with_capacity(target);
+    let (actions, _) = worktrees_actions_layout(state, cols, palette);
+    out.push((actions, false));
+    if let Some(error) = &state.worktrees.error {
+        let text = sanitize_terminal_line(error);
+        out.push((
+            palette.notice(
+                NoticeKind::Error,
+                &truncate_plain(&format!("error: {text}"), width),
+            ),
+            false,
+        ));
+    } else if state.worktrees.rows.is_empty() {
+        let message = if state.worktrees.loading {
+            "Loading worktrees…"
+        } else {
+            "No worktrees"
+        };
+        out.push((palette.dim(&truncate_plain(message, width)), false));
+    }
+    let list_height = worktrees_list_height(rows);
+    let scroll = worktrees_scroll(state);
+    let selected = state.selected_worktree().map(|row| row.path.clone());
+    for offset in 0..list_height {
+        if out.len() >= target {
+            break;
+        }
+        let Some(row) = state.worktrees.rows.get(scroll + offset) else {
+            out.push((String::new(), false));
+            continue;
+        };
+        let is_selected = selected.as_ref() == Some(&row.path);
+        out.push((
+            worktree_row_content(row, is_selected, palette, cols),
+            is_selected,
+        ));
+    }
+    while out.len() < target {
+        out.push((String::new(), false));
     }
     out.truncate(target);
     out
@@ -1883,6 +2250,20 @@ pub fn render_frame_with_palette(
                 break;
             }
             body.push(finish_row(&content, cols));
+        }
+        while body.len() < body_rows {
+            body.push(finish_row("", cols));
+        }
+    } else if matches!(state.view, ViewState::Worktrees { .. }) {
+        for (content, selected) in worktrees_body(state, cols, rows, palette) {
+            if body.len() >= body_rows {
+                break;
+            }
+            if selected {
+                body.push(finish_selected_row(&content, cols, palette));
+            } else {
+                body.push(finish_row(&content, cols));
+            }
         }
         while body.len() < body_rows {
             body.push(finish_row("", cols));
@@ -3428,5 +3809,196 @@ mod tests {
         assert!(ansi16.contains("\x1b[1;33mM\x1b[0m"), "{ansi16:?}");
         assert!(ansi16.contains("\x1b[32m+2\x1b[0m"), "{ansi16:?}");
         assert!(ansi16.contains("\x1b[31m−1\x1b[0m"), "{ansi16:?}");
+    }
+
+    fn worktree_row_fixture(
+        name: &str,
+        parent: &str,
+        branch: Option<&str>,
+        current: bool,
+        dirty: u64,
+    ) -> WorktreeRow {
+        WorktreeRow {
+            path: PathBuf::from("/tmp").join(parent).join(name),
+            name: name.to_string(),
+            parent: Some(parent.to_string()),
+            head: Some("a".repeat(40)),
+            branch: branch.map(str::to_string),
+            detached: branch.is_none(),
+            bare: false,
+            locked: None,
+            prunable: None,
+            is_main: parent == "work" && name == "repo",
+            is_current: current,
+            dirty_count: dirty,
+            ahead: Some(1),
+            behind: Some(0),
+            missing: false,
+            summary_error: false,
+            head_time: 10,
+        }
+    }
+
+    #[test]
+    fn worktree_summary_error_renders_meta_question_mark_and_disables_remove() {
+        let mut state = state_with("main");
+        let mut main = worktree_row_fixture("repo", "work", Some("main"), true, 0);
+        main.is_main = true;
+        let mut broken = worktree_row_fixture("broken", "work", Some("wip"), false, 0);
+        broken.summary_error = true;
+        broken.dirty_count = 0;
+        state.worktrees.rows = vec![main, broken.clone()];
+        state.worktrees.generation = Some(0);
+        state.view = ViewState::Worktrees {
+            selected: Some(broken.path.clone()),
+            scroll: 0,
+        };
+        assert!(!worktree_removable(&broken));
+        let frame = render_frame_with_palette(&state, 100, 12, Palette::new(ColorDepth::Ansi16));
+        let plain = frame.replace(CLEAR, "");
+        assert!(plain.contains("wip"), "{plain}");
+        assert!(plain.contains("\x1b[2m  ?\x1b[0m"), "{plain:?}");
+        assert!(!plain.contains("● 0"), "{plain}");
+    }
+
+    #[test]
+    fn worktrees_view_lists_rows_actions_footer_and_header_link() {
+        let mut state = state_with("main");
+        let mut main = worktree_row_fixture("repo", "work", Some("main"), true, 0);
+        main.is_main = true;
+        let linked = worktree_row_fixture("feat", "work", Some("feature/x"), false, 0);
+        let mut dirty = worktree_row_fixture("dirty", "work", Some("wip"), false, 2);
+        dirty.ahead = Some(0);
+        dirty.behind = Some(2);
+        let mut prunable = worktree_row_fixture("gone", "work", Some("old"), false, 0);
+        prunable.prunable = Some("missing".into());
+        prunable.missing = true;
+        state.worktrees.rows = vec![main.clone(), linked.clone(), dirty, prunable];
+        state.worktrees.generation = Some(0);
+        state.view = ViewState::Worktrees {
+            selected: Some(linked.path.clone()),
+            scroll: 0,
+        };
+        let frame = render_frame(&state, 100, 12, false);
+        let rows = rows_of(&frame);
+        assert!(rows[1].contains("Worktrees"), "title: {:?}", rows[1]);
+        let actions = rows[WORKTREES_ACTIONS_ROW];
+        for label in [
+            "Switch",
+            "Open in new tab",
+            "New worktree…",
+            "Remove…",
+            "Prune",
+        ] {
+            assert!(actions.contains(label), "missing {label}: {actions:?}");
+        }
+        let plain = frame.replace(CLEAR, "");
+        assert!(plain.contains("feature/x"), "{plain}");
+        assert!(plain.contains("/tmp/work/feat"), "full path: {plain}");
+        assert!(plain.contains("● 2"), "dirty count: {plain}");
+        assert!(plain.contains("prunable"), "{plain}");
+        assert!(plain.contains("↑0 ↓2"), "{plain}");
+        // Selected linked row starts with the selection bar.
+        let selected_row = rows.iter().find(|row| row.contains("feature/x")).unwrap();
+        assert!(selected_row.starts_with("▎ "), "{selected_row:?}");
+        // Footer hints are built from the enabled actions.
+        let footer = rows[rows.len() - 1];
+        assert!(footer.contains("Enter switch"), "{footer:?}");
+        assert!(footer.contains("t new tab"), "{footer:?}");
+        assert!(footer.contains("n new worktree"), "{footer:?}");
+        assert!(footer.contains("p prune"), "{footer:?}");
+
+        // Action hit spans follow the rendered labels (character columns).
+        let char_col = |needle: &str| actions[..actions.find(needle).unwrap()].chars().count();
+        let switch_col = char_col("Switch");
+        assert_eq!(
+            worktrees_action_at(&state, 100, WORKTREES_ACTIONS_ROW, switch_col),
+            Some(WorktreesAction::Switch)
+        );
+        let open_col = char_col("Open in new tab");
+        assert_eq!(
+            worktrees_action_at(&state, 100, WORKTREES_ACTIONS_ROW, open_col),
+            Some(WorktreesAction::OpenInNewTab)
+        );
+        let new_col = char_col("New worktree…");
+        assert_eq!(
+            worktrees_action_at(&state, 100, WORKTREES_ACTIONS_ROW, new_col),
+            Some(WorktreesAction::NewWorktree)
+        );
+        let remove_col = char_col("Remove…");
+        assert_eq!(
+            worktrees_action_at(&state, 100, WORKTREES_ACTIONS_ROW, remove_col),
+            Some(WorktreesAction::Remove)
+        );
+        let prune_col = char_col("Prune");
+        assert_eq!(
+            worktrees_action_at(&state, 100, WORKTREES_ACTIONS_ROW, prune_col),
+            Some(WorktreesAction::Prune)
+        );
+
+        // Row hit testing returns the selected worktree path.
+        assert_eq!(
+            worktree_row_at(&state, 12, WORKTREES_LIST_START + 1),
+            Some(linked.path.clone())
+        );
+        // Current/main row disables Switch and Remove.
+        state.view = ViewState::Worktrees {
+            selected: Some(main.path.clone()),
+            scroll: 0,
+        };
+        let frame = render_frame(&state, 100, 12, false);
+        let actions = rows_of(&frame)[WORKTREES_ACTIONS_ROW];
+        let char_col = |needle: &str| actions[..actions.find(needle).unwrap()].chars().count();
+        let switch_col = char_col("Switch");
+        assert_eq!(
+            worktrees_action_at(&state, 100, WORKTREES_ACTIONS_ROW, switch_col),
+            None
+        );
+        let remove_col = char_col("Remove…");
+        assert_eq!(
+            worktrees_action_at(&state, 100, WORKTREES_ACTIONS_ROW, remove_col),
+            None
+        );
+
+        // The Changes header shows a Worktrees link when there is more than
+        // one worktree.
+        state.view = ViewState::Changes {
+            filter: ChangesFilter::All,
+            selected: None,
+            scroll: 0,
+        };
+        state.changes = ChangesState {
+            status: Some(GitStatus {
+                staged: Vec::new(),
+                unstaged: Vec::new(),
+                untracked: Vec::new(),
+                conflicted: Vec::new(),
+            }),
+            ..Default::default()
+        };
+        let frame = render_frame(&state, 100, 12, false);
+        let header = rows_of(&frame)[CHANGES_HEADER_ROW];
+        let link_col = header[..header.find("Worktrees").expect("header link")]
+            .chars()
+            .count();
+        assert!(changes_worktrees_link_at(
+            &state,
+            100,
+            CHANGES_HEADER_ROW,
+            link_col
+        ));
+        assert!(!changes_worktrees_link_at(
+            &state,
+            100,
+            CHANGES_HEADER_ROW,
+            0
+        ));
+        state.worktrees.rows.truncate(1);
+        assert!(!changes_worktrees_link_at(
+            &state,
+            100,
+            CHANGES_HEADER_ROW,
+            link_col
+        ));
     }
 }

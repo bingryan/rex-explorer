@@ -325,6 +325,7 @@ pub struct RepoStamp {
     head: Option<Vec<u8>>,
     refs: Option<(SystemTime, u64)>,
     packed_refs: Option<SystemTime>,
+    worktrees: Option<SystemTime>,
 }
 
 impl RepoStamp {
@@ -335,6 +336,7 @@ impl RepoStamp {
                 head: None,
                 refs: None,
                 packed_refs: None,
+                worktrees: None,
             };
         };
         let common = common_dir(&git_dir);
@@ -346,11 +348,15 @@ impl RepoStamp {
         let packed_refs = std::fs::metadata(common.join("packed-refs"))
             .ok()
             .and_then(|m| m.modified().ok());
+        let worktrees = std::fs::metadata(common.join("worktrees"))
+            .ok()
+            .and_then(|m| m.modified().ok());
         Self {
             index,
             head,
             refs,
             packed_refs,
+            worktrees,
         }
     }
 }

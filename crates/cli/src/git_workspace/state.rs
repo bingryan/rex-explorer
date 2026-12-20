@@ -67,6 +67,41 @@ pub enum ViewState {
         path: RepoPath,
         scroll: usize,
     },
+    Worktrees {
+        selected: Option<PathBuf>,
+        scroll: usize,
+    },
+}
+
+/// One worktree row in the workspace Worktrees view.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WorktreeRow {
+    pub path: PathBuf,
+    pub name: String,
+    pub parent: Option<String>,
+    pub head: Option<String>,
+    pub branch: Option<String>,
+    pub detached: bool,
+    pub bare: bool,
+    pub locked: Option<String>,
+    pub prunable: Option<String>,
+    pub is_main: bool,
+    pub is_current: bool,
+    pub dirty_count: u64,
+    pub ahead: Option<u32>,
+    pub behind: Option<u32>,
+    pub missing: bool,
+    pub summary_error: bool,
+    pub head_time: i64,
+}
+
+/// Worktrees query state (last good rows kept across errors).
+#[derive(Debug, Clone, Default)]
+pub struct WorktreesState {
+    pub rows: Vec<WorktreeRow>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub generation: Option<u64>,
 }
 
 impl ViewState {
@@ -76,6 +111,7 @@ impl ViewState {
             ViewState::Graph { .. } => "Commit Graph",
             ViewState::Commit { .. } => "Commit Detail",
             ViewState::FileDiff { .. } => "File Diff",
+            ViewState::Worktrees { .. } => "Worktrees",
         }
     }
 
@@ -92,6 +128,10 @@ impl ViewState {
             },
             ViewState::Commit { id, .. } => id.as_str().to_string(),
             ViewState::FileDiff { path, .. } => path.display_lossy(),
+            ViewState::Worktrees { selected, .. } => match selected {
+                Some(path) => path.display().to_string(),
+                None => "all worktrees".to_string(),
+            },
         }
     }
 }
@@ -464,6 +504,8 @@ pub struct GitWorkspaceState {
     pub file_diff: FileDiffView,
     /// A sidebar file click waiting for status to resolve its pair.
     pub pending_file_diff: Option<PendingFileDiff>,
+    /// Worktrees view data.
+    pub worktrees: WorktreesState,
 }
 
 impl GitWorkspaceState {
@@ -488,6 +530,7 @@ impl GitWorkspaceState {
             commit_cache: HashMap::new(),
             file_diff: FileDiffView::default(),
             pending_file_diff: None,
+            worktrees: WorktreesState::default(),
         }
     }
 
@@ -536,6 +579,7 @@ impl GitWorkspaceState {
         self.commit = CommitViewState::default();
         self.file_diff = FileDiffView::default();
         self.pending_file_diff = None;
+        self.worktrees = WorktreesState::default();
     }
 
     pub fn bump_generation(&mut self) -> u64 {
@@ -556,8 +600,98 @@ impl GitWorkspaceState {
         match &mut self.view {
             ViewState::Changes { scroll, .. }
             | ViewState::Commit { scroll, .. }
-            | ViewState::FileDiff { scroll, .. } => apply(scroll, delta),
+            | ViewState::FileDiff { scroll, .. }
+            | ViewState::Worktrees { scroll, .. } => apply(scroll, delta),
             ViewState::Graph { top, .. } => apply(top, delta),
+        }
+    }
+
+    /// Currently selected worktree row (falls back to the current worktree).
+    pub fn selected_worktree(&self) -> Option<&WorktreeRow> {
+        let ViewState::Worktrees { selected, .. } = &self.view else {
+            return None;
+        };
+        if let Some(path) = selected
+            && let Some(row) = self.worktrees.rows.iter().find(|row| &row.path == path)
+        {
+            return Some(row);
+        }
+        self.worktrees
+            .rows
+            .iter()
+            .find(|row| row.is_current)
+            .or_else(|| self.worktrees.rows.first())
+    }
+
+    /// Default the Worktrees selection to the current worktree (or the
+    /// first row) when none is stored; an existing selection survives
+    /// refreshes while it still exists.
+    pub fn resolve_worktree_selection(&mut self) {
+        let Some(default) = self
+            .worktrees
+            .rows
+            .iter()
+            .find(|row| row.is_current)
+            .or_else(|| self.worktrees.rows.first())
+            .map(|row| row.path.clone())
+        else {
+            return;
+        };
+        if let ViewState::Worktrees { selected, .. } = &mut self.view {
+            let still_exists = selected
+                .as_ref()
+                .is_some_and(|path| self.worktrees.rows.iter().any(|row| &row.path == path));
+            if !still_exists {
+                *selected = Some(default);
+            }
+        }
+    }
+
+    /// Move the Worktrees selection by `delta` rows.
+    pub fn move_worktree_selection(&mut self, delta: isize) -> bool {
+        if self.worktrees.rows.is_empty() {
+            return false;
+        }
+        let current = self
+            .selected_worktree()
+            .map(|row| row.path.clone())
+            .and_then(|path| self.worktrees.rows.iter().position(|row| row.path == path));
+        let next = match current {
+            Some(index) if delta < 0 => index.saturating_sub(delta.unsigned_abs()),
+            Some(index) if delta > 0 => (index + delta as usize).min(self.worktrees.rows.len() - 1),
+            Some(index) => index,
+            None => 0,
+        };
+        let path = self.worktrees.rows[next].path.clone();
+        if let ViewState::Worktrees { selected, .. } = &mut self.view {
+            if selected.as_ref() == Some(&path) {
+                return false;
+            }
+            *selected = Some(path);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Keep the selected worktree inside the visible list window.
+    pub fn reveal_selected_worktree(&mut self, list_height: usize) {
+        if list_height == 0 {
+            return;
+        }
+        let ViewState::Worktrees { selected, scroll } = &mut self.view else {
+            return;
+        };
+        let Some(path) = selected.clone() else {
+            return;
+        };
+        let Some(index) = self.worktrees.rows.iter().position(|row| row.path == path) else {
+            return;
+        };
+        if index < *scroll {
+            *scroll = index;
+        } else if index >= *scroll + list_height {
+            *scroll = index + 1 - list_height;
         }
     }
 

@@ -269,9 +269,11 @@ fn panel_snapshot_prints_json_with_live_sessions_and_projects() {
     assert!(ok, "add must succeed: {out}");
 
     let fake = scratch.path().join("fake-rex");
-    std::fs::write(
-        &fake,
-        r#"#!/bin/sh
+    let fake_tmp = scratch.path().join("fake-rex.tmp");
+    let mut file = std::fs::File::create(&fake_tmp).unwrap();
+    std::io::Write::write_all(
+        &mut file,
+        br#"#!/bin/sh
 case "$1 $2" in
   "ls --json")
     printf '%s\n' '{"sessions":[{"session_id":"session:a","label":"alpha"}]}'
@@ -286,7 +288,10 @@ esac
 "#,
     )
     .unwrap();
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    std::fs::set_permissions(&fake_tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::rename(&fake_tmp, &fake).unwrap();
 
     let output = bin()
         .env("HOME", home.path())

@@ -1,4 +1,17 @@
 use std::os::unix::fs::PermissionsExt;
+
+/// Write an executable script atomically (temp, sync, chmod, rename) so a
+/// sibling test process forked mid-write cannot exec a file open for writing
+/// and hit ETXTBSY on Linux.
+fn write_script(path: &std::path::Path, body: &str) {
+    let tmp = path.with_extension("tmp");
+    let mut file = std::fs::File::create(&tmp).unwrap();
+    std::io::Write::write_all(&mut file, body.as_bytes()).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::rename(&tmp, path).unwrap();
+}
 use std::path::Path;
 use std::process::Command;
 use std::sync::Mutex;
@@ -89,16 +102,14 @@ fn git_header_cache_runs_no_git_process_when_stamp_is_unchanged() {
 
     let log = tmp.path().join("git-calls.log");
     let wrapper = tmp.path().join("git-wrapper");
-    std::fs::write(
+    write_script(
         &wrapper,
-        format!(
+        &format!(
             "#!/bin/sh\necho \"$@\" >> \"{}\"\nexec \"{}\" \"$@\"\n",
             log.display(),
             real_git
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let _guard = GitBinGuard::set(&wrapper);
 
     let mut cache = GitHeaderCache::new();

@@ -10,6 +10,7 @@ use rex_explorer_core::git::commit::{GitCommit, LogQuery, log_page, show};
 use rex_explorer_core::git::refs::{GitRef, RefKind, refs as list_refs, stashes as list_stashes};
 use rex_explorer_core::git::repo::{Head, Oid, RepositoryContext, Upstream, discover};
 use rex_explorer_core::git::status::{ChangeKind, FileChange, GitStatus, status};
+use rex_explorer_core::git::worktree::{list_worktrees, worktree_summary};
 
 use crate::{Format, output};
 
@@ -47,6 +48,12 @@ pub enum GitCommands {
     },
     /// List refs and stashes
     Refs {
+        /// Repository path (any path inside the work tree)
+        #[arg(long)]
+        repo: std::path::PathBuf,
+    },
+    /// List worktrees with status summaries
+    Worktrees {
         /// Repository path (any path inside the work tree)
         #[arg(long)]
         repo: std::path::PathBuf,
@@ -242,6 +249,94 @@ pub fn run(cmd: GitCommands, format: Format) -> Result<()> {
                             change_kind_str(file.kind),
                             file.path.display_lossy()
                         );
+                    }
+                }
+            }
+        }
+        GitCommands::Worktrees { repo } => {
+            let ctx = discover(&repo).map_err(|e| git_error("worktrees", e))?;
+            let worktrees = list_worktrees(&ctx).map_err(|e| git_error("worktrees", e))?;
+            let rows: Vec<Value> = worktrees
+                .iter()
+                .map(|worktree| match worktree_summary(&worktree.path) {
+                    Ok(summary) => json!({
+                        "path": worktree.path.display().to_string(),
+                        "head": worktree.head.as_ref().map(|oid| oid.as_str()),
+                        "branch": worktree.branch,
+                        "detached": worktree.detached,
+                        "bare": worktree.bare,
+                        "locked": worktree.locked,
+                        "prunable": worktree.prunable,
+                        "is_main": worktree.is_main,
+                        "is_current": worktree.is_current,
+                        "dirty_count": summary.dirty_count,
+                        "ahead": summary.ahead,
+                        "behind": summary.behind,
+                        "missing": summary.missing,
+                        "summary_error": false,
+                    }),
+                    Err(_) => json!({
+                        "path": worktree.path.display().to_string(),
+                        "head": worktree.head.as_ref().map(|oid| oid.as_str()),
+                        "branch": worktree.branch,
+                        "detached": worktree.detached,
+                        "bare": worktree.bare,
+                        "locked": worktree.locked,
+                        "prunable": worktree.prunable,
+                        "is_main": worktree.is_main,
+                        "is_current": worktree.is_current,
+                        "dirty_count": null,
+                        "ahead": null,
+                        "behind": null,
+                        "missing": false,
+                        "summary_error": true,
+                    }),
+                })
+                .collect();
+            match format {
+                Format::Json => {
+                    let value = json!({
+                        "root": ctx.root.display().to_string(),
+                        "worktrees": rows,
+                    });
+                    output::print_json(&value)?;
+                }
+                Format::Table => {
+                    for row in &rows {
+                        let path = row["path"].as_str().unwrap_or("");
+                        let label =
+                            row["branch"]
+                                .as_str()
+                                .map(str::to_string)
+                                .unwrap_or_else(|| {
+                                    if row["bare"].as_bool() == Some(true) {
+                                        "bare".to_string()
+                                    } else {
+                                        row["head"]
+                                            .as_str()
+                                            .map(|oid| oid.chars().take(7).collect())
+                                            .unwrap_or_default()
+                                    }
+                                });
+                        let mut line = format!("{label}\t{path}");
+                        if row["is_current"].as_bool() == Some(true) {
+                            line.push_str("\t(current)");
+                        }
+                        if row["is_main"].as_bool() == Some(true) {
+                            line.push_str("\t(main)");
+                        }
+                        if let Some(count) = row["dirty_count"].as_u64()
+                            && count > 0
+                        {
+                            line.push_str(&format!("\tdirty {count}"));
+                        }
+                        if row["locked"].is_string() {
+                            line.push_str("\tlocked");
+                        }
+                        if row["prunable"].is_string() {
+                            line.push_str("\tprunable");
+                        }
+                        println!("{line}");
                     }
                 }
             }

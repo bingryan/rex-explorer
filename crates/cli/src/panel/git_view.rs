@@ -13,11 +13,12 @@ use std::time::{Duration, Instant};
 use std::collections::HashMap;
 
 use rex_explorer_core::git::commit::{LogQuery, log_page};
-use rex_explorer_core::git::exec::GitCommand;
+use rex_explorer_core::git::exec::{GitCommand, TIMEOUT_PROBE};
 use rex_explorer_core::git::graph::{GraphBuilder, GraphRow};
 use rex_explorer_core::git::refs::{RefKind, stashes};
 use rex_explorer_core::git::repo::{Head, RepoStamp, RepositoryContext, discover};
 use rex_explorer_core::git::status::{ChangeKind, status};
+use rex_explorer_core::git::worktree::{list_worktrees, worktree_summary};
 
 use crate::mouse::PanelInput;
 
@@ -112,6 +113,28 @@ pub struct GitBranchRow {
     pub commit_time: i64,
 }
 
+/// One row of the Tab3 WORKTREES section.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GitWorktreeRow {
+    pub path: PathBuf,
+    pub name: String,
+    pub parent: Option<String>,
+    pub head: Option<String>,
+    pub branch: Option<String>,
+    pub detached: bool,
+    pub bare: bool,
+    pub locked: Option<String>,
+    pub prunable: Option<String>,
+    pub is_main: bool,
+    pub is_current: bool,
+    pub dirty_count: u64,
+    pub ahead: Option<u32>,
+    pub behind: Option<u32>,
+    pub missing: bool,
+    pub summary_error: bool,
+    pub head_time: i64,
+}
+
 /// One row of the Tab3 TAGS section.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GitTagRow {
@@ -159,6 +182,8 @@ pub struct GitHeaderInfo {
     pub commits: Vec<GitCommitRow>,
     /// Local branches (then remotes) with ahead/behind when known.
     pub branches: Vec<GitBranchRow>,
+    /// Worktrees of the repository, main first.
+    pub worktrees: Vec<GitWorktreeRow>,
     /// Tags with their target short SHA.
     pub tags: Vec<GitTagRow>,
     /// Stash entries (display only in the MVP).
@@ -348,6 +373,7 @@ fn header_info(
         changes,
         commits: sections.commits,
         branches: sections.branches,
+        worktrees: sections.worktrees,
         tags: sections.tags,
         stashes: sections.stashes,
         selected_sha: None,
@@ -358,8 +384,141 @@ fn header_info(
 struct GitSections {
     commits: Vec<GitCommitRow>,
     branches: Vec<GitBranchRow>,
+    worktrees: Vec<GitWorktreeRow>,
     tags: Vec<GitTagRow>,
     stashes: Vec<GitStashRow>,
+}
+
+fn worktree_head_time(path: &Path, oid: Option<&str>) -> i64 {
+    let Some(oid) = oid else { return 0 };
+    if !path.is_dir() {
+        return 0;
+    }
+    GitCommand::read(path, ["log", "-1", "--format=%ct", oid])
+        .timeout(TIMEOUT_PROBE)
+        .run()
+        .ok()
+        .filter(|out| !out.truncated)
+        .and_then(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .parse::<i64>()
+                .ok()
+        })
+        .unwrap_or(0)
+}
+
+/// Worktrees visible in Tab3: the main worktree alone (and no prunable
+/// entries) is hidden so ordinary repos show no extra section.
+pub(crate) fn worktrees_visible(worktrees: &[GitWorktreeRow]) -> bool {
+    worktrees.len() > 1 || worktrees.iter().any(|worktree| worktree.prunable.is_some())
+}
+
+fn load_worktrees(ctx: &RepositoryContext, summaries: bool) -> Vec<GitWorktreeRow> {
+    let list = list_worktrees(ctx).unwrap_or_default();
+    let visible = list.len() > 1 || list.iter().any(|worktree| worktree.prunable.is_some());
+    let probe = summaries && visible;
+    let mut rows = Vec::with_capacity(list.len());
+    for worktree in list {
+        let name = worktree
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| worktree.path.display().to_string());
+        let parent = worktree
+            .path
+            .parent()
+            .and_then(|parent| parent.file_name())
+            .map(|name| name.to_string_lossy().into_owned());
+        let head = worktree.head.as_ref().map(|oid| oid.as_str().to_string());
+        let (summary, summary_error, head_time) = if probe {
+            match worktree_summary(&worktree.path) {
+                Ok(summary) => {
+                    let head_time = if summary.missing {
+                        0
+                    } else {
+                        worktree_head_time(&worktree.path, head.as_deref())
+                    };
+                    (summary, false, head_time)
+                }
+                Err(_) => (
+                    rex_explorer_core::git::worktree::WorktreeSummary {
+                        missing: !worktree.path.is_dir(),
+                        ..Default::default()
+                    },
+                    true,
+                    0,
+                ),
+            }
+        } else {
+            (Default::default(), false, 0)
+        };
+        rows.push(GitWorktreeRow {
+            path: worktree.path,
+            name,
+            parent,
+            head,
+            branch: worktree.branch,
+            detached: worktree.detached,
+            bare: worktree.bare,
+            locked: worktree.locked,
+            prunable: worktree.prunable,
+            is_main: worktree.is_main,
+            is_current: worktree.is_current,
+            dirty_count: summary.dirty_count,
+            ahead: summary.ahead,
+            behind: summary.behind,
+            missing: summary.missing,
+            summary_error,
+            head_time,
+        });
+    }
+    rows
+}
+
+/// Refresh per-worktree dirty/upstream counts on the bounded 5 s status
+/// probe. The current worktree reuses the already-loaded changes summary so
+/// the probe stays at most one extra git process per other worktree.
+fn refresh_worktree_summaries(info: &mut GitHeaderInfo) {
+    if !worktrees_visible(&info.worktrees) {
+        return;
+    }
+    let current_dirty = info.changes.total() as u64;
+    let current_upstream = info.upstream;
+    for worktree in &mut info.worktrees {
+        if worktree.is_current {
+            worktree.dirty_count = current_dirty;
+            worktree.summary_error = false;
+            if worktree.head_time == 0 && !worktree.missing {
+                worktree.head_time = worktree_head_time(&worktree.path, worktree.head.as_deref());
+            }
+            if let Some((ahead, behind)) = current_upstream {
+                worktree.ahead = Some(ahead);
+                worktree.behind = Some(behind);
+            }
+        } else {
+            match worktree_summary(&worktree.path) {
+                Ok(summary) => {
+                    worktree.dirty_count = summary.dirty_count;
+                    worktree.ahead = summary.ahead;
+                    worktree.behind = summary.behind;
+                    worktree.missing = summary.missing;
+                    worktree.summary_error = false;
+                    if worktree.head_time == 0 && !summary.missing {
+                        worktree.head_time =
+                            worktree_head_time(&worktree.path, worktree.head.as_deref());
+                    }
+                }
+                Err(_) => {
+                    worktree.dirty_count = 0;
+                    worktree.ahead = None;
+                    worktree.behind = None;
+                    worktree.missing = !worktree.path.is_dir();
+                    worktree.summary_error = true;
+                }
+            }
+        }
+    }
 }
 
 /// Compact graph prefix for one row, capped at 4 lanes then `…`. Returns the
@@ -486,7 +645,7 @@ fn branch_upstreams(ctx: &RepositoryContext) -> HashMap<String, (u32, u32)> {
     map
 }
 
-fn load_sections(ctx: &RepositoryContext) -> GitSections {
+fn load_sections(ctx: &RepositoryContext, worktrees_active: bool) -> GitSections {
     let mut sections = GitSections {
         stashes: stashes(ctx)
             .unwrap_or_default()
@@ -497,6 +656,7 @@ fn load_sections(ctx: &RepositoryContext) -> GitSections {
                 author_time: stash.author_time,
             })
             .collect(),
+        worktrees: load_worktrees(ctx, worktrees_active),
         ..Default::default()
     };
     let page = log_page(
@@ -595,7 +755,7 @@ pub fn header_for(path: &Path) -> GitHeader {
         return GitHeader::NotRepository;
     };
     let (dirty, changes) = status_summary(&ctx);
-    let sections = load_sections(&ctx);
+    let sections = load_sections(&ctx, true);
     GitHeader::Repository(header_info(&ctx, dirty, changes, sections))
 }
 
@@ -609,11 +769,24 @@ pub struct GitHeaderCache {
     ctx: Option<RepositoryContext>,
     header: GitHeader,
     last_status: Option<Instant>,
+    worktrees_active: bool,
 }
 
 impl GitHeaderCache {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            worktrees_active: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether the WORKTREES section is currently visible and expanded; when
+    /// false the 5 s status probe skips per-worktree `git` processes.
+    pub fn set_worktrees_active(&mut self, active: bool) {
+        if active && !self.worktrees_active {
+            self.last_status = None;
+        }
+        self.worktrees_active = active;
     }
 
     /// Refresh for the current candidate root. When the root and its
@@ -659,6 +832,9 @@ impl GitHeaderCache {
                 info.changes = changes;
                 info.changes.selected_file = selected;
                 info.changes.selected_side = selected_side;
+                if self.worktrees_active {
+                    refresh_worktree_summaries(info);
+                }
             }
             self.last_status = Some(now);
             return self.header.clone();
@@ -666,7 +842,7 @@ impl GitHeaderCache {
         let (header, ctx) = match discover(&root) {
             Ok(ctx) => {
                 let (dirty, changes) = status_summary(&ctx);
-                let sections = load_sections(&ctx);
+                let sections = load_sections(&ctx, self.worktrees_active);
                 (
                     GitHeader::Repository(header_info(&ctx, dirty, changes, sections)),
                     Some(ctx),
@@ -698,6 +874,8 @@ pub struct PanelGitShared {
     pub root: Option<PathBuf>,
     /// Latest repository header.
     pub header: GitHeader,
+    /// Tab3's WORKTREES section is visible and expanded.
+    pub worktrees_active: bool,
 }
 
 /// Background refresher for Tab3: resolves the focused terminal's cwd only
@@ -748,12 +926,17 @@ impl PanelGitWorker {
                         Err(mpsc::RecvTimeoutError::Disconnected) => return,
                     }
                 }
-                let (fallback_root, cached_live) = {
+                let (fallback_root, cached_live, worktrees_active) = {
                     let Ok(guard) = thread_shared.lock() else {
                         return;
                     };
-                    (guard.fallback_root.clone(), guard.live_root.clone())
+                    (
+                        guard.fallback_root.clone(),
+                        guard.live_root.clone(),
+                        guard.worktrees_active,
+                    )
                 };
+                cache.set_worktrees_active(worktrees_active);
                 let live_root = if refresh_root {
                     Some(crate::panel::viewer_bridge::live_terminal_dir(
                         session_id.as_deref(),
@@ -945,7 +1128,7 @@ mod tests {
         git_ok(&root, &["stash", "push", "-q", "-m", "wip stash"]);
 
         let ctx = discover(&root).unwrap();
-        let sections = load_sections(&ctx);
+        let sections = load_sections(&ctx, true);
         assert_eq!(sections.commits.len(), 20, "first 20 commits of HEAD");
         assert_eq!(sections.commits[0].subject, "with file");
         let main = sections
@@ -1032,7 +1215,7 @@ mod tests {
         run(&["tag", "light"], "2021-01-01T00:00:00Z");
 
         let ctx = discover(&root).unwrap();
-        let sections = load_sections(&ctx);
+        let sections = load_sections(&ctx, true);
         let tag_time = |name: &str| {
             sections
                 .tags
@@ -1074,7 +1257,7 @@ mod tests {
         git_ok(tmp.path(), &["clone", "-q", origin_s, clone_s]);
         git_ok(&clone, &["commit", "-q", "--allow-empty", "-m", "local"]);
         let ctx = discover(&clone).unwrap();
-        let sections = load_sections(&ctx);
+        let sections = load_sections(&ctx, true);
         let main = sections
             .branches
             .iter()
@@ -1123,6 +1306,198 @@ mod tests {
         };
         assert_eq!(updated.commits.len(), 2);
         assert_eq!(updated.commits[0].subject, "two");
+    }
+
+    #[test]
+    fn worktree_rows_load_and_status_probe_gates_on_active() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        git_ok(&root, &["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("a.txt"), "a\n").unwrap();
+        git_ok(&root, &["add", "a.txt"]);
+        git_ok(&root, &["commit", "-q", "-m", "init"]);
+        let wt = tmp.path().join("wt");
+        git_ok(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feature",
+                wt.to_str().unwrap(),
+            ],
+        );
+        let t0 = Instant::now();
+        let mut cache = GitHeaderCache::new();
+        let GitHeader::Repository(first) = cache.refresh_at(Some(root.clone()), t0, false) else {
+            panic!("expected repository");
+        };
+        assert_eq!(first.worktrees.len(), 2, "{:?}", first.worktrees);
+        let linked = first
+            .worktrees
+            .iter()
+            .find(|worktree| worktree.branch.as_deref() == Some("feature"))
+            .expect("linked worktree row");
+        assert_eq!(linked.dirty_count, 0);
+        assert!(!linked.is_main);
+
+        // Work-tree edits only show on the 5 s probe, and only while the
+        // section is active.
+        std::fs::write(wt.join("new.txt"), "x\n").unwrap();
+        cache.set_worktrees_active(false);
+        let GitHeader::Repository(inactive) =
+            cache.refresh_at(Some(root.clone()), t0 + Duration::from_secs(5), false)
+        else {
+            panic!("expected repository");
+        };
+        assert_eq!(
+            inactive
+                .worktrees
+                .iter()
+                .find(|worktree| worktree.branch.as_deref() == Some("feature"))
+                .unwrap()
+                .dirty_count,
+            0,
+            "folded/inactive section skips worktree probes"
+        );
+
+        cache.set_worktrees_active(true);
+        let GitHeader::Repository(active) =
+            cache.refresh_at(Some(root.clone()), t0 + Duration::from_secs(5), false)
+        else {
+            panic!("expected repository");
+        };
+        assert_eq!(
+            active
+                .worktrees
+                .iter()
+                .find(|worktree| worktree.branch.as_deref() == Some("feature"))
+                .unwrap()
+                .dirty_count,
+            1,
+            "active section probes worktree dirty counts"
+        );
+
+        // A stamp change (worktree admin dir) reloads the list immediately.
+        let second = tmp.path().join("wt2");
+        git_ok(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "second",
+                second.to_str().unwrap(),
+            ],
+        );
+        let GitHeader::Repository(updated) =
+            cache.refresh_at(Some(root.clone()), t0 + Duration::from_secs(6), false)
+        else {
+            panic!("expected repository");
+        };
+        assert_eq!(updated.worktrees.len(), 3, "{:?}", updated.worktrees);
+    }
+
+    #[test]
+    fn worktree_rows_skip_summaries_when_inactive_initially() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        git_ok(&root, &["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("a.txt"), "a\n").unwrap();
+        git_ok(&root, &["add", "a.txt"]);
+        git_ok(&root, &["commit", "-q", "-m", "init"]);
+        let wt = tmp.path().join("wt");
+        git_ok(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feature",
+                wt.to_str().unwrap(),
+            ],
+        );
+        std::fs::write(wt.join("dirty.txt"), "x\n").unwrap();
+
+        let mut cache = GitHeaderCache::new();
+        cache.set_worktrees_active(false);
+        let t0 = Instant::now();
+        let GitHeader::Repository(inactive) = cache.refresh_at(Some(root.clone()), t0, false)
+        else {
+            panic!("expected repository");
+        };
+        let row = inactive
+            .worktrees
+            .iter()
+            .find(|worktree| worktree.branch.as_deref() == Some("feature"))
+            .expect("linked worktree row");
+        assert_eq!(
+            row.dirty_count, 0,
+            "hidden/collapsed section only lists worktrees"
+        );
+
+        cache.set_worktrees_active(true);
+        let GitHeader::Repository(active) =
+            cache.refresh_at(Some(root), t0 + Duration::from_secs(5), false)
+        else {
+            panic!("expected repository");
+        };
+        let row = active
+            .worktrees
+            .iter()
+            .find(|worktree| worktree.branch.as_deref() == Some("feature"))
+            .expect("linked worktree row");
+        assert_eq!(row.dirty_count, 1, "active section probes summaries");
+    }
+
+    #[test]
+    fn worktree_summary_error_marks_row_unknown() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        git_ok(&root, &["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("a.txt"), "a\n").unwrap();
+        git_ok(&root, &["add", "a.txt"]);
+        git_ok(&root, &["commit", "-q", "-m", "init"]);
+        let wt = tmp.path().join("wt");
+        git_ok(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "broken",
+                wt.to_str().unwrap(),
+            ],
+        );
+        std::fs::remove_file(wt.join(".git")).unwrap();
+
+        let mut cache = GitHeaderCache::new();
+        let GitHeader::Repository(info) = cache.refresh(Some(root)) else {
+            panic!("expected repository");
+        };
+        let row = info
+            .worktrees
+            .iter()
+            .find(|worktree| worktree.branch.as_deref() == Some("broken"))
+            .expect("linked worktree row");
+        assert!(row.summary_error, "broken worktree must not look clean");
+        assert_eq!(row.dirty_count, 0);
     }
 
     #[test]

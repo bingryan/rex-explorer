@@ -47,21 +47,38 @@ fn head_oid(ctx: &RepositoryContext) -> Result<Option<Oid>, GitError> {
     }
 }
 
-fn peel_to_commit(ctx: &RepositoryContext, oid: &str) -> Option<String> {
-    let spec = format!("{oid}^{{commit}}");
-    let out = GitCommand::read(
-        &ctx.root,
-        ["rev-parse", "--verify", "--quiet", spec.as_str()],
-    )
-    .timeout(TIMEOUT_PROBE)
-    .run()
-    .ok()?;
+/// Resolve nested tags that `for-each-ref` only peeled one level on older
+/// Git versions. One batched `rev-parse` resolves every such tag in the same
+/// refs query.
+fn peel_nested_tags(ctx: &RepositoryContext, refs: &mut [GitRef], pending: &[(usize, String)]) {
+    if pending.is_empty() {
+        return;
+    }
+    let mut args: Vec<String> = vec!["rev-parse".to_string()];
+    for (_, oid) in pending {
+        // `^{}` peels through any number of nested tags to the underlying
+        // object (the commit for every normal tag).
+        args.push(format!("{oid}^{{}}"));
+    }
+    let Ok(out) = GitCommand::read(&ctx.root, &args)
+        .timeout(TIMEOUT_PROBE)
+        .run()
+    else {
+        return;
+    };
     if out.truncated {
-        return None;
+        return;
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    let trimmed = text.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() != pending.len() {
+        return;
+    }
+    for ((index, _), line) in pending.iter().zip(lines) {
+        if let Ok(oid) = Oid::new(line.trim()) {
+            refs[*index].target = oid;
+        }
+    }
 }
 
 /// All refs: HEAD (when it resolves), local branches, remote branches (HEAD
@@ -85,6 +102,7 @@ pub fn refs(ctx: &RepositoryContext) -> Result<Vec<GitRef>, GitError> {
         });
     }
     let mut refs = Vec::new();
+    let mut pending_peels: Vec<(usize, String)> = Vec::new();
     if let Some(target) = head_oid(ctx)? {
         refs.push(GitRef {
             name: "HEAD".to_string(),
@@ -101,6 +119,7 @@ pub fn refs(ctx: &RepositoryContext) -> Result<Vec<GitRef>, GitError> {
         let objectname = parts.next().unwrap_or("");
         let peeled = parts.next().unwrap_or("");
         let peeled_type = parts.next().unwrap_or("");
+        let mut needs_peel: Option<String> = None;
         let (name, kind, target) = if let Some(name) = refname.strip_prefix("refs/heads/") {
             (name, RefKind::LocalBranch, objectname.to_string())
         } else if let Some(name) = refname.strip_prefix("refs/remotes/") {
@@ -113,8 +132,10 @@ pub fn refs(ctx: &RepositoryContext) -> Result<Vec<GitRef>, GitError> {
                 objectname.to_string()
             } else if peeled_type == "tag" {
                 // A tag of a tag: `%(*objectname)` can stop at the inner
-                // tag object; peel it the rest of the way to the commit.
-                peel_to_commit(ctx, peeled).unwrap_or_else(|| peeled.to_string())
+                // tag object; peel it the rest of the way to the commit in
+                // one batch after the ref list is parsed.
+                needs_peel = Some(peeled.to_string());
+                peeled.to_string()
             } else {
                 peeled.to_string()
             };
@@ -122,12 +143,17 @@ pub fn refs(ctx: &RepositoryContext) -> Result<Vec<GitRef>, GitError> {
         } else {
             continue;
         };
+        let index = refs.len();
         refs.push(GitRef {
             name: name.to_string(),
             kind,
             target: Oid::new(&target)?,
         });
+        if let Some(peeled) = needs_peel {
+            pending_peels.push((index, peeled));
+        }
     }
+    peel_nested_tags(ctx, &mut refs, &pending_peels);
     Ok(refs)
 }
 

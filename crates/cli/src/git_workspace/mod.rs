@@ -4,7 +4,7 @@
 //! self-management, and the sidebar control socket.
 
 use std::io::{IsTerminal, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -32,6 +32,7 @@ fn view_needs_status(state: &GitWorkspaceState) -> bool {
     match &state.view {
         ViewState::Changes { .. } => true,
         ViewState::FileDiff { pair, .. } => GitWorkspaceState::side_for_pair(pair).is_some(),
+        ViewState::Worktrees { .. } => true,
         _ => false,
     }
 }
@@ -54,6 +55,7 @@ pub enum OpenView {
     FileDiff,
     Graph,
     Commit,
+    Worktrees,
 }
 
 /// Which side of the changes a `--file` selection targets.
@@ -61,6 +63,27 @@ pub enum OpenView {
 pub enum OpenSide {
     Staged,
     Unstaged,
+}
+
+/// Action to start for a worktree selected by `--worktree`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum OpenWorktreeAction {
+    Remove,
+}
+
+impl OpenWorktreeAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OpenWorktreeAction::Remove => "remove",
+        }
+    }
+}
+
+/// Optional worktree selection/action passed to the workspace pane.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WorktreeOpen<'a> {
+    pub path: Option<&'a Path>,
+    pub action: Option<OpenWorktreeAction>,
 }
 
 impl OpenSide {
@@ -86,6 +109,7 @@ fn initial_view(
     sha: Option<&str>,
     file: Option<&str>,
     side: OpenSide,
+    worktree: Option<&Path>,
 ) -> Result<ViewState> {
     match view {
         OpenView::Changes => {
@@ -120,6 +144,10 @@ fn initial_view(
                 scroll: 0,
             })
         }
+        OpenView::Worktrees => Ok(ViewState::Worktrees {
+            selected: worktree.map(Path::to_path_buf),
+            scroll: 0,
+        }),
     }
 }
 
@@ -144,6 +172,10 @@ fn view_for_target(target: &socket::NavigateTarget) -> ViewState {
             selected_file: None,
             scroll: 0,
         },
+        socket::NavigateTarget::Worktrees { path, .. } => ViewState::Worktrees {
+            selected: path.clone(),
+            scroll: 0,
+        },
     }
 }
 
@@ -153,6 +185,94 @@ fn sync_state(block: Option<&str>, state: &GitWorkspaceState) {
     };
     if let Err(error) = socket::write_state(block, state) {
         eprintln!("git-workspace: cannot write state file: {error}");
+    }
+}
+
+fn same_repo_path(left: &Path, right: &Path) -> bool {
+    match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => left == right,
+    }
+}
+
+fn should_queue_navigate(
+    dialog_open: bool,
+    current_root: &Path,
+    nav: &socket::NavigateRequest,
+) -> bool {
+    dialog_open && nav.repo.root != current_root
+}
+
+fn apply_navigate(
+    state: &mut GitWorkspaceState,
+    nav: socket::NavigateRequest,
+    last_stamp: &mut Option<RepoStamp>,
+) -> Option<PathBuf> {
+    let pending_remove = match &nav.target {
+        socket::NavigateTarget::Worktrees {
+            path: Some(path),
+            action: Some(socket::WorktreeTargetAction::Remove),
+        } => Some(path.clone()),
+        _ => None,
+    };
+    let pending = match &nav.target {
+        socket::NavigateTarget::FileDiff { file, .. } => Some(file.clone()),
+        _ => None,
+    };
+    let target_view = view_for_target(&nav.target);
+    if state.repo.root == nav.repo.root {
+        state.navigate(target_view);
+    } else {
+        state.switch_repo(nav.repo);
+        state.view = target_view;
+        *last_stamp = Some(RepoStamp::compute(&state.repo.root));
+    }
+    if matches!(state.view, ViewState::Worktrees { .. }) {
+        state.worktrees.generation = None;
+    }
+    state.pending_file_diff = None;
+    if let Some(path) = pending {
+        let generation = state.bump_generation();
+        state.pending_file_diff = Some(state::PendingFileDiff { path, generation });
+        state.resolve_pending_file_diff(Instant::now());
+    }
+    if matches!(state.view, ViewState::Graph { selected: None, .. }) {
+        state.resolve_graph_selection();
+    }
+    if let ViewState::Commit { id, .. } = &state.view {
+        let target_id = id.clone();
+        if state
+            .commit
+            .detail
+            .as_ref()
+            .is_none_or(|detail| detail.commit.id != target_id)
+        {
+            state.commit = state::CommitViewState::default();
+            state.commit.loading = true;
+        }
+    }
+    pending_remove
+}
+
+/// Apply a navigation request and update the pending worktree-remove action.
+/// Only a Worktrees navigate with the Remove action sets it; any other
+/// navigation clears it so navigating away and back never confirms.
+fn apply_navigate_with_pending_remove(
+    state: &mut GitWorkspaceState,
+    nav: socket::NavigateRequest,
+    last_stamp: &mut Option<RepoStamp>,
+    pending_worktree_remove: &mut Option<PathBuf>,
+) {
+    *pending_worktree_remove = apply_navigate(state, nav, last_stamp);
+}
+
+/// Clear a pending worktree remove once the pane leaves the Worktrees view.
+fn clear_pending_worktree_remove_outside_worktrees(
+    state: &GitWorkspaceState,
+    pending_worktree_remove: &mut Option<PathBuf>,
+) {
+    if !matches!(state.view, ViewState::Worktrees { .. }) {
+        *pending_worktree_remove = None;
     }
 }
 
@@ -600,11 +720,11 @@ fn perform_action(
             if !in_changes {
                 return false;
             }
-            if !state
+            if state
                 .changes
                 .status
                 .as_ref()
-                .is_some_and(|status| !status.staged.is_empty())
+                .is_none_or(|status| status.staged.is_empty())
             {
                 return false;
             }
@@ -699,6 +819,118 @@ fn perform_graph_action(
     }
 }
 
+fn perform_worktrees_action(
+    state: &mut GitWorkspaceState,
+    _writer: &ops::GitWriter,
+    dialog_tx: &std::sync::mpsc::Sender<ops::DialogOutcome>,
+    session: &str,
+    tab_worker: &ops::TabWorker,
+    action: render::WorktreesAction,
+    now: Instant,
+) -> bool {
+    match action {
+        render::WorktreesAction::Switch => {
+            let Some(row) = state.selected_worktree().cloned() else {
+                return false;
+            };
+            if row.is_current
+                || row.bare
+                || row.missing
+                || row.prunable.is_some()
+                || row.path == state.repo.root
+            {
+                return false;
+            }
+            match discover(&row.path) {
+                Ok(ctx) => {
+                    state.switch_repo(ctx);
+                    state.view = ViewState::Changes {
+                        filter: ChangesFilter::All,
+                        selected: None,
+                        scroll: 0,
+                    };
+                    state.bump_generation();
+                    true
+                }
+                Err(error) => {
+                    ops::show_notice(
+                        state,
+                        false,
+                        format!("cannot switch to worktree: {error}"),
+                        now,
+                    );
+                    true
+                }
+            }
+        }
+        render::WorktreesAction::OpenInNewTab => {
+            let Some(row) = state.selected_worktree().cloned() else {
+                return false;
+            };
+            if row.missing || row.prunable.is_some() {
+                return false;
+            }
+            if !tab_worker.submit(row.path.clone(), row.name.clone(), session.to_string()) {
+                ops::show_notice(state, false, "cannot open a new tab right now", now);
+                return true;
+            }
+            false
+        }
+        render::WorktreesAction::NewWorktree => {
+            let job = ops::DialogJob::NewWorktree {
+                repo: state.repo.clone(),
+            };
+            let _ = ops::start_dialog(state, dialog_tx, session, job, now);
+            true
+        }
+        render::WorktreesAction::Remove => {
+            let Some(row) = state.selected_worktree().cloned() else {
+                return false;
+            };
+            if row.is_current || same_repo_path(&row.path, &state.repo.root) {
+                ops::show_notice(
+                    state,
+                    false,
+                    format!(
+                        "refusing to remove the current worktree: {}",
+                        row.path.display()
+                    ),
+                    now,
+                );
+                return true;
+            }
+            if !render::worktree_removable(&row) {
+                return false;
+            }
+            let job = ops::DialogJob::RemoveWorktree {
+                repo: state.repo.clone(),
+                path: row.path,
+                name: row.name,
+                branch: row.branch,
+            };
+            let _ = ops::start_dialog(state, dialog_tx, session, job, now);
+            true
+        }
+        render::WorktreesAction::Prune => {
+            let prunable = state
+                .worktrees
+                .rows
+                .iter()
+                .filter(|row| row.prunable.is_some())
+                .count();
+            if prunable == 0 {
+                return false;
+            }
+            let job = ops::DialogJob::PruneWorktrees {
+                repo: state.repo.clone(),
+                prunable,
+            };
+            let _ = ops::start_dialog(state, dialog_tx, session, job, now);
+            true
+        }
+    }
+}
+
 fn perform_commit_action(
     state: &mut GitWorkspaceState,
     action: render::CommitAction,
@@ -758,6 +990,7 @@ pub fn run(
     sha: Option<&str>,
     file: Option<&str>,
     side: OpenSide,
+    worktree: WorktreeOpen<'_>,
 ) -> Result<()> {
     if session.trim().is_empty() {
         bail!("git-workspace requires --session");
@@ -765,9 +998,16 @@ pub fn run(
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         bail!("git-workspace requires a tty");
     }
+    if worktree.action.is_some() && view != OpenView::Worktrees {
+        bail!("--worktree-action requires --view worktrees");
+    }
     let repo_ctx = discover(repo).context("discovering the repository")?;
-    let initial = initial_view(view, sha, file, side)?;
+    let initial = initial_view(view, sha, file, side, worktree.path)?;
     let mut state = GitWorkspaceState::with_view(repo_ctx, initial);
+    let mut pending_worktree_remove: Option<PathBuf> = match (worktree.path, worktree.action) {
+        (Some(path), Some(OpenWorktreeAction::Remove)) => Some(path.to_path_buf()),
+        _ => None,
+    };
     if view == OpenView::FileDiff
         && let Some(path) = file
     {
@@ -819,6 +1059,7 @@ pub fn run(
     let worker = layer::LayerWorker::spawn(Arc::clone(&rex), session.clone());
     let writer = ops::GitWriter::spawn();
     let clipboard = ops::ClipboardWorker::spawn();
+    let tab_worker = ops::TabWorker::spawn();
     let reader = ops::GitReader::spawn();
     let (dialog_tx, dialog_rx) = std::sync::mpsc::channel::<ops::DialogOutcome>();
     let mut last_stamp = Some(RepoStamp::compute(&state.repo.root));
@@ -832,6 +1073,8 @@ pub fn run(
     let mut loaded_diff: Option<DiffKey> = None;
     let mut submitted_graph: Option<(u64, usize)> = None;
     let mut submitted_commit: Option<(u64, Oid)> = None;
+    let mut submitted_worktrees: Option<u64> = None;
+    let mut queued_navigates: Vec<socket::ControlMessage> = Vec::new();
     let mut last_needs_changes = false;
     let mut view_read_in_flight = false;
     let mut view_read_pending = false;
@@ -885,6 +1128,7 @@ pub fn run(
             let stamp = RepoStamp::compute(&state.repo.root);
             if Some(&stamp) != last_stamp.as_ref() {
                 last_stamp = Some(stamp);
+                state.worktrees.generation = None;
                 state.bump_generation();
                 last_status_refresh = Instant::now();
             }
@@ -957,6 +1201,23 @@ pub fn run(
                     }
                 }
             }
+        }
+        let needs_worktrees = match &state.view {
+            ViewState::Worktrees { .. } => state.worktrees.generation != Some(state.generation),
+            ViewState::Changes { .. } => state.worktrees.generation.is_none(),
+            _ => false,
+        };
+        if needs_worktrees
+            && submitted_worktrees != Some(state.generation)
+            && reader.submit(ops::ReadJob::Worktrees {
+                generation: state.generation,
+                repo: state.repo.clone(),
+            })
+        {
+            submitted_worktrees = Some(state.generation);
+            state.worktrees.loading = state.worktrees.rows.is_empty();
+            state.worktrees.error = None;
+            query_redraw = true;
         }
         if matches!(state.view, ViewState::Graph { .. }) && submitted_graph.is_none() {
             let search_pending = state
@@ -1140,6 +1401,37 @@ pub fn run(
                         }
                     }
                 }
+                ops::ReadResult::Worktrees {
+                    generation,
+                    repo_root,
+                    result,
+                } => {
+                    if submitted_worktrees == Some(generation) {
+                        submitted_worktrees = None;
+                    }
+                    if generation != state.generation || repo_root != state.repo.root {
+                        continue;
+                    }
+                    match result {
+                        Ok(rows) => {
+                            state.worktrees.rows = rows;
+                            state.worktrees.loading = false;
+                            state.worktrees.error = None;
+                            state.worktrees.generation = Some(generation);
+                            state.resolve_worktree_selection();
+                            let (rows, _) = crate::viewer::terminal_size().unwrap_or((24, 80));
+                            state.reveal_selected_worktree(render::worktrees_list_height(rows));
+                            query_redraw = true;
+                        }
+                        Err(error) => {
+                            state.worktrees.loading = false;
+                            state.worktrees.error = Some(error);
+                            state.worktrees.generation = Some(generation);
+                            pending_worktree_remove = None;
+                            query_redraw = true;
+                        }
+                    }
+                }
                 ops::ReadResult::CommitDetail {
                     generation,
                     repo_root,
@@ -1201,6 +1493,63 @@ pub fn run(
                         query_redraw = true;
                     }
                 }
+            }
+        }
+        clear_pending_worktree_remove_outside_worktrees(&state, &mut pending_worktree_remove);
+        if let Some(path) = pending_worktree_remove.clone()
+            && !state.op.dialog_open
+            && !state.op.running
+            && matches!(state.view, ViewState::Worktrees { .. })
+            && state.worktrees.generation == Some(state.generation)
+        {
+            if let Some(row) = state
+                .worktrees
+                .rows
+                .iter()
+                .find(|row| row.path == path)
+                .cloned()
+            {
+                pending_worktree_remove = None;
+                if let ViewState::Worktrees { selected, .. } = &mut state.view {
+                    *selected = Some(row.path.clone());
+                }
+                let now = Instant::now();
+                if row.is_current || same_repo_path(&row.path, &state.repo.root) {
+                    ops::show_notice(
+                        &mut state,
+                        false,
+                        format!(
+                            "refusing to remove the current worktree: {}",
+                            row.path.display()
+                        ),
+                        now,
+                    );
+                } else if !render::worktree_removable(&row) {
+                    ops::show_notice(
+                        &mut state,
+                        false,
+                        format!("worktree cannot be removed: {}", row.path.display()),
+                        now,
+                    );
+                } else {
+                    let job = ops::DialogJob::RemoveWorktree {
+                        repo: state.repo.clone(),
+                        path: row.path.clone(),
+                        name: row.name.clone(),
+                        branch: row.branch.clone(),
+                    };
+                    let _ = ops::start_dialog(&mut state, &dialog_tx, &session, job, now);
+                }
+                query_redraw = true;
+            } else if state.worktrees.error.is_none() {
+                pending_worktree_remove = None;
+                ops::show_notice(
+                    &mut state,
+                    false,
+                    format!("worktree not found: {}", path.display()),
+                    Instant::now(),
+                );
+                query_redraw = true;
             }
         }
         if query_redraw {
@@ -1348,8 +1697,34 @@ pub fn run(
             sync_state(own_block.as_deref(), &state);
             paint(&mut out, &state, sync)?;
         }
+        while let Some(result) = tab_worker.try_recv() {
+            match result {
+                Ok(()) => ops::show_notice(
+                    &mut state,
+                    true,
+                    "opened worktree in new tab",
+                    Instant::now(),
+                ),
+                Err(error) => ops::show_notice(&mut state, false, error, Instant::now()),
+            }
+            sync_state(own_block.as_deref(), &state);
+            paint(&mut out, &state, sync)?;
+        }
         state.op.expire_notice(Instant::now());
+        let mut control_messages: Vec<socket::ControlMessage> = Vec::new();
+        if !state.op.dialog_open {
+            control_messages.append(&mut queued_navigates);
+        }
         while let Ok(message) = control_rx.try_recv() {
+            if let socket::ControlRequest::Navigate(nav) = &message.request
+                && should_queue_navigate(state.op.dialog_open, &state.repo.root, nav)
+            {
+                queued_navigates.push(message);
+                continue;
+            }
+            control_messages.push(message);
+        }
+        for message in control_messages {
             let result: std::result::Result<(), String> = match message.request {
                 socket::ControlRequest::Refresh => {
                     state.bump_generation();
@@ -1357,41 +1732,12 @@ pub fn run(
                     paint(&mut out, &state, sync).map_err(|error| error.to_string())
                 }
                 socket::ControlRequest::Navigate(nav) => {
-                    let pending = match &nav.target {
-                        socket::NavigateTarget::FileDiff { file, .. } => Some(file.clone()),
-                        _ => None,
-                    };
-                    let target_view = view_for_target(&nav.target);
-                    if state.repo.root == nav.repo.root {
-                        state.navigate(target_view);
-                    } else {
-                        state.switch_repo(nav.repo);
-                        state.view = target_view;
-                        last_stamp = Some(RepoStamp::compute(&state.repo.root));
-                    }
-                    state.pending_file_diff = None;
-                    if let Some(path) = pending {
-                        // Force a fresh status query; resolve immediately only
-                        // when the cached status already lists the file.
-                        let generation = state.bump_generation();
-                        state.pending_file_diff = Some(state::PendingFileDiff { path, generation });
-                        state.resolve_pending_file_diff(Instant::now());
-                    }
-                    if matches!(state.view, ViewState::Graph { selected: None, .. }) {
-                        state.resolve_graph_selection();
-                    }
-                    if let ViewState::Commit { id, .. } = &state.view {
-                        let target_id = id.clone();
-                        if state
-                            .commit
-                            .detail
-                            .as_ref()
-                            .is_none_or(|detail| detail.commit.id != target_id)
-                        {
-                            state.commit = state::CommitViewState::default();
-                            state.commit.loading = true;
-                        }
-                    }
+                    apply_navigate_with_pending_remove(
+                        &mut state,
+                        nav,
+                        &mut last_stamp,
+                        &mut pending_worktree_remove,
+                    );
                     sync_state(own_block.as_deref(), &state);
                     paint(&mut out, &state, sync).map_err(|error| error.to_string())
                 }
@@ -1495,7 +1841,14 @@ pub fn run(
                                 }
                             }
                         } else if matches!(state.view, ViewState::Changes { .. }) {
-                            if let Some(action) =
+                            if render::changes_worktrees_link_at(&state, cols, click.row, click.col)
+                            {
+                                state.push_view(ViewState::Worktrees {
+                                    selected: None,
+                                    scroll: 0,
+                                });
+                                redraw = true;
+                            } else if let Some(action) =
                                 render::changes_action_at(&state, cols, click.row, click.col)
                             {
                                 redraw = perform_action(
@@ -1550,6 +1903,26 @@ pub fn run(
                             {
                                 *selected_file = Some(path);
                                 state.commit.preview = state::DiffPreview::default();
+                                redraw = true;
+                            }
+                        } else if matches!(state.view, ViewState::Worktrees { .. }) {
+                            if let Some(action) =
+                                render::worktrees_action_at(&state, cols, click.row, click.col)
+                            {
+                                redraw = perform_worktrees_action(
+                                    &mut state,
+                                    &writer,
+                                    &dialog_tx,
+                                    &session,
+                                    &tab_worker,
+                                    action,
+                                    Instant::now(),
+                                );
+                            } else if let Some(path) =
+                                render::worktree_row_at(&state, rows, click.row)
+                                && let ViewState::Worktrees { selected, .. } = &mut state.view
+                            {
+                                *selected = Some(path);
                                 redraw = true;
                             }
                         }
@@ -1616,6 +1989,10 @@ pub fn run(
                                 state.commit.preview = state::DiffPreview::default();
                             }
                             changed
+                        } else if matches!(state.view, ViewState::Worktrees { .. }) {
+                            let changed = state.move_worktree_selection(delta);
+                            state.reveal_selected_worktree(render::worktrees_list_height(rows));
+                            changed
                         } else {
                             let changed = state.move_selection(delta);
                             state.reveal_selected_change(render::changes_list_height(rows));
@@ -1634,6 +2011,16 @@ pub fn run(
                                 &mut state,
                                 render::CommitAction::OpenDiff,
                                 &clipboard,
+                            )
+                        } else if matches!(state.view, ViewState::Worktrees { .. }) {
+                            perform_worktrees_action(
+                                &mut state,
+                                &writer,
+                                &dialog_tx,
+                                &session,
+                                &tab_worker,
+                                render::WorktreesAction::Switch,
+                                Instant::now(),
                             )
                         } else {
                             perform_action(
@@ -1692,6 +2079,46 @@ pub fn run(
                                 state.reveal_selected_graph(render::graph_list_height(rows));
                             }
                             true
+                        } else if matches!(state.view, ViewState::Worktrees { .. }) {
+                            perform_worktrees_action(
+                                &mut state,
+                                &writer,
+                                &dialog_tx,
+                                &session,
+                                &tab_worker,
+                                render::WorktreesAction::NewWorktree,
+                                Instant::now(),
+                            )
+                        } else {
+                            false
+                        }
+                    }
+                    input::Intent::NewTab => {
+                        if matches!(state.view, ViewState::Worktrees { .. }) {
+                            perform_worktrees_action(
+                                &mut state,
+                                &writer,
+                                &dialog_tx,
+                                &session,
+                                &tab_worker,
+                                render::WorktreesAction::OpenInNewTab,
+                                Instant::now(),
+                            )
+                        } else {
+                            false
+                        }
+                    }
+                    input::Intent::Prune => {
+                        if matches!(state.view, ViewState::Worktrees { .. }) {
+                            perform_worktrees_action(
+                                &mut state,
+                                &writer,
+                                &dialog_tx,
+                                &session,
+                                &tab_worker,
+                                render::WorktreesAction::Prune,
+                                Instant::now(),
+                            )
                         } else {
                             false
                         }
@@ -1720,14 +2147,28 @@ pub fn run(
                         render::ChangesAction::Commit,
                         Instant::now(),
                     ),
-                    input::Intent::Discard => perform_action(
-                        &mut state,
-                        &writer,
-                        &dialog_tx,
-                        &session,
-                        render::ChangesAction::Discard,
-                        Instant::now(),
-                    ),
+                    input::Intent::Discard => {
+                        if matches!(state.view, ViewState::Worktrees { .. }) {
+                            perform_worktrees_action(
+                                &mut state,
+                                &writer,
+                                &dialog_tx,
+                                &session,
+                                &tab_worker,
+                                render::WorktreesAction::Remove,
+                                Instant::now(),
+                            )
+                        } else {
+                            perform_action(
+                                &mut state,
+                                &writer,
+                                &dialog_tx,
+                                &session,
+                                render::ChangesAction::Discard,
+                                Instant::now(),
+                            )
+                        }
+                    }
                     input::Intent::Refresh | input::Intent::Wake => {
                         state.bump_generation();
                         true
@@ -2382,5 +2823,175 @@ mod tests {
             Ok(Some(diff))
         ));
         assert!(state.changes.preview.file.is_some());
+    }
+
+    #[test]
+    fn worktree_remove_navigation_selects_path_and_queues_repo_switch_in_dialog() {
+        let mut state = test_state();
+        let target = PathBuf::from("/tmp/myrepo-feat");
+        let nav = socket::NavigateRequest {
+            repo: state.repo.clone(),
+            target: socket::NavigateTarget::Worktrees {
+                path: Some(target.clone()),
+                action: Some(socket::WorktreeTargetAction::Remove),
+            },
+        };
+        assert!(!should_queue_navigate(false, &state.repo.root, &nav));
+        assert!(!should_queue_navigate(true, &state.repo.root, &nav));
+        let mut other = nav.clone();
+        other.repo.root = PathBuf::from("/tmp/other");
+        assert!(should_queue_navigate(true, &state.repo.root, &other));
+        assert!(!should_queue_navigate(false, &state.repo.root, &other));
+
+        let mut stamp = None;
+        let pending = apply_navigate(&mut state, nav, &mut stamp);
+        assert_eq!(pending, Some(target.clone()));
+        assert_eq!(
+            state.view,
+            ViewState::Worktrees {
+                selected: Some(target),
+                scroll: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn navigating_away_and_back_clears_pending_worktree_remove() {
+        let mut state = test_state();
+        let target = PathBuf::from("/tmp/myrepo-feat");
+        let mut stamp = None;
+        let mut pending = None;
+        let remove_nav = socket::NavigateRequest {
+            repo: state.repo.clone(),
+            target: socket::NavigateTarget::Worktrees {
+                path: Some(target.clone()),
+                action: Some(socket::WorktreeTargetAction::Remove),
+            },
+        };
+        apply_navigate_with_pending_remove(
+            &mut state,
+            remove_nav.clone(),
+            &mut stamp,
+            &mut pending,
+        );
+        assert_eq!(pending, Some(target.clone()));
+
+        let away = socket::NavigateRequest {
+            repo: state.repo.clone(),
+            target: socket::NavigateTarget::Changes {
+                file: None,
+                side: Side::Unstaged,
+            },
+        };
+        apply_navigate_with_pending_remove(&mut state, away, &mut stamp, &mut pending);
+        let back = socket::NavigateRequest {
+            repo: state.repo.clone(),
+            target: socket::NavigateTarget::Worktrees {
+                path: None,
+                action: None,
+            },
+        };
+        apply_navigate_with_pending_remove(&mut state, back, &mut stamp, &mut pending);
+        assert_eq!(
+            pending, None,
+            "navigating away and back must not leave a stray remove confirmation"
+        );
+
+        // Leaving the Worktrees view through a UI action clears it too.
+        apply_navigate_with_pending_remove(&mut state, remove_nav, &mut stamp, &mut pending);
+        assert_eq!(pending, Some(target));
+        state.navigate(ViewState::Changes {
+            filter: ChangesFilter::All,
+            selected: None,
+            scroll: 0,
+        });
+        clear_pending_worktree_remove_outside_worktrees(&state, &mut pending);
+        assert_eq!(pending, None, "leaving the Worktrees view clears it");
+    }
+
+    #[test]
+    fn worktrees_switch_action_switches_repository_and_clears_back_stack() {
+        let available = std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false);
+        if !available {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(dir)
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "-c",
+                    "init.defaultBranch=main",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .expect("git spawns");
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        };
+        git(&root, &["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("a.txt"), "a\n").unwrap();
+        git(&root, &["add", "a.txt"]);
+        git(&root, &["commit", "-q", "-m", "init"]);
+        let main_ctx = discover(&root).unwrap();
+        let linked = tmp.path().join("linked");
+        rex_explorer_core::git::worktree::add_worktree(
+            &main_ctx,
+            &linked,
+            rex_explorer_core::git::worktree::NewWorktree::NewBranch("linked".into()),
+        )
+        .unwrap();
+        let linked_ctx = discover(&linked).unwrap();
+
+        let mut state = GitWorkspaceState::with_view(
+            main_ctx.clone(),
+            ViewState::Worktrees {
+                selected: Some(linked_ctx.root.clone()),
+                scroll: 0,
+            },
+        );
+        state.worktrees.rows = vec![
+            state::WorktreeRow {
+                path: main_ctx.root.clone(),
+                name: "repo".into(),
+                is_main: true,
+                is_current: true,
+                ..Default::default()
+            },
+            state::WorktreeRow {
+                path: linked_ctx.root.clone(),
+                name: "linked".into(),
+                branch: Some("linked".into()),
+                is_current: false,
+                ..Default::default()
+            },
+        ];
+        let writer = ops::GitWriter::spawn();
+        let tab_worker = ops::TabWorker::spawn();
+        let (dialog_tx, _dialog_rx) = std::sync::mpsc::channel();
+        let changed = perform_worktrees_action(
+            &mut state,
+            &writer,
+            &dialog_tx,
+            "session:s",
+            &tab_worker,
+            render::WorktreesAction::Switch,
+            Instant::now(),
+        );
+        assert!(changed);
+        assert_eq!(state.repo.root, linked_ctx.root);
+        assert!(matches!(state.view, ViewState::Changes { .. }));
+        assert!(state.back.is_empty());
     }
 }

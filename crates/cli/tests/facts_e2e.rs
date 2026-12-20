@@ -66,14 +66,10 @@ impl Fixture {
         std::fs::copy(&manifest_src, &manifest_dst).unwrap();
 
         let bin_dst = fixture.bin.path().join("rex-explorer-plugin-example");
-        std::fs::copy(env!("CARGO_BIN_EXE_rex-explorer-plugin-example"), &bin_dst).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&bin_dst).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&bin_dst, perms).unwrap();
-        }
+        install_bin(
+            Path::new(env!("CARGO_BIN_EXE_rex-explorer-plugin-example")),
+            &bin_dst,
+        );
         fixture
     }
 
@@ -244,6 +240,22 @@ fn status_omits_extensions_when_no_plugin_contributes() {
 /// Path of an official-plugin binary built alongside the CLI test binary.
 /// The workspace build produces them in `target/<profile>/`; `CARGO_BIN_EXE_*`
 /// is only defined for the plugin crate's own tests, so resolve by path.
+/// Copy an executable binary into a temp name and rename it into place so a
+/// sibling test process forked mid-copy cannot exec a file still being
+/// written and hit ETXTBSY on Linux.
+fn install_bin(src: &Path, dst: &Path) {
+    let tmp = dst.with_extension("tmp");
+    std::fs::copy(src, &tmp).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&tmp).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&tmp, perms).unwrap();
+    }
+    std::fs::rename(&tmp, dst).unwrap();
+}
+
 /// Older cargo runs test binaries from `target/<profile>/deps/`, newer cargo
 /// from `target/<profile>/build/<pkg>/<hash>/out/`, so walk every ancestor of
 /// the test binary (and of this crate's own `CARGO_BIN_EXE`) and return the
@@ -294,14 +306,7 @@ impl GitFixture {
         std::fs::copy(&manifest_src, &manifest_dst).unwrap();
 
         let bin_dst = fixture.bin.path().join("rex-explorer-plugin-git");
-        std::fs::copy(plugin_bin("rex-explorer-plugin-git"), &bin_dst).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&bin_dst).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&bin_dst, perms).unwrap();
-        }
+        install_bin(&plugin_bin("rex-explorer-plugin-git"), &bin_dst);
 
         let repo = fixture.repo.path();
         for args in [

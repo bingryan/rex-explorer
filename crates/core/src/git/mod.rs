@@ -20,6 +20,7 @@ pub mod graph;
 pub mod refs;
 pub mod repo;
 pub mod status;
+pub mod worktree;
 pub mod write;
 
 pub use commit::{CommitDetail, CommitPage, GitCommit, LogQuery, log_page, show};
@@ -32,6 +33,12 @@ pub use repo::{
     Head, Oid, RepoPath, RepoStamp, RepositoryContext, Upstream, decorations, discover,
 };
 pub use status::{ChangeKind, FileChange, GitStatus};
+pub use worktree::{
+    IGNORED_DISPLAY_CAP, IGNORED_WALK_MAX_ENTRIES, IgnoredDigest, IgnoredEntries, IgnoredExample,
+    MAX_IGNORED_EXAMPLES, NewWorktree, Worktree, WorktreeSummary, add_worktree, ignored_entries,
+    ignored_walk_limit_label, list_worktrees, parse_ignored_entries, prune_worktrees,
+    remove_worktree, worktree_summary,
+};
 pub use write::{commit, discard, stage, unstage};
 
 /// Current branch for `root`, when it can be resolved without spawning a

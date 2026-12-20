@@ -96,6 +96,10 @@ pub enum PanelTarget {
     },
     /// Open the Git workspace's Commit Graph view (selecting HEAD).
     OpenGitGraph { repo: std::path::PathBuf },
+    /// Clicking a Tab3 WORKTREES row switches the workspace to that worktree.
+    OpenGitWorktree { repo: std::path::PathBuf },
+    /// Clicking the Tab3 WORKTREES heading opens the workspace Worktrees view.
+    OpenGitWorktrees { repo: std::path::PathBuf },
 }
 
 /// What a toolbar icon asks for. Kept separate from `PanelTarget` so the
@@ -2233,6 +2237,95 @@ fn ordered_branches(info: &GitHeaderInfo) -> Vec<&GitBranchRow> {
     current.into_iter().chain(locals).chain(remotes).collect()
 }
 
+/// WORKTREES order: current worktree first, then by most recent HEAD commit
+/// date (ties by path).
+fn ordered_worktrees(info: &GitHeaderInfo) -> Vec<&GitWorktreeRow> {
+    let mut worktrees: Vec<&GitWorktreeRow> = info.worktrees.iter().collect();
+    worktrees.sort_by(|left, right| {
+        right
+            .is_current
+            .cmp(&left.is_current)
+            .then_with(|| right.head_time.cmp(&left.head_time))
+            .then_with(|| left.path.cmp(&right.path))
+    });
+    worktrees
+}
+
+fn render_git_worktree_row(
+    worktree: &GitWorktreeRow,
+    name_collision: bool,
+    palette: Palette,
+    width: usize,
+) -> String {
+    let name = sanitize_terminal_text(&worktree.name);
+    let mut segments: Vec<(String, Style<'_>)> = Vec::new();
+    if worktree.is_current {
+        segments.push((format!("  {DIRTY_MARKER} "), Style::Branch { head: true }));
+    } else {
+        segments.push(("    ".to_string(), Style::Default));
+    }
+    segments.push((
+        name,
+        if worktree.is_current {
+            Style::Bold
+        } else {
+            Style::Default
+        },
+    ));
+    if name_collision && let Some(parent) = &worktree.parent {
+        segments.push((format!(" {}", sanitize_terminal_text(parent)), Style::Dim));
+    }
+    if worktree.bare {
+        segments.push(("  bare".to_string(), Style::Dim));
+    } else if worktree.detached {
+        let short: String = worktree
+            .head
+            .as_deref()
+            .unwrap_or("")
+            .chars()
+            .take(7)
+            .collect();
+        if !short.is_empty() {
+            segments.push((format!("  {short}"), Style::Sha));
+        }
+    } else if let Some(branch) = &worktree.branch {
+        segments.push((
+            format!("  {}", sanitize_terminal_text(branch)),
+            Style::Branch { head: false },
+        ));
+    }
+    if worktree.summary_error {
+        segments.push(("  ?".to_string(), Style::Meta));
+    } else {
+        if worktree.dirty_count > 0 {
+            segments.push((
+                format!("  {DIRTY_MARKER} {}", worktree.dirty_count),
+                Style::Notice(NoticeKind::Waiting),
+            ));
+        }
+        if let (Some(ahead), Some(behind)) = (worktree.ahead, worktree.behind)
+            && (ahead > 0 || behind > 0)
+        {
+            segments.push((format!("  ↑{ahead} ↓{behind}"), Style::Meta));
+        }
+    }
+    if worktree.locked.is_some() {
+        segments.push(("  locked".to_string(), Style::Dim));
+    }
+    if worktree.prunable.is_some() {
+        segments.push(("  prunable".to_string(), Style::Dim));
+    }
+    let plain: String = segments.iter().map(|(text, _)| text.as_str()).collect();
+    if crate::render::visible_len(&plain) > width {
+        palette.meta(&cut_to(&plain, width))
+    } else {
+        segments
+            .into_iter()
+            .map(|(text, style)| palette.paint(style, &text))
+            .collect()
+    }
+}
+
 /// TAGS order: most recent tagger/committer date first.
 fn ordered_tags(info: &GitHeaderInfo) -> Vec<&GitTagRow> {
     let mut tags: Vec<&GitTagRow> = info.tags.iter().collect();
@@ -2499,6 +2592,79 @@ pub(crate) fn render_git(
                 }
             }
             lines.push(String::new());
+
+            // WORKTREES sits between BRANCHES and TAGS and is hidden for the
+            // ordinary single-worktree repository.
+            if super::git_view::worktrees_visible(&info.worktrees) {
+                let worktrees_expanded = collapsed.contains("git:worktrees:all");
+                let heading_row = lines.len();
+                lines.push(with_meta(
+                    color,
+                    section_header(color, "WORKTREES"),
+                    &info.worktrees.len().to_string(),
+                    width,
+                ));
+                hits.push(HitRow::whole_row(
+                    heading_row,
+                    PanelTarget::OpenGitWorktrees {
+                        repo: info.root.clone(),
+                    },
+                ));
+                let ordered = ordered_worktrees(info);
+                let preview: Vec<&GitWorktreeRow> = ordered.iter().copied().take(3).collect();
+                let shown: &[&GitWorktreeRow] = if worktrees_expanded {
+                    &ordered
+                } else {
+                    &preview
+                };
+                let hidden = if worktrees_expanded {
+                    0
+                } else {
+                    ordered.len().saturating_sub(preview.len())
+                };
+                let mut name_counts: HashMap<&str, usize> = HashMap::new();
+                for worktree in &info.worktrees {
+                    *name_counts.entry(worktree.name.as_str()).or_default() += 1;
+                }
+                for worktree in shown {
+                    let collisions = name_counts
+                        .get(worktree.name.as_str())
+                        .copied()
+                        .unwrap_or(0)
+                        > 1;
+                    let row_index = lines.len();
+                    let line = render_git_worktree_row(worktree, collisions, palette, width);
+                    lines.push(line);
+                    hits.push(HitRow::whole_row(
+                        row_index,
+                        PanelTarget::OpenGitWorktree {
+                            repo: worktree.path.clone(),
+                        },
+                    ));
+                }
+                if worktrees_expanded && ordered.len() > 3 {
+                    render_git_more_row(
+                        palette,
+                        width,
+                        lines,
+                        hits,
+                        "worktrees",
+                        "◂ show less",
+                        hover_content_row,
+                    );
+                } else if hidden > 0 {
+                    render_git_more_row(
+                        palette,
+                        width,
+                        lines,
+                        hits,
+                        "worktrees",
+                        &format!("+{hidden} more"),
+                        hover_content_row,
+                    );
+                }
+                lines.push(String::new());
+            }
 
             let tags_folded = collapsed.contains("git:tags");
             let tags_expanded = collapsed.contains("git:tags:all");

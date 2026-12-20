@@ -276,12 +276,7 @@ fn open_json_does_not_invoke_rex_by_default() {
     let (home, _dir, _project) = fixture("no-rex");
     let scratch = tempfile::tempdir().unwrap();
     let rex = scratch.path().join("rex");
-    std::fs::write(&rex, "#!/bin/sh\necho 'REX WAS INVOKED' >&2\nexit 1\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&rex, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    write_script(&rex, "#!/bin/sh\necho 'REX WAS INVOKED' >&2\nexit 1\n");
 
     let out = run(home.path(), &["open", "no-rex", "--format", "json"]);
     assert!(out.success, "open --format json exits 0: {}", out.stderr);
@@ -376,12 +371,10 @@ fn list_json_open_field_reflects_bookkeeping() {
 
     // open --rex against a fake rex binary that prints a window_id.
     let fake_rex = home.path().join("fake-rex");
-    std::fs::write(
+    write_script(
         &fake_rex,
         "#!/bin/sh\necho '{\"window_id\":\"window:fake-1\"}'\n",
-    )
-    .unwrap();
-    make_executable(&fake_rex);
+    );
     let name = project["name"].as_str().unwrap().to_string();
     let out = bin()
         .env("HOME", home.path())
@@ -407,14 +400,25 @@ fn list_json_open_field_reflects_bookkeeping() {
     let _ = dir;
 }
 
+/// Write an executable script atomically (temp, sync, chmod, rename) so a
+/// sibling test process forked mid-write cannot exec a file open for writing
+/// and hit ETXTBSY on Linux.
 #[cfg(unix)]
-fn make_executable(path: &std::path::Path) {
+fn write_script(path: &std::path::Path, body: &str) {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let tmp = path.with_extension("tmp");
+    let mut file = std::fs::File::create(&tmp).unwrap();
+    std::io::Write::write_all(&mut file, body.as_bytes()).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::rename(&tmp, path).unwrap();
 }
 
 #[cfg(not(unix))]
-fn make_executable(_path: &std::path::Path) {}
+fn write_script(path: &std::path::Path, body: &str) {
+    std::fs::write(path, body).unwrap();
+}
 
 /// Snapshot of a `list --format json` row: project fields + `open`.
 fn assert_listed_project_shape(v: &Value) {
@@ -1314,6 +1318,150 @@ fn git_show_json_shape() {
     assert_eq!(files[0]["path"], "a.txt");
     assert_eq!(files[0]["kind"], "added");
     assert_eq!(files[0]["old_path"], Value::Null);
+}
+
+#[test]
+fn git_worktrees_json_shape() {
+    if !git_available() {
+        eprintln!("skipping: git binary not available");
+        return;
+    }
+    let (tmp, repo, oid) = git_fixture();
+    let linked = tmp.path().join("linked");
+    git_ok(
+        tmp.path(),
+        &[
+            "-C",
+            repo.to_str().unwrap(),
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feature",
+            linked.to_str().unwrap(),
+        ],
+    );
+    let home = tempfile::tempdir().unwrap();
+    let v = run_json(
+        home.path(),
+        &[
+            "git",
+            "worktrees",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(sorted_keys(&v), ["root", "worktrees"]);
+    assert!(v["root"].is_string(), "{v}");
+    let worktrees = v["worktrees"].as_array().unwrap();
+    assert_eq!(worktrees.len(), 2, "{v}");
+    for worktree in worktrees {
+        assert_eq!(
+            sorted_keys(worktree),
+            [
+                "ahead",
+                "bare",
+                "behind",
+                "branch",
+                "detached",
+                "dirty_count",
+                "head",
+                "is_current",
+                "is_main",
+                "locked",
+                "missing",
+                "path",
+                "prunable",
+                "summary_error"
+            ]
+        );
+        assert!(worktree["path"].is_string(), "{worktree}");
+        assert!(worktree["head"].is_string() || worktree["head"].is_null());
+        assert!(worktree["branch"].is_string() || worktree["branch"].is_null());
+        assert!(worktree["detached"].is_boolean());
+        assert!(worktree["bare"].is_boolean());
+        assert!(worktree["locked"].is_string() || worktree["locked"].is_null());
+        assert!(worktree["prunable"].is_string() || worktree["prunable"].is_null());
+        assert!(worktree["is_main"].is_boolean());
+        assert!(worktree["is_current"].is_boolean());
+        assert!(worktree["dirty_count"].is_u64());
+        assert!(worktree["ahead"].is_u64() || worktree["ahead"].is_null());
+        assert!(worktree["behind"].is_u64() || worktree["behind"].is_null());
+        assert!(worktree["missing"].is_boolean());
+        assert_eq!(worktree["summary_error"], false, "{worktree}");
+    }
+    let main = worktrees
+        .iter()
+        .find(|worktree| worktree["is_main"] == true)
+        .expect("main worktree");
+    assert_eq!(main["is_current"], true);
+    assert_eq!(main["branch"], "main");
+    assert_eq!(main["head"], oid);
+    let feature = worktrees
+        .iter()
+        .find(|worktree| worktree["branch"] == "feature")
+        .expect("linked worktree");
+    assert_eq!(feature["is_current"], false);
+    assert_eq!(feature["dirty_count"], 0);
+    assert_eq!(feature["detached"], false);
+    assert_eq!(feature["missing"], false);
+}
+
+#[test]
+fn git_worktrees_json_keeps_row_when_one_summary_fails() {
+    if !git_available() {
+        eprintln!("skipping: git binary not available");
+        return;
+    }
+    let (tmp, repo, _oid) = git_fixture();
+    let linked = tmp.path().join("linked");
+    git_ok(
+        tmp.path(),
+        &[
+            "-C",
+            repo.to_str().unwrap(),
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feature",
+            linked.to_str().unwrap(),
+        ],
+    );
+    // Break the linked worktree's git link so its status summary fails.
+    std::fs::remove_file(linked.join(".git")).unwrap();
+
+    let home = tempfile::tempdir().unwrap();
+    let v = run_json(
+        home.path(),
+        &[
+            "git",
+            "worktrees",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--format",
+            "json",
+        ],
+    );
+    let worktrees = v["worktrees"].as_array().unwrap();
+    assert_eq!(worktrees.len(), 2, "{v}");
+    let main = worktrees
+        .iter()
+        .find(|worktree| worktree["is_main"] == true)
+        .expect("main worktree");
+    assert_eq!(main["summary_error"], false, "{main}");
+    assert!(main["dirty_count"].is_u64(), "{main}");
+    let broken = worktrees
+        .iter()
+        .find(|worktree| worktree["branch"] == "feature")
+        .expect("linked worktree row kept");
+    assert_eq!(broken["summary_error"], true, "{broken}");
+    assert!(broken["dirty_count"].is_null(), "{broken}");
+    assert!(broken["ahead"].is_null(), "{broken}");
+    assert!(broken["behind"].is_null(), "{broken}");
+    assert_eq!(broken["missing"], false, "{broken}");
 }
 
 #[test]

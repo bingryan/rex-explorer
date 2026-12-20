@@ -2008,6 +2008,32 @@ impl RexClient for FakeRex {
         Ok(())
     }
 
+    fn open_git_worktrees(
+        &self,
+        repo: &std::path::Path,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<()> {
+        self.log(format!(
+            "open-git-worktrees {} {session_id:?}",
+            repo.display()
+        ));
+        Ok(())
+    }
+
+    fn open_git_worktree_remove(
+        &self,
+        repo: &std::path::Path,
+        path: &std::path::Path,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<()> {
+        self.log(format!(
+            "open-git-worktree-remove {} {} {session_id:?}",
+            repo.display(),
+            path.display()
+        ));
+        Ok(())
+    }
+
     fn open_in_viewer(
         &self,
         root: &std::path::Path,
@@ -2401,16 +2427,21 @@ impl Drop for RexBinGuard {
 }
 
 fn fake_rex(root: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     let script = root.join("fake-rex");
     let ls = root.join("ls.json");
     let windows = root.join("windows.json");
-    std::fs::write(
-        &script,
-        "#!/bin/sh\ndir=$(dirname \"$0\")\ncase \"$1 $2\" in\n  \"ls --json\") cat \"$dir/ls.json\" ;;\n  \"window ls\") cat \"$dir/windows.json\" ;;\n  *) exit 1 ;;\nesac\n",
+    let tmp = root.join("fake-rex.tmp");
+    let mut file = std::fs::File::create(&tmp).unwrap();
+    file.write_all(
+        b"#!/bin/sh\ndir=$(dirname \"$0\")\ncase \"$1 $2\" in\n  \"ls --json\") cat \"$dir/ls.json\" ;;\n  \"window ls\") cat \"$dir/windows.json\" ;;\n  *) exit 1 ;;\nesac\n",
     )
     .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::rename(&tmp, &script).unwrap();
     std::fs::write(&windows, r#"{"active_window_id":null,"windows":[]}"#).unwrap();
     (script, ls)
 }
@@ -2735,6 +2766,7 @@ fn panel_git_repo(name: &str, head: &str, upstream: Option<(u32, u32)>, dirty: b
         changes: Default::default(),
         commits: Vec::new(),
         branches: Vec::new(),
+        worktrees: Vec::new(),
         tags: Vec::new(),
         stashes: Vec::new(),
         selected_sha: None,
@@ -4075,6 +4107,23 @@ fn git_header_click_job_runs_through_the_action_worker() {
         "graph call: {:?}",
         fake.calls()
     );
+    assert!(gate.submit(
+        &worker,
+        ActionJob::OpenGitWorktreeRemove {
+            repo_root: std::path::PathBuf::from("/work/sandx"),
+            path: std::path::PathBuf::from("/work/sandx-feat"),
+            session_id: Some("session:s".to_string()),
+        }
+    ));
+    let done = wait_completion(&worker, &wake_rx);
+    assert!(!done.navigation);
+    gate.complete(&done, std::time::Instant::now());
+    assert!(
+        fake.calls().iter().any(|call| call
+            == "open-git-worktree-remove /work/sandx /work/sandx-feat Some(\"session:s\")"),
+        "worktree remove call: {:?}",
+        fake.calls()
+    );
 }
 
 #[test]
@@ -4747,6 +4796,297 @@ fn scroll_offsets_are_per_view() {
     assert_eq!(offsets.get(PanelView::Files), 9, "clamps at max_scroll");
     assert_eq!(offsets.get(PanelView::Terminal), 10);
     assert_eq!(offsets.get(PanelView::Git), 2);
+}
+
+// ---------------------------------------------------------------------------
+// Tab3: WORKTREES section and worktree context menu.
+// ---------------------------------------------------------------------------
+
+fn git_worktree_fixture(
+    name: &str,
+    parent: &str,
+    branch: Option<&str>,
+    current: bool,
+    dirty: u64,
+    head_time: i64,
+) -> GitWorktreeRow {
+    GitWorktreeRow {
+        path: std::path::PathBuf::from("/work").join(parent).join(name),
+        name: name.to_string(),
+        parent: Some(parent.to_string()),
+        head: Some("a".repeat(40)),
+        branch: branch.map(str::to_string),
+        detached: branch.is_none(),
+        bare: false,
+        locked: None,
+        prunable: None,
+        is_main: parent == "work" && name == "repo",
+        is_current: current,
+        dirty_count: dirty,
+        ahead: Some(1),
+        behind: Some(0),
+        missing: false,
+        summary_error: false,
+        head_time,
+    }
+}
+
+#[test]
+fn tab3_worktrees_hidden_with_single_main_worktree() {
+    let mut header = panel_git_repo("repo", "main", None, false);
+    if let GitHeader::Repository(info) = &mut header {
+        info.worktrees = vec![git_worktree_fixture(
+            "repo",
+            "work",
+            Some("main"),
+            true,
+            0,
+            10,
+        )];
+    }
+    let model = panel_git_model(header);
+    let frame = render_panel_frame(&model, false, 60, &HashSet::new());
+    assert!(
+        !frame.text.contains("WORKTREES"),
+        "single worktree hides the section: {}",
+        frame.text
+    );
+}
+
+#[test]
+fn tab3_worktrees_rows_markers_preview_more_and_widths() {
+    let mut header = panel_git_repo("repo", "main", Some((1, 0)), true);
+    if let GitHeader::Repository(info) = &mut header {
+        info.worktrees = vec![
+            {
+                let mut main = git_worktree_fixture("repo", "work", Some("main"), true, 2, 50);
+                main.ahead = Some(1);
+                main.behind = Some(0);
+                main
+            },
+            {
+                let mut linked =
+                    git_worktree_fixture("feat", "work", Some("feature/x"), false, 0, 300);
+                linked.ahead = Some(0);
+                linked.behind = Some(2);
+                linked
+            },
+            {
+                let mut detached = git_worktree_fixture("detached", "work", None, false, 1, 200);
+                detached.head = Some("0123456789abcdef0123456789abcdef01234567".into());
+                detached.locked = Some("in use".into());
+                detached.ahead = None;
+                detached.behind = None;
+                detached
+            },
+            {
+                let mut prunable = git_worktree_fixture("gone", "work", Some("old"), false, 0, 100);
+                prunable.prunable = Some("missing".into());
+                prunable.missing = true;
+                prunable.ahead = None;
+                prunable.behind = None;
+                prunable
+            },
+            {
+                // Colliding name in another parent directory.
+                let mut collision =
+                    git_worktree_fixture("feat", "other", Some("other-branch"), false, 0, 400);
+                collision.ahead = None;
+                collision.behind = None;
+                collision
+            },
+        ];
+    }
+    let model = panel_git_model(header);
+    let frame = render_panel_frame(&model, false, 60, &HashSet::new());
+    let plain = strip_panel_ansi(&frame.text);
+    tab3_assert_heading(&frame, "WORKTREES", 5, 60);
+    assert!(plain.find("WORKTREES").unwrap() < plain.find("TAGS").unwrap());
+    assert!(plain.find("BRANCHES").unwrap() < plain.find("WORKTREES").unwrap());
+    assert!(plain.contains("● repo"), "current marker: {plain}");
+    assert!(plain.contains("main"), "{plain}");
+    assert!(plain.contains("● 2"), "dirty count: {plain}");
+    assert!(plain.contains("↑1 ↓0"), "upstream: {plain}");
+    // Preview of 3 rows: current first, then by HEAD commit date (collision
+    // 400, linked 300). The older detached/prunable rows wait behind +2 more.
+    assert!(
+        plain.contains("other-branch"),
+        "collision row previewed: {plain}"
+    );
+    assert!(plain.contains("feature/x"), "{plain}");
+    assert!(!plain.contains("detached"), "4th row waits: {plain}");
+    assert!(!plain.contains("gone"), "prunable waits: {plain}");
+    assert!(plain.contains("+2 more"), "{plain}");
+    assert!(
+        plain.find("● repo").unwrap() < plain.find("other-branch").unwrap(),
+        "current first: {plain}"
+    );
+    assert!(
+        plain.find("other-branch").unwrap() < plain.find("feature/x").unwrap(),
+        "newest HEAD first: {plain}"
+    );
+
+    // Expanded shows every row, collision parent dirs, detached SHA, dirty,
+    // locked/prunable tags.
+    let mut collapsed = HashSet::new();
+    collapsed.insert("git:worktrees:all".to_string());
+    let expanded = render_panel_frame(&model, false, 60, &collapsed);
+    let plain_expanded = strip_panel_ansi(&expanded.text);
+    assert!(plain_expanded.contains("◂ show less"), "{plain_expanded}");
+    assert!(
+        plain_expanded.contains("other"),
+        "collision parent: {plain_expanded}"
+    );
+    assert!(
+        plain_expanded.contains("0123456"),
+        "detached SHA: {plain_expanded}"
+    );
+    assert!(plain_expanded.contains("locked"), "{plain_expanded}");
+    assert!(plain_expanded.contains("prunable"), "{plain_expanded}");
+    assert!(plain_expanded.contains("↑0 ↓2"), "{plain_expanded}");
+
+    // Row and heading hits.
+    let row_target = PanelTarget::OpenGitWorktree {
+        repo: std::path::PathBuf::from("/work/work/feat"),
+    };
+    assert!(click_for_target(&frame, &row_target).is_some(), "row hit");
+    let heading_target = PanelTarget::OpenGitWorktrees {
+        repo: std::path::PathBuf::from("/work/repo"),
+    };
+    assert!(
+        click_for_target(&frame, &heading_target).is_some(),
+        "heading hit"
+    );
+    let more_target = PanelTarget::MoreGit {
+        section: "worktrees".into(),
+    };
+    assert!(click_for_target(&frame, &more_target).is_some(), "more hit");
+
+    // Widths 24/34/48: rows fit and hits stay.
+    for width in [24usize, 34, 48] {
+        let narrow = render_panel_frame(&model, false, width, &HashSet::new());
+        tab3_assert_fits_and_hits(&narrow, width);
+    }
+}
+
+#[test]
+fn tab3_worktree_summary_error_shows_question_mark() {
+    let mut header = panel_git_repo("repo", "main", None, false);
+    if let GitHeader::Repository(info) = &mut header {
+        let mut broken = git_worktree_fixture("broken", "work", Some("feature/x"), false, 0, 10);
+        broken.summary_error = true;
+        info.worktrees = vec![
+            git_worktree_fixture("repo", "work", Some("main"), true, 0, 20),
+            broken,
+        ];
+    }
+    let model = panel_git_model(header);
+    let frame = render_panel_frame(&model, false, 60, &HashSet::new());
+    let plain = strip_panel_ansi(&frame.text);
+    assert!(plain.contains("feature/x"), "{plain}");
+    assert!(
+        plain.contains(" ?"),
+        "unknown summary must render as a meta question mark: {plain}"
+    );
+}
+
+#[test]
+fn tab3_worktree_menu_entries_removable_rules_and_effects() {
+    let mut menu = WorktreeMenu {
+        repo_root: std::path::PathBuf::from("/work/repo"),
+        path: std::path::PathBuf::from("/work/feat"),
+        name: "feat".into(),
+        removable: true,
+        selected: 0,
+        anchor: crate::mouse::Click { row: 3, col: 1 },
+    };
+    let (lines, _) = build_worktree_menu_box(&menu, 60, false);
+    let text = lines.join("\n");
+    assert!(text.contains("Open in new tab"), "{text}");
+    assert!(text.contains("Remove…"), "{text}");
+    assert!(text.contains("Copy path"), "{text}");
+
+    let mut non_removable = menu.clone();
+    non_removable.removable = false;
+    let (lines, _) = build_worktree_menu_box(&non_removable, 60, false);
+    let text = lines.join("\n");
+    assert!(
+        !text.contains("Remove…"),
+        "main/current/dirty hides remove: {text}"
+    );
+    assert!(text.contains("Copy path"), "{text}");
+
+    let mut frame = PanelFrame {
+        text: "row\nrow\nrow\nrow\nrow\n".into(),
+        hits: Vec::new(),
+        max_scroll: 0,
+    };
+    apply_worktree_menu_overlay(&mut frame, &menu, false, 60);
+    let mut mouse_at = None;
+    let mut needs_redraw = false;
+    // Down selects Remove…, Enter returns the remove effect.
+    let effect = handle_worktree_menu_input(
+        &mut Some(menu.clone()),
+        &frame,
+        crate::mouse::PanelInput::Key(crate::mouse::Key::Down),
+        &mut mouse_at,
+        &mut needs_redraw,
+    );
+    assert!(effect.is_none());
+    let mut open = Some(menu.clone());
+    let _ = handle_worktree_menu_input(
+        &mut open,
+        &frame,
+        crate::mouse::PanelInput::Key(crate::mouse::Key::Down),
+        &mut mouse_at,
+        &mut needs_redraw,
+    );
+    let effect = handle_worktree_menu_input(
+        &mut open,
+        &frame,
+        crate::mouse::PanelInput::Key(crate::mouse::Key::Enter),
+        &mut mouse_at,
+        &mut needs_redraw,
+    );
+    assert!(
+        matches!(
+            effect,
+            Some(WorktreeMenuEffect::Remove { ref path, .. }) if path == &menu.path
+        ),
+        "remove effect: {effect:?}"
+    );
+    assert!(open.is_none(), "menu closes after activation");
+
+    // Click on Copy path returns the copy effect.
+    let mut open = Some(menu.clone());
+    let copy_click =
+        click_for_target(&frame, &PanelTarget::MenuItem { index: 2 }).expect("copy path menu hit");
+    let effect = handle_worktree_menu_input(
+        &mut open,
+        &frame,
+        crate::mouse::PanelInput::Click(copy_click),
+        &mut mouse_at,
+        &mut needs_redraw,
+    );
+    assert!(
+        matches!(effect, Some(WorktreeMenuEffect::CopyPath { ref path }) if path == &menu.path),
+        "copy effect: {effect:?}"
+    );
+
+    // Open in new tab is index 0.
+    menu.selected = 0;
+    let mut open = Some(menu);
+    let effect = handle_worktree_menu_input(
+        &mut open,
+        &frame,
+        crate::mouse::PanelInput::Key(crate::mouse::Key::Enter),
+        &mut mouse_at,
+        &mut needs_redraw,
+    );
+    assert!(
+        matches!(effect, Some(WorktreeMenuEffect::OpenInNewTab { ref name, .. }) if name == "feat"),
+        "open tab effect: {effect:?}"
+    );
 }
 
 fn files_panel_model(root: std::path::PathBuf, expanded: &HashSet<String>) -> PanelModel {

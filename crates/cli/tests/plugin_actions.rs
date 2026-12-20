@@ -64,6 +64,22 @@ project_actions = true
     )
 }
 
+/// Copy an executable binary into a temp name and rename it into place so a
+/// sibling test process forked mid-copy cannot exec a file still being
+/// written and hit ETXTBSY on Linux.
+fn install_bin(src: &Path, dst: &Path) {
+    let tmp = dst.with_extension("tmp");
+    std::fs::copy(src, &tmp).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&tmp).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&tmp, perms).unwrap();
+    }
+    std::fs::rename(&tmp, dst).unwrap();
+}
+
 struct Fixture {
     home: tempfile::TempDir,
     bin: tempfile::TempDir,
@@ -82,14 +98,10 @@ impl Fixture {
         std::fs::write(plugin_dir.join("plugin.toml"), manifest(actions)).unwrap();
 
         let bin_dst = fixture.bin.path().join("rex-explorer-plugin-example");
-        std::fs::copy(env!("CARGO_BIN_EXE_rex-explorer-plugin-example"), &bin_dst).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&bin_dst).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&bin_dst, perms).unwrap();
-        }
+        install_bin(
+            Path::new(env!("CARGO_BIN_EXE_rex-explorer-plugin-example")),
+            &bin_dst,
+        );
         fixture
     }
 

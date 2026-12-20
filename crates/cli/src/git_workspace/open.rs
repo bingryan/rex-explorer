@@ -15,7 +15,7 @@ use rex_explorer_core::git::repo::{Oid, RepoPath, discover};
 
 use super::layer::{self, WORKSPACE_LABEL};
 use super::socket;
-use super::{OpenSide, OpenView};
+use super::{OpenSide, OpenView, OpenWorktreeAction, WorktreeOpen};
 
 #[derive(Debug, Serialize)]
 pub struct OpenOutput {
@@ -112,6 +112,7 @@ fn target_json(
     sha: Option<&str>,
     file: Option<&str>,
     side: OpenSide,
+    worktree: WorktreeOpen<'_>,
 ) -> Result<(Value, Option<Oid>, Option<RepoPath>)> {
     let validated_sha = sha.map(Oid::new).transpose()?;
     let validated_file = file.map(RepoPath::new).transpose()?;
@@ -143,6 +144,19 @@ fn target_json(
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("--view commit requires --sha"))?;
             json!({ "kind": "commit", "sha": sha.as_str() })
+        }
+        OpenView::Worktrees => {
+            let mut target = json!({ "kind": "worktrees" });
+            if let Some(path) = worktree.path {
+                if !path.is_absolute() {
+                    bail!("worktree path must be absolute: {}", path.display());
+                }
+                target["path"] = json!(path.display().to_string());
+                if let Some(action) = worktree.action {
+                    target["action"] = json!(action.as_str());
+                }
+            }
+            target
         }
     };
     Ok((target, validated_sha, validated_file))
@@ -209,12 +223,52 @@ pub fn open(
     file: Option<&str>,
     side: OpenSide,
 ) -> Result<OpenOutput> {
+    open_internal(
+        session,
+        repo,
+        view,
+        sha,
+        file,
+        side,
+        WorktreeOpen::default(),
+    )
+}
+
+/// Open the workspace Worktrees view with `path` selected and its Remove
+/// confirmation started.
+pub fn open_worktree_remove(session: &str, repo: &Path, path: &Path) -> Result<OpenOutput> {
+    open_internal(
+        session,
+        repo,
+        OpenView::Worktrees,
+        None,
+        None,
+        OpenSide::Unstaged,
+        WorktreeOpen {
+            path: Some(path),
+            action: Some(OpenWorktreeAction::Remove),
+        },
+    )
+}
+
+fn open_internal(
+    session: &str,
+    repo: &Path,
+    view: OpenView,
+    sha: Option<&str>,
+    file: Option<&str>,
+    side: OpenSide,
+    worktree: WorktreeOpen<'_>,
+) -> Result<OpenOutput> {
     if session.trim().is_empty() {
         bail!("git-workspace-open requires --session");
     }
+    if worktree.action.is_some() && view != OpenView::Worktrees {
+        bail!("--worktree-action requires --view worktrees");
+    }
     let repo_ctx = discover(repo).context("discovering the repository")?;
     let root = repo_ctx.root.display().to_string();
-    let (target, validated_sha, validated_file) = target_json(view, sha, file, side)?;
+    let (target, validated_sha, validated_file) = target_json(view, sha, file, side, worktree)?;
     let rex = Rex::new();
 
     let view_reply = rex.call(session, "session.view", json!({ "session_id": session }))?;
@@ -275,6 +329,7 @@ pub fn open(
             OpenView::FileDiff => "file-diff",
             OpenView::Graph => "graph",
             OpenView::Commit => "commit",
+            OpenView::Worktrees => "worktrees",
         }
         .to_string(),
         "--side".to_string(),
@@ -287,6 +342,14 @@ pub fn open(
     if let Some(file) = &validated_file {
         command.push("--file".to_string());
         command.push(file.display_lossy());
+    }
+    if let Some(path) = worktree.path {
+        command.push("--worktree".to_string());
+        command.push(path.display().to_string());
+        if let Some(action) = worktree.action {
+            command.push("--worktree-action".to_string());
+            command.push(action.as_str().to_string());
+        }
     }
     let mut options = json!({
         "shell": "none",
@@ -350,7 +413,8 @@ pub fn run(
     sha: Option<&str>,
     file: Option<&str>,
     side: OpenSide,
+    worktree: WorktreeOpen<'_>,
 ) -> Result<()> {
-    let output = open(session, repo, view, sha, file, side)?;
+    let output = open_internal(session, repo, view, sha, file, side, worktree)?;
     crate::output::print_json(&output)
 }
