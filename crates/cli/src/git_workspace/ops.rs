@@ -730,6 +730,53 @@ pub fn copy_to_clipboard(text: &str) -> bool {
     false
 }
 
+/// Footer notice produced by a finished clipboard copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardNotice {
+    pub message: String,
+}
+
+/// Serial worker for Copy SHA so a slow clipboard helper never blocks the
+/// render/input thread.
+pub struct ClipboardWorker {
+    tx: mpsc::Sender<String>,
+    rx: mpsc::Receiver<ClipboardNotice>,
+}
+
+impl ClipboardWorker {
+    pub fn spawn() -> Self {
+        Self::spawn_with(copy_to_clipboard)
+    }
+
+    pub(crate) fn spawn_with(copy: impl Fn(&str) -> bool + Send + 'static) -> Self {
+        let (tx, job_rx) = mpsc::channel::<String>();
+        let (result_tx, rx) = mpsc::channel::<ClipboardNotice>();
+        std::thread::spawn(move || {
+            while let Ok(sha) = job_rx.recv() {
+                let copied = copy(&sha);
+                let message = if copied {
+                    let short: String = sha.chars().take(7).collect();
+                    format!("copied {short}")
+                } else {
+                    format!("SHA {sha}")
+                };
+                if result_tx.send(ClipboardNotice { message }).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { tx, rx }
+    }
+
+    pub fn submit(&self, sha: String) -> bool {
+        self.tx.send(sha).is_ok()
+    }
+
+    pub fn try_recv(&self) -> Option<ClipboardNotice> {
+        self.rx.try_recv().ok()
+    }
+}
+
 /// A dialog result only proceeds when no `why` reason is set.
 fn why_set(value: &Value) -> bool {
     match value.get("why") {

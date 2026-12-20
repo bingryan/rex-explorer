@@ -573,7 +573,7 @@ fn advance_graph_search(state: &mut GitWorkspaceState, initial: bool, now: Insta
 fn perform_graph_action(
     state: &mut GitWorkspaceState,
     action: render::GraphAction,
-    now: Instant,
+    clipboard: &ops::ClipboardWorker,
 ) -> bool {
     match action {
         render::GraphAction::OpenDetails => {
@@ -599,14 +599,8 @@ fn perform_graph_action(
             else {
                 return false;
             };
-            let sha = oid.as_str().to_string();
-            if ops::copy_to_clipboard(&sha) {
-                let short: String = sha.chars().take(7).collect();
-                ops::show_notice(state, true, format!("copied {short}"), now);
-            } else {
-                ops::show_notice(state, true, format!("SHA {sha}"), now);
-            }
-            true
+            clipboard.submit(oid.as_str().to_string());
+            false
         }
     }
 }
@@ -614,7 +608,7 @@ fn perform_graph_action(
 fn perform_commit_action(
     state: &mut GitWorkspaceState,
     action: render::CommitAction,
-    now: Instant,
+    clipboard: &ops::ClipboardWorker,
 ) -> bool {
     match action {
         render::CommitAction::CopySha => {
@@ -626,14 +620,8 @@ fn perform_commit_action(
             else {
                 return false;
             };
-            let sha = oid.as_str().to_string();
-            if ops::copy_to_clipboard(&sha) {
-                let short: String = sha.chars().take(7).collect();
-                ops::show_notice(state, true, format!("copied {short}"), now);
-            } else {
-                ops::show_notice(state, true, format!("SHA {sha}"), now);
-            }
-            true
+            clipboard.submit(oid.as_str().to_string());
+            false
         }
         render::CommitAction::OpenDiff => {
             let Some((pair, path, _)) = state.commit_diff_pair() else {
@@ -718,6 +706,7 @@ pub fn run(
 
     let worker = layer::LayerWorker::spawn(Arc::clone(&rex), session.clone());
     let writer = ops::GitWriter::spawn();
+    let clipboard = ops::ClipboardWorker::spawn();
     let reader = ops::GitReader::spawn();
     let (dialog_tx, dialog_rx) = std::sync::mpsc::channel::<ops::DialogOutcome>();
     let mut last_stamp = Some(RepoStamp::compute(&state.repo.root));
@@ -885,7 +874,7 @@ pub fn run(
             };
             if let Some(skip) = want_skip {
                 let limit = if skip > 0 && search_pending {
-                    (2000 - state.graph.commits.len()).min(200)
+                    2000usize.saturating_sub(state.graph.commits.len()).min(200)
                 } else {
                     200
                 };
@@ -1227,6 +1216,11 @@ pub fn run(
             sync_state(own_block.as_deref(), &state);
             paint(&mut out, &state, sync)?;
         }
+        while let Some(notice) = clipboard.try_recv() {
+            ops::show_notice(&mut state, true, notice.message, Instant::now());
+            sync_state(own_block.as_deref(), &state);
+            paint(&mut out, &state, sync)?;
+        }
         state.op.expire_notice(Instant::now());
         while let Ok(message) = control_rx.try_recv() {
             let result: std::result::Result<(), String> = match message.request {
@@ -1384,7 +1378,7 @@ pub fn run(
                             if let Some(action) =
                                 render::graph_action_at(&state, cols, click.row, click.col)
                             {
-                                redraw = perform_graph_action(&mut state, action, Instant::now());
+                                redraw = perform_graph_action(&mut state, action, &clipboard);
                             } else if let Some(oid) = render::graph_row_at(&state, rows, click.row)
                             {
                                 if let ViewState::Graph { selected, .. } = &mut state.view {
@@ -1396,7 +1390,7 @@ pub fn run(
                             if let Some(action) =
                                 render::commit_action_at(&state, cols, click.row, click.col)
                             {
-                                redraw = perform_commit_action(&mut state, action, Instant::now());
+                                redraw = perform_commit_action(&mut state, action, &clipboard);
                             } else if let Some(path) =
                                 render::commit_file_at(&state, cols, rows, click.row)
                                 && let ViewState::Commit { selected_file, .. } = &mut state.view
@@ -1465,13 +1459,13 @@ pub fn run(
                             perform_graph_action(
                                 &mut state,
                                 render::GraphAction::OpenDetails,
-                                Instant::now(),
+                                &clipboard,
                             )
                         } else if matches!(state.view, ViewState::Commit { .. }) {
                             perform_commit_action(
                                 &mut state,
                                 render::CommitAction::OpenDiff,
-                                Instant::now(),
+                                &clipboard,
                             )
                         } else {
                             perform_action(
@@ -1489,13 +1483,13 @@ pub fn run(
                             perform_graph_action(
                                 &mut state,
                                 render::GraphAction::CopySha,
-                                Instant::now(),
+                                &clipboard,
                             )
                         } else if matches!(state.view, ViewState::Commit { .. }) {
                             perform_commit_action(
                                 &mut state,
                                 render::CommitAction::CopySha,
-                                Instant::now(),
+                                &clipboard,
                             )
                         } else {
                             false
@@ -1802,11 +1796,12 @@ mod tests {
             selected: Some(oid('c')),
             top: 7,
         };
+        let clipboard = ops::ClipboardWorker::spawn_with(|_| true);
         // Graph -> Detail (Open details pushes the Graph view).
         assert!(perform_graph_action(
             &mut state,
             render::GraphAction::OpenDetails,
-            Instant::now()
+            &clipboard
         ));
         assert!(matches!(
             &state.view,
@@ -1827,7 +1822,7 @@ mod tests {
         assert!(perform_commit_action(
             &mut state,
             render::CommitAction::OpenDiff,
-            Instant::now()
+            &clipboard
         ));
         assert!(matches!(&state.view, ViewState::FileDiff { .. }));
         assert!(state.back());
@@ -1864,10 +1859,11 @@ mod tests {
             vec![],
             state.generation,
         );
+        let clipboard = ops::ClipboardWorker::spawn_with(|_| true);
         assert!(perform_commit_action(
             &mut state,
             render::CommitAction::Parent(0),
-            Instant::now()
+            &clipboard
         ));
         assert!(matches!(
             &state.view,
@@ -1878,6 +1874,55 @@ mod tests {
             &state.view,
             ViewState::Commit { id, scroll: 2, .. } if id == &oid('c')
         ));
+    }
+
+    #[test]
+    fn copy_sha_runs_on_the_clipboard_worker_and_notifies_later() {
+        let oid = |c: char| Oid::new(&c.to_string().repeat(40)).unwrap();
+        let mut state = test_state();
+        let mut commit = commit_with('c', "Commit C");
+        commit.id = oid('c');
+        state.view = ViewState::Commit {
+            id: oid('c'),
+            selected_file: None,
+            scroll: 0,
+        };
+        state.apply_commit_detail(
+            CommitDetail {
+                commit,
+                files: vec![],
+            },
+            vec![],
+            1,
+        );
+        let clipboard = ops::ClipboardWorker::spawn_with(|_| {
+            std::thread::sleep(Duration::from_millis(250));
+            true
+        });
+        let started = Instant::now();
+        assert!(!perform_commit_action(
+            &mut state,
+            render::CommitAction::CopySha,
+            &clipboard,
+        ));
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "Copy SHA must return without waiting for the clipboard helper"
+        );
+        assert!(
+            state.op.last_result.is_none(),
+            "notice arrives after the worker finishes"
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let notice = loop {
+            if let Some(notice) = clipboard.try_recv() {
+                break notice;
+            }
+            assert!(Instant::now() < deadline, "clipboard worker result");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let short: String = oid('c').as_str().chars().take(7).collect();
+        assert_eq!(notice.message, format!("copied {short}"));
     }
 
     #[test]
