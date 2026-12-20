@@ -1,0 +1,2386 @@
+//! The interactive Git workspace pane (`rex-explorer git-workspace`).
+//!
+//! Phase 2 shell: state, placeholder views, rendering, input, layer
+//! self-management, and the sidebar control socket.
+
+use std::io::{IsTerminal, Write};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+
+use rex_explorer_core::git::diff::DiffPair;
+use rex_explorer_core::git::repo::{Oid, RepoPath, RepoStamp, discover};
+
+pub mod input;
+pub mod layer;
+pub mod open;
+pub mod ops;
+pub mod render;
+pub mod socket;
+pub mod state;
+
+use state::{ChangesFilter, GitWorkspaceState, Side, ViewState};
+
+/// How often the pane re-runs the bounded status query while visible and
+/// showing a work-tree view (same interval as the sidebar's dirty marker).
+const STATUS_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+
+fn view_needs_status(state: &GitWorkspaceState) -> bool {
+    match &state.view {
+        ViewState::Changes { .. } => true,
+        ViewState::FileDiff { pair, .. } => GitWorkspaceState::side_for_pair(pair).is_some(),
+        _ => false,
+    }
+}
+
+fn status_refresh_due(visible: bool, needs_status: bool, elapsed: Duration) -> bool {
+    visible && needs_status && elapsed >= STATUS_REFRESH_INTERVAL
+}
+
+/// One shared predicate for floating layers (design §5.1): only
+/// `kind == "floating"` layers can hold the workspace pane. Used by the
+/// pane, the open path, and the sidebar's layer walk.
+pub(crate) fn is_floating_layer(layer: &serde_json::Value) -> bool {
+    layer.get("kind").and_then(|value| value.as_str()) == Some("floating")
+}
+
+/// The initial view requested by the command line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum OpenView {
+    Changes,
+    FileDiff,
+    Graph,
+    Commit,
+}
+
+/// Which side of the changes a `--file` selection targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum OpenSide {
+    Staged,
+    Unstaged,
+}
+
+impl OpenSide {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OpenSide::Staged => "staged",
+            OpenSide::Unstaged => "unstaged",
+        }
+    }
+}
+
+impl From<OpenSide> for Side {
+    fn from(side: OpenSide) -> Self {
+        match side {
+            OpenSide::Staged => Side::Staged,
+            OpenSide::Unstaged => Side::Unstaged,
+        }
+    }
+}
+
+fn initial_view(
+    view: OpenView,
+    sha: Option<&str>,
+    file: Option<&str>,
+    side: OpenSide,
+) -> Result<ViewState> {
+    match view {
+        OpenView::Changes => {
+            let selected = match file {
+                Some(path) => Some((side.into(), RepoPath::new(path)?)),
+                None => None,
+            };
+            Ok(ViewState::Changes {
+                filter: ChangesFilter::All,
+                selected,
+                scroll: 0,
+            })
+        }
+        OpenView::FileDiff => {
+            let path = file.ok_or_else(|| anyhow::anyhow!("--view file-diff requires --file"))?;
+            Ok(ViewState::Changes {
+                filter: ChangesFilter::All,
+                selected: Some((side.into(), RepoPath::new(path)?)),
+                scroll: 0,
+            })
+        }
+        OpenView::Graph => Ok(ViewState::Graph {
+            selected: sha.map(Oid::new).transpose()?,
+            top: 0,
+        }),
+        OpenView::Commit => {
+            let sha = sha.ok_or_else(|| anyhow::anyhow!("--view commit requires --sha"))?;
+            let selected_file = file.map(RepoPath::new).transpose()?;
+            Ok(ViewState::Commit {
+                id: Oid::new(sha)?,
+                selected_file,
+                scroll: 0,
+            })
+        }
+    }
+}
+
+fn view_for_target(target: &socket::NavigateTarget) -> ViewState {
+    match target {
+        socket::NavigateTarget::Changes { file, side } => ViewState::Changes {
+            filter: ChangesFilter::All,
+            selected: file.clone().map(|path| (*side, path)),
+            scroll: 0,
+        },
+        socket::NavigateTarget::FileDiff { file, side } => ViewState::Changes {
+            filter: ChangesFilter::All,
+            selected: Some((*side, file.clone())),
+            scroll: 0,
+        },
+        socket::NavigateTarget::Graph { selected } => ViewState::Graph {
+            selected: selected.clone(),
+            top: 0,
+        },
+        socket::NavigateTarget::Commit { id } => ViewState::Commit {
+            id: id.clone(),
+            selected_file: None,
+            scroll: 0,
+        },
+    }
+}
+
+fn sync_state(block: Option<&str>, state: &GitWorkspaceState) {
+    let Some(block) = block else {
+        return;
+    };
+    if let Err(error) = socket::write_state(block, state) {
+        eprintln!("git-workspace: cannot write state file: {error}");
+    }
+}
+
+/// Removes the pane's socket and state file on every exit path, including
+/// paint errors after SIGHUP/EIO.
+struct RuntimeFilesGuard {
+    block: Option<String>,
+}
+
+impl RuntimeFilesGuard {
+    fn new(block: Option<&str>) -> Self {
+        Self {
+            block: block.map(str::to_string),
+        }
+    }
+}
+
+impl Drop for RuntimeFilesGuard {
+    fn drop(&mut self) {
+        if let Some(block) = &self.block {
+            let _ = std::fs::remove_file(socket::state_path(block));
+            let _ = std::fs::remove_file(socket::socket_path(block));
+        }
+    }
+}
+
+fn paint(out: &mut impl Write, state: &GitWorkspaceState, sync: bool) -> std::io::Result<()> {
+    let (rows, cols) = crate::viewer::terminal_size().unwrap_or((24, 80));
+    let frame = render::render_frame_with_palette(
+        state,
+        cols,
+        rows,
+        crate::git_palette::Palette::detect(true),
+    );
+    crate::render::begin_synchronized(out, sync)?;
+    out.write_all(frame.as_bytes())?;
+    crate::render::end_synchronized(out, sync)
+}
+
+static RESIZED: AtomicBool = AtomicBool::new(false);
+static TERMINATE: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_resize(_: libc::c_int) {
+    RESIZED.store(true, Ordering::Relaxed);
+}
+
+extern "C" fn on_terminate(_: libc::c_int) {
+    TERMINATE.store(true, Ordering::Relaxed);
+}
+
+fn submit_resize(
+    rex: Arc<dyn layer::RexLayer>,
+    session: String,
+    layer_id: String,
+    bounds: layer::Bounds,
+    tx: std::sync::mpsc::Sender<layer::LayerEvent>,
+) {
+    std::thread::spawn(move || {
+        let result = rex
+            .resize_layer(&session, &layer_id, bounds)
+            .map_err(|error| error.to_string());
+        let _ = tx.send(layer::LayerEvent::ResizeFinished(result));
+    });
+}
+
+/// Split inputs buffered while a landed layer move drains the tty: motion
+/// belongs to the old coordinate frame and is discarded, a release or
+/// focus-out ends the drag, and every other input stays queued in arrival
+/// order for the main loop to handle once the reader resumes.
+fn drain_resize_inputs(
+    rx: &std::sync::mpsc::Receiver<crate::mouse::PanelInput>,
+    queued: &mut std::collections::VecDeque<crate::mouse::PanelInput>,
+) -> (usize, Option<&'static str>) {
+    let mut drained = 0usize;
+    let mut end_reason = None;
+    while let Ok(input) = rx.try_recv() {
+        match input {
+            crate::mouse::PanelInput::Drag(_) | crate::mouse::PanelInput::Hover(_) => {
+                drained += 1;
+            }
+            crate::mouse::PanelInput::Release => end_reason = Some("release"),
+            crate::mouse::PanelInput::Focus(false) => {
+                end_reason.get_or_insert("focus-out");
+            }
+            other => queued.push_back(other),
+        }
+    }
+    (drained, end_reason)
+}
+
+/// Take the next input, draining inputs queued by a resize before waiting on
+/// the reader channel again.
+fn next_input(
+    queued: &mut std::collections::VecDeque<crate::mouse::PanelInput>,
+    rx: &std::sync::mpsc::Receiver<crate::mouse::PanelInput>,
+    timeout: Duration,
+) -> std::result::Result<crate::mouse::PanelInput, std::sync::mpsc::RecvTimeoutError> {
+    if let Some(input) = queued.pop_front() {
+        return Ok(input);
+    }
+    rx.recv_timeout(timeout)
+}
+
+fn apply_changes_result(
+    state: &mut GitWorkspaceState,
+    generation: u64,
+    repo_root: &Path,
+    result: Result<(rex_explorer_core::git::status::GitStatus, Option<Oid>), String>,
+) -> bool {
+    if generation != state.generation || repo_root != state.repo.root {
+        return false;
+    }
+    state.changes.loading = false;
+    match result {
+        Ok((status, head_oid)) => {
+            state.changes.status = Some(status);
+            state.changes.head_oid = head_oid;
+            state.changes.error = None;
+            state.changes.loaded_generation = Some(generation);
+        }
+        Err(error) => state.changes.error = Some(error),
+    }
+    let selected_gone = match &state.view {
+        ViewState::Changes {
+            selected: Some((_, path)),
+            ..
+        } => {
+            state.selected_change().is_none()
+                && state
+                    .pending_file_diff
+                    .as_ref()
+                    .is_none_or(|pending| &pending.path != path)
+        }
+        _ => false,
+    };
+    if selected_gone && let ViewState::Changes { selected, .. } = &mut state.view {
+        *selected = None;
+    }
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiffOwner {
+    ChangesPreview,
+    FileDiff,
+    CommitPreview,
+}
+
+fn apply_diff_result(
+    state: &mut GitWorkspaceState,
+    generation: u64,
+    repo_root: &Path,
+    pair: &DiffPair,
+    path: &RepoPath,
+    owner: DiffOwner,
+    result: Result<Option<crate::diff::FileDiff>, String>,
+) -> bool {
+    if generation != state.generation || repo_root != state.repo.root {
+        return false;
+    }
+    match owner {
+        DiffOwner::FileDiff => {
+            let matches_view = matches!(
+                &state.view,
+                ViewState::FileDiff { pair: view_pair, path: view_path, .. }
+                    if view_pair == pair && view_path == path
+            );
+            if !matches_view {
+                return false;
+            }
+            state.file_diff.loading = false;
+            state.file_diff.pair = Some(pair.clone());
+            state.file_diff.path = Some(path.clone());
+            match result {
+                Ok(file) => {
+                    state.file_diff.file = file;
+                    state.file_diff.error = None;
+                }
+                Err(error) => state.file_diff.error = Some(error),
+            }
+        }
+        DiffOwner::ChangesPreview => {
+            let matches_selection = state
+                .selected_change()
+                .is_some_and(|row| row.path == *path && state.pair_for(row.side) == *pair);
+            if !matches_selection {
+                return false;
+            }
+            state.changes.preview.loading = false;
+            state.changes.preview.side = GitWorkspaceState::side_for_pair(pair);
+            state.changes.preview.path = Some(path.clone());
+            match result {
+                Ok(file) => {
+                    state.changes.preview.file = file;
+                    state.changes.preview.error = None;
+                }
+                Err(error) => state.changes.preview.error = Some(error),
+            }
+        }
+        DiffOwner::CommitPreview => {
+            let matches_commit =
+                state
+                    .commit_diff_pair()
+                    .is_some_and(|(current_pair, current_path, _)| {
+                        current_pair == *pair && current_path == *path
+                    });
+            if !matches_commit {
+                return false;
+            }
+            state.commit.preview.loading = false;
+            state.commit.preview.side = None;
+            state.commit.preview.path = Some(path.clone());
+            match result {
+                Ok(file) => {
+                    state.commit.preview.file = file;
+                    state.commit.preview.error = None;
+                }
+                Err(error) => state.commit.preview.error = Some(error),
+            }
+        }
+    }
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DiffKey {
+    generation: u64,
+    pair: DiffPair,
+    path: RepoPath,
+    old_path: Option<RepoPath>,
+    context: Option<usize>,
+    owner: DiffOwner,
+}
+
+fn changes_view_needs_query(state: &GitWorkspaceState) -> bool {
+    matches!(
+        state.view,
+        ViewState::Changes { .. } | ViewState::FileDiff { .. }
+    )
+}
+
+/// The diff the current view needs, if any: the Changes preview or the
+/// File Diff view.
+fn current_diff_target(state: &GitWorkspaceState) -> Option<(DiffKey, ops::ReadJob)> {
+    match &state.view {
+        ViewState::Changes { .. } => {
+            let row = state.selected_change()?;
+            let pair = state.pair_for(row.side);
+            let key = DiffKey {
+                generation: state.generation,
+                pair: pair.clone(),
+                path: row.path.clone(),
+                old_path: row.old_path.clone(),
+                context: Some(3),
+                owner: DiffOwner::ChangesPreview,
+            };
+            let job = ops::ReadJob::Diff {
+                generation: state.generation,
+                repo: state.repo.clone(),
+                pair,
+                path: row.path,
+                old_path: row.old_path,
+                context: Some(3),
+            };
+            Some((key, job))
+        }
+        ViewState::FileDiff { pair, path, .. } => {
+            let old_path = state
+                .changes
+                .status
+                .as_ref()
+                .and_then(|status| {
+                    status
+                        .staged
+                        .iter()
+                        .chain(status.unstaged.iter())
+                        .find(|change| change.path == *path)
+                        .and_then(|change| change.old_path.clone())
+                })
+                .or_else(|| state.revision_old_path(pair, path));
+            let key = DiffKey {
+                generation: state.generation,
+                pair: pair.clone(),
+                path: path.clone(),
+                old_path: old_path.clone(),
+                context: Some(3),
+                owner: DiffOwner::FileDiff,
+            };
+            let job = ops::ReadJob::Diff {
+                generation: state.generation,
+                repo: state.repo.clone(),
+                pair: pair.clone(),
+                path: path.clone(),
+                old_path,
+                context: Some(3),
+            };
+            Some((key, job))
+        }
+        ViewState::Commit { .. } => {
+            let (pair, path, old_path) = state.commit_diff_pair()?;
+            let key = DiffKey {
+                generation: state.generation,
+                pair: pair.clone(),
+                path: path.clone(),
+                old_path: old_path.clone(),
+                context: Some(3),
+                owner: DiffOwner::CommitPreview,
+            };
+            let job = ops::ReadJob::Diff {
+                generation: state.generation,
+                repo: state.repo.clone(),
+                pair,
+                path,
+                old_path,
+                context: Some(3),
+            };
+            Some((key, job))
+        }
+        _ => None,
+    }
+}
+
+/// Whether `key` requests a different File Diff file than `previous` (a new
+/// generation for the same file does not count).
+fn diff_target_changed(previous: Option<&DiffKey>, key: &DiffKey) -> bool {
+    !previous.is_some_and(|old| {
+        old.owner == DiffOwner::FileDiff
+            && old.pair == key.pair
+            && old.path == key.path
+            && old.old_path == key.old_path
+    })
+}
+
+/// Mark a new diff request as loading. Switching to another file clears the
+/// previous File Diff content so it never renders under the new path.
+fn begin_diff_request(state: &mut GitWorkspaceState, previous: Option<&DiffKey>, key: &DiffKey) {
+    match key.owner {
+        DiffOwner::FileDiff => {
+            if diff_target_changed(previous, key) {
+                state.file_diff.file = None;
+                state.file_diff.pair = None;
+                state.file_diff.path = None;
+                state.file_diff.old_path = None;
+            }
+            state.file_diff.loading = true;
+            state.file_diff.error = None;
+        }
+        DiffOwner::ChangesPreview => {
+            state.changes.preview.loading = true;
+            state.changes.preview.error = None;
+            state.changes.preview.file = None;
+        }
+        DiffOwner::CommitPreview => {
+            state.commit.preview.loading = true;
+            state.commit.preview.error = None;
+            state.commit.preview.file = None;
+            state.commit.preview.path = None;
+        }
+    }
+}
+
+/// Current write target in the Changes or File Diff view.
+fn current_action_target(state: &GitWorkspaceState) -> Option<(state::ChangesSide, RepoPath)> {
+    match &state.view {
+        ViewState::Changes { .. } => state.selected_change().map(|row| (row.side, row.path)),
+        ViewState::FileDiff { .. } => state.file_diff_target(),
+        _ => None,
+    }
+}
+
+/// Perform a Changes/File Diff action. Returns whether the pane should redraw.
+fn perform_action(
+    state: &mut GitWorkspaceState,
+    writer: &ops::GitWriter,
+    dialog_tx: &std::sync::mpsc::Sender<ops::DialogOutcome>,
+    session: &str,
+    action: render::ChangesAction,
+    now: Instant,
+) -> bool {
+    let in_changes = matches!(state.view, ViewState::Changes { .. });
+    let target = current_action_target(state);
+    match action {
+        render::ChangesAction::OpenDiff => {
+            let Some((side, path)) = target else {
+                return false;
+            };
+            if !in_changes {
+                return false;
+            }
+            let pair = state.pair_for(side);
+            state.push_view(ViewState::FileDiff {
+                pair,
+                path,
+                scroll: 0,
+            });
+            true
+        }
+        render::ChangesAction::Stage => {
+            let Some((side, path)) = target else {
+                return false;
+            };
+            if matches!(
+                side,
+                state::ChangesSide::Staged | state::ChangesSide::Conflicted
+            ) {
+                return false;
+            }
+            let job = ops::WriteJob::Stage {
+                repo: state.repo.clone(),
+                paths: vec![path],
+            };
+            let _ = ops::submit_write(state, writer, job, now);
+            true
+        }
+        render::ChangesAction::Unstage => {
+            let Some((side, path)) = target else {
+                return false;
+            };
+            if side != state::ChangesSide::Staged {
+                return false;
+            }
+            let job = ops::WriteJob::Unstage {
+                repo: state.repo.clone(),
+                paths: vec![path],
+            };
+            let _ = ops::submit_write(state, writer, job, now);
+            true
+        }
+        render::ChangesAction::Discard => {
+            let Some((side, path)) = target else {
+                return false;
+            };
+            if side != state::ChangesSide::Unstaged {
+                return false;
+            }
+            let job = ops::DialogJob::Discard {
+                repo: state.repo.clone(),
+                paths: vec![path],
+            };
+            let _ = ops::start_dialog(state, dialog_tx, session, job, now);
+            true
+        }
+        render::ChangesAction::Back => state.back(),
+        render::ChangesAction::Commit => {
+            if !in_changes {
+                return false;
+            }
+            if !state
+                .changes
+                .status
+                .as_ref()
+                .is_some_and(|status| !status.staged.is_empty())
+            {
+                return false;
+            }
+            let job = ops::DialogJob::Commit {
+                repo: state.repo.clone(),
+            };
+            let _ = ops::start_dialog(state, dialog_tx, session, job, now);
+            true
+        }
+    }
+}
+
+fn advance_graph_search(state: &mut GitWorkspaceState, initial: bool, now: Instant) -> bool {
+    let Some(search) = state.graph_search.clone() else {
+        return false;
+    };
+    if let Some(active) = &mut state.graph_search {
+        active.needs_resolve = false;
+    }
+    let query = search.query.clone();
+    let candidate = if initial {
+        state.graph.first_match(&query)
+    } else {
+        state.graph.next_match_after(&query, search.cursor.as_ref())
+    };
+    if let Some(oid) = candidate {
+        if let Some(active) = &mut state.graph_search {
+            active.pending = false;
+            active.cursor = Some(oid.clone());
+        }
+        if let ViewState::Graph { selected, .. } = &mut state.view {
+            *selected = Some(oid);
+        }
+        return true;
+    }
+    let can_load = state.graph.has_more && state.graph.commits.len() < 2000;
+    if can_load {
+        if let Some(active) = &mut state.graph_search {
+            active.pending = true;
+        }
+        return false;
+    }
+    if !initial && let Some(oid) = state.graph.first_match(&query) {
+        if let Some(active) = &mut state.graph_search {
+            active.pending = false;
+            active.cursor = Some(oid.clone());
+        }
+        if let ViewState::Graph { selected, .. } = &mut state.view {
+            *selected = Some(oid);
+        }
+        return true;
+    }
+    if let Some(active) = &mut state.graph_search {
+        active.pending = false;
+    }
+    ops::show_notice(state, false, format!("no commit matches {query}"), now);
+    false
+}
+
+fn perform_graph_action(
+    state: &mut GitWorkspaceState,
+    action: render::GraphAction,
+    clipboard: &ops::ClipboardWorker,
+) -> bool {
+    match action {
+        render::GraphAction::OpenDetails => {
+            let Some(oid) = state
+                .selected_graph_commit()
+                .map(|commit| commit.id.clone())
+            else {
+                return false;
+            };
+            state.commit = state::CommitViewState::default();
+            state.commit.loading = true;
+            state.push_view(ViewState::Commit {
+                id: oid,
+                selected_file: None,
+                scroll: 0,
+            });
+            true
+        }
+        render::GraphAction::CopySha => {
+            let Some(oid) = state
+                .selected_graph_commit()
+                .map(|commit| commit.id.clone())
+            else {
+                return false;
+            };
+            clipboard.submit(oid.as_str().to_string());
+            false
+        }
+    }
+}
+
+fn perform_commit_action(
+    state: &mut GitWorkspaceState,
+    action: render::CommitAction,
+    clipboard: &ops::ClipboardWorker,
+) -> bool {
+    match action {
+        render::CommitAction::CopySha => {
+            let Some(oid) = state
+                .commit
+                .detail
+                .as_ref()
+                .map(|detail| detail.commit.id.clone())
+            else {
+                return false;
+            };
+            clipboard.submit(oid.as_str().to_string());
+            false
+        }
+        render::CommitAction::OpenDiff => {
+            let Some((pair, path, _)) = state.commit_diff_pair() else {
+                return false;
+            };
+            state.push_view(ViewState::FileDiff {
+                pair,
+                path,
+                scroll: 0,
+            });
+            true
+        }
+        render::CommitAction::Parent(index) => {
+            let Some(parent) = state
+                .commit
+                .detail
+                .as_ref()
+                .and_then(|detail| detail.commit.parents.get(index).cloned())
+            else {
+                return false;
+            };
+            state.commit = state::CommitViewState::default();
+            state.commit.loading = true;
+            state.push_view(ViewState::Commit {
+                id: parent,
+                selected_file: None,
+                scroll: 0,
+            });
+            true
+        }
+        render::CommitAction::Back => state.back(),
+    }
+}
+
+/// Entry point for `rex-explorer git-workspace`.
+pub fn run(
+    session: String,
+    repo: &Path,
+    view: OpenView,
+    sha: Option<&str>,
+    file: Option<&str>,
+    side: OpenSide,
+) -> Result<()> {
+    if session.trim().is_empty() {
+        bail!("git-workspace requires --session");
+    }
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        bail!("git-workspace requires a tty");
+    }
+    let repo_ctx = discover(repo).context("discovering the repository")?;
+    let initial = initial_view(view, sha, file, side)?;
+    let mut state = GitWorkspaceState::with_view(repo_ctx, initial);
+    if view == OpenView::FileDiff
+        && let Some(path) = file
+    {
+        state.pending_file_diff = Some(state::PendingFileDiff {
+            path: RepoPath::new(path)?,
+            generation: state.generation,
+        });
+    }
+
+    let rex: Arc<dyn layer::RexLayer> = Arc::new(layer::SystemRexLayer::new());
+    let bounds_file = layer::bounds_path(&crate::data_dir());
+    let saved = layer::load_bounds(&bounds_file);
+    let mut layers = layer::LayerController::with_trace(
+        saved.unwrap_or(layer::DEFAULT_BOUNDS),
+        layer::DragTrace::from_env(),
+    );
+    let own_block = std::env::var("REX_BLOCK")
+        .ok()
+        .map(|b| b.trim().to_string())
+        .filter(|b| !b.is_empty());
+    let _runtime_files = RuntimeFilesGuard::new(own_block.as_deref());
+    state.block_id = own_block.clone();
+    // The opener writes the owner state with the window id before the pane
+    // starts. Keep it if `find_own_layer` cannot resolve the layer yet, or
+    // the sidebar's duplicate-open check loses the block.
+    if let Some(block) = own_block.as_deref()
+        && let Some(existing) = socket::read_state_for_block(block)
+        && let Some(window_id) = existing.get("window_id").and_then(|value| value.as_str())
+    {
+        state.window_id = Some(window_id.to_string());
+    }
+    let (layer_tx, layer_rx) = std::sync::mpsc::channel::<layer::LayerEvent>();
+    let _event_stream = match own_block.as_deref() {
+        Some(block) => {
+            if let Ok(view) = rex.session_view(&session)
+                && let Some(own) = layer::find_own_layer(&view, block)
+            {
+                state.window_id = Some(own.window_id.clone());
+                layers.set_initial_layer(own);
+            }
+            if let Ok((cols, rows)) = rex.block_size(&session, block) {
+                layers.set_pane_cells(cols, rows);
+            }
+            rex.spawn_events(&session, block, layer_tx.clone())
+        }
+        None => None,
+    };
+
+    let worker = layer::LayerWorker::spawn(Arc::clone(&rex), session.clone());
+    let writer = ops::GitWriter::spawn();
+    let clipboard = ops::ClipboardWorker::spawn();
+    let reader = ops::GitReader::spawn();
+    let (dialog_tx, dialog_rx) = std::sync::mpsc::channel::<ops::DialogOutcome>();
+    let mut last_stamp = Some(RepoStamp::compute(&state.repo.root));
+    let mut last_stamp_check = Instant::now();
+    let mut last_status_refresh = Instant::now();
+    let mut requested_changes_gen: Option<u64> = None;
+    let mut submitted_changes_gen: Option<u64> = None;
+    let mut loaded_changes_gen: Option<u64> = None;
+    let mut requested_diff: Option<DiffKey> = None;
+    let mut submitted_diff: Option<DiffKey> = None;
+    let mut loaded_diff: Option<DiffKey> = None;
+    let mut submitted_graph: Option<(u64, usize)> = None;
+    let mut submitted_commit: Option<(u64, Oid)> = None;
+    let mut last_needs_changes = false;
+    let mut view_read_in_flight = false;
+    let mut view_read_pending = false;
+
+    let (control_tx, control_rx) = std::sync::mpsc::channel::<socket::ControlMessage>();
+    let _control_server = match own_block.as_deref() {
+        Some(block) => match socket::ControlServer::spawn(block, control_tx) {
+            Ok(server) => Some(server),
+            Err(error) => {
+                eprintln!("git-workspace: cannot listen on control socket: {error}");
+                state.notice = Some(format!("cannot listen on control socket: {error}"));
+                None
+            }
+        },
+        None => None,
+    };
+
+    let _mouse = crate::mouse::MouseMode::enable()?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let (input_tx, input_rx) = std::sync::mpsc::channel::<crate::mouse::PanelInput>();
+    let input_drain = crate::mouse::spawn_input_reader_with_drain(stop.clone(), input_tx);
+    let mut queued_inputs = std::collections::VecDeque::new();
+    // SAFETY: the handler only stores to an atomic.
+    unsafe {
+        libc::signal(libc::SIGWINCH, on_resize as *const () as libc::sighandler_t);
+        libc::signal(
+            libc::SIGHUP,
+            on_terminate as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGTERM,
+            on_terminate as *const () as libc::sighandler_t,
+        );
+    }
+    RESIZED.store(false, Ordering::Relaxed);
+    TERMINATE.store(false, Ordering::Relaxed);
+
+    let mut out = std::io::stdout();
+    let sync = crate::render::synchronized_output(true);
+    sync_state(own_block.as_deref(), &state);
+    paint(&mut out, &state, sync)?;
+
+    'serve: loop {
+        if TERMINATE.load(Ordering::Relaxed) {
+            break 'serve;
+        }
+        // Process-free repository stamp tick: external changes bump the
+        // generation; an unchanged repository costs no git process.
+        if last_stamp_check.elapsed() >= Duration::from_secs(1) {
+            last_stamp_check = Instant::now();
+            let stamp = RepoStamp::compute(&state.repo.root);
+            if Some(&stamp) != last_stamp.as_ref() {
+                last_stamp = Some(stamp);
+                state.bump_generation();
+                last_status_refresh = Instant::now();
+            }
+        }
+        // Bounded slow status refresh for work-tree edits, which are
+        // invisible to the repository stamp. Only while visible and showing
+        // a work-tree view; the git query still runs on the reader worker.
+        if status_refresh_due(
+            layers.is_visible(),
+            view_needs_status(&state),
+            last_status_refresh.elapsed(),
+        ) {
+            last_status_refresh = Instant::now();
+            state.bump_generation();
+        }
+        let mut query_redraw = false;
+        if matches!(state.view, ViewState::Commit { .. }) {
+            let target_id = match &state.view {
+                ViewState::Commit { id, .. } => Some(id.clone()),
+                _ => None,
+            };
+            if let Some(target_id) = target_id {
+                if state
+                    .commit
+                    .detail
+                    .as_ref()
+                    .is_some_and(|detail| detail.commit.id != target_id)
+                {
+                    state.commit = state::CommitViewState::default();
+                    state.commit.loading = true;
+                    query_redraw = true;
+                }
+                let loaded_same = state
+                    .commit
+                    .detail
+                    .as_ref()
+                    .is_some_and(|detail| detail.commit.id == target_id);
+                if loaded_same {
+                    if state.commit.generation != Some(state.generation) {
+                        state.commit.generation = Some(state.generation);
+                    }
+                } else if state.commit.generation == Some(state.generation) {
+                    // Failed for this generation; retry on the next bump.
+                } else if let Some(cached) = state
+                    .commit_cache
+                    .get(&(state.repo.root.clone(), target_id.clone()))
+                    .cloned()
+                {
+                    let refs = state
+                        .graph
+                        .refs
+                        .iter()
+                        .filter(|git_ref| git_ref.target == target_id)
+                        .cloned()
+                        .collect();
+                    state.apply_commit_detail(cached, refs, state.generation);
+                    query_redraw = true;
+                } else if submitted_commit.as_ref() != Some(&(state.generation, target_id.clone()))
+                {
+                    let generation = state.generation;
+                    if reader.submit(ops::ReadJob::CommitDetail {
+                        generation,
+                        repo: state.repo.clone(),
+                        oid: target_id.clone(),
+                    }) {
+                        submitted_commit = Some((generation, target_id));
+                        state.commit.loading = true;
+                        state.commit.error = None;
+                        query_redraw = true;
+                    }
+                }
+            }
+        }
+        if matches!(state.view, ViewState::Graph { .. }) && submitted_graph.is_none() {
+            let search_pending = state
+                .graph_search
+                .as_ref()
+                .is_some_and(|search| search.pending);
+            let want_skip = if state.graph.generation != Some(state.generation) {
+                Some(0usize)
+            } else if state.graph.has_more
+                && !state.graph.loading_more
+                && state.graph.error.is_none()
+            {
+                let (_, rows) = crate::viewer::terminal_size().unwrap_or((24, 80));
+                let list_height = render::graph_list_height(rows);
+                let top = match &state.view {
+                    ViewState::Graph { top, .. } => *top,
+                    _ => 0,
+                };
+                let total = state.graph.rows.len();
+                let near_end = total > 0 && top + list_height + 40 >= total;
+                if (search_pending && state.graph.commits.len() < 2000) || near_end {
+                    Some(state.graph.commits.len())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(skip) = want_skip {
+                let limit = if skip > 0 && search_pending {
+                    2000usize.saturating_sub(state.graph.commits.len()).min(200)
+                } else {
+                    200
+                };
+                let generation = state.generation;
+                if reader.submit(ops::ReadJob::GraphPage {
+                    generation,
+                    repo: state.repo.clone(),
+                    skip,
+                    limit,
+                }) {
+                    if skip == 0 {
+                        state.graph.loading = true;
+                        state.graph.error = None;
+                    } else {
+                        state.graph.loading_more = true;
+                    }
+                    submitted_graph = Some((generation, skip));
+                    query_redraw = true;
+                }
+            }
+        }
+        let needs_changes = changes_view_needs_query(&state);
+        if needs_changes && !last_needs_changes {
+            requested_changes_gen = None;
+            loaded_changes_gen = None;
+        }
+        last_needs_changes = needs_changes;
+        // Desired changes query for the current generation/view.
+        if needs_changes && requested_changes_gen != Some(state.generation) {
+            requested_changes_gen = Some(state.generation);
+            state.changes.loading = true;
+            state.changes.error = None;
+            query_redraw = true;
+        }
+        // Desired diff target (preview or File Diff).
+        let desired_diff = current_diff_target(&state);
+        let desired_key = desired_diff.as_ref().map(|(key, _)| key.clone());
+        if desired_key != requested_diff {
+            let previous_diff = std::mem::replace(&mut requested_diff, desired_key);
+            if let Some(key) = &requested_diff {
+                begin_diff_request(&mut state, previous_diff.as_ref(), key);
+                query_redraw = true;
+            } else {
+                if state.changes.preview.loading
+                    || state.changes.preview.file.is_some()
+                    || state.changes.preview.error.is_some()
+                {
+                    state.changes.preview = state::DiffPreview::default();
+                    query_redraw = true;
+                }
+                if state.commit.preview.loading
+                    || state.commit.preview.file.is_some()
+                    || state.commit.preview.error.is_some()
+                {
+                    state.commit.preview = state::DiffPreview::default();
+                    query_redraw = true;
+                }
+            }
+        }
+        // Submit the changes query (at most one in flight).
+        if needs_changes
+            && requested_changes_gen.is_some()
+            && submitted_changes_gen.is_none()
+            && loaded_changes_gen != requested_changes_gen
+        {
+            let generation = state.generation;
+            if reader.submit(ops::ReadJob::Changes {
+                generation,
+                repo: state.repo.clone(),
+            }) {
+                submitted_changes_gen = Some(generation);
+            }
+        }
+        // Submit the diff query (at most one in flight).
+        if let Some((key, job)) = desired_diff
+            && submitted_diff.is_none()
+            && loaded_diff.as_ref() != Some(&key)
+            && reader.submit(job)
+        {
+            submitted_diff = Some(key);
+        }
+        while let Some(result) = reader.try_recv() {
+            match result {
+                ops::ReadResult::Changes {
+                    generation,
+                    repo_root,
+                    result,
+                } => {
+                    if submitted_changes_gen == Some(generation) {
+                        submitted_changes_gen = None;
+                    }
+                    if apply_changes_result(&mut state, generation, &repo_root, result) {
+                        loaded_changes_gen = Some(generation);
+                        state.resolve_pending_file_diff(Instant::now());
+                        query_redraw = true;
+                    }
+                }
+                ops::ReadResult::GraphPage {
+                    generation,
+                    repo_root,
+                    skip,
+                    result,
+                } => {
+                    if submitted_graph == Some((generation, skip)) {
+                        submitted_graph = None;
+                    }
+                    if generation != state.generation || repo_root != state.repo.root {
+                        continue;
+                    }
+                    match result {
+                        Ok((page, shallow)) => {
+                            state.graph.apply_page(generation, skip, page, shallow);
+                            if skip == 0 {
+                                state.graph.loading = false;
+                                state.resolve_graph_selection();
+                            } else {
+                                state.graph.loading_more = false;
+                            }
+                            if state
+                                .graph_search
+                                .as_ref()
+                                .is_some_and(|search| search.pending)
+                                && matches!(state.view, ViewState::Graph { .. })
+                            {
+                                let initial = state
+                                    .graph_search
+                                    .as_ref()
+                                    .is_some_and(|search| search.cursor.is_none());
+                                let now = Instant::now();
+                                if advance_graph_search(&mut state, initial, now) {
+                                    let (_, rows) =
+                                        crate::viewer::terminal_size().unwrap_or((24, 80));
+                                    state.reveal_selected_graph(render::graph_list_height(rows));
+                                }
+                            }
+                            query_redraw = true;
+                        }
+                        Err(error) => {
+                            if skip == 0 {
+                                state.graph.loading = false;
+                                state.graph.generation = Some(generation);
+                            } else {
+                                state.graph.loading_more = false;
+                            }
+                            state.graph.error = Some(error);
+                            if let Some(search) = &mut state.graph_search {
+                                search.pending = false;
+                            }
+                            query_redraw = true;
+                        }
+                    }
+                }
+                ops::ReadResult::CommitDetail {
+                    generation,
+                    repo_root,
+                    oid,
+                    result,
+                } => {
+                    if submitted_commit.as_ref() == Some(&(generation, oid.clone())) {
+                        submitted_commit = None;
+                    }
+                    if generation != state.generation || repo_root != state.repo.root {
+                        continue;
+                    }
+                    if !matches!(&state.view, ViewState::Commit { id, .. } if id == &oid) {
+                        continue;
+                    }
+                    match result {
+                        Ok((detail, refs)) => {
+                            state.apply_commit_detail(detail, refs, generation);
+                            query_redraw = true;
+                        }
+                        Err(error) => {
+                            state.commit.loading = false;
+                            state.commit.error = Some(error);
+                            state.commit.generation = Some(generation);
+                            query_redraw = true;
+                        }
+                    }
+                }
+                ops::ReadResult::Diff {
+                    generation,
+                    repo_root,
+                    pair,
+                    path,
+                    old_path,
+                    result,
+                } => {
+                    if submitted_diff.as_ref().is_some_and(|key| {
+                        key.generation == generation
+                            && key.pair == pair
+                            && key.path == path
+                            && key.old_path == old_path
+                    }) {
+                        submitted_diff = None;
+                    }
+                    let Some(key) = requested_diff.clone() else {
+                        continue;
+                    };
+                    if key.generation != generation
+                        || key.pair != pair
+                        || key.path != path
+                        || key.old_path != old_path
+                    {
+                        continue; // stale result dropped
+                    }
+                    if apply_diff_result(
+                        &mut state, generation, &repo_root, &pair, &path, key.owner, result,
+                    ) {
+                        loaded_diff = Some(key);
+                        query_redraw = true;
+                    }
+                }
+            }
+        }
+        if query_redraw {
+            sync_state(own_block.as_deref(), &state);
+            paint(&mut out, &state, sync)?;
+        }
+        loop {
+            match layer_rx.try_recv() {
+                Ok(layer::LayerEvent::SessionViewChanged) => {
+                    if own_block.is_some() {
+                        if view_read_in_flight {
+                            view_read_pending = true;
+                        } else {
+                            view_read_in_flight = true;
+                            worker.submit(layer::LayerJob::ReadView);
+                        }
+                    }
+                }
+                Ok(layer::LayerEvent::BlockClosed) => {
+                    break 'serve;
+                }
+                Ok(layer::LayerEvent::ResizeFinished(result)) => {
+                    // Only a move still in flight belongs to the old frame.
+                    // If the drag already ended, buffered inputs are current
+                    // and must not be drained.
+                    let mut end_reason = None;
+                    if layers.resize_in_flight() {
+                        // The move landed: discard every motion event already
+                        // read or buffered on the tty (they may be in the old
+                        // coordinate frame), keep a release, queue all other
+                        // inputs in order, then adopt the landed origin.
+                        let mut drained = input_drain.drain_and_pause();
+                        let (buffered, drained_end) =
+                            drain_resize_inputs(&input_rx, &mut queued_inputs);
+                        drained += buffered;
+                        end_reason = drained_end;
+                        input_drain.resume();
+                        layers.trace_drain(drained);
+                    }
+                    match result {
+                        Ok(()) => layers.finish_resize(),
+                        Err(error) => {
+                            if layers.fail_resize() {
+                                ops::show_notice(
+                                    &mut state,
+                                    false,
+                                    format!("move layer failed: {error}"),
+                                    Instant::now(),
+                                );
+                                sync_state(own_block.as_deref(), &state);
+                                paint(&mut out, &state, sync)?;
+                            }
+                        }
+                    }
+                    if let Some(reason) = end_reason {
+                        layers.trace_mouse_event("release", None);
+                        layers.drag_end(reason);
+                    }
+                }
+                Ok(layer::LayerEvent::StreamEnded) => {}
+                Err(_) => break,
+            }
+        }
+        while let Some(result) = worker.try_recv() {
+            match result {
+                layer::LayerJobResult::View(Ok(view)) => {
+                    view_read_in_flight = false;
+                    if let Some(block) = own_block.as_deref() {
+                        let own = layer::find_own_layer(&view, block);
+                        if let Some(own) = &own {
+                            state.window_id = Some(own.window_id.clone());
+                        }
+                        layers.on_view_changed(own, Instant::now());
+                        paint(&mut out, &state, sync)?;
+                    }
+                    if view_read_pending {
+                        view_read_pending = false;
+                        view_read_in_flight = true;
+                        worker.submit(layer::LayerJob::ReadView);
+                    }
+                }
+                layer::LayerJobResult::View(Err(error)) => {
+                    view_read_in_flight = false;
+                    eprintln!("git-workspace: {error}");
+                    if view_read_pending {
+                        view_read_pending = false;
+                        view_read_in_flight = true;
+                        worker.submit(layer::LayerJob::ReadView);
+                    }
+                }
+                layer::LayerJobResult::PaneSize(Ok((cols, rows))) => {
+                    layers.set_pane_cells(cols, rows);
+                }
+                layer::LayerJobResult::PaneSize(Err(error)) => {
+                    eprintln!("git-workspace: {error}");
+                }
+                layer::LayerJobResult::Minimize(result) => {
+                    if let Err(error) = result {
+                        eprintln!("git-workspace: {error}");
+                    }
+                }
+                layer::LayerJobResult::ToggleMaximize {
+                    result,
+                    bounds,
+                    maximized,
+                } => match result {
+                    Ok(()) => layers.apply_toggle(bounds, maximized),
+                    Err(error) => eprintln!("git-workspace: {error}"),
+                },
+                layer::LayerJobResult::Close(result) => {
+                    if let Err(error) = result {
+                        eprintln!("git-workspace: {error}");
+                    }
+                }
+            }
+        }
+        while let Ok(outcome) = dialog_rx.try_recv() {
+            let now = Instant::now();
+            ops::finish_dialog(&mut state, outcome, &writer, now);
+            if state
+                .graph_search
+                .as_ref()
+                .is_some_and(|search| search.needs_resolve)
+                && matches!(state.view, ViewState::Graph { .. })
+            {
+                let initial = state
+                    .graph_search
+                    .as_ref()
+                    .is_some_and(|search| search.cursor.is_none());
+                if advance_graph_search(&mut state, initial, now) {
+                    let (_, rows) = crate::viewer::terminal_size().unwrap_or((24, 80));
+                    state.reveal_selected_graph(render::graph_list_height(rows));
+                }
+            }
+            sync_state(own_block.as_deref(), &state);
+            paint(&mut out, &state, sync)?;
+        }
+        while let Some(completion) = writer.try_recv() {
+            ops::finish_write(&mut state, completion, Instant::now());
+            sync_state(own_block.as_deref(), &state);
+            paint(&mut out, &state, sync)?;
+        }
+        while let Some(notice) = clipboard.try_recv() {
+            ops::show_notice(&mut state, true, notice.message, Instant::now());
+            sync_state(own_block.as_deref(), &state);
+            paint(&mut out, &state, sync)?;
+        }
+        state.op.expire_notice(Instant::now());
+        while let Ok(message) = control_rx.try_recv() {
+            let result: std::result::Result<(), String> = match message.request {
+                socket::ControlRequest::Refresh => {
+                    state.bump_generation();
+                    sync_state(own_block.as_deref(), &state);
+                    paint(&mut out, &state, sync).map_err(|error| error.to_string())
+                }
+                socket::ControlRequest::Navigate(nav) => {
+                    let pending = match &nav.target {
+                        socket::NavigateTarget::FileDiff { file, .. } => Some(file.clone()),
+                        _ => None,
+                    };
+                    let target_view = view_for_target(&nav.target);
+                    if state.repo.root == nav.repo.root {
+                        state.navigate(target_view);
+                    } else {
+                        state.switch_repo(nav.repo);
+                        state.view = target_view;
+                        last_stamp = Some(RepoStamp::compute(&state.repo.root));
+                    }
+                    state.pending_file_diff = None;
+                    if let Some(path) = pending {
+                        // Force a fresh status query; resolve immediately only
+                        // when the cached status already lists the file.
+                        let generation = state.bump_generation();
+                        state.pending_file_diff = Some(state::PendingFileDiff { path, generation });
+                        state.resolve_pending_file_diff(Instant::now());
+                    }
+                    if matches!(state.view, ViewState::Graph { selected: None, .. }) {
+                        state.resolve_graph_selection();
+                    }
+                    if let ViewState::Commit { id, .. } = &state.view {
+                        let target_id = id.clone();
+                        if state
+                            .commit
+                            .detail
+                            .as_ref()
+                            .is_none_or(|detail| detail.commit.id != target_id)
+                        {
+                            state.commit = state::CommitViewState::default();
+                            state.commit.loading = true;
+                        }
+                    }
+                    sync_state(own_block.as_deref(), &state);
+                    paint(&mut out, &state, sync).map_err(|error| error.to_string())
+                }
+            };
+            let _ = message.reply.send(result);
+        }
+        if let Some(bounds) = layers.poll_save(Instant::now()) {
+            let _ = layer::save_bounds(&bounds_file, bounds);
+        }
+        if RESIZED.swap(false, Ordering::Relaxed) {
+            if let Some(block) = own_block.as_deref() {
+                worker.submit(layer::LayerJob::ReadPaneSize {
+                    block_id: block.to_string(),
+                });
+            }
+            paint(&mut out, &state, sync)?;
+        }
+        match next_input(&mut queued_inputs, &input_rx, Duration::from_millis(20)) {
+            Ok(input) => {
+                let intent = input::map_input(input);
+                let redraw = match intent {
+                    input::Intent::Quit => {
+                        layers.drag_end("cancel");
+                        if let Some(layer_id) = layers.layer_id().map(str::to_string) {
+                            worker.submit(layer::LayerJob::Close { layer_id });
+                            let deadline = Instant::now() + Duration::from_secs(3);
+                            while Instant::now() < deadline {
+                                match worker.recv_timeout(
+                                    deadline.saturating_duration_since(Instant::now()),
+                                ) {
+                                    Ok(layer::LayerJobResult::Close(Err(error))) => {
+                                        eprintln!("git-workspace: {error}");
+                                        break;
+                                    }
+                                    Ok(layer::LayerJobResult::Close(Ok(()))) | Err(_) => break,
+                                    Ok(_) => {}
+                                }
+                            }
+                        }
+                        break 'serve;
+                    }
+                    input::Intent::Click(click) => {
+                        let (rows, cols) = crate::viewer::terminal_size().unwrap_or((24, 80));
+                        let mut redraw = false;
+                        let was_dragging = layers.is_dragging();
+                        if was_dragging && click.row != 1 {
+                            layers.trace_mouse_event("press", Some((click.col, click.row)));
+                        }
+                        if click.row == 1 {
+                            let control = render::title_control_at(cols, click.col);
+                            if was_dragging && control.is_some() {
+                                layers.trace_mouse_event("press", Some((click.col, click.row)));
+                            }
+                            match control {
+                                Some(render::TitleControl::Minimize) => {
+                                    if let Some(layer_id) = layers.layer_id().map(str::to_string) {
+                                        layers.note_minimized();
+                                        worker.submit(layer::LayerJob::Minimize { layer_id });
+                                    }
+                                }
+                                Some(render::TitleControl::Maximize) => {
+                                    if let Some((layer_id, bounds, maximized)) =
+                                        layers.toggle_target()
+                                    {
+                                        worker.submit(layer::LayerJob::ToggleMaximize {
+                                            layer_id,
+                                            bounds,
+                                            maximized,
+                                        });
+                                    }
+                                }
+                                Some(render::TitleControl::Close) => {
+                                    if let Some(layer_id) = layers.layer_id().map(str::to_string) {
+                                        worker.submit(layer::LayerJob::Close { layer_id });
+                                        let deadline = Instant::now() + Duration::from_secs(3);
+                                        while Instant::now() < deadline {
+                                            match worker.recv_timeout(
+                                                deadline.saturating_duration_since(Instant::now()),
+                                            ) {
+                                                Ok(layer::LayerJobResult::Close(Err(error))) => {
+                                                    eprintln!("git-workspace: {error}");
+                                                    break;
+                                                }
+                                                Ok(layer::LayerJobResult::Close(Ok(())))
+                                                | Err(_) => break,
+                                                Ok(_) => {}
+                                            }
+                                        }
+                                    }
+                                    break 'serve;
+                                }
+                                None => {
+                                    let started =
+                                        layers.drag_start(click.col, click.row, cols, rows);
+                                    if was_dragging && !started {
+                                        layers.trace_mouse_event(
+                                            "press",
+                                            Some((click.col, click.row)),
+                                        );
+                                    }
+                                }
+                            }
+                        } else if matches!(state.view, ViewState::Changes { .. }) {
+                            if let Some(action) =
+                                render::changes_action_at(&state, cols, click.row, click.col)
+                            {
+                                redraw = perform_action(
+                                    &mut state,
+                                    &writer,
+                                    &dialog_tx,
+                                    &session,
+                                    action,
+                                    Instant::now(),
+                                );
+                            } else if let Some(selection) =
+                                render::changes_row_at(&state, rows, click.row)
+                            {
+                                if let ViewState::Changes { selected, .. } = &mut state.view {
+                                    *selected = Some(selection);
+                                }
+                                redraw = true;
+                            }
+                        } else if matches!(state.view, ViewState::FileDiff { .. })
+                            && let Some(action) =
+                                render::file_diff_action_at(&state, cols, click.row, click.col)
+                        {
+                            redraw = perform_action(
+                                &mut state,
+                                &writer,
+                                &dialog_tx,
+                                &session,
+                                action,
+                                Instant::now(),
+                            );
+                        } else if matches!(state.view, ViewState::Graph { .. }) {
+                            if let Some(action) =
+                                render::graph_action_at(&state, cols, click.row, click.col)
+                            {
+                                redraw = perform_graph_action(&mut state, action, &clipboard);
+                            } else if let Some(oid) = render::graph_row_at(&state, rows, click.row)
+                            {
+                                if let ViewState::Graph { selected, .. } = &mut state.view {
+                                    *selected = Some(oid);
+                                }
+                                redraw = true;
+                            }
+                        } else if matches!(state.view, ViewState::Commit { .. }) {
+                            if let Some(action) =
+                                render::commit_action_at(&state, cols, click.row, click.col)
+                            {
+                                redraw = perform_commit_action(&mut state, action, &clipboard);
+                            } else if let Some(path) =
+                                render::commit_file_at(&state, cols, rows, click.row)
+                                && let ViewState::Commit { selected_file, .. } = &mut state.view
+                                && selected_file.as_ref() != Some(&path)
+                            {
+                                *selected_file = Some(path);
+                                state.commit.preview = state::DiffPreview::default();
+                                redraw = true;
+                            }
+                        }
+                        redraw
+                    }
+                    input::Intent::Drag(click) => {
+                        if layers.is_dragging() {
+                            layers.trace_mouse_event("drag", Some((click.col, click.row)));
+                        }
+                        if let Some(bounds) = layers.drag_move(click.col, click.row, Instant::now())
+                            && let Some(layer_id) = layers.layer_id().map(str::to_string)
+                        {
+                            submit_resize(
+                                Arc::clone(&rex),
+                                session.clone(),
+                                layer_id,
+                                bounds,
+                                layer_tx.clone(),
+                            );
+                        }
+                        false
+                    }
+                    input::Intent::Release => {
+                        if layers.is_dragging() {
+                            layers.trace_mouse_event("release", None);
+                        }
+                        layers.drag_end("release");
+                        false
+                    }
+                    input::Intent::Focus(false) => {
+                        layers.drag_end("focus-out");
+                        false
+                    }
+                    input::Intent::Hover(click) => {
+                        if layers.is_dragging() {
+                            layers.trace_mouse_event("hover", Some((click.col, click.row)));
+                        }
+                        false
+                    }
+                    input::Intent::Focus(true) => {
+                        if layers.is_visible() && view_needs_status(&state) {
+                            last_status_refresh = Instant::now();
+                            state.bump_generation();
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    input::Intent::Back => state.back(),
+                    input::Intent::SelectUp | input::Intent::SelectDown => {
+                        let delta = if matches!(intent, input::Intent::SelectUp) {
+                            -1
+                        } else {
+                            1
+                        };
+                        let (rows, _) = crate::viewer::terminal_size().unwrap_or((24, 80));
+                        if matches!(state.view, ViewState::Graph { .. }) {
+                            let changed = state.move_graph_selection(delta);
+                            state.reveal_selected_graph(render::graph_list_height(rows));
+                            changed
+                        } else if matches!(state.view, ViewState::Commit { .. }) {
+                            let changed = state.move_commit_file_selection(delta);
+                            if changed {
+                                state.commit.preview = state::DiffPreview::default();
+                            }
+                            changed
+                        } else {
+                            let changed = state.move_selection(delta);
+                            state.reveal_selected_change(render::changes_list_height(rows));
+                            changed
+                        }
+                    }
+                    input::Intent::Open => {
+                        if matches!(state.view, ViewState::Graph { .. }) {
+                            perform_graph_action(
+                                &mut state,
+                                render::GraphAction::OpenDetails,
+                                &clipboard,
+                            )
+                        } else if matches!(state.view, ViewState::Commit { .. }) {
+                            perform_commit_action(
+                                &mut state,
+                                render::CommitAction::OpenDiff,
+                                &clipboard,
+                            )
+                        } else {
+                            perform_action(
+                                &mut state,
+                                &writer,
+                                &dialog_tx,
+                                &session,
+                                render::ChangesAction::OpenDiff,
+                                Instant::now(),
+                            )
+                        }
+                    }
+                    input::Intent::CopySha => {
+                        if matches!(state.view, ViewState::Graph { .. }) {
+                            perform_graph_action(
+                                &mut state,
+                                render::GraphAction::CopySha,
+                                &clipboard,
+                            )
+                        } else if matches!(state.view, ViewState::Commit { .. }) {
+                            perform_commit_action(
+                                &mut state,
+                                render::CommitAction::CopySha,
+                                &clipboard,
+                            )
+                        } else {
+                            false
+                        }
+                    }
+                    input::Intent::Search => {
+                        if matches!(state.view, ViewState::Graph { .. }) {
+                            let _ = ops::start_dialog(
+                                &mut state,
+                                &dialog_tx,
+                                &session,
+                                ops::DialogJob::FindCommit,
+                                Instant::now(),
+                            );
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    input::Intent::NextMatch => {
+                        if matches!(state.view, ViewState::Graph { .. })
+                            && state.graph_search.is_some()
+                        {
+                            let initial = state
+                                .graph_search
+                                .as_ref()
+                                .is_some_and(|search| search.cursor.is_none());
+                            let now = Instant::now();
+                            let changed = advance_graph_search(&mut state, initial, now);
+                            if changed {
+                                let (_, rows) = crate::viewer::terminal_size().unwrap_or((24, 80));
+                                state.reveal_selected_graph(render::graph_list_height(rows));
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    input::Intent::Stage => perform_action(
+                        &mut state,
+                        &writer,
+                        &dialog_tx,
+                        &session,
+                        render::ChangesAction::Stage,
+                        Instant::now(),
+                    ),
+                    input::Intent::Unstage => perform_action(
+                        &mut state,
+                        &writer,
+                        &dialog_tx,
+                        &session,
+                        render::ChangesAction::Unstage,
+                        Instant::now(),
+                    ),
+                    input::Intent::Commit => perform_action(
+                        &mut state,
+                        &writer,
+                        &dialog_tx,
+                        &session,
+                        render::ChangesAction::Commit,
+                        Instant::now(),
+                    ),
+                    input::Intent::Discard => perform_action(
+                        &mut state,
+                        &writer,
+                        &dialog_tx,
+                        &session,
+                        render::ChangesAction::Discard,
+                        Instant::now(),
+                    ),
+                    input::Intent::Refresh | input::Intent::Wake => {
+                        state.bump_generation();
+                        true
+                    }
+                    input::Intent::ScrollUp => {
+                        state.scroll_by(-3);
+                        true
+                    }
+                    input::Intent::ScrollDown => {
+                        state.scroll_by(3);
+                        true
+                    }
+                    _ => false,
+                };
+                if redraw {
+                    sync_state(own_block.as_deref(), &state);
+                    paint(&mut out, &state, sync)?;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break 'serve,
+        }
+    }
+    if let Some(bounds) = layers.poll_save(Instant::now() + layer::SAVE_DEBOUNCE) {
+        let _ = layer::save_bounds(&bounds_file, bounds);
+    }
+    stop.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::diff::{DiffKind, DiffLine, FileDiff};
+    use rex_explorer_core::git::commit::{CommitDetail, CommitPage, GitCommit};
+    use rex_explorer_core::git::diff::{DiffPair, DiffSide};
+    use rex_explorer_core::git::repo::{Head, Oid, RepositoryContext};
+    use rex_explorer_core::git::status::{ChangeKind, FileChange, GitStatus};
+    use std::path::PathBuf;
+
+    fn oid(c: char) -> Oid {
+        Oid::new(&c.to_string().repeat(40)).unwrap()
+    }
+
+    fn commit_with(c: char, subject: &str) -> GitCommit {
+        GitCommit {
+            id: oid(c),
+            parents: vec![],
+            author_name: "Ada".into(),
+            author_email: None,
+            author_time: 1_704_067_200,
+            subject: subject.into(),
+            body: None,
+        }
+    }
+
+    fn test_state() -> GitWorkspaceState {
+        let repo = RepositoryContext {
+            root: PathBuf::from("/tmp/myrepo"),
+            git_dir: PathBuf::from("/tmp/myrepo/.git"),
+            head: Head::Branch("main".into()),
+            upstream: None,
+        };
+        GitWorkspaceState::with_view(
+            repo,
+            ViewState::Changes {
+                filter: ChangesFilter::All,
+                selected: Some((Side::Unstaged, RepoPath::new("a.rs").unwrap())),
+                scroll: 0,
+            },
+        )
+    }
+
+    fn status_with_unstaged() -> GitStatus {
+        GitStatus {
+            staged: vec![],
+            unstaged: vec![FileChange {
+                path: RepoPath::new("a.rs").unwrap(),
+                old_path: None,
+                kind: ChangeKind::Modified,
+                additions: Some(1),
+                deletions: Some(0),
+                binary: false,
+            }],
+            untracked: vec![],
+            conflicted: vec![],
+        }
+    }
+
+    #[test]
+    fn status_refresh_gating_follows_visibility_and_view() {
+        let mut state = test_state();
+        assert!(view_needs_status(&state), "Changes needs status");
+        assert!(!status_refresh_due(false, true, Duration::from_secs(6)));
+        assert!(!status_refresh_due(true, true, Duration::from_secs(4)));
+        assert!(status_refresh_due(true, true, Duration::from_secs(5)));
+
+        let worktree_pair = state.pair_for(state::ChangesSide::Unstaged);
+        state.push_view(ViewState::FileDiff {
+            pair: worktree_pair,
+            path: RepoPath::new("a.rs").unwrap(),
+            scroll: 0,
+        });
+        assert!(
+            view_needs_status(&state),
+            "work-tree File Diff needs status"
+        );
+
+        let revision_pair = DiffPair {
+            old: DiffSide::Rev(Oid::new(&"a".repeat(40)).unwrap()),
+            new: DiffSide::Rev(Oid::new(&"b".repeat(40)).unwrap()),
+        };
+        state.push_view(ViewState::FileDiff {
+            pair: revision_pair,
+            path: RepoPath::new("a.rs").unwrap(),
+            scroll: 0,
+        });
+        assert!(
+            !view_needs_status(&state),
+            "revision File Diff is read-only and needs no status"
+        );
+
+        state.push_view(ViewState::Graph {
+            selected: None,
+            top: 0,
+        });
+        assert!(!view_needs_status(&state));
+        state.push_view(ViewState::Commit {
+            id: Oid::new(&"a".repeat(40)).unwrap(),
+            selected_file: None,
+            scroll: 0,
+        });
+        assert!(!view_needs_status(&state));
+    }
+
+    #[test]
+    fn graph_search_selects_next_and_reports_not_found() {
+        let mut state = test_state();
+        state.view = ViewState::Graph {
+            selected: None,
+            top: 0,
+        };
+        let page = CommitPage {
+            commits: vec![commit_with('a', "first page unrelated")],
+            refs: vec![],
+            head: None,
+            has_more: true,
+        };
+        state.graph.apply_page(state.generation, 0, page, false);
+        let now = Instant::now();
+        state.graph_search = Some(crate::git_workspace::state::GraphSearch {
+            query: "needle".into(),
+            pending: false,
+            cursor: None,
+            needs_resolve: true,
+        });
+        assert!(!advance_graph_search(&mut state, true, now));
+        assert!(
+            state.graph_search.as_ref().unwrap().pending,
+            "no hit yet -> load more pages"
+        );
+        let page = CommitPage {
+            commits: vec![
+                commit_with('b', "needle one"),
+                commit_with('c', "needle two"),
+            ],
+            refs: vec![],
+            head: None,
+            has_more: false,
+        };
+        state.graph.apply_page(state.generation, 1, page, false);
+        assert!(advance_graph_search(&mut state, true, now));
+        assert_eq!(
+            state.selected_graph_commit().map(|c| c.id.clone()),
+            Some(oid('b'))
+        );
+        assert!(advance_graph_search(&mut state, false, now));
+        assert_eq!(
+            state.selected_graph_commit().map(|c| c.id.clone()),
+            Some(oid('c'))
+        );
+        assert!(
+            advance_graph_search(&mut state, false, now),
+            "next wraps to the first match"
+        );
+        assert_eq!(
+            state.selected_graph_commit().map(|c| c.id.clone()),
+            Some(oid('b'))
+        );
+
+        state.graph_search = Some(crate::git_workspace::state::GraphSearch {
+            query: "does-not-exist".into(),
+            pending: false,
+            cursor: None,
+            needs_resolve: true,
+        });
+        assert!(!advance_graph_search(&mut state, true, now));
+        let notice = state.op.last_result.as_ref().expect("not-found notice");
+        assert!(!notice.ok);
+        assert!(notice.message.contains("no commit matches"), "{notice:?}");
+    }
+
+    #[test]
+    fn graph_detail_diff_back_back_restores_selection_and_scroll() {
+        let oid = |c: char| Oid::new(&c.to_string().repeat(40)).unwrap();
+        let mut state = test_state();
+        state.view = ViewState::Graph {
+            selected: Some(oid('c')),
+            top: 7,
+        };
+        let mut commit = commit_with('c', "Commit C");
+        commit.id = oid('c');
+        commit.parents = vec![oid('b'), oid('a')];
+        let change = FileChange {
+            path: RepoPath::new("a.rs").unwrap(),
+            old_path: None,
+            kind: ChangeKind::Modified,
+            additions: Some(1),
+            deletions: Some(0),
+            binary: false,
+        };
+        state.graph.apply_page(
+            state.generation,
+            0,
+            CommitPage {
+                commits: vec![commit.clone()],
+                refs: vec![],
+                head: Some(oid('c')),
+                has_more: false,
+            },
+            false,
+        );
+        state.view = ViewState::Graph {
+            selected: Some(oid('c')),
+            top: 7,
+        };
+        let clipboard = ops::ClipboardWorker::spawn_with(|_| true);
+        // Graph -> Detail (Open details pushes the Graph view).
+        assert!(perform_graph_action(
+            &mut state,
+            render::GraphAction::OpenDetails,
+            &clipboard
+        ));
+        assert!(matches!(
+            &state.view,
+            ViewState::Commit { id, .. } if id == &oid('c')
+        ));
+        state.apply_commit_detail(
+            CommitDetail {
+                commit,
+                files: vec![change],
+            },
+            vec![],
+            state.generation,
+        );
+        if let ViewState::Commit { scroll, .. } = &mut state.view {
+            *scroll = 3;
+        }
+        // Detail -> File Diff (Open diff pushes Detail).
+        assert!(perform_commit_action(
+            &mut state,
+            render::CommitAction::OpenDiff,
+            &clipboard
+        ));
+        assert!(matches!(&state.view, ViewState::FileDiff { .. }));
+        assert!(state.back());
+        assert!(matches!(
+            &state.view,
+            ViewState::Commit { id, selected_file: Some(_), scroll: 3 }
+                if id == &oid('c')
+        ));
+        assert!(state.back());
+        assert!(matches!(
+            &state.view,
+            ViewState::Graph { selected: Some(selected), top: 7 }
+                if *selected == oid('c')
+        ));
+    }
+
+    #[test]
+    fn parent_links_push_detail_and_back_returns_to_child() {
+        let oid = |c: char| Oid::new(&c.to_string().repeat(40)).unwrap();
+        let mut state = test_state();
+        let mut child = commit_with('c', "Child");
+        child.id = oid('c');
+        child.parents = vec![oid('b'), oid('a')];
+        state.view = ViewState::Commit {
+            id: oid('c'),
+            selected_file: Some(RepoPath::new("a.rs").unwrap()),
+            scroll: 2,
+        };
+        state.apply_commit_detail(
+            CommitDetail {
+                commit: child,
+                files: vec![],
+            },
+            vec![],
+            state.generation,
+        );
+        let clipboard = ops::ClipboardWorker::spawn_with(|_| true);
+        assert!(perform_commit_action(
+            &mut state,
+            render::CommitAction::Parent(0),
+            &clipboard
+        ));
+        assert!(matches!(
+            &state.view,
+            ViewState::Commit { id, .. } if id == &oid('b')
+        ));
+        assert!(state.back());
+        assert!(matches!(
+            &state.view,
+            ViewState::Commit { id, scroll: 2, .. } if id == &oid('c')
+        ));
+    }
+
+    #[test]
+    fn copy_sha_runs_on_the_clipboard_worker_and_notifies_later() {
+        let oid = |c: char| Oid::new(&c.to_string().repeat(40)).unwrap();
+        let mut state = test_state();
+        let mut commit = commit_with('c', "Commit C");
+        commit.id = oid('c');
+        state.view = ViewState::Commit {
+            id: oid('c'),
+            selected_file: None,
+            scroll: 0,
+        };
+        state.apply_commit_detail(
+            CommitDetail {
+                commit,
+                files: vec![],
+            },
+            vec![],
+            1,
+        );
+        let clipboard = ops::ClipboardWorker::spawn_with(|_| {
+            std::thread::sleep(Duration::from_millis(250));
+            true
+        });
+        let started = Instant::now();
+        assert!(!perform_commit_action(
+            &mut state,
+            render::CommitAction::CopySha,
+            &clipboard,
+        ));
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "Copy SHA must return without waiting for the clipboard helper"
+        );
+        assert!(
+            state.op.last_result.is_none(),
+            "notice arrives after the worker finishes"
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let notice = loop {
+            if let Some(notice) = clipboard.try_recv() {
+                break notice;
+            }
+            assert!(Instant::now() < deadline, "clipboard worker result");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let short: String = oid('c').as_str().chars().take(7).collect();
+        assert_eq!(notice.message, format!("copied {short}"));
+    }
+
+    #[test]
+    fn navigate_targets_map_to_graph_and_commit_views() {
+        let graph = view_for_target(&socket::NavigateTarget::Graph { selected: None });
+        assert!(matches!(
+            graph,
+            ViewState::Graph {
+                selected: None,
+                top: 0
+            }
+        ));
+        let commit = view_for_target(&socket::NavigateTarget::Commit {
+            id: Oid::new(&"a".repeat(40)).unwrap(),
+        });
+        assert!(matches!(
+            commit,
+            ViewState::Commit {
+                selected_file: None,
+                scroll: 0,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn begin_diff_request_clears_the_previous_file_only_for_a_new_target() {
+        let mut state = test_state();
+        let pair = state.pair_for(state::ChangesSide::Unstaged);
+        state.file_diff.file = Some(FileDiff {
+            rel: "a.rs".into(),
+            old_rel: None,
+            lines: vec![DiffLine {
+                kind: DiffKind::Added,
+                old_no: None,
+                new_no: Some(1),
+                text: "old-content".into(),
+            }],
+            additions: 1,
+            deletions: 0,
+        });
+        state.file_diff.pair = Some(pair.clone());
+        state.file_diff.path = Some(RepoPath::new("a.rs").unwrap());
+        let old_key = DiffKey {
+            generation: 1,
+            pair: pair.clone(),
+            path: RepoPath::new("a.rs").unwrap(),
+            old_path: None,
+            context: Some(3),
+            owner: DiffOwner::FileDiff,
+        };
+        let new_key = DiffKey {
+            generation: 2,
+            pair: pair.clone(),
+            path: RepoPath::new("b.rs").unwrap(),
+            old_path: None,
+            context: Some(3),
+            owner: DiffOwner::FileDiff,
+        };
+        begin_diff_request(&mut state, Some(&old_key), &new_key);
+        assert!(state.file_diff.file.is_none(), "previous file cleared");
+        assert!(state.file_diff.pair.is_none());
+        assert!(state.file_diff.path.is_none());
+        assert!(state.file_diff.loading);
+
+        // Same file, new generation: keep showing the file while reloading.
+        state.file_diff.file = Some(FileDiff {
+            rel: "b.rs".into(),
+            old_rel: None,
+            lines: vec![],
+            additions: 0,
+            deletions: 0,
+        });
+        state.file_diff.pair = Some(pair.clone());
+        state.file_diff.path = Some(RepoPath::new("b.rs").unwrap());
+        let reload = DiffKey {
+            generation: 3,
+            pair: pair.clone(),
+            path: RepoPath::new("b.rs").unwrap(),
+            old_path: None,
+            context: Some(3),
+            owner: DiffOwner::FileDiff,
+        };
+        begin_diff_request(&mut state, Some(&new_key), &reload);
+        assert!(state.file_diff.file.is_some(), "same target keeps content");
+        assert!(state.file_diff.loading);
+    }
+
+    #[test]
+    fn stale_changes_results_are_dropped() {
+        let mut state = test_state();
+        let root = state.repo.root.clone();
+        let generation = state.generation;
+        let old = apply_changes_result(&mut state, 99, &root, Ok((status_with_unstaged(), None)));
+        assert!(!old, "old generation dropped");
+        assert!(state.changes.status.is_none());
+
+        let wrong_repo = apply_changes_result(
+            &mut state,
+            generation,
+            Path::new("/tmp/other"),
+            Ok((status_with_unstaged(), None)),
+        );
+        assert!(!wrong_repo, "wrong repo dropped");
+
+        let applied = apply_changes_result(
+            &mut state,
+            generation,
+            &root,
+            Ok((status_with_unstaged(), None)),
+        );
+        assert!(applied);
+        assert_eq!(state.changes.status.as_ref().unwrap().unstaged.len(), 1);
+
+        // A failed query keeps the last good data and records the error.
+        let failed = apply_changes_result(
+            &mut state,
+            generation,
+            &root,
+            Err("status timed out".into()),
+        );
+        assert!(failed);
+        assert_eq!(state.changes.error.as_deref(), Some("status timed out"));
+        assert!(state.changes.status.is_some(), "last good data kept");
+    }
+
+    #[test]
+    fn submit_resize_reports_rex_errors_in_resize_finished() {
+        use std::sync::mpsc;
+
+        struct FailingRex;
+        impl layer::RexLayer for FailingRex {
+            fn session_view(&self, _: &str) -> Result<serde_json::Value> {
+                Err(anyhow::anyhow!("unused"))
+            }
+            fn block_size(&self, _: &str, _: &str) -> Result<(usize, usize)> {
+                Err(anyhow::anyhow!("unused"))
+            }
+            fn resize_layer(&self, _: &str, _: &str, _: layer::Bounds) -> Result<()> {
+                Err(anyhow::anyhow!("rex denied the move"))
+            }
+            fn set_layer_state(
+                &self,
+                _: &str,
+                _: &str,
+                _: layer::LayerState,
+                _: bool,
+            ) -> Result<()> {
+                Err(anyhow::anyhow!("unused"))
+            }
+            fn close_layer(&self, _: &str, _: &str) -> Result<()> {
+                Err(anyhow::anyhow!("unused"))
+            }
+            fn spawn_events(
+                &self,
+                _: &str,
+                _: &str,
+                _: mpsc::Sender<layer::LayerEvent>,
+            ) -> Option<Box<dyn layer::LayerEventStream>> {
+                None
+            }
+        }
+
+        let (tx, rx) = mpsc::channel();
+        submit_resize(
+            Arc::new(FailingRex),
+            "session:s".into(),
+            "layer:git".into(),
+            layer::DEFAULT_BOUNDS,
+            tx,
+        );
+        match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+            layer::LayerEvent::ResizeFinished(result) => {
+                assert_eq!(result, Err("rex denied the move".to_string()));
+            }
+            other => panic!("expected ResizeFinished, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn queued_key_and_click_after_a_resize_drain_are_handled_once_in_order() {
+        use crate::mouse::{Click, Key, PanelInput, Scroll};
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(PanelInput::Drag(Click { row: 1, col: 5 })).unwrap();
+        tx.send(PanelInput::Key(Key::Char('q'))).unwrap();
+        tx.send(PanelInput::Click(Click { row: 3, col: 2 }))
+            .unwrap();
+        tx.send(PanelInput::Hover(Click { row: 4, col: 1 }))
+            .unwrap();
+        tx.send(PanelInput::Scroll(Scroll::Down)).unwrap();
+        tx.send(PanelInput::Release).unwrap();
+        tx.send(PanelInput::Click(Click { row: 1, col: 70 }))
+            .unwrap();
+        tx.send(PanelInput::Focus(true)).unwrap();
+        tx.send(PanelInput::Key(Key::Char('r'))).unwrap();
+
+        let mut queued = std::collections::VecDeque::new();
+        let (drained, end_reason) = drain_resize_inputs(&rx, &mut queued);
+        assert_eq!(drained, 2, "drag and hover are motion");
+        assert_eq!(end_reason, Some("release"));
+        assert_eq!(
+            queued.iter().copied().collect::<Vec<_>>(),
+            vec![
+                PanelInput::Key(Key::Char('q')),
+                PanelInput::Click(Click { row: 3, col: 2 }),
+                PanelInput::Scroll(Scroll::Down),
+                PanelInput::Click(Click { row: 1, col: 70 }),
+                PanelInput::Focus(true),
+                PanelInput::Key(Key::Char('r')),
+            ]
+        );
+
+        // A later tty input waits behind the queued ones; each is returned once.
+        tx.send(PanelInput::Key(Key::Char('n'))).unwrap();
+        let mut handled = Vec::new();
+        while let Ok(input) = next_input(&mut queued, &rx, Duration::from_millis(10)) {
+            handled.push(input);
+        }
+        assert_eq!(
+            handled,
+            vec![
+                PanelInput::Key(Key::Char('q')),
+                PanelInput::Click(Click { row: 3, col: 2 }),
+                PanelInput::Scroll(Scroll::Down),
+                PanelInput::Click(Click { row: 1, col: 70 }),
+                PanelInput::Focus(true),
+                PanelInput::Key(Key::Char('r')),
+                PanelInput::Key(Key::Char('n')),
+            ]
+        );
+    }
+
+    #[test]
+    fn stale_or_mismatched_diff_results_are_dropped() {
+        let mut state = test_state();
+        state.changes.status = Some(status_with_unstaged());
+        let root = state.repo.root.clone();
+        let generation = state.generation;
+        let pair = state.pair_for(state::ChangesSide::Unstaged);
+        let path = RepoPath::new("a.rs").unwrap();
+        let diff = FileDiff {
+            rel: "a.rs".into(),
+            old_rel: None,
+            lines: vec![DiffLine {
+                kind: DiffKind::Added,
+                old_no: None,
+                new_no: Some(1),
+                text: "x".into(),
+            }],
+            additions: 1,
+            deletions: 0,
+        };
+        assert!(
+            !apply_diff_result(
+                &mut state,
+                42,
+                &root,
+                &pair,
+                &path,
+                DiffOwner::ChangesPreview,
+                Ok(Some(diff.clone()))
+            ),
+            "stale generation dropped"
+        );
+        let wrong_pair = DiffPair {
+            old: DiffSide::Empty,
+            new: DiffSide::WorkTree,
+        };
+        assert!(
+            !apply_diff_result(
+                &mut state,
+                generation,
+                &root,
+                &wrong_pair,
+                &path,
+                DiffOwner::ChangesPreview,
+                Ok(Some(diff.clone()))
+            ),
+            "pair that does not match the selection is dropped"
+        );
+        assert!(apply_diff_result(
+            &mut state,
+            generation,
+            &root,
+            &pair,
+            &path,
+            DiffOwner::ChangesPreview,
+            Ok(Some(diff))
+        ));
+        assert!(state.changes.preview.file.is_some());
+    }
+}

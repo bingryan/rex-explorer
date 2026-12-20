@@ -1,0 +1,356 @@
+//! `rex-explorer git-workspace-open`: open or reuse the floating workspace
+//! layer for a session and navigate it to the requested target.
+
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use rex_explorer_core::git::repo::{Oid, RepoPath, discover};
+
+use super::layer::{self, WORKSPACE_LABEL};
+use super::socket;
+use super::{OpenSide, OpenView};
+
+#[derive(Debug, Serialize)]
+pub struct OpenOutput {
+    pub layer_id: String,
+    pub block_id: String,
+    pub created: bool,
+}
+
+struct Rex {
+    bin: String,
+}
+
+impl Rex {
+    fn new() -> Self {
+        Self {
+            bin: crate::panel::resolve_rex_bin(),
+        }
+    }
+
+    fn call(&self, session_id: &str, method: &str, args: Value) -> Result<Value> {
+        let out = Command::new(&self.bin)
+            .args(["--autostart=false", "-s", session_id, "api", "call", method])
+            .arg(args.to_string())
+            .output()
+            .with_context(|| format!("failed to run rex `{}`", self.bin))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            bail!(
+                "rex {method} failed: {}",
+                if stderr.is_empty() {
+                    format!("exit status {}", out.status)
+                } else {
+                    stderr
+                }
+            );
+        }
+        serde_json::from_slice(&out.stdout).with_context(|| format!("parsing {method} JSON output"))
+    }
+}
+
+struct FoundLayer {
+    layer_id: String,
+    block_id: String,
+}
+
+/// A label match alone is not enough: a user block may carry the same label.
+/// Only a block whose state file records this block id and window is ours.
+fn is_workspace_block(block_id: &str, window_id: &str) -> bool {
+    let Some(state) = socket::read_state_for_block(block_id) else {
+        return false;
+    };
+    state.get("block_id").and_then(|v| v.as_str()) == Some(block_id)
+        && state.get("window_id").and_then(|v| v.as_str()) == Some(window_id)
+}
+
+fn find_layer(view: &Value, label: &str) -> Option<FoundLayer> {
+    let windows = view.get("windows")?.as_array()?;
+    let active_id = view.get("active_window_id").and_then(|v| v.as_str());
+    let window = active_id
+        .and_then(|id| {
+            windows
+                .iter()
+                .find(|window| window.get("window_id").and_then(|v| v.as_str()) == Some(id))
+        })
+        .or_else(|| windows.first())?;
+    let window_id = window.get("window_id").and_then(|v| v.as_str());
+    for layer in window.get("layers")?.as_array()? {
+        if !super::is_floating_layer(layer) {
+            continue;
+        }
+        let Some(layer_id) = layer.get("layer_id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(blocks) = layer.get("blocks").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for block in blocks {
+            if block.get("label").and_then(|v| v.as_str()) == Some(label)
+                && let Some(block_id) = block.get("block_id").and_then(|v| v.as_str())
+                && window_id.is_some_and(|window_id| is_workspace_block(block_id, window_id))
+            {
+                return Some(FoundLayer {
+                    layer_id: layer_id.to_string(),
+                    block_id: block_id.to_string(),
+                });
+            }
+        }
+    }
+    None
+}
+
+fn target_json(
+    view: OpenView,
+    sha: Option<&str>,
+    file: Option<&str>,
+    side: OpenSide,
+) -> Result<(Value, Option<Oid>, Option<RepoPath>)> {
+    let validated_sha = sha.map(Oid::new).transpose()?;
+    let validated_file = file.map(RepoPath::new).transpose()?;
+    let target = match view {
+        OpenView::Changes => json!({
+            "kind": "changes",
+            "file": validated_file.as_ref().map(|path| path.display_lossy()),
+            "side": side.as_str(),
+        }),
+        OpenView::FileDiff => {
+            let file = validated_file
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("--view file-diff requires --file"))?;
+            json!({
+                "kind": "file_diff",
+                "file": file.display_lossy(),
+                "side": side.as_str(),
+            })
+        }
+        OpenView::Graph => {
+            let mut target = json!({ "kind": "graph" });
+            if let Some(sha) = &validated_sha {
+                target["sha"] = json!(sha.as_str());
+            }
+            target
+        }
+        OpenView::Commit => {
+            let sha = validated_sha
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("--view commit requires --sha"))?;
+            json!({ "kind": "commit", "sha": sha.as_str() })
+        }
+    };
+    Ok((target, validated_sha, validated_file))
+}
+
+fn send_navigate(block_id: &str, request: &Value) -> Result<()> {
+    let path = socket::socket_path(block_id);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut stream = loop {
+        match UnixStream::connect(&path) {
+            Ok(stream) => break stream,
+            Err(error) if Instant::now() < deadline => {
+                let _ = error;
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(error) => {
+                bail!(
+                    "cannot reach the workspace socket {}: {error}",
+                    path.display()
+                );
+            }
+        }
+    };
+    socket::verify_peer(&stream).with_context(|| {
+        format!(
+            "refusing to talk to {}: socket peer is not the current user",
+            path.display()
+        )
+    })?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    writeln!(stream, "{request}").context("sending navigate request")?;
+    stream.flush().ok();
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .context("reading workspace reply")?;
+    let reply: Value = serde_json::from_str(line.trim()).context("parsing workspace reply")?;
+    if reply.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+        Ok(())
+    } else {
+        bail!(
+            "workspace refused navigate: {}",
+            reply
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown error")
+        )
+    }
+}
+
+fn current_exe() -> String {
+    std::env::current_exe()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|_| "rex-explorer".to_string())
+}
+
+/// Open or reuse the workspace layer and return the result record.
+pub fn open(
+    session: &str,
+    repo: &Path,
+    view: OpenView,
+    sha: Option<&str>,
+    file: Option<&str>,
+    side: OpenSide,
+) -> Result<OpenOutput> {
+    if session.trim().is_empty() {
+        bail!("git-workspace-open requires --session");
+    }
+    let repo_ctx = discover(repo).context("discovering the repository")?;
+    let root = repo_ctx.root.display().to_string();
+    let (target, validated_sha, validated_file) = target_json(view, sha, file, side)?;
+    let rex = Rex::new();
+
+    let view_reply = rex.call(session, "session.view", json!({ "session_id": session }))?;
+    let found = find_layer(&view_reply, WORKSPACE_LABEL);
+    if let Some(found) = found {
+        rex.call(
+            session,
+            "session.set_layer_state",
+            json!({
+                "session_id": session,
+                "layer_id": found.layer_id,
+                "state": "normal",
+                "focus": true,
+            }),
+        )?;
+        let request = json!({
+            "v": 1,
+            "op": "navigate",
+            "repo_root": root,
+            "target": target,
+        });
+        send_navigate(&found.block_id, &request)?;
+        return Ok(OpenOutput {
+            layer_id: found.layer_id,
+            block_id: found.block_id,
+            created: false,
+        });
+    }
+
+    let windows = view_reply
+        .get("windows")
+        .and_then(|v| v.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let active_id = view_reply.get("active_window_id").and_then(|v| v.as_str());
+    let window_id = active_id
+        .and_then(|id| {
+            windows
+                .iter()
+                .find(|window| window.get("window_id").and_then(|v| v.as_str()) == Some(id))
+        })
+        .or_else(|| windows.first())
+        .and_then(|window| window.get("window_id").and_then(|v| v.as_str()))
+        .ok_or_else(|| anyhow::anyhow!("the session has no windows to open a layer in"))?;
+
+    let bounds = layer::load_bounds(&layer::bounds_path(&crate::data_dir()))
+        .unwrap_or_else(|| layer::default_bounds_for_window(&view_reply, window_id));
+    let mut command = vec![
+        current_exe(),
+        "git-workspace".to_string(),
+        "--session".to_string(),
+        session.to_string(),
+        "--repo".to_string(),
+        root.clone(),
+        "--view".to_string(),
+        match view {
+            OpenView::Changes => "changes",
+            OpenView::FileDiff => "file-diff",
+            OpenView::Graph => "graph",
+            OpenView::Commit => "commit",
+        }
+        .to_string(),
+        "--side".to_string(),
+        side.as_str().to_string(),
+    ];
+    if let Some(sha) = &validated_sha {
+        command.push("--sha".to_string());
+        command.push(sha.as_str().to_string());
+    }
+    if let Some(file) = &validated_file {
+        command.push("--file".to_string());
+        command.push(file.display_lossy());
+    }
+    let mut options = json!({
+        "shell": "none",
+        "command": command,
+        "cwd": root,
+    });
+    if let Some(trace) = std::env::var_os(layer::DRAG_TRACE_ENV).filter(|value| !value.is_empty()) {
+        let mut env = serde_json::Map::new();
+        env.insert(
+            layer::DRAG_TRACE_ENV.to_string(),
+            json!(trace.to_string_lossy()),
+        );
+        options["env"] = Value::Object(env);
+    }
+    let reply = rex.call(
+        session,
+        "session.new_layer",
+        json!({
+            "session_id": session,
+            "window_id": window_id,
+            "bounds": bounds,
+            "focus": true,
+            "layout": {
+                "block": {
+                    "flavor": "com.superlogical.terminal.shell",
+                    "label": WORKSPACE_LABEL,
+                    "options": options,
+                }
+            }
+        }),
+    )?;
+    let layer_id = reply
+        .get("layer_id")
+        .and_then(|v| v.as_str())
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("session.new_layer returned no layer_id"))?
+        .to_string();
+    let block_id = reply
+        .get("block_ids")
+        .and_then(|v| v.as_array())
+        .and_then(|ids| ids.first())
+        .and_then(|v| v.as_str())
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("session.new_layer returned no block_ids"))?
+        .to_string();
+    if let Err(error) = socket::write_owner_state(&block_id, window_id, &repo_ctx.root) {
+        eprintln!("git-workspace-open: cannot record workspace owner state: {error}");
+    }
+    Ok(OpenOutput {
+        layer_id,
+        block_id,
+        created: true,
+    })
+}
+
+/// Run `git-workspace-open` and print the JSON document.
+pub fn run(
+    session: &str,
+    repo: &Path,
+    view: OpenView,
+    sha: Option<&str>,
+    file: Option<&str>,
+    side: OpenSide,
+) -> Result<()> {
+    let output = open(session, repo, view, sha, file, side)?;
+    crate::output::print_json(&output)
+}

@@ -64,12 +64,13 @@ fn fixture_model() -> PanelModel {
         selected: Some(selected_status_model()),
         view: panel::PanelView::default(),
         files: panel::FileTree::default(),
+        git: Default::default(),
     }
 }
 
 #[test]
 fn snapshot_panel_plain() {
-    let expected = "  \u{f120}   \u{f07b}   \u{f067}   \u{f0c9}   \u{f021} \n\n\
+    let expected = "  \u{f120}   \u{f07b}   \u{e702}   \u{f067}   \u{f0c9}   \u{f021} \n\n\
 PROJECTS                                               2\n\
 \x20\x20▸ \u{e5ff} sandx                                   2 modified\n\
 \x20\x20· \u{e5ff} repo-b (unavailable)\n\
@@ -122,11 +123,12 @@ fn empty_registry_renders_placeholder_without_selected_block() {
         selected: None,
         view: panel::PanelView::default(),
         files: panel::FileTree::default(),
+        git: Default::default(),
     };
     let text = panel::render_panel(&model, false, 56);
     assert_eq!(
         text,
-        "  \u{f120}   \u{f07b}   \u{f067}   \u{f0c9}   \u{f021} \n\n\
+        "  \u{f120}   \u{f07b}   \u{e702}   \u{f067}   \u{f0c9}   \u{f021} \n\n\
 PROJECTS                                               0\n\
 \x20\x20No registered projects\n\
 ↑↓ Enter · 1-9 · n new · t/f · r · s help",
@@ -148,10 +150,11 @@ fn panel_bytes_never_enable_alt_screen() {
 
 #[test]
 fn panel_lines_clamp_to_narrow_width() {
-    let text = panel::render_panel(&fixture_model(), false, 20);
+    let width = panel::MIN_COLUMNS;
+    let text = panel::render_panel(&fixture_model(), false, width);
     for line in text.lines() {
         assert!(
-            rex_explorer_cli::render::visible_len(line) <= 20,
+            rex_explorer_cli::render::visible_len(line) <= width,
             "line exceeds panel width: {line:?}"
         );
     }
@@ -239,6 +242,7 @@ fn fit_columns_tracks_content_and_clamps() {
         selected: None,
         view: panel::PanelView::default(),
         files: panel::FileTree::default(),
+        git: Default::default(),
     };
     assert_eq!(
         panel::fit_columns(&narrow),
@@ -402,6 +406,7 @@ fn sessions_model(sessions: Option<Vec<panel::PanelSession>>) -> PanelModel {
         selected: None,
         view: panel::PanelView::default(),
         files: panel::FileTree::default(),
+        git: Default::default(),
     }
 }
 
@@ -444,7 +449,7 @@ fn sessions_render_above_projects_with_the_current_one_marked() {
     ]));
     assert_eq!(
         panel::render_panel(&model, false, 56),
-        "  \u{f120}   \u{f07b}   \u{f067}   \u{f0c9}   \u{f021} \n\n\
+        "  \u{f120}   \u{f07b}   \u{e702}   \u{f067}   \u{f0c9}   \u{f021} \n\n\
 SPACES                                                 2\n\
 \x20\x20· work\n\n\
 \x20\x20▾ projects-right-sidebar                             ←\n\
@@ -543,14 +548,14 @@ fn an_empty_session_list_is_not_the_same_as_an_unreadable_one() {
     // than claiming there are no sessions.
     assert_eq!(
         panel::render_panel(&sessions_model(None), false, 56),
-        "  \u{f120}   \u{f07b}   \u{f067}   \u{f0c9}   \u{f021} \n\n\
+        "  \u{f120}   \u{f07b}   \u{e702}   \u{f067}   \u{f0c9}   \u{f021} \n\n\
 PROJECTS                                               0\n\
 \x20\x20No registered projects\n\
 ↑↓ Enter · 1-9 · n new · t/f · r · s help"
     );
     assert_eq!(
         panel::render_panel(&sessions_model(Some(Vec::new())), false, 56),
-        "  \u{f120}   \u{f07b}   \u{f067}   \u{f0c9}   \u{f021} \n\n\
+        "  \u{f120}   \u{f07b}   \u{e702}   \u{f067}   \u{f0c9}   \u{f021} \n\n\
 SPACES                                                 0\n\
 \x20\x20No active sessions\n\
 \x20\x20+ New session\n\n\
@@ -700,6 +705,7 @@ fn clickable_model() -> PanelModel {
         selected: None,
         view: panel::PanelView::default(),
         files: panel::FileTree::default(),
+        git: Default::default(),
     }
 }
 
@@ -713,11 +719,11 @@ fn session_rows_fold_and_tab_rows_switch() {
     );
     // Row 0 is the toolbar, 1 its spacer, 2 the SPACES header, 3 the
     // session, 4 and 5 its tabs, 6 the blank after SPACES, 7 AGENTS, 8 its
-    // empty row, 9 its blank, then PROJECTS. The toolbar contributes five
+    // empty row, 9 its blank, then PROJECTS. The toolbar contributes six
     // spans before any of them; the session row has a fold span on its marker
     // and select spans on the rest.
-    assert_eq!(frame.hits.len(), 10, "{:?}", frame.hits);
-    let hits = &frame.hits[5..];
+    assert_eq!(frame.hits.len(), 11, "{:?}", frame.hits);
+    let hits = &frame.hits[6..];
     assert_eq!(
         hits[0].target,
         panel::PanelTarget::Fold {
@@ -757,7 +763,7 @@ fn a_folded_session_hides_its_tabs_and_their_targets() {
     let frame = panel::render_panel_frame(&clickable_model(), false, 56, &collapsed);
     assert_eq!(
         frame.text,
-        "  \u{f120}   \u{f07b}   \u{f067}   \u{f0c9}   \u{f021} \n\n\
+        "  \u{f120}   \u{f07b}   \u{e702}   \u{f067}   \u{f0c9}   \u{f021} \n\n\
 SPACES                                                 1\n\
 \x20\x20▸ alpha                                              ←\n\n\
 AGENTS                                                 0\n\
@@ -767,7 +773,7 @@ PROJECTS                                               0\n\
 ↑↓ Enter · 1-9 · n new · t/f · r · s help",
         "the marker flips and the tab rows are gone"
     );
-    let hits = &frame.hits[5..];
+    let hits = &frame.hits[6..];
     assert_eq!(
         hits.len(),
         3,
@@ -937,9 +943,10 @@ fn every_toolbar_icon_is_its_own_click_target() {
     let actions = [
         (panel::ToolbarAction::ViewTerminal, (1, 4)),
         (panel::ToolbarAction::ViewFiles, (5, 8)),
-        (panel::ToolbarAction::NewSession, (9, 12)),
-        (panel::ToolbarAction::TogglePanel, (13, 16)),
-        (panel::ToolbarAction::Refresh, (17, 20)),
+        (panel::ToolbarAction::ViewGit, (9, 12)),
+        (panel::ToolbarAction::NewSession, (13, 16)),
+        (panel::ToolbarAction::TogglePanel, (17, 20)),
+        (panel::ToolbarAction::Refresh, (21, 24)),
     ];
     for (action, expected) in actions {
         let span = toolbar_span(&frame, action);
@@ -973,6 +980,7 @@ fn the_toolbar_row_stays_one_per_action_as_colour_turns_on() {
     for action in [
         panel::ToolbarAction::ViewTerminal,
         panel::ToolbarAction::ViewFiles,
+        panel::ToolbarAction::ViewGit,
         panel::ToolbarAction::NewSession,
         panel::ToolbarAction::TogglePanel,
         panel::ToolbarAction::Refresh,
@@ -1080,6 +1088,7 @@ fn files_model(
         selected: None,
         view: panel::PanelView::Files,
         files: tree,
+        git: Default::default(),
     }
 }
 
@@ -1262,6 +1271,7 @@ fn panel_frames_strip_terminal_controls_from_external_text() {
         selected: None,
         view: panel::PanelView::default(),
         files: panel::FileTree::default(),
+        git: Default::default(),
     };
     let frame = panel::render_panel_frame(&model, false, 100, &Default::default());
     for line in frame.text.lines() {
@@ -1293,6 +1303,7 @@ fn file_path_header_is_home_relative() {
             root: Some(root),
             ..Default::default()
         },
+        git: Default::default(),
     };
     let frame = panel::render_panel_frame(&model, false, 56, &Default::default());
     assert_eq!(
@@ -1374,6 +1385,7 @@ fn no_project_root_says_so_instead_of_an_empty_tree() {
         selected: None,
         view: panel::PanelView::Files,
         files: panel::FileTree::default(),
+        git: Default::default(),
     };
     let frame = panel::render_panel_frame(&model, false, 56, &Default::default());
     assert!(
@@ -1522,6 +1534,7 @@ fn symlinked_directories_are_dirs_and_markers_are_display_only() {
         selected: None,
         view: panel::PanelView::Files,
         files: tree,
+        git: Default::default(),
     };
     let frame = panel::render_panel_frame(&model, false, 56, &Default::default());
     assert!(frame.text.contains("\u{e5fe} link_dir@"), "{}", frame.text);
@@ -1595,6 +1608,7 @@ fn a_failed_refresh_keeps_the_last_good_tree_and_expanded_set() {
         selected: None,
         view: panel::PanelView::Files,
         files: failed,
+        git: Default::default(),
     };
     let frame = panel::render_panel_frame(&model, false, 56, &Default::default());
     assert!(frame.text.contains("lib.rs"), "{}", frame.text);
@@ -1691,6 +1705,7 @@ fn nested_long_rows_with_icons_and_markers_stay_within_the_pane() {
         selected: None,
         view: panel::PanelView::Files,
         files: tree,
+        git: Default::default(),
     };
     let frame = panel::render_panel_frame(&model, false, 36, &Default::default());
     for line in frame.text.lines() {
@@ -1895,6 +1910,7 @@ fn a_detached_terminal_is_found_but_not_the_panel_or_viewer() {
     let json = r#"{"blocks":[
       {"block_id":"b-panel","label":"rex-explorer panel","creator_name":"com.superlogical.terminal","placement":"detached"},
       {"block_id":"b-viewer","label":"rex-explorer viewer","creator_name":"com.superlogical.terminal","placement":"detached"},
+      {"block_id":"b-git","label":"rex-explorer git","creator_name":"com.superlogical.terminal","placement":"detached"},
       {"block_id":"b-term","label":"shell","creator_name":"com.superlogical.terminal","placement":"detached"},
       {"block_id":"b-placed","label":"shell","creator_name":"com.superlogical.terminal","placement":"placed"}
     ]}"#;
@@ -2011,6 +2027,7 @@ fn kitty_logos_draw_real_placeholders_without_shifting_columns() {
         0,
         true,
         &rex_explorer_cli::history::HistoryFeed::default(),
+        rex_explorer_cli::git_palette::Palette::from_enabled(true),
     );
     assert!(frame.text.contains("\u{10EEEE}"), "{:?}", frame.text);
     assert!(
@@ -2056,7 +2073,7 @@ fn kitty_logos_draw_real_placeholders_without_shifting_columns() {
 }
 
 #[test]
-fn kitty_toolbar_draws_five_icons_without_moving_spans() {
+fn kitty_toolbar_draws_six_icons_without_moving_spans() {
     use rex_explorer_cli::kitty;
     use std::collections::{HashMap, HashSet};
     let model = fixture_model();
@@ -2071,12 +2088,13 @@ fn kitty_toolbar_draws_five_icons_without_moving_spans() {
         0,
         true,
         &rex_explorer_cli::history::HistoryFeed::default(),
+        rex_explorer_cli::git_palette::Palette::from_enabled(true),
     );
     let first = kitty_frame.text.lines().next().unwrap();
     assert_eq!(
         first.matches(kitty::PLACEHOLDER).count(),
-        10,
-        "five 2-cell placeholders: {first:?}"
+        12,
+        "six 2-cell placeholders: {first:?}"
     );
     assert!(
         !first.contains('\u{f120}'),
@@ -2097,6 +2115,7 @@ fn kitty_toolbar_draws_five_icons_without_moving_spans() {
     for action in [
         panel::ToolbarAction::ViewTerminal,
         panel::ToolbarAction::ViewFiles,
+        panel::ToolbarAction::ViewGit,
         panel::ToolbarAction::NewSession,
         panel::ToolbarAction::TogglePanel,
         panel::ToolbarAction::Refresh,
@@ -2481,7 +2500,7 @@ fn workspace_scroll_overflow_hint_reports_above_and_below_without_moving_hits() 
     let narrow = panel::render_panel_frame_with(
         &model,
         false,
-        20,
+        panel::MIN_COLUMNS,
         Some(height),
         &Default::default(),
         &Default::default(),
@@ -2492,7 +2511,7 @@ fn workspace_scroll_overflow_hint_reports_above_and_below_without_moving_hits() 
         !narrow_toolbar.contains('↓'),
         "hint omitted when toolbar has no room"
     );
-    assert!(rex_explorer_cli::render::visible_len(narrow_toolbar) <= 20);
+    assert!(rex_explorer_cli::render::visible_len(narrow_toolbar) <= panel::MIN_COLUMNS);
 }
 
 #[test]
@@ -2542,6 +2561,7 @@ fn workspace_empty_states_keep_project_selectable_and_new_session_clickable() {
         selected: None,
         view: panel::PanelView::default(),
         files: panel::FileTree::default(),
+        git: Default::default(),
     };
     let frame = panel::render_panel_frame(&model, false, 56, &Default::default());
     let lines: Vec<&str> = frame.text.lines().collect();
@@ -2836,6 +2856,7 @@ fn history_section_lists_recent_transcripts_below_sessions() {
             rows: history.clone(),
             today: Default::default(),
         },
+        rex_explorer_cli::git_palette::Palette::from_enabled(false),
     );
     let spaces_at = frame.text.find("SPACES").unwrap();
     let agents_at = frame.text.find("AGENTS").unwrap();
@@ -2881,6 +2902,7 @@ fn history_section_lists_recent_transcripts_below_sessions() {
             rows: history,
             today: Default::default(),
         },
+        rex_explorer_cli::git_palette::Palette::from_enabled(true),
     );
     let claude_row = kitty
         .text
@@ -3293,6 +3315,7 @@ fn history_rows_show_usage_and_today_summary_line() {
             0,
             false,
             feed,
+            rex_explorer_cli::git_palette::Palette::from_enabled(color),
         )
     };
     let frame = render(&feed, 80, false);

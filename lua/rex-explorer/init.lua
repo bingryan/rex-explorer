@@ -915,6 +915,110 @@ function M.open_file(ctx, args, opts)
   }
 end
 
+--- `explorer_git_open`: open or reuse the floating Git workspace layer for
+--- the focused terminal's repository. `args.view` optionally chooses
+--- changes/graph/commit. Returns { ok, layer_id, block_id, created, repo,
+--- session_id, view } or { ok = false, error }. Never raises.
+function M.open_git(ctx, args, opts)
+  ctx, args, opts = ctx or {}, args or {}, opts or {}
+  if type(ctx.session_id) ~= "string" or ctx.session_id == "" then
+    return cli.fail("explorer_git_open needs a Rex session; run it from a Rex window")
+  end
+  local repo, why = pane_cwd(ctx)
+  if repo == nil then
+    return cli.fail("can't find the focused terminal's directory: " .. tostring(why))
+  end
+  local view = "changes"
+  if args.view ~= nil and args.view ~= "" then view = tostring(args.view) end
+  local argv = {
+    "git-workspace-open",
+    "--session", tostring(ctx.session_id),
+    "--repo", repo,
+    "--view", view,
+    "--format", "json",
+  }
+  local opened, err = cli.run(argv, run_opts(opts))
+  if opened == nil then return cli.fail(err) end
+  if type(opened) ~= "table" or type(opened.layer_id) ~= "string"
+    or type(opened.block_id) ~= "string" then
+    return cli.fail({
+      kind = "decode",
+      detail = "the rex-explorer CLI did not return a git workspace layer",
+    })
+  end
+  cli.confirm("Git workspace " .. (opened.created and "opened" or "shown"))
+  return {
+    ok = true,
+    layer_id = opened.layer_id,
+    block_id = opened.block_id,
+    created = opened.created == true,
+    repo = repo,
+    session_id = ctx.session_id,
+    view = view,
+  }
+end
+
+--- `explorer_git_confirm`: UI-only confirmation dialog for the Git
+--- workspace (design §11.1). Argument/availability errors return
+--- `{ confirmed = false, why = ... }`. Errors raised by `rex.ui.pick`
+--- itself escape as Lua errors (not wrapped in pcall: that breaks Rex's
+--- yield across the picker); rex.action has no error hook, so the Rust
+--- caller's `rex do` call fails and treats the dialog as "no".
+function M.git_confirm(ctx, args)
+  local ok, spec = pcall(function()
+    args = args or {}
+    local confirm = {
+      id = "confirm",
+      title = tostring(args.confirm or "Confirm"),
+      icon = "terminal",
+    }
+    local cancel = { id = "cancel", title = "Cancel", icon = "folder" }
+    -- Destructive dialogs put Cancel first so Enter never confirms a
+    -- discard by accident.
+    local items = args.danger == true and { cancel, confirm } or { confirm, cancel }
+    return {
+      title = tostring(args.title or "Git: Confirm"),
+      placeholder = tostring(args.detail or ""),
+      items = items,
+    }
+  end)
+  if not ok then
+    return { confirmed = false, why = tostring(spec) }
+  end
+  if type(rex) ~= "table" or type(rex.ui) ~= "table"
+    or type(rex.ui.pick) ~= "function" then
+    return { confirmed = false, why = "rex.ui.pick is not available" }
+  end
+  local answer, why = rex.ui.pick(spec)
+  return { confirmed = answer == "confirm", why = why }
+end
+
+--- `explorer_git_input`: UI-only text input dialog for the Git workspace
+--- (design §11.1). Argument/availability errors return
+--- `{ text = nil, why = ... }`. Errors raised by `rex.ui.input` itself
+--- escape as Lua errors (no pcall: it breaks yields); rex.action has no
+--- error hook, so the Rust caller's `rex do` call fails and treats the
+--- dialog as "no".
+function M.git_input(ctx, args)
+  local ok, spec = pcall(function()
+    args = args or {}
+    return {
+      title = tostring(args.title or "Git: Input"),
+      placeholder = tostring(args.placeholder or ""),
+      value = tostring(args.value or ""),
+    }
+  end)
+  if not ok then
+    return { text = nil, why = tostring(spec) }
+  end
+  if type(rex) ~= "table" or type(rex.ui) ~= "table"
+    or type(rex.ui.input) ~= "function" then
+    return { text = nil, why = "rex.ui.input is not available" }
+  end
+  local text, why = rex.ui.input(spec)
+  return { text = text, why = why }
+end
+
 --- `explorer_layout` (spec §4.1/§4.4): pick a project, find or make its
 --- session, and open the configured layout (shell left, status right) in a
 --- new window of it -- existing windows are left exactly as they are.
@@ -1628,6 +1732,46 @@ function M.setup(opts)
     category = opts.category,
     run = function(ctx, args)
       return M.new_session(ctx, args, opts)
+    end,
+  })
+  rex.action({
+    name = "explorer_git_open",
+    title = "Git: Open Workspace",
+    description = "Open or reuse the floating Git workspace for the focused terminal's repository",
+    keywords = "git workspace diff graph rex-explorer",
+    category = opts.category,
+    args = { view = "string?" },
+    run = function(ctx, args)
+      local ok, result = pcall(M.open_git, ctx, args, opts)
+      if not ok then return cli.fail(tostring(result)) end
+      return result
+    end,
+  })
+  -- UI-only dialogs for the Git workspace pane (design §11.1). rex.action
+  -- has no hidden flag (checked `rex actions --json`), so the titles are
+  -- explicit ("Git: Confirm", "Git: Input") if run from the palette. It also
+  -- has no error hook; UI errors escape the action and the Rust `rex do`
+  -- caller treats the failed call as "no".
+  rex.action({
+    name = "explorer_git_confirm",
+    title = "Git: Confirm",
+    description = "Git workspace dialog: confirm or cancel an operation",
+    keywords = "git confirm dialog rex-explorer",
+    category = opts.category,
+    args = { title = "string", detail = "string?", confirm = "string", danger = "boolean?" },
+    run = function(ctx, args)
+      return M.git_confirm(ctx, args)
+    end,
+  })
+  rex.action({
+    name = "explorer_git_input",
+    title = "Git: Input",
+    description = "Git workspace dialog: type a commit message",
+    keywords = "git input dialog message rex-explorer",
+    category = opts.category,
+    args = { title = "string", placeholder = "string?", value = "string?" },
+    run = function(ctx, args)
+      return M.git_input(ctx, args)
     end,
   })
   -- Default toggle shortcut: Cmd+Shift+E on macOS, Ctrl+Shift+E on

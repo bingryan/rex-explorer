@@ -869,6 +869,8 @@ local function load_actions(overrides)
        id = "prj-a", name = "sandx", root_path = "/Users/x/Projects/sandx", favorite = true },
      files = overrides.files or FILES,
      open_file = overrides.open_file or OPEN_FILE,
+     git_open = overrides.git_open or {
+       layer_id = "layer:git", block_id = "block:git", created = true },
    }
   local outputs = {
     list = "LIST",
@@ -881,6 +883,7 @@ local function load_actions(overrides)
      favorite = "FAVORITE",
      files = "FILES",
      open_file = "OPEN_FILE",
+     git_open = "GIT_OPEN",
    }
   calls.json_results = {}
   for key, text in pairs(outputs) do calls.json_results[text] = text_for[key] end
@@ -892,6 +895,7 @@ local function load_actions(overrides)
     if joined:find("'repo' 'add'", 1, true) then return outputs.repo_add end
      -- setup's own pass over the plugins' palette actions (V3 §8.1).
      if joined:find("'plugin' 'actions'", 1, true) then return "[]" end
+     if joined:find("'git-workspace-open'", 1, true) then return outputs.git_open end
      if joined:find("'open-file'", 1, true) then return outputs.open_file end
      if joined:find("'files'", 1, true) then return outputs.files end
      if joined:find("'remove'", 1, true) then return outputs.remove end
@@ -1008,17 +1012,17 @@ test("setup without rex.bind registers actions but skips the shortcut", function
   local M = reload()
   M.setup({})
   eq(#calls.bindings, 0, "no binding without rex.bind")
-  eq(#calls.actions, 17, "actions still registered")
+  eq(#calls.actions, 20, "actions still registered")
   eq(M.degraded, false, "not degraded by the missing binding")
 end)
 
 test("setup registers the V3 action catalog", function()
   local M, calls = load_actions()
-  eq(#calls.actions, 17, "seventeen actions registered")
+  eq(#calls.actions, 20, "twenty actions registered")
   local names = {}
   for i, a in ipairs(calls.actions) do names[i] = a.name end
   eq(table.concat(names, ","),
-    "explorer_open,explorer_open_repo,explorer_new,explorer_add_repo,explorer_remove,explorer_rename,explorer_favorite,explorer_panel,explorer_panel_select,explorer_panel_menu,explorer_status,explorer_file_open,explorer_layout,explorer_discover,explorer_refresh,explorer_session_switch,explorer_session_new",
+    "explorer_open,explorer_open_repo,explorer_new,explorer_add_repo,explorer_remove,explorer_rename,explorer_favorite,explorer_panel,explorer_panel_select,explorer_panel_menu,explorer_status,explorer_file_open,explorer_layout,explorer_discover,explorer_refresh,explorer_session_switch,explorer_session_new,explorer_git_open,explorer_git_confirm,explorer_git_input",
     "the V3 action names")
   eq(calls.actions[1].title, "Projects: Open…", "open title")
   eq(calls.actions[2].title, "Projects: Open Repository…", "open repo title")
@@ -1039,6 +1043,17 @@ test("setup registers the V3 action catalog", function()
   eq(calls.actions[16].args.session_id, "string?",
     "the switch declares an optional session id, so a key can name one")
   eq(calls.actions[17].title, "Projects: New Session…", "session new title")
+  eq(calls.actions[18].title, "Git: Open Workspace", "git open title")
+  eq(calls.actions[18].args.view, "string?", "git open declares its optional view")
+  eq(calls.actions[19].title, "Git: Confirm", "git confirm title")
+  eq(calls.actions[19].args.title, "string", "confirm title arg")
+  eq(calls.actions[19].args.detail, "string?", "confirm detail arg")
+  eq(calls.actions[19].args.confirm, "string", "confirm label arg")
+  eq(calls.actions[19].args.danger, "boolean?", "confirm danger arg")
+  eq(calls.actions[20].title, "Git: Input", "git input title")
+  eq(calls.actions[20].args.title, "string", "input title arg")
+  eq(calls.actions[20].args.placeholder, "string?", "input placeholder arg")
+  eq(calls.actions[20].args.value, "string?", "input value arg")
   eq(calls.actions[1].args.project_id, "string?", "open declares its optional project id")
   eq(calls.actions[2].args.project_id, "string?", "open repo declares its optional project id")
   eq(calls.actions[2].args.repo, "string?", "open repo declares its optional repository")
@@ -2874,7 +2889,7 @@ test("setup: plugin actions are registered in the palette", function()
       end
     end,
   })
-  eq(#calls.actions, 19, "seventeen built-ins plus two plugin actions")
+  eq(#calls.actions, 22, "twenty built-ins plus two plugin actions")
 
   local by_name = {}
   for _, a in ipairs(calls.actions) do by_name[a.name] = a end
@@ -2899,13 +2914,13 @@ test("setup: a failing action listing never blocks the built-in catalog", functi
       end
     end,
   })
-  eq(#calls.actions, 17, "the built-in catalog still registers")
+  eq(#calls.actions, 20, "the built-in catalog still registers")
   check(M.plugin_actions_error ~= nil, "the reason is kept for inspection")
 end)
 
 test("setup: no plugin actions is the normal case", function()
   local M, calls = load_actions()  -- the default router answers []
-  eq(#calls.actions, 17, "only the built-in catalog")
+  eq(#calls.actions, 20, "only the built-in catalog")
   eq(M.plugin_actions_error, nil, "an empty list is not an error")
 end)
 
@@ -3377,6 +3392,178 @@ test("explorer_file_open: an empty listing reports why and opens no picker", fun
   check(tostring(res.error):find("no files found in sandx", 1, true) ~= nil, "the reason")
   eq(#calls.ui_picks, 0, "no file picker")
   eq(#calls.ui_inputs, 1, "shown on the confirm line")
+end)
+
+
+
+-- ---------------------------------------------------------------------------
+-- explorer_git_open: open or reuse the floating Git workspace.
+-- ---------------------------------------------------------------------------
+
+test("explorer_git_open: uses the focused pane cwd and returns the layer", function()
+  local M, calls, o = load_actions()
+  calls.process = { foreground = { cwd = "/Users/x/Projects/sandx" } }
+  local res = M.open_git(o.ctx, { view = "graph" }, o.opts)
+  eq(res.ok, true, "ok")
+  eq(res.layer_id, "layer:git", "layer id")
+  eq(res.block_id, "block:git", "block id")
+  eq(res.created, true, "created")
+  eq(res.repo, "/Users/x/Projects/sandx", "repo from pane cwd")
+  eq(res.session_id, "session:here", "session id")
+  eq(res.view, "graph", "view passed through")
+  local joined = exec_joined(calls)
+  check(joined:find(
+    "'git-workspace-open' '--session' 'session:here' '--repo' '/Users/x/Projects/sandx' '--view' 'graph' '--format' 'json'",
+    1, true) ~= nil, "CLI argv: " .. joined)
+  eq(#calls.block_calls, 1, "pane read once")
+  eq(calls.block_calls[1].method, "process", "pane process facts")
+end)
+
+test("explorer_git_open: CLI failure is surfaced through the confirm line", function()
+  local M, calls, o = load_actions({
+    exec_for = function(argv)
+      if table.concat(argv, " "):find("'git-workspace-open'", 1, true) then
+        return { ok = false, stdout = "", stderr = "Error: not a git repository", code = 1 }
+      end
+    end,
+  })
+  calls.process = { foreground = { cwd = "/Users/x/Projects/plain" } }
+  local res = M.open_git(o.ctx, {}, o.opts)
+  eq(type(res), "table", "a result table, not a raise")
+  eq(res.ok, false, "ok false")
+  check(tostring(res.error):find("not a git repository", 1, true) ~= nil, "reason")
+  eq(#calls.ui_inputs, 1, "error shown")
+end)
+
+test("explorer_git_open: missing session and missing pane cwd fail cleanly", function()
+  local M, calls, o = load_actions()
+  local no_session = M.open_git({}, {}, o.opts)
+  eq(no_session.ok, false, "no session")
+  check(tostring(no_session.error):find("session", 1, true) ~= nil, "session error")
+  local no_cwd = M.open_git(o.ctx, {}, o.opts)
+  eq(no_cwd.ok, false, "no pane cwd")
+  check(tostring(no_cwd.error):find("directory", 1, true) ~= nil, "cwd error")
+end)
+
+test("explorer_git_open: registered action is pcall-guarded", function()
+  local _, calls, o = load_actions()
+  local action
+  for _, candidate in ipairs(calls.actions) do
+    if candidate.name == "explorer_git_open" then action = candidate end
+  end
+  check(action ~= nil, "action registered")
+  eq(action.args.view, "string?", "view arg")
+  calls.process = { foreground = { cwd = "/tmp" } }
+  calls.exec_throws = true
+  local res = action.run(o.ctx, { view = "changes" })
+  eq(type(res), "table", "a result table, not a raise")
+  eq(res.ok, false, "failed")
+  check(#calls.ui_inputs >= 1, "confirm line used")
+end)
+
+-- ---------------------------------------------------------------------------
+-- explorer_git_confirm / explorer_git_input: UI-only dialogs (design §11).
+-- ---------------------------------------------------------------------------
+
+local function find_action(calls, name)
+  for _, action in ipairs(calls.actions) do
+    if action.name == name then return action end
+  end
+end
+
+test("explorer_git_confirm: yes, cancel, why and error paths all return tables", function()
+  local _, calls, o = load_actions()
+  local action = find_action(calls, "explorer_git_confirm")
+  check(action ~= nil, "confirm action registered")
+  calls.pick_results = { { value = "confirm" } }
+  local res = action.run(o.ctx, { title = "Discard 1 file?", detail = "d", confirm = "Discard" })
+  eq(type(res), "table", "yes is a table")
+  eq(res.confirmed, true, "yes proceeds")
+  eq(calls.ui_picks[1].title, "Discard 1 file?", "title passed")
+  eq(calls.ui_picks[1].placeholder, "d", "detail passed")
+  eq(calls.ui_picks[1].items[1].title, "Discard", "confirm label passed")
+  eq(calls.ui_picks[1].items[2].title, "Cancel", "cancel second when safe")
+
+  -- Destructive dialogs list Cancel first so Enter never confirms.
+  calls.pick_results = { { value = "cancel" } }
+  local danger = action.run(o.ctx, {
+    title = "Discard changes in 1 file?", detail = "d", confirm = "Discard 1 file", danger = true,
+  })
+  eq(danger.confirmed, false, "cancel first is no")
+  eq(calls.ui_picks[2].items[1].title, "Cancel", "danger: cancel first")
+  eq(calls.ui_picks[2].items[2].title, "Discard 1 file", "danger: confirm second")
+
+  calls.pick_results = { { cancelled = true } }
+  local cancelled = action.run(o.ctx, { title = "t", confirm = "c" })
+  eq(cancelled.confirmed, false, "cancel is no")
+  eq(cancelled.why, "cancelled", "why preserved")
+
+  calls.pick_results = { { value = "cancel" } }
+  eq(action.run(o.ctx, { title = "t", confirm = "c" }).confirmed, false, "cancel item is no")
+
+  local original = rex.ui.pick
+  rex.ui.pick = nil
+  local broken = action.run(o.ctx, { title = "t", confirm = "c" })
+  rex.ui.pick = original
+  eq(type(broken), "table", "missing pick still returns a table")
+  eq(broken.confirmed, false, "missing pick is no")
+  check(tostring(broken.why) ~= nil, "error carried in why")
+
+  -- UI errors are not swallowed (pcall breaks the picker's yield): they
+  -- escape the action boundary; the Rust CLI treats the failed call as no.
+  local original_pick = rex.ui.pick
+  rex.ui.pick = function() error("pick exploded", 0) end
+  local escaped_ok, escaped_err = pcall(action.run, o.ctx, { title = "t", confirm = "c" })
+  rex.ui.pick = original_pick
+  eq(escaped_ok, false, "UI error escapes the action")
+  check(tostring(escaped_err):find("pick exploded", 1, true) ~= nil, "error text preserved")
+
+  local exec_before = #calls.exec_calls
+  calls.pick_results = { { value = "confirm" } }
+  action.run(o.ctx, { title = "t", confirm = "c" })
+  eq(#calls.exec_calls, exec_before, "confirm never spawns git")
+end)
+
+test("explorer_git_input: text, empty, cancel and error paths all return tables", function()
+  local _, calls, o = load_actions()
+  local action = find_action(calls, "explorer_git_input")
+  check(action ~= nil, "input action registered")
+  calls.input_results = { { value = "feat: subject" } }
+  local res = action.run(o.ctx, { title = "Commit message", placeholder = "p", value = "v" })
+  eq(type(res), "table", "text is a table")
+  eq(res.text, "feat: subject", "text returned")
+  eq(calls.ui_inputs[1].title, "Commit message", "title passed")
+  eq(calls.ui_inputs[1].placeholder, "p", "placeholder passed")
+  eq(calls.ui_inputs[1].value, "v", "value passed")
+
+  calls.input_results = { { value = "" } }
+  local empty = action.run(o.ctx, { title = "t" })
+  eq(empty.text, "", "empty text preserved")
+
+  calls.input_results = { { cancelled = true } }
+  local cancelled = action.run(o.ctx, { title = "t" })
+  eq(cancelled.text, nil, "cancel has no text")
+  eq(cancelled.why, "cancelled", "why preserved")
+
+  local original = rex.ui.input
+  rex.ui.input = nil
+  local broken = action.run(o.ctx, { title = "t" })
+  rex.ui.input = original
+  eq(type(broken), "table", "missing input still returns a table")
+  eq(broken.text, nil, "missing input has no text")
+  check(tostring(broken.why) ~= nil, "error carried in why")
+
+  local original_input = rex.ui.input
+  rex.ui.input = function() error("input exploded", 0) end
+  local escaped_ok, escaped_err = pcall(action.run, o.ctx, { title = "t" })
+  rex.ui.input = original_input
+  eq(escaped_ok, false, "UI error escapes the action")
+  check(tostring(escaped_err):find("input exploded", 1, true) ~= nil, "error text preserved")
+
+  local exec_before = #calls.exec_calls
+  calls.input_results = { { value = "msg" } }
+  action.run(o.ctx, { title = "t" })
+  eq(#calls.exec_calls, exec_before, "input never spawns git")
 end)
 
 _G.rex = nil

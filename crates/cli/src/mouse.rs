@@ -18,17 +18,26 @@
 //! a shell writes, and the pane's tty is the only place they go.
 
 use std::io::{Read, Write};
-use std::sync::Arc;
+use std::os::unix::io::AsRawFd;
+use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
-/// `DECSET` with `1006, 1003, 1000` (SGR coordinates, all motion, button
-/// events) plus `?25l` hiding the terminal cursor: a live panel is painted
-/// output, not a prompt, and the visible cursor box under the frame looked
-/// like an input.
-const MOUSE_ON: &[u8] = b"\x1b[?1006h\x1b[?1003h\x1b[?1000h\x1b[?25l";
+/// `DECSET` with `1006` (SGR coordinates), `1004` (focus events), and
+/// `1000`/`1002`/`1003` (mouse tracking), plus `?25l` hiding the terminal
+/// cursor: a live panel is painted output, not a prompt, and the visible
+/// cursor box under the frame looked like an input.
+///
+/// 1000/1002/1003 are one mutually exclusive setting in the terminal: the
+/// last one set wins. 1003 must therefore come last so no-button motion
+/// (hover, SGR `b=35`) and button-motion (drag, SGR `b=32`) both reach the
+/// pane; ending with 1000 would leave plain press/release tracking only.
+const MOUSE_ON: &[u8] = b"\x1b[?1006h\x1b[?1004h\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?25l";
 /// The same modes off, the hand pointer reset, and the cursor visible again
 /// on exit.
-const MOUSE_OFF: &[u8] = b"\x1b[?25h\x1b]22;default\x1b\\\x1b[?1003l\x1b[?1000l\x1b[?1006l";
+const MOUSE_OFF: &[u8] =
+    b"\x1b[?25h\x1b]22;default\x1b\\\x1b[?1004l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?1006l";
 
 /// A mouse press at a 0-based terminal cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +89,14 @@ pub enum PanelInput {
     RightClick(Click),
     /// Pointer motion at a 0-based cell. Used only for the hand pointer.
     Hover(Click),
+    /// Left-button motion (drag) at a 0-based cell. The workspace pane uses
+    /// this to drag its floating layer; the panel treats it as hover.
+    Drag(Click),
+    /// Left-button release. The workspace pane uses it to cancel a drag so a
+    /// later body drag cannot move the layer.
+    Release,
+    /// Terminal focus gained (`ESC[I`) or lost (`ESC[O`).
+    Focus(bool),
     Scroll(Scroll),
     Key(Key),
     /// A Rex event said the panel's data changed; redraw without waiting
@@ -99,8 +116,10 @@ pub enum PanelInput {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SgrEvent {
     LeftPress { x: usize, y: usize },
+    LeftRelease,
     RightPress { x: usize, y: usize },
     Move { x: usize, y: usize },
+    Drag { x: usize, y: usize },
     Wheel(Scroll),
 }
 
@@ -113,7 +132,7 @@ enum SgrEvent {
 /// scroll; middle, horizontal wheel, extra buttons, and every release are
 /// discarded.
 fn parse_sgr(payload: &[u8], final_byte: u8) -> Option<SgrEvent> {
-    if final_byte != b'M' {
+    if final_byte != b'M' && final_byte != b'm' {
         return None;
     }
     let text = std::str::from_utf8(payload).ok()?;
@@ -131,13 +150,21 @@ fn parse_sgr(payload: &[u8], final_byte: u8) -> Option<SgrEvent> {
     // Modifier bits are 4 (shift), 8 (meta), 16 (ctrl); strip them and
     // look at the remaining button code. 64 is wheel up, 65 wheel down.
     let base = button & !0b11100;
+    if final_byte == b'm' {
+        // Only a left-button release matters (it ends a title drag).
+        return (base & 0b11 == 0 && base & 32 == 0).then_some(SgrEvent::LeftRelease);
+    }
     match base {
         64 => return Some(SgrEvent::Wheel(Scroll::Up)),
         65 => return Some(SgrEvent::Wheel(Scroll::Down)),
         _ => {}
     }
     if base & 32 != 0 {
-        // Motion report (1003): 35 is no-button motion; 32..34 are drags.
+        // Motion report: 32 is left-button drag (1002/1003), 35 is
+        // no-button motion; right/middle drags stay hover-like.
+        if base & 0b11 == 0 {
+            return Some(SgrEvent::Drag { x, y });
+        }
         return Some(SgrEvent::Move { x, y });
     }
     match base {
@@ -169,10 +196,13 @@ pub struct SgrReader {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RawEvent {
     LeftPress { x: usize, y: usize },
+    Release,
     RightPress { x: usize, y: usize },
     Move { x: usize, y: usize },
+    Drag { x: usize, y: usize },
     Wheel(Scroll),
     Key(Key),
+    Focus(bool),
 }
 
 impl SgrReader {
@@ -210,8 +240,10 @@ impl SgrReader {
                             if let Some(event) = parse_sgr(&bytes[start..end], final_byte) {
                                 out.push(match event {
                                     SgrEvent::LeftPress { x, y } => RawEvent::LeftPress { x, y },
+                                    SgrEvent::LeftRelease => RawEvent::Release,
                                     SgrEvent::RightPress { x, y } => RawEvent::RightPress { x, y },
                                     SgrEvent::Move { x, y } => RawEvent::Move { x, y },
+                                    SgrEvent::Drag { x, y } => RawEvent::Drag { x, y },
                                     SgrEvent::Wheel(scroll) => RawEvent::Wheel(scroll),
                                 });
                             }
@@ -250,15 +282,21 @@ impl SgrReader {
                             i += 1;
                             continue;
                         }
-                        let key = match &bytes[i..=j] {
-                            b"\x1b[A" => Some(Key::Up),
-                            b"\x1b[B" => Some(Key::Down),
-                            b"\x1b[5~" => Some(Key::PageUp),
-                            b"\x1b[6~" => Some(Key::PageDown),
-                            _ => None,
-                        };
-                        if let Some(key) = key {
-                            out.push(RawEvent::Key(key));
+                        match &bytes[i..=j] {
+                            b"\x1b[I" => out.push(RawEvent::Focus(true)),
+                            b"\x1b[O" => out.push(RawEvent::Focus(false)),
+                            _ => {
+                                let key = match &bytes[i..=j] {
+                                    b"\x1b[A" => Some(Key::Up),
+                                    b"\x1b[B" => Some(Key::Down),
+                                    b"\x1b[5~" => Some(Key::PageUp),
+                                    b"\x1b[6~" => Some(Key::PageDown),
+                                    _ => None,
+                                };
+                                if let Some(key) = key {
+                                    out.push(RawEvent::Key(key));
+                                }
+                            }
                         }
                         i = j + 1;
                         continue;
@@ -301,10 +339,12 @@ impl SgrReader {
             .into_iter()
             .filter_map(|event| match event {
                 RawEvent::LeftPress { x, y } => Some(SgrEvent::LeftPress { x, y }),
+                RawEvent::Release => None,
                 RawEvent::RightPress { x, y } => Some(SgrEvent::RightPress { x, y }),
                 RawEvent::Move { x, y } => Some(SgrEvent::Move { x, y }),
+                RawEvent::Drag { x, y } => Some(SgrEvent::Drag { x, y }),
                 RawEvent::Wheel(scroll) => Some(SgrEvent::Wheel(scroll)),
-                RawEvent::Key(_) => None,
+                RawEvent::Key(_) | RawEvent::Focus(_) => None,
             })
             .collect()
     }
@@ -324,7 +364,11 @@ impl SgrReader {
                     row: y - 1,
                     col: x - 1,
                 }),
-                SgrEvent::RightPress { .. } | SgrEvent::Move { .. } | SgrEvent::Wheel(_) => None,
+                SgrEvent::LeftRelease
+                | SgrEvent::RightPress { .. }
+                | SgrEvent::Move { .. }
+                | SgrEvent::Drag { .. }
+                | SgrEvent::Wheel(_) => None,
             })
             .collect()
     }
@@ -337,8 +381,10 @@ impl SgrReader {
             .filter_map(|event| match event {
                 SgrEvent::Wheel(scroll) => Some(scroll),
                 SgrEvent::LeftPress { .. }
+                | SgrEvent::LeftRelease
                 | SgrEvent::RightPress { .. }
-                | SgrEvent::Move { .. } => None,
+                | SgrEvent::Move { .. }
+                | SgrEvent::Drag { .. } => None,
             })
             .collect()
     }
@@ -398,6 +444,7 @@ impl SgrReader {
                     row: y - 1,
                     col: x - 1,
                 }),
+                RawEvent::Release => PanelInput::Release,
                 RawEvent::RightPress { x, y } => PanelInput::RightClick(Click {
                     row: y - 1,
                     col: x - 1,
@@ -406,8 +453,13 @@ impl SgrReader {
                     row: y - 1,
                     col: x - 1,
                 }),
+                RawEvent::Drag { x, y } => PanelInput::Drag(Click {
+                    row: y - 1,
+                    col: x - 1,
+                }),
                 RawEvent::Wheel(scroll) => PanelInput::Scroll(scroll),
                 RawEvent::Key(key) => PanelInput::Key(key),
+                RawEvent::Focus(gained) => PanelInput::Focus(gained),
             })
             .collect()
     }
@@ -522,6 +574,232 @@ pub fn spawn_reader(stop: Arc<AtomicBool>, sink: std::sync::mpsc::Sender<Click>)
             }
         }
     });
+}
+
+/// How the drainable input reader hands control to the pane while a layer
+/// move lands. `Requested` asks the reader to discard tty motion; `Paused`
+/// means the tty was drained and the reader is waiting for the pane to empty
+/// its input channel and call [`InputDrainer::resume`].
+enum DrainPhase {
+    Idle,
+    Requested,
+    Paused(usize),
+}
+
+struct InputDrainShared {
+    phase: Mutex<DrainPhase>,
+    cv: Condvar,
+    wake: UnixStream,
+}
+
+/// Handle that lets the pane drain bytes currently readable on the tty
+/// without racing its input reader thread. Used when a layer move lands:
+/// motion events buffered in the old coordinate frame must be discarded.
+pub struct InputDrainer {
+    shared: Arc<InputDrainShared>,
+}
+
+impl InputDrainer {
+    /// Ask the reader to discard motion events currently readable on the tty,
+    /// and keep it paused until [`Self::resume`]. Returns the number of tty
+    /// motion events discarded.
+    pub fn drain_and_pause(&self) -> usize {
+        let mut phase = self
+            .shared
+            .phase
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        *phase = DrainPhase::Requested;
+        let _ = (&self.shared.wake).write(&[1u8]);
+        let deadline = Instant::now() + Duration::from_millis(200);
+        loop {
+            match *phase {
+                DrainPhase::Paused(count) => return count,
+                _ => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        *phase = DrainPhase::Idle;
+                        self.shared.cv.notify_all();
+                        return 0;
+                    }
+                    let (guard, timeout) = self
+                        .shared
+                        .cv
+                        .wait_timeout(phase, remaining)
+                        .unwrap_or_else(|error| error.into_inner());
+                    phase = guard;
+                    if timeout.timed_out() {
+                        *phase = DrainPhase::Idle;
+                        self.shared.cv.notify_all();
+                        return 0;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Let the reader resume after the pane drained its input channel.
+    pub fn resume(&self) {
+        let mut phase = self
+            .shared
+            .phase
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        *phase = DrainPhase::Idle;
+        self.shared.cv.notify_all();
+    }
+}
+
+/// Non-blocking (poll-zero) drain of bytes currently readable on stdin,
+/// dropping motion events and forwarding everything else (notably a release)
+/// to `sink`. Runs on the reader thread, which is the only stdin reader.
+fn drain_tty_motion(parser: &mut SgrReader, sink: &std::sync::mpsc::Sender<PanelInput>) -> usize {
+    let mut count = 0usize;
+    let mut buf = [0u8; 256];
+    loop {
+        let mut pfd = libc::pollfd {
+            fd: libc::STDIN_FILENO,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `poll` reads the single descriptor in `pfd` and writes its
+        // `revents`; `pfd` is a valid local and the timeout is zero.
+        let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if ready <= 0 || pfd.revents & libc::POLLIN == 0 {
+            break;
+        }
+        // SAFETY: `read` writes at most `buf.len()` bytes into `buf`, a valid
+        // mutable buffer, and reads from our own stdin descriptor. Poll said
+        // readable and the tty is in VMIN=1 mode, so this does not block.
+        let n = unsafe { libc::read(libc::STDIN_FILENO, buf.as_mut_ptr().cast(), buf.len()) };
+        if n < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if n == 0 {
+            break;
+        }
+        for input in parser.feed_inputs(&buf[..n as usize]) {
+            match input {
+                PanelInput::Drag(_) | PanelInput::Hover(_) => count += 1,
+                other => {
+                    if sink.send(other).is_err() {
+                        return count;
+                    }
+                }
+            }
+        }
+    }
+    count
+}
+
+/// Like [`spawn_input_reader`], but returns a handle that can ask the reader
+/// to drain motion events currently readable on the tty when a layer move
+/// lands. The reader pauses after draining until [`InputDrainer::resume`],
+/// so the pane can empty its input channel without racing new reads.
+pub fn spawn_input_reader_with_drain(
+    stop: Arc<AtomicBool>,
+    sink: std::sync::mpsc::Sender<PanelInput>,
+) -> InputDrainer {
+    let (wake_rx, wake_tx) = UnixStream::pair().expect("input wake socket");
+    let shared = Arc::new(InputDrainShared {
+        phase: Mutex::new(DrainPhase::Idle),
+        cv: Condvar::new(),
+        wake: wake_tx,
+    });
+    let reader_shared = Arc::clone(&shared);
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 256];
+        let mut wake_buf = [0u8; 64];
+        let mut parser = SgrReader::new();
+        while !stop.load(Ordering::Relaxed) {
+            let requested = {
+                let phase = reader_shared
+                    .phase
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                matches!(*phase, DrainPhase::Requested)
+            };
+            if requested {
+                let count = drain_tty_motion(&mut parser, &sink);
+                let mut phase = reader_shared
+                    .phase
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                if matches!(*phase, DrainPhase::Requested) {
+                    *phase = DrainPhase::Paused(count);
+                    reader_shared.cv.notify_all();
+                    while matches!(*phase, DrainPhase::Paused(_)) {
+                        phase = reader_shared
+                            .cv
+                            .wait(phase)
+                            .unwrap_or_else(|error| error.into_inner());
+                    }
+                }
+                continue;
+            }
+            // A lone ESC could be the Escape key or the first byte of a split
+            // arrow/report sequence; give the rest 40 ms to arrive.
+            let timeout = if parser.has_lone_escape() { 40 } else { -1 };
+            let mut fds = [
+                libc::pollfd {
+                    fd: libc::STDIN_FILENO,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: wake_rx.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            // SAFETY: `poll` reads the two descriptors in `fds` and writes
+            // their `revents`; `fds` is a valid local array.
+            let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
+            if ready < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if ready == 0 {
+                if let Some(escape) = parser.take_lone_escape()
+                    && sink.send(escape).is_err()
+                {
+                    return;
+                }
+                continue;
+            }
+            if fds[1].revents & libc::POLLIN != 0 {
+                let _ = (&wake_rx).read(&mut wake_buf);
+                continue;
+            }
+            if fds[0].revents & (libc::POLLIN | libc::POLLHUP) != 0 {
+                // SAFETY: `read` writes at most `buf.len()` bytes into `buf`,
+                // a valid mutable buffer, and reads from our own stdin.
+                let n =
+                    unsafe { libc::read(libc::STDIN_FILENO, buf.as_mut_ptr().cast(), buf.len()) };
+                if n < 0 {
+                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+                if n == 0 {
+                    break;
+                }
+                for input in parser.feed_inputs(&buf[..n as usize]) {
+                    if sink.send(input).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    InputDrainer { shared }
 }
 
 /// Spawn a thread that reads stdin and sends clicks and wheel notches
@@ -826,6 +1104,20 @@ mod tests {
     }
 
     #[test]
+    fn left_release_is_reported_and_other_releases_are_dropped() {
+        let mut parser = SgrReader::new();
+        assert_eq!(
+            parser.feed_inputs(b"\x1b[<0;6;4m"),
+            vec![PanelInput::Release]
+        );
+        assert!(SgrReader::clicks(b"\x1b[<0;6;4m").is_empty());
+        assert!(SgrReader::scrolls(b"\x1b[<0;6;4m").is_empty());
+        assert!(parser.feed_inputs(b"\x1b[<2;6;4m").is_empty(), "right");
+        assert!(parser.feed_inputs(b"\x1b[<1;6;4m").is_empty(), "middle");
+        assert!(parser.feed_inputs(b"\x1b[<32;6;4m").is_empty(), "motion");
+    }
+
+    #[test]
     fn motion_becomes_hover_not_click_or_scroll() {
         // 1003 motion with no button is SGR button 35.
         let mut parser = SgrReader::new();
@@ -835,12 +1127,29 @@ mod tests {
         );
         assert!(SgrReader::clicks(b"\x1b[<35;7;5M").is_empty());
         assert!(SgrReader::scrolls(b"\x1b[<35;7;5M").is_empty());
-        // A drag (motion + left button, 32) also updates the pointer and is
-        // not a new press.
+        // A drag (motion + left button, 32) is reported as a drag, not a
+        // press, so the workspace pane can move its layer.
         assert_eq!(
             parser.feed_inputs(b"\x1b[<32;8;5M"),
-            vec![PanelInput::Hover(Click { row: 4, col: 7 })]
+            vec![PanelInput::Drag(Click { row: 4, col: 7 })]
         );
+        assert!(SgrReader::clicks(b"\x1b[<32;8;5M").is_empty());
+        assert!(SgrReader::scrolls(b"\x1b[<32;8;5M").is_empty());
+    }
+
+    #[test]
+    fn focus_events_parse_in_and_out() {
+        let mut parser = SgrReader::new();
+        assert_eq!(
+            parser.feed_inputs(b"\x1b[I\x1b[O"),
+            vec![PanelInput::Focus(true), PanelInput::Focus(false)]
+        );
+        assert!(SgrReader::clicks(b"\x1b[I\x1b[O").is_empty());
+        assert!(SgrReader::scrolls(b"\x1b[I\x1b[O").is_empty());
+        // Split across reads.
+        let mut split = SgrReader::new();
+        assert!(split.feed_inputs(b"\x1b[").is_empty());
+        assert_eq!(split.feed_inputs(b"O"), vec![PanelInput::Focus(false)]);
     }
 
     #[test]
@@ -891,12 +1200,49 @@ mod tests {
 
     #[test]
     fn mouse_mode_tracks_motion_and_resets_the_pointer() {
-        assert!(MOUSE_ON.windows(7).any(|w| w == b"\x1b[?1003"));
+        // 1000/1002/1003 are mutually exclusive; the last mode set wins, so
+        // the last tracking mode in MOUSE_ON must be 1003 (all motion).
+        let modes: Vec<u16> = parse_decset_modes(MOUSE_ON);
+        let last_tracking = modes
+            .iter()
+            .rev()
+            .find(|mode| matches!(**mode, 1000 | 1002 | 1003))
+            .copied();
+        assert_eq!(last_tracking, Some(1003), "modes: {modes:?}");
+        assert!(modes.contains(&1006), "SGR coordinates: {modes:?}");
+        assert!(modes.contains(&1004), "focus events: {modes:?}");
+        assert!(MOUSE_OFF.windows(8).any(|w| w == b"\x1b[?1002l"));
+        assert!(MOUSE_OFF.windows(8).any(|w| w == b"\x1b[?1004l"));
         assert!(
             MOUSE_OFF
                 .windows(b"\x1b]22;default\x1b\\".len())
                 .any(|w| w == b"\x1b]22;default\x1b\\"),
             "leaving the panel must not leave a hand pointer behind"
         );
+    }
+
+    /// Parse every `ESC [ ? <mode> h` set in `bytes` in the order written.
+    fn parse_decset_modes(bytes: &[u8]) -> Vec<u16> {
+        let mut modes = Vec::new();
+        let mut i = 0;
+        while i + 3 < bytes.len() {
+            if &bytes[i..i + 3] == b"\x1b[?" {
+                let mut j = i + 3;
+                let mut mode = 0u16;
+                let mut digits = 0;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    mode = mode * 10 + u16::from(bytes[j] - b'0');
+                    digits += 1;
+                    j += 1;
+                }
+                if digits > 0 && j < bytes.len() && bytes[j] == b'h' {
+                    modes.push(mode);
+                    i = j + 1;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        modes
     }
 }

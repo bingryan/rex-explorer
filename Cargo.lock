@@ -682,6 +682,7 @@ version = "0.2.15"
 dependencies = [
  "chrono",
  "dirs",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",

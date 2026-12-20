@@ -1,5 +1,6 @@
 use super::*;
 
+use crate::git_palette::{ColorDepth, NoticeKind, Palette, Style};
 use crate::render::sanitize_terminal_text;
 
 /// Wrap `text` in an SGR code when colors are active. Control characters are
@@ -73,6 +74,28 @@ pub enum PanelTarget {
     /// The `+N more` / `◂ show fewer` row of HISTORY: toggle the preview
     /// between the five-row summary and every row the feed carries.
     MoreHistory,
+    /// Clicking the Repository header or CHANGES title in Tab3 opens or
+    /// reuses the floating Git workspace for that work tree (Changes view).
+    OpenGit { repo: std::path::PathBuf },
+    /// Clicking a file row in Tab3's CHANGES section opens the workspace on
+    /// that file's File Diff view.
+    OpenGitFile {
+        repo: std::path::PathBuf,
+        path: String,
+        side: super::git_view::GitChangeSide,
+    },
+    /// Toggle a Tab3 section (CHANGES, COMMITS, BRANCHES, TAGS, STASHES).
+    FoldGit { section: String },
+    /// Expand (`+N more`) or collapse (`◂ show less`) a Tab3 BRANCHES/TAGS
+    /// preview to its full list or back to two rows.
+    MoreGit { section: String },
+    /// Open a commit in the Git workspace's Commit Detail view.
+    OpenGitCommit {
+        repo: std::path::PathBuf,
+        oid: String,
+    },
+    /// Open the Git workspace's Commit Graph view (selecting HEAD).
+    OpenGitGraph { repo: std::path::PathBuf },
 }
 
 /// What a toolbar icon asks for. Kept separate from `PanelTarget` so the
@@ -84,6 +107,8 @@ pub enum ToolbarAction {
     /// Show the file tree of the selected project, with a clicked file's
     /// content in place of the list.
     ViewFiles,
+    /// Show Tab3: the Repository header for the focused terminal's repo.
+    ViewGit,
     /// Create a new session with the configured layout (`explorer_session_new`).
     NewSession,
     /// Hide/show the panel the way `explorer_panel` does — the process
@@ -98,7 +123,10 @@ impl ToolbarAction {
     /// the refresh are the panel's own and have no action name.
     pub fn rex_action(self) -> Option<&'static str> {
         match self {
-            ToolbarAction::ViewTerminal | ToolbarAction::ViewFiles | ToolbarAction::Refresh => None,
+            ToolbarAction::ViewTerminal
+            | ToolbarAction::ViewFiles
+            | ToolbarAction::ViewGit
+            | ToolbarAction::Refresh => None,
             ToolbarAction::NewSession => Some("explorer_session_new"),
             ToolbarAction::TogglePanel => Some("explorer_panel"),
         }
@@ -303,8 +331,8 @@ pub(crate) fn with_painted_meta(
 /// Private Use Area codepoints — measured 1. Rex draws Nerd Font symbols
 /// without a patched font, as `frex`'s `icons.py` also notes.
 ///
-/// The row is `\u{f120}  \u{f07b}  \u{f067}  \u{f0c9}  \u{f021}` —
-/// terminal view, file tree, new session, toggle the panel, refresh — in
+/// The row is `\u{f120}  \u{f07b}  \u{e702}  \u{f067}  \u{f0c9}  \u{f021}` —
+/// terminal view, file tree, git view, new session, toggle the panel, refresh — in
 /// `TOOLBAR` order. Layout copies the native sidebar's top buttons as far
 /// as terminal cells allow: a 3-column button (the 1-cell glyph with one
 /// padding column each side), a 1-column gap, 1-column leading margin, and
@@ -320,6 +348,8 @@ pub const TOOLBAR: &[(&str, ToolbarAction)] = &[
     ("\u{f120}", ToolbarAction::ViewTerminal),
     // U+F07B: folder — the selected project's file tree.
     ("\u{f07b}", ToolbarAction::ViewFiles),
+    // U+E702: git — Tab3 Repository header.
+    ("\u{e702}", ToolbarAction::ViewGit),
     // U+F067: plus — a new session with the configured layout.
     ("\u{f067}", ToolbarAction::NewSession),
     // U+F0C9: menu — the panel itself, shown or hidden.
@@ -413,6 +443,7 @@ pub(crate) fn icon_for_view(view: PanelView) -> ToolbarAction {
     match view {
         PanelView::Terminal => ToolbarAction::ViewTerminal,
         PanelView::Files => ToolbarAction::ViewFiles,
+        PanelView::Git => ToolbarAction::ViewGit,
     }
 }
 
@@ -560,7 +591,8 @@ pub fn render_panel_frame(
 /// Render the panel with an optional pane height, project expansion state
 /// and workspace scroll offset. Tab1 keeps the toolbar fixed at the top, the
 /// selected-project context at the bottom, and scrolls only the middle
-/// SESSIONS/PROJECTS content; Tab2 keeps its own full-area file view.
+/// SESSIONS/PROJECTS content; Tab3 scrolls its repository sections the same
+/// way; Tab2 keeps its own full-area file view.
 pub fn render_panel_frame_with(
     model: &PanelModel,
     color: bool,
@@ -580,6 +612,7 @@ pub fn render_panel_frame_with(
         scroll,
         false,
         &crate::history::HistoryFeed::default(),
+        Palette::from_enabled(color),
     )
 }
 
@@ -596,6 +629,7 @@ pub fn render_panel_frame_with_logos(
     scroll: usize,
     kitty_logos: bool,
     history: &crate::history::HistoryFeed,
+    palette: Palette,
 ) -> PanelFrame {
     render_panel_frame_with_logos_and_status(
         model,
@@ -607,6 +641,8 @@ pub fn render_panel_frame_with_logos(
         scroll,
         kitty_logos,
         history,
+        None,
+        palette,
         None,
     )
 }
@@ -625,6 +661,8 @@ pub(crate) fn render_panel_frame_with_logos_and_status(
     kitty_logos: bool,
     history: &crate::history::HistoryFeed,
     status: Option<&str>,
+    palette: Palette,
+    hover: Option<(usize, usize)>,
 ) -> PanelFrame {
     let rule_width = rule_width.max(1);
     let mut lines: Vec<String> = Vec::new();
@@ -651,21 +689,52 @@ pub(crate) fn render_panel_frame_with_logos_and_status(
             max_scroll: 0,
         };
     }
-
-    let (content, content_hits) = workspace_content(
-        model,
-        color,
-        rule_width,
-        collapsed,
-        project_open,
-        kitty_logos,
-        history,
-    );
-    let footer = match status {
-        Some(message) if !message.trim().is_empty() => {
-            paint(color, "31", &cut_to(&format!(" ! {message}"), rule_width))
+    let (content, content_hits) = if model.view == PanelView::Git {
+        let mut content = Vec::new();
+        let mut content_hits = Vec::new();
+        let hover_content_row = hover.and_then(|(row, _)| {
+            row.checked_sub(lines.len())
+                .map(|offset| offset.saturating_add(scroll))
+        });
+        render_git(
+            model,
+            palette,
+            rule_width,
+            collapsed,
+            &mut content,
+            &mut content_hits,
+            hover_content_row,
+        );
+        (content, content_hits)
+    } else {
+        workspace_content(
+            model,
+            color,
+            rule_width,
+            collapsed,
+            project_open,
+            kitty_logos,
+            history,
+        )
+    };
+    // Tab3 scrolls its own sections without the Tab1 shortcut footer, but a
+    // failed open/action notice still needs a visible line.
+    let footer = if model.view == PanelView::Git {
+        match status {
+            Some(message) if !message.trim().is_empty() => Some(paint(
+                color,
+                "31",
+                &cut_to(&format!(" ! {message}"), rule_width),
+            )),
+            _ => None,
         }
-        _ => shortcut_hint_line(color, rule_width),
+    } else {
+        Some(match status {
+            Some(message) if !message.trim().is_empty() => {
+                paint(color, "31", &cut_to(&format!(" ! {message}"), rule_width))
+            }
+            _ => shortcut_hint_line(color, rule_width),
+        })
     };
     let top_len = lines.len();
 
@@ -677,7 +746,9 @@ pub(crate) fn render_panel_frame_with_logos_and_status(
             hit.row += top_len;
             hit
         }));
-        lines.push(footer);
+        if let Some(footer) = footer {
+            lines.push(footer);
+        }
         return PanelFrame {
             text: lines.join("\n"),
             hits,
@@ -685,7 +756,7 @@ pub(crate) fn render_panel_frame_with_logos_and_status(
         };
     };
 
-    let footer_len = usize::from(pane_height > top_len);
+    let footer_len = usize::from(footer.is_some() && pane_height > top_len);
     let available = pane_height.saturating_sub(top_len + footer_len);
     let max_scroll = content.len().saturating_sub(available);
     let effective = scroll.min(max_scroll);
@@ -706,7 +777,9 @@ pub(crate) fn render_panel_frame_with_logos_and_status(
             hits.push(hit);
         }
     }
-    if footer_len > 0 {
+    if footer_len > 0
+        && let Some(footer) = footer
+    {
         let bottom_start = pane_height.saturating_sub(footer_len);
         while lines.len() < bottom_start {
             lines.push(String::new());
@@ -1864,6 +1937,671 @@ pub(crate) fn fit_path(path: &str, width: usize) -> String {
         .skip(chars.len().saturating_sub(tail_len))
         .collect();
     format!("{head}…{tail}")
+}
+
+/// The dirty marker on the Repository header in Tab3.
+pub(crate) const DIRTY_MARKER: &str = "●";
+
+/// Paint the compact graph prefix of a Tab3 commit row, coloring each glyph
+/// by its lane. `graph_lanes` is parallel to `graph`; older fixtures without
+/// lane metadata fall back to the cell column (every lane is two cells).
+fn paint_compact_graph(palette: Palette, row: &GitCommitRow) -> String {
+    let mut out = String::new();
+    for (index, ch) in row.graph.chars().enumerate() {
+        if ch == ' ' {
+            out.push(' ');
+        } else if ch == '…' {
+            out.push_str(&palette.dim("…"));
+        } else {
+            let lane = row
+                .graph_lanes
+                .get(index)
+                .copied()
+                .flatten()
+                .unwrap_or((index / 2) as u16);
+            out.push_str(&palette.lane(lane, &ch.to_string()));
+        }
+    }
+    out
+}
+
+/// The REPOSITORY header's second line: branch (or detached SHA / unborn
+/// branch), dirty change count, and upstream arrows, dropping the least
+/// important segments before the branch itself when the pane is narrow.
+fn render_git_head_line(info: &GitHeaderInfo, palette: Palette, width: usize) -> String {
+    let (branch_plain, branch_painted) = match info.head_kind {
+        GitHeadKind::Unborn => {
+            let name = info.head.strip_prefix("unborn ").unwrap_or(&info.head);
+            let plain = format!("  {name} (no commits)");
+            let painted = palette.dim(&plain);
+            (plain, painted)
+        }
+        GitHeadKind::Detached => {
+            let plain = format!("  {}", info.head);
+            let painted = palette.sha(&plain);
+            (plain, painted)
+        }
+        GitHeadKind::Branch => {
+            let plain = format!("  {}", info.head);
+            let painted = palette.branch(true, &plain);
+            (plain, painted)
+        }
+    };
+    let branch_len = crate::render::visible_len(&branch_plain);
+    if branch_len > width {
+        return palette.meta(&cut_to(&branch_plain, width));
+    }
+    let (changes_plain, changes_painted) = if info.dirty {
+        let plain = format!("  {DIRTY_MARKER} {} changes", info.changes.total());
+        let painted = palette.notice(NoticeKind::Waiting, &plain);
+        (plain, painted)
+    } else {
+        (String::new(), String::new())
+    };
+    let (upstream_plain, upstream_painted) = match info.upstream {
+        Some((ahead, behind)) if ahead > 0 || behind > 0 => {
+            let plain = format!("  ↑{ahead} ↓{behind}");
+            let painted = palette.meta(&plain);
+            (plain, painted)
+        }
+        _ => (String::new(), String::new()),
+    };
+    let changes_len = crate::render::visible_len(&changes_plain);
+    let upstream_len = crate::render::visible_len(&upstream_plain);
+    if branch_len + changes_len + upstream_len <= width {
+        format!("{branch_painted}{changes_painted}{upstream_painted}")
+    } else if branch_len + upstream_len <= width {
+        format!("{branch_painted}{upstream_painted}")
+    } else {
+        branch_painted
+    }
+}
+
+/// Right-hand stats for one change row: `+a −d`, `bin`, or nothing for an
+/// untracked file or one whose diff stats are unknown.
+fn git_change_stats(row: &GitChangeRow, palette: Palette) -> (String, String) {
+    if row.side == GitChangeSide::Untracked {
+        return (String::new(), String::new());
+    }
+    if row.binary {
+        return ("bin".to_string(), palette.meta("bin"));
+    }
+    match (row.additions, row.deletions) {
+        (Some(additions), Some(deletions)) => {
+            let plus = format!("+{additions}");
+            let minus = format!("−{deletions}");
+            let plain = format!("{plus} {minus}");
+            let painted = format!("{} {}", palette.plus(&plus), palette.minus(&minus));
+            (plain, painted)
+        }
+        (Some(additions), None) => {
+            let plus = format!("+{additions}");
+            let painted = palette.plus(&plus);
+            (plus, painted)
+        }
+        (None, Some(deletions)) => {
+            let minus = format!("−{deletions}");
+            let painted = palette.minus(&minus);
+            (minus, painted)
+        }
+        (None, None) => (String::new(), String::new()),
+    }
+}
+
+fn render_git_changes(
+    info: &GitHeaderInfo,
+    palette: Palette,
+    width: usize,
+    lines: &mut Vec<String>,
+    hits: &mut Vec<HitRow>,
+) {
+    let changes = &info.changes;
+    if changes.total() == 0 {
+        lines.push(palette.dim(&cut_to("  working tree clean", width)));
+        return;
+    }
+    let selected = changes.selected_file.as_deref();
+    let selected_side = changes.selected_side;
+    let groups = [
+        (GitChangeSide::Staged, changes.staged, "Staged"),
+        (GitChangeSide::Unstaged, changes.unstaged, "Unstaged"),
+        (GitChangeSide::Untracked, changes.untracked, "Untracked"),
+        (GitChangeSide::Conflicted, changes.conflicted, "Conflicted"),
+    ];
+    const MAX_ROWS: usize = 10;
+    let mut shown = 0usize;
+    for (side, count, label) in groups {
+        if count == 0 || shown >= MAX_ROWS {
+            continue;
+        }
+        lines.push(palette.dim(&cut_to(&format!("  {label}"), width)));
+        for row in changes.files.iter().filter(|row| row.side == side) {
+            if shown >= MAX_ROWS {
+                break;
+            }
+            let row_index = lines.len();
+            // `    ` + kind + `  `
+            let prefix_len = 7usize;
+            let (stats_plain, stats_painted) = git_change_stats(row, palette);
+            let stats_len = crate::render::visible_len(&stats_plain);
+            let include_stats = stats_len > 0 && width >= prefix_len + stats_len + 3;
+            let budget = if include_stats {
+                width - prefix_len - stats_len - 2
+            } else {
+                width.saturating_sub(prefix_len)
+            };
+            let display = row.display_path();
+            let fitted = fit_path(&display, budget);
+            let line = if prefix_len > width {
+                palette.meta(&cut_to(&format!("    {}  {display}", row.kind), width))
+            } else {
+                let path = if selected == Some(row.path.as_str()) && selected_side == Some(row.side)
+                {
+                    palette.bold(&fitted)
+                } else {
+                    fitted.clone()
+                };
+                let mut line = format!(
+                    "    {}  {path}",
+                    palette.change(row.kind, &row.kind.to_string())
+                );
+                if include_stats {
+                    let used = prefix_len + crate::render::visible_len(&fitted) + stats_len;
+                    line.push_str(&" ".repeat(width.saturating_sub(used)));
+                    line.push_str(&stats_painted);
+                }
+                line
+            };
+            lines.push(line);
+            hits.push(HitRow::whole_row(
+                row_index,
+                PanelTarget::OpenGitFile {
+                    repo: info.root.clone(),
+                    path: row.path.clone(),
+                    side: row.side,
+                },
+            ));
+            shown += 1;
+        }
+    }
+    let hidden = changes.total().saturating_sub(shown);
+    if hidden > 0 {
+        let row_index = lines.len();
+        lines.push(palette.dim(&cut_to(&format!("  +{hidden} more"), width)));
+        hits.push(HitRow::whole_row(
+            row_index,
+            PanelTarget::OpenGit {
+                repo: info.root.clone(),
+            },
+        ));
+    }
+}
+
+fn render_git_commits(
+    info: &GitHeaderInfo,
+    commits: &[&GitCommitRow],
+    palette: Palette,
+    width: usize,
+    lines: &mut Vec<String>,
+    hits: &mut Vec<HitRow>,
+) {
+    let now = chrono::Utc::now().timestamp();
+    let rels: Vec<String> = commits
+        .iter()
+        .map(|row| panel_rel_time(now, row.author_time))
+        .collect();
+    let show_time = width >= 26;
+    let time_col = rels
+        .iter()
+        .map(|rel| crate::render::visible_len(rel))
+        .max()
+        .unwrap_or(0)
+        .max(3);
+    for (index, row) in commits.iter().enumerate() {
+        let highlighted = info
+            .selected_sha
+            .as_deref()
+            .map_or(index == 0, |sha| row.oid == sha);
+        let subject = sanitize_terminal_text(&row.subject);
+        let graph_len = crate::render::visible_len(&row.graph);
+        let prefix_len = 2 + graph_len + 1;
+        let rel = &rels[index];
+        let row_index = lines.len();
+        let line = if prefix_len >= width {
+            let plain = format!("  {} {subject}", row.graph);
+            palette.meta(&cut_to(&plain, width))
+        } else {
+            let subject_budget = if show_time {
+                width.saturating_sub(prefix_len + 1 + time_col)
+            } else {
+                width - prefix_len
+            };
+            let fitted = cut_to(&subject, subject_budget);
+            let mut line = String::from("  ");
+            line.push_str(&paint_compact_graph(palette, row));
+            line.push(' ');
+            if highlighted {
+                line.push_str(&palette.bold(&fitted));
+            } else {
+                line.push_str(&fitted);
+            }
+            if show_time {
+                let used = prefix_len + crate::render::visible_len(&fitted);
+                let pad = width.saturating_sub(used + crate::render::visible_len(rel));
+                line.push_str(&" ".repeat(pad));
+                line.push_str(&palette.meta(rel));
+            }
+            line
+        };
+        lines.push(line);
+        hits.push(HitRow::whole_row(
+            row_index,
+            PanelTarget::OpenGitCommit {
+                repo: info.root.clone(),
+                oid: row.oid.clone(),
+            },
+        ));
+    }
+}
+
+/// BRANCHES order: current first, then other locals by committer date, then
+/// remotes by committer date.
+fn ordered_branches(info: &GitHeaderInfo) -> Vec<&GitBranchRow> {
+    let mut current = Vec::new();
+    let mut locals = Vec::new();
+    let mut remotes = Vec::new();
+    for branch in &info.branches {
+        if branch.current {
+            current.push(branch);
+        } else if branch.remote {
+            remotes.push(branch);
+        } else {
+            locals.push(branch);
+        }
+    }
+    locals.sort_by_key(|branch| std::cmp::Reverse(branch.commit_time));
+    remotes.sort_by_key(|branch| std::cmp::Reverse(branch.commit_time));
+    current.into_iter().chain(locals).chain(remotes).collect()
+}
+
+/// TAGS order: most recent tagger/committer date first.
+fn ordered_tags(info: &GitHeaderInfo) -> Vec<&GitTagRow> {
+    let mut tags: Vec<&GitTagRow> = info.tags.iter().collect();
+    tags.sort_by_key(|tag| std::cmp::Reverse(tag.time));
+    tags
+}
+
+/// A dim tail row (`+N more`, `◂ show less`, `+N more in graph ›`) that turns
+/// bold (default foreground) while hovered.
+fn render_git_tail_row(
+    palette: Palette,
+    width: usize,
+    lines: &mut Vec<String>,
+    hits: &mut Vec<HitRow>,
+    label: &str,
+    target: PanelTarget,
+    hover_content_row: Option<usize>,
+) {
+    let row_index = lines.len();
+    let text = cut_to(&format!("  {label}"), width);
+    let line = if hover_content_row == Some(row_index) {
+        palette.bold(&text)
+    } else {
+        palette.dim(&text)
+    };
+    lines.push(line);
+    hits.push(HitRow::whole_row(row_index, target));
+}
+
+/// The dim `+N more` / `◂ show less` row under a BRANCHES/TAGS preview.
+fn render_git_more_row(
+    palette: Palette,
+    width: usize,
+    lines: &mut Vec<String>,
+    hits: &mut Vec<HitRow>,
+    section: &str,
+    label: &str,
+    hover_content_row: Option<usize>,
+) {
+    render_git_tail_row(
+        palette,
+        width,
+        lines,
+        hits,
+        label,
+        PanelTarget::MoreGit {
+            section: section.to_string(),
+        },
+        hover_content_row,
+    );
+}
+
+/// The COMMITS preview tail: `+N more in graph ›` (shortened at narrow
+/// widths), or `open graph ›` when all commits already fit.
+fn commits_tail_label(loaded: usize, width: usize) -> String {
+    if loaded <= 5 {
+        return "open graph ›".to_string();
+    }
+    let hidden = loaded - 5;
+    if width >= 34 {
+        format!("+{hidden} more in graph ›")
+    } else if width >= 24 {
+        format!("+{hidden} in graph ›")
+    } else {
+        format!("+{hidden} ›")
+    }
+}
+
+/// Tab3's content: Repository header, CHANGES, COMMITS, and the ref sections.
+/// Non-repo roots show a dim note instead of an empty pane.
+pub(crate) fn render_git(
+    model: &PanelModel,
+    palette: Palette,
+    rule_width: usize,
+    collapsed: &HashSet<String>,
+    lines: &mut Vec<String>,
+    hits: &mut Vec<HitRow>,
+    hover_content_row: Option<usize>,
+) {
+    let width = rule_width.max(1);
+    let color = palette.depth() != ColorDepth::None;
+    lines.push(section_header(color, "REPOSITORY"));
+    match &model.git {
+        GitHeader::NotRepository => {
+            lines.push(palette.dim(&cut_to("  not a git repository", width)));
+        }
+        GitHeader::Repository(info) => {
+            let name_row = lines.len();
+            lines.push(palette.bold(&cut_to(&format!("  {}", info.name), width)));
+            hits.push(HitRow::whole_row(
+                name_row,
+                PanelTarget::OpenGit {
+                    repo: info.root.clone(),
+                },
+            ));
+            let branch_row = lines.len();
+            lines.push(render_git_head_line(info, palette, width));
+            hits.push(HitRow::whole_row(
+                branch_row,
+                PanelTarget::OpenGit {
+                    repo: info.root.clone(),
+                },
+            ));
+            lines.push(String::new());
+
+            // CHANGES section (open by default).
+            let changes = &info.changes;
+            let folded = collapsed.contains("git:changes");
+            let heading_row = lines.len();
+            lines.push(with_meta(
+                color,
+                section_header(color, "CHANGES"),
+                &changes.total().to_string(),
+                width,
+            ));
+            hits.push(HitRow::whole_row(
+                heading_row,
+                PanelTarget::FoldGit {
+                    section: "changes".to_string(),
+                },
+            ));
+            if !folded {
+                render_git_changes(info, palette, width, lines, hits);
+            }
+            lines.push(String::new());
+
+            // COMMITS section (open by default): compact graph with a 5-row
+            // preview and a tail row into the workspace Commit Graph.
+            let commits: Vec<&GitCommitRow> = info.commits.iter().take(20).collect();
+            let folded = collapsed.contains("git:commits");
+            let heading_row = lines.len();
+            lines.push(with_meta(
+                color,
+                section_header(color, "COMMITS"),
+                &commits.len().to_string(),
+                width,
+            ));
+            hits.push(HitRow::whole_row(
+                heading_row,
+                PanelTarget::FoldGit {
+                    section: "commits".to_string(),
+                },
+            ));
+            if !folded {
+                let preview: Vec<&GitCommitRow> = commits.iter().copied().take(5).collect();
+                render_git_commits(info, &preview, palette, width, lines, hits);
+                render_git_tail_row(
+                    palette,
+                    width,
+                    lines,
+                    hits,
+                    &commits_tail_label(commits.len(), width),
+                    PanelTarget::OpenGitGraph {
+                        repo: info.root.clone(),
+                    },
+                    hover_content_row,
+                );
+            }
+            lines.push(String::new());
+
+            // BRANCHES / TAGS (open by default with a 2-row preview; the
+            // heading folds the whole section). STASHES stays folded by
+            // default with its existing presence-opens state.
+            let branches_folded = collapsed.contains("git:branches");
+            let branches_expanded = collapsed.contains("git:branches:all");
+            let heading_row = lines.len();
+            lines.push(with_meta(
+                color,
+                section_header(color, "BRANCHES"),
+                &info.branches.len().to_string(),
+                width,
+            ));
+            hits.push(HitRow::whole_row(
+                heading_row,
+                PanelTarget::FoldGit {
+                    section: "branches".to_string(),
+                },
+            ));
+            if !branches_folded {
+                let ordered = ordered_branches(info);
+                let has_other_locals = ordered
+                    .iter()
+                    .any(|branch| !branch.current && !branch.remote);
+                let preview: Vec<&GitBranchRow> = if has_other_locals {
+                    ordered
+                        .iter()
+                        .copied()
+                        .filter(|branch| !branch.remote)
+                        .take(2)
+                        .collect()
+                } else {
+                    ordered.iter().copied().take(2).collect()
+                };
+                let shown: &[&GitBranchRow] = if branches_expanded {
+                    &ordered
+                } else {
+                    &preview
+                };
+                let hidden = if branches_expanded {
+                    0
+                } else {
+                    info.branches.len().saturating_sub(preview.len())
+                };
+                for branch in shown {
+                    let name = sanitize_terminal_text(&branch.name);
+                    let mut segments: Vec<(String, Style<'_>)> = Vec::new();
+                    if branch.current {
+                        segments.push((format!("  {DIRTY_MARKER} "), Style::Branch { head: true }));
+                    } else {
+                        segments.push(("    ".to_string(), Style::Default));
+                    }
+                    let style = if branch.remote {
+                        Style::Remote
+                    } else {
+                        Style::Branch {
+                            head: branch.current,
+                        }
+                    };
+                    segments.push((name, style));
+                    if let Some((ahead, behind)) = branch.upstream
+                        && (ahead > 0 || behind > 0)
+                    {
+                        segments.push((format!("  ↑{ahead} ↓{behind}"), Style::Meta));
+                    }
+                    let plain: String = segments.iter().map(|(text, _)| text.as_str()).collect();
+                    let row_index = lines.len();
+                    let line = if crate::render::visible_len(&plain) > width {
+                        palette.meta(&cut_to(&plain, width))
+                    } else {
+                        segments
+                            .into_iter()
+                            .map(|(text, style)| palette.paint(style, &text))
+                            .collect()
+                    };
+                    lines.push(line);
+                    hits.push(HitRow::whole_row(
+                        row_index,
+                        PanelTarget::OpenGitCommit {
+                            repo: info.root.clone(),
+                            oid: branch.oid.clone(),
+                        },
+                    ));
+                }
+                if branches_expanded && info.branches.len() > 2 {
+                    render_git_more_row(
+                        palette,
+                        width,
+                        lines,
+                        hits,
+                        "branches",
+                        "◂ show less",
+                        hover_content_row,
+                    );
+                } else if hidden > 0 {
+                    render_git_more_row(
+                        palette,
+                        width,
+                        lines,
+                        hits,
+                        "branches",
+                        &format!("+{hidden} more"),
+                        hover_content_row,
+                    );
+                }
+            }
+            lines.push(String::new());
+
+            let tags_folded = collapsed.contains("git:tags");
+            let tags_expanded = collapsed.contains("git:tags:all");
+            let heading_row = lines.len();
+            lines.push(with_meta(
+                color,
+                section_header(color, "TAGS"),
+                &info.tags.len().to_string(),
+                width,
+            ));
+            hits.push(HitRow::whole_row(
+                heading_row,
+                PanelTarget::FoldGit {
+                    section: "tags".to_string(),
+                },
+            ));
+            if !tags_folded {
+                let ordered = ordered_tags(info);
+                let preview: Vec<&GitTagRow> = ordered.iter().copied().take(2).collect();
+                let shown: &[&GitTagRow] = if tags_expanded { &ordered } else { &preview };
+                let hidden = if tags_expanded {
+                    0
+                } else {
+                    info.tags.len().saturating_sub(preview.len())
+                };
+                for tag in shown {
+                    let short: String = tag.oid.chars().take(7).collect();
+                    let name = sanitize_terminal_text(&tag.name);
+                    let plain = format!("  {name}  {short}");
+                    let row_index = lines.len();
+                    let line = if crate::render::visible_len(&plain) > width {
+                        palette.meta(&cut_to(&plain, width))
+                    } else {
+                        format!("  {}  {}", palette.tag(&name), palette.sha(&short))
+                    };
+                    lines.push(line);
+                    hits.push(HitRow::whole_row(
+                        row_index,
+                        PanelTarget::OpenGitCommit {
+                            repo: info.root.clone(),
+                            oid: tag.oid.clone(),
+                        },
+                    ));
+                }
+                if tags_expanded && info.tags.len() > 2 {
+                    render_git_more_row(
+                        palette,
+                        width,
+                        lines,
+                        hits,
+                        "tags",
+                        "◂ show less",
+                        hover_content_row,
+                    );
+                } else if hidden > 0 {
+                    render_git_more_row(
+                        palette,
+                        width,
+                        lines,
+                        hits,
+                        "tags",
+                        &format!("+{hidden} more"),
+                        hover_content_row,
+                    );
+                }
+            }
+            lines.push(String::new());
+
+            let stashes_open = collapsed.contains("git:stashes");
+            let heading_row = lines.len();
+            lines.push(with_meta(
+                color,
+                section_header(color, "STASHES"),
+                &info.stashes.len().to_string(),
+                width,
+            ));
+            hits.push(HitRow::whole_row(
+                heading_row,
+                PanelTarget::FoldGit {
+                    section: "stashes".to_string(),
+                },
+            ));
+            if stashes_open {
+                let now = chrono::Utc::now().timestamp();
+                for stash in &info.stashes {
+                    let rel = panel_rel_time(now, stash.author_time);
+                    let plain = sanitize_terminal_text(&format!(
+                        "  {}  {}  {rel}",
+                        stash.name, stash.subject
+                    ));
+                    lines.push(palette.dim(&cut_to(&plain, width)));
+                }
+            }
+        }
+    }
+}
+
+fn panel_rel_time(now: i64, timestamp: i64) -> String {
+    let delta = (now - timestamp).max(0);
+    if delta < 60 {
+        "now".to_string()
+    } else if delta < 3600 {
+        format!("{}m", delta / 60)
+    } else if delta < 86_400 {
+        format!("{}h", delta / 3600)
+    } else if delta < 30 * 86_400 {
+        format!("{}d", delta / 86_400)
+    } else if delta < 365 * 86_400 {
+        format!("{}mo", delta / (30 * 86_400))
+    } else {
+        format!("{}y", delta / (365 * 86_400))
+    }
 }
 
 /// The file view's content area: the selected project's tree, or a clicked

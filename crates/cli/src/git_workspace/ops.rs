@@ -1,0 +1,1527 @@
+//! Serialized Git writes for the workspace pane (design §6.3).
+//!
+//! One `GitWriter` thread per pane runs jobs one at a time from a queue.
+//! Each job takes the per-repository pid lock under the per-user runtime
+//! directory; a held lock fails visibly with
+//! [`LOCK_HELD_MESSAGE`] instead of racing another window.
+
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use rex_explorer_core::git::commit::{CommitDetail, CommitPage, LogQuery, log_page, show};
+use rex_explorer_core::git::diff::DiffPair;
+use rex_explorer_core::git::exec::{GitCommand, TIMEOUT_PROBE};
+use rex_explorer_core::git::refs::{GitRef, refs};
+use rex_explorer_core::git::repo::{Oid, RepoPath, RepositoryContext, is_shallow};
+use rex_explorer_core::git::status::{GitStatus, status};
+use rex_explorer_core::git::write;
+
+use serde_json::{Value, json};
+
+use super::socket;
+use super::state::{GitWorkspaceState, GraphSearch};
+use crate::lock;
+
+/// User-visible error when another workspace window holds the repository lock.
+pub const LOCK_HELD_MESSAGE: &str = "another rex-explorer window is writing to this repository";
+/// Footer notice while a dialog is open.
+pub const DIALOG_NOTICE: &str = "waiting for confirmation…";
+/// Footer notice while a write is running.
+pub const RUNNING_NOTICE: &str = "running git operation…";
+/// How long a result notice replaces the footer hint.
+pub const NOTICE_TTL: Duration = Duration::from_millis(2500);
+/// Maximum wait for one `rex do` dialog call (the user may take a while).
+pub const DIALOG_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+fn short_hash(raw: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in raw.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Per-repository pid lock path (design §6.3):
+/// `<runtime dir>/rex-explorer-git-<hash(repo_root)>.lock`.
+pub fn repo_lock_path(repo_root: &Path) -> PathBuf {
+    let canonical = std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+    let hash = short_hash(&canonical.to_string_lossy());
+    socket::runtime_dir().join(format!("rex-explorer-git-{hash:016x}.lock"))
+}
+
+/// One queued write operation.
+#[derive(Debug, Clone)]
+pub enum WriteJob {
+    Stage {
+        repo: RepositoryContext,
+        paths: Vec<RepoPath>,
+    },
+    Unstage {
+        repo: RepositoryContext,
+        paths: Vec<RepoPath>,
+    },
+    Discard {
+        repo: RepositoryContext,
+        paths: Vec<RepoPath>,
+    },
+    Commit {
+        repo: RepositoryContext,
+        message: String,
+    },
+}
+
+impl WriteJob {
+    pub fn repo_root(&self) -> &Path {
+        match self {
+            WriteJob::Stage { repo, .. }
+            | WriteJob::Unstage { repo, .. }
+            | WriteJob::Discard { repo, .. }
+            | WriteJob::Commit { repo, .. } => &repo.root,
+        }
+    }
+
+    /// Success notice text for the footer.
+    pub fn label(&self) -> String {
+        match self {
+            WriteJob::Stage { paths, .. } => format!("staged {} file(s)", paths.len()),
+            WriteJob::Unstage { paths, .. } => format!("unstaged {} file(s)", paths.len()),
+            WriteJob::Discard { paths, .. } => format!("discarded {} file(s)", paths.len()),
+            WriteJob::Commit { .. } => "committed".to_string(),
+        }
+    }
+
+    fn execute(self) -> Result<String, String> {
+        let label = self.label();
+        let result = match self {
+            WriteJob::Stage { repo, paths } => write::stage(&repo, &paths),
+            WriteJob::Unstage { repo, paths } => write::unstage(&repo, &paths),
+            WriteJob::Discard { repo, paths } => {
+                let before = status(&repo).map_err(|error| error.to_string())?;
+                write::discard(&repo, &paths).map_err(|error| error.to_string())?;
+                return match status(&repo) {
+                    Ok(after) => Ok(discard_label(&before, &after, &paths)),
+                    Err(_) => Ok(label),
+                };
+            }
+            WriteJob::Commit { repo, message } => write::commit(&repo, &message),
+        };
+        result.map(|()| label).map_err(|error| error.to_string())
+    }
+}
+
+/// Result of one queued job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteCompletion {
+    pub label: String,
+    pub result: Result<(), String>,
+}
+
+/// One background writer thread per pane.
+pub struct GitWriter {
+    tx: mpsc::Sender<WriteJob>,
+    rx: mpsc::Receiver<WriteCompletion>,
+}
+
+impl GitWriter {
+    pub fn spawn() -> Self {
+        let (tx, job_rx) = mpsc::channel::<WriteJob>();
+        let (result_tx, rx) = mpsc::channel::<WriteCompletion>();
+        std::thread::spawn(move || {
+            while let Ok(job) = job_rx.recv() {
+                let fallback = job.label();
+                let result = run_locked(job);
+                let label = match &result {
+                    Ok(label) => label.clone(),
+                    Err(_) => fallback,
+                };
+                let completion = WriteCompletion {
+                    label,
+                    result: result.map(|_| ()),
+                };
+                if result_tx.send(completion).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { tx, rx }
+    }
+
+    pub fn submit(&self, job: WriteJob) -> bool {
+        self.tx.send(job).is_ok()
+    }
+
+    pub fn try_recv(&self) -> Option<WriteCompletion> {
+        self.rx.try_recv().ok()
+    }
+
+    pub fn recv_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<WriteCompletion, mpsc::RecvTimeoutError> {
+        self.rx.recv_timeout(timeout)
+    }
+}
+
+fn path_signature(status: &GitStatus, path: &RepoPath) -> Vec<String> {
+    let mut out = Vec::new();
+    for (side, changes) in [("staged", &status.staged), ("unstaged", &status.unstaged)] {
+        for change in changes {
+            if change.path == *path || change.old_path.as_ref() == Some(path) {
+                out.push(format!(
+                    "{side}:{:?}:{}:{:?}:{:?}:{:?}:{}",
+                    change.kind,
+                    change.path,
+                    change.old_path,
+                    change.additions,
+                    change.deletions,
+                    change.binary
+                ));
+            }
+        }
+    }
+    if status.untracked.contains(path) {
+        out.push("untracked".to_string());
+    }
+    if status.conflicted.contains(path) {
+        out.push("conflicted".to_string());
+    }
+    out
+}
+
+/// Report what `git restore --worktree` actually changed by comparing the
+/// path's status before and after the write.
+fn discard_label(before: &GitStatus, after: &GitStatus, paths: &[RepoPath]) -> String {
+    let changed = paths
+        .iter()
+        .filter(|path| path_signature(before, path) != path_signature(after, path))
+        .count();
+    let total = paths.len();
+    if changed == 0 {
+        if total == 1 {
+            "no changes discarded (1 file unchanged)".to_string()
+        } else {
+            format!("no changes discarded ({total} files unchanged)")
+        }
+    } else if changed == total {
+        format!("discarded {total} file(s)")
+    } else {
+        format!("discarded {changed} of {total} file(s)")
+    }
+}
+
+fn run_locked(job: WriteJob) -> Result<String, String> {
+    let dir = socket::runtime_dir();
+    lock::ensure_private_dir(&dir).map_err(|error| error.to_string())?;
+    let lock_path = repo_lock_path(job.repo_root());
+    // A short wait absorbs an fd briefly inherited by a concurrently spawned
+    // child before its CLOEXEC close on exec; a real other writer still fails
+    // visibly after this window.
+    let _guard = lock::acquire(&lock_path, Duration::from_millis(250)).map_err(|error| {
+        if error.to_string().contains("held") {
+            LOCK_HELD_MESSAGE.to_string()
+        } else {
+            error.to_string()
+        }
+    })?;
+    job.execute()
+}
+
+/// One background read job. Results carry the generation they were issued
+/// under so the pane can drop stale answers (design §6.4).
+#[derive(Debug, Clone)]
+pub enum ReadJob {
+    Changes {
+        generation: u64,
+        repo: RepositoryContext,
+    },
+    Diff {
+        generation: u64,
+        repo: RepositoryContext,
+        pair: DiffPair,
+        path: RepoPath,
+        old_path: Option<RepoPath>,
+        context: Option<usize>,
+    },
+    GraphPage {
+        generation: u64,
+        repo: RepositoryContext,
+        skip: usize,
+        limit: usize,
+    },
+    CommitDetail {
+        generation: u64,
+        repo: RepositoryContext,
+        oid: Oid,
+    },
+}
+
+/// Result of one background read.
+#[derive(Debug, Clone)]
+pub enum ReadResult {
+    Changes {
+        generation: u64,
+        repo_root: PathBuf,
+        result: Result<(GitStatus, Option<Oid>), String>,
+    },
+    Diff {
+        generation: u64,
+        repo_root: PathBuf,
+        pair: DiffPair,
+        path: RepoPath,
+        old_path: Option<RepoPath>,
+        result: Result<Option<crate::diff::FileDiff>, String>,
+    },
+    GraphPage {
+        generation: u64,
+        repo_root: PathBuf,
+        skip: usize,
+        result: Result<(CommitPage, bool), String>,
+    },
+    CommitDetail {
+        generation: u64,
+        repo_root: PathBuf,
+        oid: Oid,
+        result: Result<(CommitDetail, Vec<GitRef>), String>,
+    },
+}
+
+/// One background reader thread per pane; reads never run on the render
+/// loop. The writer is separate, so reads keep working during writes.
+pub struct GitReader {
+    tx: mpsc::Sender<ReadJob>,
+    rx: mpsc::Receiver<ReadResult>,
+}
+
+impl GitReader {
+    pub fn spawn() -> Self {
+        let (tx, job_rx) = mpsc::channel::<ReadJob>();
+        let (result_tx, rx) = mpsc::channel::<ReadResult>();
+        std::thread::spawn(move || {
+            while let Ok(job) = job_rx.recv() {
+                let result = match job {
+                    ReadJob::Changes { generation, repo } => {
+                        let repo_root = repo.root.clone();
+                        let value = status(&repo)
+                            .map(|status| (status, head_oid(&repo.root)))
+                            .map_err(|error| error.to_string());
+                        ReadResult::Changes {
+                            generation,
+                            repo_root,
+                            result: value,
+                        }
+                    }
+                    ReadJob::CommitDetail {
+                        generation,
+                        repo,
+                        oid,
+                    } => {
+                        let repo_root = repo.root.clone();
+                        let result = show(&repo, &oid)
+                            .map(|detail| (detail, refs(&repo).unwrap_or_default()))
+                            .map_err(|error| error.to_string());
+                        ReadResult::CommitDetail {
+                            generation,
+                            repo_root,
+                            oid,
+                            result,
+                        }
+                    }
+                    ReadJob::GraphPage {
+                        generation,
+                        repo,
+                        skip,
+                        limit,
+                    } => {
+                        let repo_root = repo.root.clone();
+                        let result = log_page(
+                            &repo,
+                            LogQuery {
+                                all: true,
+                                limit,
+                                skip,
+                            },
+                        )
+                        .map(|page| (page, is_shallow(&repo.root)))
+                        .map_err(|error| error.to_string());
+                        ReadResult::GraphPage {
+                            generation,
+                            repo_root,
+                            skip,
+                            result,
+                        }
+                    }
+                    ReadJob::Diff {
+                        generation,
+                        repo,
+                        pair,
+                        path,
+                        old_path,
+                        context,
+                    } => {
+                        let result = crate::diff::diff_pair(
+                            &repo.root,
+                            &pair,
+                            &path,
+                            old_path.as_ref(),
+                            context,
+                        )
+                        .map_err(|error| error.to_string());
+                        ReadResult::Diff {
+                            generation,
+                            repo_root: repo.root,
+                            pair,
+                            path,
+                            old_path,
+                            result,
+                        }
+                    }
+                };
+                if result_tx.send(result).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { tx, rx }
+    }
+
+    pub fn submit(&self, job: ReadJob) -> bool {
+        self.tx.send(job).is_ok()
+    }
+
+    pub fn try_recv(&self) -> Option<ReadResult> {
+        self.rx.try_recv().ok()
+    }
+
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<ReadResult, mpsc::RecvTimeoutError> {
+        self.rx.recv_timeout(timeout)
+    }
+}
+
+/// Resolve HEAD's commit id, or `None` on an unborn branch.
+fn head_oid(root: &Path) -> Option<Oid> {
+    let out = GitCommand::read(root, ["rev-parse", "--verify", "--quiet", "HEAD"])
+        .timeout(TIMEOUT_PROBE)
+        .run()
+        .ok()?;
+    if out.truncated {
+        return None;
+    }
+    Oid::new(String::from_utf8_lossy(&out.stdout).trim()).ok()
+}
+
+/// One operation result kept in the workspace state (full error text).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperationResult {
+    pub ok: bool,
+    pub message: String,
+}
+
+/// Write/dialog state for the pane.
+#[derive(Debug, Clone, Default)]
+pub struct OperationState {
+    pub running: bool,
+    pub dialog_open: bool,
+    pub last_result: Option<OperationResult>,
+    /// When `last_result` arrived, used to expire the footer notice.
+    pub result_at: Option<Instant>,
+}
+
+impl OperationState {
+    /// Footer text for an in-flight state, if any.
+    pub fn active_notice(&self) -> Option<&'static str> {
+        if self.dialog_open {
+            Some(DIALOG_NOTICE)
+        } else if self.running {
+            Some(RUNNING_NOTICE)
+        } else {
+            None
+        }
+    }
+
+    /// Clear a result notice older than [`NOTICE_TTL`].
+    pub fn expire_notice(&mut self, now: Instant) {
+        if let Some(at) = self.result_at
+            && now.saturating_duration_since(at) >= NOTICE_TTL
+        {
+            self.last_result = None;
+            self.result_at = None;
+        }
+    }
+
+    fn set_notice(&mut self, ok: bool, message: impl Into<String>, now: Instant) {
+        self.last_result = Some(OperationResult {
+            ok,
+            message: message.into(),
+        });
+        self.result_at = Some(now);
+    }
+}
+
+/// Show a footer result notice (used by Copy SHA and other pane actions).
+pub fn show_notice(
+    state: &mut GitWorkspaceState,
+    ok: bool,
+    message: impl Into<String>,
+    now: Instant,
+) {
+    state.op.set_notice(ok, message, now);
+}
+
+/// Refuse a write or dialog action while one is already running or open,
+/// leaving a footer notice.
+pub fn refuse_if_busy(state: &mut GitWorkspaceState, now: Instant) -> Option<String> {
+    let reason = if state.op.dialog_open {
+        "a dialog is already open".to_string()
+    } else if state.op.running {
+        "a git operation is already running".to_string()
+    } else {
+        return None;
+    };
+    state.op.set_notice(false, reason.clone(), now);
+    Some(reason)
+}
+
+/// Mark a write as running (or refuse with a notice while busy).
+pub fn begin_write(state: &mut GitWorkspaceState, now: Instant) -> Result<(), String> {
+    if let Some(reason) = refuse_if_busy(state, now) {
+        return Err(reason);
+    }
+    state.op.running = true;
+    state.op.last_result = None;
+    state.op.result_at = None;
+    Ok(())
+}
+
+/// Apply a finished write: clear `running`, show the result notice, and bump
+/// the repository generation so the current view's queries refresh.
+pub fn finish_write(state: &mut GitWorkspaceState, completion: WriteCompletion, now: Instant) {
+    state.op.running = false;
+    match completion.result {
+        Ok(()) => state.op.set_notice(true, completion.label, now),
+        Err(error) => state.op.set_notice(false, error, now),
+    }
+    state.bump_generation();
+}
+
+/// Arguments for the `explorer_git_confirm` Lua action (design §11.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmRequest {
+    pub title: String,
+    pub detail: Option<String>,
+    pub confirm: String,
+    pub danger: bool,
+}
+
+/// Arguments for the `explorer_git_input` Lua action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputRequest {
+    pub title: String,
+    pub placeholder: Option<String>,
+    pub value: Option<String>,
+}
+
+fn plural(count: usize, singular: &str) -> String {
+    if count == 1 {
+        format!("1 {singular}")
+    } else {
+        format!("{count} {singular}s")
+    }
+}
+
+/// Discard confirmation naming the file count and stating that untracked
+/// files are not affected (design §11.2/§11.3).
+pub fn discard_confirmation(paths: &[RepoPath]) -> ConfirmRequest {
+    let count = paths.len();
+    ConfirmRequest {
+        title: format!("Discard changes in {}?", plural(count, "file")),
+        detail: Some("This cannot be undone. Untracked files are not affected.".to_string()),
+        confirm: format!("Discard {}", plural(count, "file")),
+        danger: true,
+    }
+}
+
+/// Commit message input dialog.
+pub fn commit_input_request() -> InputRequest {
+    InputRequest {
+        title: "Commit message".to_string(),
+        placeholder: Some("Describe the change".to_string()),
+        value: None,
+    }
+}
+
+/// Commit Graph search input dialog.
+pub fn find_commit_input_request() -> InputRequest {
+    InputRequest {
+        title: "Find commit".to_string(),
+        placeholder: Some("Search subject, author, or SHA".to_string()),
+        value: None,
+    }
+}
+
+/// Commit confirmation after the message is known.
+pub fn commit_confirmation(staged_count: usize, subject: &str) -> ConfirmRequest {
+    ConfirmRequest {
+        title: format!("Commit {}?", plural(staged_count, "staged file")),
+        detail: None,
+        confirm: format!("Commit \"{subject}\""),
+        danger: false,
+    }
+}
+
+fn resolve_rex_bin() -> String {
+    crate::panel::resolve_rex_bin()
+}
+
+fn read_pipe<R: Read + Send + 'static>(mut pipe: R, cap: usize) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match pipe.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let remaining = cap.saturating_sub(out.len());
+                    if n > remaining {
+                        out.extend_from_slice(&buf[..remaining]);
+                    } else {
+                        out.extend_from_slice(&buf[..n]);
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        let _ = tx.send(out);
+    });
+    rx
+}
+
+fn kill_dialog_child(child: &mut std::process::Child, pid: u32) {
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(-(pid as i32), libc::SIGKILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn rex_do_json_with_timeout(
+    bin: &str,
+    session: &str,
+    action: &str,
+    args: &Value,
+    timeout: Duration,
+) -> Option<Value> {
+    let mut command = Command::new(bin);
+    command
+        .args([
+            "do",
+            "--json",
+            "--autostart=false",
+            "-s",
+            session,
+            action,
+            "--args",
+        ])
+        .arg(args.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command.spawn().ok()?;
+    let pid = child.id();
+    let stdout_rx = child.stdout.take().map(|pipe| read_pipe(pipe, 1024 * 1024));
+    let stderr_rx = child.stderr.take().map(|pipe| read_pipe(pipe, 64 * 1024));
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() >= deadline => {
+                kill_dialog_child(&mut child, pid);
+                return None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+            Err(_) => {
+                kill_dialog_child(&mut child, pid);
+                return None;
+            }
+        }
+    };
+    let remaining = deadline
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_millis(100));
+    let stdout = stdout_rx?.recv_timeout(remaining).ok()?;
+    if let Some(rx) = stderr_rx {
+        let _ = rx.recv_timeout(remaining);
+    }
+    if !status.success() {
+        return None;
+    }
+    serde_json::from_slice::<Value>(&stdout).ok()
+}
+
+/// Run `rex do --json --autostart=false -s <session> <action> --args <json>`
+/// and parse its JSON result. Bounded by [`DIALOG_TIMEOUT`] with a
+/// process-group kill; any failure or timeout is `None` (treated as "no").
+fn rex_do_json(bin: &str, session: &str, action: &str, args: &Value) -> Option<Value> {
+    rex_do_json_with_timeout(bin, session, action, args, DIALOG_TIMEOUT)
+}
+
+/// Copy `text` to the system clipboard through a platform tool when one is
+/// present. Returns false when no clipboard tool succeeded (caller shows the
+/// SHA in the notice instead).
+pub fn copy_to_clipboard(text: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    let candidates: &[(&str, &[&str])] = &[("pbcopy", &[])];
+    #[cfg(target_os = "linux")]
+    let candidates: &[(&str, &[&str])] =
+        &[("wl-copy", &[]), ("xclip", &["-selection", "clipboard"])];
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let candidates: &[(&str, &[&str])] = &[];
+    for (bin, args) in candidates {
+        let mut command = Command::new(bin);
+        command
+            .args(*args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let Ok(mut child) = command.spawn() else {
+            continue;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let pid = child.id();
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if status.success() {
+                        return true;
+                    }
+                    break;
+                }
+                Ok(None) if Instant::now() >= deadline => {
+                    kill_dialog_child(&mut child, pid);
+                    break;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+                Err(_) => {
+                    kill_dialog_child(&mut child, pid);
+                    break;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Footer notice produced by a finished clipboard copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardNotice {
+    pub message: String,
+}
+
+/// Serial worker for Copy SHA so a slow clipboard helper never blocks the
+/// render/input thread.
+pub struct ClipboardWorker {
+    tx: mpsc::Sender<String>,
+    rx: mpsc::Receiver<ClipboardNotice>,
+}
+
+impl ClipboardWorker {
+    pub fn spawn() -> Self {
+        Self::spawn_with(copy_to_clipboard)
+    }
+
+    pub(crate) fn spawn_with(copy: impl Fn(&str) -> bool + Send + 'static) -> Self {
+        let (tx, job_rx) = mpsc::channel::<String>();
+        let (result_tx, rx) = mpsc::channel::<ClipboardNotice>();
+        std::thread::spawn(move || {
+            while let Ok(sha) = job_rx.recv() {
+                let copied = copy(&sha);
+                let message = if copied {
+                    let short: String = sha.chars().take(7).collect();
+                    format!("copied {short}")
+                } else {
+                    format!("SHA {sha}")
+                };
+                if result_tx.send(ClipboardNotice { message }).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { tx, rx }
+    }
+
+    pub fn submit(&self, sha: String) -> bool {
+        self.tx.send(sha).is_ok()
+    }
+
+    pub fn try_recv(&self) -> Option<ClipboardNotice> {
+        self.rx.try_recv().ok()
+    }
+}
+
+/// A dialog result only proceeds when no `why` reason is set.
+fn why_set(value: &Value) -> bool {
+    match value.get("why") {
+        None | Some(Value::Null) => false,
+        Some(Value::String(reason)) => !reason.is_empty(),
+        Some(_) => true,
+    }
+}
+
+/// Run a confirm dialog. Only `confirmed: true` with no `why` proceeds.
+pub fn run_confirm_with_bin(bin: &str, session: &str, request: &ConfirmRequest) -> bool {
+    let args = json!({
+        "title": request.title,
+        "detail": request.detail,
+        "confirm": request.confirm,
+        "danger": request.danger,
+    });
+    let Some(value) = rex_do_json(bin, session, "explorer_git_confirm", &args) else {
+        return false;
+    };
+    if why_set(&value) {
+        return false;
+    }
+    value.get("confirmed").and_then(Value::as_bool) == Some(true)
+}
+
+pub fn run_confirm(session: &str, request: &ConfirmRequest) -> bool {
+    run_confirm_with_bin(&resolve_rex_bin(), session, request)
+}
+
+/// Run a text input dialog. Only non-empty text with no `why` proceeds.
+pub fn run_input_with_bin(bin: &str, session: &str, request: &InputRequest) -> Option<String> {
+    let args = json!({
+        "title": request.title,
+        "placeholder": request.placeholder,
+        "value": request.value,
+    });
+    let value = rex_do_json(bin, session, "explorer_git_input", &args)?;
+    if why_set(&value) {
+        return None;
+    }
+    let text = value.get("text").and_then(Value::as_str)?;
+    if text.trim().is_empty() {
+        return None;
+    }
+    Some(text.to_string())
+}
+
+pub fn run_input(session: &str, request: &InputRequest) -> Option<String> {
+    run_input_with_bin(&resolve_rex_bin(), session, request)
+}
+
+/// A background dialog flow (design §11.3).
+#[derive(Debug, Clone)]
+pub enum DialogJob {
+    Discard {
+        repo: RepositoryContext,
+        paths: Vec<RepoPath>,
+    },
+    Commit {
+        repo: RepositoryContext,
+    },
+    FindCommit,
+}
+
+/// What the pane should do after a dialog flow finishes.
+#[derive(Debug, Clone)]
+pub enum DialogOutcome {
+    Discard {
+        repo: RepositoryContext,
+        paths: Vec<RepoPath>,
+    },
+    Commit {
+        repo: RepositoryContext,
+        message: String,
+    },
+    FindCommit {
+        query: String,
+    },
+    Cancelled,
+    Failed(String),
+}
+
+/// Execute one dialog flow with an explicit rex binary (test seam).
+pub fn run_dialog_job_with_bin(bin: &str, session: &str, job: DialogJob) -> DialogOutcome {
+    match job {
+        DialogJob::Discard { repo, paths } => {
+            let request = discard_confirmation(&paths);
+            if run_confirm_with_bin(bin, session, &request) {
+                DialogOutcome::Discard { repo, paths }
+            } else {
+                DialogOutcome::Cancelled
+            }
+        }
+        DialogJob::FindCommit => {
+            match run_input_with_bin(bin, session, &find_commit_input_request()) {
+                Some(query) => DialogOutcome::FindCommit { query },
+                None => DialogOutcome::Cancelled,
+            }
+        }
+        DialogJob::Commit { repo } => {
+            let Some(message) = run_input_with_bin(bin, session, &commit_input_request()) else {
+                return DialogOutcome::Cancelled;
+            };
+            let staged = match status(&repo) {
+                Ok(status) => status.staged.len(),
+                Err(error) => return DialogOutcome::Failed(error.to_string()),
+            };
+            if staged == 0 {
+                return DialogOutcome::Failed("nothing staged".to_string());
+            }
+            let subject = message.lines().next().unwrap_or("").trim().to_string();
+            let request = commit_confirmation(staged, &subject);
+            if run_confirm_with_bin(bin, session, &request) {
+                DialogOutcome::Commit { repo, message }
+            } else {
+                DialogOutcome::Cancelled
+            }
+        }
+    }
+}
+
+/// Execute one dialog flow using the resolved `rex` binary.
+pub fn run_dialog_job(session: &str, job: DialogJob) -> DialogOutcome {
+    run_dialog_job_with_bin(&resolve_rex_bin(), session, job)
+}
+
+/// Submit a write job after checking that no write/dialog is active.
+pub fn submit_write(
+    state: &mut GitWorkspaceState,
+    writer: &GitWriter,
+    job: WriteJob,
+    now: Instant,
+) -> Result<(), String> {
+    begin_write(state, now)?;
+    if !writer.submit(job) {
+        let message = "the git writer is not running".to_string();
+        state.op.running = false;
+        state.op.set_notice(false, message.clone(), now);
+        return Err(message);
+    }
+    Ok(())
+}
+
+/// Start a dialog flow on a background thread, refusing while busy.
+pub fn start_dialog(
+    state: &mut GitWorkspaceState,
+    dialog_tx: &mpsc::Sender<DialogOutcome>,
+    session: &str,
+    job: DialogJob,
+    now: Instant,
+) -> Result<(), String> {
+    if let Some(reason) = refuse_if_busy(state, now) {
+        return Err(reason);
+    }
+    state.op.dialog_open = true;
+    state.op.last_result = None;
+    state.op.result_at = None;
+    let tx = dialog_tx.clone();
+    let session = session.to_string();
+    std::thread::spawn(move || {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_dialog_job(&session, job)
+        }))
+        .unwrap_or_else(|_| DialogOutcome::Failed("dialog failed".to_string()));
+        let _ = tx.send(outcome);
+    });
+    Ok(())
+}
+
+/// Apply a finished dialog flow: clear the dialog state and either start the
+/// confirmed write or show the failure notice. Cancelled changes nothing.
+pub fn finish_dialog(
+    state: &mut GitWorkspaceState,
+    outcome: DialogOutcome,
+    writer: &GitWriter,
+    now: Instant,
+) {
+    state.op.dialog_open = false;
+    match outcome {
+        DialogOutcome::Discard { repo, paths } => {
+            let _ = submit_write(state, writer, WriteJob::Discard { repo, paths }, now);
+        }
+        DialogOutcome::Commit { repo, message } => {
+            let _ = submit_write(state, writer, WriteJob::Commit { repo, message }, now);
+        }
+        DialogOutcome::FindCommit { query } => {
+            state.graph_search = Some(GraphSearch {
+                query,
+                pending: false,
+                cursor: None,
+                needs_resolve: true,
+            });
+        }
+        DialogOutcome::Cancelled => {}
+        DialogOutcome::Failed(error) => state.op.set_notice(false, error, now),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git_workspace::state::{ChangesFilter, ViewState};
+    use rex_explorer_core::git::repo::discover;
+    use std::process::Command;
+
+    fn git_available() -> bool {
+        Command::new("git")
+            .arg("--version")
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false)
+    }
+
+    fn git_ok(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "init.defaultBranch=main",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .expect("git spawns");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn test_repo() -> (tempfile::TempDir, RepositoryContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        git_ok(&root, &["init", "-q", "-b", "main"]);
+        git_ok(&root, &["config", "user.name", "Test"]);
+        git_ok(&root, &["config", "user.email", "test@example.com"]);
+        git_ok(&root, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(root.join("a.txt"), "a\n").unwrap();
+        git_ok(&root, &["add", "a.txt"]);
+        git_ok(&root, &["commit", "-q", "-m", "init"]);
+        let ctx = discover(&root).unwrap();
+        (tmp, ctx)
+    }
+
+    fn test_state(ctx: RepositoryContext) -> GitWorkspaceState {
+        GitWorkspaceState::with_view(
+            ctx,
+            ViewState::Changes {
+                filter: ChangesFilter::All,
+                selected: None,
+                scroll: 0,
+            },
+        )
+    }
+
+    #[test]
+    fn jobs_run_serially_and_second_window_lock_fails_visibly() {
+        if !git_available() {
+            return;
+        }
+        let (_tmp, ctx) = test_repo();
+        let writer = GitWriter::spawn();
+        std::fs::write(ctx.root.join("b.txt"), "b\n").unwrap();
+        std::fs::write(ctx.root.join("c.txt"), "c\n").unwrap();
+        assert!(writer.submit(WriteJob::Stage {
+            repo: ctx.clone(),
+            paths: vec![RepoPath::new("b.txt").unwrap()],
+        }));
+        assert!(writer.submit(WriteJob::Stage {
+            repo: ctx.clone(),
+            paths: vec![RepoPath::new("c.txt").unwrap()],
+        }));
+        let first = writer
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first job completes");
+        let second = writer
+            .recv_timeout(Duration::from_secs(5))
+            .expect("second job completes");
+        assert!(first.result.is_ok(), "{first:?}");
+        assert!(second.result.is_ok(), "{second:?}");
+        let status = rex_explorer_core::git::status::status(&ctx).unwrap();
+        assert_eq!(status.staged.len(), 2, "both files staged");
+
+        // Another window holding the repository lock makes a write fail
+        // visibly with the exact lock message.
+        lock::ensure_private_dir(&socket::runtime_dir()).unwrap();
+        let held = lock::acquire(&repo_lock_path(&ctx.root), Duration::from_millis(0)).unwrap();
+        std::fs::write(ctx.root.join("d.txt"), "d\n").unwrap();
+        assert!(writer.submit(WriteJob::Stage {
+            repo: ctx.clone(),
+            paths: vec![RepoPath::new("d.txt").unwrap()],
+        }));
+        let blocked = writer
+            .recv_timeout(Duration::from_secs(5))
+            .expect("blocked job completes");
+        assert_eq!(
+            blocked.result,
+            Err(LOCK_HELD_MESSAGE.to_string()),
+            "second window must get the visible lock error"
+        );
+        drop(held);
+        let status = rex_explorer_core::git::status::status(&ctx).unwrap();
+        assert!(
+            !status
+                .staged
+                .iter()
+                .any(|c| c.path == RepoPath::new("d.txt").unwrap()),
+            "blocked write must not touch the index"
+        );
+    }
+
+    #[test]
+    fn discard_notice_reports_what_git_actually_changed() {
+        if !git_available() {
+            return;
+        }
+        let (_tmp, ctx) = test_repo();
+        let writer = GitWriter::spawn();
+        let a = RepoPath::new("a.txt").unwrap();
+
+        // Unstaged edit: discard restores the file and reports one file.
+        std::fs::write(ctx.root.join("a.txt"), "changed\n").unwrap();
+        assert!(writer.submit(WriteJob::Discard {
+            repo: ctx.clone(),
+            paths: vec![a.clone()],
+        }));
+        let completion = writer.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(completion.result.is_ok(), "{completion:?}");
+        assert_eq!(completion.label, "discarded 1 file(s)");
+        assert_eq!(
+            std::fs::read_to_string(ctx.root.join("a.txt")).unwrap(),
+            "a\n"
+        );
+
+        // Staged-only modification: restore --worktree changes nothing, and
+        // the notice says so instead of claiming a file was discarded.
+        std::fs::write(ctx.root.join("a.txt"), "staged\n").unwrap();
+        git_ok(&ctx.root, &["add", "a.txt"]);
+        assert!(writer.submit(WriteJob::Discard {
+            repo: ctx.clone(),
+            paths: vec![a.clone()],
+        }));
+        let completion = writer.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(completion.result.is_ok(), "{completion:?}");
+        assert!(
+            completion.label.contains("no changes discarded"),
+            "unchanged path must be reported: {:?}",
+            completion.label
+        );
+        assert_eq!(
+            std::fs::read_to_string(ctx.root.join("a.txt")).unwrap(),
+            "staged\n"
+        );
+
+        // MM: discarding the unstaged side clears only the worktree edit.
+        std::fs::write(ctx.root.join("a.txt"), "unstaged\n").unwrap();
+        assert!(writer.submit(WriteJob::Discard {
+            repo: ctx.clone(),
+            paths: vec![a],
+        }));
+        let completion = writer.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(completion.result.is_ok(), "{completion:?}");
+        assert_eq!(completion.label, "discarded 1 file(s)");
+        assert_eq!(
+            std::fs::read_to_string(ctx.root.join("a.txt")).unwrap(),
+            "staged\n"
+        );
+        let st = status(&ctx).unwrap();
+        assert_eq!(st.staged.len(), 1, "staged edit kept: {st:?}");
+        assert!(st.unstaged.is_empty(), "unstaged edit discarded: {st:?}");
+    }
+
+    #[test]
+    fn writer_runs_commit_with_message_on_stdin() {
+        if !git_available() {
+            return;
+        }
+        let (_tmp, ctx) = test_repo();
+        let writer = GitWriter::spawn();
+        std::fs::write(ctx.root.join("a.txt"), "changed\n").unwrap();
+        assert!(writer.submit(WriteJob::Stage {
+            repo: ctx.clone(),
+            paths: vec![RepoPath::new("a.txt").unwrap()],
+        }));
+        let staged = writer.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(staged.result.is_ok(), "{staged:?}");
+        assert!(writer.submit(WriteJob::Commit {
+            repo: ctx.clone(),
+            message: "feat: writer commit\n".into(),
+        }));
+        let committed = writer.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(committed.result.is_ok(), "{committed:?}");
+        let body = Command::new("git")
+            .current_dir(&ctx.root)
+            .args(["log", "-1", "--format=%s"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&body.stdout).trim(),
+            "feat: writer commit"
+        );
+    }
+
+    #[test]
+    fn generation_bumps_after_write_and_busy_actions_are_refused() {
+        let (_tmp, ctx) = test_repo();
+        let mut state = test_state(ctx);
+        let now = Instant::now();
+        begin_write(&mut state, now).unwrap();
+        assert!(state.op.running);
+        // While a write runs, another write/dialog action is refused with a notice.
+        let refused = refuse_if_busy(&mut state, now).expect("running write refuses");
+        assert!(refused.contains("already running"), "{refused}");
+        assert!(state.op.last_result.as_ref().is_some_and(|r| !r.ok));
+
+        let before = state.generation;
+        finish_write(
+            &mut state,
+            WriteCompletion {
+                label: "staged 1 file(s)".into(),
+                result: Ok(()),
+            },
+            now,
+        );
+        assert_eq!(state.generation, before + 1, "generation bumps after write");
+        assert!(!state.op.running);
+        assert!(state.op.last_result.as_ref().is_some_and(|r| r.ok));
+
+        // An open dialog also refuses writes.
+        state.op.dialog_open = true;
+        assert!(begin_write(&mut state, now).is_err());
+        assert!(!state.op.running, "refused write must not start");
+        assert!(state.op.last_result.as_ref().is_some_and(|r| !r.ok));
+
+        // The notice expires after 2.5 s.
+        state.op.expire_notice(now + Duration::from_millis(2500));
+        assert!(state.op.last_result.is_none());
+    }
+
+    fn write_script(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn fake_rex(dir: &Path, body: &str) -> PathBuf {
+        let script = dir.join("fake-rex");
+        write_script(&script, body);
+        script
+    }
+
+    #[test]
+    fn confirm_dialog_only_proceeds_on_confirmed_true_without_why() {
+        let tmp = tempfile::tempdir().unwrap();
+        let request = ConfirmRequest {
+            title: "Discard 1 file?".into(),
+            detail: Some("d".into()),
+            confirm: "Discard 1 file".into(),
+            danger: true,
+        };
+        let cases = [
+            (
+                r#"#!/bin/sh
+printf '{"confirmed":true}\n'
+"#,
+                true,
+            ),
+            (
+                r#"#!/bin/sh
+printf '{"confirmed":false,"why":"cancelled"}\n'
+"#,
+                false,
+            ),
+            (
+                r#"#!/bin/sh
+printf '{"confirmed":true,"why":"esc"}\n'
+"#,
+                false,
+            ),
+            (
+                r#"#!/bin/sh
+printf 'not json\n'
+"#,
+                false,
+            ),
+            (
+                r#"#!/bin/sh
+printf '{"confirmed":true}\n'
+exit 1
+"#,
+                false,
+            ),
+        ];
+        for (index, (body, expected)) in cases.iter().enumerate() {
+            let bin = fake_rex(tmp.path(), body);
+            assert_eq!(
+                run_confirm_with_bin(bin.to_str().unwrap(), "session:s", &request),
+                *expected,
+                "case {index}"
+            );
+        }
+    }
+
+    #[test]
+    fn input_dialog_only_proceeds_on_non_empty_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        let request = commit_input_request();
+        let cases = [
+            (
+                r#"#!/bin/sh
+printf '{"text":"feat: subject"}\n'
+"#,
+                Some("feat: subject"),
+            ),
+            (
+                r#"#!/bin/sh
+printf '{"text":""}\n'
+"#,
+                None,
+            ),
+            (
+                r#"#!/bin/sh
+printf '{"text":"   "}\n'
+"#,
+                None,
+            ),
+            (
+                r#"#!/bin/sh
+printf '{"text":null,"why":"cancelled"}\n'
+"#,
+                None,
+            ),
+            (
+                r#"#!/bin/sh
+printf '{"text":"msg","why":"esc"}\n'
+"#,
+                None,
+            ),
+            (
+                r#"#!/bin/sh
+printf '{"text":"msg"}\n'
+exit 2
+"#,
+                None,
+            ),
+        ];
+        for (index, (body, expected)) in cases.iter().enumerate() {
+            let bin = fake_rex(tmp.path(), body);
+            let got = run_input_with_bin(bin.to_str().unwrap(), "session:s", &request);
+            assert_eq!(got.as_deref(), *expected, "case {index}");
+        }
+    }
+
+    #[test]
+    fn commit_chain_only_writes_when_input_and_confirm_both_yes() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let (_repo_tmp, ctx) = test_repo();
+        std::fs::write(ctx.root.join("a.txt"), "changed\n").unwrap();
+        git_ok(&ctx.root, &["add", "a.txt"]);
+        let counter = tmp.path().join("calls");
+        // First call is the input dialog, second is the confirm dialog.
+        let script = format!(
+            r#"#!/bin/sh
+n=$(cat {counter:?} 2>/dev/null || echo 0)
+n=$((n + 1))
+echo "$n" > {counter:?}
+case " $* " in
+  *" explorer_git_input "*) printf '{{"text":"feat: subject"}}\n' ;;
+  *" explorer_git_confirm "*)
+    if [ "$n" -ge 2 ] && [ -n "$CONFIRM_YES" ]; then
+      printf '{{"confirmed":true}}\n'
+    else
+      printf '{{"confirmed":false,"why":"cancelled"}}\n'
+    fi ;;
+  *) exit 1 ;;
+esac
+"#
+        );
+        let bin = fake_rex(tmp.path(), &script);
+
+        // Confirm says no: no commit message flows back.
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::Commit { repo: ctx.clone() },
+        );
+        assert!(matches!(outcome, DialogOutcome::Cancelled), "{outcome:?}");
+        let confirm = std::fs::read_to_string(&counter).unwrap();
+        assert_eq!(confirm.trim(), "2", "input then confirm both ran");
+        let writer = GitWriter::spawn();
+        let mut state = test_state(ctx.clone());
+        finish_dialog(&mut state, outcome, &writer, Instant::now());
+        assert!(
+            writer.recv_timeout(Duration::from_millis(100)).is_err(),
+            "cancelled chain must not submit a write"
+        );
+
+        // Both yes: returns the message for the writer.
+        let _ = std::fs::remove_file(&counter);
+        let bin_yes = fake_rex(
+            tmp.path(),
+            &format!(
+                "#!/bin/sh\nCONFIRM_YES=1\n{}",
+                script.trim_start_matches("#!/bin/sh\n")
+            ),
+        );
+        let outcome = run_dialog_job_with_bin(
+            bin_yes.to_str().unwrap(),
+            "session:s",
+            DialogJob::Commit { repo: ctx.clone() },
+        );
+        match &outcome {
+            DialogOutcome::Commit { message, .. } => assert_eq!(message, "feat: subject"),
+            other => panic!("expected commit outcome, got {other:?}"),
+        }
+        let mut state = test_state(ctx.clone());
+        finish_dialog(&mut state, outcome, &writer, Instant::now());
+        let completion = writer
+            .recv_timeout(Duration::from_secs(5))
+            .expect("confirmed commit runs through the writer");
+        assert!(completion.result.is_ok(), "{completion:?}");
+        let subject = Command::new("git")
+            .current_dir(&ctx.root)
+            .args(["log", "-1", "--format=%s"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&subject.stdout).trim(),
+            "feat: subject"
+        );
+    }
+
+    #[test]
+    fn dialog_timeout_kills_process_group_and_returns_no() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pidfile = tmp.path().join("child.pid");
+        let script =
+            format!("#!/bin/sh\necho $$ > {pidfile:?}\nsleep 30 &\necho $! >> {pidfile:?}\nwait\n");
+        let bin = fake_rex(tmp.path(), &script);
+        let start = Instant::now();
+        let got = rex_do_json_with_timeout(
+            bin.to_str().unwrap(),
+            "session:s",
+            "explorer_git_confirm",
+            &json!({}),
+            Duration::from_secs(2),
+        );
+        assert!(got.is_none(), "timed-out dialog is no");
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "timeout must bound the call"
+        );
+        let pid_text = std::fs::read_to_string(&pidfile).expect("child pid written");
+        let pids: Vec<i32> = pid_text
+            .lines()
+            .filter_map(|line| line.trim().parse().ok())
+            .collect();
+        assert_eq!(pids.len(), 2, "shell and sleep pids: {pid_text:?}");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        for child_pid in pids {
+            loop {
+                let alive = unsafe { libc::kill(child_pid, 0) } == 0;
+                if !alive {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "descendant {child_pid} survived the process-group kill"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    #[test]
+    fn finish_dialog_always_clears_dialog_open() {
+        let (_tmp, ctx) = test_repo();
+        let writer = GitWriter::spawn();
+        for outcome in [
+            DialogOutcome::Cancelled,
+            DialogOutcome::Failed("timed out".into()),
+        ] {
+            let mut state = test_state(ctx.clone());
+            state.op.dialog_open = true;
+            finish_dialog(&mut state, outcome, &writer, Instant::now());
+            assert!(!state.op.dialog_open, "dialog_open must always clear");
+        }
+    }
+
+    #[test]
+    fn find_commit_dialog_sets_the_search_query() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = fake_rex(
+            tmp.path(),
+            "#!/bin/sh\nprintf '{\"text\":\"fix parser\"}\\n'\n",
+        );
+        let outcome =
+            run_dialog_job_with_bin(bin.to_str().unwrap(), "session:s", DialogJob::FindCommit);
+        match &outcome {
+            DialogOutcome::FindCommit { query } => assert_eq!(query, "fix parser"),
+            other => panic!("expected find outcome, got {other:?}"),
+        }
+        let (_repo_tmp, ctx) = test_repo();
+        let writer = GitWriter::spawn();
+        let mut state = test_state(ctx);
+        finish_dialog(&mut state, outcome, &writer, Instant::now());
+        let search = state.graph_search.expect("search set");
+        assert_eq!(search.query, "fix parser");
+        assert!(search.needs_resolve);
+    }
+
+    #[test]
+    fn dialog_confirm_text_and_cancel_flow() {
+        let paths = vec![
+            RepoPath::new("a.txt").unwrap(),
+            RepoPath::new("b.txt").unwrap(),
+        ];
+        let request = discard_confirmation(&paths);
+        assert_eq!(request.title, "Discard changes in 2 files?");
+        assert!(request.confirm.contains("2 files"));
+        assert!(
+            request
+                .detail
+                .as_deref()
+                .unwrap()
+                .contains("Untracked files are not affected")
+        );
+        assert!(request.danger);
+
+        let commit = commit_confirmation(3, "feat: x");
+        assert_eq!(commit.title, "Commit 3 staged files?");
+        assert!(commit.confirm.contains("feat: x"));
+    }
+}

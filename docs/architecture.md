@@ -39,8 +39,10 @@ crates/
  ├─ storage          SQLite persistence, append-only migrations, repositories
  ├─ cli              rex-explorer binary, commands, sidebar/viewer/status
  │                   renderers, Rex bridge, history scanner
- │  └─ src/panel/     panel model, sessions, render, run loop, RexClient
- │                    worker, input, menu, files, lifecycle, viewer bridge
+ │  ├─ src/panel/     panel model, sessions, render, run loop, RexClient
+ │  │                 worker, input, menu, files, lifecycle, viewer bridge
+ │  └─ src/git_workspace/  floating Git workspace pane: state, render,
+ │                    input, layer controls, control socket, open path
  ├─ plugin-api       manifest, capabilities, JSON-RPC protocol types
  ├─ plugin-runtime   plugin discovery/validation, process lifecycle, RPC,
  │                   contribution collection, permission policy
@@ -101,6 +103,47 @@ docs/                current documentation; historical notes under docs/archive
   `lifecycle.rs`, and `viewer_bridge.rs` cover context menus, hit/selection
   mapping, tab backfill, and viewer placement. Live width comes from Rex's
   `block size` with an environment/pty fallback (`docs/right-sidebar.md`).
+- **Git workspace pane:** `crates/cli/src/git_workspace/` is the floating
+  layer's interactive pane (`rex-explorer git-workspace`, hidden from help).
+  It renders its own primary-screen frame with the shared Git palette
+  (truecolor when supported, ANSI-16 fallback) and `ESC[K` per
+  row, owns the Changes view (grouped status, line stats, diff preview,
+  Stage/Unstage/Discard…/Commit…/Open diff actions), File Diff view (full
+  scroll, same work-tree actions for work-tree pairs; revision pairs are
+  read-only, Back), Commit Graph view (paged `--date-order --all` history,
+  lane allocator with gap columns, lane cap, refs chips, bottom detail strip,
+  Open details/Copy SHA, search dialog with `n` next), and Commit Detail view
+  (subject/meta/refs/body, changed files with first-parent merge note, diff
+  preview, Copy SHA/Open diff/Go to parent/Back). Navigation uses a Back
+  stack capped at 50; selection is kept by oid/selection, not row index.
+  It handles mouse drag on the
+  title/padding rows and minimize/maximize/close controls through
+  `session.resize_layer` / `session.set_layer_state` /
+  `session.close_layer` (on a background worker), persists bounds after a
+  500 ms quiet period, and listens to one session-scoped `rex events` stream
+  instead of polling `session.view`. A per-block Unix control socket (0600)
+  in a private per-user runtime directory accepts `navigate`/`refresh` JSON
+  lines from the sidebar (64 KiB request cap, 5 s idle close, peer uid check)
+  and writes a per-block state file (0600, recording `window_id` and
+  `block_id`). `ops.rs` owns the single `GitWriter` thread (per-repository
+  `flock` lock), the `GitReader` thread (generation-tagged queries for
+  changes, diffs, graph pages and commit detail; stale results dropped),
+  `OperationState`, and the bounded (5 min, process-group kill) background
+  dialog runner (`rex do --json … explorer_git_confirm` /
+  `explorer_git_input`). All Git commands run with `GIT_LITERAL_PATHSPECS=1`;
+  repository context is refreshed on every generation bump, and work-tree
+  views re-run the bounded status query every 5 s while visible and on
+  focus-in.
+  `git-workspace-open` reuses or creates the layer through
+  `session.new_layer`; Tab3's Repository header, CHANGES rows,
+  COMMITS/BRANCHES/TAGS click targets, and the Lua `explorer_git_open` action
+  all call it. Tab3 also renders compact COMMITS (first 20 of HEAD, 4-lane
+  cap, 5-row preview with a tail row into the Commit Graph), BRANCHES (local
+  then remote, current bold with nonzero upstream
+  ahead/behind), TAGS and display-only STASHES, all stamp-gated with CHANGES.
+  Core Git reads and writes
+  (`stage`/`unstage`/`discard`/`commit`) come from
+  `crates/core/src/git/`.
 - **File viewer:** `crates/cli/src/viewer.rs` renders a line-numbered,
   syntax-highlighted viewport in a separate pane and accepts wheel scrolling.
   For files that differ from Git `HEAD`, `crates/cli/src/diff.rs` (using

@@ -12,6 +12,76 @@ pub struct PanelRunOptions<'a> {
     pub initial_view: PanelView,
 }
 
+/// Per-view scroll offsets: each scrolling view keeps its own position, so
+/// switching to Tab3 starts at Tab3's offset instead of inheriting Tab1's.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct ScrollOffsets {
+    terminal: usize,
+    git: usize,
+}
+
+impl ScrollOffsets {
+    pub(crate) fn get(&self, view: PanelView) -> usize {
+        match view {
+            PanelView::Git => self.git,
+            _ => self.terminal,
+        }
+    }
+
+    pub(crate) fn adjust(&mut self, view: PanelView, delta: isize) {
+        let offset = match view {
+            PanelView::Git => &mut self.git,
+            PanelView::Terminal => &mut self.terminal,
+            _ => return,
+        };
+        *offset = if delta >= 0 {
+            offset.saturating_add(delta as usize)
+        } else {
+            offset.saturating_sub(delta.unsigned_abs())
+        };
+    }
+
+    pub(crate) fn clamp(&mut self, view: PanelView, max_scroll: usize) {
+        match view {
+            PanelView::Git => self.git = self.git.min(max_scroll),
+            PanelView::Terminal => self.terminal = self.terminal.min(max_scroll),
+            _ => {}
+        }
+    }
+}
+
+/// Result of applying pointer motion to the panel's hover state.
+struct HoverUpdate {
+    pointer_shape: &'static str,
+    pointer_changed: bool,
+    redraw: bool,
+}
+
+/// The frame row of the hit under `click`, if any.
+fn hit_row_at(hits: &[HitRow], click: crate::mouse::Click) -> Option<usize> {
+    hits.iter()
+        .find(|hit| hit.covers(click.row, click.col))
+        .map(|hit| hit.row)
+}
+
+/// Update the pointer shape and decide whether the hovered hit row changed.
+/// Only a row change needs a repaint (the bold tail-row highlight follows
+/// the row); motion within one row only updates the pointer cell.
+fn hover_update(
+    hits: &[HitRow],
+    click: crate::mouse::Click,
+    pointer_shape: &'static str,
+    hover_row: Option<usize>,
+) -> HoverUpdate {
+    let row = hit_row_at(hits, click);
+    let desired = if row.is_some() { "pointer" } else { "default" };
+    HoverUpdate {
+        pointer_shape: desired,
+        pointer_changed: desired != pointer_shape,
+        redraw: row != hover_row,
+    }
+}
+
 /// CLI entry for `panel [--project <ID_OR_NAME>] [--refresh N] [--color …]`.
 /// Same loop shape as `render::run_status_with_sections`; the frame is the
 /// composed panel instead of the bare status model.
@@ -59,6 +129,7 @@ pub(crate) fn run_panel_with_client(
         }
     };
     let colorize = color.resolve(io::stdout().is_terminal());
+    let git_palette = crate::git_palette::Palette::detect(colorize);
     let mut side = side;
     // Rex's Kitty graphics support lets each window row show its real native
     // logo asset. Pipe/plain runs and other terminals keep the text glyphs.
@@ -91,6 +162,11 @@ pub(crate) fn run_panel_with_client(
                     None => FileTree::default(),
                 };
             }
+            if initial_view == PanelView::Git {
+                let mut git_cache = GitHeaderCache::new();
+                model.git =
+                    git_cache.refresh(workspace_root(registry, project_ref.as_deref(), session_id));
+            }
             let rule_width = panel_rule_width().unwrap_or(DIVIDER_WIDTH);
             let collapsed = HashSet::new();
             let project_open = HashMap::new();
@@ -104,6 +180,7 @@ pub(crate) fn run_panel_with_client(
                 0,
                 kitty_logos,
                 &crate::history::recent_history(20),
+                git_palette,
             );
             crate::render::begin_synchronized(&mut out, synchronized)?;
             if kitty_logos {
@@ -178,9 +255,9 @@ pub(crate) fn run_panel_with_client(
             let mut collapsed: HashSet<String> = HashSet::new();
             // Project repository expansion is memory-only, like session folds.
             let mut project_open: HashMap<String, bool> = HashMap::new();
-            // Scroll offset of the Tab1 workspace viewport (rows into the
-            // SESSIONS/PROJECTS content); wheel notches adjust it.
-            let mut workspace_scroll = 0usize;
+            // Scroll offsets per view (rows into the SESSIONS/PROJECTS or
+            // Tab3 content); wheel notches adjust the active view's offset.
+            let mut scroll = ScrollOffsets::default();
             // The view and the file tree's own state are memory-only, like
             // the fold set: a panel restarted comes back on the terminal
             // view with no folders open, which is the sane default.
@@ -237,6 +314,27 @@ pub(crate) fn run_panel_with_client(
             let mut history = crate::history::HistoryFeed::default();
             // Transient footer notice for failed external actions.
             let mut action_notice: Option<(String, std::time::Instant)> = None;
+            // Tab3/Files repository resolution and the Git header probe run
+            // on a background worker; the render loop only reads its snapshot.
+            let git_shared: std::sync::Arc<std::sync::Mutex<super::git_view::PanelGitShared>> =
+                std::sync::Arc::new(std::sync::Mutex::new(
+                    super::git_view::PanelGitShared::default(),
+                ));
+            {
+                let initial_project = effective(&explicit_ref);
+                let mut guard = git_shared.lock().unwrap_or_else(|e| e.into_inner());
+                guard.project_ref = initial_project.clone();
+                guard.fallback_root = project_root(registry, initial_project.as_deref());
+                guard.root = workspace_root(registry, initial_project.as_deref(), session_id)
+                    .or_else(|| std::env::current_dir().ok());
+            }
+            let git_worker = super::git_view::PanelGitWorker::spawn(
+                session_id.map(str::to_string),
+                git_shared.clone(),
+                input_tx.clone(),
+                stop.clone(),
+            );
+            let mut last_bg_view = view;
             loop {
                 // Apply finished background Rex actions. A navigation action
                 // starts the debounce window on completion, so clicks that
@@ -311,11 +409,42 @@ pub(crate) fn run_panel_with_client(
                 // disagrees with its real rendering width.
                 let rule_width = panel_rule_width().unwrap_or(DIVIDER_WIDTH);
                 let project_ref = effective(&explicit_ref);
+                {
+                    let mut guard = git_shared.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.project_ref != project_ref {
+                        guard.project_ref = project_ref.clone();
+                        guard.fallback_root = project_root(registry, project_ref.as_deref());
+                        guard.root = guard
+                            .live_root
+                            .clone()
+                            .flatten()
+                            .or_else(|| guard.fallback_root.clone())
+                            .or_else(|| std::env::current_dir().ok());
+                        drop(guard);
+                        git_worker.trigger();
+                    }
+                }
+                if view != last_bg_view {
+                    if matches!(view, PanelView::Files | PanelView::Git) {
+                        git_worker.trigger();
+                    }
+                    last_bg_view = view;
+                }
                 let sessions = if io::stdout().is_terminal() {
                     session_refresh.sessions(session_id, data_dir)
                 } else {
                     list_sessions(session_id)
                 };
+                // The panel's own Rex window, from the session snapshot, for
+                // highlighting the workspace state file's selected file.
+                let own_window_id = own_block().and_then(|own| {
+                    sessions.as_ref().and_then(|list| {
+                        list.iter()
+                            .flat_map(|session| session.tabs.iter())
+                            .find(|tab| tab.blocks.iter().any(|block| block.block_id == own))
+                            .map(|tab| tab.window_id.clone())
+                    })
+                });
                 if io::stdout().is_terminal() {
                     event_watch.sync(session_refresh.is_leader(), || {
                         crate::events::RexEvents::spawn(&resolve_rex_bin(), input_tx.clone())
@@ -328,12 +457,25 @@ pub(crate) fn run_panel_with_client(
                 // the person clicked belongs to this tree.
                 let mut tree_root: Option<std::path::PathBuf> = None;
                 model.view = view;
+                let (bg_root, bg_header) = {
+                    let guard = git_shared.lock().unwrap_or_else(|e| e.into_inner());
+                    (guard.root.clone(), guard.header.clone())
+                };
+                if view == PanelView::Git {
+                    model.git = bg_header;
+                    if let GitHeader::Repository(info) = &mut model.git
+                        && let Some(window_id) = &own_window_id
+                        && let Some(state) =
+                            crate::git_workspace::socket::state_for_window(window_id)
+                    {
+                        super::git_view::apply_workspace_state(info, &state);
+                    }
+                }
                 if view == PanelView::Files {
                     // The tree is rebuilt every tick: a file written by the
                     // shell shows up without a restart, and a folder the
                     // person just folded is expanded in the same pass.
-                    model.files = match workspace_root(registry, project_ref.as_deref(), session_id)
-                    {
+                    model.files = match bg_root {
                         Some(root) => {
                             let mut tree =
                                 refresh_file_tree(last_tree.as_ref(), root.clone(), &expanded);
@@ -368,10 +510,12 @@ pub(crate) fn run_panel_with_client(
                         pane_height,
                         &collapsed,
                         &project_open,
-                        workspace_scroll,
+                        scroll.get(view),
                         kitty_logos,
                         &history,
                         action_notice.as_ref().map(|(message, _)| message.as_str()),
+                        git_palette,
+                        mouse_at.map(|click| (click.row, click.col)),
                     )
                 };
                 // Close a stale context menu if the project disappeared
@@ -388,9 +532,9 @@ pub(crate) fn run_panel_with_client(
                 if let Some(menu) = &project_menu {
                     apply_project_menu_overlay(&mut frame, menu, colorize, rule_width);
                 }
-                // Keep the stored offset inside the range the last frame
-                // actually had (folds/expansion can shrink the content).
-                workspace_scroll = workspace_scroll.min(frame.max_scroll);
+                // Keep the active view's offset inside the range the last
+                // frame actually had (folds/expansion can shrink content).
+                scroll.clamp(view, frame.max_scroll);
                 // Apply buffered inputs against the frame that is about to be
                 // shown: the hits and the text come from the same render, so a
                 // click can never act on a row that has moved since.
@@ -420,9 +564,21 @@ pub(crate) fn run_panel_with_client(
                         continue;
                     }
                     match input {
-                        crate::mouse::PanelInput::Hover(click) => {
+                        crate::mouse::PanelInput::Hover(click)
+                        | crate::mouse::PanelInput::Drag(click) => {
+                            let previous =
+                                mouse_at.and_then(|current| hit_row_at(&frame.hits, current));
+                            let next = hit_row_at(&frame.hits, click);
                             mouse_at = Some(click);
+                            if next != previous {
+                                needs_redraw = true;
+                            }
                         }
+                        crate::mouse::PanelInput::Focus(true) => {
+                            git_worker.status_now();
+                        }
+                        crate::mouse::PanelInput::Focus(false)
+                        | crate::mouse::PanelInput::Release => {}
                         crate::mouse::PanelInput::Key(key) => {
                             if help_open {
                                 if matches!(
@@ -460,14 +616,14 @@ pub(crate) fn run_panel_with_client(
                                     }
                                 }
                                 crate::mouse::Key::PageUp => {
-                                    if view == PanelView::Terminal {
-                                        workspace_scroll = workspace_scroll.saturating_sub(10);
+                                    if matches!(view, PanelView::Terminal | PanelView::Git) {
+                                        scroll.adjust(view, -10);
                                         needs_redraw = true;
                                     }
                                 }
                                 crate::mouse::Key::PageDown => {
-                                    if view == PanelView::Terminal {
-                                        workspace_scroll = workspace_scroll.saturating_add(10);
+                                    if matches!(view, PanelView::Terminal | PanelView::Git) {
+                                        scroll.adjust(view, 10);
                                         needs_redraw = true;
                                     }
                                 }
@@ -565,10 +721,12 @@ pub(crate) fn run_panel_with_client(
                             }
                         }
                         crate::mouse::PanelInput::Wake => {
+                            git_worker.trigger();
                             actions.push(crate::mouse::PanelInput::Wake);
                             needs_redraw = true;
                         }
                         crate::mouse::PanelInput::StructuralWake => {
+                            git_worker.trigger();
                             actions.push(crate::mouse::PanelInput::Wake);
                             // The session's layout changed: the tab backfill
                             // runs on this pass instead of waiting out its
@@ -666,17 +824,15 @@ pub(crate) fn run_panel_with_client(
                 }
                 for input in actions {
                     let crate::mouse::PanelInput::Click(click) = input else {
-                        if let crate::mouse::PanelInput::Scroll(scroll) = input
-                            && view == PanelView::Terminal
+                        if let crate::mouse::PanelInput::Scroll(direction) = input
+                            && matches!(view, PanelView::Terminal | PanelView::Git)
                         {
-                            match scroll {
+                            match direction {
                                 crate::mouse::Scroll::Up => {
-                                    workspace_scroll =
-                                        workspace_scroll.saturating_sub(PANEL_SCROLL_STEP);
+                                    scroll.adjust(view, -(PANEL_SCROLL_STEP as isize));
                                 }
                                 crate::mouse::Scroll::Down => {
-                                    workspace_scroll =
-                                        workspace_scroll.saturating_add(PANEL_SCROLL_STEP);
+                                    scroll.adjust(view, PANEL_SCROLL_STEP as isize);
                                 }
                             }
                         }
@@ -734,6 +890,18 @@ pub(crate) fn run_panel_with_client(
                             // storage of this memory-only toggle.
                             if !collapsed.remove("history") {
                                 collapsed.insert("history".to_string());
+                            }
+                        }
+                        Some(PanelTarget::FoldGit { section }) => {
+                            let key = format!("git:{section}");
+                            if !collapsed.remove(&key) {
+                                collapsed.insert(key);
+                            }
+                        }
+                        Some(PanelTarget::MoreGit { section }) => {
+                            let key = format!("git:{section}:all");
+                            if !collapsed.remove(&key) {
+                                collapsed.insert(key);
                             }
                         }
                         Some(PanelTarget::SelectSession { session_id }) => {
@@ -846,6 +1014,10 @@ pub(crate) fn run_panel_with_client(
                                 view = PanelView::Files;
                                 shown = None;
                             }
+                            ToolbarAction::ViewGit => {
+                                view = PanelView::Git;
+                                shown = None;
+                            }
                             other => {
                                 let _ = action_gate.submit(
                                     &action_worker,
@@ -886,6 +1058,47 @@ pub(crate) fn run_panel_with_client(
                                     },
                                 );
                             }
+                        }
+                        Some(PanelTarget::OpenGit { repo }) => {
+                            let _ = action_gate.submit(
+                                &action_worker,
+                                ActionJob::OpenGitWorkspace {
+                                    repo: repo.clone(),
+                                    session_id: session_id.map(str::to_string),
+                                    file: None,
+                                    side: None,
+                                },
+                            );
+                        }
+                        Some(PanelTarget::OpenGitFile { repo, path, side }) => {
+                            let _ = action_gate.submit(
+                                &action_worker,
+                                ActionJob::OpenGitWorkspace {
+                                    repo: repo.clone(),
+                                    session_id: session_id.map(str::to_string),
+                                    file: Some(path.clone()),
+                                    side: Some(side.as_str().to_string()),
+                                },
+                            );
+                        }
+                        Some(PanelTarget::OpenGitCommit { repo, oid }) => {
+                            let _ = action_gate.submit(
+                                &action_worker,
+                                ActionJob::OpenGitCommit {
+                                    repo: repo.clone(),
+                                    session_id: session_id.map(str::to_string),
+                                    oid: oid.clone(),
+                                },
+                            );
+                        }
+                        Some(PanelTarget::OpenGitGraph { repo }) => {
+                            let _ = action_gate.submit(
+                                &action_worker,
+                                ActionJob::OpenGitGraph {
+                                    repo: repo.clone(),
+                                    session_id: session_id.map(str::to_string),
+                                },
+                            );
                         }
                         Some(PanelTarget::FileBack) => shown = None,
                         // Menu items are handled before the normal click path.
@@ -952,6 +1165,7 @@ pub(crate) fn run_panel_with_client(
                     // to `secs` later; rebuild against the fresh state now.
                     continue;
                 }
+                let hover_hit_row = mouse_at.and_then(|click| hit_row_at(&last_hits, click));
                 // The wait between ticks *is* the channel: input wakes it at
                 // once. A follower polls the leader's cache file (and the
                 // leader lock, to take over if the leader exits) every
@@ -965,18 +1179,18 @@ pub(crate) fn run_panel_with_client(
                     }
                     let step = (tick - elapsed).min(std::time::Duration::from_millis(250));
                     match input_rx.recv_timeout(step) {
-                        Ok(crate::mouse::PanelInput::Hover(click)) => {
+                        Ok(crate::mouse::PanelInput::Hover(click))
+                        | Ok(crate::mouse::PanelInput::Drag(click)) => {
+                            let update =
+                                hover_update(&last_hits, click, pointer_shape, hover_hit_row);
                             mouse_at = Some(click);
-                            let desired =
-                                if last_hits.iter().any(|hit| hit.covers(click.row, click.col)) {
-                                    "pointer"
-                                } else {
-                                    "default"
-                                };
-                            if desired != pointer_shape {
-                                write!(out, "\x1b]22;{desired}\x1b\\")?;
+                            if update.pointer_changed {
+                                write!(out, "\x1b]22;{}\x1b\\", update.pointer_shape)?;
                                 out.flush()?;
-                                pointer_shape = desired;
+                                pointer_shape = update.pointer_shape;
+                            }
+                            if update.redraw {
+                                break;
                             }
                         }
                         Ok(input) => {
@@ -1003,4 +1217,58 @@ pub(crate) fn run_panel_with_client(
         }
     }
     Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tail_hit(row: usize) -> HitRow {
+        HitRow::whole_row(
+            row,
+            PanelTarget::MoreGit {
+                section: "branches".into(),
+            },
+        )
+    }
+
+    #[test]
+    fn hover_redraws_only_when_the_hit_row_changes() {
+        let hits = vec![tail_hit(5), tail_hit(8)];
+        let click = |row, col| crate::mouse::Click { row, col };
+        let mut pointer = "default";
+        let mut hover_row = None;
+
+        // Enter a hit row: one redraw and the hand pointer.
+        let update = hover_update(&hits, click(5, 0), pointer, hover_row);
+        assert!(update.redraw, "enter triggers a redraw");
+        assert!(update.pointer_changed);
+        assert_eq!(update.pointer_shape, "pointer");
+        pointer = update.pointer_shape;
+        hover_row = Some(5);
+
+        // Motion within the same row: no redraw and no pointer change.
+        let update = hover_update(&hits, click(5, 12), pointer, hover_row);
+        assert!(!update.redraw, "motion within a row does not redraw");
+        assert!(!update.pointer_changed);
+        assert_eq!(update.pointer_shape, "pointer");
+
+        // Move to another hit row: one redraw, the pointer stays a hand.
+        let update = hover_update(&hits, click(8, 0), pointer, hover_row);
+        assert!(update.redraw, "changing hit row triggers a redraw");
+        assert!(!update.pointer_changed);
+        hover_row = Some(8);
+
+        // Leave to a row with no hit: one redraw and the default pointer.
+        let update = hover_update(&hits, click(2, 0), pointer, hover_row);
+        assert!(update.redraw, "leave triggers a redraw");
+        assert!(update.pointer_changed);
+        assert_eq!(update.pointer_shape, "default");
+        pointer = update.pointer_shape;
+        hover_row = None;
+
+        // Motion with no hit row: no redraw.
+        let update = hover_update(&hits, click(2, 1), pointer, hover_row);
+        assert!(!update.redraw, "motion outside hit rows does not redraw");
+        assert!(!update.pointer_changed);
+    }
 }

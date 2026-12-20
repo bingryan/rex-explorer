@@ -1057,3 +1057,393 @@ fn add_missing_path_exits_nonzero_with_readable_stderr() {
         out.stdout
     );
 }
+
+// ---------------------------------------------------------------- git
+
+fn git_available() -> bool {
+    Command::new("git")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn git(dir: &Path, args: &[&str]) -> Output {
+    Command::new("git")
+        .current_dir(dir)
+        .args([
+            "-c",
+            "user.name=Test Author",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "init.defaultBranch=main",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .output()
+        .expect("git must spawn")
+}
+
+fn git_ok(dir: &Path, args: &[&str]) -> String {
+    let out = git(dir, args);
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn git_fixture() -> (tempfile::TempDir, PathBuf, String) {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git_ok(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("a.txt"), "one\ntwo\n").unwrap();
+    git_ok(&repo, &["add", "."]);
+    git_ok(&repo, &["commit", "-q", "-m", "init"]);
+    let oid = git_ok(&repo, &["rev-parse", "HEAD"]).trim().to_string();
+    (tmp, repo, oid)
+}
+
+fn sorted_keys(v: &Value) -> Vec<&str> {
+    let mut keys: Vec<&str> = v
+        .as_object()
+        .unwrap_or_else(|| panic!("expected object: {v}"))
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    keys
+}
+
+fn assert_file_change_shape(v: &Value) {
+    assert_eq!(
+        sorted_keys(v),
+        [
+            "additions",
+            "binary",
+            "deletions",
+            "kind",
+            "old_path",
+            "path"
+        ]
+    );
+    assert!(v["path"].is_string(), "{v}");
+    assert!(v["old_path"].is_string() || v["old_path"].is_null(), "{v}");
+    assert!(v["kind"].is_string(), "{v}");
+    assert!(v["additions"].is_u64() || v["additions"].is_null(), "{v}");
+    assert!(v["deletions"].is_u64() || v["deletions"].is_null(), "{v}");
+    assert!(v["binary"].is_boolean(), "{v}");
+}
+
+fn assert_git_ref_shape(v: &Value) {
+    assert_eq!(sorted_keys(v), ["kind", "name", "target"]);
+    assert!(v["name"].is_string(), "{v}");
+    assert!(v["kind"].is_string(), "{v}");
+    assert!(v["target"].is_string(), "{v}");
+}
+
+fn assert_commit_shape(v: &Value) {
+    assert_eq!(
+        sorted_keys(v),
+        [
+            "author_email",
+            "author_name",
+            "author_time",
+            "body",
+            "id",
+            "parents",
+            "subject"
+        ]
+    );
+    assert!(v["id"].is_string(), "{v}");
+    assert!(v["parents"].is_array(), "{v}");
+    for parent in v["parents"].as_array().unwrap() {
+        assert!(parent.is_string(), "{v}");
+    }
+    assert!(v["author_name"].is_string(), "{v}");
+    assert!(
+        v["author_email"].is_string() || v["author_email"].is_null(),
+        "{v}"
+    );
+    assert!(v["author_time"].is_string(), "{v}");
+    assert!(v["subject"].is_string(), "{v}");
+    assert!(v["body"].is_string() || v["body"].is_null(), "{v}");
+}
+
+#[test]
+fn git_status_json_shape_and_null_fields() {
+    if !git_available() {
+        eprintln!("skipping: git binary not available");
+        return;
+    }
+    let (_tmp, repo, _oid) = git_fixture();
+    std::fs::write(repo.join("a.txt"), "one\nTWO\nthree\n").unwrap();
+    std::fs::write(repo.join("new.txt"), "new\n").unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let v = run_json(
+        home.path(),
+        &[
+            "git",
+            "status",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(
+        sorted_keys(&v),
+        [
+            "conflicted",
+            "git_dir",
+            "head",
+            "root",
+            "staged",
+            "unstaged",
+            "untracked",
+            "upstream"
+        ]
+    );
+    assert!(v["root"].is_string(), "{v}");
+    assert!(v["git_dir"].is_string(), "{v}");
+    assert_eq!(sorted_keys(&v["head"]), ["branch", "kind", "oid"]);
+    assert_eq!(v["head"]["kind"], "branch");
+    assert_eq!(v["head"]["branch"], "main");
+    assert!(v["head"]["oid"].is_null(), "branch head oid is null: {v}");
+    assert!(v["upstream"].is_null(), "no upstream must be null: {v}");
+    assert!(v["staged"].is_array(), "{v}");
+    assert_eq!(v["staged"].as_array().unwrap().len(), 0);
+    let unstaged = v["unstaged"].as_array().unwrap();
+    assert_eq!(unstaged.len(), 1);
+    assert_file_change_shape(&unstaged[0]);
+    assert_eq!(unstaged[0]["kind"], "modified");
+    assert_eq!(unstaged[0]["old_path"], Value::Null);
+    assert_eq!(v["untracked"], serde_json::json!(["new.txt"]));
+    assert_eq!(v["conflicted"], serde_json::json!([]));
+
+    // Unborn branch: null oid and null upstream, all lists empty.
+    let tmp2 = tempfile::tempdir().unwrap();
+    let empty = tmp2.path().join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    git_ok(&empty, &["init", "-q", "-b", "main"]);
+    let v = run_json(
+        home.path(),
+        &[
+            "git",
+            "status",
+            "--repo",
+            empty.to_str().unwrap(),
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(v["head"]["kind"], "unborn");
+    assert_eq!(v["head"]["branch"], "main");
+    assert!(v["head"]["oid"].is_null(), "{v}");
+    assert!(v["upstream"].is_null(), "{v}");
+}
+
+#[test]
+fn git_log_json_shape() {
+    if !git_available() {
+        eprintln!("skipping: git binary not available");
+        return;
+    }
+    let (_tmp, repo, oid) = git_fixture();
+    let home = tempfile::tempdir().unwrap();
+    let v = run_json(
+        home.path(),
+        &[
+            "git",
+            "log",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--limit",
+            "1",
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(sorted_keys(&v), ["commits", "has_more", "head", "refs"]);
+    assert!(v["has_more"].is_boolean(), "{v}");
+    assert_eq!(v["head"], oid);
+    let commits = v["commits"].as_array().unwrap();
+    assert_eq!(commits.len(), 1);
+    assert_commit_shape(&commits[0]);
+    assert_eq!(commits[0]["id"], oid);
+    assert!(
+        commits[0]["body"].is_null(),
+        "log page carries no body: {v}"
+    );
+    assert_eq!(commits[0]["subject"], "init");
+    assert_array_shape(&v["refs"], assert_git_ref_shape);
+}
+
+#[test]
+fn git_show_json_shape() {
+    if !git_available() {
+        eprintln!("skipping: git binary not available");
+        return;
+    }
+    let (_tmp, repo, oid) = git_fixture();
+    let home = tempfile::tempdir().unwrap();
+    let v = run_json(
+        home.path(),
+        &[
+            "git",
+            "show",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--sha",
+            &oid,
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(sorted_keys(&v), ["commit", "files"]);
+    assert_commit_shape(&v["commit"]);
+    assert_eq!(v["commit"]["id"], oid);
+    assert!(v["commit"]["body"].is_null(), "{v}");
+    let files = v["files"].as_array().unwrap();
+    assert_eq!(files.len(), 1);
+    assert_file_change_shape(&files[0]);
+    assert_eq!(files[0]["path"], "a.txt");
+    assert_eq!(files[0]["kind"], "added");
+    assert_eq!(files[0]["old_path"], Value::Null);
+}
+
+#[test]
+fn git_refs_json_shape() {
+    if !git_available() {
+        eprintln!("skipping: git binary not available");
+        return;
+    }
+    let (_tmp, repo, _oid) = git_fixture();
+    std::fs::write(repo.join("a.txt"), "stashed\n").unwrap();
+    git_ok(&repo, &["stash", "push", "-q", "-m", "wip"]);
+    let home = tempfile::tempdir().unwrap();
+    let v = run_json(
+        home.path(),
+        &[
+            "git",
+            "refs",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(sorted_keys(&v), ["refs", "stashes"]);
+    assert_array_shape(&v["refs"], assert_git_ref_shape);
+    let stashes = v["stashes"].as_array().unwrap();
+    assert_eq!(stashes.len(), 1);
+    assert_eq!(sorted_keys(&stashes[0]), ["author_time", "name", "subject"]);
+    assert_eq!(stashes[0]["name"], "stash@{0}");
+    assert!(stashes[0]["author_time"].is_string(), "{v}");
+    assert!(stashes[0]["subject"].is_string(), "{v}");
+}
+
+#[test]
+fn git_log_out_of_range_author_time_is_null() {
+    if !git_available() {
+        eprintln!("skipping: git binary not available");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git_ok(&repo, &["init", "-q", "-b", "main"]);
+    let tree = git_ok(&repo, &["mktree"]);
+    let tree = tree.trim();
+    let commit = format!(
+        "tree {tree}\nauthor A <a@b> 999999999999999999 +0000\ncommitter A <a@b> 999999999999999999 +0000\n\nhuge\n"
+    );
+    let out = std::process::Command::new("git")
+        .current_dir(&repo)
+        .args(["hash-object", "-t", "commit", "-w", "--stdin"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            use std::io::Write;
+            child.stdin.take().unwrap().write_all(commit.as_bytes())?;
+            child.wait_with_output()
+        })
+        .expect("hash-object");
+    assert!(out.status.success(), "{out:?}");
+    let oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    git_ok(&repo, &["update-ref", "refs/heads/main", &oid]);
+    let home = tempfile::tempdir().unwrap();
+    let v = run_json(
+        home.path(),
+        &[
+            "git",
+            "log",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--limit",
+            "1",
+            "--format",
+            "json",
+        ],
+    );
+    let commit = &v["commits"][0];
+    assert!(
+        commit["author_time"].is_null(),
+        "out-of-range timestamp must serialize as null: {commit}"
+    );
+}
+
+#[test]
+fn git_json_failures_report_error_kind_and_empty_stdout() {
+    if !git_available() {
+        eprintln!("skipping: git binary not available");
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let plain = tempfile::tempdir().unwrap();
+    let out = run(
+        home.path(),
+        &[
+            "git",
+            "status",
+            "--repo",
+            plain.path().to_str().unwrap(),
+            "--format",
+            "json",
+        ],
+    );
+    assert!(!out.success);
+    assert!(out.stdout.trim().is_empty(), "stdout: {:?}", out.stdout);
+    assert!(
+        out.stderr.contains("NotARepository"),
+        "stderr must include the error kind: {}",
+        out.stderr
+    );
+
+    let (_tmp, repo, _oid) = git_fixture();
+    let out = run(
+        home.path(),
+        &[
+            "git",
+            "show",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--sha",
+            "not-an-oid",
+            "--format",
+            "json",
+        ],
+    );
+    assert!(!out.success);
+    assert!(out.stdout.trim().is_empty(), "stdout: {:?}", out.stdout);
+    assert!(
+        out.stderr.contains("Parse"),
+        "stderr must include the error kind: {}",
+        out.stderr
+    );
+}

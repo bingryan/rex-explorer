@@ -3,7 +3,7 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
 use rex_explorer_cli::{
-    Format, PluginCommands, RepoCommands, collect, commands, plugin_cmd, rex_bridge,
+    Format, PluginCommands, RepoCommands, collect, commands, git_cmd, plugin_cmd, rex_bridge,
 };
 use rex_explorer_core::config::GlobalConfig;
 use rex_explorer_core::registry::Registry;
@@ -102,6 +102,54 @@ enum Commands {
         #[command(subcommand)]
         cmd: PluginCommands,
     },
+    /// Read-only Git queries (JSON contract)
+    Git {
+        #[command(subcommand)]
+        cmd: git_cmd::GitCommands,
+    },
+    /// Open or reuse the Git workspace layer for a session
+    GitWorkspaceOpen {
+        /// Rex session to open the workspace in
+        #[arg(long)]
+        session: String,
+        /// Repository path (any path inside the work tree)
+        #[arg(long)]
+        repo: PathBuf,
+        /// Initial view
+        #[arg(long, value_enum, default_value = "changes")]
+        view: rex_explorer_cli::git_workspace::OpenView,
+        /// Commit to show or select
+        #[arg(long)]
+        sha: Option<String>,
+        /// File to select
+        #[arg(long, allow_hyphen_values = true)]
+        file: Option<String>,
+        /// Side of the changes the file selection targets
+        #[arg(long, value_enum, default_value = "unstaged")]
+        side: rex_explorer_cli::git_workspace::OpenSide,
+    },
+    /// Internal: interactive Git workspace pane (renders to a tty)
+    #[command(hide = true)]
+    GitWorkspace {
+        /// Rex session the pane belongs to
+        #[arg(long)]
+        session: String,
+        /// Repository path (any path inside the work tree)
+        #[arg(long)]
+        repo: PathBuf,
+        /// Initial view
+        #[arg(long, value_enum, default_value = "changes")]
+        view: rex_explorer_cli::git_workspace::OpenView,
+        /// Commit to select (graph) or show (commit view)
+        #[arg(long)]
+        sha: Option<String>,
+        /// File to select in the changes or commit view
+        #[arg(long, allow_hyphen_values = true)]
+        file: Option<String>,
+        /// Side of the changes the file selection targets
+        #[arg(long, value_enum, default_value = "unstaged")]
+        side: rex_explorer_cli::git_workspace::OpenSide,
+    },
     /// Removed in V3.2: rex-explorer is headless (error exit if invoked)
     Tui,
     /// Manage repositories associated with a project
@@ -191,7 +239,7 @@ enum Commands {
         /// or `left`. Set by `setup({ panel_side = "left" })`.
         #[arg(long, value_enum, default_value = "right")]
         side: rex_explorer_cli::panel::PanelSide,
-        /// The view the panel opens on: `terminal` (the default) or `files`
+        /// The view the panel opens on: `terminal` (the default), `files`, or `git`
         /// (the selected project's tree). The toolbar switches it at runtime;
         /// a click on a folder expands it, on a file opens it in the content-area viewer pane.
         #[arg(long, value_name = "VIEW", default_value = "terminal")]
@@ -393,6 +441,43 @@ fn main() -> Result<()> {
         Some(Commands::View { path, root, diff }) => {
             return rex_explorer_cli::viewer::run(&path, root.as_deref(), diff);
         }
+        Some(Commands::GitWorkspaceOpen {
+            session,
+            repo,
+            view,
+            sha,
+            file,
+            side,
+        }) => {
+            return rex_explorer_cli::git_workspace::open::run(
+                &session,
+                &repo,
+                view,
+                sha.as_deref(),
+                file.as_deref(),
+                side,
+            );
+        }
+        Some(Commands::GitWorkspace {
+            session,
+            repo,
+            view,
+            sha,
+            file,
+            side,
+        }) => {
+            return rex_explorer_cli::git_workspace::run(
+                session,
+                &repo,
+                view,
+                sha.as_deref(),
+                file.as_deref(),
+                side,
+            );
+        }
+        Some(Commands::Git { cmd }) => {
+            return git_cmd::run(cmd, format);
+        }
         Some(Commands::Config { cmd }) => {
             print_config(cmd)?;
             return Ok(());
@@ -551,7 +636,10 @@ fn main() -> Result<()> {
         | Commands::Setup { .. }
         | Commands::Uninstall
         | Commands::Upgrade { .. }
-        | Commands::View { .. } => {
+        | Commands::View { .. }
+        | Commands::Git { .. }
+        | Commands::GitWorkspaceOpen { .. }
+        | Commands::GitWorkspace { .. } => {
             unreachable!(
                 "config, version, doctor, setup, uninstall and upgrade are handled before app load"
             )

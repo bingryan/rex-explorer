@@ -37,6 +37,24 @@ pub(crate) trait RexClient: Send + Sync {
         hidden_terminal: &mut Option<String>,
         side: PanelSide,
     ) -> bool;
+    fn open_git_workspace(
+        &self,
+        repo: &std::path::Path,
+        session_id: Option<&str>,
+        file: Option<&str>,
+        side: Option<&str>,
+    ) -> anyhow::Result<()>;
+    fn open_git_commit(
+        &self,
+        repo: &std::path::Path,
+        session_id: Option<&str>,
+        oid: &str,
+    ) -> anyhow::Result<()>;
+    fn open_git_graph(
+        &self,
+        repo: &std::path::Path,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<()>;
 }
 
 /// Production implementation backed by the Rex CLI.
@@ -102,6 +120,33 @@ impl RexClient for SystemRexClient {
     ) -> bool {
         open_in_viewer(root, rel, session_id, hidden_terminal, side)
     }
+
+    fn open_git_workspace(
+        &self,
+        repo: &std::path::Path,
+        session_id: Option<&str>,
+        file: Option<&str>,
+        side: Option<&str>,
+    ) -> anyhow::Result<()> {
+        open_git_workspace(repo, session_id, file, side)
+    }
+
+    fn open_git_commit(
+        &self,
+        repo: &std::path::Path,
+        session_id: Option<&str>,
+        oid: &str,
+    ) -> anyhow::Result<()> {
+        open_git_commit(repo, session_id, oid)
+    }
+
+    fn open_git_graph(
+        &self,
+        repo: &std::path::Path,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<()> {
+        open_git_graph(repo, session_id)
+    }
 }
 
 /// One external action handed to the worker thread.
@@ -152,6 +197,21 @@ pub(crate) enum ActionJob {
     FocusOwnTerminal {
         session_id: Option<String>,
     },
+    OpenGitWorkspace {
+        repo: std::path::PathBuf,
+        session_id: Option<String>,
+        file: Option<String>,
+        side: Option<String>,
+    },
+    OpenGitCommit {
+        repo: std::path::PathBuf,
+        session_id: Option<String>,
+        oid: String,
+    },
+    OpenGitGraph {
+        repo: std::path::PathBuf,
+        session_id: Option<String>,
+    },
 }
 
 impl ActionJob {
@@ -181,6 +241,9 @@ impl ActionJob {
             ActionJob::RestoreTerminal { .. } => "restore terminal",
             ActionJob::OpenInViewer { .. } => "open viewer",
             ActionJob::FocusOwnTerminal { .. } => "focus terminal",
+            ActionJob::OpenGitWorkspace { .. } => "open git workspace",
+            ActionJob::OpenGitCommit { .. } => "open git commit",
+            ActionJob::OpenGitGraph { .. } => "open git graph",
         }
     }
 }
@@ -356,6 +419,29 @@ fn run_job(client: &dyn RexClient, job: ActionJob) -> ActionResult {
             let _ = client.focus_own_terminal(session_id.as_deref());
             ActionResult::Done { error: None }
         }
+        ActionJob::OpenGitWorkspace {
+            repo,
+            session_id,
+            file,
+            side,
+        } => ActionResult::Done {
+            error: result_error(client.open_git_workspace(
+                &repo,
+                session_id.as_deref(),
+                file.as_deref(),
+                side.as_deref(),
+            )),
+        },
+        ActionJob::OpenGitCommit {
+            repo,
+            session_id,
+            oid,
+        } => ActionResult::Done {
+            error: result_error(client.open_git_commit(&repo, session_id.as_deref(), &oid)),
+        },
+        ActionJob::OpenGitGraph { repo, session_id } => ActionResult::Done {
+            error: result_error(client.open_git_graph(&repo, session_id.as_deref())),
+        },
     }
 }
 

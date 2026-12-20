@@ -17,7 +17,7 @@ use syntect::easy::HighlightLines;
 use syntect::highlighting::{FontStyle, ThemeSet};
 use syntect::parsing::{SyntaxDefinition, SyntaxReference, SyntaxSet};
 
-use crate::diff::{DiffKind, FileDiff, file_diff};
+use crate::diff::{DiffKind, DiffLine, FileDiff, file_diff};
 use crate::panel::{ShownFile, read_shown_file};
 
 /// The block label the panel looks for to reuse an already-open viewer.
@@ -191,6 +191,88 @@ fn highlighted_line_with_bg(
         out.push_str("\x1b[0m");
     }
     Some(out)
+}
+
+/// Paint a viewport of diff rows with the viewer's syntax highlighting and
+/// added/removed tints. Returns the rows for `offset..offset+limit`; earlier
+/// lines are still fed to syntect so multiline state stays right.
+pub(crate) fn paint_diff_rows(
+    rel: &str,
+    lines: &[DiffLine],
+    offset: usize,
+    limit: usize,
+    color: bool,
+) -> Vec<String> {
+    let end = offset.saturating_add(limit).min(lines.len());
+    let defaults = color.then(highlight_defaults);
+    let mut highlighter = defaults.map(|d| {
+        let theme = d
+            .themes
+            .themes
+            .get("base16-ocean.dark")
+            .or_else(|| d.themes.themes.values().next())
+            .expect("syntect ships default themes");
+        HighlightLines::new(syntax_for(&d.syntaxes, rel), theme)
+    });
+    let dim = |s: &str| {
+        if color {
+            format!("\x1b[2m{s}\x1b[0m")
+        } else {
+            s.to_string()
+        }
+    };
+    let mut out = Vec::new();
+    for (index, line) in lines.iter().take(end).enumerate() {
+        let tint = match line.kind {
+            DiffKind::Added => Some((24u8, 58u8, 35u8)),
+            DiffKind::Removed => Some((66u8, 30u8, 35u8)),
+            DiffKind::Context | DiffKind::HunkHeader | DiffKind::Summary => None,
+        };
+        let painted = match (defaults, highlighter.as_mut()) {
+            (Some(defaults), Some(highlighter)) => {
+                highlighted_line_with_bg(highlighter, &defaults.syntaxes, &line.text, tint)
+            }
+            _ => None,
+        };
+        if index < offset {
+            continue;
+        }
+        let number = match line.kind {
+            DiffKind::Removed => None,
+            _ => line.new_no,
+        };
+        let number = number.map(|n| n.to_string()).unwrap_or_default();
+        let sign = match line.kind {
+            DiffKind::Added => '+',
+            DiffKind::Removed => '-',
+            _ => ' ',
+        };
+        let painted_sign = if color {
+            match line.kind {
+                DiffKind::Added => "\x1b[38;2;126;231;135m+\x1b[0m".to_string(),
+                DiffKind::Removed => "\x1b[38;2;248;113;113m-\x1b[0m".to_string(),
+                DiffKind::Context | DiffKind::HunkHeader | DiffKind::Summary => " ".to_string(),
+            }
+        } else {
+            sign.to_string()
+        };
+        let body = match painted {
+            Some(painted) => painted,
+            None if color => match line.kind {
+                DiffKind::Added => format!("\x1b[38;2;126;231;135m{}\x1b[0m", line.text),
+                DiffKind::Removed => format!("\x1b[38;2;248;113;113m{}\x1b[0m", line.text),
+                DiffKind::Context | DiffKind::HunkHeader | DiffKind::Summary => line.text.clone(),
+            },
+            None => line.text.clone(),
+        };
+        out.push(format!(
+            "{} {} {}",
+            dim(&format!("{number:>4}")),
+            painted_sign,
+            body
+        ));
+    }
+    out
 }
 
 /// Lines one mouse-wheel notch moves the viewport.
@@ -592,7 +674,7 @@ fn render_diff_view(
         let tint = match line.kind {
             DiffKind::Added => Some((24u8, 58u8, 35u8)),
             DiffKind::Removed => Some((66u8, 30u8, 35u8)),
-            DiffKind::Context => None,
+            DiffKind::Context | DiffKind::HunkHeader | DiffKind::Summary => None,
         };
         let painted = match (defaults, highlighter.as_mut()) {
             (Some(defaults), Some(highlighter)) => {
@@ -620,7 +702,7 @@ fn render_diff_view(
             match line.kind {
                 DiffKind::Added => "\x1b[38;2;126;231;135m+\x1b[0m".to_string(),
                 DiffKind::Removed => "\x1b[38;2;248;113;113m-\x1b[0m".to_string(),
-                DiffKind::Context => " ".to_string(),
+                DiffKind::Context | DiffKind::HunkHeader | DiffKind::Summary => " ".to_string(),
             }
         } else {
             sign.to_string()
@@ -630,7 +712,7 @@ fn render_diff_view(
             None if color => match line.kind {
                 DiffKind::Added => format!("\x1b[38;2;126;231;135m{}\x1b[0m", line.text),
                 DiffKind::Removed => format!("\x1b[38;2;248;113;113m{}\x1b[0m", line.text),
-                DiffKind::Context => line.text.clone(),
+                DiffKind::Context | DiffKind::HunkHeader | DiffKind::Summary => line.text.clone(),
             },
             None => line.text.clone(),
         };
@@ -693,7 +775,7 @@ fn visible_columns(line: &str) -> usize {
 
 /// Clip one rendered line to `max_cols` visible cells, keeping ANSI escapes
 /// intact and ending with an ellipsis + reset when it had to cut.
-fn clip_line(line: &str, max_cols: usize) -> String {
+pub(crate) fn clip_line(line: &str, max_cols: usize) -> String {
     if max_cols == 0 || visible_columns(line) <= max_cols {
         return line.to_string();
     }

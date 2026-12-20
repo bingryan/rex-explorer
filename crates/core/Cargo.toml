@@ -12,6 +12,7 @@ uuid.workspace = true
 chrono.workspace = true
 thiserror.workspace = true
 dirs.workspace = true
+libc.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

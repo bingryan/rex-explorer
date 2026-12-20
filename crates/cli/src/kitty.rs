@@ -93,9 +93,9 @@ fn apc(control: &str, payload: &str) -> String {
 }
 
 /// Toolbar icons rendered as bright/dim white 128px PNGs for the Kitty
-/// graphics path. Order matches `panel::TOOLBAR` (terminal, folder, plus,
-/// menu, refresh); the second image in each pair is the dim variant.
-const TOOLBAR_ICONS: [[&[u8]; 2]; 5] = [
+/// graphics path. Order matches `panel::TOOLBAR` (terminal, folder, git,
+/// plus, menu, refresh); the second image in each pair is the dim variant.
+const TOOLBAR_ICONS: [[&[u8]; 2]; 6] = [
     [
         include_bytes!("../assets/toolbar/terminal.png"),
         include_bytes!("../assets/toolbar/terminal-dim.png"),
@@ -103,6 +103,10 @@ const TOOLBAR_ICONS: [[&[u8]; 2]; 5] = [
     [
         include_bytes!("../assets/toolbar/folder.png"),
         include_bytes!("../assets/toolbar/folder-dim.png"),
+    ],
+    [
+        include_bytes!("../assets/toolbar/git.png"),
+        include_bytes!("../assets/toolbar/git-dim.png"),
     ],
     [
         include_bytes!("../assets/toolbar/plus.png"),

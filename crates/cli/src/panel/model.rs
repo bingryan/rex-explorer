@@ -119,6 +119,8 @@ pub enum PanelView {
     /// The selected project's file tree; a click on a folder opens it, on a
     /// file shows its content in place.
     Files,
+    /// Tab3: the Repository header for the focused terminal's repository.
+    Git,
 }
 
 impl std::str::FromStr for PanelView {
@@ -128,7 +130,8 @@ impl std::str::FromStr for PanelView {
         match text.trim().to_ascii_lowercase().as_str() {
             "terminal" => Ok(PanelView::Terminal),
             "files" => Ok(PanelView::Files),
-            other => Err(format!("no such view: {other} (terminal or files)")),
+            "git" => Ok(PanelView::Git),
+            other => Err(format!("no such view: {other} (terminal, files, or git)")),
         }
     }
 }
@@ -245,6 +248,8 @@ pub struct PanelModel {
     pub view: PanelView,
     /// The file tree, built only when `view` is `Files`.
     pub files: FileTree,
+    /// The Repository header, refreshed only when `view` is `Git`.
+    pub git: GitHeader,
 }
 
 /// The program and built-in state from one block's Program Status reply.
@@ -554,6 +559,7 @@ pub fn build_panel_model(
         // they know the view and which directories the person expanded.
         view: PanelView::default(),
         files: FileTree::default(),
+        git: GitHeader::default(),
     })
 }
 

@@ -194,7 +194,10 @@ pub fn parse_detached_terminal(json: &str) -> Option<String> {
             return None;
         }
         let label = block.get("label").and_then(|v| v.as_str()).unwrap_or("");
-        if label == PANEL_LABEL || label == crate::viewer::VIEWER_LABEL {
+        if label == PANEL_LABEL
+            || label == crate::viewer::VIEWER_LABEL
+            || label == crate::git_workspace::layer::WORKSPACE_LABEL
+        {
             return None;
         }
         let is_terminal = block
@@ -825,12 +828,19 @@ fn window_parts(window: &serde_json::Value) -> Option<(String, Option<String>, V
     let mut ids = Vec::new();
     if let Some(layers) = window.get("layers").and_then(|v| v.as_array()) {
         for layer in layers {
+            // Floating layers (the Git workspace) never take the content
+            // area's terminal slot; only the tiled layout's blocks are
+            // viewer anchors or terminal siblings.
+            if crate::git_workspace::is_floating_layer(layer) {
+                continue;
+            }
             collect_layer_blocks(layer, &mut ids);
         }
     }
     let focused = window
         .get("focused_block_id")
         .and_then(|v| v.as_str())
+        .filter(|id| ids.iter().any(|candidate| candidate == id))
         .map(str::to_string);
     Some((window_id, focused, ids))
 }

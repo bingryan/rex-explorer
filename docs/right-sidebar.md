@@ -604,7 +604,7 @@ does), and every other check stays report-only. With nothing stale it prints
 
 The panel's first line is a **toolbar** — one Font Awesome solid icon per
 action (the same glyph family throughout: `\u{f120}` terminal, `\u{f07b}`
-folder, `\u{f067}` plus, `\u{f0c9}` menu, `\u{f021}` refresh), clicked in
+folder, `\u{e702}` git, `\u{f067}` plus, `\u{f0c9}` menu, `\u{f021}` refresh), clicked in
 place. It borrows the native sidebar toolbar's proportions in terminal cells:
 one leading margin column, a 3-column button slot per action (` space + glyph
 + space`), a 1-column gap between slots (4-column ≈32 pt center pitch), and a
@@ -626,6 +626,7 @@ file tree's rows are the one exception (see below).
 |---|---|
 | `\u{f120}` terminal | Show **Workspace Explorer (Tab1)** — sessions, agents, history and projects — and put the terminal back in the content area (closing the viewer pane if it was open). **The default view.** |
 | `\u{f07b}` folder | Show **Files Explorer (Tab2)**: the file tree of the terminal's current working directory (the focused terminal's cwd, like frex's tree; falls back to the selected project's root, then the panel process's cwd). A file left open is dropped, so the icon always lands on the tree |
+| `\u{e702}` git | Show **Git (Tab3)**: the Repository header for the focused terminal's repository. Clicking the header opens or reuses the floating Git workspace in the Changes view |
 | `\u{f067}` plus | Create a new session with the layout (`explorer_session_new`) |
 | `\u{f0c9}` menu | Hide the panel (`explorer_panel`; the block detaches and the process keeps running) |
 | `\u{f021}` refresh | Redraw now, without waiting for the next tick |
@@ -638,9 +639,9 @@ file tree's rows are the one exception (see below).
 | A tree row (files view) | A directory expands/collapses (closed/open folder icon); a file opens its content in a viewer pane in the content area (above the terminal, like frex) |
 | The shown file's `◂ back` row | Fallback only (no Rex): return from the inline file view to the tree |
 
-### The two views
+### The three views
 
-The content area has two views, and the first two icons pick between them.
+The content area has three views, and the first three icons pick between them.
 The current view's icon is bright white while the other view and utility
 icons are dim white, matching the native white logos used in
 `SPACES`/`HISTORY`; the 3-column slot's padding stays uncoloured (no
@@ -651,6 +652,48 @@ filled/reversed hover box).
   now the Workspace Explorer: sessions, agents, history, projects and nested
   repositories (see **The Workspace Explorer (Tab1)** above). It contains no
   file tree, filenames or previews.
+- **Git (Tab3)** shows the Repository header and the CHANGES section:
+  repository name, branch (detached short SHA or `unborn <branch>`),
+  `↑ahead ↓behind` when an upstream exists, and a dirty marker (`●`). The
+  repository follows the Files rule: the focused terminal's cwd resolved to
+  its work tree root, else the selected project's root; a non-repo cwd shows
+  a dim `not a git repository`. The repository resolution (`rex window ls` /
+  focused-block cwd) and the Git probes run on a background worker, never on
+  the render loop; the focused-block cwd is cached and re-resolved on the
+  existing Rex events, focus return, and project/view changes rather than
+  every tick. The header is gated by the process-free `RepoStamp` (index,
+  HEAD, refs), so history/refs changes cost no `git` process when unchanged;
+  because work-tree edits do not move that stamp, the dirty marker also runs
+  a bounded `status` on a 5 s timer and immediately when focus returns to the
+  panel — expect the `●` dirty marker and CHANGES counts to lag a work-tree
+  edit by up to 5 s. Under the header, `▾ CHANGES N` (open by default, fold
+  state memory-only like the other sections) lists `Staged / Unstaged /
+  Untracked` counts (plus `Conflicted` when present) and up to 10 files as
+  `kind  path` (renames `old → new`, paths middle-ellipsized on narrow panes).
+  The row matching the workspace state file's `selected_file` in this panel's
+  window is bold. Clicking the header or `CHANGES` title opens or reuses the
+  floating Git workspace layer for the Changes view; clicking the fold marker
+  toggles the section; clicking a file row opens the workspace directly on
+  that file's File Diff view with its side (`git-workspace-open`, run on the
+  panel's `ActionWorker`).
+  Under CHANGES, `▾ COMMITS` (open by default) shows the first 20 commits of
+  HEAD as a compact graph capped at 4 lanes (`…` when deeper), one line per
+  commit `graph  subject  rel-time` (relative time hidden below 40 columns).
+  Clicking a commit opens the workspace's Commit Graph position as a Commit
+  Detail view. The section previews 5 rows and ends with a dim tail row
+  `+N more in graph ›` (N = loaded − 5) that opens the workspace Commit
+  Graph view (selecting HEAD); with 5 or fewer commits it reads
+  `open graph ›`. Narrow widths shorten the tail to `+N in graph ›`, then
+  `+N ›`. `BRANCHES` and `TAGS` preview 2 rows by default with a dim
+  `+N more` / `◂ show less` row (both turn bold on hover, not accent);
+  `STASHES` is folded by default. `BRANCHES` lists local then remote
+  branches (current bold with `●`, `↑a ↓b` dim when an upstream exists and
+  ahead or behind is nonzero; click opens that tip's Commit Detail), `TAGS`
+  lists `name  short-sha` (click opens Commit Detail), and `STASHES` lists
+  `stash@{n}  message  rel-time` as display-only dim rows.
+  Like CHANGES, the log/refs/stash queries run only when the `RepoStamp`
+  changes (no git process on an unchanged stamp), and the 5 s dirty-status
+  refresh updates only counts/dirty without re-running them.
 - **Files** replaces the whole content area with the file tree of the
   terminal's current working directory — the focused pane of the panel's
   window (or the sibling pane when the panel itself has focus), asked of
