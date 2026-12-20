@@ -11,9 +11,10 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use rex_explorer_core::git::commit::{CommitPage, LogQuery, log_page};
+use rex_explorer_core::git::commit::{CommitDetail, CommitPage, LogQuery, log_page, show};
 use rex_explorer_core::git::diff::DiffPair;
 use rex_explorer_core::git::exec::{GitCommand, TIMEOUT_PROBE};
+use rex_explorer_core::git::refs::{GitRef, refs};
 use rex_explorer_core::git::repo::{Oid, RepoPath, RepositoryContext, is_shallow};
 use rex_explorer_core::git::status::{GitStatus, status};
 use rex_explorer_core::git::write;
@@ -248,6 +249,11 @@ pub enum ReadJob {
         skip: usize,
         limit: usize,
     },
+    CommitDetail {
+        generation: u64,
+        repo: RepositoryContext,
+        oid: Oid,
+    },
 }
 
 /// Result of one background read.
@@ -271,6 +277,12 @@ pub enum ReadResult {
         repo_root: PathBuf,
         skip: usize,
         result: Result<(CommitPage, bool), String>,
+    },
+    CommitDetail {
+        generation: u64,
+        repo_root: PathBuf,
+        oid: Oid,
+        result: Result<(CommitDetail, Vec<GitRef>), String>,
     },
 }
 
@@ -297,6 +309,22 @@ impl GitReader {
                             generation,
                             repo_root,
                             result: value,
+                        }
+                    }
+                    ReadJob::CommitDetail {
+                        generation,
+                        repo,
+                        oid,
+                    } => {
+                        let repo_root = repo.root.clone();
+                        let result = show(&repo, &oid)
+                            .map(|detail| (detail, refs(&repo).unwrap_or_default()))
+                            .map_err(|error| error.to_string());
+                        ReadResult::CommitDetail {
+                            generation,
+                            repo_root,
+                            oid,
+                            result,
                         }
                     }
                     ReadJob::GraphPage {

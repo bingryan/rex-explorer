@@ -242,53 +242,84 @@ fn apply_changes_result(
     true
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiffOwner {
+    ChangesPreview,
+    FileDiff,
+    CommitPreview,
+}
+
 fn apply_diff_result(
     state: &mut GitWorkspaceState,
     generation: u64,
     repo_root: &Path,
     pair: &DiffPair,
     path: &RepoPath,
-    file_diff: bool,
+    owner: DiffOwner,
     result: Result<Option<crate::diff::FileDiff>, String>,
 ) -> bool {
     if generation != state.generation || repo_root != state.repo.root {
         return false;
     }
-    if file_diff {
-        let matches_view = matches!(
-            &state.view,
-            ViewState::FileDiff { pair: view_pair, path: view_path, .. }
-                if view_pair == pair && view_path == path
-        );
-        if !matches_view {
-            return false;
-        }
-        state.file_diff.loading = false;
-        state.file_diff.pair = Some(pair.clone());
-        state.file_diff.path = Some(path.clone());
-        match result {
-            Ok(file) => {
-                state.file_diff.file = file;
-                state.file_diff.error = None;
+    match owner {
+        DiffOwner::FileDiff => {
+            let matches_view = matches!(
+                &state.view,
+                ViewState::FileDiff { pair: view_pair, path: view_path, .. }
+                    if view_pair == pair && view_path == path
+            );
+            if !matches_view {
+                return false;
             }
-            Err(error) => state.file_diff.error = Some(error),
-        }
-    } else {
-        let matches_selection = state
-            .selected_change()
-            .is_some_and(|row| row.path == *path && state.pair_for(row.side) == *pair);
-        if !matches_selection {
-            return false;
-        }
-        state.changes.preview.loading = false;
-        state.changes.preview.side = GitWorkspaceState::side_for_pair(pair);
-        state.changes.preview.path = Some(path.clone());
-        match result {
-            Ok(file) => {
-                state.changes.preview.file = file;
-                state.changes.preview.error = None;
+            state.file_diff.loading = false;
+            state.file_diff.pair = Some(pair.clone());
+            state.file_diff.path = Some(path.clone());
+            match result {
+                Ok(file) => {
+                    state.file_diff.file = file;
+                    state.file_diff.error = None;
+                }
+                Err(error) => state.file_diff.error = Some(error),
             }
-            Err(error) => state.changes.preview.error = Some(error),
+        }
+        DiffOwner::ChangesPreview => {
+            let matches_selection = state
+                .selected_change()
+                .is_some_and(|row| row.path == *path && state.pair_for(row.side) == *pair);
+            if !matches_selection {
+                return false;
+            }
+            state.changes.preview.loading = false;
+            state.changes.preview.side = GitWorkspaceState::side_for_pair(pair);
+            state.changes.preview.path = Some(path.clone());
+            match result {
+                Ok(file) => {
+                    state.changes.preview.file = file;
+                    state.changes.preview.error = None;
+                }
+                Err(error) => state.changes.preview.error = Some(error),
+            }
+        }
+        DiffOwner::CommitPreview => {
+            let matches_commit =
+                state
+                    .commit_diff_pair()
+                    .is_some_and(|(current_pair, current_path, _)| {
+                        current_pair == *pair && current_path == *path
+                    });
+            if !matches_commit {
+                return false;
+            }
+            state.commit.preview.loading = false;
+            state.commit.preview.side = None;
+            state.commit.preview.path = Some(path.clone());
+            match result {
+                Ok(file) => {
+                    state.commit.preview.file = file;
+                    state.commit.preview.error = None;
+                }
+                Err(error) => state.commit.preview.error = Some(error),
+            }
         }
     }
     true
@@ -301,7 +332,7 @@ struct DiffKey {
     path: RepoPath,
     old_path: Option<RepoPath>,
     context: Option<usize>,
-    file_diff: bool,
+    owner: DiffOwner,
 }
 
 fn changes_view_needs_query(state: &GitWorkspaceState) -> bool {
@@ -324,7 +355,7 @@ fn current_diff_target(state: &GitWorkspaceState) -> Option<(DiffKey, ops::ReadJ
                 path: row.path.clone(),
                 old_path: row.old_path.clone(),
                 context: Some(3),
-                file_diff: false,
+                owner: DiffOwner::ChangesPreview,
             };
             let job = ops::ReadJob::Diff {
                 generation: state.generation,
@@ -337,27 +368,52 @@ fn current_diff_target(state: &GitWorkspaceState) -> Option<(DiffKey, ops::ReadJ
             Some((key, job))
         }
         ViewState::FileDiff { pair, path, .. } => {
-            let old_path = state.changes.status.as_ref().and_then(|status| {
-                status
-                    .staged
-                    .iter()
-                    .chain(status.unstaged.iter())
-                    .find(|change| change.path == *path)
-                    .and_then(|change| change.old_path.clone())
-            });
+            let old_path = state
+                .changes
+                .status
+                .as_ref()
+                .and_then(|status| {
+                    status
+                        .staged
+                        .iter()
+                        .chain(status.unstaged.iter())
+                        .find(|change| change.path == *path)
+                        .and_then(|change| change.old_path.clone())
+                })
+                .or_else(|| state.revision_old_path(pair, path));
             let key = DiffKey {
                 generation: state.generation,
                 pair: pair.clone(),
                 path: path.clone(),
                 old_path: old_path.clone(),
                 context: Some(3),
-                file_diff: true,
+                owner: DiffOwner::FileDiff,
             };
             let job = ops::ReadJob::Diff {
                 generation: state.generation,
                 repo: state.repo.clone(),
                 pair: pair.clone(),
                 path: path.clone(),
+                old_path,
+                context: Some(3),
+            };
+            Some((key, job))
+        }
+        ViewState::Commit { .. } => {
+            let (pair, path, old_path) = state.commit_diff_pair()?;
+            let key = DiffKey {
+                generation: state.generation,
+                pair: pair.clone(),
+                path: path.clone(),
+                old_path: old_path.clone(),
+                context: Some(3),
+                owner: DiffOwner::CommitPreview,
+            };
+            let job = ops::ReadJob::Diff {
+                generation: state.generation,
+                repo: state.repo.clone(),
+                pair,
+                path,
                 old_path,
                 context: Some(3),
             };
@@ -527,6 +583,8 @@ fn perform_graph_action(
             else {
                 return false;
             };
+            state.commit = state::CommitViewState::default();
+            state.commit.loading = true;
             state.push_view(ViewState::Commit {
                 id: oid,
                 selected_file: None,
@@ -550,6 +608,63 @@ fn perform_graph_action(
             }
             true
         }
+    }
+}
+
+fn perform_commit_action(
+    state: &mut GitWorkspaceState,
+    action: render::CommitAction,
+    now: Instant,
+) -> bool {
+    match action {
+        render::CommitAction::CopySha => {
+            let Some(oid) = state
+                .commit
+                .detail
+                .as_ref()
+                .map(|detail| detail.commit.id.clone())
+            else {
+                return false;
+            };
+            let sha = oid.as_str().to_string();
+            if ops::copy_to_clipboard(&sha) {
+                let short: String = sha.chars().take(7).collect();
+                ops::show_notice(state, true, format!("copied {short}"), now);
+            } else {
+                ops::show_notice(state, true, format!("SHA {sha}"), now);
+            }
+            true
+        }
+        render::CommitAction::OpenDiff => {
+            let Some((pair, path, _)) = state.commit_diff_pair() else {
+                return false;
+            };
+            state.push_view(ViewState::FileDiff {
+                pair,
+                path,
+                scroll: 0,
+            });
+            true
+        }
+        render::CommitAction::Parent(index) => {
+            let Some(parent) = state
+                .commit
+                .detail
+                .as_ref()
+                .and_then(|detail| detail.commit.parents.get(index).cloned())
+            else {
+                return false;
+            };
+            state.commit = state::CommitViewState::default();
+            state.commit.loading = true;
+            state.push_view(ViewState::Commit {
+                id: parent,
+                selected_file: None,
+                scroll: 0,
+            });
+            true
+        }
+        render::CommitAction::Back => state.back(),
     }
 }
 
@@ -615,6 +730,7 @@ pub fn run(
     let mut submitted_diff: Option<DiffKey> = None;
     let mut loaded_diff: Option<DiffKey> = None;
     let mut submitted_graph: Option<(u64, usize)> = None;
+    let mut submitted_commit: Option<(u64, Oid)> = None;
     let mut last_needs_changes = false;
     let mut view_read_in_flight = false;
     let mut view_read_pending = false;
@@ -683,6 +799,63 @@ pub fn run(
             state.bump_generation();
         }
         let mut query_redraw = false;
+        if matches!(state.view, ViewState::Commit { .. }) {
+            let target_id = match &state.view {
+                ViewState::Commit { id, .. } => Some(id.clone()),
+                _ => None,
+            };
+            if let Some(target_id) = target_id {
+                if state
+                    .commit
+                    .detail
+                    .as_ref()
+                    .is_some_and(|detail| detail.commit.id != target_id)
+                {
+                    state.commit = state::CommitViewState::default();
+                    state.commit.loading = true;
+                    query_redraw = true;
+                }
+                let loaded_same = state
+                    .commit
+                    .detail
+                    .as_ref()
+                    .is_some_and(|detail| detail.commit.id == target_id);
+                if loaded_same {
+                    if state.commit.generation != Some(state.generation) {
+                        state.commit.generation = Some(state.generation);
+                    }
+                } else if state.commit.generation == Some(state.generation) {
+                    // Failed for this generation; retry on the next bump.
+                } else if let Some(cached) = state
+                    .commit_cache
+                    .get(&(state.repo.root.clone(), target_id.clone()))
+                    .cloned()
+                {
+                    let refs = state
+                        .graph
+                        .refs
+                        .iter()
+                        .filter(|git_ref| git_ref.target == target_id)
+                        .cloned()
+                        .collect();
+                    state.apply_commit_detail(cached, refs, state.generation);
+                    query_redraw = true;
+                } else if submitted_commit.as_ref() != Some(&(state.generation, target_id.clone()))
+                {
+                    let generation = state.generation;
+                    if reader.submit(ops::ReadJob::CommitDetail {
+                        generation,
+                        repo: state.repo.clone(),
+                        oid: target_id.clone(),
+                    }) {
+                        submitted_commit = Some((generation, target_id));
+                        state.commit.loading = true;
+                        state.commit.error = None;
+                        query_redraw = true;
+                    }
+                }
+            }
+        }
         if matches!(state.view, ViewState::Graph { .. }) && submitted_graph.is_none() {
             let search_pending = state
                 .graph_search
@@ -753,15 +926,22 @@ pub fn run(
         if desired_key != requested_diff {
             requested_diff = desired_key;
             match &requested_diff {
-                Some(key) if key.file_diff => {
+                Some(key) if key.owner == DiffOwner::FileDiff => {
                     state.file_diff.loading = true;
                     state.file_diff.error = None;
                     query_redraw = true;
                 }
-                Some(_) => {
+                Some(key) if key.owner == DiffOwner::ChangesPreview => {
                     state.changes.preview.loading = true;
                     state.changes.preview.error = None;
                     state.changes.preview.file = None;
+                    query_redraw = true;
+                }
+                Some(_) => {
+                    state.commit.preview.loading = true;
+                    state.commit.preview.error = None;
+                    state.commit.preview.file = None;
+                    state.commit.preview.path = None;
                     query_redraw = true;
                 }
                 None => {
@@ -770,6 +950,13 @@ pub fn run(
                         || state.changes.preview.error.is_some()
                     {
                         state.changes.preview = state::DiffPreview::default();
+                        query_redraw = true;
+                    }
+                    if state.commit.preview.loading
+                        || state.commit.preview.file.is_some()
+                        || state.commit.preview.error.is_some()
+                    {
+                        state.commit.preview = state::DiffPreview::default();
                         query_redraw = true;
                     }
                 }
@@ -868,6 +1055,34 @@ pub fn run(
                         }
                     }
                 }
+                ops::ReadResult::CommitDetail {
+                    generation,
+                    repo_root,
+                    oid,
+                    result,
+                } => {
+                    if submitted_commit.as_ref() == Some(&(generation, oid.clone())) {
+                        submitted_commit = None;
+                    }
+                    if generation != state.generation || repo_root != state.repo.root {
+                        continue;
+                    }
+                    if !matches!(&state.view, ViewState::Commit { id, .. } if id == &oid) {
+                        continue;
+                    }
+                    match result {
+                        Ok((detail, refs)) => {
+                            state.apply_commit_detail(detail, refs, generation);
+                            query_redraw = true;
+                        }
+                        Err(error) => {
+                            state.commit.loading = false;
+                            state.commit.error = Some(error);
+                            state.commit.generation = Some(generation);
+                            query_redraw = true;
+                        }
+                    }
+                }
                 ops::ReadResult::Diff {
                     generation,
                     repo_root,
@@ -895,13 +1110,7 @@ pub fn run(
                         continue; // stale result dropped
                     }
                     if apply_diff_result(
-                        &mut state,
-                        generation,
-                        &repo_root,
-                        &pair,
-                        &path,
-                        key.file_diff,
-                        result,
+                        &mut state, generation, &repo_root, &pair, &path, key.owner, result,
                     ) {
                         loaded_diff = Some(key);
                         query_redraw = true;
@@ -1168,6 +1377,20 @@ pub fn run(
                                 }
                                 redraw = true;
                             }
+                        } else if matches!(state.view, ViewState::Commit { .. }) {
+                            if let Some(action) =
+                                render::commit_action_at(&state, cols, click.row, click.col)
+                            {
+                                redraw = perform_commit_action(&mut state, action, Instant::now());
+                            } else if let Some(path) =
+                                render::commit_file_at(&state, cols, rows, click.row)
+                                && let ViewState::Commit { selected_file, .. } = &mut state.view
+                                && selected_file.as_ref() != Some(&path)
+                            {
+                                *selected_file = Some(path);
+                                state.commit.preview = state::DiffPreview::default();
+                                redraw = true;
+                            }
                         }
                         redraw
                     }
@@ -1210,6 +1433,12 @@ pub fn run(
                             let changed = state.move_graph_selection(delta);
                             state.reveal_selected_graph(render::graph_list_height(rows));
                             changed
+                        } else if matches!(state.view, ViewState::Commit { .. }) {
+                            let changed = state.move_commit_file_selection(delta);
+                            if changed {
+                                state.commit.preview = state::DiffPreview::default();
+                            }
+                            changed
                         } else {
                             let changed = state.move_selection(delta);
                             state.reveal_selected_change(render::changes_list_height(rows));
@@ -1221,6 +1450,12 @@ pub fn run(
                             perform_graph_action(
                                 &mut state,
                                 render::GraphAction::OpenDetails,
+                                Instant::now(),
+                            )
+                        } else if matches!(state.view, ViewState::Commit { .. }) {
+                            perform_commit_action(
+                                &mut state,
+                                render::CommitAction::OpenDiff,
                                 Instant::now(),
                             )
                         } else {
@@ -1239,6 +1474,12 @@ pub fn run(
                             perform_graph_action(
                                 &mut state,
                                 render::GraphAction::CopySha,
+                                Instant::now(),
+                            )
+                        } else if matches!(state.view, ViewState::Commit { .. }) {
+                            perform_commit_action(
+                                &mut state,
+                                render::CommitAction::CopySha,
                                 Instant::now(),
                             )
                         } else {
@@ -1577,7 +1818,7 @@ mod tests {
                 &root,
                 &pair,
                 &path,
-                false,
+                DiffOwner::ChangesPreview,
                 Ok(Some(diff.clone()))
             ),
             "stale generation dropped"
@@ -1593,7 +1834,7 @@ mod tests {
                 &root,
                 &wrong_pair,
                 &path,
-                false,
+                DiffOwner::ChangesPreview,
                 Ok(Some(diff.clone()))
             ),
             "pair that does not match the selection is dropped"
@@ -1604,7 +1845,7 @@ mod tests {
             &root,
             &pair,
             &path,
-            false,
+            DiffOwner::ChangesPreview,
             Ok(Some(diff))
         ));
         assert!(state.changes.preview.file.is_some());

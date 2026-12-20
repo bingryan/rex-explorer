@@ -5,8 +5,10 @@
 //! between regions, every row ends with `ESC[K`. Dynamic text passes through
 //! [`sanitize_terminal_line`] before any styling is added.
 
+use rex_explorer_core::git::commit::CommitDetail;
 use rex_explorer_core::git::refs::{GitRef, RefKind};
 use rex_explorer_core::git::repo::{Oid, RepoPath};
+use rex_explorer_core::git::status::FileChange;
 
 use crate::render::sanitize_terminal_line;
 
@@ -16,13 +18,13 @@ pub const ICON: char = '\u{e702}';
 const LEFT_PAD: &str = "  ";
 const RIGHT_PAD: &str = "  ";
 pub const TITLE_CONTROLS: &str = "—   ⤢   ✕";
-const FOOTER_HINT: &str = "b back · r refresh · q close";
 const CHANGES_FOOTER_HINT: &str =
     "s stage · u unstage · d discard · c commit · Enter diff · r refresh · q close";
 const FILE_DIFF_FOOTER_HINT: &str =
     "s stage · u unstage · d discard · b back · r refresh · q close";
 const GRAPH_FOOTER_HINT: &str =
     "Enter details · y copy SHA · / find · n next · r refresh · q close";
+const COMMIT_FOOTER_HINT: &str = "y copy SHA · Enter diff · b back · r refresh · q close";
 /// Fixed rows of the Changes view (0-based terminal rows).
 pub const CHANGES_HEADER_ROW: usize = 3;
 pub const CHANGES_ACTIONS_ROW: usize = 4;
@@ -34,6 +36,12 @@ pub const GRAPH_LIST_START: usize = 4;
 pub const GRAPH_DETAIL_ROWS: usize = 4;
 pub const GRAPH_DETAIL_BLOCK: usize = GRAPH_DETAIL_ROWS + 1;
 pub const GRAPH_MAX_LANES: usize = 10;
+/// Fixed rows of the Commit Detail view.
+pub const COMMIT_ACTIONS_ROW: usize = 3;
+pub const COMMIT_SUBJECT_ROW: usize = 4;
+pub const COMMIT_META_ROW: usize = 5;
+pub const COMMIT_REFS_ROW: usize = 6;
+pub const COMMIT_CONTENT_START: usize = 7;
 const BRANCH_GLYPH: &str = "\u{e725}";
 const TAG_GLYPH: &str = "\u{f02b}";
 const MERGE_GLYPH: &str = "\u{f419}";
@@ -52,6 +60,14 @@ pub enum ChangesAction {
 pub enum GraphAction {
     OpenDetails,
     CopySha,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitAction {
+    CopySha,
+    OpenDiff,
+    Parent(usize),
+    Back,
 }
 const CLEAR: &str = "\x1b[2J\x1b[H";
 
@@ -309,7 +325,7 @@ fn footer_content(state: &GitWorkspaceState, cols: usize, color: bool) -> String
         ViewState::Changes { .. } => CHANGES_FOOTER_HINT,
         ViewState::FileDiff { .. } => FILE_DIFF_FOOTER_HINT,
         ViewState::Graph { .. } => GRAPH_FOOTER_HINT,
-        _ => FOOTER_HINT,
+        ViewState::Commit { .. } => COMMIT_FOOTER_HINT,
     };
     dim(color, &truncate_plain(hint, width))
 }
@@ -1179,6 +1195,443 @@ fn graph_body(state: &GitWorkspaceState, cols: usize, rows: usize, color: bool) 
     out
 }
 
+fn wrap_text(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut out = Vec::new();
+    for raw in text.lines() {
+        let clean = sanitize_terminal_line(raw);
+        if clean.is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        let mut line = String::new();
+        for word in clean.split_whitespace() {
+            let mut rest = word;
+            if !line.is_empty() && chars_len(&line) + 1 + chars_len(rest) <= width {
+                line.push(' ');
+                line.push_str(rest);
+                continue;
+            }
+            if !line.is_empty() {
+                out.push(std::mem::take(&mut line));
+            }
+            while chars_len(rest) > width {
+                let chunk: String = rest.chars().take(width).collect();
+                out.push(chunk);
+                rest = rest
+                    .char_indices()
+                    .nth(width)
+                    .map(|(index, _)| &rest[index..])
+                    .unwrap_or("");
+            }
+            line.push_str(rest);
+        }
+        if !line.is_empty() {
+            out.push(line);
+        }
+    }
+    out
+}
+
+fn change_letter(kind: rex_explorer_core::git::status::ChangeKind) -> char {
+    use rex_explorer_core::git::status::ChangeKind;
+    match kind {
+        ChangeKind::Added => 'A',
+        ChangeKind::Modified => 'M',
+        ChangeKind::Deleted => 'D',
+        ChangeKind::Renamed => 'R',
+        ChangeKind::Copied => 'C',
+        ChangeKind::TypeChanged => 'T',
+    }
+}
+
+fn commit_change_path(change: &FileChange) -> String {
+    match &change.old_path {
+        Some(old) if old != &change.path => {
+            format!("{} → {}", old.display_lossy(), change.path.display_lossy())
+        }
+        _ => change.path.display_lossy(),
+    }
+}
+
+fn commit_file_text(change: &FileChange) -> String {
+    let stats = if change.binary {
+        "bin".to_string()
+    } else {
+        match (change.additions, change.deletions) {
+            (Some(a), Some(d)) => format!("+{a} −{d}"),
+            _ => String::new(),
+        }
+    };
+    let mut text = format!(
+        "{}  {}",
+        change_letter(change.kind),
+        commit_change_path(change)
+    );
+    if !stats.is_empty() {
+        text.push_str("  ");
+        text.push_str(&stats);
+    }
+    sanitize_terminal_line(&text)
+}
+
+fn commit_action_list(state: &GitWorkspaceState) -> Vec<(CommitAction, String, bool)> {
+    let has_detail = state.commit.detail.is_some();
+    let mut list = Vec::new();
+    list.push((CommitAction::CopySha, "Copy SHA".to_string(), has_detail));
+    list.push((
+        CommitAction::OpenDiff,
+        "Open diff".to_string(),
+        state.commit_diff_pair().is_some(),
+    ));
+    if let Some(detail) = &state.commit.detail {
+        for (index, parent) in detail.commit.parents.iter().enumerate() {
+            list.push((
+                CommitAction::Parent(index),
+                format!("Go to parent {}", short_sha(parent)),
+                true,
+            ));
+        }
+    }
+    list.push((CommitAction::Back, "Back".to_string(), true));
+    list
+}
+
+fn commit_actions_layout(
+    state: &GitWorkspaceState,
+    cols: usize,
+    color: bool,
+) -> (String, Vec<(CommitAction, usize, usize)>) {
+    let width = content_width(cols);
+    let pad = pad_len(cols);
+    let max_col = pad + width;
+    let mut content = String::new();
+    let mut spans = Vec::new();
+    let mut col = pad;
+    let actions = commit_action_list(state);
+    let total = actions.len();
+    for (index, (action, label, enabled)) in actions.iter().enumerate() {
+        let len = chars_len(label);
+        let sep_len = if index + 1 < total { 3 } else { 0 };
+        if col + len + sep_len > max_col {
+            break;
+        }
+        spans.push((*action, col, col + len));
+        if *enabled {
+            if matches!(action, CommitAction::OpenDiff | CommitAction::Back) {
+                content.push_str(&cyan(color, label));
+            } else {
+                content.push_str(label);
+            }
+        } else {
+            content.push_str(&dim(color, label));
+        }
+        col += len;
+        if index + 1 < total {
+            content.push_str(&dim(color, " · "));
+            col += 3;
+        }
+    }
+    (content, spans)
+}
+
+pub fn commit_action_at(
+    state: &GitWorkspaceState,
+    cols: usize,
+    row: usize,
+    col: usize,
+) -> Option<CommitAction> {
+    if row != COMMIT_ACTIONS_ROW {
+        return None;
+    }
+    let (_, spans) = commit_actions_layout(state, cols, false);
+    spans
+        .into_iter()
+        .find(|(action, start, end)| {
+            col >= *start
+                && col < *end
+                && commit_action_list(state)
+                    .iter()
+                    .any(|(candidate, _, enabled)| candidate == action && *enabled)
+        })
+        .map(|(action, _, _)| action)
+}
+
+struct CommitLayoutInfo {
+    body_lines: Vec<String>,
+    body_present: bool,
+    merge_note: bool,
+    files_start: usize,
+    files_count: usize,
+    preview_start: usize,
+    preview_count: usize,
+    total: usize,
+}
+
+fn commit_layout_info(
+    state: &GitWorkspaceState,
+    detail: &CommitDetail,
+    width: usize,
+) -> CommitLayoutInfo {
+    let body_lines = detail
+        .commit
+        .body
+        .as_deref()
+        .map(|body| wrap_text(body, width))
+        .unwrap_or_default();
+    let body_present = !body_lines.is_empty();
+    let merge_note = detail.commit.parents.len() > 1;
+    let files_start = body_lines.len() + usize::from(body_present) + usize::from(merge_note);
+    let has_files = !detail.files.is_empty();
+    let files_count = if has_files { detail.files.len() } else { 1 };
+    let after_files = files_start + files_count;
+    let preview_start = if has_files {
+        after_files + 2
+    } else {
+        after_files
+    };
+    let preview_count = if !has_files {
+        0
+    } else if state.commit.preview.loading || state.commit.preview.error.is_some() {
+        1
+    } else {
+        match &state.commit.preview.file {
+            Some(file) if !file.lines.is_empty() => file.lines.len(),
+            _ => 1,
+        }
+    };
+    CommitLayoutInfo {
+        body_lines,
+        body_present,
+        merge_note,
+        files_start,
+        files_count,
+        preview_start,
+        preview_count,
+        total: preview_start + preview_count,
+    }
+}
+
+pub fn commit_content_height(rows: usize) -> usize {
+    let rows = rows.max(1);
+    let body_rows = if rows >= 2 { rows - 1 } else { rows };
+    body_rows.saturating_sub(COMMIT_CONTENT_START)
+}
+
+pub fn commit_file_at(
+    state: &GitWorkspaceState,
+    cols: usize,
+    rows: usize,
+    row: usize,
+) -> Option<RepoPath> {
+    if row < COMMIT_CONTENT_START {
+        return None;
+    }
+    let detail = state.commit.detail.as_ref()?;
+    let height = commit_content_height(rows);
+    let offset = row - COMMIT_CONTENT_START;
+    if offset >= height {
+        return None;
+    }
+    let scroll = match &state.view {
+        ViewState::Commit { scroll, .. } => *scroll,
+        _ => 0,
+    };
+    let logical = scroll + offset;
+    let info = commit_layout_info(state, detail, content_width(cols));
+    if detail.files.is_empty()
+        || logical < info.files_start
+        || logical >= info.files_start + detail.files.len()
+    {
+        return None;
+    }
+    detail
+        .files
+        .get(logical - info.files_start)
+        .map(|change| change.path.clone())
+}
+
+fn commit_body(state: &GitWorkspaceState, cols: usize, rows: usize, color: bool) -> Vec<String> {
+    let rows = rows.max(1);
+    let body_rows = if rows >= 2 { rows - 1 } else { rows };
+    let target = body_rows.saturating_sub(COMMIT_ACTIONS_ROW);
+    if target == 0 {
+        return Vec::new();
+    }
+    let width = content_width(cols);
+    let mut out: Vec<String> = Vec::with_capacity(target);
+    let (actions, _) = commit_actions_layout(state, cols, color);
+    out.push(actions);
+    let detail = state.commit.detail.as_ref();
+    let subject_line = match detail {
+        Some(detail) => bold(
+            color,
+            &truncate_plain(&sanitize_terminal_line(&detail.commit.subject), width),
+        ),
+        None if state.commit.loading => dim(color, &truncate_plain("Loading commit…", width)),
+        None => red(color, &truncate_plain("commit no longer reachable", width)),
+    };
+    out.push(subject_line);
+    let meta_line = match detail {
+        Some(detail) => {
+            let author = sanitize_terminal_line(&detail.commit.author_name);
+            let email = if cols >= 80 {
+                detail
+                    .commit
+                    .author_email
+                    .as_ref()
+                    .map(|email| format!(" <{}>", sanitize_terminal_line(email)))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let text = format!(
+                "{author}{email} · {} · {}",
+                format_date(detail.commit.author_time),
+                short_sha(&detail.commit.id)
+            );
+            dim(color, &truncate_plain(&text, width))
+        }
+        None => match &state.commit.error {
+            Some(error) => dim(
+                color,
+                &truncate_plain(&sanitize_terminal_line(error), width),
+            ),
+            None => String::new(),
+        },
+    };
+    out.push(meta_line);
+    let refs_line = match detail {
+        Some(detail) if shows_refs(cols) => {
+            let refs: Vec<&GitRef> = state
+                .commit
+                .refs
+                .iter()
+                .filter(|git_ref| git_ref.target == detail.commit.id)
+                .collect();
+            let (chips, _) = ref_chips(&refs, Some(&detail.commit.id), color);
+            crate::viewer::clip_line(&chips, width)
+        }
+        _ => String::new(),
+    };
+    out.push(refs_line);
+
+    let Some(detail) = detail else {
+        if !state.commit.loading && target > out.len() {
+            out.push(dim(
+                color,
+                &truncate_plain(
+                    "The commit may have been garbage-collected or the repository changed.",
+                    width,
+                ),
+            ));
+        }
+        while out.len() < target {
+            out.push(String::new());
+        }
+        out.truncate(target);
+        return out;
+    };
+    let info = commit_layout_info(state, detail, width);
+    let content_rows = target.saturating_sub(out.len());
+    let scroll = match &state.view {
+        ViewState::Commit { scroll, .. } => *scroll,
+        _ => 0,
+    };
+    let mut preview_cache: Vec<(usize, String)> = Vec::new();
+    if info.preview_count > 0
+        && !state.commit.preview.loading
+        && state.commit.preview.error.is_none()
+        && let Some(file) = &state.commit.preview.file
+    {
+        let start = scroll.max(info.preview_start);
+        let end = (scroll + content_rows).min(info.preview_start + info.preview_count);
+        if start < end {
+            let offset = start - info.preview_start;
+            let count = end - start;
+            let painted = crate::viewer::paint_diff_rows(
+                &file.header_path(),
+                &file.lines,
+                offset,
+                count,
+                color,
+            );
+            for (index, line) in painted.into_iter().enumerate() {
+                preview_cache.push((start + index, crate::viewer::clip_line(&line, width)));
+            }
+        }
+    }
+    let selected_file = match &state.view {
+        ViewState::Commit { selected_file, .. } => selected_file.as_ref(),
+        _ => None,
+    };
+    for offset in 0..content_rows {
+        let logical = scroll + offset;
+        if logical >= info.total {
+            out.push(String::new());
+            continue;
+        }
+        let line = if logical < info.body_lines.len() {
+            info.body_lines[logical].clone()
+        } else if info.body_present && logical == info.body_lines.len() {
+            String::new()
+        } else if info.merge_note
+            && logical == info.body_lines.len() + usize::from(info.body_present)
+        {
+            dim(color, &truncate_plain("changes vs first parent", width))
+        } else if logical >= info.files_start && logical < info.files_start + info.files_count {
+            if detail.files.is_empty() {
+                dim(color, &truncate_plain("No changed files", width))
+            } else {
+                let change = &detail.files[logical - info.files_start];
+                let text = truncate_plain(&commit_file_text(change), width);
+                if selected_file == Some(&change.path) {
+                    bold(color, &text)
+                } else {
+                    text
+                }
+            }
+        } else if logical == info.files_start + info.files_count && !detail.files.is_empty() {
+            String::new()
+        } else if logical == info.files_start + info.files_count + 1 && !detail.files.is_empty() {
+            let text = state
+                .selected_commit_file()
+                .map(|change| format!("Diff · {}", commit_change_path(change)))
+                .unwrap_or_else(|| "Diff".to_string());
+            dim(color, &truncate_plain(&text, width))
+        } else if logical >= info.preview_start {
+            if let Some((_, line)) = preview_cache.iter().find(|(index, _)| *index == logical) {
+                line.clone()
+            } else if state.commit.preview.loading {
+                dim(color, &truncate_plain("Loading diff…", width))
+            } else if let Some(error) = &state.commit.preview.error {
+                red(
+                    color,
+                    &truncate_plain(&sanitize_terminal_line(error), width),
+                )
+            } else if state
+                .commit
+                .preview
+                .file
+                .as_ref()
+                .is_some_and(|file| !file.lines.is_empty())
+            {
+                String::new()
+            } else {
+                dim(color, &truncate_plain("No diff to show", width))
+            }
+        } else {
+            String::new()
+        };
+        out.push(line);
+    }
+    while out.len() < target {
+        out.push(String::new());
+    }
+    out.truncate(target);
+    out
+}
+
 /// Render one full frame at `cols` x `rows`. The frame starts with a clear +
 pub fn render_frame(state: &GitWorkspaceState, cols: usize, rows: usize, color: bool) -> String {
     let cols = cols.max(1);
@@ -1224,6 +1677,16 @@ pub fn render_frame(state: &GitWorkspaceState, cols: usize, rows: usize, color: 
         while body.len() < body_rows {
             body.push(finish_row("", cols));
         }
+    } else if matches!(state.view, ViewState::Commit { .. }) {
+        for content in commit_body(state, cols, rows, color) {
+            if body.len() >= body_rows {
+                break;
+            }
+            body.push(finish_row(&content, cols));
+        }
+        while body.len() < body_rows {
+            body.push(finish_row("", cols));
+        }
     } else {
         if body.len() < body_rows {
             body.push(finish_row(&context_content(state, cols, color), cols));
@@ -1249,7 +1712,7 @@ mod tests {
     use crate::git_workspace::state::{
         ChangesFilter, ChangesSide, ChangesState, DiffPreview, GitWorkspaceState, Side, ViewState,
     };
-    use rex_explorer_core::git::commit::{CommitPage, GitCommit};
+    use rex_explorer_core::git::commit::{CommitDetail, CommitPage, GitCommit};
     use rex_explorer_core::git::diff::{DiffPair, DiffSide};
     use rex_explorer_core::git::graph::{GraphCell, GraphRow};
     use rex_explorer_core::git::refs::{GitRef, RefKind};
@@ -1429,14 +1892,14 @@ mod tests {
     }
 
     #[test]
-    fn placeholder_names_view_and_target() {
+    fn commit_view_names_target_and_loading_state() {
         let repo = RepositoryContext {
             root: PathBuf::from("/tmp/myrepo"),
             git_dir: PathBuf::from("/tmp/myrepo/.git"),
             head: Head::Detached(Oid::new(&"a".repeat(40)).unwrap()),
             upstream: None,
         };
-        let state = GitWorkspaceState::with_view(
+        let mut state = GitWorkspaceState::with_view(
             repo,
             ViewState::Commit {
                 id: Oid::new(&"b".repeat(40)).unwrap(),
@@ -1444,10 +1907,11 @@ mod tests {
                 scroll: 0,
             },
         );
+        state.commit.loading = true;
         let frame = render_frame(&state, 100, 8, false);
-        assert!(frame.contains("Commit Detail — "), "{frame:?}");
-        assert!(frame.contains(&"b".repeat(40)), "{frame:?}");
-        assert!(frame.contains("(placeholder)"), "{frame:?}");
+        assert!(frame.contains("Commit Detail"), "{frame:?}");
+        assert!(frame.contains("Loading commit…"), "{frame:?}");
+        assert!(frame.contains("Back"), "{frame:?}");
         assert!(frame.contains("aaaaaaa"), "detached short sha: {frame:?}");
     }
 
@@ -2125,6 +2589,220 @@ mod tests {
         assert_eq!(
             graph_row_at(&state, rows, GRAPH_LIST_START + 1),
             Some(graph_oid('a'))
+        );
+    }
+
+    fn commit_detail_state(commit: GitCommit, files: Vec<FileChange>) -> GitWorkspaceState {
+        let id = commit.id.clone();
+        let mut state = state_with("main");
+        let refs = vec![GitRef {
+            name: "main".into(),
+            kind: RefKind::LocalBranch,
+            target: id.clone(),
+        }];
+        state.commit.refs = refs.clone();
+        state.view = ViewState::Commit {
+            id,
+            selected_file: None,
+            scroll: 0,
+        };
+        state.apply_commit_detail(CommitDetail { commit, files }, refs, state.generation);
+        state
+    }
+
+    #[test]
+    fn commit_detail_renders_normal_commit_body_files_and_preview() {
+        let mut commit = graph_commit('c', &['b'], "Fix parser crash", 1_704_067_200);
+        commit.author_name = "Ada Lovelace".into();
+        commit.author_email = Some("ada@example.com".into());
+        commit.body = Some("body line one\n\x1b[31mbody escape\x1b[0m".into());
+        let files = vec![change(
+            "src/lib.rs",
+            None,
+            ChangeKind::Modified,
+            Some(2),
+            Some(1),
+            false,
+        )];
+        let mut state = commit_detail_state(commit, files);
+        state.commit.preview = DiffPreview {
+            file: Some(FileDiff {
+                rel: "src/lib.rs".into(),
+                old_rel: None,
+                lines: vec![
+                    DiffLine {
+                        kind: DiffKind::HunkHeader,
+                        old_no: None,
+                        new_no: None,
+                        text: "@@ -1,1 +1,2 @@".into(),
+                    },
+                    DiffLine {
+                        kind: DiffKind::Added,
+                        old_no: None,
+                        new_no: Some(2),
+                        text: "let added = 1;".into(),
+                    },
+                ],
+                additions: 1,
+                deletions: 0,
+            }),
+            loading: false,
+            error: None,
+            side: None,
+            path: Some(RepoPath::new("src/lib.rs").unwrap()),
+        };
+        let frame = render_frame(&state, 100, 30, true);
+        let rows = rows_of(&frame);
+        let plain = strip_ansi(&rows.join("\n"));
+        assert!(
+            rows[COMMIT_SUBJECT_ROW].contains("\x1b[1m"),
+            "subject is bold: {:?}",
+            rows[COMMIT_SUBJECT_ROW]
+        );
+        assert!(plain.contains("Fix parser crash"), "{plain}");
+        assert!(plain.contains("Ada Lovelace <ada@example.com>"), "{plain}");
+        assert!(
+            plain.contains("aaaaaaa") || plain.contains("ccccccc"),
+            "{plain}"
+        );
+        assert!(plain.contains("M  src/lib.rs  +2 −1"), "{plain}");
+        assert!(plain.contains("Diff · src/lib.rs"), "{plain}");
+        assert!(plain.contains("let added = 1;"), "{plain}");
+        assert!(plain.contains("body line one"), "{plain}");
+        assert!(plain.contains("body escape"), "{plain}");
+        assert!(
+            !plain.contains("\x1b[31mbody escape"),
+            "escape sequences in body must be sanitized"
+        );
+        let actions = strip_ansi(rows[COMMIT_ACTIONS_ROW]);
+        assert!(actions.contains("Copy SHA"), "{actions:?}");
+        assert!(actions.contains("Open diff"), "{actions:?}");
+        assert!(actions.contains("Go to parent"), "{actions:?}");
+        assert!(actions.contains("Back"), "{actions:?}");
+
+        // Email is hidden below 80 columns.
+        let narrow = strip_ansi(&rows_of(&render_frame(&state, 70, 30, false)).join("\n"));
+        assert!(!narrow.contains("ada@example.com"), "{narrow}");
+        assert!(narrow.contains("Ada Lovelace"), "{narrow}");
+    }
+
+    #[test]
+    fn commit_detail_merge_note_parent_links_root_and_missing_states() {
+        let merge = graph_commit('d', &['b', 'c'], "Merge feature", 1_704_067_200);
+        let files = vec![change(
+            "new.txt",
+            Some("old.txt"),
+            ChangeKind::Renamed,
+            Some(1),
+            Some(0),
+            false,
+        )];
+        let mut state = commit_detail_state(merge, files);
+        let (pair, path, _) = state.commit_diff_pair().expect("revision pair");
+        state.push_view(ViewState::FileDiff {
+            pair,
+            path,
+            scroll: 0,
+        });
+        let read_only_frame = render_frame(&state, 100, 16, false);
+        let read_only_actions = strip_ansi(rows_of(&read_only_frame)[CHANGES_ACTIONS_ROW]);
+        assert!(read_only_actions.contains("Back"), "{read_only_actions:?}");
+        assert!(
+            !read_only_actions.contains("Stage"),
+            "{read_only_actions:?}"
+        );
+        assert!(
+            !read_only_actions.contains("Discard"),
+            "{read_only_actions:?}"
+        );
+        assert!(
+            !read_only_actions.contains("Unstage"),
+            "{read_only_actions:?}"
+        );
+        assert!(state.back());
+        let frame = render_frame(&state, 100, 30, false);
+        let rows = rows_of(&frame);
+        let plain = strip_ansi(&rows.join("\n"));
+        assert!(
+            plain.contains("changes vs first parent"),
+            "merge first-parent note: {plain}"
+        );
+        let actions = strip_ansi(rows[COMMIT_ACTIONS_ROW]);
+        assert_eq!(actions.matches("Go to parent").count(), 2, "{actions:?}");
+        assert!(plain.contains("R  old.txt → new.txt  +1 −0"), "{plain}");
+        let parent0_col = actions.find("Go to parent bbbbbbb").unwrap();
+        assert_eq!(
+            commit_action_at(&state, 100, COMMIT_ACTIONS_ROW, parent0_col),
+            Some(CommitAction::Parent(0))
+        );
+        let parent1_col = actions.find("Go to parent ccccccc").unwrap();
+        assert_eq!(
+            commit_action_at(&state, 100, COMMIT_ACTIONS_ROW, parent1_col),
+            Some(CommitAction::Parent(1))
+        );
+        let diff_col = actions.find("Open diff").unwrap();
+        assert_eq!(
+            commit_action_at(&state, 100, COMMIT_ACTIONS_ROW, diff_col),
+            Some(CommitAction::OpenDiff)
+        );
+
+        // Root commit has an empty old side.
+        let root_commit = graph_commit('a', &[], "Root commit", 1_704_067_100);
+        let root_state = commit_detail_state(root_commit, vec![]);
+        let pair = root_state.commit_diff_pair();
+        assert!(pair.is_none(), "no file selected in an empty commit");
+        let plain = strip_ansi(&rows_of(&render_frame(&root_state, 100, 20, false)).join("\n"));
+        assert!(plain.contains("No changed files"), "{plain}");
+
+        // Missing commit: recoverable empty state with an enabled Back link.
+        let mut missing = state_with("main");
+        missing.view = ViewState::Commit {
+            id: graph_oid('f'),
+            selected_file: None,
+            scroll: 0,
+        };
+        missing.commit.error = Some("bad object".into());
+        let frame = render_frame(&missing, 100, 20, false);
+        let rows = rows_of(&frame);
+        let plain = strip_ansi(&rows.join("\n"));
+        assert!(plain.contains("commit no longer reachable"), "{plain}");
+        let actions = strip_ansi(rows[COMMIT_ACTIONS_ROW]);
+        let back_col = actions.find("Back").unwrap();
+        assert_eq!(
+            commit_action_at(&missing, 100, COMMIT_ACTIONS_ROW, back_col),
+            Some(CommitAction::Back)
+        );
+        let diff_col = actions.find("Open diff").unwrap();
+        assert_eq!(
+            commit_action_at(&missing, 100, COMMIT_ACTIONS_ROW, diff_col),
+            None,
+            "Open diff is disabled without a commit"
+        );
+    }
+
+    #[test]
+    fn commit_detail_renders_binary_and_selected_file_hit_test() {
+        let commit = graph_commit('d', &['b'], "Binary and text", 1_704_067_200);
+        let files = vec![
+            change("img.png", None, ChangeKind::Modified, None, None, true),
+            change("a.rs", None, ChangeKind::Added, Some(1), Some(0), false),
+        ];
+        let mut state = commit_detail_state(commit, files);
+        if let ViewState::Commit { selected_file, .. } = &mut state.view {
+            *selected_file = Some(RepoPath::new("img.png").unwrap());
+        }
+        let frame = render_frame(&state, 100, 30, false);
+        let rows = rows_of(&frame);
+        let plain = strip_ansi(&rows.join("\n"));
+        assert!(plain.contains("M  img.png  bin"), "{plain}");
+        assert!(plain.contains("A  a.rs  +1 −0"), "{plain}");
+        let second_row = rows
+            .iter()
+            .position(|row| row.contains("A  a.rs  +1 −0"))
+            .expect("second file row");
+        assert_eq!(
+            commit_file_at(&state, 100, 30, second_row),
+            Some(RepoPath::new("a.rs").unwrap())
         );
     }
 

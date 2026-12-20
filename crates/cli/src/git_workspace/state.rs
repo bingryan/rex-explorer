@@ -1,6 +1,9 @@
 //! Workspace pane state: repository context, active view, and the Back stack.
 
-use rex_explorer_core::git::commit::{CommitPage, GitCommit};
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use rex_explorer_core::git::commit::{CommitDetail, CommitPage, GitCommit};
 use rex_explorer_core::git::diff::{DiffPair, DiffSide};
 use rex_explorer_core::git::graph::{GraphBuilder, GraphRow};
 use rex_explorer_core::git::refs::GitRef;
@@ -243,6 +246,17 @@ pub struct DiffPreview {
     pub path: Option<RepoPath>,
 }
 
+/// Commit Detail query/preview state (last good detail kept across errors).
+#[derive(Debug, Clone, Default)]
+pub struct CommitViewState {
+    pub detail: Option<CommitDetail>,
+    pub refs: Vec<GitRef>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub generation: Option<u64>,
+    pub preview: DiffPreview,
+}
+
 /// Loaded File Diff view state.
 #[derive(Debug, Clone, Default)]
 pub struct FileDiffView {
@@ -421,6 +435,10 @@ pub struct GitWorkspaceState {
     pub graph: GraphState,
     /// Active Graph search (subject/author/SHA prefix).
     pub graph_search: Option<GraphSearch>,
+    /// Commit Detail view data.
+    pub commit: CommitViewState,
+    /// Immutable commit detail cache keyed by `(repo_root, oid)`.
+    pub commit_cache: HashMap<(PathBuf, Oid), CommitDetail>,
     /// File Diff view data (B4b).
     pub file_diff: FileDiffView,
     /// A sidebar file click waiting for status to resolve its pair.
@@ -445,6 +463,8 @@ impl GitWorkspaceState {
             changes: ChangesState::default(),
             graph: GraphState::default(),
             graph_search: None,
+            commit: CommitViewState::default(),
+            commit_cache: HashMap::new(),
             file_diff: FileDiffView::default(),
             pending_file_diff: None,
         }
@@ -492,6 +512,7 @@ impl GitWorkspaceState {
         self.changes = ChangesState::default();
         self.graph = GraphState::default();
         self.graph_search = None;
+        self.commit = CommitViewState::default();
         self.file_diff = FileDiffView::default();
         self.pending_file_diff = None;
     }
@@ -662,6 +683,121 @@ impl GitWorkspaceState {
 
     pub fn pair_for(&self, side: ChangesSide) -> DiffPair {
         side.diff_pair(self.changes.head_oid.as_ref())
+    }
+
+    /// Store a freshly loaded detail, selecting the first file when the
+    /// previous selection no longer exists.
+    pub fn apply_commit_detail(
+        &mut self,
+        detail: CommitDetail,
+        refs: Vec<GitRef>,
+        generation: u64,
+    ) {
+        let oid = detail.commit.id.clone();
+        self.commit_cache
+            .insert((self.repo.root.clone(), oid), detail.clone());
+        let previous = match &self.view {
+            ViewState::Commit { selected_file, .. } => selected_file.clone(),
+            _ => None,
+        };
+        let selected = previous
+            .filter(|path| detail.files.iter().any(|change| &change.path == path))
+            .or_else(|| detail.files.first().map(|change| change.path.clone()));
+        if let ViewState::Commit { selected_file, .. } = &mut self.view {
+            *selected_file = selected;
+        }
+        self.commit.detail = Some(detail);
+        self.commit.refs = refs;
+        self.commit.loading = false;
+        self.commit.error = None;
+        self.commit.generation = Some(generation);
+        self.commit.preview = DiffPreview::default();
+    }
+
+    pub fn selected_commit_file(&self) -> Option<&rex_explorer_core::git::status::FileChange> {
+        let ViewState::Commit { selected_file, .. } = &self.view else {
+            return None;
+        };
+        let detail = self.commit.detail.as_ref()?;
+        match selected_file {
+            Some(path) => detail.files.iter().find(|change| &change.path == path),
+            None => detail.files.first(),
+        }
+    }
+
+    /// Revision pair for the selected Commit Detail file: first parent vs
+    /// commit (root commit has an empty old side).
+    pub fn commit_diff_pair(&self) -> Option<(DiffPair, RepoPath, Option<RepoPath>)> {
+        let change = self.selected_commit_file()?;
+        let detail = self.commit.detail.as_ref()?;
+        let old = match detail.commit.parents.first() {
+            Some(parent) => DiffSide::Rev(parent.clone()),
+            None => DiffSide::Empty,
+        };
+        Some((
+            DiffPair {
+                old,
+                new: DiffSide::Rev(detail.commit.id.clone()),
+            },
+            change.path.clone(),
+            change.old_path.clone(),
+        ))
+    }
+
+    /// Look up a rename's old path for a revision pair from the commit cache.
+    pub fn revision_old_path(&self, pair: &DiffPair, path: &RepoPath) -> Option<RepoPath> {
+        let DiffSide::Rev(oid) = &pair.new else {
+            return None;
+        };
+        if let Some(detail) = &self.commit.detail
+            && &detail.commit.id == oid
+        {
+            return detail
+                .files
+                .iter()
+                .find(|change| &change.path == path)
+                .and_then(|change| change.old_path.clone());
+        }
+        self.commit_cache
+            .get(&(self.repo.root.clone(), oid.clone()))
+            .and_then(|detail| {
+                detail
+                    .files
+                    .iter()
+                    .find(|change| &change.path == path)
+                    .and_then(|change| change.old_path.clone())
+            })
+    }
+
+    /// Move the Commit Detail file selection by `delta` rows.
+    pub fn move_commit_file_selection(&mut self, delta: isize) -> bool {
+        let Some(detail) = &self.commit.detail else {
+            return false;
+        };
+        if detail.files.is_empty() {
+            return false;
+        }
+        let ViewState::Commit { selected_file, .. } = &self.view else {
+            return false;
+        };
+        let current = selected_file
+            .as_ref()
+            .and_then(|path| detail.files.iter().position(|change| &change.path == path));
+        let next = match current {
+            Some(i) if delta < 0 => i.saturating_sub(delta.unsigned_abs()),
+            Some(i) if delta > 0 => (i + delta as usize).min(detail.files.len() - 1),
+            Some(i) => i,
+            None => 0,
+        };
+        let next_path = detail.files[next].path.clone();
+        let ViewState::Commit { selected_file, .. } = &mut self.view else {
+            return false;
+        };
+        if selected_file.as_ref() == Some(&next_path) {
+            return false;
+        }
+        *selected_file = Some(next_path);
+        true
     }
 
     /// Map a work-tree [`DiffPair`] back to its changes group (None for
@@ -1216,6 +1352,70 @@ mod tests {
         assert_eq!(state.graph.next_match_after("a", Some(&a)), Some(b.clone()));
         assert_eq!(state.graph.next_match_after("graph", Some(&b)), None);
         assert!(state.graph.matching_commits("   ").is_empty());
+    }
+
+    #[test]
+    fn commit_diff_pair_handles_merge_root_and_rename_and_caches() {
+        let oid = |c: char| Oid::new(&c.to_string().repeat(40)).unwrap();
+        let mut commit = graph_commit('c', &['a', 'b'], "Merge");
+        commit.id = oid('c');
+        commit.parents = vec![oid('a'), oid('b')];
+        let rename = rex_explorer_core::git::status::FileChange {
+            path: RepoPath::new("new.txt").unwrap(),
+            old_path: Some(RepoPath::new("old.txt").unwrap()),
+            kind: ChangeKind::Renamed,
+            additions: Some(1),
+            deletions: Some(1),
+            binary: false,
+        };
+        let mut state = GitWorkspaceState::new(repo("r", "main"));
+        state.view = ViewState::Commit {
+            id: oid('c'),
+            selected_file: None,
+            scroll: 0,
+        };
+        state.apply_commit_detail(
+            CommitDetail {
+                commit: commit.clone(),
+                files: vec![rename.clone()],
+            },
+            vec![],
+            7,
+        );
+        let (pair, path, old_path) = state.commit_diff_pair().unwrap();
+        assert_eq!(
+            pair,
+            DiffPair {
+                old: DiffSide::Rev(oid('a')),
+                new: DiffSide::Rev(oid('c')),
+            }
+        );
+        assert_eq!(path, RepoPath::new("new.txt").unwrap());
+        assert_eq!(old_path, Some(RepoPath::new("old.txt").unwrap()));
+        assert!(
+            state
+                .commit_cache
+                .contains_key(&(state.repo.root.clone(), oid('c')))
+        );
+
+        // Root commit: empty old side.
+        commit.parents.clear();
+        state.view = ViewState::Commit {
+            id: oid('c'),
+            selected_file: None,
+            scroll: 0,
+        };
+        state.apply_commit_detail(
+            CommitDetail {
+                commit,
+                files: vec![rename],
+            },
+            vec![],
+            7,
+        );
+        let (pair, _, _) = state.commit_diff_pair().unwrap();
+        assert_eq!(pair.old, DiffSide::Empty);
+        assert_eq!(pair.new, DiffSide::Rev(oid('c')));
     }
 
     #[test]
