@@ -21,7 +21,7 @@ use rex_explorer_core::git::write;
 use serde_json::{Value, json};
 
 use super::socket;
-use super::state::GitWorkspaceState;
+use super::state::{GitWorkspaceState, GraphSearch};
 use crate::lock;
 
 /// User-visible error when another workspace window holds the repository lock.
@@ -522,6 +522,15 @@ pub fn commit_input_request() -> InputRequest {
     }
 }
 
+/// Commit Graph search input dialog.
+pub fn find_commit_input_request() -> InputRequest {
+    InputRequest {
+        title: "Find commit".to_string(),
+        placeholder: Some("Search subject, author, or SHA".to_string()),
+        value: None,
+    }
+}
+
 /// Commit confirmation after the message is known.
 pub fn commit_confirmation(staged_count: usize, subject: &str) -> ConfirmRequest {
     ConfirmRequest {
@@ -752,6 +761,7 @@ pub enum DialogJob {
     Commit {
         repo: RepositoryContext,
     },
+    FindCommit,
 }
 
 /// What the pane should do after a dialog flow finishes.
@@ -764,6 +774,9 @@ pub enum DialogOutcome {
     Commit {
         repo: RepositoryContext,
         message: String,
+    },
+    FindCommit {
+        query: String,
     },
     Cancelled,
     Failed(String),
@@ -778,6 +791,12 @@ pub fn run_dialog_job_with_bin(bin: &str, session: &str, job: DialogJob) -> Dial
                 DialogOutcome::Discard { repo, paths }
             } else {
                 DialogOutcome::Cancelled
+            }
+        }
+        DialogJob::FindCommit => {
+            match run_input_with_bin(bin, session, &find_commit_input_request()) {
+                Some(query) => DialogOutcome::FindCommit { query },
+                None => DialogOutcome::Cancelled,
             }
         }
         DialogJob::Commit { repo } => {
@@ -865,6 +884,14 @@ pub fn finish_dialog(
         }
         DialogOutcome::Commit { repo, message } => {
             let _ = submit_write(state, writer, WriteJob::Commit { repo, message }, now);
+        }
+        DialogOutcome::FindCommit { query } => {
+            state.graph_search = Some(GraphSearch {
+                query,
+                pending: false,
+                cursor: None,
+                needs_resolve: true,
+            });
         }
         DialogOutcome::Cancelled => {}
         DialogOutcome::Failed(error) => state.op.set_notice(false, error, now),
@@ -1367,6 +1394,31 @@ esac
             finish_dialog(&mut state, outcome, &writer, Instant::now());
             assert!(!state.op.dialog_open, "dialog_open must always clear");
         }
+    }
+
+    #[test]
+    fn find_commit_dialog_sets_the_search_query() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = fake_rex(
+            tmp.path(),
+            "#!/bin/sh\nprintf '{\"text\":\"fix parser\"}\\n'\n",
+        );
+        let outcome =
+            run_dialog_job_with_bin(bin.to_str().unwrap(), "session:s", DialogJob::FindCommit);
+        match &outcome {
+            DialogOutcome::FindCommit { query } => assert_eq!(query, "fix parser"),
+            other => panic!("expected find outcome, got {other:?}"),
+        }
+        let (_repo_tmp, ctx) = test_repo();
+        let writer = GitWriter::spawn();
+        let mut state = test_state(ctx);
+        finish_dialog(&mut state, outcome, &writer, Instant::now());
+        let search = state.graph_search.expect("search set");
+        assert_eq!(search.query, "fix parser");
+        assert!(search.needs_resolve);
     }
 
     #[test]

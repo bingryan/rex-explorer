@@ -21,7 +21,8 @@ const CHANGES_FOOTER_HINT: &str =
     "s stage · u unstage · d discard · c commit · Enter diff · r refresh · q close";
 const FILE_DIFF_FOOTER_HINT: &str =
     "s stage · u unstage · d discard · b back · r refresh · q close";
-const GRAPH_FOOTER_HINT: &str = "Enter details · y copy SHA · r refresh · q close";
+const GRAPH_FOOTER_HINT: &str =
+    "Enter details · y copy SHA · / find · n next · r refresh · q close";
 /// Fixed rows of the Changes view (0-based terminal rows).
 pub const CHANGES_HEADER_ROW: usize = 3;
 pub const CHANGES_ACTIONS_ROW: usize = 4;

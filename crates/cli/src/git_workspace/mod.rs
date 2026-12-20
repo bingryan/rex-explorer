@@ -467,6 +467,53 @@ fn perform_action(
     }
 }
 
+fn advance_graph_search(state: &mut GitWorkspaceState, initial: bool, now: Instant) -> bool {
+    let Some(search) = state.graph_search.clone() else {
+        return false;
+    };
+    if let Some(active) = &mut state.graph_search {
+        active.needs_resolve = false;
+    }
+    let query = search.query.clone();
+    let candidate = if initial {
+        state.graph.first_match(&query)
+    } else {
+        state.graph.next_match_after(&query, search.cursor.as_ref())
+    };
+    if let Some(oid) = candidate {
+        if let Some(active) = &mut state.graph_search {
+            active.pending = false;
+            active.cursor = Some(oid.clone());
+        }
+        if let ViewState::Graph { selected, .. } = &mut state.view {
+            *selected = Some(oid);
+        }
+        return true;
+    }
+    let can_load = state.graph.has_more && state.graph.commits.len() < 2000;
+    if can_load {
+        if let Some(active) = &mut state.graph_search {
+            active.pending = true;
+        }
+        return false;
+    }
+    if !initial && let Some(oid) = state.graph.first_match(&query) {
+        if let Some(active) = &mut state.graph_search {
+            active.pending = false;
+            active.cursor = Some(oid.clone());
+        }
+        if let ViewState::Graph { selected, .. } = &mut state.view {
+            *selected = Some(oid);
+        }
+        return true;
+    }
+    if let Some(active) = &mut state.graph_search {
+        active.pending = false;
+    }
+    ops::show_notice(state, false, format!("no commit matches {query}"), now);
+    false
+}
+
 fn perform_graph_action(
     state: &mut GitWorkspaceState,
     action: render::GraphAction,
@@ -637,6 +684,10 @@ pub fn run(
         }
         let mut query_redraw = false;
         if matches!(state.view, ViewState::Graph { .. }) && submitted_graph.is_none() {
+            let search_pending = state
+                .graph_search
+                .as_ref()
+                .is_some_and(|search| search.pending);
             let want_skip = if state.graph.generation != Some(state.generation) {
                 Some(0usize)
             } else if state.graph.has_more
@@ -650,7 +701,8 @@ pub fn run(
                     _ => 0,
                 };
                 let total = state.graph.rows.len();
-                if total > 0 && top + list_height + 40 >= total {
+                let near_end = total > 0 && top + list_height + 40 >= total;
+                if (search_pending && state.graph.commits.len() < 2000) || near_end {
                     Some(state.graph.commits.len())
                 } else {
                     None
@@ -659,7 +711,11 @@ pub fn run(
                 None
             };
             if let Some(skip) = want_skip {
-                let limit = 200;
+                let limit = if skip > 0 && search_pending {
+                    (2000 - state.graph.commits.len()).min(200)
+                } else {
+                    200
+                };
                 let generation = state.generation;
                 if reader.submit(ops::ReadJob::GraphPage {
                     generation,
@@ -778,6 +834,23 @@ pub fn run(
                             } else {
                                 state.graph.loading_more = false;
                             }
+                            if state
+                                .graph_search
+                                .as_ref()
+                                .is_some_and(|search| search.pending)
+                                && matches!(state.view, ViewState::Graph { .. })
+                            {
+                                let initial = state
+                                    .graph_search
+                                    .as_ref()
+                                    .is_some_and(|search| search.cursor.is_none());
+                                let now = Instant::now();
+                                if advance_graph_search(&mut state, initial, now) {
+                                    let (_, rows) =
+                                        crate::viewer::terminal_size().unwrap_or((24, 80));
+                                    state.reveal_selected_graph(render::graph_list_height(rows));
+                                }
+                            }
                             query_redraw = true;
                         }
                         Err(error) => {
@@ -788,6 +861,9 @@ pub fn run(
                                 state.graph.loading_more = false;
                             }
                             state.graph.error = Some(error);
+                            if let Some(search) = &mut state.graph_search {
+                                search.pending = false;
+                            }
                             query_redraw = true;
                         }
                     }
@@ -917,7 +993,23 @@ pub fn run(
             }
         }
         while let Ok(outcome) = dialog_rx.try_recv() {
-            ops::finish_dialog(&mut state, outcome, &writer, Instant::now());
+            let now = Instant::now();
+            ops::finish_dialog(&mut state, outcome, &writer, now);
+            if state
+                .graph_search
+                .as_ref()
+                .is_some_and(|search| search.needs_resolve)
+                && matches!(state.view, ViewState::Graph { .. })
+            {
+                let initial = state
+                    .graph_search
+                    .as_ref()
+                    .is_some_and(|search| search.cursor.is_none());
+                if advance_graph_search(&mut state, initial, now) {
+                    let (_, rows) = crate::viewer::terminal_size().unwrap_or((24, 80));
+                    state.reveal_selected_graph(render::graph_list_height(rows));
+                }
+            }
             sync_state(own_block.as_deref(), &state);
             paint(&mut out, &state, sync)?;
         }
@@ -1153,6 +1245,39 @@ pub fn run(
                             false
                         }
                     }
+                    input::Intent::Search => {
+                        if matches!(state.view, ViewState::Graph { .. }) {
+                            let _ = ops::start_dialog(
+                                &mut state,
+                                &dialog_tx,
+                                &session,
+                                ops::DialogJob::FindCommit,
+                                Instant::now(),
+                            );
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    input::Intent::NextMatch => {
+                        if matches!(state.view, ViewState::Graph { .. })
+                            && state.graph_search.is_some()
+                        {
+                            let initial = state
+                                .graph_search
+                                .as_ref()
+                                .is_some_and(|search| search.cursor.is_none());
+                            let now = Instant::now();
+                            let changed = advance_graph_search(&mut state, initial, now);
+                            if changed {
+                                let (_, rows) = crate::viewer::terminal_size().unwrap_or((24, 80));
+                                state.reveal_selected_graph(render::graph_list_height(rows));
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    }
                     input::Intent::Stage => perform_action(
                         &mut state,
                         &writer,
@@ -1219,10 +1344,27 @@ pub fn run(
 mod tests {
     use super::*;
     use crate::diff::{DiffKind, DiffLine, FileDiff};
+    use rex_explorer_core::git::commit::{CommitPage, GitCommit};
     use rex_explorer_core::git::diff::{DiffPair, DiffSide};
-    use rex_explorer_core::git::repo::{Head, RepositoryContext};
+    use rex_explorer_core::git::repo::{Head, Oid, RepositoryContext};
     use rex_explorer_core::git::status::{ChangeKind, FileChange, GitStatus};
     use std::path::PathBuf;
+
+    fn oid(c: char) -> Oid {
+        Oid::new(&c.to_string().repeat(40)).unwrap()
+    }
+
+    fn commit_with(c: char, subject: &str) -> GitCommit {
+        GitCommit {
+            id: oid(c),
+            parents: vec![],
+            author_name: "Ada".into(),
+            author_email: None,
+            author_time: 1_704_067_200,
+            subject: subject.into(),
+            body: None,
+        }
+    }
 
     fn test_state() -> GitWorkspaceState {
         let repo = RepositoryContext {
@@ -1301,6 +1443,73 @@ mod tests {
             scroll: 0,
         });
         assert!(!view_needs_status(&state));
+    }
+
+    #[test]
+    fn graph_search_selects_next_and_reports_not_found() {
+        let mut state = test_state();
+        state.view = ViewState::Graph {
+            selected: None,
+            top: 0,
+        };
+        let page = CommitPage {
+            commits: vec![commit_with('a', "first page unrelated")],
+            refs: vec![],
+            head: None,
+            has_more: true,
+        };
+        state.graph.apply_page(state.generation, 0, page, false);
+        let now = Instant::now();
+        state.graph_search = Some(crate::git_workspace::state::GraphSearch {
+            query: "needle".into(),
+            pending: false,
+            cursor: None,
+            needs_resolve: true,
+        });
+        assert!(!advance_graph_search(&mut state, true, now));
+        assert!(
+            state.graph_search.as_ref().unwrap().pending,
+            "no hit yet -> load more pages"
+        );
+        let page = CommitPage {
+            commits: vec![
+                commit_with('b', "needle one"),
+                commit_with('c', "needle two"),
+            ],
+            refs: vec![],
+            head: None,
+            has_more: false,
+        };
+        state.graph.apply_page(state.generation, 1, page, false);
+        assert!(advance_graph_search(&mut state, true, now));
+        assert_eq!(
+            state.selected_graph_commit().map(|c| c.id.clone()),
+            Some(oid('b'))
+        );
+        assert!(advance_graph_search(&mut state, false, now));
+        assert_eq!(
+            state.selected_graph_commit().map(|c| c.id.clone()),
+            Some(oid('c'))
+        );
+        assert!(
+            advance_graph_search(&mut state, false, now),
+            "next wraps to the first match"
+        );
+        assert_eq!(
+            state.selected_graph_commit().map(|c| c.id.clone()),
+            Some(oid('b'))
+        );
+
+        state.graph_search = Some(crate::git_workspace::state::GraphSearch {
+            query: "does-not-exist".into(),
+            pending: false,
+            cursor: None,
+            needs_resolve: true,
+        });
+        assert!(!advance_graph_search(&mut state, true, now));
+        let notice = state.op.last_result.as_ref().expect("not-found notice");
+        assert!(!notice.ok);
+        assert!(notice.message.contains("no commit matches"), "{notice:?}");
     }
 
     #[test]

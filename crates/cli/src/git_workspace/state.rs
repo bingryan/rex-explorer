@@ -339,6 +339,46 @@ impl GraphState {
             .map(|commit| commit.id.clone())
             .collect()
     }
+
+    /// First matching commit in the loaded pages.
+    pub fn first_match(&self, query: &str) -> Option<Oid> {
+        let needle = query.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return None;
+        }
+        self.commits
+            .iter()
+            .find(|commit| commit_matches(commit, &needle))
+            .map(|commit| commit.id.clone())
+    }
+
+    /// First matching commit strictly after `after` (or from the start when
+    /// `after` is `None` or no longer loaded).
+    pub fn next_match_after(&self, query: &str, after: Option<&Oid>) -> Option<Oid> {
+        let needle = query.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return None;
+        }
+        let start = after
+            .and_then(|oid| self.commits.iter().position(|commit| &commit.id == oid))
+            .map(|index| index + 1)
+            .unwrap_or(0);
+        self.commits
+            .iter()
+            .skip(start)
+            .find(|commit| commit_matches(commit, &needle))
+            .map(|commit| commit.id.clone())
+    }
+}
+
+/// Active Commit Graph search (query, last match cursor, and whether more
+/// pages must be loaded to finish the search).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GraphSearch {
+    pub query: String,
+    pub pending: bool,
+    pub cursor: Option<Oid>,
+    pub needs_resolve: bool,
 }
 
 /// Case-insensitive commit search predicate; `needle` must be lowercase.
@@ -379,6 +419,8 @@ pub struct GitWorkspaceState {
     pub changes: ChangesState,
     /// Commit Graph pages, refs, and computed rows.
     pub graph: GraphState,
+    /// Active Graph search (subject/author/SHA prefix).
+    pub graph_search: Option<GraphSearch>,
     /// File Diff view data (B4b).
     pub file_diff: FileDiffView,
     /// A sidebar file click waiting for status to resolve its pair.
@@ -402,6 +444,7 @@ impl GitWorkspaceState {
             op: OperationState::default(),
             changes: ChangesState::default(),
             graph: GraphState::default(),
+            graph_search: None,
             file_diff: FileDiffView::default(),
             pending_file_diff: None,
         }
@@ -448,6 +491,7 @@ impl GitWorkspaceState {
         self.view = default_view();
         self.changes = ChangesState::default();
         self.graph = GraphState::default();
+        self.graph_search = None;
         self.file_diff = FileDiffView::default();
         self.pending_file_diff = None;
     }
@@ -1134,6 +1178,44 @@ mod tests {
         if let ViewState::Graph { top, .. } = &state.view {
             assert_eq!(*top, 2, "selected row 3 is revealed with height 2");
         }
+    }
+
+    #[test]
+    fn graph_search_matches_subject_author_email_and_sha_prefix() {
+        let a = Oid::new(&"a".repeat(40)).unwrap();
+        let b = Oid::new(&"b".repeat(40)).unwrap();
+        let c = Oid::new(&"c".repeat(40)).unwrap();
+        let mut first = graph_commit('a', &[], "fix parser latency");
+        first.id = a.clone();
+        let mut second = graph_commit('b', &['a'], "add graph view");
+        second.id = b.clone();
+        second.parents = vec![a.clone()];
+        second.author_name = "Grace Hopper".into();
+        second.author_email = Some("grace@hopper.dev".into());
+        let mut third = graph_commit('c', &['b'], "unrelated");
+        third.id = c.clone();
+        third.parents = vec![b.clone()];
+        let mut state = GitWorkspaceState::new(repo("r", "main"));
+        state.graph.apply_page(
+            1,
+            0,
+            CommitPage {
+                commits: vec![first, second, third],
+                refs: vec![],
+                head: None,
+                has_more: false,
+            },
+            false,
+        );
+        assert_eq!(state.graph.matching_commits("PARSER"), vec![a.clone()]);
+        assert_eq!(state.graph.matching_commits("grace"), vec![b.clone()]);
+        assert_eq!(state.graph.matching_commits("hopper.dev"), vec![b.clone()]);
+        let sha_prefix = &c.as_str()[..6];
+        assert_eq!(state.graph.matching_commits(sha_prefix), vec![c]);
+        assert_eq!(state.graph.first_match("graph"), Some(b.clone()));
+        assert_eq!(state.graph.next_match_after("a", Some(&a)), Some(b.clone()));
+        assert_eq!(state.graph.next_match_after("graph", Some(&b)), None);
+        assert!(state.graph.matching_commits("   ").is_empty());
     }
 
     #[test]

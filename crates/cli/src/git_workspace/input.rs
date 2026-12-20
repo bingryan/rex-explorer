@@ -15,6 +15,8 @@ pub enum Intent {
     Commit,
     Discard,
     CopySha,
+    Search,
+    NextMatch,
     ScrollUp,
     ScrollDown,
     Click(Click),
@@ -51,6 +53,8 @@ pub fn map_input(input: PanelInput) -> Intent {
             Key::Char('c') => Intent::Commit,
             Key::Char('d') => Intent::Discard,
             Key::Char('y') => Intent::CopySha,
+            Key::Char('/') => Intent::Search,
+            Key::Char('n') => Intent::NextMatch,
             Key::Char(_) => Intent::None,
         },
     }
@@ -82,6 +86,8 @@ mod tests {
         assert_eq!(key('c'), Intent::Commit);
         assert_eq!(key('d'), Intent::Discard);
         assert_eq!(key('y'), Intent::CopySha);
+        assert_eq!(key('/'), Intent::Search);
+        assert_eq!(key('n'), Intent::NextMatch);
         assert_eq!(key('x'), Intent::None);
     }
 
