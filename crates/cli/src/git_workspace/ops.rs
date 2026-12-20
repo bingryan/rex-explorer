@@ -5,6 +5,7 @@
 //! directory; a held lock fails visibly with
 //! [`LOCK_HELD_MESSAGE`] instead of racing another window.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -30,6 +31,8 @@ pub const DIALOG_NOTICE: &str = "waiting for confirmation…";
 pub const RUNNING_NOTICE: &str = "running git operation…";
 /// How long a result notice replaces the footer hint.
 pub const NOTICE_TTL: Duration = Duration::from_millis(2500);
+/// Maximum wait for one `rex do` dialog call (the user may take a while).
+pub const DIALOG_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 fn short_hash(raw: &str) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -486,10 +489,49 @@ fn resolve_rex_bin() -> String {
     crate::panel::resolve_rex_bin()
 }
 
-/// Run `rex do --json --autostart=false -s <session> <action> --args <json>`
-/// and parse its JSON result. Any failure is `None` (treated as "no").
-fn rex_do_json(bin: &str, session: &str, action: &str, args: &Value) -> Option<Value> {
-    let out = Command::new(bin)
+fn read_pipe<R: Read + Send + 'static>(mut pipe: R, cap: usize) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match pipe.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let remaining = cap.saturating_sub(out.len());
+                    if n > remaining {
+                        out.extend_from_slice(&buf[..remaining]);
+                    } else {
+                        out.extend_from_slice(&buf[..n]);
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        let _ = tx.send(out);
+    });
+    rx
+}
+
+fn kill_dialog_child(child: &mut std::process::Child, pid: u32) {
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(-(pid as i32), libc::SIGKILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn rex_do_json_with_timeout(
+    bin: &str,
+    session: &str,
+    action: &str,
+    args: &Value,
+    timeout: Duration,
+) -> Option<Value> {
+    let mut command = Command::new(bin);
+    command
         .args([
             "do",
             "--json",
@@ -501,12 +543,50 @@ fn rex_do_json(bin: &str, session: &str, action: &str, args: &Value) -> Option<V
         ])
         .arg(args.to_string())
         .stdin(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command.spawn().ok()?;
+    let pid = child.id();
+    let stdout_rx = child.stdout.take().map(|pipe| read_pipe(pipe, 1024 * 1024));
+    let stderr_rx = child.stderr.take().map(|pipe| read_pipe(pipe, 64 * 1024));
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() >= deadline => {
+                kill_dialog_child(&mut child, pid);
+                return None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+            Err(_) => {
+                kill_dialog_child(&mut child, pid);
+                return None;
+            }
+        }
+    };
+    let remaining = deadline
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_millis(100));
+    let stdout = stdout_rx?.recv_timeout(remaining).ok()?;
+    if let Some(rx) = stderr_rx {
+        let _ = rx.recv_timeout(remaining);
+    }
+    if !status.success() {
         return None;
     }
-    serde_json::from_slice::<Value>(&out.stdout).ok()
+    serde_json::from_slice::<Value>(&stdout).ok()
+}
+
+/// Run `rex do --json --autostart=false -s <session> <action> --args <json>`
+/// and parse its JSON result. Bounded by [`DIALOG_TIMEOUT`] with a
+/// process-group kill; any failure or timeout is `None` (treated as "no").
+fn rex_do_json(bin: &str, session: &str, action: &str, args: &Value) -> Option<Value> {
+    rex_do_json_with_timeout(bin, session, action, args, DIALOG_TIMEOUT)
 }
 
 /// A dialog result only proceeds when no `why` reason is set.
@@ -660,7 +740,10 @@ pub fn start_dialog(
     let tx = dialog_tx.clone();
     let session = session.to_string();
     std::thread::spawn(move || {
-        let outcome = run_dialog_job(&session, job);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_dialog_job(&session, job)
+        }))
+        .unwrap_or_else(|_| DialogOutcome::Failed("dialog failed".to_string()));
         let _ = tx.send(outcome);
     });
     Ok(())
@@ -1126,6 +1209,63 @@ esac
             String::from_utf8_lossy(&subject.stdout).trim(),
             "feat: subject"
         );
+    }
+
+    #[test]
+    fn dialog_timeout_kills_process_group_and_returns_no() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pidfile = tmp.path().join("child.pid");
+        let script =
+            format!("#!/bin/sh\necho $$ > {pidfile:?}\nsleep 30 &\necho $! >> {pidfile:?}\nwait\n");
+        let bin = fake_rex(tmp.path(), &script);
+        let start = Instant::now();
+        let got = rex_do_json_with_timeout(
+            bin.to_str().unwrap(),
+            "session:s",
+            "explorer_git_confirm",
+            &json!({}),
+            Duration::from_millis(500),
+        );
+        assert!(got.is_none(), "timed-out dialog is no");
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "timeout must bound the call"
+        );
+        let pid_text = std::fs::read_to_string(&pidfile).expect("child pid written");
+        let pids: Vec<i32> = pid_text
+            .lines()
+            .filter_map(|line| line.trim().parse().ok())
+            .collect();
+        assert_eq!(pids.len(), 2, "shell and sleep pids: {pid_text:?}");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        for child_pid in pids {
+            loop {
+                let alive = unsafe { libc::kill(child_pid, 0) } == 0;
+                if !alive {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "descendant {child_pid} survived the process-group kill"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    #[test]
+    fn finish_dialog_always_clears_dialog_open() {
+        let (_tmp, ctx) = test_repo();
+        let writer = GitWriter::spawn();
+        for outcome in [
+            DialogOutcome::Cancelled,
+            DialogOutcome::Failed("timed out".into()),
+        ] {
+            let mut state = test_state(ctx.clone());
+            state.op.dialog_open = true;
+            finish_dialog(&mut state, outcome, &writer, Instant::now());
+            assert!(!state.op.dialog_open, "dialog_open must always clear");
+        }
     }
 
     #[test]
