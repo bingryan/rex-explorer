@@ -56,8 +56,12 @@ fn path_from_bytes(bytes: &[u8]) -> PathBuf {
     }
 }
 
-fn repo_path(bytes: &[u8]) -> Result<RepoPath, GitError> {
+pub(crate) fn repo_path_from_bytes(bytes: &[u8]) -> Result<RepoPath, GitError> {
     RepoPath::new(path_from_bytes(bytes))
+}
+
+fn repo_path(bytes: &[u8]) -> Result<RepoPath, GitError> {
+    repo_path_from_bytes(bytes)
 }
 
 fn split_fields<const N: usize>(record: &[u8], sep: u8) -> Vec<&[u8]> {
@@ -184,11 +188,11 @@ pub fn parse_status(raw: &[u8]) -> Result<GitStatus, GitError> {
     Ok(status)
 }
 
-struct Numstat {
-    path: RepoPath,
-    additions: Option<u32>,
-    deletions: Option<u32>,
-    binary: bool,
+pub(crate) struct Numstat {
+    pub(crate) path: RepoPath,
+    pub(crate) additions: Option<u32>,
+    pub(crate) deletions: Option<u32>,
+    pub(crate) binary: bool,
 }
 
 fn next_nul<'a>(raw: &'a [u8], cursor: &mut usize) -> &'a [u8] {
@@ -205,7 +209,7 @@ fn next_nul<'a>(raw: &'a [u8], cursor: &mut usize) -> &'a [u8] {
     &raw[start..end]
 }
 
-fn parse_numstat(raw: &[u8]) -> Result<Vec<Numstat>, GitError> {
+pub(crate) fn parse_numstat(raw: &[u8]) -> Result<Vec<Numstat>, GitError> {
     let mut out = Vec::new();
     let mut cursor = 0;
     while cursor < raw.len() {
@@ -268,7 +272,7 @@ fn run_numstat(root: &Path, args: &[&str]) -> Result<Vec<Numstat>, GitError> {
     parse_numstat(&out.stdout)
 }
 
-fn apply_stats(changes: &mut [FileChange], stats: &[Numstat]) {
+pub(crate) fn apply_stats(changes: &mut [FileChange], stats: &[Numstat]) {
     let map: HashMap<&Path, &Numstat> = stats
         .iter()
         .map(|stat| (stat.path.as_path(), stat))

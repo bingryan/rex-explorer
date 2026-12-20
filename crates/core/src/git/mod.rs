@@ -12,12 +12,14 @@
 
 use std::path::Path;
 
+pub mod commit;
 pub mod error;
 pub mod exec;
 pub mod refs;
 pub mod repo;
 pub mod status;
 
+pub use commit::{CommitDetail, CommitPage, GitCommit, LogQuery, log_page, show};
 pub use error::GitError;
 pub use exec::{GIT_BIN_ENV, GitAccess, GitCommand, GitOutput};
 pub use refs::{GitRef, GitStash, RefKind};
