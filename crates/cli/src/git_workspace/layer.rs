@@ -7,7 +7,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -63,8 +63,14 @@ impl DragTrace {
         let file = OpenOptions::new()
             .create(true)
             .append(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .mode(0o600)
             .open(path)?;
+        let metadata = file.metadata()?;
+        validate_trace_file(metadata.is_file(), metadata.uid(), unsafe {
+            libc::geteuid()
+        })?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         Ok(Self {
             started: Instant::now(),
             file,
@@ -76,6 +82,22 @@ impl DragTrace {
         let _ = writeln!(self.file, "{ms}\t{fields}");
         let _ = self.file.flush();
     }
+}
+
+fn validate_trace_file(is_file: bool, owner_uid: u32, euid: u32) -> std::io::Result<()> {
+    if !is_file {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    if owner_uid != euid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "owned by another user",
+        ));
+    }
+    Ok(())
 }
 
 fn fmt_bounds(bounds: Bounds) -> String {
@@ -1705,6 +1727,47 @@ mod tests {
             "a second failure in the same drag shows no second notice"
         );
         assert_eq!(ctl.current_bounds, bounds);
+    }
+
+    #[test]
+    fn drag_trace_open_refuses_symlinks_and_unsafe_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target.log");
+        std::fs::write(&target, b"original").unwrap();
+        let link = tmp.path().join("link.log");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(DragTrace::open(&link).is_err(), "symlink must be refused");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
+
+        let dir = tmp.path().join("dir.log");
+        std::fs::create_dir(&dir).unwrap();
+        assert!(DragTrace::open(&dir).is_err(), "directory must be refused");
+
+        let loose = tmp.path().join("loose.log");
+        std::fs::write(&loose, b"").unwrap();
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o644)).unwrap();
+        DragTrace::open(&loose).unwrap();
+        let mode = std::fs::metadata(&loose).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "owned trace file is tightened to 0600");
+
+        assert!(validate_trace_file(false, 501, 501).is_err(), "non-regular");
+        let foreign = validate_trace_file(true, 501, 502).expect_err("foreign owner");
+        assert!(foreign.to_string().contains("another user"), "{foreign}");
+        assert!(validate_trace_file(true, 501, 501).is_ok());
+    }
+
+    #[test]
+    fn drag_trace_env_disables_trace_for_a_symlink_path() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target.log");
+        std::fs::write(&target, b"keep").unwrap();
+        let link = tmp.path().join("link.log");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let _restore = RestoreEnv(std::env::var_os(DRAG_TRACE_ENV));
+        unsafe { std::env::set_var(DRAG_TRACE_ENV, &link) };
+        assert!(DragTrace::from_env().is_none());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
     }
 
     #[test]
