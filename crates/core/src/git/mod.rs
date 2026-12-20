@@ -12,6 +12,12 @@
 
 use std::path::Path;
 
+pub mod error;
+pub mod exec;
+
+pub use error::GitError;
+pub use exec::{GIT_BIN_ENV, GitAccess, GitCommand, GitOutput};
+
 /// Current branch for `root`, when it can be resolved without spawning a
 /// process: a symbolic `HEAD` (`ref: refs/heads/<name>`) or a worktree
 /// `.git` file (`gitdir: ...`) pointing at such a HEAD. Returns `None` for
@@ -46,56 +52,15 @@ pub fn current_branch(root: &Path) -> Option<String> {
 // Bounded subprocess probes (read-only).
 // ---------------------------------------------------------------------------
 
-/// Overrides the git binary path (same override as the official git plugin).
-pub const GIT_BIN_ENV: &str = "REX_EXPLORER_GIT_BIN";
-
-/// Upper bound for any single git probe (CLI boundary requirement, V2 §12).
-const GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
-
-fn git_bin() -> String {
-    std::env::var(GIT_BIN_ENV)
-        .ok()
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "git".to_string())
-}
-
-/// Run a read-only git command in `root` and return its stdout. Argument-array
-/// invocation (no shell, safe with spaces in paths), non-interactive env,
-/// stdout drained on a thread so the child can never deadlock on the pipe.
-/// Returns `None` on spawn failure, non-zero exit, or timeout. Empty stdout
-/// is a valid success (`Some("")`).
+/// Run a read-only git command in `root` and return its stdout. Any failure
+/// (missing binary, non-repo, non-zero exit, timeout) degrades to `None`.
 fn git_stdout(root: &Path, args: &[&str]) -> Option<String> {
-    let mut child = std::process::Command::new(git_bin())
-        .arg("-C")
-        .arg(root)
+    let output = GitCommand::new(root)
         .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
+        .timeout(exec::TIMEOUT_PROBE)
+        .run()
         .ok()?;
-    let mut pipe = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        use std::io::Read;
-        let mut buf = String::new();
-        pipe.read_to_string(&mut buf).map(|_| buf)
-    });
-    let deadline = std::time::Instant::now() + GIT_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => break,
-            Ok(Some(_)) => return None,
-            Ok(None) if std::time::Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
-            Err(_) => return None,
-        }
-    }
-    reader.join().ok()?.ok()
+    String::from_utf8(output.stdout).ok()
 }
 
 /// Read-only git facts for one repository, used by the `status` renderer.
