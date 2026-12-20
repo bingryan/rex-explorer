@@ -323,11 +323,10 @@ impl ControlServer {
     pub fn bind_at(path: PathBuf, sink: mpsc::Sender<ControlMessage>) -> std::io::Result<Self> {
         prepare_parent(&path)?;
         let _ = std::fs::remove_file(&path);
-        // No window between bind and chmod: create the socket 0600 via umask.
-        let old_umask = unsafe { libc::umask(0o077) };
-        let bind_result = UnixListener::bind(&path);
-        unsafe { libc::umask(old_umask) };
-        let listener = bind_result?;
+        // The runtime directory is already private 0700; never touch the
+        // process-wide umask (concurrent git children inherit it). Restrict
+        // the socket file itself right after bind.
+        let listener = UnixListener::bind(&path)?;
         let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
         listener.set_nonblocking(true)?;
         let stop = Arc::new(AtomicBool::new(false));
