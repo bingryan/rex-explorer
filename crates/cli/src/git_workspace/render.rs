@@ -71,6 +71,14 @@ fn cyan(color: bool, text: &str) -> String {
     }
 }
 
+fn red(color: bool, text: &str) -> String {
+    if color {
+        format!("\x1b[31m{text}\x1b[0m")
+    } else {
+        text.to_string()
+    }
+}
+
 fn pad_len(cols: usize) -> usize {
     if cols >= LEFT_PAD.len() + RIGHT_PAD.len() {
         LEFT_PAD.len()
@@ -194,8 +202,12 @@ fn placeholder_content(state: &GitWorkspaceState, cols: usize, color: bool) -> S
     dim(color, &plain)
 }
 
-fn footer_content(cols: usize, color: bool) -> String {
+fn footer_content(state: &GitWorkspaceState, cols: usize, color: bool) -> String {
     let width = content_width(cols);
+    if let Some(notice) = &state.notice {
+        let text = sanitize_terminal_line(notice);
+        return red(color, &truncate_plain(&text, width));
+    }
     dim(color, &truncate_plain(FOOTER_HINT, width))
 }
 
@@ -225,7 +237,7 @@ pub fn render_frame(state: &GitWorkspaceState, cols: usize, rows: usize, color: 
         body.push(finish_row("", cols));
     }
     if rows >= 2 {
-        body.push(finish_row(&footer_content(cols, color), cols));
+        body.push(finish_row(&footer_content(state, cols, color), cols));
     }
     body.truncate(rows);
     format!("{CLEAR}{}", body.join("\r\n"))
@@ -261,6 +273,26 @@ mod tests {
             .unwrap_or(frame)
             .split("\r\n")
             .collect()
+    }
+
+    #[test]
+    fn footer_shows_a_sanitized_red_notice() {
+        let mut state = state_with("main");
+        state.notice = Some("cannot listen on control socket: \x1b[31mdenied\x1b[0m".to_string());
+        let frame = render_frame(&state, 80, 6, true);
+        let footer = *rows_of(&frame).last().unwrap();
+        assert!(
+            footer.contains("cannot listen on control socket"),
+            "{footer:?}"
+        );
+        assert!(
+            footer.contains("\x1b[31m"),
+            "notice must be red: {footer:?}"
+        );
+        assert!(
+            !footer.contains("\x1b[31mdenied\x1b[0m\x1b[0m"),
+            "notice text must be sanitized"
+        );
     }
 
     #[test]

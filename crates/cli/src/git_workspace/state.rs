@@ -98,6 +98,8 @@ pub struct GitWorkspaceState {
     pub generation: u64,
     pub view: ViewState,
     pub back: Vec<ViewState>,
+    /// Footer notice (e.g. the control socket could not be bound).
+    pub notice: Option<String>,
 }
 
 impl GitWorkspaceState {
@@ -111,6 +113,7 @@ impl GitWorkspaceState {
             generation: 0,
             view,
             back: Vec::new(),
+            notice: None,
         }
     }
 

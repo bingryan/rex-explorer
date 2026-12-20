@@ -5,6 +5,8 @@
 //! highlight the matching row on its next tick.
 
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,36 +19,159 @@ use rex_explorer_core::git::repo::{Oid, RepoPath, RepositoryContext, discover};
 
 use super::state::{GitWorkspaceState, Side, ViewState};
 
-fn safe_component(raw: &str) -> String {
-    raw.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
+/// Stable short hash for file names; keeps socket paths under `sun_path`.
+fn short_hash(raw: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in raw.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
-/// Per-block control socket, next to the viewer's socket under `/tmp`.
-pub fn socket_path(block_id: &str) -> PathBuf {
-    PathBuf::from("/tmp").join(format!(
-        "rex-explorer-git-{}.sock",
-        safe_component(block_id)
-    ))
-}
-
-/// Per-session state file, in `$XDG_RUNTIME_DIR` when set, else `/tmp`.
-pub fn state_path(session_id: &str) -> PathBuf {
-    let base = std::env::var_os("XDG_RUNTIME_DIR")
+/// Per-user private runtime directory for sockets and state files:
+/// `$XDG_RUNTIME_DIR/rex-explorer/` when set, else
+/// `$TMPDIR/rex-explorer-<uid>/`.
+pub fn runtime_dir() -> PathBuf {
+    let uid = unsafe { libc::geteuid() };
+    if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR").filter(|value| !value.is_empty()) {
+        return PathBuf::from(xdg).join("rex-explorer");
+    }
+    let tmp = std::env::var_os("TMPDIR")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/tmp"));
-    base.join(format!(
-        "rex-explorer-git-{}.json",
-        safe_component(session_id)
-    ))
+    tmp.join(format!("rex-explorer-{uid}"))
+}
+
+/// Create or validate a private 0700 directory owned by the current user.
+/// Refuses a symlink, a foreign owner, or any group/other permission bits.
+pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    let uid = unsafe { libc::geteuid() };
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if !meta.is_dir() || meta.file_type().is_symlink() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("{} is not a directory", dir.display()),
+                ));
+            }
+            if meta.uid() != uid {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("{} is owned by another user", dir.display()),
+                ));
+            }
+            if meta.mode() & 0o077 != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("{} is accessible by group or other", dir.display()),
+                ));
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = dir.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let mut builder = std::fs::DirBuilder::new();
+            builder.mode(0o700);
+            match builder.create(dir) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    ensure_private_dir(dir)
+                }
+                Err(error) => Err(error),
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn ensure_runtime_dir() -> std::io::Result<PathBuf> {
+    let dir = runtime_dir();
+    ensure_private_dir(&dir)?;
+    Ok(dir)
+}
+
+/// Prepare the parent of a socket/state path. Paths under the per-user
+/// runtime directory must be private 0700; explicit test paths elsewhere
+/// just need their parent directory to exist.
+fn prepare_parent(path: &Path) -> std::io::Result<()> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    let runtime = runtime_dir();
+    if parent == runtime || parent.starts_with(&runtime) {
+        ensure_private_dir(parent)
+    } else {
+        std::fs::create_dir_all(parent)
+    }
+}
+
+/// Per-block control socket in the per-user runtime directory. The name is
+/// hashed and short so the path stays under the `sun_path` limit.
+pub fn socket_path(block_id: &str) -> PathBuf {
+    runtime_dir().join(format!("g-{:016x}.sock", short_hash(block_id)))
+}
+
+/// Per-session state file in the per-user runtime directory.
+pub fn state_path(session_id: &str) -> PathBuf {
+    runtime_dir().join(format!("s-{:016x}.json", short_hash(session_id)))
+}
+
+/// Check the connecting peer's uid against the current user.
+fn peer_is_same_user(stream: &UnixStream) -> bool {
+    peer_uid(stream).is_ok_and(|uid| uid == unsafe { libc::geteuid() })
+}
+
+/// Client-side peer check: refuse a socket whose peer is not this user.
+pub fn verify_peer(stream: &UnixStream) -> std::io::Result<()> {
+    if peer_is_same_user(stream) {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "socket peer is not the current user",
+        ))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn peer_uid(stream: &UnixStream) -> std::io::Result<u32> {
+    let mut uid: libc::uid_t = 0;
+    let mut gid: libc::gid_t = 0;
+    // SAFETY: `getpeereid` writes the two out-pointers for a valid fd.
+    let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(uid)
+}
+
+#[cfg(target_os = "linux")]
+fn peer_uid(stream: &UnixStream) -> std::io::Result<u32> {
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: `getsockopt` writes a `ucred` into the provided buffer.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(cred.uid)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn peer_uid(_stream: &UnixStream) -> std::io::Result<u32> {
+    Ok(unsafe { libc::geteuid() })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,17 +293,19 @@ pub struct ControlServer {
 
 impl ControlServer {
     pub fn spawn(block_id: &str, sink: mpsc::Sender<ControlMessage>) -> std::io::Result<Self> {
+        ensure_runtime_dir()?;
         Self::bind_at(socket_path(block_id), sink)
     }
 
     pub fn bind_at(path: PathBuf, sink: mpsc::Sender<ControlMessage>) -> std::io::Result<Self> {
+        prepare_parent(&path)?;
         let _ = std::fs::remove_file(&path);
-        let listener = UnixListener::bind(&path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-        }
+        // No window between bind and chmod: create the socket 0600 via umask.
+        let old_umask = unsafe { libc::umask(0o077) };
+        let bind_result = UnixListener::bind(&path);
+        unsafe { libc::umask(old_umask) };
+        let listener = bind_result?;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
         listener.set_nonblocking(true)?;
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
@@ -186,6 +313,10 @@ impl ControlServer {
             while !thread_stop.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        if !peer_is_same_user(&stream) {
+                            drop(stream);
+                            continue;
+                        }
                         let connection_sink = sink.clone();
                         let connection_stop = Arc::clone(&thread_stop);
                         std::thread::spawn(move || {
@@ -303,9 +434,7 @@ pub fn state_json(state: &GitWorkspaceState) -> Value {
 }
 
 pub fn write_state_at(path: &Path, state: &GitWorkspaceState) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    prepare_parent(path)?;
     let payload = state_json(state).to_string();
     let unique = path.with_extension(format!(
         "{}.{}.tmp",
@@ -339,6 +468,7 @@ pub fn write_state_at(path: &Path, state: &GitWorkspaceState) -> std::io::Result
 }
 
 pub fn write_state(session_id: &str, state: &GitWorkspaceState) -> std::io::Result<PathBuf> {
+    ensure_runtime_dir()?;
     let path = state_path(session_id);
     write_state_at(&path, state)?;
     Ok(path)
@@ -388,8 +518,17 @@ mod tests {
 
     #[test]
     fn socket_and_state_paths_are_safe_and_short() {
+        let dir = runtime_dir();
+        let uid = unsafe { libc::geteuid() };
+        assert!(
+            dir.to_string_lossy()
+                .contains(&format!("rex-explorer-{uid}"))
+                || dir.file_name().unwrap() == "rex-explorer",
+            "runtime dir must be per-user: {}",
+            dir.display()
+        );
         let sock = socket_path("block:01a2919a-3fd9-79fa-9bcd-2a33bc4973ab");
-        assert!(sock.starts_with("/tmp"));
+        assert!(sock.starts_with(&dir));
         assert!(sock.to_string_lossy().len() < 100);
         assert!(
             sock.file_name()
@@ -399,14 +538,39 @@ mod tests {
                 .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
         );
         let state = state_path("session:01a2919a-3f70-74e9-8a08-8082cd86b110");
+        assert!(state.starts_with(&dir));
         assert!(state.to_string_lossy().ends_with(".json"));
-        assert!(
-            state
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with("rex-explorer-git-")
+        assert_ne!(
+            socket_path("block:a"),
+            socket_path("block:b"),
+            "hashed names must not collide for distinct blocks"
         );
+    }
+
+    #[test]
+    fn private_runtime_dir_is_created_0700_and_rejects_loose_or_foreign() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("rex-explorer-501");
+        ensure_private_dir(&dir).unwrap();
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+
+        let loose = tmp.path().join("loose");
+        std::fs::create_dir(&loose).unwrap();
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = ensure_private_dir(&loose).expect_err("0755 must be refused");
+        assert!(err.to_string().contains("group or other"), "{err}");
+
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert!(
+            ensure_private_dir(&link).is_err(),
+            "symlink must be refused"
+        );
+
+        let file = tmp.path().join("file");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(ensure_private_dir(&file).is_err(), "file must be refused");
     }
 
     #[test]

@@ -165,6 +165,7 @@ pub fn run(
             Ok(server) => Some(server),
             Err(error) => {
                 eprintln!("git-workspace: cannot listen on control socket: {error}");
+                state.notice = Some(format!("cannot listen on control socket: {error}"));
                 None
             }
         },

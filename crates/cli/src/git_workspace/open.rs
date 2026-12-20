@@ -143,6 +143,12 @@ fn send_navigate(block_id: &str, request: &Value) -> Result<()> {
             }
         }
     };
+    socket::verify_peer(&stream).with_context(|| {
+        format!(
+            "refusing to talk to {}: socket peer is not the current user",
+            path.display()
+        )
+    })?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     writeln!(stream, "{request}").context("sending navigate request")?;
     stream.flush().ok();
