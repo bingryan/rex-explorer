@@ -1,6 +1,7 @@
 mod git_fixtures;
 
 use git_fixtures::*;
+use rex_explorer_core::git::repo::Oid;
 use rex_explorer_core::git::repo::discover;
 use rex_explorer_core::git::worktree::{
     NewWorktree, add_worktree, list_worktrees, parse_worktree_list, prune_worktrees,
@@ -206,4 +207,195 @@ fn summary_reports_clean_dirty_ahead_and_missing() {
     assert_eq!(missing.dirty_count, 0);
     assert_eq!(missing.ahead, None);
     assert_eq!(missing.behind, None);
+}
+
+fn init_repo_with_commit(tmp: &tempfile::TempDir) -> std::path::PathBuf {
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    commit_file(&root, "a.txt", "a\n", "init", 1_700_000_000);
+    root
+}
+
+#[test]
+fn add_worktree_supports_new_branch_existing_branch_and_detached() {
+    if !require_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = init_repo_with_commit(&tmp);
+    let ctx = discover(&root).unwrap();
+    let head = git_ok(&root, &["rev-parse", "HEAD"]).trim().to_string();
+    let tmp_root = std::fs::canonicalize(tmp.path()).unwrap();
+
+    let new_path = tmp_root.join("wt-new");
+    add_worktree(
+        &ctx,
+        &new_path,
+        NewWorktree::NewBranch("feature/new".into()),
+    )
+    .unwrap();
+    assert!(new_path.join("a.txt").is_file());
+    let worktrees = list_worktrees(&ctx).unwrap();
+    let added = worktrees.iter().find(|w| w.path == new_path).unwrap();
+    assert_eq!(added.branch.as_deref(), Some("feature/new"));
+    assert!(!added.detached);
+
+    git_ok(&root, &["branch", "existing"]);
+    let existing_path = tmp_root.join("wt-existing");
+    add_worktree(
+        &ctx,
+        &existing_path,
+        NewWorktree::ExistingBranch("existing".into()),
+    )
+    .unwrap();
+    let worktrees = list_worktrees(&ctx).unwrap();
+    assert!(
+        worktrees
+            .iter()
+            .any(|w| w.path == existing_path && w.branch.as_deref() == Some("existing"))
+    );
+
+    let detached_path = tmp_root.join("wt-detached");
+    add_worktree(
+        &ctx,
+        &detached_path,
+        NewWorktree::Detached(Oid::new(&head).unwrap()),
+    )
+    .unwrap();
+    let worktrees = list_worktrees(&ctx).unwrap();
+    let detached = worktrees.iter().find(|w| w.path == detached_path).unwrap();
+    assert!(detached.detached);
+    assert_eq!(detached.branch, None);
+    assert_eq!(detached.head.as_ref().unwrap().as_str(), head);
+
+    // An empty existing directory is accepted.
+    let empty_dir = tmp_root.join("empty-dir");
+    std::fs::create_dir(&empty_dir).unwrap();
+    add_worktree(&ctx, &empty_dir, NewWorktree::NewBranch("in-empty".into())).unwrap();
+    assert!(empty_dir.join("a.txt").is_file());
+}
+
+#[test]
+fn add_worktree_refuses_existing_path_invalid_branch_checked_out_and_inside_tree() {
+    if !require_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = init_repo_with_commit(&tmp);
+    let ctx = discover(&root).unwrap();
+
+    let non_empty = tmp.path().join("non-empty");
+    std::fs::create_dir(&non_empty).unwrap();
+    std::fs::write(non_empty.join("file"), "x").unwrap();
+    assert!(add_worktree(&ctx, &non_empty, NewWorktree::NewBranch("a".into())).is_err());
+
+    let file_path = tmp.path().join("file");
+    std::fs::write(&file_path, "x").unwrap();
+    assert!(add_worktree(&ctx, &file_path, NewWorktree::NewBranch("a".into())).is_err());
+
+    let relative = std::path::Path::new("relative-wt");
+    assert!(add_worktree(&ctx, relative, NewWorktree::NewBranch("a".into())).is_err());
+
+    let invalid = tmp.path().join("wt-invalid");
+    let err = add_worktree(&ctx, &invalid, NewWorktree::NewBranch("bad..name".into())).unwrap_err();
+    assert!(err.to_string().contains("invalid branch name"), "{err}");
+    assert!(!invalid.exists());
+
+    // Branch already checked out in the main worktree.
+    let checked_out = tmp.path().join("wt-checked");
+    let err = add_worktree(
+        &ctx,
+        &checked_out,
+        NewWorktree::ExistingBranch("main".into()),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("already checked out"), "{err}");
+
+    // Inside an existing worktree.
+    let nested = root.join("nested-wt");
+    let err = add_worktree(&ctx, &nested, NewWorktree::NewBranch("nested".into())).unwrap_err();
+    assert!(
+        err.to_string().contains("inside existing worktree"),
+        "{err}"
+    );
+}
+
+#[test]
+fn remove_worktree_refuses_main_current_dirty_untracked_and_locked() {
+    if !require_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = init_repo_with_commit(&tmp);
+    let ctx = discover(&root).unwrap();
+
+    let main_err = remove_worktree(&ctx, &root).unwrap_err();
+    assert!(main_err.to_string().contains("main worktree"), "{main_err}");
+
+    let wt = tmp.path().join("wt");
+    add_worktree(&ctx, &wt, NewWorktree::NewBranch("work".into())).unwrap();
+    let wt_ctx = discover(&wt).unwrap();
+    let current_err = remove_worktree(&wt_ctx, &wt).unwrap_err();
+    assert!(
+        current_err.to_string().contains("current worktree"),
+        "{current_err}"
+    );
+
+    // Dirty tracked file.
+    std::fs::write(wt.join("a.txt"), "changed\n").unwrap();
+    let dirty_err = remove_worktree(&ctx, &wt).unwrap_err();
+    assert!(
+        dirty_err.to_string().contains("uncommitted changes"),
+        "{dirty_err}"
+    );
+    std::fs::write(wt.join("a.txt"), "a\n").unwrap();
+
+    // Untracked file.
+    std::fs::write(wt.join("untracked.txt"), "x\n").unwrap();
+    let untracked_err = remove_worktree(&ctx, &wt).unwrap_err();
+    assert!(
+        untracked_err.to_string().contains("uncommitted changes"),
+        "{untracked_err}"
+    );
+    std::fs::remove_file(wt.join("untracked.txt")).unwrap();
+
+    // Locked.
+    git_ok(&root, &["worktree", "lock", wt.to_str().unwrap()]);
+    let locked_err = remove_worktree(&ctx, &wt).unwrap_err();
+    assert!(locked_err.to_string().contains("locked"), "{locked_err}");
+    git_ok(&root, &["worktree", "unlock", wt.to_str().unwrap()]);
+
+    // Clean removal succeeds and keeps the branch.
+    remove_worktree(&ctx, &wt).unwrap();
+    assert!(!wt.exists());
+    let worktrees = list_worktrees(&ctx).unwrap();
+    assert_eq!(worktrees.len(), 1);
+    let branches = git_ok(&root, &["branch", "--list", "work"]);
+    assert!(
+        branches.contains("work"),
+        "branch must remain: {branches:?}"
+    );
+}
+
+#[test]
+fn prune_worktrees_removes_only_missing_directories() {
+    if !require_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = init_repo_with_commit(&tmp);
+    let ctx = discover(&root).unwrap();
+    let tmp_root = std::fs::canonicalize(tmp.path()).unwrap();
+    let gone = tmp_root.join("wt-gone");
+    let kept = tmp_root.join("wt-kept");
+    add_worktree(&ctx, &gone, NewWorktree::NewBranch("gone".into())).unwrap();
+    add_worktree(&ctx, &kept, NewWorktree::NewBranch("kept".into())).unwrap();
+    std::fs::remove_dir_all(&gone).unwrap();
+
+    prune_worktrees(&ctx).unwrap();
+    let worktrees = list_worktrees(&ctx).unwrap();
+    assert_eq!(worktrees.len(), 2, "{worktrees:?}");
+    assert!(worktrees.iter().all(|w| w.path != gone));
+    assert!(worktrees.iter().any(|w| w.path == kept));
+    assert!(kept.join("a.txt").is_file());
 }

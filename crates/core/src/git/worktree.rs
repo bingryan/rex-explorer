@@ -258,3 +258,213 @@ pub fn worktree_summary(path: &Path) -> WorktreeSummary {
         missing: false,
     }
 }
+
+fn failed(message: impl Into<String>) -> GitError {
+    GitError::Failed {
+        code: None,
+        stderr: message.into(),
+    }
+}
+
+/// Lexically resolve a path through its deepest existing ancestor so a path
+/// that does not exist yet still compares correctly with canonical roots.
+fn normalized_path(path: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return canonical;
+    }
+    let mut suffix: Vec<OsString> = Vec::new();
+    let mut current = path;
+    while let Some(parent) = current.parent() {
+        if let Some(name) = current.file_name() {
+            suffix.push(name.to_os_string());
+        }
+        if let Ok(canonical) = std::fs::canonicalize(parent) {
+            let mut out = canonical;
+            for part in suffix.iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        current = parent;
+    }
+    path.to_path_buf()
+}
+
+fn validate_branch_name(ctx: &RepositoryContext, branch: &str) -> Result<(), GitError> {
+    if branch.trim().is_empty() {
+        return Err(failed("branch name is empty"));
+    }
+    match GitCommand::read(ctx.root.as_path(), ["check-ref-format", "--branch", branch])
+        .timeout(TIMEOUT_PROBE)
+        .run()
+    {
+        Ok(_) => Ok(()),
+        Err(GitError::Failed { .. }) => Err(failed(format!("invalid branch name: {branch}"))),
+        Err(err) => Err(err),
+    }
+}
+
+fn checked_out_elsewhere(
+    ctx: &RepositoryContext,
+    branch: &str,
+) -> Result<Option<PathBuf>, GitError> {
+    for worktree in list_worktrees(ctx)? {
+        if worktree.branch.as_deref() == Some(branch) {
+            return Ok(Some(worktree.path));
+        }
+    }
+    Ok(None)
+}
+
+/// Add a worktree at `path` (absolute, absent or an empty directory, not
+/// inside any existing worktree). `git worktree add` builds the checkout;
+/// refusal errors carry the clear reason instead of a raw git message.
+pub fn add_worktree(
+    ctx: &RepositoryContext,
+    path: &Path,
+    mode: NewWorktree,
+) -> Result<(), GitError> {
+    if !path.is_absolute() {
+        return Err(failed(format!(
+            "worktree path must be absolute: {}",
+            path.display()
+        )));
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.is_dir() {
+                return Err(failed(format!(
+                    "worktree path already exists: {}",
+                    path.display()
+                )));
+            }
+            let mut entries = std::fs::read_dir(path)?;
+            if entries.next().is_some() {
+                return Err(failed(format!(
+                    "worktree path exists and is not empty: {}",
+                    path.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(GitError::Io(err)),
+    }
+
+    let target = normalized_path(path);
+    for worktree in list_worktrees(ctx)? {
+        let root = normalized_path(&worktree.path);
+        if target.starts_with(&root) {
+            return Err(failed(format!(
+                "worktree path is inside existing worktree {}",
+                worktree.path.display()
+            )));
+        }
+    }
+
+    let mut args: Vec<OsString> = vec![OsString::from("worktree"), OsString::from("add")];
+    let mut commitish: Option<OsString> = None;
+    match &mode {
+        NewWorktree::NewBranch(branch) => {
+            validate_branch_name(ctx, branch)?;
+            if let Some(other) = checked_out_elsewhere(ctx, branch)? {
+                return Err(failed(format!(
+                    "branch {branch} is already checked out at {}",
+                    other.display()
+                )));
+            }
+            args.push(OsString::from("-b"));
+            args.push(OsString::from(branch));
+        }
+        NewWorktree::ExistingBranch(branch) => {
+            validate_branch_name(ctx, branch)?;
+            if let Some(other) = checked_out_elsewhere(ctx, branch)? {
+                return Err(failed(format!(
+                    "branch {branch} is already checked out at {}",
+                    other.display()
+                )));
+            }
+            commitish = Some(OsString::from(branch));
+        }
+        NewWorktree::Detached(oid) => {
+            args.push(OsString::from("--detach"));
+            commitish = Some(OsString::from(oid.as_str()));
+        }
+    }
+    args.push(OsString::from("--"));
+    args.push(path.as_os_str().to_os_string());
+    if let Some(commitish) = commitish {
+        args.push(commitish);
+    }
+    GitCommand::write(&ctx.root, args).run().map(|_| ())
+}
+
+/// Remove a clean, unlocked, non-main, non-current worktree without
+/// `--force`. The branch is kept.
+pub fn remove_worktree(ctx: &RepositoryContext, path: &Path) -> Result<(), GitError> {
+    if !path.is_absolute() {
+        return Err(failed(format!(
+            "worktree path must be absolute: {}",
+            path.display()
+        )));
+    }
+    let target = normalized_path(path);
+    let worktrees = list_worktrees(ctx)?;
+    let Some(worktree) = worktrees
+        .iter()
+        .find(|worktree| normalized_path(&worktree.path) == target)
+    else {
+        return Err(failed(format!(
+            "not a worktree of this repository: {}",
+            path.display()
+        )));
+    };
+    if worktree.is_main {
+        return Err(failed("refusing to remove the main worktree"));
+    }
+    if worktree.is_current {
+        return Err(failed("refusing to remove the current worktree"));
+    }
+    if worktree.locked.is_some() {
+        return Err(failed(format!(
+            "refusing to remove locked worktree: {}",
+            worktree.path.display()
+        )));
+    }
+    if worktree.prunable.is_some() {
+        return Err(failed(format!(
+            "worktree directory is missing; prune it instead: {}",
+            worktree.path.display()
+        )));
+    }
+    let summary = worktree_summary(&worktree.path);
+    if summary.missing {
+        return Err(failed(format!(
+            "worktree directory is missing; prune it instead: {}",
+            worktree.path.display()
+        )));
+    }
+    if summary.dirty_count > 0 {
+        return Err(failed(format!(
+            "refusing to remove worktree with uncommitted changes: {}",
+            worktree.path.display()
+        )));
+    }
+    GitCommand::write(
+        &ctx.root,
+        [
+            OsString::from("worktree"),
+            OsString::from("remove"),
+            OsString::from("--"),
+            worktree.path.as_os_str().to_os_string(),
+        ],
+    )
+    .run()
+    .map(|_| ())
+}
+
+/// Prune administrative entries whose worktree directories are gone.
+pub fn prune_worktrees(ctx: &RepositoryContext) -> Result<(), GitError> {
+    GitCommand::write(&ctx.root, ["worktree", "prune"])
+        .run()
+        .map(|_| ())
+}
