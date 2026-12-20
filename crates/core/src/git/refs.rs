@@ -111,22 +111,44 @@ pub fn refs(ctx: &RepositoryContext) -> Result<Vec<GitRef>, GitError> {
 
 /// Stash entries in reflog order (`stash@{0}` first).
 pub fn stashes(ctx: &RepositoryContext) -> Result<Vec<GitStash>, GitError> {
-    let out = GitCommand::read(&ctx.root, ["stash", "list", "--format=%gd%x1f%at%x1f%s"]).run()?;
+    let out = GitCommand::read(
+        &ctx.root,
+        [
+            "stash",
+            "list",
+            "-z",
+            "--no-show-signature",
+            "--format=%gd%x00%at%x00%s",
+        ],
+    )
+    .run()?;
     if out.truncated {
         return Err(GitError::Parse {
             what: "stashes",
             detail: "stash list output truncated".to_string(),
         });
     }
+    let mut fields: Vec<&[u8]> = out.stdout.split(|b| *b == 0).collect();
+    if fields.last().is_some_and(|field| field.is_empty()) {
+        fields.pop();
+    }
+    if fields.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !fields.len().is_multiple_of(3) {
+        return Err(GitError::Parse {
+            what: "stashes",
+            detail: format!(
+                "expected records of 3 NUL-separated fields, got {} fields",
+                fields.len()
+            ),
+        });
+    }
     let mut stashes = Vec::new();
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        if line.is_empty() {
-            continue;
-        }
-        let mut parts = line.splitn(3, '\x1f');
-        let name = parts.next().unwrap_or("").to_string();
-        let time = parts.next().unwrap_or("");
-        let subject = parts.next().unwrap_or("").to_string();
+    for record in fields.as_chunks::<3>().0 {
+        let name = String::from_utf8_lossy(record[0]).into_owned();
+        let time = String::from_utf8_lossy(record[1]).into_owned();
+        let subject = String::from_utf8_lossy(record[2]).into_owned();
         let author_time = time.parse::<i64>().map_err(|_| GitError::Parse {
             what: "stashes",
             detail: format!("invalid stash timestamp: {time:?}"),

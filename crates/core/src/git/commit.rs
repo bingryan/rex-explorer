@@ -8,7 +8,8 @@ use super::status::{
     ChangeKind, FileChange, Numstat, apply_stats, parse_numstat, repo_path_from_bytes,
 };
 
-const LOG_FORMAT: &str = "--format=%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%D%x1f%s%x1e";
+const LOG_FORMAT: &str = "--format=%H%x00%P%x00%an%x00%ae%x00%at%x00%D%x00%s";
+const LOG_FIELDS: usize = 7;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitCommit {
@@ -59,53 +60,69 @@ fn parse_error(what: &'static str, detail: impl Into<String>) -> GitError {
     }
 }
 
-fn parse_record(record: &str) -> Result<GitCommit, GitError> {
-    let mut fields = record.splitn(7, '\x1f');
-    let id = fields.next().unwrap_or("");
-    let parents = fields.next().unwrap_or("");
-    let author_name = fields.next().unwrap_or("");
-    let author_email = fields.next().unwrap_or("");
-    let author_time = fields.next().unwrap_or("");
-    let _decorations = fields.next().unwrap_or("");
-    let subject = fields.next().unwrap_or("");
-    if fields.next().is_some() {
-        return Err(parse_error("log", "too many fields in log record"));
+fn parse_record(fields: &[&[u8]]) -> Result<GitCommit, GitError> {
+    if fields.len() != LOG_FIELDS {
+        return Err(parse_error(
+            "log",
+            format!(
+                "expected {LOG_FIELDS} fields in log record, got {}",
+                fields.len()
+            ),
+        ));
     }
-    let id = Oid::new(id)?;
-    let mut parent_oids = Vec::new();
-    for parent in parents.split_whitespace() {
-        parent_oids.push(Oid::new(parent)?);
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    let id = Oid::new(&text(fields[0]))?;
+    let mut parents = Vec::new();
+    for parent in text(fields[1]).split_whitespace() {
+        parents.push(Oid::new(parent)?);
     }
-    let author_time = author_time
+    let author_name = text(fields[2]);
+    let author_email = text(fields[3]);
+    let author_time_raw = text(fields[4]);
+    let author_time = author_time_raw
         .parse::<i64>()
-        .map_err(|_| parse_error("log", format!("invalid author time: {author_time:?}")))?;
+        .map_err(|_| parse_error("log", format!("invalid author time: {author_time_raw:?}")))?;
+    let subject = text(fields[6]);
     Ok(GitCommit {
         id,
-        parents: parent_oids,
-        author_name: author_name.to_string(),
+        parents,
+        author_name,
         author_email: if author_email.is_empty() {
             None
         } else {
-            Some(author_email.to_string())
+            Some(author_email)
         },
         author_time,
-        subject: subject.to_string(),
+        subject,
         body: None,
     })
 }
 
+/// Parse NUL-terminated log/show records. Every record has exactly
+/// [`LOG_FIELDS`] NUL-separated fields; anything else is a parse error.
 fn parse_log_output(raw: &[u8]) -> Result<Vec<GitCommit>, GitError> {
-    let text = String::from_utf8_lossy(raw);
-    let mut commits = Vec::new();
-    for chunk in text.split('\x1e') {
-        let chunk = chunk.strip_prefix('\n').unwrap_or(chunk);
-        let chunk = chunk.strip_suffix('\r').unwrap_or(chunk);
-        if chunk.is_empty() {
-            continue;
-        }
-        commits.push(parse_record(chunk)?);
+    let mut fields: Vec<&[u8]> = raw.split(|b| *b == 0).collect();
+    if fields.last().is_some_and(|field| field.is_empty()) {
+        fields.pop();
     }
-    Ok(commits)
+    if fields.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !fields.len().is_multiple_of(LOG_FIELDS) {
+        return Err(parse_error(
+            "log",
+            format!(
+                "expected records of {LOG_FIELDS} NUL-separated fields, got {} fields",
+                fields.len()
+            ),
+        ));
+    }
+    fields
+        .as_chunks::<LOG_FIELDS>()
+        .0
+        .iter()
+        .map(|chunk| parse_record(chunk.as_slice()))
+        .collect()
 }
 
 /// Load one page of commits in `--date-order` (children before parents).
@@ -126,7 +143,9 @@ pub fn log_page(ctx: &RepositoryContext, query: LogQuery) -> Result<CommitPage, 
     let fetch = query.limit.saturating_add(1);
     let mut args: Vec<String> = vec![
         "log".to_string(),
+        "--no-show-signature".to_string(),
         "--date-order".to_string(),
+        "-z".to_string(),
         LOG_FORMAT.to_string(),
         "-n".to_string(),
         fetch.to_string(),
@@ -216,48 +235,26 @@ fn run_show_files(
     oid: &Oid,
     first_parent: Option<&Oid>,
 ) -> Result<(Vec<u8>, Vec<u8>), GitError> {
-    let (name_status_args, numstat_args): (Vec<String>, Vec<String>) =
+    let diff_tree = |mode: &str| -> Vec<String> {
+        let mut args: Vec<String> = vec![
+            "diff-tree".into(),
+            "-r".into(),
+            "--no-commit-id".into(),
+            "-M".into(),
+            "-z".into(),
+            mode.into(),
+        ];
         if let Some(parent) = first_parent {
-            (
-                vec![
-                    "diff".into(),
-                    "--name-status".into(),
-                    "-M".into(),
-                    "-z".into(),
-                    parent.to_string(),
-                    oid.to_string(),
-                ],
-                vec![
-                    "diff".into(),
-                    "--numstat".into(),
-                    "-M".into(),
-                    "-z".into(),
-                    parent.to_string(),
-                    oid.to_string(),
-                ],
-            )
+            args.push(parent.to_string());
+            args.push(oid.to_string());
         } else {
-            (
-                vec![
-                    "show".into(),
-                    "--format=".into(),
-                    "--name-status".into(),
-                    "-M".into(),
-                    "-z".into(),
-                    oid.to_string(),
-                ],
-                vec![
-                    "show".into(),
-                    "--format=".into(),
-                    "--numstat".into(),
-                    "-M".into(),
-                    "-z".into(),
-                    oid.to_string(),
-                ],
-            )
-        };
-    let name_status = GitCommand::read(&ctx.root, name_status_args).run()?;
-    let numstat = GitCommand::read(&ctx.root, numstat_args).run()?;
+            args.push("--root".into());
+            args.push(oid.to_string());
+        }
+        args
+    };
+    let name_status = GitCommand::read(&ctx.root, diff_tree("--name-status")).run()?;
+    let numstat = GitCommand::read(&ctx.root, diff_tree("--numstat")).run()?;
     if name_status.truncated || numstat.truncated {
         return Err(parse_error("show files", "output truncated"));
     }
@@ -267,7 +264,19 @@ fn run_show_files(
 /// Load one commit with its full body and changed files. Merge commits are
 /// diffed against their first parent.
 pub fn show(ctx: &RepositoryContext, oid: &Oid) -> Result<CommitDetail, GitError> {
-    let meta_out = GitCommand::read(&ctx.root, ["show", "-s", LOG_FORMAT, oid.as_str()]).run()?;
+    let commit_spec = format!("{}^{{commit}}", oid.as_str());
+    let meta_out = GitCommand::read(
+        &ctx.root,
+        [
+            "show",
+            "--no-show-signature",
+            "-s",
+            "-z",
+            LOG_FORMAT,
+            commit_spec.as_str(),
+        ],
+    )
+    .run()?;
     if meta_out.truncated {
         return Err(parse_error("show", "metadata output truncated"));
     }
@@ -276,14 +285,23 @@ pub fn show(ctx: &RepositoryContext, oid: &Oid) -> Result<CommitDetail, GitError
         .drain(..)
         .next()
         .ok_or_else(|| parse_error("show", "no commit metadata returned"))?;
-    let body_out =
-        GitCommand::read(&ctx.root, ["show", "-s", "--format=%B", oid.as_str()]).run()?;
+    let body_out = GitCommand::read(
+        &ctx.root,
+        [
+            "show",
+            "--no-show-signature",
+            "-s",
+            "--format=%B",
+            commit.id.as_str(),
+        ],
+    )
+    .run()?;
     if body_out.truncated {
         return Err(parse_error("show", "body output truncated"));
     }
     commit.body = body_from_full_message(&String::from_utf8_lossy(&body_out.stdout));
     let first_parent = commit.parents.first().filter(|_| commit.parents.len() > 1);
-    let (name_status, numstat) = run_show_files(ctx, oid, first_parent)?;
+    let (name_status, numstat) = run_show_files(ctx, &commit.id, first_parent)?;
     let mut files = parse_name_status(&name_status)?;
     let stats: Vec<Numstat> = parse_numstat(&numstat)?;
     apply_stats(&mut files, &stats);

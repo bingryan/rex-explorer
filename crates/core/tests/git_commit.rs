@@ -290,3 +290,119 @@ fn log_page_on_unborn_branch_is_empty() {
     assert!(page.head.is_none());
     assert!(!page.has_more);
 }
+
+#[test]
+fn log_and_show_keep_control_separator_bytes_in_metadata() {
+    if !require_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    init_empty_repo(root);
+    std::fs::write(root.join("a.txt"), "a\n").unwrap();
+    git_ok(root, &["add", "a.txt"]);
+    let date = "1704067200 +0000";
+    let out = std::process::Command::new("git")
+        .current_dir(root)
+        .args([
+            "-c",
+            "user.name=placeholder",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .env("GIT_AUTHOR_NAME", "Bad\x1fName")
+        .env("GIT_COMMITTER_NAME", "Bad\x1fName")
+        .env("GIT_AUTHOR_EMAIL", "t@example.com")
+        .env("GIT_COMMITTER_EMAIL", "t@example.com")
+        .env("GIT_AUTHOR_DATE", date)
+        .env("GIT_COMMITTER_DATE", date)
+        .args(["commit", "-q", "-m", "subj\x1eect"])
+        .output()
+        .expect("git commit");
+    assert!(out.status.success(), "{out:?}");
+    let ctx = discover(root).unwrap();
+    let page = log_page(&ctx, LogQuery::default()).expect("log page");
+    assert_eq!(page.commits.len(), 1);
+    assert_eq!(page.commits[0].subject, "subj\x1eect");
+    assert_eq!(page.commits[0].author_name, "Bad\x1fName");
+    let detail = show(&ctx, &page.commits[0].id).expect("show");
+    assert_eq!(detail.commit.subject, "subj\x1eect");
+    assert_eq!(detail.commit.author_name, "Bad\x1fName");
+}
+
+#[test]
+fn log_and_show_ignore_log_show_signature_config() {
+    if !require_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    init_empty_repo(root);
+    commit_file(root, "a.txt", "a\n", "subject", 1_704_067_200);
+    git_ok(root, &["config", "log.showSignature", "true"]);
+    let ctx = discover(root).unwrap();
+    let page = log_page(&ctx, LogQuery::default()).expect("log page");
+    assert_eq!(page.commits.len(), 1);
+    assert_eq!(page.commits[0].subject, "subject");
+    let detail = show(&ctx, &page.commits[0].id).expect("show");
+    assert_eq!(detail.commit.subject, "subject");
+    assert_eq!(detail.files.len(), 1);
+}
+
+#[test]
+fn show_lists_root_commit_files_when_log_show_root_is_false() {
+    if !require_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    init_empty_repo(root);
+    let oid = commit_file(root, "a.txt", "a\n", "root", 1_704_067_200);
+    git_ok(root, &["config", "log.showRoot", "false"]);
+    let ctx = discover(root).unwrap();
+    let detail = show(&ctx, &Oid::new(&oid).unwrap()).expect("show root");
+    assert_eq!(detail.commit.parents.len(), 0);
+    assert_eq!(detail.files.len(), 1, "{:?}", detail.files);
+    assert_eq!(detail.files[0].kind, ChangeKind::Added);
+    assert_eq!(
+        detail.files[0].path.as_path(),
+        std::path::Path::new("a.txt")
+    );
+    assert_eq!(
+        (detail.files[0].additions, detail.files[0].deletions),
+        (Some(1), Some(0))
+    );
+}
+
+#[test]
+fn show_peels_tag_objects_and_rejects_tree_and_blob_ids() {
+    if !require_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    init_empty_repo(root);
+    commit_file(root, "a.txt", "hi\n", "root", 1_704_067_200);
+    git_ok(root, &["tag", "-a", "v1", "-m", "tag"]);
+    let commit_id = Oid::new(git_ok(root, &["rev-parse", "HEAD"]).trim()).unwrap();
+    let tag_id = Oid::new(git_ok(root, &["rev-parse", "v1"]).trim()).unwrap();
+    let tree_id = Oid::new(git_ok(root, &["rev-parse", "HEAD^{tree}"]).trim()).unwrap();
+    let blob_id = Oid::new(git_ok(root, &["rev-parse", "HEAD:a.txt"]).trim()).unwrap();
+    let ctx = discover(root).unwrap();
+
+    let detail = show(&ctx, &tag_id).expect("annotated tag peels to its commit");
+    assert_eq!(detail.commit.id, commit_id);
+
+    for (label, id) in [("tree", &tree_id), ("blob", &blob_id)] {
+        let err = show(&ctx, id).expect_err("non-commit object must fail");
+        match err {
+            rex_explorer_core::git::GitError::Failed { stderr, .. } => assert!(
+                stderr.to_ascii_lowercase().contains("commit"),
+                "{label} error should mention commit: {stderr}"
+            ),
+            other => panic!("expected Failed for {label}, got {other:?}"),
+        }
+    }
+}
