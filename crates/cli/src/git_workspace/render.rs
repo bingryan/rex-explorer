@@ -959,8 +959,9 @@ fn graph_row_content(
     };
     let right_len = chars_len(&right_plain);
     let right_reserve = if right_len > 0 { right_len + 2 } else { 0 };
+    let refs_sep = usize::from(refs_len > 0);
     let subject_budget = width
-        .saturating_sub(prefix_len + refs_len + right_reserve)
+        .saturating_sub(prefix_len + refs_len + refs_sep + right_reserve)
         .max(1);
     let subject_plain = sanitize_terminal_line(&commit.subject);
     let subject_text = truncate_plain(&subject_plain, subject_budget);
@@ -973,8 +974,11 @@ fn graph_row_content(
     };
     let mut line = prefix;
     line.push_str(&refs_styled);
+    if refs_len > 0 {
+        line.push(' ');
+    }
     line.push_str(&subject_styled);
-    let line_len = prefix_len + refs_len + chars_len(&subject_text);
+    let line_len = prefix_len + refs_len + refs_sep + chars_len(&subject_text);
     if right_len > 0 && line_len + 2 + right_len <= width {
         line.push_str(&" ".repeat(width - line_len - right_len));
         line.push_str(&dim(color, &right_plain));
@@ -2431,9 +2435,14 @@ mod tests {
         let rows = rows_of(&frame);
         let plain = strip_ansi(&rows.join("\n"));
         assert!(plain.contains("├─┼─╮"), "gap-column graph row: {plain}");
+        let chip_row = rows_of(&frame)
+            .into_iter()
+            .find(|row| row.contains("merge subject"))
+            .map(strip_ansi)
+            .unwrap();
         assert!(
-            plain.contains("\u{e725} main"),
-            "branch chip with glyph: {plain}"
+            chip_row.contains("v1.0 merge subject"),
+            "refs chip and subject are separated: {chip_row:?}"
         );
         assert!(plain.contains("\u{f02b} v1.0"), "tag chip: {plain}");
         assert!(plain.contains("origin/main"), "remote chip: {plain}");
