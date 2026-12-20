@@ -705,6 +705,9 @@ pub fn run(
                 && let Some(own) = layer::find_own_layer(&view, block)
             {
                 state.window_id = Some(own.window_id.clone());
+                if saved.is_none() {
+                    layers.saved_bounds = layer::default_bounds_for_window(&view, &own.window_id);
+                }
                 layers.set_initial_layer(own);
             }
             if let Ok((cols, rows)) = rex.block_size(&session, block) {

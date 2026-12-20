@@ -540,6 +540,138 @@ fn clamp_bounds(bounds: Bounds) -> Bounds {
     [x, y, w, h]
 }
 
+/// Default bounds for a new layer in `window_id`: 68 % wide and 84 % high,
+/// centered in the content area beside the window's tiled sidebar, or in the
+/// whole window when no sidebar is present. A sidebar wider than the 30 %
+/// margin keeps the same width and clamps `x` inside the window; overlap is
+/// accepted then.
+pub fn default_bounds_for_window(view: &Value, window_id: &str) -> Bounds {
+    let Some(window) = view
+        .get("windows")
+        .and_then(Value::as_array)
+        .and_then(|windows| {
+            windows
+                .iter()
+                .find(|window| window.get("window_id").and_then(Value::as_str) == Some(window_id))
+        })
+    else {
+        return DEFAULT_BOUNDS;
+    };
+    let Some(sidebar) = find_sidebar_rect(window) else {
+        return DEFAULT_BOUNDS;
+    };
+    let width = DEFAULT_BOUNDS[2];
+    let sidebar_width = sidebar[2].clamp(0.0, 1.0);
+    let raw_x = if sidebar[0] > 0.5 {
+        (1.0 - sidebar_width - width) / 2.0
+    } else {
+        sidebar_width + (1.0 - sidebar_width - width) / 2.0
+    };
+    let x = raw_x.clamp(0.0, (1.0 - width).max(0.0));
+    // Keep the published defaults clean (e.g. 0.3, not 0.30000000000000004).
+    let x = (x * 1e6).round() / 1e6;
+    [x, DEFAULT_BOUNDS[1], width, DEFAULT_BOUNDS[3]]
+}
+
+/// Find the sidebar panel's rect in the window's tiled layout tree.
+fn find_sidebar_rect(window: &Value) -> Option<Bounds> {
+    for layer in window.get("layers")?.as_array()? {
+        let kind = layer.get("kind").and_then(Value::as_str);
+        if kind.is_some_and(|kind| kind != "tiled") {
+            continue;
+        }
+        let Some(layout) = layer.get("layout") else {
+            continue;
+        };
+        let blocks = layer.get("blocks").and_then(Value::as_array);
+        if let Some(rect) = find_sidebar_in_layout(layout, blocks.map(Vec::as_slice)) {
+            return Some(rect);
+        }
+    }
+    None
+}
+
+fn find_sidebar_in_layout(node: &Value, blocks: Option<&[Value]>) -> Option<Bounds> {
+    if let Some(layout) = node.get("layout")
+        && let Some(rect) = find_sidebar_in_layout(layout, blocks)
+    {
+        return Some(rect);
+    }
+    if let Some(split) = node.get("split") {
+        if let Some(before) = split.get("before")
+            && let Some(rect) = find_sidebar_in_layout(before, blocks)
+        {
+            return Some(rect);
+        }
+        if let Some(after) = split.get("after")
+            && let Some(rect) = find_sidebar_in_layout(after, blocks)
+        {
+            return Some(rect);
+        }
+    }
+    let block = node
+        .get("block_id")
+        .and_then(Value::as_str)
+        .and_then(|block_id| {
+            blocks.and_then(|blocks| {
+                blocks
+                    .iter()
+                    .find(|block| block.get("block_id").and_then(Value::as_str) == Some(block_id))
+            })
+        });
+    let is_panel = block.is_some_and(is_panel_block)
+        || node.get("label").and_then(Value::as_str) == Some(PANEL_LABEL)
+        || node.get("command").is_some_and(command_is_panel);
+    if !is_panel {
+        return None;
+    }
+    parse_rect(node.get("rect")?)
+}
+
+fn is_panel_block(block: &Value) -> bool {
+    block.get("label").and_then(Value::as_str) == Some(PANEL_LABEL)
+        || block.get("command").is_some_and(command_is_panel)
+        || block
+            .get("options")
+            .and_then(|options| options.get("command"))
+            .is_some_and(command_is_panel)
+}
+
+fn command_is_panel(command: &Value) -> bool {
+    match command {
+        Value::String(text) => tokens_are_panel(text.split_whitespace()),
+        Value::Array(items) => {
+            let tokens: Vec<&str> = items.iter().filter_map(Value::as_str).collect();
+            tokens_are_panel(tokens.into_iter())
+        }
+        _ => false,
+    }
+}
+
+fn tokens_are_panel<'a>(tokens: impl Iterator<Item = &'a str>) -> bool {
+    let tokens: Vec<&str> = tokens.collect();
+    tokens.windows(2).any(|pair| {
+        let binary = pair[0].rsplit('/').next().unwrap_or(pair[0]);
+        binary == "rex-explorer" && pair[1] == "panel"
+    })
+}
+
+fn parse_rect(value: &Value) -> Option<Bounds> {
+    let arr = value.as_array()?;
+    if arr.len() != 4 {
+        return None;
+    }
+    let mut rect = [0.0; 4];
+    for (slot, item) in rect.iter_mut().zip(arr) {
+        let number = item.as_f64()?;
+        if !number.is_finite() {
+            return None;
+        }
+        *slot = number;
+    }
+    (rect[2] > 0.0 && rect[3] > 0.0).then_some(rect)
+}
+
 fn approx_bounds(a: Bounds, b: Bounds) -> bool {
     a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-9)
 }
