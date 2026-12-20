@@ -217,7 +217,10 @@ fn run_locked(job: WriteJob) -> Result<String, String> {
     let dir = socket::runtime_dir();
     lock::ensure_private_dir(&dir).map_err(|error| error.to_string())?;
     let lock_path = repo_lock_path(job.repo_root());
-    let _guard = lock::acquire(&lock_path, Duration::from_millis(0)).map_err(|error| {
+    // A short wait absorbs an fd briefly inherited by a concurrently spawned
+    // child before its CLOEXEC close on exec; a real other writer still fails
+    // visibly after this window.
+    let _guard = lock::acquire(&lock_path, Duration::from_millis(250)).map_err(|error| {
         if error.to_string().contains("held") {
             LOCK_HELD_MESSAGE.to_string()
         } else {
