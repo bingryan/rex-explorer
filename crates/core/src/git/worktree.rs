@@ -273,15 +273,17 @@ pub fn list_worktrees(ctx: &RepositoryContext) -> Result<Vec<Worktree>, GitError
 
 /// Dirty count and upstream divergence for one worktree, computed with a
 /// single `git status --porcelain=v2 --branch -z` run inside that worktree.
-/// A missing directory yields `missing: true` and never stops a list.
-pub fn worktree_summary(path: &Path) -> WorktreeSummary {
+/// A missing directory yields `Ok(missing: true)` and never stops a list.
+/// Git failures, timeouts, truncation, and parse errors are returned so
+/// callers can fail closed instead of showing a clean worktree.
+pub fn worktree_summary(path: &Path) -> Result<WorktreeSummary, GitError> {
     if !path.is_dir() {
-        return WorktreeSummary {
+        return Ok(WorktreeSummary {
             missing: true,
             ..Default::default()
-        };
+        });
     }
-    let out = match GitCommand::read(
+    let out = GitCommand::read(
         path,
         [
             "status",
@@ -291,15 +293,11 @@ pub fn worktree_summary(path: &Path) -> WorktreeSummary {
             "--untracked-files=all",
         ],
     )
-    .run()
-    {
-        Ok(out) if !out.truncated => out,
-        _ => return WorktreeSummary::default(),
-    };
-    let status = match parse_status(&out.stdout) {
-        Ok(status) => status,
-        Err(_) => return WorktreeSummary::default(),
-    };
+    .run()?;
+    if out.truncated {
+        return Err(parse_error("status output truncated"));
+    }
+    let status = parse_status(&out.stdout)?;
     let mut ahead = None;
     let mut behind = None;
     for token in out.stdout.split(|byte| *byte == 0) {
@@ -318,7 +316,7 @@ pub fn worktree_summary(path: &Path) -> WorktreeSummary {
             behind = b;
         }
     }
-    WorktreeSummary {
+    Ok(WorktreeSummary {
         dirty_count: (status.staged.len()
             + status.unstaged.len()
             + status.untracked.len()
@@ -326,7 +324,7 @@ pub fn worktree_summary(path: &Path) -> WorktreeSummary {
         ahead,
         behind,
         missing: false,
-    }
+    })
 }
 
 fn failed(message: impl Into<String>) -> GitError {
@@ -512,7 +510,7 @@ pub fn remove_worktree(
             worktree.path.display()
         )));
     }
-    let summary = worktree_summary(&worktree.path);
+    let summary = worktree_summary(&worktree.path)?;
     if summary.missing {
         return Err(failed(format!(
             "worktree directory is missing; prune it instead: {}",

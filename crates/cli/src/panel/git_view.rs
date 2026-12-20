@@ -131,6 +131,7 @@ pub struct GitWorktreeRow {
     pub ahead: Option<u32>,
     pub behind: Option<u32>,
     pub missing: bool,
+    pub summary_error: bool,
     pub head_time: i64,
 }
 
@@ -429,16 +430,27 @@ fn load_worktrees(ctx: &RepositoryContext) -> Vec<GitWorktreeRow> {
             .and_then(|parent| parent.file_name())
             .map(|name| name.to_string_lossy().into_owned());
         let head = worktree.head.as_ref().map(|oid| oid.as_str().to_string());
-        let (summary, head_time) = if visible {
-            let summary = worktree_summary(&worktree.path);
-            let head_time = if summary.missing {
-                0
-            } else {
-                worktree_head_time(&worktree.path, head.as_deref())
-            };
-            (summary, head_time)
+        let (summary, summary_error, head_time) = if visible {
+            match worktree_summary(&worktree.path) {
+                Ok(summary) => {
+                    let head_time = if summary.missing {
+                        0
+                    } else {
+                        worktree_head_time(&worktree.path, head.as_deref())
+                    };
+                    (summary, false, head_time)
+                }
+                Err(_) => (
+                    rex_explorer_core::git::worktree::WorktreeSummary {
+                        missing: !worktree.path.is_dir(),
+                        ..Default::default()
+                    },
+                    true,
+                    0,
+                ),
+            }
         } else {
-            (Default::default(), 0)
+            (Default::default(), false, 0)
         };
         rows.push(GitWorktreeRow {
             path: worktree.path,
@@ -456,6 +468,7 @@ fn load_worktrees(ctx: &RepositoryContext) -> Vec<GitWorktreeRow> {
             ahead: summary.ahead,
             behind: summary.behind,
             missing: summary.missing,
+            summary_error,
             head_time,
         });
     }
@@ -474,16 +487,28 @@ fn refresh_worktree_summaries(info: &mut GitHeaderInfo) {
     for worktree in &mut info.worktrees {
         if worktree.is_current {
             worktree.dirty_count = current_dirty;
+            worktree.summary_error = false;
             if let Some((ahead, behind)) = current_upstream {
                 worktree.ahead = Some(ahead);
                 worktree.behind = Some(behind);
             }
         } else {
-            let summary = worktree_summary(&worktree.path);
-            worktree.dirty_count = summary.dirty_count;
-            worktree.ahead = summary.ahead;
-            worktree.behind = summary.behind;
-            worktree.missing = summary.missing;
+            match worktree_summary(&worktree.path) {
+                Ok(summary) => {
+                    worktree.dirty_count = summary.dirty_count;
+                    worktree.ahead = summary.ahead;
+                    worktree.behind = summary.behind;
+                    worktree.missing = summary.missing;
+                    worktree.summary_error = false;
+                }
+                Err(_) => {
+                    worktree.dirty_count = 0;
+                    worktree.ahead = None;
+                    worktree.behind = None;
+                    worktree.missing = !worktree.path.is_dir();
+                    worktree.summary_error = true;
+                }
+            }
         }
     }
 }
@@ -1369,6 +1394,45 @@ mod tests {
             panic!("expected repository");
         };
         assert_eq!(updated.worktrees.len(), 3, "{:?}", updated.worktrees);
+    }
+
+    #[test]
+    fn worktree_summary_error_marks_row_unknown() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        git_ok(&root, &["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("a.txt"), "a\n").unwrap();
+        git_ok(&root, &["add", "a.txt"]);
+        git_ok(&root, &["commit", "-q", "-m", "init"]);
+        let wt = tmp.path().join("wt");
+        git_ok(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "broken",
+                wt.to_str().unwrap(),
+            ],
+        );
+        std::fs::remove_file(wt.join(".git")).unwrap();
+
+        let mut cache = GitHeaderCache::new();
+        let GitHeader::Repository(info) = cache.refresh(Some(root)) else {
+            panic!("expected repository");
+        };
+        let row = info
+            .worktrees
+            .iter()
+            .find(|worktree| worktree.branch.as_deref() == Some("broken"))
+            .expect("linked worktree row");
+        assert!(row.summary_error, "broken worktree must not look clean");
+        assert_eq!(row.dirty_count, 0);
     }
 
     #[test]

@@ -91,6 +91,7 @@ pub struct WorktreeRow {
     pub ahead: Option<u32>,
     pub behind: Option<u32>,
     pub missing: bool,
+    pub summary_error: bool,
     pub head_time: i64,
 }
 

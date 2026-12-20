@@ -4821,6 +4821,7 @@ fn git_worktree_fixture(
         ahead: Some(1),
         behind: Some(0),
         missing: false,
+        summary_error: false,
         head_time,
     }
 }
@@ -4961,6 +4962,27 @@ fn tab3_worktrees_rows_markers_preview_more_and_widths() {
         let narrow = render_panel_frame(&model, false, width, &HashSet::new());
         tab3_assert_fits_and_hits(&narrow, width);
     }
+}
+
+#[test]
+fn tab3_worktree_summary_error_shows_question_mark() {
+    let mut header = panel_git_repo("repo", "main", None, false);
+    if let GitHeader::Repository(info) = &mut header {
+        let mut broken = git_worktree_fixture("broken", "work", Some("feature/x"), false, 0, 10);
+        broken.summary_error = true;
+        info.worktrees = vec![
+            git_worktree_fixture("repo", "work", Some("main"), true, 0, 20),
+            broken,
+        ];
+    }
+    let model = panel_git_model(header);
+    let frame = render_panel_frame(&model, false, 60, &HashSet::new());
+    let plain = strip_panel_ansi(&frame.text);
+    assert!(plain.contains("feature/x"), "{plain}");
+    assert!(
+        plain.contains(" ?"),
+        "unknown summary must render as a meta question mark: {plain}"
+    );
 }
 
 #[test]

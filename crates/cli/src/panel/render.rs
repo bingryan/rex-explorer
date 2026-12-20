@@ -2294,16 +2294,20 @@ fn render_git_worktree_row(
             Style::Branch { head: false },
         ));
     }
-    if worktree.dirty_count > 0 {
-        segments.push((
-            format!("  {DIRTY_MARKER} {}", worktree.dirty_count),
-            Style::Notice(NoticeKind::Waiting),
-        ));
-    }
-    if let (Some(ahead), Some(behind)) = (worktree.ahead, worktree.behind)
-        && (ahead > 0 || behind > 0)
-    {
-        segments.push((format!("  ↑{ahead} ↓{behind}"), Style::Meta));
+    if worktree.summary_error {
+        segments.push(("  ?".to_string(), Style::Meta));
+    } else {
+        if worktree.dirty_count > 0 {
+            segments.push((
+                format!("  {DIRTY_MARKER} {}", worktree.dirty_count),
+                Style::Notice(NoticeKind::Waiting),
+            ));
+        }
+        if let (Some(ahead), Some(behind)) = (worktree.ahead, worktree.behind)
+            && (ahead > 0 || behind > 0)
+        {
+            segments.push((format!("  ↑{ahead} ↓{behind}"), Style::Meta));
+        }
     }
     if worktree.locked.is_some() {
         segments.push(("  locked".to_string(), Style::Dim));

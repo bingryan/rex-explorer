@@ -18,8 +18,8 @@ use rex_explorer_core::git::refs::{GitRef, refs};
 use rex_explorer_core::git::repo::{Oid, RepoPath, RepositoryContext, discover, is_shallow};
 use rex_explorer_core::git::status::{GitStatus, status};
 use rex_explorer_core::git::worktree::{
-    IgnoredEntries, NewWorktree, add_worktree, ignored_entries, list_worktrees, prune_worktrees,
-    remove_worktree, worktree_summary,
+    IgnoredEntries, NewWorktree, WorktreeSummary, add_worktree, ignored_entries, list_worktrees,
+    prune_worktrees, remove_worktree, worktree_summary,
 };
 use rex_explorer_core::git::write;
 
@@ -426,8 +426,17 @@ fn load_worktree_rows(repo: &RepositoryContext) -> Result<Vec<WorktreeRow>, Stri
             .and_then(|parent| parent.file_name())
             .map(|name| name.to_string_lossy().into_owned());
         let head = worktree.head.as_ref().map(|oid| oid.as_str().to_string());
-        let summary = worktree_summary(&worktree.path);
-        let head_time = if summary.missing {
+        let (summary, summary_error) = match worktree_summary(&worktree.path) {
+            Ok(summary) => (summary, false),
+            Err(_) => (
+                WorktreeSummary {
+                    missing: !worktree.path.is_dir(),
+                    ..Default::default()
+                },
+                true,
+            ),
+        };
+        let head_time = if summary.missing || summary_error {
             0
         } else {
             worktree_head_time(&worktree.path, head.as_deref())
@@ -448,6 +457,7 @@ fn load_worktree_rows(repo: &RepositoryContext) -> Result<Vec<WorktreeRow>, Stri
             ahead: summary.ahead,
             behind: summary.behind,
             missing: summary.missing,
+            summary_error,
             head_time,
         });
     }

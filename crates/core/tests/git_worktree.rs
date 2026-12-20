@@ -191,7 +191,7 @@ fn summary_reports_clean_dirty_ahead_and_missing() {
     // Local commit ahead of origin/main.
     commit_file(&clone, "b.txt", "b\n", "local", 1_700_000_060);
 
-    let clean = worktree_summary(&clone);
+    let clean = worktree_summary(&clone).unwrap();
     assert_eq!(clean.dirty_count, 0);
     assert_eq!(clean.ahead, Some(1));
     assert_eq!(clean.behind, Some(0));
@@ -199,10 +199,10 @@ fn summary_reports_clean_dirty_ahead_and_missing() {
 
     std::fs::write(clone.join("untracked.txt"), "x\n").unwrap();
     std::fs::write(clone.join("a.txt"), "changed\n").unwrap();
-    let dirty = worktree_summary(&clone);
+    let dirty = worktree_summary(&clone).unwrap();
     assert_eq!(dirty.dirty_count, 2, "{dirty:?}");
 
-    let missing = worktree_summary(&tmp.path().join("gone"));
+    let missing = worktree_summary(&tmp.path().join("gone")).unwrap();
     assert!(missing.missing);
     assert_eq!(missing.dirty_count, 0);
     assert_eq!(missing.ahead, None);
@@ -413,6 +413,34 @@ fn repo_stamp_changes_when_worktree_admin_dir_changes() {
     add_worktree(&ctx, &wt, NewWorktree::NewBranch("stamp".into())).unwrap();
     let after = rex_explorer_core::git::repo::RepoStamp::compute(&root);
     assert_ne!(before, after);
+}
+
+#[test]
+fn worktree_summary_errors_and_remove_refuses_failed_summary() {
+    if !require_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let not_repo = tmp.path().join("plain");
+    std::fs::create_dir_all(&not_repo).unwrap();
+    assert!(
+        worktree_summary(&not_repo).is_err(),
+        "git failure must not look clean"
+    );
+
+    let root = init_repo_with_commit(&tmp);
+    let ctx = discover(&root).unwrap();
+    let wt = tmp.path().join("wt");
+    add_worktree(&ctx, &wt, NewWorktree::NewBranch("broken".into())).unwrap();
+    // Break the linked worktree's git link so its summary errors.
+    std::fs::remove_file(wt.join(".git")).unwrap();
+    assert!(worktree_summary(&wt).is_err());
+    let err = remove_worktree(&ctx, &wt, 0).unwrap_err();
+    assert!(
+        !err.to_string().is_empty(),
+        "remove must propagate the summary error"
+    );
+    assert!(wt.is_dir(), "failed summary keeps the directory intact");
 }
 
 #[test]

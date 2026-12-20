@@ -795,6 +795,7 @@ pub fn worktree_removable(row: &WorktreeRow) -> bool {
         && row.locked.is_none()
         && row.prunable.is_none()
         && !row.missing
+        && !row.summary_error
         && row.dirty_count == 0
 }
 
@@ -996,27 +997,31 @@ fn worktree_row_content(
         &sanitize_terminal_line(&row.path.display().to_string()),
         Style::Meta,
     );
-    if row.dirty_count > 0 {
-        push_fitted(
-            palette,
-            &mut out,
-            &mut used,
-            width,
-            &format!("  ● {}", row.dirty_count),
-            Style::Notice(NoticeKind::Waiting),
-        );
-    }
-    if let (Some(ahead), Some(behind)) = (row.ahead, row.behind)
-        && (ahead > 0 || behind > 0)
-    {
-        push_fitted(
-            palette,
-            &mut out,
-            &mut used,
-            width,
-            &format!("  ↑{ahead} ↓{behind}"),
-            Style::Meta,
-        );
+    if row.summary_error {
+        push_fitted(palette, &mut out, &mut used, width, "  ?", Style::Meta);
+    } else {
+        if row.dirty_count > 0 {
+            push_fitted(
+                palette,
+                &mut out,
+                &mut used,
+                width,
+                &format!("  ● {}", row.dirty_count),
+                Style::Notice(NoticeKind::Waiting),
+            );
+        }
+        if let (Some(ahead), Some(behind)) = (row.ahead, row.behind)
+            && (ahead > 0 || behind > 0)
+        {
+            push_fitted(
+                palette,
+                &mut out,
+                &mut used,
+                width,
+                &format!("  ↑{ahead} ↓{behind}"),
+                Style::Meta,
+            );
+        }
     }
     if row.locked.is_some() {
         push_fitted(palette, &mut out, &mut used, width, "  locked", Style::Dim);
@@ -3829,8 +3834,31 @@ mod tests {
             ahead: Some(1),
             behind: Some(0),
             missing: false,
+            summary_error: false,
             head_time: 10,
         }
+    }
+
+    #[test]
+    fn worktree_summary_error_renders_meta_question_mark_and_disables_remove() {
+        let mut state = state_with("main");
+        let mut main = worktree_row_fixture("repo", "work", Some("main"), true, 0);
+        main.is_main = true;
+        let mut broken = worktree_row_fixture("broken", "work", Some("wip"), false, 0);
+        broken.summary_error = true;
+        broken.dirty_count = 0;
+        state.worktrees.rows = vec![main, broken.clone()];
+        state.worktrees.generation = Some(0);
+        state.view = ViewState::Worktrees {
+            selected: Some(broken.path.clone()),
+            scroll: 0,
+        };
+        assert!(!worktree_removable(&broken));
+        let frame = render_frame_with_palette(&state, 100, 12, Palette::new(ColorDepth::Ansi16));
+        let plain = frame.replace(CLEAR, "");
+        assert!(plain.contains("wip"), "{plain}");
+        assert!(plain.contains("\x1b[2m  ?\x1b[0m"), "{plain:?}");
+        assert!(!plain.contains("● 0"), "{plain}");
     }
 
     #[test]

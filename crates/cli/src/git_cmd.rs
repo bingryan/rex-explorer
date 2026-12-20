@@ -258,9 +258,9 @@ pub fn run(cmd: GitCommands, format: Format) -> Result<()> {
             let worktrees = list_worktrees(&ctx).map_err(|e| git_error("worktrees", e))?;
             let rows: Vec<Value> = worktrees
                 .iter()
-                .map(|worktree| {
-                    let summary = worktree_summary(&worktree.path);
-                    json!({
+                .map(|worktree| -> Result<Value, GitError> {
+                    let summary = worktree_summary(&worktree.path)?;
+                    Ok(json!({
                         "path": worktree.path.display().to_string(),
                         "head": worktree.head.as_ref().map(|oid| oid.as_str()),
                         "branch": worktree.branch,
@@ -274,9 +274,10 @@ pub fn run(cmd: GitCommands, format: Format) -> Result<()> {
                         "ahead": summary.ahead,
                         "behind": summary.behind,
                         "missing": summary.missing,
-                    })
+                    }))
                 })
-                .collect();
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| git_error("worktrees", error))?;
             match format {
                 Format::Json => {
                     let value = json!({

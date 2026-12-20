@@ -839,6 +839,7 @@ pub(crate) fn run_panel_with_client(
                                     && worktree.locked.is_none()
                                     && worktree.prunable.is_none()
                                     && !worktree.missing
+                                    && !worktree.summary_error
                                     && worktree.dirty_count == 0;
                                 worktree_menu = Some(WorktreeMenu {
                                     repo_root: info.root.clone(),
