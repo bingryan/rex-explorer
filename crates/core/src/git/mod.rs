@@ -34,8 +34,9 @@ pub use repo::{
 };
 pub use status::{ChangeKind, FileChange, GitStatus};
 pub use worktree::{
-    NewWorktree, Worktree, WorktreeSummary, add_worktree, list_worktrees, prune_worktrees,
-    remove_worktree, worktree_summary,
+    IGNORED_DISPLAY_CAP, IgnoredEntries, MAX_IGNORED_EXAMPLES, NewWorktree, Worktree,
+    WorktreeSummary, add_worktree, ignored_entries, list_worktrees, parse_ignored_entries,
+    prune_worktrees, remove_worktree, worktree_summary,
 };
 pub use write::{commit, discard, stage, unstage};
 

@@ -880,16 +880,9 @@ pub(crate) fn remove_worktree_with_confirm(
     let session = session_id
         .filter(|id| !id.trim().is_empty())
         .ok_or_else(|| anyhow::anyhow!("removing a worktree needs a Rex session id"))?;
-    let branch_text = branch.unwrap_or("(detached)");
-    let request = crate::git_workspace::ops::ConfirmRequest {
-        title: format!("Remove worktree {name}?"),
-        detail: Some(format!(
-            "Deletes the directory {}. Only clean worktrees can be removed. The branch {branch_text} is kept.",
-            path.display()
-        )),
-        confirm: "Remove worktree".to_string(),
-        danger: true,
-    };
+    let ignored = rex_explorer_core::git::worktree::ignored_entries(path)?;
+    let request =
+        crate::git_workspace::ops::remove_worktree_confirmation(name, path, branch, &ignored);
     if !crate::git_workspace::ops::run_confirm(session, &request) {
         return Ok(());
     }
@@ -906,7 +899,7 @@ pub(crate) fn remove_worktree_with_confirm(
             }
         },
     )?;
-    rex_explorer_core::git::worktree::remove_worktree(&ctx, path)?;
+    rex_explorer_core::git::worktree::remove_worktree(&ctx, path, ignored.count)?;
     Ok(())
 }
 

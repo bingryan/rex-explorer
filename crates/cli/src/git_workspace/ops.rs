@@ -18,7 +18,8 @@ use rex_explorer_core::git::refs::{GitRef, refs};
 use rex_explorer_core::git::repo::{Oid, RepoPath, RepositoryContext, discover, is_shallow};
 use rex_explorer_core::git::status::{GitStatus, status};
 use rex_explorer_core::git::worktree::{
-    NewWorktree, add_worktree, list_worktrees, prune_worktrees, remove_worktree, worktree_summary,
+    IgnoredEntries, NewWorktree, add_worktree, ignored_entries, list_worktrees, prune_worktrees,
+    remove_worktree, worktree_summary,
 };
 use rex_explorer_core::git::write;
 
@@ -124,6 +125,7 @@ pub enum WriteJob {
     RemoveWorktree {
         repo: RepositoryContext,
         path: PathBuf,
+        expected_ignored: u64,
     },
     PruneWorktrees {
         repo: RepositoryContext,
@@ -184,7 +186,11 @@ impl WriteJob {
             }
             WriteJob::Commit { repo, message } => write::commit(&repo, &message),
             WriteJob::AddWorktree { repo, path, mode } => add_worktree(&repo, &path, mode),
-            WriteJob::RemoveWorktree { repo, path } => remove_worktree(&repo, &path),
+            WriteJob::RemoveWorktree {
+                repo,
+                path,
+                expected_ignored,
+            } => remove_worktree(&repo, &path, expected_ignored),
             WriteJob::PruneWorktrees { repo } => prune_worktrees(&repo),
         };
         result.map(|()| label).map_err(|error| error.to_string())
@@ -807,16 +813,49 @@ pub fn remove_worktree_confirmation(
     name: &str,
     path: &Path,
     branch: Option<&str>,
+    ignored: &IgnoredEntries,
 ) -> ConfirmRequest {
-    let branch = branch.unwrap_or("(detached)");
-    ConfirmRequest {
-        title: format!("Remove worktree {name}?"),
-        detail: Some(format!(
-            "Deletes the directory {}. Only clean worktrees can be removed. The branch {branch} is kept.",
-            path.display()
-        )),
-        confirm: "Remove worktree".to_string(),
-        danger: true,
+    let name = crate::render::sanitize_terminal_line(name);
+    let path = crate::render::sanitize_terminal_line(&path.display().to_string());
+    let branch = crate::render::sanitize_terminal_line(branch.unwrap_or("(detached)"));
+    if ignored.count > 0 {
+        let examples: Vec<String> = ignored
+            .examples
+            .iter()
+            .map(|example| crate::render::sanitize_terminal_line(example))
+            .collect();
+        let files = if ignored.count == 1 {
+            "ignored file"
+        } else {
+            "ignored files"
+        };
+        let detail = if examples.is_empty() {
+            format!(
+                "Deletes the directory {path}, including {} {files}. The branch {branch} is kept.",
+                ignored.count_label()
+            )
+        } else {
+            format!(
+                "Deletes the directory {path}, including {} {files} ({}). The branch {branch} is kept.",
+                ignored.count_label(),
+                examples.join(", ")
+            )
+        };
+        ConfirmRequest {
+            title: format!("Remove worktree {name}?"),
+            detail: Some(detail),
+            confirm: "Remove worktree and ignored files".to_string(),
+            danger: true,
+        }
+    } else {
+        ConfirmRequest {
+            title: format!("Remove worktree {name}?"),
+            detail: Some(format!(
+                "Deletes the directory {path}. Worktrees with uncommitted or untracked changes cannot be removed. The branch {branch} is kept."
+            )),
+            confirm: "Remove worktree".to_string(),
+            danger: true,
+        }
     }
 }
 
@@ -1206,6 +1245,7 @@ pub enum DialogOutcome {
     RemoveWorktree {
         repo: RepositoryContext,
         path: PathBuf,
+        expected_ignored: u64,
     },
     PruneWorktrees {
         repo: RepositoryContext,
@@ -1267,9 +1307,21 @@ pub fn run_dialog_job_with_bin(bin: &str, session: &str, job: DialogJob) -> Dial
             name,
             branch,
         } => {
-            let request = remove_worktree_confirmation(&name, &path, branch.as_deref());
+            let ignored = match ignored_entries(&path) {
+                Ok(ignored) => ignored,
+                Err(error) => {
+                    return DialogOutcome::Failed(format!(
+                        "cannot inspect worktree ignored files: {error}"
+                    ));
+                }
+            };
+            let request = remove_worktree_confirmation(&name, &path, branch.as_deref(), &ignored);
             if run_confirm_with_bin(bin, session, &request) {
-                DialogOutcome::RemoveWorktree { repo, path }
+                DialogOutcome::RemoveWorktree {
+                    repo,
+                    path,
+                    expected_ignored: ignored.count,
+                }
             } else {
                 DialogOutcome::Cancelled
             }
@@ -1384,8 +1436,21 @@ pub fn finish_dialog(
                 now,
             );
         }
-        DialogOutcome::RemoveWorktree { repo, path } => {
-            let _ = submit_write(state, writer, WriteJob::RemoveWorktree { repo, path }, now);
+        DialogOutcome::RemoveWorktree {
+            repo,
+            path,
+            expected_ignored,
+        } => {
+            let _ = submit_write(
+                state,
+                writer,
+                WriteJob::RemoveWorktree {
+                    repo,
+                    path,
+                    expected_ignored,
+                },
+                now,
+            );
         }
         DialogOutcome::PruneWorktrees { repo } => {
             let _ = submit_write(state, writer, WriteJob::PruneWorktrees { repo }, now);
@@ -1972,21 +2037,66 @@ esac
             "feat",
             Path::new("/work/myrepo-feat"),
             Some("feature/name"),
+            &IgnoredEntries::default(),
         );
         assert_eq!(remove.title, "Remove worktree feat?");
         assert!(remove.danger);
+        assert_eq!(remove.confirm, "Remove worktree");
         let detail = remove.detail.as_deref().unwrap();
         assert!(
             detail.contains("Deletes the directory /work/myrepo-feat."),
             "{detail}"
         );
         assert!(
-            detail.contains("Only clean worktrees can be removed."),
+            detail.contains("Worktrees with uncommitted or untracked changes cannot be removed."),
             "{detail}"
+        );
+        assert!(
+            !detail.contains("Only clean worktrees"),
+            "misleading sentence removed: {detail}"
         );
         assert!(
             detail.contains("The branch feature/name is kept."),
             "{detail}"
+        );
+
+        let ignored = IgnoredEntries {
+            count: 3,
+            examples: vec![
+                ".env".to_string(),
+                "target/".to_string(),
+                "node_modules/".to_string(),
+            ],
+        };
+        let remove = remove_worktree_confirmation(
+            "feat",
+            Path::new("/work/myrepo-feat"),
+            Some("feature/name"),
+            &ignored,
+        );
+        assert_eq!(remove.confirm, "Remove worktree and ignored files");
+        assert_eq!(
+            remove.detail.as_deref().unwrap(),
+            "Deletes the directory /work/myrepo-feat, including 3 ignored files (.env, target/, node_modules/). The branch feature/name is kept."
+        );
+        let many = IgnoredEntries {
+            count: 250,
+            examples: vec![".env".to_string()],
+        };
+        let remove = remove_worktree_confirmation(
+            "feat",
+            Path::new("/work/myrepo-feat"),
+            Some("feature/name"),
+            &many,
+        );
+        assert!(
+            remove
+                .detail
+                .as_deref()
+                .unwrap()
+                .contains("including 200+ ignored files (.env)."),
+            "{:?}",
+            remove.detail
         );
 
         let prune = prune_confirmation(2);
@@ -2141,6 +2251,8 @@ esac
         }
         let tmp = tempfile::tempdir().unwrap();
         let (_repo_tmp, ctx) = test_repo();
+        let wt = tmp.path().join("feat");
+        add_worktree(&ctx, &wt, NewWorktree::NewBranch("feature/x".into())).unwrap();
         let writer = GitWriter::spawn();
 
         let cancel = fake_rex(
@@ -2152,7 +2264,7 @@ esac
             "session:s",
             DialogJob::RemoveWorktree {
                 repo: ctx.clone(),
-                path: PathBuf::from("/tmp/feat"),
+                path: wt.clone(),
                 name: "feat".into(),
                 branch: Some("feature/x".into()),
             },
@@ -2171,9 +2283,9 @@ esac
             "session:s",
             DialogJob::RemoveWorktree {
                 repo: ctx.clone(),
-                path: PathBuf::from("/tmp/feat"),
+                path: wt.clone(),
                 name: "feat".into(),
-                branch: None,
+                branch: Some("feature/x".into()),
             },
         );
         assert!(
@@ -2193,6 +2305,46 @@ esac
             matches!(outcome, DialogOutcome::PruneWorktrees { .. }),
             "{outcome:?}"
         );
+    }
+
+    #[test]
+    fn remove_worktree_write_aborts_when_ignored_count_grows_after_confirm() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let (_repo_tmp, ctx) = test_repo();
+        std::fs::write(ctx.root.join(".gitignore"), "*.env\n").unwrap();
+        git_ok(&ctx.root, &["add", ".gitignore"]);
+        git_ok(&ctx.root, &["commit", "-q", "-m", "ignore"]);
+        let wt = tmp.path().join("feat");
+        add_worktree(&ctx, &wt, NewWorktree::NewBranch("feature/x".into())).unwrap();
+        std::fs::write(wt.join(".env"), "SECRET=1\n").unwrap();
+
+        let yes = fake_rex(tmp.path(), "#!/bin/sh\nprintf '{\"confirmed\":true}\\n'\n");
+        let outcome = run_dialog_job_with_bin(
+            yes.to_str().unwrap(),
+            "session:s",
+            DialogJob::RemoveWorktree {
+                repo: ctx.clone(),
+                path: wt.clone(),
+                name: "feat".into(),
+                branch: Some("feature/x".into()),
+            },
+        );
+        let DialogOutcome::RemoveWorktree {
+            expected_ignored, ..
+        } = outcome
+        else {
+            panic!("expected RemoveWorktree, got {outcome:?}");
+        };
+        assert_eq!(expected_ignored, 1);
+        // A new ignored file appears between the dialog and the locked write.
+        std::fs::write(wt.join("second.env"), "SECRET=2\n").unwrap();
+        let result = remove_worktree(&ctx, &wt, expected_ignored);
+        assert!(result.is_err(), "count grew; removal must abort");
+        assert!(wt.join(".env").is_file());
+        assert!(wt.join("second.env").is_file());
     }
 
     #[test]

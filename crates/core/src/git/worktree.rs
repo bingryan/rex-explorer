@@ -42,6 +42,76 @@ pub struct WorktreeSummary {
     pub missing: bool,
 }
 
+/// Counts shown in the remove confirmation cap at this value (`200+`).
+pub const IGNORED_DISPLAY_CAP: u64 = 200;
+/// Example paths included in the remove confirmation.
+pub const MAX_IGNORED_EXAMPLES: usize = 3;
+
+/// Ignored entries present in a worktree (`! <path>` porcelain v2 records).
+/// `count` is the exact total found in the bounded status output; the confirm
+/// dialog displays `200+` above [`IGNORED_DISPLAY_CAP`]. `examples` keeps up to
+/// [`MAX_IGNORED_EXAMPLES`] relative paths for the dialog.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct IgnoredEntries {
+    pub count: u64,
+    pub examples: Vec<String>,
+}
+
+impl IgnoredEntries {
+    /// Count for the confirmation detail: exact up to 200, else `200+`.
+    pub fn count_label(&self) -> String {
+        if self.count > IGNORED_DISPLAY_CAP {
+            format!("{IGNORED_DISPLAY_CAP}+")
+        } else {
+            self.count.to_string()
+        }
+    }
+}
+
+/// Parse `git status --porcelain=v2 --ignored=matching -z` records, counting
+/// ignored entries and keeping up to three examples.
+pub fn parse_ignored_entries(raw: &[u8]) -> IgnoredEntries {
+    let mut ignored = IgnoredEntries::default();
+    for token in raw.split(|byte| *byte == 0) {
+        let Some(path) = token.strip_prefix(b"! ") else {
+            continue;
+        };
+        ignored.count += 1;
+        if ignored.examples.len() < MAX_IGNORED_EXAMPLES {
+            ignored
+                .examples
+                .push(String::from_utf8_lossy(path).into_owned());
+        }
+    }
+    ignored
+}
+
+/// Count ignored entries in the worktree at `path`. Git failures, timeouts,
+/// and truncated output are errors so callers can fail closed.
+pub fn ignored_entries(path: &Path) -> Result<IgnoredEntries, GitError> {
+    if !path.is_dir() {
+        return Err(failed(format!(
+            "worktree directory is missing: {}",
+            path.display()
+        )));
+    }
+    let out = GitCommand::read(
+        path,
+        [
+            "status",
+            "--porcelain=v2",
+            "--ignored=matching",
+            "-z",
+            "--untracked-files=all",
+        ],
+    )
+    .run()?;
+    if out.truncated {
+        return Err(parse_error("ignored entries output truncated"));
+    }
+    Ok(parse_ignored_entries(&out.stdout))
+}
+
 fn path_from_bytes(bytes: &[u8]) -> PathBuf {
     #[cfg(unix)]
     {
@@ -399,8 +469,14 @@ pub fn add_worktree(
 }
 
 /// Remove a clean, unlocked, non-main, non-current worktree without
-/// `--force`. The branch is kept.
-pub fn remove_worktree(ctx: &RepositoryContext, path: &Path) -> Result<(), GitError> {
+/// `--force`. The branch is kept. `expected_ignored` is the ignored-entry
+/// count shown in the confirmation dialog: if the count grew before the
+/// write, the removal aborts and asks for a new confirmation.
+pub fn remove_worktree(
+    ctx: &RepositoryContext,
+    path: &Path,
+    expected_ignored: u64,
+) -> Result<(), GitError> {
     if !path.is_absolute() {
         return Err(failed(format!(
             "worktree path must be absolute: {}",
@@ -446,6 +522,14 @@ pub fn remove_worktree(ctx: &RepositoryContext, path: &Path) -> Result<(), GitEr
     if summary.dirty_count > 0 {
         return Err(failed(format!(
             "refusing to remove worktree with uncommitted changes: {}",
+            worktree.path.display()
+        )));
+    }
+    let ignored = ignored_entries(&worktree.path)?;
+    if ignored.count > expected_ignored {
+        return Err(failed(format!(
+            "ignored files in worktree changed since confirmation ({} now); confirm removal again: {}",
+            ignored.count_label(),
             worktree.path.display()
         )));
     }
