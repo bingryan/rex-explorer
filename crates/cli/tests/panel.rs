@@ -1910,6 +1910,7 @@ fn a_detached_terminal_is_found_but_not_the_panel_or_viewer() {
     let json = r#"{"blocks":[
       {"block_id":"b-panel","label":"rex-explorer panel","creator_name":"com.superlogical.terminal","placement":"detached"},
       {"block_id":"b-viewer","label":"rex-explorer viewer","creator_name":"com.superlogical.terminal","placement":"detached"},
+      {"block_id":"b-git","label":"rex-explorer git","creator_name":"com.superlogical.terminal","placement":"detached"},
       {"block_id":"b-term","label":"shell","creator_name":"com.superlogical.terminal","placement":"detached"},
       {"block_id":"b-placed","label":"shell","creator_name":"com.superlogical.terminal","placement":"placed"}
     ]}"#;

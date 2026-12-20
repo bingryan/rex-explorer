@@ -2602,6 +2602,36 @@ fn window_parsers_return_window_focus_and_blocks() {
 }
 
 #[test]
+fn window_parsers_ignore_floating_workspace_blocks() {
+    let json = r#"{
+        "active_window_id": "w1",
+        "windows": [{
+            "window_id": "w1",
+            "focused_block_id": "b-git",
+            "layers": [
+                {"kind": "tiled", "blocks": [
+                    {"block_id": "b-shell"}, {"block_id": "b-panel"}
+                ]},
+                {"kind": "floating", "blocks": [{"block_id": "b-git"}]}
+            ]
+        }]
+    }"#;
+    assert_eq!(
+        parse_window_siblings(json, "b-panel"),
+        Some((None, vec!["b-shell".to_string()])),
+        "a focused floating block is not a terminal sibling"
+    );
+    assert_eq!(
+        parse_active_window(json),
+        Some((
+            "w1".to_string(),
+            None,
+            vec!["b-shell".to_string(), "b-panel".to_string()]
+        ))
+    );
+}
+
+#[test]
 fn resolve_project_file_accepts_relative_files_and_rejects_escapes() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
