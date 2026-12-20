@@ -675,8 +675,20 @@ filled/reversed hover box).
   floating Git workspace layer for the Changes view; clicking the fold marker
   toggles the section; clicking a file row opens the workspace directly on
   that file's File Diff view with its side (`git-workspace-open`, run on the
-  panel's `ActionWorker`). COMMITS, BRANCHES, TAGS and STASHES sections
-  arrive in later phases.
+  panel's `ActionWorker`).
+  Under CHANGES, `▾ COMMITS` (open by default) shows the first 20 commits of
+  HEAD as a compact graph capped at 4 lanes (`…` when deeper), one line per
+  commit `graph  subject  rel-time` (relative time hidden below 40 columns).
+  Clicking a commit opens the workspace's Commit Graph position as a Commit
+  Detail view; a dim `Show graph` row opens the workspace Commit Graph view
+  (selecting HEAD). `BRANCHES`, `TAGS` and `STASHES` are folded by default;
+  unfolded, `BRANCHES` lists local then remote branches (current bold with
+  `●`, `↑a ↓b` when an upstream is known; click opens that tip's Commit
+  Detail), `TAGS` lists `name  short-sha` (click opens Commit Detail), and
+  `STASHES` lists `stash@{n}  message  rel-time` as display-only dim rows.
+  Like CHANGES, the log/refs/stash queries run only when the `RepoStamp`
+  changes (no git process on an unchanged stamp), and the 5 s dirty-status
+  refresh updates only counts/dirty without re-running them.
 - **Files** replaces the whole content area with the file tree of the
   terminal's current working directory — the focused pane of the panel's
   window (or the sibling pane when the panel itself has focus), asked of

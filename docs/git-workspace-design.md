@@ -841,23 +841,22 @@ message).
 
 ## 17. Open questions and risks
 
-1. **`session.new_layer` with a command block.** The spike used
-   `rex run` + `float_block`. Creating the block directly in the layer needs
-   the right flavor/options for a command (`rex api describe` lists a
-   `block` node with `flavor`, `options`, `label`). To be confirmed at the
-   start of Phase 2; fallback is the spike's two-step path.
-2. **Dialog placement with several Rex clients.** Tested with one Rex.app
-   client. With two clients on one session it is unknown which shows the
-   dialog.
-3. **`explorer_git_confirm` in the palette.** Registered actions appear in
-   the command palette. Running it from there is harmless (it only returns
-   a value) but clutters the list; check whether `rex.action` supports a
-   hidden flag, otherwise give it a clear title.
-4. **Drag smoothness.** Each move is one `rex api call` process. Acceptable
-   in the spike; if it is not on slower machines, keep the title-bar buttons
-   and drop drag.
-5. **Large repositories.** `status --untracked-files=all` can be slow in big
-   trees; the probe timeout and a "status timed out" state must be visible,
-   not silent.
-6. **Kitty toolbar icon.** A new white PNG must match the existing set's
-   size and weight.
+1. **`session.new_layer` with a command block — settled (Phase 2).**
+   Implemented with the confirmed `flavor`/`options` request shape; the pane
+   is launched directly with `shell: "none"`.
+2. **Dialog placement with several Rex clients — still open.** Tested with
+   one Rex.app client; with two clients on one session which app shows the
+   dialog remains unknown.
+3. **`explorer_git_confirm` in the palette — settled.** `rex.action` has no
+   hidden flag (`rex actions --json`), so the dialog actions keep explicit
+   `Git: Confirm` / `Git: Input` titles. `rex.action` also has no error hook;
+   UI errors escape and the Rust caller treats the failed call as "no".
+4. **Drag smoothness — settled for this machine.** The coalesced single
+   in-flight move works in the live pane; title-bar min/max/close remain the
+   fallback if a slower host needs them.
+5. **Large repositories — addressed.** Every probe is bounded by the core
+   executor timeouts with process-group kill; status/diff failures surface
+   as visible error text, and the pane's 5 s status timer is bounded. Very
+   large repositories may still need tuning in Phase 7.
+6. **Kitty toolbar icon — settled.** The git icon is already in the toolbar
+   set (`\u{e702}`); no separate PNG is required by the shipped panel.
