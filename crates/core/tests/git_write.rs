@@ -1,6 +1,7 @@
 mod git_fixtures;
 
 use git_fixtures::*;
+use rex_explorer_core::git::GIT_BIN_ENV;
 use rex_explorer_core::git::GitError;
 use rex_explorer_core::git::repo::{RepoPath, discover};
 use rex_explorer_core::git::status::status;
@@ -58,6 +59,76 @@ fn unstage_uses_restore_on_a_born_head() {
     let st = status(&ctx).unwrap();
     assert!(st.staged.is_empty());
     assert_eq!(st.untracked, vec![path("b.txt")]);
+}
+
+fn real_git_path() -> String {
+    let out = std::process::Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .expect("sh runs");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[cfg(unix)]
+#[test]
+fn unstage_fails_when_the_unborn_probe_errors_instead_of_using_rm_cached() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let real_git = real_git_path();
+    let cases = [
+        (
+            "exit 128 with stderr",
+            "printf 'fatal: bad object HEAD\\n' >&2; exit 128",
+        ),
+        ("exit 1 with stdout", "printf 'deadbeef\\n'; exit 1"),
+        (
+            "exit 1 with stderr",
+            "printf 'fatal: bad rev\\n' >&2; exit 1",
+        ),
+    ];
+    for (label, probe_body) in cases {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        init_with_commit(&root);
+        let ctx = discover(&root).unwrap();
+        std::fs::write(root.join("a.txt"), "changed\n").unwrap();
+        stage(&ctx, &[path("a.txt")]).unwrap();
+        assert_eq!(
+            status(&ctx).unwrap().staged.len(),
+            1,
+            "{label}: staged setup"
+        );
+
+        let fake = tmp.path().join("fake-git");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = rev-parse ]; then {probe_body}; fi\ndone\nexec '{real_git}' \"$@\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let err = {
+            let _env = EnvGuard::set(GIT_BIN_ENV, fake.to_str().unwrap());
+            unstage(&ctx, &[path("a.txt")]).expect_err("ambiguous HEAD probe must fail")
+        };
+        assert!(
+            matches!(err, GitError::Failed { .. }),
+            "{label}: expected Failed, got {err:?}"
+        );
+        let st = status(&ctx).unwrap();
+        assert_eq!(
+            st.staged.len(),
+            1,
+            "{label}: index must be unchanged after failed unstage: {st:?}"
+        );
+        assert_eq!(st.unstaged.len(), 0, "{label}: no deletion staged: {st:?}");
+    }
 }
 
 #[test]

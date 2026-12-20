@@ -84,14 +84,19 @@ pub fn stage(ctx: &RepositoryContext, paths: &[RepoPath]) -> Result<(), GitError
 /// after the pane commits, and picking `rm --cached` on a born HEAD would
 /// stage a deletion.
 fn head_is_unborn(root: &std::path::Path) -> Result<bool, GitError> {
-    match GitCommand::read(root, ["rev-parse", "--verify", "--quiet", "HEAD"])
+    let (code, out, stderr) = GitCommand::read(root, ["rev-parse", "--verify", "--quiet", "HEAD"])
         .timeout(TIMEOUT_PROBE)
-        .run()
-    {
-        Ok(out) if !out.truncated => Ok(String::from_utf8_lossy(&out.stdout).trim().is_empty()),
-        Ok(_) => Ok(false),
-        Err(GitError::Failed { .. }) => Ok(true),
-        Err(err) => Err(err),
+        .run_unchecked()?;
+    match code {
+        Some(0) => Ok(false),
+        Some(1)
+            if !out.truncated
+                && out.stdout.iter().all(|byte| byte.is_ascii_whitespace())
+                && stderr.trim().is_empty() =>
+        {
+            Ok(true)
+        }
+        _ => Err(GitError::Failed { code, stderr }),
     }
 }
 

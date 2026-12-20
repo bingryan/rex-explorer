@@ -137,6 +137,17 @@ impl<'a> GitCommand<'a> {
 
     /// Run the command and return its capped stdout.
     pub fn run(self) -> Result<GitOutput, GitError> {
+        let repo = self.repo;
+        let (code, output, stderr) = self.run_unchecked()?;
+        if code != Some(0) {
+            return Err(classify(repo, code, &stderr));
+        }
+        Ok(output)
+    }
+
+    /// Run the command and return its exit code and streams without
+    /// classifying a non-zero exit as an error.
+    pub fn run_unchecked(self) -> Result<(Option<i32>, GitOutput, String), GitError> {
         let display_args = self.display_args();
         let mut command = Command::new(git_bin());
         command
@@ -200,7 +211,7 @@ impl<'a> GitCommand<'a> {
                     return Err(timeout_err());
                 };
                 let _ = recv_reader(stderr_reader, deadline);
-                return Ok(GitOutput { stdout, truncated });
+                return Ok((Some(0), GitOutput { stdout, truncated }, String::new()));
             }
             match child.try_wait() {
                 Ok(Some(status)) => break status,
@@ -231,10 +242,7 @@ impl<'a> GitCommand<'a> {
             return Err(timeout_err());
         };
         let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
-        if !status.success() {
-            return Err(classify(self.repo, status.code(), &stderr));
-        }
-        Ok(GitOutput { stdout, truncated })
+        Ok((status.code(), GitOutput { stdout, truncated }, stderr))
     }
 
     fn display_args(&self) -> String {
