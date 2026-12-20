@@ -21,7 +21,7 @@ look and interaction; `graph.py` holds the lane allocator prototype).
 | D2 | Git execution is **rewritten** as one bounded executor in `core`; the three existing runners are migrated onto it. | user |
 | D3 | The diff model may change to support revision pairs. | user |
 | D4 | The reduced MVP scope in §14 is accepted. | user |
-| D5 | Visual style: terminal default fg/bg, ANSI 16 colors, thin rounded graph lines (`│ ─ ╭ ╮ ╯ ╰ ├ ┤ ┼`), bold only for title / selected / HEAD, dim metadata, text-link actions, title-row window controls. | user, spike v4 |
+| D5 | Visual style: terminal default fg/bg, ANSI 16 colors, thin rounded graph lines (`│ ─ ╭ ╮ ╯ ╰ ├ ┤ ┬ ┴ ┼`), bold only for title / selected / HEAD, dim metadata, text-link actions, title-row window controls. | user, spike v4 |
 | D6 | Native confirm and input go through UI-only Lua actions registered with `rex.action`. | spike |
 
 ---
@@ -417,7 +417,8 @@ For each commit `c`:
    If there were extra parents, emit one **connector row** before the next
    commit.
 6. Horizontal runs crossing a live lane draw `┼` in the crossed lane's
-   color.
+   color. T-junctions with a horizontal run and only an up or only a down
+   edge draw `┴` / `┬` instead of a crossing.
 7. Trim trailing free lanes.
 
 Colors follow the lane, never the author (spec §5.3 rule 5).
@@ -425,12 +426,15 @@ Colors follow the lane, never the author (spec §5.3 rule 5).
 ### 8.2 Output
 
 ```rust
-pub struct GraphCell { pub glyph: char, pub lane: u16 }
+pub struct GraphCell { pub glyph: char, pub lane: u16, pub right: Option<u16> }
 pub struct GraphRow { pub cells: Vec<GraphCell>, pub commit: Option<usize> } // None = connector row
 ```
 
+`right` is the color lane of a horizontal run continuing into the gap column
+to the right of the cell (`None` leaves the gap blank). The renderer emits
+each cell's `glyph`, then `─` colored by `right` (or a space) for the gap.
 The graph module is pure (no I/O) and unit-tested against fixture DAGs.
-The renderer maps `lane` to an ANSI color.
+The renderer maps `lane` and `right` to ANSI colors.
 
 ### 8.3 Pagination
 

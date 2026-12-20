@@ -13,6 +13,9 @@ use super::repo::Oid;
 pub struct GraphCell {
     pub glyph: char,
     pub lane: u16,
+    /// Color lane of a horizontal run continuing into the gap column to the
+    /// right; `None` leaves the gap blank.
+    pub right: Option<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,9 +64,9 @@ impl Edges {
             (false, true, true, false) => '╮',
             (true, true, true, false) => '┤',
             (true, true, false, true) => '├',
+            (true, false, true, true) => '┴',
+            (false, true, true, true) => '┬',
             (true, true, true, true) => '┼',
-            // T-junctions with no thin-rounded glyph fall back to a crossing.
-            _ => '┼',
         }
     }
 }
@@ -158,6 +161,7 @@ impl GraphBuilder {
                 cells.push(GraphCell {
                     glyph: node,
                     lane: lane as u16,
+                    right: edge.right.then_some(lane as u16),
                 });
             } else {
                 let glyph = edge.glyph();
@@ -165,10 +169,14 @@ impl GraphBuilder {
                 cells.push(GraphCell {
                     glyph,
                     lane: color as u16,
+                    right: edge.right.then_some(lane as u16),
                 });
             }
         }
-        while cells.last().is_some_and(|cell| cell.glyph == ' ') {
+        while cells
+            .last()
+            .is_some_and(|cell| cell.glyph == ' ' && cell.right.is_none())
+        {
             cells.pop();
         }
         rows.push(GraphRow {
@@ -246,6 +254,7 @@ impl GraphBuilder {
                     cells.push(GraphCell {
                         glyph: ' ',
                         lane: col as u16,
+                        right: None,
                     });
                     continue;
                 }
@@ -253,9 +262,13 @@ impl GraphBuilder {
                 cells.push(GraphCell {
                     glyph: edge.glyph(),
                     lane: color as u16,
+                    right: edge.right.then_some(lane as u16),
                 });
             }
-            while cells.last().is_some_and(|cell| cell.glyph == ' ') {
+            while cells
+                .last()
+                .is_some_and(|cell| cell.glyph == ' ' && cell.right.is_none())
+            {
                 cells.pop();
             }
             rows.push(GraphRow {

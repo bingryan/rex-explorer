@@ -27,6 +27,25 @@ fn glyphs(rows: &[GraphRow]) -> Vec<String> {
         .collect()
 }
 
+/// Render rows the way the workspace renderer does: each cell emits its glyph
+/// followed by a horizontal run colored by `right`, or a blank gap.
+fn gap_glyphs(rows: &[GraphRow]) -> Vec<String> {
+    rows.iter()
+        .map(|row| {
+            let mut line = String::new();
+            for cell in &row.cells {
+                line.push(cell.glyph);
+                if cell.right.is_some() {
+                    line.push('─');
+                } else {
+                    line.push(' ');
+                }
+            }
+            line.trim_end().to_string()
+        })
+        .collect()
+}
+
 #[test]
 fn linear_history_stays_in_one_lane() {
     let commits = [commit(1, &[2]), commit(2, &[3]), commit(3, &[])];
@@ -74,10 +93,31 @@ fn octopus_has_three_parents_in_one_connector_row() {
     assert_eq!(rows.len(), 5);
     assert_eq!(rows[0].commit, Some(0));
     assert_eq!(rows[1].commit, None, "one connector row");
-    assert_eq!(glyphs(&rows), vec!["○", "├┼╮", "●││", " ●│", "  ●"]);
-    // The middle lane of the connector is a crossing-colored junction.
-    assert_eq!(rows[1].cells[1].glyph, '┼');
+    assert_eq!(glyphs(&rows), vec!["○", "├┬╮", "●││", " ●│", "  ●"]);
+    // The middle lane of the connector is a down+horizontal T-junction, not a
+    // crossing: no vertical line continues upward into that lane.
+    assert_eq!(rows[1].cells[1].glyph, '┬');
     assert_eq!(rows[1].cells[1].lane, 1);
+    assert_eq!(rows[1].cells[1].right, Some(0));
+    assert_eq!(rows[1].cells[0].right, Some(0));
+    assert_eq!(rows[1].cells[2].right, None);
+}
+
+#[test]
+fn convergence_t_junction_has_no_down_edge() {
+    // Three lanes converge on commit 5: the middle cell has up+left+right
+    // edges and must render as `┴`, not a crossing.
+    let commits = [
+        commit(1, &[2, 3, 4]),
+        commit(2, &[5]),
+        commit(3, &[5]),
+        commit(4, &[5]),
+        commit(5, &[]),
+    ];
+    let rows = graph_rows(&commits, None);
+    assert_eq!(glyphs(&rows), vec!["○", "├┬╮", "●││", "│●│", "││●", "●┴╯"]);
+    assert_eq!(rows[5].cells[1].glyph, '┴');
+    assert_eq!(rows[5].cells[1].right, Some(0));
 }
 
 #[test]
@@ -234,4 +274,60 @@ fn golden_demo_repo_graph() {
     .map(str::to_string)
     .collect();
     assert_eq!(got, expected, "golden glyph rows changed");
+}
+
+#[test]
+fn golden_demo_repo_graph_with_gap_columns() {
+    if !git_available() {
+        eprintln!("skipping: git binary not available");
+        return;
+    }
+    let demo = demo_repo();
+    let ctx = discover(&demo.root).unwrap();
+    let page = log_page(
+        &ctx,
+        LogQuery {
+            all: true,
+            limit: 200,
+            skip: 0,
+        },
+    )
+    .unwrap();
+    let rows = graph_rows(&page.commits, page.head.as_ref());
+    let got = gap_glyphs(&rows);
+    for (i, row) in rows.iter().enumerate() {
+        let label = match row.commit {
+            Some(index) => format!("{} {}", page.commits[index].subject, page.commits[index].id),
+            None => "connector".to_string(),
+        };
+        eprintln!("GAP {i:02}: {:?}  {label}", got[i]);
+    }
+    let expected: Vec<String> = vec![
+        "●",
+        "│ ◉",
+        "●─╯",
+        "○",
+        "├─╮",
+        "│ ●",
+        "│ ○",
+        "├─┤",
+        "│ ●",
+        "│ ●",
+        "○ │",
+        "├─┼─╮",
+        "│ │ ●",
+        "●─┼─╯",
+        "○─╯",
+        "├─╮",
+        "● │",
+        "│ ●",
+        "│ ●",
+        "│ ●",
+        "●─╯",
+        "●",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    assert_eq!(got, expected, "golden gap glyph rows changed");
 }
