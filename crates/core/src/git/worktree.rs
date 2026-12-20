@@ -47,14 +47,34 @@ pub struct WorktreeSummary {
 pub const IGNORED_DISPLAY_CAP: u64 = 200;
 /// Example paths included in the remove confirmation.
 pub const MAX_IGNORED_EXAMPLES: usize = 3;
-/// Entry cap for one ignored directory's bounded walk summary.
+/// Entry cap for the whole ignored-content snapshot.
 pub const IGNORED_WALK_MAX_ENTRIES: usize = 10_000;
-/// Time cap for one ignored directory's bounded walk summary.
+/// Time cap for the whole ignored-content snapshot.
 const IGNORED_WALK_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Fingerprint of the ignored entries snapshot shown in the remove dialog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct IgnoredDigest(pub u64);
+pub struct IgnoredDigest {
+    pub hash: u64,
+    /// True only when the user explicitly confirmed removing a worktree whose
+    /// ignored contents exceeded the snapshot budget.
+    pub allow_unverifiable: bool,
+}
+
+impl IgnoredDigest {
+    /// Mark this digest as explicitly confirmed despite capped entries.
+    pub fn allowing_unverifiable(self) -> Self {
+        Self {
+            allow_unverifiable: true,
+            ..self
+        }
+    }
+}
+
+/// Label for the snapshot entry cap used in the unverifiable confirmation.
+pub fn ignored_walk_limit_label() -> String {
+    format!("{}+", format_count(IGNORED_WALK_MAX_ENTRIES as u64))
+}
 
 /// One ignored entry shown as an example in the remove confirmation.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -94,16 +114,23 @@ impl IgnoredExample {
 /// `count` is the exact total found in the bounded status output; the confirm
 /// dialog displays `200+` above [`IGNORED_DISPLAY_CAP`]. `examples` keeps up to
 /// [`MAX_IGNORED_EXAMPLES`] entries for the dialog. `digest` fingerprints the
-/// sorted entry list plus each ignored directory's bounded walk summary so the
-/// locked write can abort on any change.
+/// sorted entry list plus each ignored entry's metadata snapshot so the
+/// locked write can abort on any change. `capped` names entries whose contents
+/// exceeded the overall snapshot budget; such a snapshot is unverifiable.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct IgnoredEntries {
     pub count: u64,
     pub examples: Vec<IgnoredExample>,
     pub digest: IgnoredDigest,
+    pub capped: Vec<String>,
 }
 
 impl IgnoredEntries {
+    /// True when at least one ignored entry exceeded the snapshot budget.
+    pub fn is_unverifiable(&self) -> bool {
+        !self.capped.is_empty()
+    }
+
     /// Count for the confirmation detail: exact up to 200, else `200+`.
     pub fn count_label(&self) -> String {
         if self.count > IGNORED_DISPLAY_CAP {
@@ -133,28 +160,40 @@ fn ignored_paths(raw: &[u8]) -> Vec<String> {
         .collect()
 }
 
-struct SnapshotEntry {
-    path: String,
-    directory: bool,
-    files: u64,
-    newest_mtime_ns: u128,
-    large: bool,
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SnapshotRecord {
+    File {
+        path: String,
+        size: u64,
+        mtime_ns: u128,
+        ino: u64,
+    },
+    Symlink {
+        path: String,
+        target: Vec<u8>,
+    },
+    Dir {
+        path: String,
+        mtime_ns: u128,
+        ino: u64,
+    },
+    Capped {
+        path: String,
+    },
 }
 
-fn snapshot_examples(entries: &[SnapshotEntry]) -> Vec<IgnoredExample> {
-    entries
-        .iter()
-        .take(MAX_IGNORED_EXAMPLES)
-        .map(|entry| IgnoredExample {
-            path: entry.path.clone(),
-            directory: entry.directory,
-            files: entry.files,
-            large: entry.large,
-        })
-        .collect()
+impl SnapshotRecord {
+    fn path(&self) -> &str {
+        match self {
+            SnapshotRecord::File { path, .. }
+            | SnapshotRecord::Symlink { path, .. }
+            | SnapshotRecord::Dir { path, .. }
+            | SnapshotRecord::Capped { path } => path,
+        }
+    }
 }
 
-fn digest_snapshot(entries: &[SnapshotEntry]) -> IgnoredDigest {
+fn digest_snapshot(records: &[SnapshotRecord]) -> IgnoredDigest {
     const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const PRIME: u64 = 0x0000_0100_0000_01b3;
     fn bytes(hash: &mut u64, data: &[u8]) {
@@ -163,98 +202,231 @@ fn digest_snapshot(entries: &[SnapshotEntry]) -> IgnoredDigest {
             *hash = hash.wrapping_mul(PRIME);
         }
     }
-    let mut sorted: Vec<&SnapshotEntry> = entries.iter().collect();
-    sorted.sort_by(|left, right| left.path.cmp(&right.path));
+    fn text(hash: &mut u64, value: &str) {
+        bytes(hash, &(value.len() as u64).to_le_bytes());
+        bytes(hash, value.as_bytes());
+    }
+    let mut sorted: Vec<&SnapshotRecord> = records.iter().collect();
+    sorted.sort_by(|left, right| left.path().cmp(right.path()));
     let mut hash = OFFSET;
     bytes(&mut hash, &(sorted.len() as u64).to_le_bytes());
-    for entry in sorted {
-        bytes(&mut hash, entry.path.as_bytes());
-        bytes(&mut hash, &[0xff, u8::from(entry.directory)]);
-        bytes(&mut hash, &entry.files.to_le_bytes());
-        bytes(&mut hash, &entry.newest_mtime_ns.to_le_bytes());
-        bytes(&mut hash, &[u8::from(entry.large)]);
+    for record in sorted {
+        match record {
+            SnapshotRecord::File {
+                path,
+                size,
+                mtime_ns,
+                ino,
+            } => {
+                bytes(&mut hash, &[0]);
+                text(&mut hash, path);
+                bytes(&mut hash, &size.to_le_bytes());
+                bytes(&mut hash, &mtime_ns.to_le_bytes());
+                bytes(&mut hash, &ino.to_le_bytes());
+            }
+            SnapshotRecord::Symlink { path, target } => {
+                bytes(&mut hash, &[1]);
+                text(&mut hash, path);
+                bytes(&mut hash, &(target.len() as u64).to_le_bytes());
+                bytes(&mut hash, target);
+            }
+            SnapshotRecord::Dir {
+                path,
+                mtime_ns,
+                ino,
+            } => {
+                bytes(&mut hash, &[2]);
+                text(&mut hash, path);
+                bytes(&mut hash, &mtime_ns.to_le_bytes());
+                bytes(&mut hash, &ino.to_le_bytes());
+            }
+            SnapshotRecord::Capped { path } => {
+                bytes(&mut hash, &[3]);
+                text(&mut hash, path);
+            }
+        }
     }
-    IgnoredDigest(hash)
+    IgnoredDigest {
+        hash,
+        allow_unverifiable: false,
+    }
 }
 
 /// Parse `git status --porcelain=v2 --ignored=matching -z` records, counting
 /// ignored entries and keeping up to three examples.
 pub fn parse_ignored_entries(raw: &[u8]) -> IgnoredEntries {
     let paths = ignored_paths(raw);
-    let entries: Vec<SnapshotEntry> = paths
+    let examples: Vec<IgnoredExample> = paths
         .iter()
-        .map(|path| SnapshotEntry {
+        .take(MAX_IGNORED_EXAMPLES)
+        .map(|path| IgnoredExample {
             path: path.clone(),
             directory: path.ends_with('/'),
             files: 0,
-            newest_mtime_ns: 0,
             large: false,
+        })
+        .collect();
+    let records: Vec<SnapshotRecord> = paths
+        .iter()
+        .map(|path| {
+            if path.ends_with('/') {
+                SnapshotRecord::Dir {
+                    path: path.clone(),
+                    mtime_ns: 0,
+                    ino: 0,
+                }
+            } else {
+                SnapshotRecord::File {
+                    path: path.clone(),
+                    size: 0,
+                    mtime_ns: 0,
+                    ino: 0,
+                }
+            }
         })
         .collect();
     IgnoredEntries {
         count: paths.len() as u64,
-        examples: snapshot_examples(&entries),
-        digest: digest_snapshot(&entries),
+        examples,
+        digest: digest_snapshot(&records),
+        capped: Vec::new(),
     }
 }
 
-struct DirSummary {
+fn mtime_ns(meta: &std::fs::Metadata) -> u128 {
+    meta.modified()
+        .ok()
+        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0)
+}
+
+fn inode(meta: &std::fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        0
+    }
+}
+
+fn os_bytes(value: &OsStr) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        value.as_bytes().to_vec()
+    }
+    #[cfg(not(unix))]
+    {
+        value.to_string_lossy().into_owned().into_bytes()
+    }
+}
+
+fn join_rel(parent: &str, name: &OsStr) -> String {
+    let name = String::from_utf8_lossy(&os_bytes(name)).into_owned();
+    if parent.ends_with('/') {
+        format!("{parent}{name}")
+    } else {
+        format!("{parent}/{name}")
+    }
+}
+
+struct SnapshotBudget {
+    deadline: Instant,
+    entries: usize,
+}
+
+impl SnapshotBudget {
+    fn take(&mut self) -> bool {
+        if self.entries >= IGNORED_WALK_MAX_ENTRIES || Instant::now() >= self.deadline {
+            return false;
+        }
+        self.entries += 1;
+        true
+    }
+}
+
+struct TopSnapshot {
+    records: Vec<SnapshotRecord>,
+    directory: bool,
     files: u64,
-    newest_mtime_ns: u128,
-    large: bool,
+    capped: bool,
 }
 
-fn walk_ignored_dir(root: &Path) -> DirSummary {
-    let deadline = Instant::now() + IGNORED_WALK_TIMEOUT;
-    let mut summary = DirSummary {
-        files: 0,
-        newest_mtime_ns: 0,
-        large: false,
-    };
-    let mut visited = 0usize;
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        if visited >= IGNORED_WALK_MAX_ENTRIES || Instant::now() >= deadline {
-            summary.large = true;
-            break;
+fn snapshot_top(
+    worktree: &Path,
+    relative: &str,
+    budget: &mut SnapshotBudget,
+) -> Result<TopSnapshot, GitError> {
+    let fs_relative = relative.trim_end_matches('/');
+    let mut stack = vec![(worktree.join(fs_relative), relative.to_string())];
+    let mut records = Vec::new();
+    let mut directory = false;
+    let mut files = 0u64;
+    while let Some((full, rel)) = stack.pop() {
+        if !budget.take() {
+            return Ok(TopSnapshot {
+                records: Vec::new(),
+                directory,
+                files: 0,
+                capped: true,
+            });
         }
-        let Ok(read) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        let mut children: Vec<_> = read.filter_map(Result::ok).collect();
-        children.sort_by_key(|entry| entry.file_name());
-        for child in children {
-            if visited >= IGNORED_WALK_MAX_ENTRIES || Instant::now() >= deadline {
-                summary.large = true;
-                break;
+        let meta = std::fs::symlink_metadata(&full)?;
+        let file_type = meta.file_type();
+        if file_type.is_symlink() {
+            let target = std::fs::read_link(&full)?;
+            records.push(SnapshotRecord::Symlink {
+                path: rel,
+                target: os_bytes(target.as_os_str()),
+            });
+            files += 1;
+        } else if file_type.is_dir() {
+            if records.is_empty() {
+                directory = true;
             }
-            visited += 1;
-            let Ok(meta) = child.metadata() else {
-                continue;
-            };
-            if let Ok(modified) = meta.modified() {
-                let nanos = modified
-                    .duration_since(UNIX_EPOCH)
-                    .map(|duration| duration.as_nanos())
-                    .unwrap_or(0);
-                summary.newest_mtime_ns = summary.newest_mtime_ns.max(nanos);
-            }
-            if meta.is_dir() {
-                stack.push(child.path());
+            let dir_rel = if rel.ends_with('/') {
+                rel
             } else {
-                summary.files += 1;
+                format!("{rel}/")
+            };
+            records.push(SnapshotRecord::Dir {
+                path: dir_rel.clone(),
+                mtime_ns: mtime_ns(&meta),
+                ino: inode(&meta),
+            });
+            let mut children: Vec<_> = std::fs::read_dir(&full)?.collect::<Result<_, _>>()?;
+            children.sort_by_key(|entry| os_bytes(entry.file_name().as_os_str()));
+            for child in children.into_iter().rev() {
+                let child_rel = join_rel(&dir_rel, &child.file_name());
+                stack.push((child.path(), child_rel));
             }
-        }
-        if summary.large {
-            break;
+        } else {
+            records.push(SnapshotRecord::File {
+                path: rel,
+                size: meta.len(),
+                mtime_ns: mtime_ns(&meta),
+                ino: inode(&meta),
+            });
+            files += 1;
         }
     }
-    summary
+    Ok(TopSnapshot {
+        records,
+        directory,
+        files,
+        capped: false,
+    })
 }
 
-/// Snapshot ignored entries in the worktree at `path`, including a bounded
-/// walk summary for each ignored directory. Git failures, timeouts, and
-/// truncated output are errors so callers can fail closed.
+/// Snapshot ignored entries in the worktree at `path` with per-entry metadata
+/// (size, mtime, inode, or symlink target) under one overall entry and time
+/// budget. Git failures, timeouts, truncated output, and filesystem errors are
+/// errors so callers can fail closed.
 pub fn ignored_entries(path: &Path) -> Result<IgnoredEntries, GitError> {
     if !path.is_dir() {
         return Err(failed(format!(
@@ -276,32 +448,44 @@ pub fn ignored_entries(path: &Path) -> Result<IgnoredEntries, GitError> {
     if out.truncated {
         return Err(parse_error("ignored entries output truncated"));
     }
-    let paths = ignored_paths(&out.stdout);
-    let mut entries = Vec::with_capacity(paths.len());
+    let mut paths = ignored_paths(&out.stdout);
+    paths.sort();
+    let mut budget = SnapshotBudget {
+        deadline: Instant::now() + IGNORED_WALK_TIMEOUT,
+        entries: 0,
+    };
+    let mut records = Vec::new();
+    let mut examples = Vec::new();
+    let mut capped = Vec::new();
     for relative in &paths {
-        let full = path.join(relative);
-        let directory = relative.ends_with('/')
-            || std::fs::symlink_metadata(&full)
-                .map(|meta| meta.is_dir())
-                .unwrap_or(false);
-        let (files, newest_mtime_ns, large) = if directory {
-            let summary = walk_ignored_dir(&full);
-            (summary.files, summary.newest_mtime_ns, summary.large)
+        let top = snapshot_top(path, relative, &mut budget)?;
+        if top.capped {
+            records.push(SnapshotRecord::Capped {
+                path: relative.clone(),
+            });
+            capped.push(relative.clone());
+            examples.push(IgnoredExample {
+                path: relative.clone(),
+                directory: relative.ends_with('/'),
+                files: 0,
+                large: true,
+            });
         } else {
-            (0, 0, false)
-        };
-        entries.push(SnapshotEntry {
-            path: relative.clone(),
-            directory,
-            files,
-            newest_mtime_ns,
-            large,
-        });
+            records.extend(top.records);
+            examples.push(IgnoredExample {
+                path: relative.clone(),
+                directory: top.directory,
+                files: if top.directory { top.files } else { 0 },
+                large: false,
+            });
+        }
     }
+    examples.truncate(MAX_IGNORED_EXAMPLES);
     Ok(IgnoredEntries {
         count: paths.len() as u64,
-        examples: snapshot_examples(&entries),
-        digest: digest_snapshot(&entries),
+        examples,
+        digest: digest_snapshot(&records),
+        capped,
     })
 }
 
@@ -718,10 +902,17 @@ pub fn remove_worktree(
         )));
     }
     let ignored = ignored_entries(&worktree.path)?;
-    if ignored.digest != expected_ignored {
+    if ignored.digest.hash != expected_ignored.hash {
         return Err(failed(format!(
             "ignored entries in worktree changed since confirmation ({} now); confirm removal again: {}",
             ignored.count_label(),
+            worktree.path.display()
+        )));
+    }
+    if ignored.is_unverifiable() && !expected_ignored.allow_unverifiable {
+        return Err(failed(format!(
+            "ignored entries in worktree are too large to check ({} entries); confirm removal without checking ignored contents: {}",
+            ignored_walk_limit_label(),
             worktree.path.display()
         )));
     }

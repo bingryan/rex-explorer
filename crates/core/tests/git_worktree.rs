@@ -628,3 +628,202 @@ fn remove_worktree_aborts_when_ignored_files_grew_since_confirmation() {
     remove_worktree(&ctx, &wt, ignored.digest).unwrap();
     assert!(!wt.exists());
 }
+
+fn set_mtime(path: &std::path::Path, secs: u64) {
+    let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+    let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+    file.set_times(std::fs::FileTimes::new().set_modified(time))
+        .unwrap();
+}
+
+#[test]
+fn remove_worktree_capped_ignored_directory_requires_explicit_confirm() {
+    if !require_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = init_repo_with_commit(&tmp);
+    commit_file(&root, ".gitignore", "target/\n", "ignore", 1_700_000_060);
+    let ctx = discover(&root).unwrap();
+    let wt = tmp.path().join("wt");
+    add_worktree(&ctx, &wt, NewWorktree::NewBranch("capped".into())).unwrap();
+    let target = wt.join("target");
+    std::fs::create_dir(&target).unwrap();
+    for index in 0..10_050 {
+        std::fs::write(target.join(format!("f{index:05}.txt")), "x\n").unwrap();
+    }
+    let before = ignored_entries(&wt).unwrap();
+    assert!(before.is_unverifiable(), "{before:?}");
+    assert!(
+        before.capped.iter().any(|path| path == "target/"),
+        "{before:?}"
+    );
+
+    // New file added after confirmation; it falls past the entry budget.
+    std::fs::write(target.join("zzz-new-user-file"), "new\n").unwrap();
+    let err = remove_worktree(&ctx, &wt, before.digest).unwrap_err();
+    assert!(wt.join("target/zzz-new-user-file").is_file(), "{err}");
+    assert!(
+        wt.is_dir(),
+        "worktree stays intact without explicit confirm"
+    );
+
+    // The explicit confirmation may proceed even though the capped dir changed.
+    remove_worktree(&ctx, &wt, before.digest.allowing_unverifiable()).unwrap();
+    assert!(!wt.exists());
+}
+
+#[test]
+fn remove_worktree_aborts_when_ignored_file_swapped_with_same_old_mtime() {
+    if !require_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = init_repo_with_commit(&tmp);
+    commit_file(&root, ".gitignore", "target/\n", "ignore", 1_700_000_060);
+    let ctx = discover(&root).unwrap();
+    let wt = tmp.path().join("wt");
+    add_worktree(&ctx, &wt, NewWorktree::NewBranch("swap".into())).unwrap();
+    let target = wt.join("target");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::write(target.join("a.txt"), "old\n").unwrap();
+    set_mtime(&target.join("a.txt"), 1_700_000_000);
+    std::fs::write(target.join("b.txt"), "new\n").unwrap();
+    set_mtime(&target.join("b.txt"), 1_700_000_100);
+    let before = ignored_entries(&wt).unwrap();
+
+    // Replace a.txt with a different inode of the same size and old mtime.
+    let replacement = tmp.path().join("replacement");
+    std::fs::write(&replacement, "old\n").unwrap();
+    set_mtime(&replacement, 1_700_000_000);
+    std::fs::remove_file(target.join("a.txt")).unwrap();
+    std::fs::rename(&replacement, target.join("a.txt")).unwrap();
+
+    let err = remove_worktree(&ctx, &wt, before.digest).unwrap_err();
+    assert!(err.to_string().contains("confirm removal again"), "{err}");
+    assert!(wt.is_dir(), "worktree stays intact");
+}
+
+#[test]
+fn remove_worktree_aborts_when_top_level_ignored_file_is_rewritten() {
+    if !require_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = init_repo_with_commit(&tmp);
+    commit_file(&root, ".gitignore", "*.env\n", "ignore", 1_700_000_060);
+    let ctx = discover(&root).unwrap();
+    let wt = tmp.path().join("wt");
+    add_worktree(&ctx, &wt, NewWorktree::NewBranch("env".into())).unwrap();
+    let env = wt.join(".env");
+    std::fs::write(&env, "SECRET=1\n").unwrap();
+    let before = ignored_entries(&wt).unwrap();
+
+    // Same size rewrite.
+    std::fs::write(&env, "SECRET=2\n").unwrap();
+    set_mtime(&env, 1_700_000_200);
+    let err = remove_worktree(&ctx, &wt, before.digest).unwrap_err();
+    assert!(err.to_string().contains("confirm removal again"), "{err}");
+    assert!(env.is_file(), "worktree stays intact");
+
+    // Different size rewrite.
+    let before = ignored_entries(&wt).unwrap();
+    std::fs::write(&env, "SECRET=12345\n").unwrap();
+    set_mtime(&env, 1_700_000_300);
+    let err = remove_worktree(&ctx, &wt, before.digest).unwrap_err();
+    assert!(err.to_string().contains("confirm removal again"), "{err}");
+    assert!(env.is_file(), "worktree stays intact");
+}
+
+#[test]
+fn ignored_snapshot_uses_one_overall_budget_across_directories() {
+    if !require_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = init_repo_with_commit(&tmp);
+    commit_file(&root, ".gitignore", "d*/\n", "ignore", 1_700_000_060);
+    let ctx = discover(&root).unwrap();
+    let wt = tmp.path().join("wt");
+    add_worktree(&ctx, &wt, NewWorktree::NewBranch("budget".into())).unwrap();
+    for dir_index in 0..12 {
+        let dir = wt.join(format!("d{dir_index:02}"));
+        std::fs::create_dir(&dir).unwrap();
+        for file_index in 0..1000 {
+            std::fs::write(dir.join(format!("f{file_index:04}.txt")), "x\n").unwrap();
+        }
+    }
+    let before = ignored_entries(&wt).unwrap();
+    let again = ignored_entries(&wt).unwrap();
+    assert!(before.is_unverifiable(), "{before:?}");
+    assert_eq!(
+        before.capped, again.capped,
+        "capped set must be deterministic"
+    );
+    assert_eq!(
+        before.digest, again.digest,
+        "snapshot must be deterministic"
+    );
+    let err = remove_worktree(&ctx, &wt, before.digest).unwrap_err();
+    assert!(wt.is_dir(), "unverifiable snapshot must fail closed: {err}");
+}
+
+#[test]
+fn ignored_snapshot_does_not_follow_symlinks_outside_the_worktree() {
+    if !require_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = init_repo_with_commit(&tmp);
+    commit_file(&root, ".gitignore", "target/\n", "ignore", 1_700_000_060);
+    let ctx = discover(&root).unwrap();
+    let wt = tmp.path().join("wt");
+    add_worktree(&ctx, &wt, NewWorktree::NewBranch("symlink".into())).unwrap();
+    let external = tmp.path().join("external");
+    std::fs::create_dir(&external).unwrap();
+    std::fs::write(external.join("outside.txt"), "one\n").unwrap();
+    let target = wt.join("target");
+    std::fs::create_dir(&target).unwrap();
+    std::os::unix::fs::symlink(&external, target.join("link")).unwrap();
+    let before = ignored_entries(&wt).unwrap();
+
+    // Changing the external target must not change the snapshot.
+    std::fs::write(external.join("outside.txt"), "two\n").unwrap();
+    std::fs::write(external.join("added.txt"), "x\n").unwrap();
+    let after = ignored_entries(&wt).unwrap();
+    assert_eq!(before.digest, after.digest, "symlinks must not be followed");
+    remove_worktree(&ctx, &wt, before.digest).unwrap();
+    assert!(
+        external.join("outside.txt").is_file(),
+        "external target survives"
+    );
+    assert!(!wt.exists());
+}
+
+#[test]
+fn remove_worktree_aborts_on_nested_and_modified_ignored_children() {
+    if !require_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = init_repo_with_commit(&tmp);
+    commit_file(&root, ".gitignore", "target/\n", "ignore", 1_700_000_060);
+    let ctx = discover(&root).unwrap();
+    let wt = tmp.path().join("wt");
+    add_worktree(&ctx, &wt, NewWorktree::NewBranch("nested".into())).unwrap();
+    let target = wt.join("target");
+    std::fs::create_dir_all(target.join("sub")).unwrap();
+    std::fs::write(target.join("sub/a.txt"), "a\n").unwrap();
+    let before = ignored_entries(&wt).unwrap();
+
+    std::fs::write(target.join("sub/b.txt"), "b\n").unwrap();
+    let err = remove_worktree(&ctx, &wt, before.digest).unwrap_err();
+    assert!(err.to_string().contains("confirm removal again"), "{err}");
+
+    let before = ignored_entries(&wt).unwrap();
+    std::fs::write(target.join("sub/a.txt"), "z\n").unwrap();
+    set_mtime(&target.join("sub/a.txt"), 1_700_000_400);
+    let err = remove_worktree(&ctx, &wt, before.digest).unwrap_err();
+    assert!(err.to_string().contains("confirm removal again"), "{err}");
+    assert!(wt.is_dir(), "worktree stays intact");
+}

@@ -36,7 +36,8 @@ pub use status::{ChangeKind, FileChange, GitStatus};
 pub use worktree::{
     IGNORED_DISPLAY_CAP, IGNORED_WALK_MAX_ENTRIES, IgnoredDigest, IgnoredEntries, IgnoredExample,
     MAX_IGNORED_EXAMPLES, NewWorktree, Worktree, WorktreeSummary, add_worktree, ignored_entries,
-    list_worktrees, parse_ignored_entries, prune_worktrees, remove_worktree, worktree_summary,
+    ignored_walk_limit_label, list_worktrees, parse_ignored_entries, prune_worktrees,
+    remove_worktree, worktree_summary,
 };
 pub use write::{commit, discard, stage, unstage};
 

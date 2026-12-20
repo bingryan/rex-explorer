@@ -19,7 +19,7 @@ use rex_explorer_core::git::repo::{Oid, RepoPath, RepositoryContext, discover, i
 use rex_explorer_core::git::status::{GitStatus, status};
 use rex_explorer_core::git::worktree::{
     IgnoredDigest, IgnoredEntries, NewWorktree, WorktreeSummary, add_worktree, ignored_entries,
-    list_worktrees, prune_worktrees, remove_worktree, worktree_summary,
+    ignored_walk_limit_label, list_worktrees, prune_worktrees, remove_worktree, worktree_summary,
 };
 use rex_explorer_core::git::write;
 
@@ -853,7 +853,46 @@ pub fn remove_worktree_confirmation(
     let name = crate::render::sanitize_terminal_line(name);
     let path = crate::render::sanitize_terminal_line(&path.display().to_string());
     let branch = crate::render::sanitize_terminal_line(branch.unwrap_or("(detached)"));
-    if ignored.count > 0 {
+    if ignored.is_unverifiable() {
+        let examples: Vec<String> = ignored
+            .examples
+            .iter()
+            .map(|example| crate::render::sanitize_terminal_line(&example.label()))
+            .collect();
+        let names: Vec<String> = ignored
+            .capped
+            .iter()
+            .map(|entry| crate::render::sanitize_terminal_line(entry))
+            .collect();
+        let names = names.join(", ");
+        let verb = if ignored.capped.len() == 1 {
+            "is"
+        } else {
+            "are"
+        };
+        let base = if examples.is_empty() {
+            format!(
+                "Deletes the directory {path}, including {} ignored entries.",
+                ignored.count_label()
+            )
+        } else {
+            format!(
+                "Deletes the directory {path}, including {} ignored entries ({}).",
+                ignored.count_label(),
+                examples.join(", ")
+            )
+        };
+        let detail = format!(
+            "{base} {names} {verb} too large to check ({} entries). Everything in it will be deleted, including files added after this confirmation. The branch {branch} is kept.",
+            ignored_walk_limit_label()
+        );
+        ConfirmRequest {
+            title: format!("Remove worktree {name}?"),
+            detail: Some(detail),
+            confirm: "Remove worktree without checking ignored contents".to_string(),
+            danger: true,
+        }
+    } else if ignored.count > 0 {
         let examples: Vec<String> = ignored
             .examples
             .iter()
@@ -1609,10 +1648,15 @@ pub fn run_dialog_job_with_bin(bin: &str, session: &str, job: DialogJob) -> Dial
             {
                 return DialogOutcome::Failed(reason);
             }
+            let expected_ignored = if ignored.is_unverifiable() {
+                ignored.digest.allowing_unverifiable()
+            } else {
+                ignored.digest
+            };
             DialogOutcome::RemoveWorktree {
                 repo,
                 path,
-                expected_ignored: ignored.digest,
+                expected_ignored,
             }
         }
         DialogJob::PruneWorktrees { repo, prunable } => {
@@ -2395,6 +2439,7 @@ esac
                 },
             ],
             digest: IgnoredDigest::default(),
+            capped: Vec::new(),
         };
         let remove = remove_worktree_confirmation(
             "feat",
@@ -2416,6 +2461,7 @@ esac
                 large: false,
             }],
             digest: IgnoredDigest::default(),
+            capped: Vec::new(),
         };
         let remove = remove_worktree_confirmation(
             "feat",
@@ -2429,6 +2475,39 @@ esac
                 .as_deref()
                 .unwrap()
                 .contains("including 200+ ignored entries (.env)."),
+            "{:?}",
+            remove.detail
+        );
+
+        let capped = IgnoredEntries {
+            count: 1,
+            examples: vec![IgnoredExample {
+                path: "target/".to_string(),
+                directory: true,
+                files: 0,
+                large: true,
+            }],
+            digest: IgnoredDigest::default(),
+            capped: vec!["target/".to_string()],
+        };
+        let remove = remove_worktree_confirmation(
+            "feat",
+            Path::new("/work/myrepo-feat"),
+            Some("feature/name"),
+            &capped,
+        );
+        assert_eq!(
+            remove.confirm,
+            "Remove worktree without checking ignored contents"
+        );
+        assert!(
+            remove
+                .detail
+                .as_deref()
+                .unwrap()
+                .contains(
+                    "target/ is too large to check (10 000+ entries). Everything in it will be deleted, including files added after this confirmation."
+                ),
             "{:?}",
             remove.detail
         );
@@ -2794,6 +2873,55 @@ esac
             "ignored directory must show its file count: {detail}"
         );
         assert!(detail.contains(".env"), "{detail}");
+    }
+
+    #[test]
+    fn remove_dialog_marks_capped_ignored_entries_as_unverifiable() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let (_repo_tmp, ctx) = test_repo();
+        std::fs::write(ctx.root.join(".gitignore"), "target/\n").unwrap();
+        git_ok(&ctx.root, &["add", ".gitignore"]);
+        git_ok(&ctx.root, &["commit", "-q", "-m", "ignore"]);
+        let wt = tmp.path().join("feat");
+        add_worktree(&ctx, &wt, NewWorktree::NewBranch("feature/x".into())).unwrap();
+        let target = wt.join("target");
+        std::fs::create_dir(&target).unwrap();
+        for index in 0..10_050 {
+            std::fs::write(target.join(format!("f{index:05}.txt")), "x\n").unwrap();
+        }
+        let yes = fake_rex(
+            tmp.path(),
+            r#"#!/bin/sh
+case " $* " in
+  *" session.view "*) printf '{"windows":[]}\n' ;;
+  *" explorer_git_confirm "*) printf '{"confirmed":true}\n' ;;
+  *) exit 1 ;;
+esac
+"#,
+        );
+        let outcome = run_dialog_job_with_bin(
+            yes.to_str().unwrap(),
+            "session:s",
+            DialogJob::RemoveWorktree {
+                repo: ctx.clone(),
+                path: wt.clone(),
+                name: "feat".into(),
+                branch: Some("feature/x".into()),
+            },
+        );
+        let DialogOutcome::RemoveWorktree {
+            expected_ignored, ..
+        } = outcome
+        else {
+            panic!("expected RemoveWorktree, got {outcome:?}");
+        };
+        assert!(expected_ignored.allow_unverifiable, "{expected_ignored:?}");
+        std::fs::write(target.join("zzz-new-user-file"), "new\n").unwrap();
+        remove_worktree(&ctx, &wt, expected_ignored).unwrap();
+        assert!(!wt.exists());
     }
 
     #[test]
