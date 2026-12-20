@@ -122,6 +122,7 @@ fn command(fx: &Fixture, args: &[&str]) -> Command {
         .env("HOME", &fx.home)
         .env_remove("XDG_DATA_HOME")
         .env_remove("XDG_RUNTIME_DIR")
+        .env_remove("REX_EXPLORER_DRAG_TRACE")
         .args(args);
     cmd
 }
@@ -322,6 +323,61 @@ fn git_workspace_open_creates_a_new_layer_when_missing() {
     );
     assert!(log.contains("\"shell\":\"none\""), "{log}");
     assert!(log.contains("\"bounds\":["), "{log}");
+    assert!(
+        !log.contains("REX_EXPLORER_DRAG_TRACE"),
+        "trace env unset: {log}"
+    );
+    let _ = std::fs::remove_file(socket::state_path("block:new"));
+}
+
+#[test]
+fn git_workspace_open_forwards_drag_trace_env_to_new_layer() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !git_available() {
+        return;
+    }
+    let block_id = format!("block:git-open-trace-{}", unique_suffix());
+    let view = json!({
+        "active_window_id": "window:w1",
+        "windows": [{
+            "window_id": "window:w1",
+            "layers": [{
+                "layer_id": "layer:tiled",
+                "kind": "tiled",
+                "bounds": [0, 0, 1, 1],
+                "blocks": [{"block_id": "block:term", "label": "shell"}]
+            }]
+        }]
+    });
+    let fx = fixture(&block_id, None, Some(view));
+    let trace = "/tmp/rex-explorer-drag-trace-test.log";
+    let out = command(
+        &fx,
+        &[
+            "git-workspace-open",
+            "--session",
+            "session:test",
+            "--repo",
+            fx.repo.to_str().unwrap(),
+            "--format",
+            "json",
+        ],
+    )
+    .env("REX_EXPLORER_DRAG_TRACE", trace)
+    .output()
+    .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let log = log_text(&fx);
+    assert!(
+        log.contains(&format!(
+            "\"env\":{{\"REX_EXPLORER_DRAG_TRACE\":\"{trace}\"}}"
+        )),
+        "trace env must reach new_layer options: {log}"
+    );
     let _ = std::fs::remove_file(socket::state_path("block:new"));
 }
 

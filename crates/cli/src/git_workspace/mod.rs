@@ -683,7 +683,7 @@ pub fn run(
     let rex: Arc<dyn layer::RexLayer> = Arc::new(layer::SystemRexLayer::new());
     let bounds_file = layer::bounds_path(&crate::data_dir());
     let saved = layer::load_bounds(&bounds_file).unwrap_or(layer::DEFAULT_BOUNDS);
-    let mut layers = layer::LayerController::new(saved);
+    let mut layers = layer::LayerController::with_trace(saved, layer::DragTrace::from_env());
     let own_block = std::env::var("REX_BLOCK")
         .ok()
         .map(|b| b.trim().to_string())
@@ -1290,6 +1290,7 @@ pub fn run(
                 let intent = input::map_input(input);
                 let redraw = match intent {
                     input::Intent::Quit => {
+                        layers.drag_end("cancel");
                         if let Some(layer_id) = layers.layer_id().map(str::to_string) {
                             worker.submit(layer::LayerJob::Close { layer_id });
                             let deadline = Instant::now() + Duration::from_secs(3);
@@ -1311,8 +1312,16 @@ pub fn run(
                     input::Intent::Click(click) => {
                         let (rows, cols) = crate::viewer::terminal_size().unwrap_or((24, 80));
                         let mut redraw = false;
+                        let was_dragging = layers.is_dragging();
+                        if was_dragging && click.row != 1 {
+                            layers.trace_mouse_event("press", Some((click.col, click.row)));
+                        }
                         if click.row == 1 {
-                            match render::title_control_at(cols, click.col) {
+                            let control = render::title_control_at(cols, click.col);
+                            if was_dragging && control.is_some() {
+                                layers.trace_mouse_event("press", Some((click.col, click.row)));
+                            }
+                            match control {
                                 Some(render::TitleControl::Minimize) => {
                                     if let Some(layer_id) = layers.layer_id().map(str::to_string) {
                                         layers.note_minimized();
@@ -1351,7 +1360,14 @@ pub fn run(
                                     break 'serve;
                                 }
                                 None => {
-                                    layers.drag_start(click.col, click.row, cols, rows);
+                                    let started =
+                                        layers.drag_start(click.col, click.row, cols, rows);
+                                    if was_dragging && !started {
+                                        layers.trace_mouse_event(
+                                            "press",
+                                            Some((click.col, click.row)),
+                                        );
+                                    }
                                 }
                             }
                         } else if matches!(state.view, ViewState::Changes { .. }) {
@@ -1416,6 +1432,9 @@ pub fn run(
                         redraw
                     }
                     input::Intent::Drag(click) => {
+                        if layers.is_dragging() {
+                            layers.trace_mouse_event("drag", Some((click.col, click.row)));
+                        }
                         if let Some(bounds) = layers.drag_move(click.col, click.row, Instant::now())
                             && let Some(layer_id) = layers.layer_id().map(str::to_string)
                         {
@@ -1429,8 +1448,21 @@ pub fn run(
                         }
                         false
                     }
-                    input::Intent::Focus(false) | input::Intent::Release => {
-                        layers.drag_cancel();
+                    input::Intent::Release => {
+                        if layers.is_dragging() {
+                            layers.trace_mouse_event("release", None);
+                        }
+                        layers.drag_end("release");
+                        false
+                    }
+                    input::Intent::Focus(false) => {
+                        layers.drag_end("focus-out");
+                        false
+                    }
+                    input::Intent::Hover(click) => {
+                        if layers.is_dragging() {
+                            layers.trace_mouse_event("hover", Some((click.col, click.row)));
+                        }
                         false
                     }
                     input::Intent::Focus(true) => {

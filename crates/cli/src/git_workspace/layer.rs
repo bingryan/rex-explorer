@@ -5,7 +5,9 @@
 //! bounds after a 500 ms quiet period, and listens to one session event stream
 //! instead of polling `session.view`.
 
-use std::io::{BufRead, BufReader};
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,8 +25,61 @@ pub const DEFAULT_BOUNDS: Bounds = [0.14, 0.08, 0.58, 0.80];
 pub const MAXIMIZED_BOUNDS: Bounds = [0.02, 0.03, 0.96, 0.94];
 /// Quiet period before saving bounds.
 pub const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
+/// Debug-only drag trace file path (design §5.3).
+pub const DRAG_TRACE_ENV: &str = "REX_EXPLORER_DRAG_TRACE";
 
 pub type Bounds = [f64; 4];
+
+/// Append-only drag trace, opened only when `REX_EXPLORER_DRAG_TRACE` is set.
+#[derive(Debug)]
+pub struct DragTrace {
+    started: Instant,
+    file: File,
+}
+
+impl DragTrace {
+    pub fn from_env() -> Option<Self> {
+        let path = std::env::var_os(DRAG_TRACE_ENV)?;
+        if path.is_empty() {
+            return None;
+        }
+        match Self::open(Path::new(&path)) {
+            Ok(trace) => Some(trace),
+            Err(error) => {
+                eprintln!(
+                    "git-workspace: cannot open drag trace {}: {error}",
+                    Path::new(&path).display()
+                );
+                None
+            }
+        }
+    }
+
+    pub fn open(path: &Path) -> std::io::Result<Self> {
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(path)?;
+        Ok(Self {
+            started: Instant::now(),
+            file,
+        })
+    }
+
+    fn record(&mut self, fields: std::fmt::Arguments<'_>) {
+        let ms = self.started.elapsed().as_millis();
+        let _ = writeln!(self.file, "{ms}\t{fields}");
+        let _ = self.file.flush();
+    }
+}
+
+fn fmt_bounds(bounds: Bounds) -> String {
+    format!(
+        "{:.6},{:.6},{:.6},{:.6}",
+        bounds[0], bounds[1], bounds[2], bounds[3]
+    )
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LayerState {
@@ -500,6 +555,26 @@ struct FlipCandidate {
 }
 
 #[derive(Debug, Clone, Copy)]
+struct MotionResult {
+    col: i64,
+    row: i64,
+    edge_push: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TraceDecision {
+    in_flight: bool,
+    landed: (i64, i64),
+    previous: (i64, i64),
+    chosen: &'static str,
+    base: (i64, i64),
+    target: (i64, i64),
+    applied: Option<(i64, i64)>,
+    suppressed: Option<bool>,
+    edge_push: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
 struct DragState {
     grab_x: f64,
     grab_y: f64,
@@ -515,6 +590,7 @@ struct DragState {
     previous_row: i64,
     requested_col: i64,
     requested_row: i64,
+    request_started: Option<Instant>,
     in_flight: bool,
     pending_p: Option<(f64, f64, Instant)>,
     /// Direction of the last applied move on each axis, if any.
@@ -550,7 +626,7 @@ impl DragState {
 
     /// Target origin from a live motion event, when the pane is known to be
     /// at `origin`. Updates `last_abs` to the accepted cursor position.
-    fn live_target(&mut self, x: f64, y: f64) -> (i64, i64) {
+    fn live_target(&mut self, x: f64, y: f64) -> MotionResult {
         let abs_x = self.origin_col as f64 + x;
         let abs_y = self.origin_row as f64 + y;
         self.resolve_motion(y, abs_x, abs_y)
@@ -559,7 +635,7 @@ impl DragState {
     /// Target origin from a motion event captured while a resize was in
     /// flight. The pane coordinates were reported while the layer was still
     /// at the previous origin, so resolve them against that origin.
-    fn replay_target(&mut self, x: f64, y: f64) -> (i64, i64) {
+    fn replay_target(&mut self, x: f64, y: f64) -> MotionResult {
         let abs_x = self.previous_col as f64 + x;
         let abs_y = self.previous_row as f64 + y;
         self.resolve_motion(y, abs_x, abs_y)
@@ -573,15 +649,17 @@ impl DragState {
     /// replayed against its original origin maps back to the landed origin
     /// and does not push twice. Once the layer moves up under the pointer
     /// the pane row grows back to >= 1 and the push stops by itself.
-    fn resolve_motion(&mut self, y: f64, abs_x: f64, abs_y: f64) -> (i64, i64) {
+    fn resolve_motion(&mut self, y: f64, abs_x: f64, abs_y: f64) -> MotionResult {
         let col = (abs_x - self.grab_x).round() as i64;
         let raw_row = (abs_y - self.grab_y).round() as i64;
+        let mut edge_push = false;
         let row = if y == 0.0 {
             if raw_row < self.origin_row {
                 if self.push_steps >= MAX_EDGE_PUSH_STEPS {
                     self.origin_row
                 } else {
                     self.push_steps += 1;
+                    edge_push = true;
                     raw_row
                 }
             } else {
@@ -591,7 +669,12 @@ impl DragState {
             self.push_steps = 0;
             raw_row
         };
-        self.clamp_origin(col, row)
+        let (col, row) = self.clamp_origin(col, row);
+        MotionResult {
+            col,
+            row,
+            edge_push,
+        }
     }
 
     /// Apply the one-cell reversal deadband to one axis. A target exactly
@@ -641,12 +724,17 @@ pub struct LayerController {
     pub maximized: bool,
     pane_cells: Option<(usize, usize)>,
     drag: Option<DragState>,
+    trace: Option<DragTrace>,
     pending_view: Option<(Option<OwnLayer>, Instant)>,
     pending_save: Option<(Bounds, Instant)>,
 }
 
 impl LayerController {
     pub fn new(saved_bounds: Bounds) -> Self {
+        Self::with_trace(saved_bounds, None)
+    }
+
+    pub fn with_trace(saved_bounds: Bounds, trace: Option<DragTrace>) -> Self {
         let saved_bounds = clamp_bounds(saved_bounds);
         Self {
             layer: None,
@@ -655,9 +743,115 @@ impl LayerController {
             maximized: false,
             pane_cells: None,
             drag: None,
+            trace,
             pending_view: None,
             pending_save: None,
         }
+    }
+
+    pub fn is_dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
+    pub fn trace_mouse_event(&mut self, kind: &str, pos: Option<(usize, usize)>) {
+        let Some(trace) = self.trace.as_mut() else {
+            return;
+        };
+        match pos {
+            Some((col, row)) => trace.record(format_args!("ev\t{kind}\t{col}\t{row}")),
+            None => trace.record(format_args!("ev\t{kind}\t-\t-")),
+        }
+    }
+
+    fn trace_start(
+        &mut self,
+        grab: (usize, usize),
+        window: (f64, f64),
+        source: &str,
+        origin: (i64, i64),
+        bounds: Bounds,
+    ) {
+        let Some(trace) = self.trace.as_mut() else {
+            return;
+        };
+        let bounds = fmt_bounds(bounds);
+        trace.record(format_args!(
+            "start\tgrab={},{}\twindow={:.4},{:.4}\tsource={}\torigin={},{}\tbounds={}",
+            grab.0, grab.1, window.0, window.1, source, origin.0, origin.1, bounds
+        ));
+    }
+
+    fn trace_decide(&mut self, decision: TraceDecision) {
+        let Some(trace) = self.trace.as_mut() else {
+            return;
+        };
+        let in_flight = if decision.in_flight { "yes" } else { "no" };
+        let applied = decision
+            .applied
+            .map_or_else(|| "-".to_string(), |(col, row)| format!("{col},{row}"));
+        let suppressed = decision
+            .suppressed
+            .map_or("deferred", |value| if value { "yes" } else { "no" });
+        let edge_push = if decision.edge_push { "yes" } else { "no" };
+        trace.record(format_args!(
+            "decide\tin_flight={in_flight}\tcandidates=landed:{},{};previous:{},{}\tchosen={}:{},{}\ttarget={},{}\tapplied={applied}\tsuppressed={suppressed}\tedge_push={edge_push}",
+            decision.landed.0,
+            decision.landed.1,
+            decision.previous.0,
+            decision.previous.1,
+            decision.chosen,
+            decision.base.0,
+            decision.base.1,
+            decision.target.0,
+            decision.target.1
+        ));
+    }
+
+    fn trace_pending(&mut self, kind: &str, x: f64, y: f64) {
+        let Some(trace) = self.trace.as_mut() else {
+            return;
+        };
+        trace.record(format_args!("pending\tkind={kind}\tcol={x}\trow={y}"));
+    }
+
+    fn trace_req(&mut self, origin: (i64, i64), bounds: Bounds) {
+        let Some(trace) = self.trace.as_mut() else {
+            return;
+        };
+        let bounds = fmt_bounds(bounds);
+        trace.record(format_args!(
+            "req\torigin={},{}\tbounds={bounds}",
+            origin.0, origin.1
+        ));
+    }
+
+    fn trace_land(&mut self, elapsed_ms: u128, origin: (i64, i64), read_back: Option<Bounds>) {
+        let Some(trace) = self.trace.as_mut() else {
+            return;
+        };
+        match read_back {
+            Some(bounds) => {
+                let bounds = fmt_bounds(bounds);
+                trace.record(format_args!(
+                    "land\telapsed_ms={elapsed_ms}\torigin={},{}\tread_back={bounds}",
+                    origin.0, origin.1
+                ));
+            }
+            None => trace.record(format_args!(
+                "land\telapsed_ms={elapsed_ms}\torigin={},{}\tread_back=-",
+                origin.0, origin.1
+            )),
+        }
+    }
+
+    fn trace_end(&mut self, reason: &str) {
+        if self.drag.is_none() {
+            return;
+        }
+        let Some(trace) = self.trace.as_mut() else {
+            return;
+        };
+        trace.record(format_args!("end\t{reason}"));
     }
 
     /// Adopt the pane's rendered size in cells from Rex (`block.method size`).
@@ -679,6 +873,9 @@ impl LayerController {
         self.current_bounds = clamp_bounds(layer.bounds);
         self.maximized = maximized;
         self.layer = Some(layer);
+        if self.drag.is_some() {
+            self.trace_end("cancel");
+        }
         self.drag = None;
         self.pending_view = None;
         self.pending_save = None;
@@ -715,6 +912,9 @@ impl LayerController {
 
     fn apply_view(&mut self, own: Option<OwnLayer>, now: Instant) {
         let Some(new) = own else {
+            if self.drag.is_some() {
+                self.trace_end("cancel");
+            }
             self.layer = None;
             self.drag = None;
             self.pending_view = None;
@@ -759,7 +959,10 @@ impl LayerController {
         if self.maximized {
             self.maximized = false;
         }
-        let (layer_cols, layer_rows) = self.pane_cells.unwrap_or((pane_cols, pane_rows));
+        let (layer_cols, layer_rows, source) = match self.pane_cells {
+            Some((cols, rows)) => (cols, rows, "rex"),
+            None => (pane_cols, pane_rows, "fallback"),
+        };
         let layer_cols = layer_cols.max(1) as f64;
         let layer_rows = layer_rows.max(1) as f64;
         let bounds = self.current_bounds;
@@ -780,6 +983,7 @@ impl LayerController {
             previous_row: 0,
             requested_col: 0,
             requested_row: 0,
+            request_started: None,
             in_flight: false,
             pending_p: None,
             last_col_dir: 0,
@@ -799,10 +1003,25 @@ impl LayerController {
         drag.requested_row = origin_row;
         self.drag = Some(drag);
         self.pending_view = None;
+        self.trace_mouse_event("press", Some((x, y)));
+        self.trace_start(
+            (x, y),
+            (window_cols, window_rows),
+            source,
+            (origin_col, origin_row),
+            bounds,
+        );
         true
     }
 
     pub fn drag_cancel(&mut self) {
+        self.drag_end("cancel");
+    }
+
+    pub fn drag_end(&mut self, reason: &str) {
+        if self.drag.is_some() {
+            self.trace_end(reason);
+        }
         let was_dragging = self.drag.take().is_some();
         if was_dragging && let Some((own, now)) = self.pending_view.take() {
             self.apply_view(own, now);
@@ -814,55 +1033,119 @@ impl LayerController {
     /// While a previous `resize_layer` is in flight the latest raw pane
     /// position is coalesced and replayed on `finish_resize`.
     pub fn drag_move(&mut self, x: usize, y: usize, now: Instant) -> Option<Bounds> {
-        let (col, row) = {
-            let drag = self.drag.as_mut()?;
-            if drag.in_flight {
+        let in_flight = self.drag.as_ref()?.in_flight;
+        if in_flight {
+            let (decision, had_pending) = {
+                let drag = self.drag.as_mut()?;
+                let landed = (drag.origin_col, drag.origin_row);
+                let previous = (drag.previous_col, drag.previous_row);
+                let mut preview = *drag;
+                let motion = preview.replay_target(x as f64, y as f64);
+                let had_pending = drag.pending_p.is_some();
                 drag.pending_p = Some((x as f64, y as f64, now));
-                return None;
+                (
+                    TraceDecision {
+                        in_flight: true,
+                        landed,
+                        previous,
+                        chosen: "previous",
+                        base: previous,
+                        target: (motion.col, motion.row),
+                        applied: None,
+                        suppressed: None,
+                        edge_push: motion.edge_push,
+                    },
+                    had_pending,
+                )
+            };
+            if self.trace.is_some() {
+                self.trace_decide(decision);
+                self.trace_pending(
+                    if had_pending { "replaced" } else { "stored" },
+                    x as f64,
+                    y as f64,
+                );
             }
-            drag.live_target(x as f64, y as f64)
+            return None;
+        }
+        let (landed, previous, motion) = {
+            let drag = self.drag.as_mut()?;
+            let landed = (drag.origin_col, drag.origin_row);
+            let previous = (drag.previous_col, drag.previous_row);
+            let motion = drag.live_target(x as f64, y as f64);
+            (landed, previous, motion)
         };
-        self.issue_move(col, row, now)
+        self.issue_move(motion, "landed", landed, previous, now)
     }
 
-    fn issue_move(&mut self, col: i64, row: i64, now: Instant) -> Option<Bounds> {
-        let drag = self.drag.as_mut()?;
-        if drag.in_flight {
-            return None;
+    fn issue_move(
+        &mut self,
+        motion: MotionResult,
+        chosen: &'static str,
+        landed: (i64, i64),
+        previous: (i64, i64),
+        now: Instant,
+    ) -> Option<Bounds> {
+        let (col, row, suppressed, bounds) = {
+            let drag = self.drag.as_mut()?;
+            if drag.in_flight {
+                return None;
+            }
+            let col = DragState::accept_axis(
+                &mut drag.pending_col_flip,
+                drag.last_col_dir,
+                drag.origin_col,
+                motion.col,
+                now,
+            );
+            let row = DragState::accept_axis(
+                &mut drag.pending_row_flip,
+                drag.last_row_dir,
+                drag.origin_row,
+                motion.row,
+                now,
+            );
+            if col == drag.origin_col && row == drag.origin_row {
+                (col, row, true, None)
+            } else {
+                let delta_col = col - drag.origin_col;
+                let delta_row = row - drag.origin_row;
+                if delta_col != 0 {
+                    drag.last_col_dir = delta_col.signum();
+                }
+                if delta_row != 0 {
+                    drag.last_row_dir = delta_row.signum();
+                }
+                drag.in_flight = true;
+                drag.requested_col = col;
+                drag.requested_row = row;
+                drag.request_started = Some(Instant::now());
+                let bounds = drag.bounds_for(col, row);
+                (col, row, false, Some(bounds))
+            }
+        };
+        if self.trace.is_some() {
+            let base = if chosen == "landed" { landed } else { previous };
+            self.trace_decide(TraceDecision {
+                in_flight: false,
+                landed,
+                previous,
+                chosen,
+                base,
+                target: (motion.col, motion.row),
+                applied: Some((col, row)),
+                suppressed: Some(suppressed),
+                edge_push: motion.edge_push,
+            });
         }
-        let col = DragState::accept_axis(
-            &mut drag.pending_col_flip,
-            drag.last_col_dir,
-            drag.origin_col,
-            col,
-            now,
-        );
-        let row = DragState::accept_axis(
-            &mut drag.pending_row_flip,
-            drag.last_row_dir,
-            drag.origin_row,
-            row,
-            now,
-        );
-        if col == drag.origin_col && row == drag.origin_row {
-            return None;
-        }
-        let delta_col = col - drag.origin_col;
-        let delta_row = row - drag.origin_row;
-        if delta_col != 0 {
-            drag.last_col_dir = delta_col.signum();
-        }
-        if delta_row != 0 {
-            drag.last_row_dir = delta_row.signum();
-        }
-        drag.in_flight = true;
-        drag.requested_col = col;
-        drag.requested_row = row;
-        let bounds = drag.bounds_for(col, row);
+        let bounds = bounds?;
         self.current_bounds = bounds;
         self.maximized = false;
         self.saved_bounds = bounds;
         self.pending_save = Some((bounds, now));
+        if self.trace.is_some() {
+            self.trace_req((col, row), bounds);
+        }
         Some(bounds)
     }
 
@@ -874,7 +1157,7 @@ impl LayerController {
 
     /// Like `finish_resize`, but prefers Rex's read-back bounds when given.
     pub fn finish_resize_with(&mut self, read_back: Option<Bounds>) -> Option<Bounds> {
-        let (pending, landed_bounds) = {
+        let (pending, landed_bounds, land) = {
             let drag = self.drag.as_mut()?;
             if !drag.in_flight {
                 return None;
@@ -894,22 +1177,40 @@ impl LayerController {
             drag.previous_col = old.0;
             drag.previous_row = old.1;
             drag.in_flight = false;
+            let elapsed_ms = drag
+                .request_started
+                .take()
+                .map(|started| {
+                    Instant::now()
+                        .saturating_duration_since(started)
+                        .as_millis()
+                })
+                .unwrap_or(0);
+            let land = (elapsed_ms, (col, row), read_back);
             let landed_bounds = read_back.map(|_| drag.bounds_for(col, row));
             let pending = if let Some((x, y, now)) = drag.pending_p.take() {
-                let (target_col, target_row) = drag.replay_target(x, y);
-                Some((target_col, target_row, now))
+                let landed = (drag.origin_col, drag.origin_row);
+                let previous = (drag.previous_col, drag.previous_row);
+                let motion = drag.replay_target(x, y);
+                Some((motion, landed, previous, x, y, now))
             } else {
                 None
             };
-            (pending, landed_bounds)
+            (pending, landed_bounds, land)
         };
+        if self.trace.is_some() {
+            self.trace_land(land.0, land.1, land.2);
+        }
         if let Some(bounds) = landed_bounds {
             self.current_bounds = bounds;
             self.saved_bounds = bounds;
             self.pending_save = Some((bounds, Instant::now()));
         }
-        let (col, row, now) = pending?;
-        self.issue_move(col, row, now)
+        let (motion, landed, previous, x, y, now) = pending?;
+        if self.trace.is_some() {
+            self.trace_pending("replayed", x, y);
+        }
+        self.issue_move(motion, "previous", landed, previous, now)
     }
 
     pub fn resize_in_flight(&self) -> bool {
@@ -935,6 +1236,9 @@ impl LayerController {
     pub fn note_minimized(&mut self) {
         if let Some(layer) = self.layer.as_mut() {
             layer.state = LayerState::Minimized;
+        }
+        if self.drag.is_some() {
+            self.trace_end("cancel");
         }
         self.drag = None;
         self.pending_view = None;
@@ -1014,7 +1318,21 @@ pub fn save_bounds(path: &Path, bounds: Bounds) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
     use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct RestoreEnv(Option<std::ffi::OsString>);
+
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(value) => unsafe { std::env::set_var(DRAG_TRACE_ENV, value) },
+                None => unsafe { std::env::remove_var(DRAG_TRACE_ENV) },
+            }
+        }
+    }
 
     #[derive(Debug, Clone, PartialEq)]
     enum Call {
@@ -1164,6 +1482,58 @@ mod tests {
             find_own_layer(&minimized, "block:git").unwrap().state,
             LayerState::Minimized
         );
+    }
+
+    #[test]
+    fn drag_trace_is_off_when_unset_and_records_a_simulated_drag_when_set() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("drag-trace.log");
+        let _restore = RestoreEnv(std::env::var_os(DRAG_TRACE_ENV));
+        unsafe { std::env::remove_var(DRAG_TRACE_ENV) };
+
+        let mut off = LayerController::with_trace(DEFAULT_BOUNDS, DragTrace::from_env());
+        off.set_pane_cells(50, 20);
+        off.set_initial_layer(own_layer());
+        let t0 = Instant::now();
+        assert!(off.drag_start(10, 1, 50, 20));
+        assert!(off.drag_move(20, 1, t0).is_some());
+        off.finish_resize();
+        off.drag_end("release");
+        assert!(!path.exists(), "trace unset must not create a file");
+
+        unsafe { std::env::set_var(DRAG_TRACE_ENV, &path) };
+        let mut ctl = LayerController::with_trace(DEFAULT_BOUNDS, DragTrace::from_env());
+        ctl.set_pane_cells(50, 20);
+        ctl.set_initial_layer(own_layer());
+        let t0 = Instant::now();
+        assert!(ctl.drag_start(10, 1, 50, 20));
+        assert!(ctl.drag_move(20, 1, t0).is_some());
+        assert!(ctl.drag_move(25, 1, t0).is_none());
+        assert!(ctl.drag_move(30, 1, t0).is_none());
+        assert!(ctl.finish_resize().is_some());
+        ctl.trace_mouse_event("hover", Some((12, 1)));
+        ctl.drag_end("release");
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let records: Vec<&str> = text
+            .lines()
+            .map(|line| line.split('\t').nth(1).unwrap())
+            .collect();
+        for expected in ["ev", "start", "decide", "req", "pending", "land", "end"] {
+            assert!(records.contains(&expected), "missing {expected}: {text}");
+        }
+        assert!(text.contains("\tev\tpress\t10\t1"), "{text}");
+        assert!(text.contains("\tstart\tgrab=10,1"), "{text}");
+        assert!(text.contains("\tsource=rex"), "{text}");
+        assert!(text.contains("\tdecide\tin_flight=yes"), "{text}");
+        assert!(text.contains("\treq\torigin="), "{text}");
+        assert!(text.contains("\tland\telapsed_ms="), "{text}");
+        assert!(text.contains("\tpending\tkind=replaced"), "{text}");
+        assert!(text.contains("\tpending\tkind=replayed"), "{text}");
+        assert!(text.contains("\tend\trelease"), "{text}");
     }
 
     #[test]

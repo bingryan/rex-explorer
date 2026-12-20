@@ -241,6 +241,32 @@ landed origin (choosing the candidate closest to the last accepted absolute
 cursor position); `session_view_changed` bounds read during a drag are
 deferred until release.
 
+**Drag trace (debug only).** Set `REX_EXPLORER_DRAG_TRACE=<path>` in the
+environment of the sidebar or `git-workspace-open`; the open path forwards it
+in `session.new_layer` `options.env` so the pane inherits it (a pane started
+by Rex does not inherit the caller's environment otherwise). When set, the
+pane appends one tab-separated line per record to `<path>` (created mode
+`0600`, flushed per line), each starting with monotonic milliseconds since
+pane start and the record type:
+
+- `ev` — every parsed mouse event during a drag: kind
+  (`press`/`drag`/`release`/`hover`), pane col, pane row (`-` when the event
+  has no coordinates, as for release).
+- `start` — drag start: `grab` col/row, `window` cells (cols, rows) and
+  `source` (`rex`/`fallback`), current `origin` cells, `bounds`.
+- `decide` — per motion: `in_flight` yes/no, `candidates` (`landed` and
+  `previous` origins), `chosen` origin, `target` origin, `applied` origin,
+  whether the deadband `suppressed` it, whether `edge_push` fired.
+- `req` — each drag `resize_layer` request: target `origin` cells and
+  `bounds`.
+- `land` — each `ResizeFinished`: `elapsed_ms` since its request, landed
+  `origin` cells, read-back `bounds` (or `-`).
+- `pending` — coalesced motion stored, replaced, or replayed with pane col/row.
+- `end` — drag end reason: `release`, `cancel`, or `focus-out`.
+
+Unset, the pane opens no file and formats no records. The trace changes no
+drag behaviour.
+
 ### 5.4 Bounds persistence
 
 - Default: `[0.14, 0.08, 0.58, 0.80]` (centered, palette-like).

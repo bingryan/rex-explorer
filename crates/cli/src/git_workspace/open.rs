@@ -288,6 +288,19 @@ pub fn open(
         command.push("--file".to_string());
         command.push(file.display_lossy());
     }
+    let mut options = json!({
+        "shell": "none",
+        "command": command,
+        "cwd": root,
+    });
+    if let Some(trace) = std::env::var_os(layer::DRAG_TRACE_ENV).filter(|value| !value.is_empty()) {
+        let mut env = serde_json::Map::new();
+        env.insert(
+            layer::DRAG_TRACE_ENV.to_string(),
+            json!(trace.to_string_lossy()),
+        );
+        options["env"] = Value::Object(env);
+    }
     let reply = rex.call(
         session,
         "session.new_layer",
@@ -300,11 +313,7 @@ pub fn open(
                 "block": {
                     "flavor": "com.superlogical.terminal.shell",
                     "label": WORKSPACE_LABEL,
-                    "options": {
-                        "shell": "none",
-                        "command": command,
-                        "cwd": root,
-                    }
+                    "options": options,
                 }
             }
         }),
