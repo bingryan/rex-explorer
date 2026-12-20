@@ -13,6 +13,7 @@ pub enum Intent {
     Stage,
     Unstage,
     Commit,
+    Discard,
     CopySha,
     ScrollUp,
     ScrollDown,
@@ -48,6 +49,7 @@ pub fn map_input(input: PanelInput) -> Intent {
             Key::Char('s') => Intent::Stage,
             Key::Char('u') => Intent::Unstage,
             Key::Char('c') => Intent::Commit,
+            Key::Char('d') => Intent::Discard,
             Key::Char('y') => Intent::CopySha,
             Key::Char(_) => Intent::None,
         },
@@ -78,6 +80,7 @@ mod tests {
         assert_eq!(key('s'), Intent::Stage);
         assert_eq!(key('u'), Intent::Unstage);
         assert_eq!(key('c'), Intent::Commit);
+        assert_eq!(key('d'), Intent::Discard);
         assert_eq!(key('y'), Intent::CopySha);
         assert_eq!(key('x'), Intent::None);
     }

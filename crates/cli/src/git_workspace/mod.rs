@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
-use rex_explorer_core::git::repo::{Oid, RepoPath, discover};
+use rex_explorer_core::git::diff::DiffPair;
+use rex_explorer_core::git::repo::{Oid, RepoPath, RepoStamp, discover};
 
 pub mod input;
 pub mod layer;
@@ -147,6 +148,261 @@ fn submit_resize(
     });
 }
 
+fn apply_changes_result(
+    state: &mut GitWorkspaceState,
+    generation: u64,
+    repo_root: &Path,
+    result: Result<(rex_explorer_core::git::status::GitStatus, Option<Oid>), String>,
+) -> bool {
+    if generation != state.generation || repo_root != state.repo.root {
+        return false;
+    }
+    state.changes.loading = false;
+    match result {
+        Ok((status, head_oid)) => {
+            state.changes.status = Some(status);
+            state.changes.head_oid = head_oid;
+            state.changes.error = None;
+        }
+        Err(error) => state.changes.error = Some(error),
+    }
+    let selected_gone = matches!(
+        &state.view,
+        ViewState::Changes {
+            selected: Some(_),
+            ..
+        }
+    ) && state.selected_change().is_none();
+    if selected_gone && let ViewState::Changes { selected, .. } = &mut state.view {
+        *selected = None;
+    }
+    true
+}
+
+fn apply_diff_result(
+    state: &mut GitWorkspaceState,
+    generation: u64,
+    repo_root: &Path,
+    pair: &DiffPair,
+    path: &RepoPath,
+    file_diff: bool,
+    result: Result<Option<crate::diff::FileDiff>, String>,
+) -> bool {
+    if generation != state.generation || repo_root != state.repo.root {
+        return false;
+    }
+    if file_diff {
+        let matches_view = matches!(
+            &state.view,
+            ViewState::FileDiff { pair: view_pair, path: view_path, .. }
+                if view_pair == pair && view_path == path
+        );
+        if !matches_view {
+            return false;
+        }
+        state.file_diff.loading = false;
+        state.file_diff.pair = Some(pair.clone());
+        state.file_diff.path = Some(path.clone());
+        match result {
+            Ok(file) => {
+                state.file_diff.file = file;
+                state.file_diff.error = None;
+            }
+            Err(error) => state.file_diff.error = Some(error),
+        }
+    } else {
+        let matches_selection = state
+            .selected_change()
+            .is_some_and(|row| row.path == *path && state.pair_for(row.side) == *pair);
+        if !matches_selection {
+            return false;
+        }
+        state.changes.preview.loading = false;
+        state.changes.preview.side = GitWorkspaceState::side_for_pair(pair);
+        state.changes.preview.path = Some(path.clone());
+        match result {
+            Ok(file) => {
+                state.changes.preview.file = file;
+                state.changes.preview.error = None;
+            }
+            Err(error) => state.changes.preview.error = Some(error),
+        }
+    }
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DiffKey {
+    generation: u64,
+    pair: DiffPair,
+    path: RepoPath,
+    old_path: Option<RepoPath>,
+    context: Option<usize>,
+    file_diff: bool,
+}
+
+fn changes_view_needs_query(state: &GitWorkspaceState) -> bool {
+    matches!(
+        state.view,
+        ViewState::Changes { .. } | ViewState::FileDiff { .. }
+    )
+}
+
+/// The diff the current view needs, if any: the Changes preview or the
+/// File Diff view.
+fn current_diff_target(state: &GitWorkspaceState) -> Option<(DiffKey, ops::ReadJob)> {
+    match &state.view {
+        ViewState::Changes { .. } => {
+            let row = state.selected_change()?;
+            let pair = state.pair_for(row.side);
+            let key = DiffKey {
+                generation: state.generation,
+                pair: pair.clone(),
+                path: row.path.clone(),
+                old_path: row.old_path.clone(),
+                context: Some(3),
+                file_diff: false,
+            };
+            let job = ops::ReadJob::Diff {
+                generation: state.generation,
+                repo: state.repo.clone(),
+                pair,
+                path: row.path,
+                old_path: row.old_path,
+                context: Some(3),
+            };
+            Some((key, job))
+        }
+        ViewState::FileDiff { pair, path, .. } => {
+            let old_path = state.changes.status.as_ref().and_then(|status| {
+                status
+                    .staged
+                    .iter()
+                    .chain(status.unstaged.iter())
+                    .find(|change| change.path == *path)
+                    .and_then(|change| change.old_path.clone())
+            });
+            let key = DiffKey {
+                generation: state.generation,
+                pair: pair.clone(),
+                path: path.clone(),
+                old_path: old_path.clone(),
+                context: Some(3),
+                file_diff: true,
+            };
+            let job = ops::ReadJob::Diff {
+                generation: state.generation,
+                repo: state.repo.clone(),
+                pair: pair.clone(),
+                path: path.clone(),
+                old_path,
+                context: Some(3),
+            };
+            Some((key, job))
+        }
+        _ => None,
+    }
+}
+
+/// Current write target in the Changes or File Diff view.
+fn current_action_target(state: &GitWorkspaceState) -> Option<(state::ChangesSide, RepoPath)> {
+    match &state.view {
+        ViewState::Changes { .. } => state.selected_change().map(|row| (row.side, row.path)),
+        ViewState::FileDiff { .. } => state.file_diff_target(),
+        _ => None,
+    }
+}
+
+/// Perform a Changes/File Diff action. Returns whether the pane should redraw.
+fn perform_action(
+    state: &mut GitWorkspaceState,
+    writer: &ops::GitWriter,
+    dialog_tx: &std::sync::mpsc::Sender<ops::DialogOutcome>,
+    session: &str,
+    action: render::ChangesAction,
+    now: Instant,
+) -> bool {
+    let in_changes = matches!(state.view, ViewState::Changes { .. });
+    let target = current_action_target(state);
+    match action {
+        render::ChangesAction::OpenDiff => {
+            let Some((side, path)) = target else {
+                return false;
+            };
+            if !in_changes {
+                return false;
+            }
+            let pair = state.pair_for(side);
+            state.push_view(ViewState::FileDiff {
+                pair,
+                path,
+                scroll: 0,
+            });
+            true
+        }
+        render::ChangesAction::Stage => {
+            let Some((side, path)) = target else {
+                return false;
+            };
+            if side == state::ChangesSide::Staged {
+                return false;
+            }
+            let job = ops::WriteJob::Stage {
+                repo: state.repo.clone(),
+                paths: vec![path],
+            };
+            let _ = ops::submit_write(state, writer, job, now);
+            true
+        }
+        render::ChangesAction::Unstage => {
+            let Some((side, path)) = target else {
+                return false;
+            };
+            if side != state::ChangesSide::Staged {
+                return false;
+            }
+            let job = ops::WriteJob::Unstage {
+                repo: state.repo.clone(),
+                paths: vec![path],
+            };
+            let _ = ops::submit_write(state, writer, job, now);
+            true
+        }
+        render::ChangesAction::Discard => {
+            let Some((side, path)) = target else {
+                return false;
+            };
+            if side == state::ChangesSide::Untracked {
+                return false;
+            }
+            let job = ops::DialogJob::Discard {
+                repo: state.repo.clone(),
+                paths: vec![path],
+            };
+            let _ = ops::start_dialog(state, dialog_tx, session, job, now);
+            true
+        }
+        render::ChangesAction::Commit => {
+            if !in_changes {
+                return false;
+            }
+            if !state
+                .changes
+                .status
+                .as_ref()
+                .is_some_and(|status| !status.staged.is_empty())
+            {
+                return false;
+            }
+            let job = ops::DialogJob::Commit {
+                repo: state.repo.clone(),
+            };
+            let _ = ops::start_dialog(state, dialog_tx, session, job, now);
+            true
+        }
+    }
+}
+
 /// Entry point for `rex-explorer git-workspace`.
 pub fn run(
     session: String,
@@ -191,7 +447,17 @@ pub fn run(
 
     let worker = layer::LayerWorker::spawn(Arc::clone(&rex), session.clone());
     let writer = ops::GitWriter::spawn();
-    let (_dialog_tx, dialog_rx) = std::sync::mpsc::channel::<ops::DialogOutcome>();
+    let reader = ops::GitReader::spawn();
+    let (dialog_tx, dialog_rx) = std::sync::mpsc::channel::<ops::DialogOutcome>();
+    let mut last_stamp = Some(RepoStamp::compute(&state.repo.root));
+    let mut last_stamp_check = Instant::now();
+    let mut requested_changes_gen: Option<u64> = None;
+    let mut submitted_changes_gen: Option<u64> = None;
+    let mut loaded_changes_gen: Option<u64> = None;
+    let mut requested_diff: Option<DiffKey> = None;
+    let mut submitted_diff: Option<DiffKey> = None;
+    let mut loaded_diff: Option<DiffKey> = None;
+    let mut last_needs_changes = false;
     let mut view_read_in_flight = false;
     let mut view_read_pending = false;
 
@@ -235,6 +501,140 @@ pub fn run(
     'serve: loop {
         if TERMINATE.load(Ordering::Relaxed) {
             break 'serve;
+        }
+        // Process-free repository stamp tick: external changes bump the
+        // generation; an unchanged repository costs no git process.
+        if last_stamp_check.elapsed() >= Duration::from_secs(1) {
+            last_stamp_check = Instant::now();
+            let stamp = RepoStamp::compute(&state.repo.root);
+            if Some(&stamp) != last_stamp.as_ref() {
+                last_stamp = Some(stamp);
+                state.bump_generation();
+            }
+        }
+        let mut query_redraw = false;
+        let needs_changes = changes_view_needs_query(&state);
+        if needs_changes && !last_needs_changes {
+            requested_changes_gen = None;
+            loaded_changes_gen = None;
+        }
+        last_needs_changes = needs_changes;
+        // Desired changes query for the current generation/view.
+        if needs_changes && requested_changes_gen != Some(state.generation) {
+            requested_changes_gen = Some(state.generation);
+            state.changes.loading = true;
+            state.changes.error = None;
+            query_redraw = true;
+        }
+        // Desired diff target (preview or File Diff).
+        let desired_diff = current_diff_target(&state);
+        let desired_key = desired_diff.as_ref().map(|(key, _)| key.clone());
+        if desired_key != requested_diff {
+            requested_diff = desired_key;
+            match &requested_diff {
+                Some(key) if key.file_diff => {
+                    state.file_diff.loading = true;
+                    state.file_diff.error = None;
+                    query_redraw = true;
+                }
+                Some(_) => {
+                    state.changes.preview.loading = true;
+                    state.changes.preview.error = None;
+                    state.changes.preview.file = None;
+                    query_redraw = true;
+                }
+                None => {
+                    if state.changes.preview.loading
+                        || state.changes.preview.file.is_some()
+                        || state.changes.preview.error.is_some()
+                    {
+                        state.changes.preview = state::DiffPreview::default();
+                        query_redraw = true;
+                    }
+                }
+            }
+        }
+        // Submit the changes query (at most one in flight).
+        if needs_changes
+            && requested_changes_gen.is_some()
+            && submitted_changes_gen.is_none()
+            && loaded_changes_gen != requested_changes_gen
+        {
+            let generation = state.generation;
+            if reader.submit(ops::ReadJob::Changes {
+                generation,
+                repo: state.repo.clone(),
+            }) {
+                submitted_changes_gen = Some(generation);
+            }
+        }
+        // Submit the diff query (at most one in flight).
+        if let Some((key, job)) = desired_diff
+            && submitted_diff.is_none()
+            && loaded_diff.as_ref() != Some(&key)
+            && reader.submit(job)
+        {
+            submitted_diff = Some(key);
+        }
+        while let Some(result) = reader.try_recv() {
+            match result {
+                ops::ReadResult::Changes {
+                    generation,
+                    repo_root,
+                    result,
+                } => {
+                    if submitted_changes_gen == Some(generation) {
+                        submitted_changes_gen = None;
+                    }
+                    if apply_changes_result(&mut state, generation, &repo_root, result) {
+                        loaded_changes_gen = Some(generation);
+                        query_redraw = true;
+                    }
+                }
+                ops::ReadResult::Diff {
+                    generation,
+                    repo_root,
+                    pair,
+                    path,
+                    old_path,
+                    result,
+                } => {
+                    if submitted_diff.as_ref().is_some_and(|key| {
+                        key.generation == generation
+                            && key.pair == pair
+                            && key.path == path
+                            && key.old_path == old_path
+                    }) {
+                        submitted_diff = None;
+                    }
+                    let Some(key) = requested_diff.clone() else {
+                        continue;
+                    };
+                    if key.generation != generation
+                        || key.pair != pair
+                        || key.path != path
+                        || key.old_path != old_path
+                    {
+                        continue; // stale result dropped
+                    }
+                    if apply_diff_result(
+                        &mut state,
+                        generation,
+                        &repo_root,
+                        &pair,
+                        &path,
+                        key.file_diff,
+                        result,
+                    ) {
+                        loaded_diff = Some(key);
+                        query_redraw = true;
+                    }
+                }
+            }
+        }
+        if query_redraw {
+            sync_state(own_block.as_deref(), &state);
+            paint(&mut out, &state, sync)?;
         }
         loop {
             match layer_rx.try_recv() {
@@ -340,6 +740,7 @@ pub fn run(
                     } else {
                         state.switch_repo(nav.repo);
                         state.view = target_view;
+                        last_stamp = Some(RepoStamp::compute(&state.repo.root));
                     }
                     sync_state(own_block.as_deref(), &state);
                     paint(&mut out, &state, sync).map_err(|error| error.to_string())
@@ -378,6 +779,7 @@ pub fn run(
                     }
                     input::Intent::Click(click) => {
                         let (rows, cols) = crate::viewer::terminal_size().unwrap_or((24, 80));
+                        let mut redraw = false;
                         if click.row == 1 {
                             match render::title_control_at(cols, click.col) {
                                 Some(render::TitleControl::Minimize) => {
@@ -423,8 +825,28 @@ pub fn run(
                             }
                         } else if click.row == 0 {
                             layers.drag_start(click.col, click.row, cols, rows);
+                        } else if matches!(state.view, ViewState::Changes { .. }) {
+                            if let Some(action) =
+                                render::changes_action_at(&state, cols, click.row, click.col)
+                            {
+                                redraw = perform_action(
+                                    &mut state,
+                                    &writer,
+                                    &dialog_tx,
+                                    &session,
+                                    action,
+                                    Instant::now(),
+                                );
+                            } else if let Some(selection) =
+                                render::changes_row_at(&state, rows, click.row)
+                            {
+                                if let ViewState::Changes { selected, .. } = &mut state.view {
+                                    *selected = Some(selection);
+                                }
+                                redraw = true;
+                            }
                         }
-                        false
+                        redraw
                     }
                     input::Intent::Drag(click) => {
                         if let Some(bounds) = layers.drag_move(click.col, click.row, Instant::now())
@@ -446,6 +868,58 @@ pub fn run(
                     }
                     input::Intent::Focus(true) => false,
                     input::Intent::Back => state.back(),
+                    input::Intent::SelectUp => {
+                        let (rows, _) = crate::viewer::terminal_size().unwrap_or((24, 80));
+                        let changed = state.move_selection(-1);
+                        state.reveal_selected_change(render::changes_list_height(rows));
+                        changed
+                    }
+                    input::Intent::SelectDown => {
+                        let (rows, _) = crate::viewer::terminal_size().unwrap_or((24, 80));
+                        let changed = state.move_selection(1);
+                        state.reveal_selected_change(render::changes_list_height(rows));
+                        changed
+                    }
+                    input::Intent::Open => perform_action(
+                        &mut state,
+                        &writer,
+                        &dialog_tx,
+                        &session,
+                        render::ChangesAction::OpenDiff,
+                        Instant::now(),
+                    ),
+                    input::Intent::Stage => perform_action(
+                        &mut state,
+                        &writer,
+                        &dialog_tx,
+                        &session,
+                        render::ChangesAction::Stage,
+                        Instant::now(),
+                    ),
+                    input::Intent::Unstage => perform_action(
+                        &mut state,
+                        &writer,
+                        &dialog_tx,
+                        &session,
+                        render::ChangesAction::Unstage,
+                        Instant::now(),
+                    ),
+                    input::Intent::Commit => perform_action(
+                        &mut state,
+                        &writer,
+                        &dialog_tx,
+                        &session,
+                        render::ChangesAction::Commit,
+                        Instant::now(),
+                    ),
+                    input::Intent::Discard => perform_action(
+                        &mut state,
+                        &writer,
+                        &dialog_tx,
+                        &session,
+                        render::ChangesAction::Discard,
+                        Instant::now(),
+                    ),
                     input::Intent::Refresh | input::Intent::Wake => {
                         state.bump_generation();
                         true
@@ -458,8 +932,6 @@ pub fn run(
                         state.scroll_by(3);
                         true
                     }
-                    // Selection, open, and write actions arrive with the
-                    // Changes/Graph phases.
                     _ => false,
                 };
                 if redraw {
@@ -476,4 +948,145 @@ pub fn run(
     }
     stop.store(true, Ordering::Relaxed);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::diff::{DiffKind, DiffLine, FileDiff};
+    use rex_explorer_core::git::diff::{DiffPair, DiffSide};
+    use rex_explorer_core::git::repo::{Head, RepositoryContext};
+    use rex_explorer_core::git::status::{ChangeKind, FileChange, GitStatus};
+    use std::path::PathBuf;
+
+    fn test_state() -> GitWorkspaceState {
+        let repo = RepositoryContext {
+            root: PathBuf::from("/tmp/myrepo"),
+            git_dir: PathBuf::from("/tmp/myrepo/.git"),
+            head: Head::Branch("main".into()),
+            upstream: None,
+        };
+        GitWorkspaceState::with_view(
+            repo,
+            ViewState::Changes {
+                filter: ChangesFilter::All,
+                selected: Some((Side::Unstaged, RepoPath::new("a.rs").unwrap())),
+                scroll: 0,
+            },
+        )
+    }
+
+    fn status_with_unstaged() -> GitStatus {
+        GitStatus {
+            staged: vec![],
+            unstaged: vec![FileChange {
+                path: RepoPath::new("a.rs").unwrap(),
+                old_path: None,
+                kind: ChangeKind::Modified,
+                additions: Some(1),
+                deletions: Some(0),
+                binary: false,
+            }],
+            untracked: vec![],
+            conflicted: vec![],
+        }
+    }
+
+    #[test]
+    fn stale_changes_results_are_dropped() {
+        let mut state = test_state();
+        let root = state.repo.root.clone();
+        let generation = state.generation;
+        let old = apply_changes_result(&mut state, 99, &root, Ok((status_with_unstaged(), None)));
+        assert!(!old, "old generation dropped");
+        assert!(state.changes.status.is_none());
+
+        let wrong_repo = apply_changes_result(
+            &mut state,
+            generation,
+            Path::new("/tmp/other"),
+            Ok((status_with_unstaged(), None)),
+        );
+        assert!(!wrong_repo, "wrong repo dropped");
+
+        let applied = apply_changes_result(
+            &mut state,
+            generation,
+            &root,
+            Ok((status_with_unstaged(), None)),
+        );
+        assert!(applied);
+        assert_eq!(state.changes.status.as_ref().unwrap().unstaged.len(), 1);
+
+        // A failed query keeps the last good data and records the error.
+        let failed = apply_changes_result(
+            &mut state,
+            generation,
+            &root,
+            Err("status timed out".into()),
+        );
+        assert!(failed);
+        assert_eq!(state.changes.error.as_deref(), Some("status timed out"));
+        assert!(state.changes.status.is_some(), "last good data kept");
+    }
+
+    #[test]
+    fn stale_or_mismatched_diff_results_are_dropped() {
+        let mut state = test_state();
+        state.changes.status = Some(status_with_unstaged());
+        let root = state.repo.root.clone();
+        let generation = state.generation;
+        let pair = state.pair_for(state::ChangesSide::Unstaged);
+        let path = RepoPath::new("a.rs").unwrap();
+        let diff = FileDiff {
+            rel: "a.rs".into(),
+            old_rel: None,
+            lines: vec![DiffLine {
+                kind: DiffKind::Added,
+                old_no: None,
+                new_no: Some(1),
+                text: "x".into(),
+            }],
+            additions: 1,
+            deletions: 0,
+        };
+        assert!(
+            !apply_diff_result(
+                &mut state,
+                42,
+                &root,
+                &pair,
+                &path,
+                false,
+                Ok(Some(diff.clone()))
+            ),
+            "stale generation dropped"
+        );
+        let wrong_pair = DiffPair {
+            old: DiffSide::Empty,
+            new: DiffSide::WorkTree,
+        };
+        assert!(
+            !apply_diff_result(
+                &mut state,
+                generation,
+                &root,
+                &wrong_pair,
+                &path,
+                false,
+                Ok(Some(diff.clone()))
+            ),
+            "pair that does not match the selection is dropped"
+        );
+        assert!(apply_diff_result(
+            &mut state,
+            generation,
+            &root,
+            &pair,
+            &path,
+            false,
+            Ok(Some(diff))
+        ));
+        assert!(state.changes.preview.file.is_some());
+    }
 }

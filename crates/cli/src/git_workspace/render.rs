@@ -5,15 +5,33 @@
 //! between regions, every row ends with `ESC[K`. Dynamic text passes through
 //! [`sanitize_terminal_line`] before any styling is added.
 
+use rex_explorer_core::git::repo::RepoPath;
+
 use crate::render::sanitize_terminal_line;
 
-use super::state::GitWorkspaceState;
+use super::state::{ChangeRow, ChangesDisplayRow, ChangesSide, GitWorkspaceState, Side, ViewState};
 
 pub const ICON: char = '\u{e702}';
 const LEFT_PAD: &str = "  ";
 const RIGHT_PAD: &str = "  ";
 pub const TITLE_CONTROLS: &str = "—   ⤢   ✕";
 const FOOTER_HINT: &str = "b back · r refresh · q close";
+const CHANGES_FOOTER_HINT: &str =
+    "s stage · u unstage · d discard · c commit · Enter diff · r refresh · q close";
+/// Fixed rows of the Changes view (0-based terminal rows).
+pub const CHANGES_HEADER_ROW: usize = 3;
+pub const CHANGES_ACTIONS_ROW: usize = 4;
+pub const CHANGES_ERROR_ROW: usize = 5;
+pub const CHANGES_LIST_START: usize = 6;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangesAction {
+    Stage,
+    Unstage,
+    Discard,
+    Commit,
+    OpenDiff,
+}
 const CLEAR: &str = "\x1b[2J\x1b[H";
 
 /// Width tiers: below 64 columns the metadata column is hidden; below 40 the
@@ -228,7 +246,354 @@ fn footer_content(state: &GitWorkspaceState, cols: usize, color: bool) -> String
             red(color, &text)
         };
     }
-    dim(color, &truncate_plain(FOOTER_HINT, width))
+    let hint = if matches!(state.view, ViewState::Changes { .. }) {
+        CHANGES_FOOTER_HINT
+    } else {
+        FOOTER_HINT
+    };
+    dim(color, &truncate_plain(hint, width))
+}
+
+fn plural_files(count: usize) -> String {
+    if count == 1 {
+        "1 file".to_string()
+    } else {
+        format!("{count} files")
+    }
+}
+
+fn changes_header_content(state: &GitWorkspaceState, cols: usize, color: bool) -> String {
+    let width = content_width(cols);
+    let branch = sanitize_terminal_line(&state.branch_label());
+    let (count, additions, deletions) = state.changes_summary();
+    let plain = format!(
+        "{branch}  {} · +{additions} −{deletions}",
+        plural_files(count)
+    );
+    bold(color, &truncate_plain(&plain, width))
+}
+
+/// Whether a Changes action is enabled for the current selection/state.
+pub fn changes_action_enabled(state: &GitWorkspaceState, action: ChangesAction) -> bool {
+    let selected = state.selected_change();
+    match action {
+        ChangesAction::Stage => selected
+            .as_ref()
+            .is_some_and(|row| row.side != ChangesSide::Staged),
+        ChangesAction::Unstage => selected
+            .as_ref()
+            .is_some_and(|row| row.side == ChangesSide::Staged),
+        ChangesAction::Discard => selected
+            .as_ref()
+            .is_some_and(|row| row.side != ChangesSide::Untracked),
+        ChangesAction::Commit => state
+            .changes
+            .status
+            .as_ref()
+            .is_some_and(|status| !status.staged.is_empty()),
+        ChangesAction::OpenDiff => selected.is_some(),
+    }
+}
+
+fn changes_action_list(state: &GitWorkspaceState) -> Vec<(ChangesAction, &'static str, bool)> {
+    let selected = state.selected_change();
+    let mut list = vec![
+        (
+            ChangesAction::Stage,
+            "Stage",
+            changes_action_enabled(state, ChangesAction::Stage),
+        ),
+        (
+            ChangesAction::Unstage,
+            "Unstage",
+            changes_action_enabled(state, ChangesAction::Unstage),
+        ),
+    ];
+    // Discard is hidden entirely for untracked selections.
+    if !selected
+        .as_ref()
+        .is_some_and(|row| row.side == ChangesSide::Untracked)
+    {
+        list.push((
+            ChangesAction::Discard,
+            "Discard…",
+            changes_action_enabled(state, ChangesAction::Discard),
+        ));
+    }
+    list.push((
+        ChangesAction::Commit,
+        "Commit…",
+        changes_action_enabled(state, ChangesAction::Commit),
+    ));
+    list.push((
+        ChangesAction::OpenDiff,
+        "Open diff",
+        changes_action_enabled(state, ChangesAction::OpenDiff),
+    ));
+    list
+}
+
+fn changes_actions_layout(
+    state: &GitWorkspaceState,
+    cols: usize,
+    color: bool,
+) -> (String, Vec<(ChangesAction, usize, usize)>) {
+    let width = content_width(cols);
+    let pad = pad_len(cols);
+    let max_col = pad + width;
+    let mut content = String::new();
+    let mut spans = Vec::new();
+    let mut col = pad;
+    let actions = changes_action_list(state);
+    let total = actions.len();
+    for (index, (action, label, enabled)) in actions.iter().enumerate() {
+        let len = chars_len(label);
+        let sep_len = if index + 1 < total { 3 } else { 0 };
+        if col + len + sep_len > max_col {
+            break;
+        }
+        spans.push((*action, col, col + len));
+        if *enabled {
+            if *action == ChangesAction::Stage {
+                content.push_str(&cyan(color, label));
+            } else {
+                content.push_str(label);
+            }
+        } else {
+            content.push_str(&dim(color, label));
+        }
+        col += len;
+        if index + 1 < total {
+            content.push_str(&dim(color, " · "));
+            col += 3;
+        }
+    }
+    (content, spans)
+}
+
+/// Which action link (if any) occupies `col` on `row` in the Changes view.
+pub fn changes_action_at(
+    state: &GitWorkspaceState,
+    cols: usize,
+    row: usize,
+    col: usize,
+) -> Option<ChangesAction> {
+    if row != CHANGES_ACTIONS_ROW {
+        return None;
+    }
+    let (_, spans) = changes_actions_layout(state, cols, false);
+    spans
+        .into_iter()
+        .find(|(action, start, end)| {
+            col >= *start && col < *end && changes_action_enabled(state, *action)
+        })
+        .map(|(action, _, _)| action)
+}
+
+/// Height of the Changes list region for a pane `rows` high.
+pub fn changes_list_height(rows: usize) -> usize {
+    let rows = rows.max(1);
+    let body_rows = if rows >= 2 { rows - 1 } else { rows };
+    let available = body_rows.saturating_sub(CHANGES_LIST_START);
+    if available == 0 {
+        0
+    } else if available >= 6 {
+        (available / 2).max(3)
+    } else {
+        available.saturating_sub(1).max(1).min(available)
+    }
+}
+
+fn changes_scroll(state: &GitWorkspaceState) -> usize {
+    match &state.view {
+        ViewState::Changes { scroll, .. } => *scroll,
+        _ => 0,
+    }
+}
+
+/// Which file row (if any) occupies `row` in the Changes list.
+pub fn changes_row_at(
+    state: &GitWorkspaceState,
+    rows: usize,
+    row: usize,
+) -> Option<(Side, RepoPath)> {
+    if row < CHANGES_LIST_START {
+        return None;
+    }
+    let height = changes_list_height(rows);
+    let offset = row - CHANGES_LIST_START;
+    if offset >= height {
+        return None;
+    }
+    let index = changes_scroll(state) + offset;
+    let display = state.changes_display_rows();
+    match display.get(index) {
+        Some(ChangesDisplayRow::File(file)) => Some(file.selection()),
+        _ => None,
+    }
+}
+
+fn changes_row_content(
+    row: &ChangesDisplayRow,
+    selected: Option<&ChangeRow>,
+    color: bool,
+) -> String {
+    match row {
+        ChangesDisplayRow::Group { side, count } => {
+            dim(color, &format!("{} {count}", side.label()))
+        }
+        ChangesDisplayRow::File(file) => {
+            let mut text = format!("{}  {}", file.kind.letter(), file.display_path());
+            let stats = file.stats_label();
+            if !stats.is_empty() {
+                text.push_str("  ");
+                text.push_str(&stats);
+            }
+            let text = sanitize_terminal_line(&text);
+            if selected == Some(file) {
+                bold(color, &text)
+            } else {
+                text
+            }
+        }
+    }
+}
+
+fn changes_preview_heading(
+    state: &GitWorkspaceState,
+    selected: Option<&ChangeRow>,
+    color: bool,
+) -> String {
+    let Some(selected) = selected else {
+        return String::new();
+    };
+    let mut text = format!("Diff · {}", selected.display_path());
+    if let Some(diff) = &state.changes.preview.file {
+        text.push_str(&format!(" · +{} −{}", diff.additions, diff.deletions));
+    }
+    dim(color, &sanitize_terminal_line(&text))
+}
+
+fn changes_preview_rows(
+    state: &GitWorkspaceState,
+    width: usize,
+    max_rows: usize,
+    color: bool,
+) -> Vec<String> {
+    if max_rows == 0 {
+        return Vec::new();
+    }
+    if state.selected_change().is_none() {
+        return vec![dim(
+            color,
+            &truncate_plain("Select a file to preview its diff", width),
+        )];
+    }
+    let preview = &state.changes.preview;
+    if preview.loading {
+        return vec![dim(color, &truncate_plain("Loading diff…", width))];
+    }
+    if let Some(error) = &preview.error {
+        let text = sanitize_terminal_line(error);
+        return vec![red(color, &truncate_plain(&text, width))];
+    }
+    match &preview.file {
+        Some(diff) => {
+            crate::viewer::paint_diff_rows(&diff.header_path(), &diff.lines, 0, max_rows, color)
+                .into_iter()
+                .map(|line| crate::viewer::clip_line(&line, width))
+                .collect()
+        }
+        None => vec![dim(color, &truncate_plain("No diff to show", width))],
+    }
+}
+
+fn changes_body(state: &GitWorkspaceState, cols: usize, rows: usize, color: bool) -> Vec<String> {
+    let rows = rows.max(1);
+    let body_rows = if rows >= 2 { rows - 1 } else { rows };
+    let target = body_rows.saturating_sub(CHANGES_HEADER_ROW);
+    if target == 0 {
+        return Vec::new();
+    }
+    let width = content_width(cols);
+    let mut out: Vec<String> = Vec::with_capacity(target);
+    // Row 3: header.
+    out.push(changes_header_content(state, cols, color));
+    // Row 4: action links.
+    let (actions, _) = changes_actions_layout(state, cols, color);
+    out.push(actions);
+    // Row 5: red error notice (last good data stays rendered below).
+    let error_row = state
+        .changes
+        .error
+        .as_ref()
+        .map(|error| {
+            let text = sanitize_terminal_line(error);
+            red(color, &truncate_plain(&format!("error: {text}"), width))
+        })
+        .unwrap_or_default();
+    out.push(error_row);
+
+    let list_height = changes_list_height(rows);
+    let display = state.changes_display_rows();
+    if state.changes.status.is_none() {
+        let message = if state.changes.loading {
+            dim(color, &truncate_plain("Loading changes…", width))
+        } else if state.changes.error.is_some() {
+            String::new()
+        } else {
+            dim(color, &truncate_plain("Loading changes…", width))
+        };
+        if out.len() < target {
+            out.push(message);
+        }
+        while out.len() < target {
+            out.push(String::new());
+        }
+        out.truncate(target);
+        return out;
+    }
+    if display.is_empty() {
+        if out.len() < target {
+            out.push(dim(color, &truncate_plain("Working tree clean", width)));
+        }
+        while out.len() < target {
+            out.push(String::new());
+        }
+        out.truncate(target);
+        return out;
+    }
+    let selected = state.selected_change();
+    let scroll = changes_scroll(state);
+    for offset in 0..list_height {
+        if out.len() >= target {
+            break;
+        }
+        let content = display
+            .get(scroll + offset)
+            .map(|row| changes_row_content(row, selected.as_ref(), color))
+            .unwrap_or_default();
+        out.push(content);
+    }
+    // Blank row + preview heading.
+    if out.len() < target {
+        out.push(String::new());
+    }
+    if out.len() < target {
+        out.push(changes_preview_heading(state, selected.as_ref(), color));
+    }
+    let max_preview = target.saturating_sub(out.len());
+    if max_preview > 0 {
+        let lines = changes_preview_rows(state, width, max_preview, color);
+        for index in 0..max_preview {
+            out.push(lines.get(index).cloned().unwrap_or_default());
+        }
+    }
+    while out.len() < target {
+        out.push(String::new());
+    }
+    out.truncate(target);
+    out
 }
 
 /// Render one full frame at `cols` x `rows`. The frame starts with a clear +
@@ -247,14 +612,26 @@ pub fn render_frame(state: &GitWorkspaceState, cols: usize, rows: usize, color: 
     if body.len() < body_rows {
         body.push(finish_row("", cols));
     }
-    if body.len() < body_rows {
-        body.push(finish_row(&context_content(state, cols, color), cols));
-    }
-    if body.len() < body_rows {
-        body.push(finish_row(&placeholder_content(state, cols, color), cols));
-    }
-    while body.len() < body_rows {
-        body.push(finish_row("", cols));
+    if matches!(state.view, ViewState::Changes { .. }) {
+        for content in changes_body(state, cols, rows, color) {
+            if body.len() >= body_rows {
+                break;
+            }
+            body.push(finish_row(&content, cols));
+        }
+        while body.len() < body_rows {
+            body.push(finish_row("", cols));
+        }
+    } else {
+        if body.len() < body_rows {
+            body.push(finish_row(&context_content(state, cols, color), cols));
+        }
+        if body.len() < body_rows {
+            body.push(finish_row(&placeholder_content(state, cols, color), cols));
+        }
+        while body.len() < body_rows {
+            body.push(finish_row("", cols));
+        }
     }
     if rows >= 2 {
         body.push(finish_row(&footer_content(state, cols, color), cols));
@@ -266,8 +643,13 @@ pub fn render_frame(state: &GitWorkspaceState, cols: usize, rows: usize, color: 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git_workspace::state::{ChangesFilter, GitWorkspaceState, Side, ViewState};
+    use crate::diff::{DiffKind, DiffLine, FileDiff};
+    use crate::git_workspace::state::{
+        ChangesFilter, ChangesSide, ChangesState, DiffPreview, GitWorkspaceState, Side, ViewState,
+    };
+    use rex_explorer_core::git::diff::{DiffPair, DiffSide};
     use rex_explorer_core::git::repo::{Head, Oid, RepoPath, RepositoryContext};
+    use rex_explorer_core::git::status::{ChangeKind, FileChange, GitStatus};
     use std::path::PathBuf;
 
     fn state_with(branch: &str) -> GitWorkspaceState {
@@ -462,5 +844,275 @@ mod tests {
         assert!(frame.contains(&"b".repeat(40)), "{frame:?}");
         assert!(frame.contains("(placeholder)"), "{frame:?}");
         assert!(frame.contains("aaaaaaa"), "detached short sha: {frame:?}");
+    }
+
+    fn change(
+        path: &str,
+        old: Option<&str>,
+        kind: ChangeKind,
+        additions: Option<u32>,
+        deletions: Option<u32>,
+        binary: bool,
+    ) -> FileChange {
+        FileChange {
+            path: RepoPath::new(path).unwrap(),
+            old_path: old.map(|p| RepoPath::new(p).unwrap()),
+            kind,
+            additions,
+            deletions,
+            binary,
+        }
+    }
+
+    fn changes_state() -> GitWorkspaceState {
+        let mut state = state_with("main");
+        state.changes = ChangesState {
+            status: Some(GitStatus {
+                staged: vec![
+                    change("a.rs", None, ChangeKind::Modified, Some(2), Some(1), false),
+                    change(
+                        "new.txt",
+                        Some("old.txt"),
+                        ChangeKind::Renamed,
+                        Some(1),
+                        Some(0),
+                        false,
+                    ),
+                ],
+                unstaged: vec![
+                    change("b.rs", None, ChangeKind::Modified, Some(3), Some(1), false),
+                    change("img.png", None, ChangeKind::Modified, None, None, true),
+                ],
+                untracked: vec![RepoPath::new("untracked.txt").unwrap()],
+                conflicted: vec![RepoPath::new("conflict.txt").unwrap()],
+            }),
+            head_oid: Some(Oid::new(&"a".repeat(40)).unwrap()),
+            loading: false,
+            error: None,
+            preview: DiffPreview::default(),
+        };
+        state.view = ViewState::Changes {
+            filter: ChangesFilter::All,
+            selected: Some((Side::Unstaged, RepoPath::new("b.rs").unwrap())),
+            scroll: 0,
+        };
+        state
+    }
+
+    #[test]
+    fn changes_view_groups_stats_renames_and_binary_rows() {
+        let state = changes_state();
+        let frame = render_frame(&state, 100, 32, true);
+        let plain = strip_ansi(&rows_of(&frame).join("\n"));
+        assert!(plain.contains("main  6 files · +6 −2"), "{plain}");
+        assert!(plain.contains("Staged 2"), "{plain}");
+        assert!(plain.contains("Unstaged 2"), "{plain}");
+        assert!(plain.contains("Untracked 1"), "{plain}");
+        assert!(plain.contains("Conflicted 1"), "{plain}");
+        assert!(plain.contains("M  a.rs  +2 −1"), "{plain}");
+        assert!(plain.contains("R  old.txt → new.txt  +1 −0"), "{plain}");
+        assert!(plain.contains("M  b.rs  +3 −1"), "{plain}");
+        assert!(plain.contains("M  img.png  bin"), "{plain}");
+        assert!(plain.contains("U  untracked.txt"), "{plain}");
+        assert!(plain.contains("U  conflict.txt"), "{plain}");
+        assert!(
+            plain.contains("Stage · Unstage · Discard… · Commit… · Open diff"),
+            "{plain}"
+        );
+        // Selected row is bold.
+        let selected_row = rows_of(&frame)
+            .into_iter()
+            .find(|row| row.contains("M  b.rs  +3 −1"))
+            .unwrap();
+        assert!(
+            selected_row.contains("\x1b[1m"),
+            "selected row bold: {selected_row:?}"
+        );
+    }
+
+    #[test]
+    fn changes_action_enablement_and_untracked_discard_hidden() {
+        let mut state = changes_state();
+        assert!(changes_action_enabled(&state, ChangesAction::Stage));
+        assert!(!changes_action_enabled(&state, ChangesAction::Unstage));
+        assert!(changes_action_enabled(&state, ChangesAction::Discard));
+        assert!(changes_action_enabled(&state, ChangesAction::Commit));
+        assert!(changes_action_enabled(&state, ChangesAction::OpenDiff));
+
+        state.view = ViewState::Changes {
+            filter: ChangesFilter::All,
+            selected: Some((Side::Staged, RepoPath::new("a.rs").unwrap())),
+            scroll: 0,
+        };
+        assert!(!changes_action_enabled(&state, ChangesAction::Stage));
+        assert!(changes_action_enabled(&state, ChangesAction::Unstage));
+
+        state.view = ViewState::Changes {
+            filter: ChangesFilter::All,
+            selected: Some((Side::Unstaged, RepoPath::new("untracked.txt").unwrap())),
+            scroll: 0,
+        };
+        assert!(!changes_action_enabled(&state, ChangesAction::Discard));
+        let frame = render_frame(&state, 100, 24, false);
+        assert!(
+            !frame.contains("Discard…"),
+            "Discard hidden for untracked: {frame}"
+        );
+
+        // Commit is disabled when nothing is staged.
+        state.changes.status.as_mut().unwrap().staged.clear();
+        assert!(!changes_action_enabled(&state, ChangesAction::Commit));
+    }
+
+    #[test]
+    fn changes_diff_pair_per_side() {
+        let state = changes_state();
+        let head = state.changes.head_oid.clone().unwrap();
+        assert_eq!(
+            state.pair_for(ChangesSide::Staged),
+            DiffPair {
+                old: DiffSide::Rev(head),
+                new: DiffSide::Index
+            }
+        );
+        assert_eq!(
+            state.pair_for(ChangesSide::Unstaged),
+            DiffPair {
+                old: DiffSide::Index,
+                new: DiffSide::WorkTree
+            }
+        );
+        assert_eq!(
+            state.pair_for(ChangesSide::Untracked),
+            DiffPair {
+                old: DiffSide::Empty,
+                new: DiffSide::WorkTree
+            }
+        );
+        let mut unborn = state.clone();
+        unborn.changes.head_oid = None;
+        assert_eq!(
+            unborn.pair_for(ChangesSide::Staged),
+            DiffPair {
+                old: DiffSide::Empty,
+                new: DiffSide::Index
+            }
+        );
+    }
+
+    #[test]
+    fn changes_empty_loading_error_and_preview_states() {
+        let mut state = state_with("main");
+        state.changes.status = Some(GitStatus {
+            staged: vec![],
+            unstaged: vec![],
+            untracked: vec![],
+            conflicted: vec![],
+        });
+        state.view = ViewState::Changes {
+            filter: ChangesFilter::All,
+            selected: None,
+            scroll: 0,
+        };
+        let frame = render_frame(&state, 100, 16, false);
+        assert!(frame.contains("Working tree clean"), "{frame}");
+
+        state.changes.status = None;
+        state.changes.loading = true;
+        let frame = render_frame(&state, 100, 16, false);
+        assert!(frame.contains("Loading changes…"), "{frame}");
+
+        let mut state = changes_state();
+        state.changes.error = Some("status timed out".into());
+        let frame = render_frame(&state, 100, 24, true);
+        assert!(frame.contains("error: status timed out"), "{frame}");
+        assert!(frame.contains("\x1b[31m"), "error is red");
+        assert!(frame.contains("M  b.rs"), "last good data kept: {frame}");
+
+        state.changes.preview = DiffPreview {
+            file: Some(FileDiff {
+                rel: "b.rs".into(),
+                old_rel: None,
+                lines: vec![
+                    DiffLine {
+                        kind: DiffKind::HunkHeader,
+                        old_no: None,
+                        new_no: None,
+                        text: "@@ -1,1 +1,2 @@".into(),
+                    },
+                    DiffLine {
+                        kind: DiffKind::Added,
+                        old_no: None,
+                        new_no: Some(2),
+                        text: "let added = 1;".into(),
+                    },
+                ],
+                additions: 1,
+                deletions: 0,
+            }),
+            loading: false,
+            error: None,
+            side: Some(ChangesSide::Unstaged),
+            path: Some(RepoPath::new("b.rs").unwrap()),
+        };
+        let frame = render_frame(&state, 100, 30, false);
+        assert!(frame.contains("@@ -1,1 +1,2 @@"), "{frame}");
+        assert!(frame.contains("let added = 1;"), "{frame}");
+        assert!(frame.contains("Diff · b.rs"), "{frame}");
+
+        state.changes.preview.loading = true;
+        state.changes.preview.file = None;
+        let frame = render_frame(&state, 100, 30, false);
+        assert!(frame.contains("Loading diff…"), "{frame}");
+    }
+
+    #[test]
+    fn changes_hit_testing_finds_rows_and_action_links() {
+        let state = changes_state();
+        let rows = 30;
+        let cols = 100;
+        // Row 6 is the first list row: "Staged 2" heading; row 7 is first file.
+        assert_eq!(changes_row_at(&state, rows, 6), None);
+        assert_eq!(
+            changes_row_at(&state, rows, 7),
+            Some((Side::Staged, RepoPath::new("a.rs").unwrap()))
+        );
+        let frame = render_frame(&state, cols, rows, false);
+        let actions_row = rows_of(&frame)[CHANGES_ACTIONS_ROW];
+        let plain = strip_ansi(actions_row);
+        let stage_col = plain.find("Stage").unwrap();
+        assert_eq!(
+            changes_action_at(&state, cols, CHANGES_ACTIONS_ROW, stage_col),
+            Some(ChangesAction::Stage)
+        );
+        let commit_col = plain.find("Commit…").unwrap();
+        assert_eq!(
+            changes_action_at(&state, cols, CHANGES_ACTIONS_ROW, commit_col),
+            Some(ChangesAction::Commit)
+        );
+        assert_eq!(
+            changes_action_at(&state, cols, CHANGES_ACTIONS_ROW, 0),
+            None
+        );
+    }
+
+    fn strip_ansi(text: &str) -> String {
+        let mut out = String::new();
+        let mut chars = text.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\x1b' {
+                if chars.peek() == Some(&'[') {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if c.is_ascii_alphabetic() {
+                            break;
+                        }
+                    }
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
     }
 }

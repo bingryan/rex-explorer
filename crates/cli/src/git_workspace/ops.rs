@@ -10,9 +10,12 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use rex_explorer_core::git::repo::{RepoPath, RepositoryContext};
-use rex_explorer_core::git::status::status;
+use rex_explorer_core::git::diff::DiffPair;
+use rex_explorer_core::git::exec::{GitCommand, TIMEOUT_PROBE};
+use rex_explorer_core::git::repo::{Oid, RepoPath, RepositoryContext};
+use rex_explorer_core::git::status::{GitStatus, status};
 use rex_explorer_core::git::write;
+
 use serde_json::{Value, json};
 
 use super::socket;
@@ -156,6 +159,126 @@ fn run_locked(job: WriteJob) -> Result<(), String> {
         }
     })?;
     job.execute().map(|_| ())
+}
+
+/// One background read job. Results carry the generation they were issued
+/// under so the pane can drop stale answers (design §6.4).
+#[derive(Debug, Clone)]
+pub enum ReadJob {
+    Changes {
+        generation: u64,
+        repo: RepositoryContext,
+    },
+    Diff {
+        generation: u64,
+        repo: RepositoryContext,
+        pair: DiffPair,
+        path: RepoPath,
+        old_path: Option<RepoPath>,
+        context: Option<usize>,
+    },
+}
+
+/// Result of one background read.
+#[derive(Debug, Clone)]
+pub enum ReadResult {
+    Changes {
+        generation: u64,
+        repo_root: PathBuf,
+        result: Result<(GitStatus, Option<Oid>), String>,
+    },
+    Diff {
+        generation: u64,
+        repo_root: PathBuf,
+        pair: DiffPair,
+        path: RepoPath,
+        old_path: Option<RepoPath>,
+        result: Result<Option<crate::diff::FileDiff>, String>,
+    },
+}
+
+/// One background reader thread per pane; reads never run on the render
+/// loop. The writer is separate, so reads keep working during writes.
+pub struct GitReader {
+    tx: mpsc::Sender<ReadJob>,
+    rx: mpsc::Receiver<ReadResult>,
+}
+
+impl GitReader {
+    pub fn spawn() -> Self {
+        let (tx, job_rx) = mpsc::channel::<ReadJob>();
+        let (result_tx, rx) = mpsc::channel::<ReadResult>();
+        std::thread::spawn(move || {
+            while let Ok(job) = job_rx.recv() {
+                let result = match job {
+                    ReadJob::Changes { generation, repo } => {
+                        let repo_root = repo.root.clone();
+                        let value = status(&repo)
+                            .map(|status| (status, head_oid(&repo.root)))
+                            .map_err(|error| error.to_string());
+                        ReadResult::Changes {
+                            generation,
+                            repo_root,
+                            result: value,
+                        }
+                    }
+                    ReadJob::Diff {
+                        generation,
+                        repo,
+                        pair,
+                        path,
+                        old_path,
+                        context,
+                    } => {
+                        let result = crate::diff::diff_pair(
+                            &repo.root,
+                            &pair,
+                            &path,
+                            old_path.as_ref(),
+                            context,
+                        )
+                        .map_err(|error| error.to_string());
+                        ReadResult::Diff {
+                            generation,
+                            repo_root: repo.root,
+                            pair,
+                            path,
+                            old_path,
+                            result,
+                        }
+                    }
+                };
+                if result_tx.send(result).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { tx, rx }
+    }
+
+    pub fn submit(&self, job: ReadJob) -> bool {
+        self.tx.send(job).is_ok()
+    }
+
+    pub fn try_recv(&self) -> Option<ReadResult> {
+        self.rx.try_recv().ok()
+    }
+
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<ReadResult, mpsc::RecvTimeoutError> {
+        self.rx.recv_timeout(timeout)
+    }
+}
+
+/// Resolve HEAD's commit id, or `None` on an unborn branch.
+fn head_oid(root: &Path) -> Option<Oid> {
+    let out = GitCommand::read(root, ["rev-parse", "--verify", "--quiet", "HEAD"])
+        .timeout(TIMEOUT_PROBE)
+        .run()
+        .ok()?;
+    if out.truncated {
+        return None;
+    }
+    Oid::new(String::from_utf8_lossy(&out.stdout).trim()).ok()
 }
 
 /// One operation result kept in the workspace state (full error text).

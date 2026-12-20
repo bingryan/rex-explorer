@@ -1,7 +1,10 @@
 //! Workspace pane state: repository context, active view, and the Back stack.
 
-use rex_explorer_core::git::diff::DiffPair;
+use rex_explorer_core::git::diff::{DiffPair, DiffSide};
 use rex_explorer_core::git::repo::{Head, Oid, RepoPath, RepositoryContext};
+use rex_explorer_core::git::status::{ChangeKind, GitStatus};
+
+use crate::diff::FileDiff;
 
 use super::ops::OperationState;
 
@@ -94,6 +97,170 @@ fn default_view() -> ViewState {
     }
 }
 
+/// Which changes group a file row belongs to (design §10.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ChangesSide {
+    Staged,
+    Unstaged,
+    Untracked,
+    Conflicted,
+}
+
+impl ChangesSide {
+    pub fn label(self) -> &'static str {
+        match self {
+            ChangesSide::Staged => "Staged",
+            ChangesSide::Unstaged => "Unstaged",
+            ChangesSide::Untracked => "Untracked",
+            ChangesSide::Conflicted => "Conflicted",
+        }
+    }
+
+    /// Selection side stored in `ViewState::Changes`.
+    pub fn side(self) -> Side {
+        match self {
+            ChangesSide::Staged => Side::Staged,
+            ChangesSide::Unstaged | ChangesSide::Untracked | ChangesSide::Conflicted => {
+                Side::Unstaged
+            }
+        }
+    }
+
+    /// Revision pair for the preview/File Diff view (design §9).
+    pub fn diff_pair(self, head: Option<&Oid>) -> DiffPair {
+        match self {
+            ChangesSide::Staged => DiffPair {
+                old: match head {
+                    Some(oid) => DiffSide::Rev(oid.clone()),
+                    None => DiffSide::Empty,
+                },
+                new: DiffSide::Index,
+            },
+            ChangesSide::Unstaged | ChangesSide::Conflicted => DiffPair {
+                old: DiffSide::Index,
+                new: DiffSide::WorkTree,
+            },
+            ChangesSide::Untracked => DiffPair {
+                old: DiffSide::Empty,
+                new: DiffSide::WorkTree,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowKind {
+    Added,
+    Modified,
+    Deleted,
+    Renamed,
+    Copied,
+    TypeChanged,
+    Untracked,
+    Conflicted,
+}
+
+impl RowKind {
+    pub fn letter(self) -> char {
+        match self {
+            RowKind::Added => 'A',
+            RowKind::Modified => 'M',
+            RowKind::Deleted => 'D',
+            RowKind::Renamed => 'R',
+            RowKind::Copied => 'C',
+            RowKind::TypeChanged => 'T',
+            RowKind::Untracked | RowKind::Conflicted => 'U',
+        }
+    }
+
+    pub fn from_change_kind(kind: ChangeKind) -> Self {
+        match kind {
+            ChangeKind::Added => RowKind::Added,
+            ChangeKind::Modified => RowKind::Modified,
+            ChangeKind::Deleted => RowKind::Deleted,
+            ChangeKind::Renamed => RowKind::Renamed,
+            ChangeKind::Copied => RowKind::Copied,
+            ChangeKind::TypeChanged => RowKind::TypeChanged,
+        }
+    }
+}
+
+/// One file row in the Changes view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeRow {
+    pub side: ChangesSide,
+    pub path: RepoPath,
+    pub old_path: Option<RepoPath>,
+    pub kind: RowKind,
+    pub additions: Option<u32>,
+    pub deletions: Option<u32>,
+    pub binary: bool,
+}
+
+impl ChangeRow {
+    pub fn display_path(&self) -> String {
+        match &self.old_path {
+            Some(old) if *old != self.path => {
+                format!("{} → {}", old.display_lossy(), self.path.display_lossy())
+            }
+            _ => self.path.display_lossy(),
+        }
+    }
+
+    pub fn stats_label(&self) -> String {
+        if self.binary {
+            "bin".to_string()
+        } else {
+            match (self.additions, self.deletions) {
+                (Some(a), Some(d)) => format!("+{a} −{d}"),
+                _ => String::new(),
+            }
+        }
+    }
+
+    pub fn selection(&self) -> (Side, RepoPath) {
+        (self.side.side(), self.path.clone())
+    }
+}
+
+/// One display row in the Changes list: a group heading or a file row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChangesDisplayRow {
+    Group { side: ChangesSide, count: usize },
+    File(ChangeRow),
+}
+
+/// Loaded diff preview for the selected Changes row.
+#[derive(Debug, Clone, Default)]
+pub struct DiffPreview {
+    pub file: Option<FileDiff>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub side: Option<ChangesSide>,
+    pub path: Option<RepoPath>,
+}
+
+/// Loaded File Diff view state.
+#[derive(Debug, Clone, Default)]
+pub struct FileDiffView {
+    pub file: Option<FileDiff>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub pair: Option<DiffPair>,
+    pub path: Option<RepoPath>,
+    pub old_path: Option<RepoPath>,
+}
+
+/// Changes-view query state (last good data kept across errors).
+#[derive(Debug, Clone, Default)]
+pub struct ChangesState {
+    pub status: Option<GitStatus>,
+    pub head_oid: Option<Oid>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub preview: DiffPreview,
+}
+
 #[derive(Debug, Clone)]
 pub struct GitWorkspaceState {
     pub repo: RepositoryContext,
@@ -107,6 +274,10 @@ pub struct GitWorkspaceState {
     pub block_id: Option<String>,
     /// Write/dialog operation state and the footer result notice.
     pub op: OperationState,
+    /// Changes query/preview state.
+    pub changes: ChangesState,
+    /// File Diff view data (B4b).
+    pub file_diff: FileDiffView,
 }
 
 impl GitWorkspaceState {
@@ -124,6 +295,8 @@ impl GitWorkspaceState {
             window_id: None,
             block_id: None,
             op: OperationState::default(),
+            changes: ChangesState::default(),
+            file_diff: FileDiffView::default(),
         }
     }
 
@@ -166,6 +339,8 @@ impl GitWorkspaceState {
         self.generation = self.generation.wrapping_add(1);
         self.back.clear();
         self.view = default_view();
+        self.changes = ChangesState::default();
+        self.file_diff = FileDiffView::default();
     }
 
     pub fn bump_generation(&mut self) -> u64 {
@@ -187,6 +362,226 @@ impl GitWorkspaceState {
             | ViewState::Commit { scroll, .. }
             | ViewState::FileDiff { scroll, .. } => apply(scroll, delta),
             ViewState::Graph { top, .. } => apply(top, delta),
+        }
+    }
+
+    /// All visible change rows for the current filter, grouped in display
+    /// order (Staged / Unstaged / Untracked / Conflicted).
+    pub fn change_rows(&self) -> Vec<ChangeRow> {
+        let Some(status) = &self.changes.status else {
+            return Vec::new();
+        };
+        let filter = match &self.view {
+            ViewState::Changes { filter, .. } => *filter,
+            _ => ChangesFilter::All,
+        };
+        let mut rows = Vec::new();
+        if matches!(filter, ChangesFilter::All | ChangesFilter::Staged) {
+            rows.extend(status.staged.iter().map(|change| ChangeRow {
+                side: ChangesSide::Staged,
+                path: change.path.clone(),
+                old_path: change.old_path.clone(),
+                kind: RowKind::from_change_kind(change.kind),
+                additions: change.additions,
+                deletions: change.deletions,
+                binary: change.binary,
+            }));
+        }
+        if matches!(filter, ChangesFilter::All | ChangesFilter::Unstaged) {
+            rows.extend(status.unstaged.iter().map(|change| ChangeRow {
+                side: ChangesSide::Unstaged,
+                path: change.path.clone(),
+                old_path: change.old_path.clone(),
+                kind: RowKind::from_change_kind(change.kind),
+                additions: change.additions,
+                deletions: change.deletions,
+                binary: change.binary,
+            }));
+        }
+        if matches!(filter, ChangesFilter::All | ChangesFilter::Untracked) {
+            rows.extend(status.untracked.iter().map(|path| ChangeRow {
+                side: ChangesSide::Untracked,
+                path: path.clone(),
+                old_path: None,
+                kind: RowKind::Untracked,
+                additions: None,
+                deletions: None,
+                binary: false,
+            }));
+        }
+        if matches!(filter, ChangesFilter::All | ChangesFilter::Conflicted) {
+            rows.extend(status.conflicted.iter().map(|path| ChangeRow {
+                side: ChangesSide::Conflicted,
+                path: path.clone(),
+                old_path: None,
+                kind: RowKind::Conflicted,
+                additions: None,
+                deletions: None,
+                binary: false,
+            }));
+        }
+        rows
+    }
+
+    /// Display rows with group headings and counts.
+    pub fn changes_display_rows(&self) -> Vec<ChangesDisplayRow> {
+        let rows = self.change_rows();
+        let filter = match &self.view {
+            ViewState::Changes { filter, .. } => *filter,
+            _ => ChangesFilter::All,
+        };
+        let mut out = Vec::new();
+        for side in [
+            ChangesSide::Staged,
+            ChangesSide::Unstaged,
+            ChangesSide::Untracked,
+            ChangesSide::Conflicted,
+        ] {
+            let matching: Vec<ChangeRow> = rows
+                .iter()
+                .filter(|row| row.side == side)
+                .cloned()
+                .collect();
+            let wanted = match (filter, side) {
+                (ChangesFilter::All, _) => !matching.is_empty(),
+                (ChangesFilter::Staged, ChangesSide::Staged)
+                | (ChangesFilter::Unstaged, ChangesSide::Unstaged)
+                | (ChangesFilter::Untracked, ChangesSide::Untracked)
+                | (ChangesFilter::Conflicted, ChangesSide::Conflicted) => true,
+                _ => false,
+            };
+            if !wanted {
+                continue;
+            }
+            out.push(ChangesDisplayRow::Group {
+                side,
+                count: matching.len(),
+            });
+            out.extend(matching.into_iter().map(ChangesDisplayRow::File));
+        }
+        out
+    }
+
+    /// Overall counts and line stats for the Changes header.
+    pub fn changes_summary(&self) -> (usize, u32, u32) {
+        let Some(status) = &self.changes.status else {
+            return (0, 0, 0);
+        };
+        let count = status.staged.len()
+            + status.unstaged.len()
+            + status.untracked.len()
+            + status.conflicted.len();
+        let (mut additions, mut deletions) = (0u32, 0u32);
+        for change in status.staged.iter().chain(status.unstaged.iter()) {
+            additions = additions.saturating_add(change.additions.unwrap_or(0));
+            deletions = deletions.saturating_add(change.deletions.unwrap_or(0));
+        }
+        (count, additions, deletions)
+    }
+
+    /// Resolve the selected Changes row, preferring the stored side and
+    /// falling back to status membership.
+    pub fn selected_change(&self) -> Option<ChangeRow> {
+        let ViewState::Changes {
+            selected: Some((side, path)),
+            ..
+        } = &self.view
+        else {
+            return None;
+        };
+        let rows = self.change_rows();
+        if let Some(row) = rows
+            .iter()
+            .find(|row| row.side.side() == *side && row.path == *path)
+        {
+            return Some(row.clone());
+        }
+        // Untracked/conflicted selections are stored under Side::Unstaged.
+        rows.into_iter().find(|row| row.path == *path)
+    }
+
+    pub fn change_row_for(&self, side: ChangesSide, path: &RepoPath) -> Option<ChangeRow> {
+        self.change_rows()
+            .into_iter()
+            .find(|row| row.side == side && row.path == *path)
+    }
+
+    pub fn pair_for(&self, side: ChangesSide) -> DiffPair {
+        side.diff_pair(self.changes.head_oid.as_ref())
+    }
+
+    /// Map a work-tree [`DiffPair`] back to its changes group (None for
+    /// commit/revision pairs that are not work-tree actions).
+    pub fn side_for_pair(pair: &DiffPair) -> Option<ChangesSide> {
+        match (&pair.old, &pair.new) {
+            (DiffSide::Rev(_) | DiffSide::Empty, DiffSide::Index) => Some(ChangesSide::Staged),
+            (DiffSide::Empty, DiffSide::WorkTree) => Some(ChangesSide::Untracked),
+            (DiffSide::Index, DiffSide::WorkTree) => Some(ChangesSide::Unstaged),
+            _ => None,
+        }
+    }
+
+    /// The file a File Diff view is showing, with its changes side when it is
+    /// a work-tree pair.
+    pub fn file_diff_target(&self) -> Option<(ChangesSide, RepoPath)> {
+        let ViewState::FileDiff { pair, path, .. } = &self.view else {
+            return None;
+        };
+        let side = Self::side_for_pair(pair)?;
+        Some((side, path.clone()))
+    }
+
+    /// Move the Changes selection by `delta` file rows. Returns whether the
+    /// selection changed.
+    pub fn move_selection(&mut self, delta: isize) -> bool {
+        let rows = self.change_rows();
+        if rows.is_empty() {
+            return false;
+        }
+        let current = self
+            .selected_change()
+            .and_then(|selected| rows.iter().position(|row| row == &selected));
+        let next = match current {
+            Some(index) if delta < 0 => index.saturating_sub(delta.unsigned_abs()),
+            Some(index) if delta > 0 => (index + delta as usize).min(rows.len() - 1),
+            Some(index) => index,
+            None if delta < 0 => 0,
+            None => 0,
+        };
+        let row = &rows[next];
+        if let ViewState::Changes { selected, .. } = &mut self.view {
+            let new_selection = Some(row.selection());
+            if *selected == new_selection {
+                return false;
+            }
+            *selected = new_selection;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Keep the selected file row inside the visible list window.
+    pub fn reveal_selected_change(&mut self, list_height: usize) {
+        if list_height == 0 {
+            return;
+        }
+        let display = self.changes_display_rows();
+        let Some(selected) = self.selected_change() else {
+            return;
+        };
+        let Some(index) = display
+            .iter()
+            .position(|row| matches!(row, ChangesDisplayRow::File(file) if *file == selected))
+        else {
+            return;
+        };
+        if let ViewState::Changes { scroll, .. } = &mut self.view {
+            if index < *scroll {
+                *scroll = index;
+            } else if index >= *scroll + list_height {
+                *scroll = index + 1 - list_height;
+            }
         }
     }
 
