@@ -3,6 +3,8 @@
 use rex_explorer_core::git::diff::DiffPair;
 use rex_explorer_core::git::repo::{Head, Oid, RepoPath, RepositoryContext};
 
+use super::ops::OperationState;
+
 /// Back stack depth cap. Internal jumps push; sidebar navigation replaces the
 /// top instead of growing without bound.
 pub const MAX_BACK: usize = 50;
@@ -103,6 +105,8 @@ pub struct GitWorkspaceState {
     /// Rex window and block this workspace belongs to (one layer per window).
     pub window_id: Option<String>,
     pub block_id: Option<String>,
+    /// Write/dialog operation state and the footer result notice.
+    pub op: OperationState,
 }
 
 impl GitWorkspaceState {
@@ -119,6 +123,7 @@ impl GitWorkspaceState {
             notice: None,
             window_id: None,
             block_id: None,
+            op: OperationState::default(),
         }
     }
 

@@ -79,6 +79,14 @@ fn red(color: bool, text: &str) -> String {
     }
 }
 
+fn green(color: bool, text: &str) -> String {
+    if color {
+        format!("\x1b[32m{text}\x1b[0m")
+    } else {
+        text.to_string()
+    }
+}
+
 fn pad_len(cols: usize) -> usize {
     if cols >= LEFT_PAD.len() + RIGHT_PAD.len() {
         LEFT_PAD.len()
@@ -208,6 +216,18 @@ fn footer_content(state: &GitWorkspaceState, cols: usize, color: bool) -> String
         let text = sanitize_terminal_line(notice);
         return red(color, &truncate_plain(&text, width));
     }
+    if let Some(active) = state.op.active_notice() {
+        return cyan(color, &truncate_plain(active, width));
+    }
+    if let Some(result) = &state.op.last_result {
+        let text = sanitize_terminal_line(&result.message);
+        let text = truncate_plain(&text, width);
+        return if result.ok {
+            green(color, &text)
+        } else {
+            red(color, &text)
+        };
+    }
     dim(color, &truncate_plain(FOOTER_HINT, width))
 }
 
@@ -293,6 +313,33 @@ mod tests {
             !footer.contains("\x1b[31mdenied\x1b[0m\x1b[0m"),
             "notice text must be sanitized"
         );
+    }
+
+    #[test]
+    fn footer_shows_operation_result_and_active_notice() {
+        let mut state = state_with("main");
+        state.op.last_result = Some(super::super::ops::OperationResult {
+            ok: false,
+            message: "hook says no".into(),
+        });
+        let frame = render_frame(&state, 80, 6, true);
+        let footer = *rows_of(&frame).last().unwrap();
+        assert!(footer.contains("hook says no"), "{footer:?}");
+        assert!(footer.contains("\x1b[31m"), "failure is red: {footer:?}");
+
+        state.op.last_result = Some(super::super::ops::OperationResult {
+            ok: true,
+            message: "staged 1 file(s)".into(),
+        });
+        let frame = render_frame(&state, 80, 6, true);
+        let footer = *rows_of(&frame).last().unwrap();
+        assert!(footer.contains("staged 1 file(s)"), "{footer:?}");
+        assert!(footer.contains("\x1b[32m"), "success is green: {footer:?}");
+
+        state.op.dialog_open = true;
+        let frame = render_frame(&state, 80, 6, true);
+        let footer = *rows_of(&frame).last().unwrap();
+        assert!(footer.contains("waiting for confirmation"), "{footer:?}");
     }
 
     #[test]

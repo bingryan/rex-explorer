@@ -16,6 +16,7 @@ use rex_explorer_core::git::repo::{Oid, RepoPath, discover};
 pub mod input;
 pub mod layer;
 pub mod open;
+pub mod ops;
 pub mod render;
 pub mod socket;
 pub mod state;
@@ -189,6 +190,7 @@ pub fn run(
     };
 
     let worker = layer::LayerWorker::spawn(Arc::clone(&rex), session.clone());
+    let writer = ops::GitWriter::spawn();
     let mut view_read_in_flight = false;
     let mut view_read_pending = false;
 
@@ -312,6 +314,12 @@ pub fn run(
                 }
             }
         }
+        while let Some(completion) = writer.try_recv() {
+            ops::finish_write(&mut state, completion, Instant::now());
+            sync_state(own_block.as_deref(), &state);
+            paint(&mut out, &state, sync)?;
+        }
+        state.op.expire_notice(Instant::now());
         while let Ok(message) = control_rx.try_recv() {
             let result: std::result::Result<(), String> = match message.request {
                 socket::ControlRequest::Refresh => {
