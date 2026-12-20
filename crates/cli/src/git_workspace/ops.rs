@@ -5,15 +5,16 @@
 //! directory; a held lock fails visibly with
 //! [`LOCK_HELD_MESSAGE`] instead of racing another window.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use rex_explorer_core::git::commit::{CommitPage, LogQuery, log_page};
 use rex_explorer_core::git::diff::DiffPair;
 use rex_explorer_core::git::exec::{GitCommand, TIMEOUT_PROBE};
-use rex_explorer_core::git::repo::{Oid, RepoPath, RepositoryContext};
+use rex_explorer_core::git::repo::{Oid, RepoPath, RepositoryContext, is_shallow};
 use rex_explorer_core::git::status::{GitStatus, status};
 use rex_explorer_core::git::write;
 
@@ -241,6 +242,12 @@ pub enum ReadJob {
         old_path: Option<RepoPath>,
         context: Option<usize>,
     },
+    GraphPage {
+        generation: u64,
+        repo: RepositoryContext,
+        skip: usize,
+        limit: usize,
+    },
 }
 
 /// Result of one background read.
@@ -258,6 +265,12 @@ pub enum ReadResult {
         path: RepoPath,
         old_path: Option<RepoPath>,
         result: Result<Option<crate::diff::FileDiff>, String>,
+    },
+    GraphPage {
+        generation: u64,
+        repo_root: PathBuf,
+        skip: usize,
+        result: Result<(CommitPage, bool), String>,
     },
 }
 
@@ -284,6 +297,30 @@ impl GitReader {
                             generation,
                             repo_root,
                             result: value,
+                        }
+                    }
+                    ReadJob::GraphPage {
+                        generation,
+                        repo,
+                        skip,
+                        limit,
+                    } => {
+                        let repo_root = repo.root.clone();
+                        let result = log_page(
+                            &repo,
+                            LogQuery {
+                                all: true,
+                                limit,
+                                skip,
+                            },
+                        )
+                        .map(|page| (page, is_shallow(&repo.root)))
+                        .map_err(|error| error.to_string());
+                        ReadResult::GraphPage {
+                            generation,
+                            repo_root,
+                            skip,
+                            result,
                         }
                     }
                     ReadJob::Diff {
@@ -391,6 +428,16 @@ impl OperationState {
         });
         self.result_at = Some(now);
     }
+}
+
+/// Show a footer result notice (used by Copy SHA and other pane actions).
+pub fn show_notice(
+    state: &mut GitWorkspaceState,
+    ok: bool,
+    message: impl Into<String>,
+    now: Instant,
+) {
+    state.op.set_notice(ok, message, now);
 }
 
 /// Refuse a write or dialog action while one is already running or open,
@@ -587,6 +634,60 @@ fn rex_do_json_with_timeout(
 /// process-group kill; any failure or timeout is `None` (treated as "no").
 fn rex_do_json(bin: &str, session: &str, action: &str, args: &Value) -> Option<Value> {
     rex_do_json_with_timeout(bin, session, action, args, DIALOG_TIMEOUT)
+}
+
+/// Copy `text` to the system clipboard through a platform tool when one is
+/// present. Returns false when no clipboard tool succeeded (caller shows the
+/// SHA in the notice instead).
+pub fn copy_to_clipboard(text: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    let candidates: &[(&str, &[&str])] = &[("pbcopy", &[])];
+    #[cfg(target_os = "linux")]
+    let candidates: &[(&str, &[&str])] =
+        &[("wl-copy", &[]), ("xclip", &["-selection", "clipboard"])];
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let candidates: &[(&str, &[&str])] = &[];
+    for (bin, args) in candidates {
+        let mut command = Command::new(bin);
+        command
+            .args(*args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let Ok(mut child) = command.spawn() else {
+            continue;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let pid = child.id();
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if status.success() {
+                        return true;
+                    }
+                    break;
+                }
+                Ok(None) if Instant::now() >= deadline => {
+                    kill_dialog_child(&mut child, pid);
+                    break;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+                Err(_) => {
+                    kill_dialog_child(&mut child, pid);
+                    break;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// A dialog result only proceeds when no `why` reason is set.

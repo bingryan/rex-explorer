@@ -467,6 +467,45 @@ fn perform_action(
     }
 }
 
+fn perform_graph_action(
+    state: &mut GitWorkspaceState,
+    action: render::GraphAction,
+    now: Instant,
+) -> bool {
+    match action {
+        render::GraphAction::OpenDetails => {
+            let Some(oid) = state
+                .selected_graph_commit()
+                .map(|commit| commit.id.clone())
+            else {
+                return false;
+            };
+            state.push_view(ViewState::Commit {
+                id: oid,
+                selected_file: None,
+                scroll: 0,
+            });
+            true
+        }
+        render::GraphAction::CopySha => {
+            let Some(oid) = state
+                .selected_graph_commit()
+                .map(|commit| commit.id.clone())
+            else {
+                return false;
+            };
+            let sha = oid.as_str().to_string();
+            if ops::copy_to_clipboard(&sha) {
+                let short: String = sha.chars().take(7).collect();
+                ops::show_notice(state, true, format!("copied {short}"), now);
+            } else {
+                ops::show_notice(state, true, format!("SHA {sha}"), now);
+            }
+            true
+        }
+    }
+}
+
 /// Entry point for `rex-explorer git-workspace`.
 pub fn run(
     session: String,
@@ -528,6 +567,7 @@ pub fn run(
     let mut requested_diff: Option<DiffKey> = None;
     let mut submitted_diff: Option<DiffKey> = None;
     let mut loaded_diff: Option<DiffKey> = None;
+    let mut submitted_graph: Option<(u64, usize)> = None;
     let mut last_needs_changes = false;
     let mut view_read_in_flight = false;
     let mut view_read_pending = false;
@@ -596,6 +636,48 @@ pub fn run(
             state.bump_generation();
         }
         let mut query_redraw = false;
+        if matches!(state.view, ViewState::Graph { .. }) && submitted_graph.is_none() {
+            let want_skip = if state.graph.generation != Some(state.generation) {
+                Some(0usize)
+            } else if state.graph.has_more
+                && !state.graph.loading_more
+                && state.graph.error.is_none()
+            {
+                let (_, rows) = crate::viewer::terminal_size().unwrap_or((24, 80));
+                let list_height = render::graph_list_height(rows);
+                let top = match &state.view {
+                    ViewState::Graph { top, .. } => *top,
+                    _ => 0,
+                };
+                let total = state.graph.rows.len();
+                if total > 0 && top + list_height + 40 >= total {
+                    Some(state.graph.commits.len())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(skip) = want_skip {
+                let limit = 200;
+                let generation = state.generation;
+                if reader.submit(ops::ReadJob::GraphPage {
+                    generation,
+                    repo: state.repo.clone(),
+                    skip,
+                    limit,
+                }) {
+                    if skip == 0 {
+                        state.graph.loading = true;
+                        state.graph.error = None;
+                    } else {
+                        state.graph.loading_more = true;
+                    }
+                    submitted_graph = Some((generation, skip));
+                    query_redraw = true;
+                }
+            }
+        }
         let needs_changes = changes_view_needs_query(&state);
         if needs_changes && !last_needs_changes {
             requested_changes_gen = None;
@@ -673,6 +755,41 @@ pub fn run(
                         loaded_changes_gen = Some(generation);
                         state.resolve_pending_file_diff();
                         query_redraw = true;
+                    }
+                }
+                ops::ReadResult::GraphPage {
+                    generation,
+                    repo_root,
+                    skip,
+                    result,
+                } => {
+                    if submitted_graph == Some((generation, skip)) {
+                        submitted_graph = None;
+                    }
+                    if generation != state.generation || repo_root != state.repo.root {
+                        continue;
+                    }
+                    match result {
+                        Ok((page, shallow)) => {
+                            state.graph.apply_page(generation, skip, page, shallow);
+                            if skip == 0 {
+                                state.graph.loading = false;
+                                state.resolve_graph_selection();
+                            } else {
+                                state.graph.loading_more = false;
+                            }
+                            query_redraw = true;
+                        }
+                        Err(error) => {
+                            if skip == 0 {
+                                state.graph.loading = false;
+                                state.graph.generation = Some(generation);
+                            } else {
+                                state.graph.loading_more = false;
+                            }
+                            state.graph.error = Some(error);
+                            query_redraw = true;
+                        }
                     }
                 }
                 ops::ReadResult::Diff {
@@ -947,6 +1064,18 @@ pub fn run(
                                 action,
                                 Instant::now(),
                             );
+                        } else if matches!(state.view, ViewState::Graph { .. }) {
+                            if let Some(action) =
+                                render::graph_action_at(&state, cols, click.row, click.col)
+                            {
+                                redraw = perform_graph_action(&mut state, action, Instant::now());
+                            } else if let Some(oid) = render::graph_row_at(&state, rows, click.row)
+                            {
+                                if let ViewState::Graph { selected, .. } = &mut state.view {
+                                    *selected = Some(oid);
+                                }
+                                redraw = true;
+                            }
                         }
                         redraw
                     }
@@ -978,26 +1107,52 @@ pub fn run(
                         }
                     }
                     input::Intent::Back => state.back(),
-                    input::Intent::SelectUp => {
+                    input::Intent::SelectUp | input::Intent::SelectDown => {
+                        let delta = if matches!(intent, input::Intent::SelectUp) {
+                            -1
+                        } else {
+                            1
+                        };
                         let (rows, _) = crate::viewer::terminal_size().unwrap_or((24, 80));
-                        let changed = state.move_selection(-1);
-                        state.reveal_selected_change(render::changes_list_height(rows));
-                        changed
+                        if matches!(state.view, ViewState::Graph { .. }) {
+                            let changed = state.move_graph_selection(delta);
+                            state.reveal_selected_graph(render::graph_list_height(rows));
+                            changed
+                        } else {
+                            let changed = state.move_selection(delta);
+                            state.reveal_selected_change(render::changes_list_height(rows));
+                            changed
+                        }
                     }
-                    input::Intent::SelectDown => {
-                        let (rows, _) = crate::viewer::terminal_size().unwrap_or((24, 80));
-                        let changed = state.move_selection(1);
-                        state.reveal_selected_change(render::changes_list_height(rows));
-                        changed
+                    input::Intent::Open => {
+                        if matches!(state.view, ViewState::Graph { .. }) {
+                            perform_graph_action(
+                                &mut state,
+                                render::GraphAction::OpenDetails,
+                                Instant::now(),
+                            )
+                        } else {
+                            perform_action(
+                                &mut state,
+                                &writer,
+                                &dialog_tx,
+                                &session,
+                                render::ChangesAction::OpenDiff,
+                                Instant::now(),
+                            )
+                        }
                     }
-                    input::Intent::Open => perform_action(
-                        &mut state,
-                        &writer,
-                        &dialog_tx,
-                        &session,
-                        render::ChangesAction::OpenDiff,
-                        Instant::now(),
-                    ),
+                    input::Intent::CopySha => {
+                        if matches!(state.view, ViewState::Graph { .. }) {
+                            perform_graph_action(
+                                &mut state,
+                                render::GraphAction::CopySha,
+                                Instant::now(),
+                            )
+                        } else {
+                            false
+                        }
+                    }
                     input::Intent::Stage => perform_action(
                         &mut state,
                         &writer,

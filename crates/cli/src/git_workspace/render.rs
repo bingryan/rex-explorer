@@ -5,7 +5,8 @@
 //! between regions, every row ends with `ESC[K`. Dynamic text passes through
 //! [`sanitize_terminal_line`] before any styling is added.
 
-use rex_explorer_core::git::repo::RepoPath;
+use rex_explorer_core::git::refs::{GitRef, RefKind};
+use rex_explorer_core::git::repo::{Oid, RepoPath};
 
 use crate::render::sanitize_terminal_line;
 
@@ -20,11 +21,21 @@ const CHANGES_FOOTER_HINT: &str =
     "s stage · u unstage · d discard · c commit · Enter diff · r refresh · q close";
 const FILE_DIFF_FOOTER_HINT: &str =
     "s stage · u unstage · d discard · b back · r refresh · q close";
+const GRAPH_FOOTER_HINT: &str = "Enter details · y copy SHA · r refresh · q close";
 /// Fixed rows of the Changes view (0-based terminal rows).
 pub const CHANGES_HEADER_ROW: usize = 3;
 pub const CHANGES_ACTIONS_ROW: usize = 4;
 pub const CHANGES_ERROR_ROW: usize = 5;
 pub const CHANGES_LIST_START: usize = 6;
+/// Fixed rows of the Commit Graph view.
+pub const GRAPH_ACTIONS_ROW: usize = 3;
+pub const GRAPH_LIST_START: usize = 4;
+pub const GRAPH_DETAIL_ROWS: usize = 4;
+pub const GRAPH_DETAIL_BLOCK: usize = GRAPH_DETAIL_ROWS + 1;
+pub const GRAPH_MAX_LANES: usize = 10;
+const BRANCH_GLYPH: &str = "\u{e725}";
+const TAG_GLYPH: &str = "\u{f02b}";
+const MERGE_GLYPH: &str = "\u{f419}";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChangesAction {
@@ -34,6 +45,12 @@ pub enum ChangesAction {
     Commit,
     OpenDiff,
     Back,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphAction {
+    OpenDetails,
+    CopySha,
 }
 const CLEAR: &str = "\x1b[2J\x1b[H";
 
@@ -106,6 +123,31 @@ fn green(color: bool, text: &str) -> String {
     } else {
         text.to_string()
     }
+}
+
+fn yellow(color: bool, text: &str) -> String {
+    if color {
+        format!("\x1b[33m{text}\x1b[0m")
+    } else {
+        text.to_string()
+    }
+}
+
+fn bold_cyan(color: bool, text: &str) -> String {
+    if color {
+        format!("\x1b[1;36m{text}\x1b[0m")
+    } else {
+        text.to_string()
+    }
+}
+
+fn lane_color(color: bool, lane: u16, text: &str) -> String {
+    if !color {
+        return text.to_string();
+    }
+    const CODES: [u8; 10] = [36, 35, 33, 32, 34, 31, 96, 95, 93, 92];
+    let code = CODES[lane as usize % CODES.len()];
+    format!("\x1b[{code}m{text}\x1b[0m")
 }
 
 fn pad_len(cols: usize) -> usize {
@@ -249,9 +291,23 @@ fn footer_content(state: &GitWorkspaceState, cols: usize, color: bool) -> String
             red(color, &text)
         };
     }
+    if matches!(state.view, ViewState::Graph { .. }) {
+        if state.graph.loading_more {
+            return dim(color, &truncate_plain("loading more…", width));
+        }
+        if state.graph.generation.is_some() && !state.graph.has_more {
+            let text = if state.graph.shallow {
+                "shallow history"
+            } else {
+                "end of history"
+            };
+            return dim(color, &truncate_plain(text, width));
+        }
+    }
     let hint = match state.view {
         ViewState::Changes { .. } => CHANGES_FOOTER_HINT,
         ViewState::FileDiff { .. } => FILE_DIFF_FOOTER_HINT,
+        ViewState::Graph { .. } => GRAPH_FOOTER_HINT,
         _ => FOOTER_HINT,
     };
     dim(color, &truncate_plain(hint, width))
@@ -756,8 +812,373 @@ fn file_diff_body(state: &GitWorkspaceState, cols: usize, rows: usize, color: bo
     out
 }
 
+fn short_sha(oid: &Oid) -> String {
+    oid.as_str().chars().take(7).collect()
+}
+
+fn rel_time(now: i64, timestamp: i64) -> String {
+    let delta = (now - timestamp).max(0);
+    if delta < 60 {
+        "now".to_string()
+    } else if delta < 3600 {
+        format!("{}m", delta / 60)
+    } else if delta < 86_400 {
+        format!("{}h", delta / 3600)
+    } else if delta < 30 * 86_400 {
+        format!("{}d", delta / 86_400)
+    } else if delta < 365 * 86_400 {
+        format!("{}mo", delta / (30 * 86_400))
+    } else {
+        format!("{}y", delta / (365 * 86_400))
+    }
+}
+
+fn format_date(timestamp: i64) -> String {
+    chrono::DateTime::<chrono::Utc>::from_timestamp(timestamp, 0)
+        .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_default()
+}
+
+fn ref_chips(refs: &[&GitRef], head: Option<&Oid>, color: bool) -> (String, usize) {
+    let mut styled = String::new();
+    let mut len = 0usize;
+    for git_ref in refs {
+        if git_ref.kind == RefKind::Head
+            && refs
+                .iter()
+                .any(|other| other.kind == RefKind::LocalBranch && other.target == git_ref.target)
+        {
+            continue;
+        }
+        let name = sanitize_terminal_line(&git_ref.name);
+        let plain = match git_ref.kind {
+            RefKind::Tag => format!("{TAG_GLYPH} {name}"),
+            RefKind::Head | RefKind::LocalBranch | RefKind::RemoteBranch => {
+                format!("{BRANCH_GLYPH} {name}")
+            }
+        };
+        let is_head = head.is_some_and(|head| head == &git_ref.target);
+        let chip = match git_ref.kind {
+            RefKind::LocalBranch if is_head => bold_cyan(color, &plain),
+            RefKind::LocalBranch => cyan(color, &plain),
+            RefKind::Head => bold_cyan(color, &plain),
+            RefKind::RemoteBranch => dim(color, &plain),
+            RefKind::Tag => yellow(color, &plain),
+        };
+        if len > 0 {
+            styled.push(' ');
+            len += 1;
+        }
+        styled.push_str(&chip);
+        len += chars_len(&plain);
+    }
+    (styled, len)
+}
+
+fn graph_prefix(
+    state: &GitWorkspaceState,
+    row: &rex_explorer_core::git::graph::GraphRow,
+    color: bool,
+) -> (String, usize) {
+    let mut styled = String::new();
+    let mut len = 0usize;
+    for cell in row.cells.iter().take(GRAPH_MAX_LANES) {
+        let glyph = cell.glyph.to_string();
+        styled.push_str(&lane_color(color, cell.lane, &glyph));
+        len += 1;
+        if let Some(right) = cell.right {
+            styled.push_str(&lane_color(color, right, "─"));
+        } else {
+            styled.push(' ');
+        }
+        len += 1;
+    }
+    if row.cells.len() > GRAPH_MAX_LANES {
+        styled.push_str(&dim(color, "…"));
+        len += 1;
+    }
+    let target = state.graph.max_cells.min(GRAPH_MAX_LANES) * 2 + usize::from(state.graph.overflow);
+    if len < target {
+        styled.push_str(&" ".repeat(target - len));
+        len = target;
+    }
+    (styled, len)
+}
+
+fn graph_row_content(
+    state: &GitWorkspaceState,
+    row: &rex_explorer_core::git::graph::GraphRow,
+    cols: usize,
+    color: bool,
+) -> String {
+    let width = content_width(cols);
+    let (prefix, prefix_len) = graph_prefix(state, row, color);
+    let Some(index) = row.commit else {
+        return prefix;
+    };
+    let Some(commit) = state.graph.commits.get(index) else {
+        return prefix;
+    };
+    let selected = matches!(
+        &state.view,
+        ViewState::Graph { selected: Some(oid), .. } if oid == &commit.id
+    );
+    let is_head = state.graph.head.as_ref() == Some(&commit.id);
+    let (refs_styled, refs_len) = if shows_refs(cols) {
+        let refs = state.graph.refs_for(&commit.id);
+        ref_chips(&refs, state.graph.head.as_ref(), color)
+    } else {
+        (String::new(), 0)
+    };
+    let right_plain = if shows_metadata_column(cols) {
+        let now = chrono::Utc::now().timestamp();
+        format!(
+            "{}  {}",
+            rel_time(now, commit.author_time),
+            short_sha(&commit.id)
+        )
+    } else {
+        String::new()
+    };
+    let right_len = chars_len(&right_plain);
+    let right_reserve = if right_len > 0 { right_len + 2 } else { 0 };
+    let subject_budget = width
+        .saturating_sub(prefix_len + refs_len + right_reserve)
+        .max(1);
+    let subject_plain = sanitize_terminal_line(&commit.subject);
+    let subject_text = truncate_plain(&subject_plain, subject_budget);
+    let subject_styled = if selected || is_head {
+        bold(color, &subject_text)
+    } else if commit.parents.len() > 1 {
+        dim(color, &subject_text)
+    } else {
+        subject_text.clone()
+    };
+    let mut line = prefix;
+    line.push_str(&refs_styled);
+    line.push_str(&subject_styled);
+    let line_len = prefix_len + refs_len + chars_len(&subject_text);
+    if right_len > 0 && line_len + 2 + right_len <= width {
+        line.push_str(&" ".repeat(width - line_len - right_len));
+        line.push_str(&dim(color, &right_plain));
+    }
+    line
+}
+
+fn graph_action_list(state: &GitWorkspaceState) -> Vec<(GraphAction, &'static str, bool)> {
+    let enabled = state.selected_graph_commit().is_some();
+    vec![
+        (GraphAction::OpenDetails, "Open details", enabled),
+        (GraphAction::CopySha, "Copy SHA", enabled),
+    ]
+}
+
+fn graph_actions_layout(
+    state: &GitWorkspaceState,
+    cols: usize,
+    color: bool,
+) -> (String, Vec<(GraphAction, usize, usize)>) {
+    let width = content_width(cols);
+    let pad = pad_len(cols);
+    let max_col = pad + width;
+    let mut content = String::new();
+    let mut spans = Vec::new();
+    let mut col = pad;
+    let actions = graph_action_list(state);
+    let total = actions.len();
+    for (index, (action, label, enabled)) in actions.iter().enumerate() {
+        let len = chars_len(label);
+        let sep_len = if index + 1 < total { 3 } else { 0 };
+        if col + len + sep_len > max_col {
+            break;
+        }
+        spans.push((*action, col, col + len));
+        if *enabled {
+            if *action == GraphAction::OpenDetails {
+                content.push_str(&cyan(color, label));
+            } else {
+                content.push_str(label);
+            }
+        } else {
+            content.push_str(&dim(color, label));
+        }
+        col += len;
+        if index + 1 < total {
+            content.push_str(&dim(color, " · "));
+            col += 3;
+        }
+    }
+    (content, spans)
+}
+
+pub fn graph_action_at(
+    state: &GitWorkspaceState,
+    cols: usize,
+    row: usize,
+    col: usize,
+) -> Option<GraphAction> {
+    if row != GRAPH_ACTIONS_ROW {
+        return None;
+    }
+    let (_, spans) = graph_actions_layout(state, cols, false);
+    spans
+        .into_iter()
+        .find(|(action, start, end)| {
+            col >= *start
+                && col < *end
+                && graph_action_list(state)
+                    .iter()
+                    .any(|(a, _, enabled)| a == action && *enabled)
+        })
+        .map(|(action, _, _)| action)
+}
+
+/// Height of the Graph commit list for a pane `rows` high.
+pub fn graph_list_height(rows: usize) -> usize {
+    let rows = rows.max(1);
+    let body_rows = if rows >= 2 { rows - 1 } else { rows };
+    body_rows.saturating_sub(GRAPH_LIST_START + GRAPH_DETAIL_BLOCK)
+}
+
+pub fn graph_row_at(state: &GitWorkspaceState, rows: usize, row: usize) -> Option<Oid> {
+    if row < GRAPH_LIST_START {
+        return None;
+    }
+    let height = graph_list_height(rows);
+    let offset = row - GRAPH_LIST_START;
+    if offset >= height {
+        return None;
+    }
+    let top = match &state.view {
+        ViewState::Graph { top, .. } => *top,
+        _ => 0,
+    };
+    let index = top + offset;
+    let graph_row = state.graph.rows.get(index)?;
+    let commit_index = graph_row.commit?;
+    state
+        .graph
+        .commits
+        .get(commit_index)
+        .map(|commit| commit.id.clone())
+}
+
+fn graph_detail_rows(state: &GitWorkspaceState, cols: usize, color: bool) -> Vec<String> {
+    let width = content_width(cols);
+    let Some(commit) = state.selected_graph_commit() else {
+        return vec![dim(color, &truncate_plain("Select a commit", width))];
+    };
+    let mut rows = Vec::with_capacity(GRAPH_DETAIL_ROWS);
+    rows.push(bold(
+        color,
+        &truncate_plain(&sanitize_terminal_line(&commit.subject), width),
+    ));
+    let meta = format!(
+        "{} · {} · {}",
+        sanitize_terminal_line(&commit.author_name),
+        format_date(commit.author_time),
+        short_sha(&commit.id)
+    );
+    rows.push(dim(color, &truncate_plain(&meta, width)));
+    if shows_refs(cols) {
+        let refs = state.graph.refs_for(&commit.id);
+        let (chips, _) = ref_chips(&refs, state.graph.head.as_ref(), color);
+        rows.push(crate::viewer::clip_line(&chips, width));
+    } else {
+        rows.push(String::new());
+    }
+    let parents = if commit.parents.is_empty() {
+        "root commit".to_string()
+    } else {
+        let parts: Vec<String> = commit
+            .parents
+            .iter()
+            .map(|parent| {
+                let subject = state
+                    .graph
+                    .commit(parent)
+                    .map(|commit| sanitize_terminal_line(&commit.subject))
+                    .unwrap_or_default();
+                if subject.is_empty() {
+                    short_sha(parent)
+                } else {
+                    format!("{} {}", short_sha(parent), subject)
+                }
+            })
+            .collect();
+        let joined = parts.join(" · ");
+        if commit.parents.len() > 1 {
+            format!("{MERGE_GLYPH} {joined}")
+        } else {
+            format!("parent {joined}")
+        }
+    };
+    rows.push(dim(color, &truncate_plain(&parents, width)));
+    rows
+}
+
+fn graph_body(state: &GitWorkspaceState, cols: usize, rows: usize, color: bool) -> Vec<String> {
+    let rows = rows.max(1);
+    let body_rows = if rows >= 2 { rows - 1 } else { rows };
+    let target = body_rows.saturating_sub(GRAPH_ACTIONS_ROW);
+    if target == 0 {
+        return Vec::new();
+    }
+    let width = content_width(cols);
+    let mut out: Vec<String> = Vec::with_capacity(target);
+    let (actions, _) = graph_actions_layout(state, cols, color);
+    out.push(actions);
+    let list_height = graph_list_height(rows);
+    let top = match &state.view {
+        ViewState::Graph { top, .. } => *top,
+        _ => 0,
+    };
+    if state.graph.rows.is_empty() {
+        let message = if state.graph.loading {
+            dim(color, &truncate_plain("Loading history…", width))
+        } else if let Some(error) = &state.graph.error {
+            red(
+                color,
+                &truncate_plain(&format!("error: {}", sanitize_terminal_line(error)), width),
+            )
+        } else {
+            dim(color, &truncate_plain("No commits", width))
+        };
+        out.push(message);
+    } else {
+        for offset in 0..list_height {
+            if out.len() >= target {
+                break;
+            }
+            let index = top + offset;
+            let content = state
+                .graph
+                .rows
+                .get(index)
+                .map(|row| {
+                    crate::viewer::clip_line(&graph_row_content(state, row, cols, color), width)
+                })
+                .unwrap_or_default();
+            out.push(content);
+        }
+    }
+    if out.len() < target {
+        out.push(String::new());
+    }
+    for line in graph_detail_rows(state, cols, color) {
+        if out.len() >= target {
+            break;
+        }
+        out.push(line);
+    }
+    while out.len() < target {
+        out.push(String::new());
+    }
+    out.truncate(target);
+    out
+}
+
 /// Render one full frame at `cols` x `rows`. The frame starts with a clear +
-/// home, separates rows with `\r\n`, and every row ends with `ESC[K`.
 pub fn render_frame(state: &GitWorkspaceState, cols: usize, rows: usize, color: bool) -> String {
     let cols = cols.max(1);
     let rows = rows.max(1);
@@ -792,6 +1213,16 @@ pub fn render_frame(state: &GitWorkspaceState, cols: usize, rows: usize, color: 
         while body.len() < body_rows {
             body.push(finish_row("", cols));
         }
+    } else if matches!(state.view, ViewState::Graph { .. }) {
+        for content in graph_body(state, cols, rows, color) {
+            if body.len() >= body_rows {
+                break;
+            }
+            body.push(finish_row(&content, cols));
+        }
+        while body.len() < body_rows {
+            body.push(finish_row("", cols));
+        }
     } else {
         if body.len() < body_rows {
             body.push(finish_row(&context_content(state, cols, color), cols));
@@ -817,7 +1248,10 @@ mod tests {
     use crate::git_workspace::state::{
         ChangesFilter, ChangesSide, ChangesState, DiffPreview, GitWorkspaceState, Side, ViewState,
     };
+    use rex_explorer_core::git::commit::{CommitPage, GitCommit};
     use rex_explorer_core::git::diff::{DiffPair, DiffSide};
+    use rex_explorer_core::git::graph::{GraphCell, GraphRow};
+    use rex_explorer_core::git::refs::{GitRef, RefKind};
     use rex_explorer_core::git::repo::{Head, Oid, RepoPath, RepositoryContext};
     use rex_explorer_core::git::status::{ChangeKind, FileChange, GitStatus};
     use std::path::PathBuf;
@@ -1435,6 +1869,262 @@ mod tests {
             ViewState::Changes { selected: Some((Side::Unstaged, path)), scroll: 2, .. }
                 if path == &RepoPath::new("b.rs").unwrap()
         ));
+    }
+
+    fn graph_oid(c: char) -> Oid {
+        Oid::new(&c.to_string().repeat(40)).unwrap()
+    }
+
+    fn graph_commit(c: char, parents: &[char], subject: &str, time: i64) -> GitCommit {
+        GitCommit {
+            id: graph_oid(c),
+            parents: parents.iter().map(|p| graph_oid(*p)).collect(),
+            author_name: "Ada".into(),
+            author_email: Some("ada@example.com".into()),
+            author_time: time,
+            subject: subject.into(),
+            body: None,
+        }
+    }
+
+    fn graph_state(
+        commits: Vec<GitCommit>,
+        refs: Vec<GitRef>,
+        head: Option<Oid>,
+    ) -> GitWorkspaceState {
+        let mut state = state_with("main");
+        state.graph.apply_page(
+            0,
+            0,
+            CommitPage {
+                commits,
+                refs,
+                head: head.clone(),
+                has_more: false,
+            },
+            false,
+        );
+        state.view = ViewState::Graph {
+            selected: head,
+            top: 0,
+        };
+        state.resolve_graph_selection();
+        state
+    }
+
+    #[test]
+    fn graph_view_renders_gap_columns_refs_metadata_and_detail_strip() {
+        let id = graph_oid('a');
+        let merge = graph_commit('a', &['b', 'c'], "merge subject", 1_704_067_200);
+        let parent_commit = graph_commit('b', &[], "parent subject", 1_704_067_140);
+        let refs = vec![
+            GitRef {
+                name: "HEAD".into(),
+                kind: RefKind::Head,
+                target: id.clone(),
+            },
+            GitRef {
+                name: "main".into(),
+                kind: RefKind::LocalBranch,
+                target: id.clone(),
+            },
+            GitRef {
+                name: "origin/main".into(),
+                kind: RefKind::RemoteBranch,
+                target: id.clone(),
+            },
+            GitRef {
+                name: "v1.0".into(),
+                kind: RefKind::Tag,
+                target: id.clone(),
+            },
+        ];
+        let mut state = graph_state(vec![merge, parent_commit], refs, Some(id.clone()));
+        state.graph.rows = vec![GraphRow {
+            cells: vec![
+                GraphCell {
+                    glyph: '├',
+                    lane: 0,
+                    right: Some(1),
+                },
+                GraphCell {
+                    glyph: '┼',
+                    lane: 1,
+                    right: Some(2),
+                },
+                GraphCell {
+                    glyph: '╮',
+                    lane: 2,
+                    right: None,
+                },
+            ],
+            commit: Some(0),
+        }];
+        state.graph.max_cells = 3;
+        state.graph.overflow = false;
+        let frame = render_frame(&state, 80, 24, true);
+        let rows = rows_of(&frame);
+        let plain = strip_ansi(&rows.join("\n"));
+        assert!(plain.contains("├─┼─╮"), "gap-column graph row: {plain}");
+        assert!(
+            plain.contains("\u{e725} main"),
+            "branch chip with glyph: {plain}"
+        );
+        assert!(plain.contains("\u{f02b} v1.0"), "tag chip: {plain}");
+        assert!(plain.contains("origin/main"), "remote chip: {plain}");
+        assert!(frame.contains("\x1b[1;36m"), "HEAD branch bold cyan");
+        assert!(frame.contains("\x1b[33m"), "tag yellow");
+        assert!(frame.contains("aaaaaaa"), "short sha in metadata/detail");
+        assert!(
+            plain.contains("\u{f419}"),
+            "merge detail strip glyph: {plain}"
+        );
+        assert!(plain.contains("parent subject"), "parent subject: {plain}");
+
+        // Width tiers: metadata hidden below 64, refs hidden below 40.
+        let wide = strip_ansi(&rows_of(&render_frame(&state, 80, 24, false)).join("\n"));
+        assert!(wide.contains("aaaaaaa"), "wide shows short sha");
+        let medium_frame = render_frame(&state, 60, 24, false);
+        let medium = strip_ansi(&rows_of(&medium_frame).join("\n"));
+        let medium_row = rows_of(&medium_frame)
+            .into_iter()
+            .find(|row| row.contains("merge subject"))
+            .unwrap();
+        assert!(
+            !medium_row.contains("aaaaaaa"),
+            "row metadata hidden at 60 cols: {medium_row:?}"
+        );
+        assert!(medium.contains("main"), "refs stay at 60 cols");
+        let narrow = strip_ansi(&rows_of(&render_frame(&state, 35, 24, false)).join("\n"));
+        assert!(!narrow.contains("main"), "refs hidden at 35 cols: {narrow}");
+        assert!(narrow.contains("merge subject"), "subject stays");
+    }
+
+    #[test]
+    fn graph_lane_cap_renders_ellipsis_and_limits_cells() {
+        let commit = graph_commit('a', &[], "subject", 1_704_067_200);
+        let mut state = graph_state(vec![commit], vec![], Some(graph_oid('a')));
+        state.graph.rows = vec![GraphRow {
+            cells: (0..12)
+                .map(|lane| GraphCell {
+                    glyph: '│',
+                    lane,
+                    right: None,
+                })
+                .collect(),
+            commit: Some(0),
+        }];
+        state.graph.max_cells = 10;
+        state.graph.overflow = true;
+        let frame = render_frame(&state, 100, 20, false);
+        let rows = rows_of(&frame);
+        let graph_row = rows
+            .iter()
+            .find(|row| row.contains('…'))
+            .expect("ellipsis row");
+        assert_eq!(graph_row.matches('│').count(), 10, "{graph_row:?}");
+        assert!(graph_row.contains('…'), "{graph_row:?}");
+    }
+
+    #[test]
+    fn graph_selection_bolds_oid_after_refresh_prepends_commit() {
+        let mut state = graph_state(
+            vec![
+                graph_commit('b', &['a'], "B subject", 1_704_067_200),
+                graph_commit('a', &[], "A subject", 1_704_067_140),
+            ],
+            vec![],
+            Some(graph_oid('b')),
+        );
+        if let ViewState::Graph { selected, .. } = &mut state.view {
+            *selected = Some(graph_oid('a'));
+        }
+        state.graph.apply_page(
+            1,
+            0,
+            CommitPage {
+                commits: vec![
+                    graph_commit('c', &['b'], "C subject", 1_704_067_260),
+                    graph_commit('b', &['a'], "B subject", 1_704_067_200),
+                    graph_commit('a', &[], "A subject", 1_704_067_140),
+                ],
+                refs: vec![],
+                head: Some(graph_oid('c')),
+                has_more: false,
+            },
+            false,
+        );
+        state.resolve_graph_selection();
+        let frame = render_frame(&state, 80, 20, true);
+        let row = rows_of(&frame)
+            .into_iter()
+            .find(|row| row.contains("A subject"))
+            .unwrap();
+        assert!(row.contains("\x1b[1m"), "selected A stays bold: {row:?}");
+    }
+
+    #[test]
+    fn graph_footer_reports_loading_end_and_shallow_history() {
+        let mut state = graph_state(
+            vec![graph_commit('a', &[], "A", 1_704_067_200)],
+            vec![],
+            Some(graph_oid('a')),
+        );
+        state.graph.has_more = true;
+        state.graph.loading_more = true;
+        let frame = render_frame(&state, 80, 16, false);
+        assert!(
+            rows_of(&frame).last().unwrap().contains("loading more…"),
+            "{frame}"
+        );
+        state.graph.loading_more = false;
+        state.graph.has_more = false;
+        let frame = render_frame(&state, 80, 16, false);
+        assert!(
+            rows_of(&frame).last().unwrap().contains("end of history"),
+            "{frame}"
+        );
+        state.graph.shallow = true;
+        let frame = render_frame(&state, 80, 16, false);
+        assert!(
+            rows_of(&frame).last().unwrap().contains("shallow history"),
+            "{frame}"
+        );
+    }
+
+    #[test]
+    fn graph_hit_testing_finds_rows_and_actions() {
+        let state = graph_state(
+            vec![
+                graph_commit('b', &['a'], "B subject", 1_704_067_200),
+                graph_commit('a', &[], "A subject", 1_704_067_140),
+            ],
+            vec![],
+            Some(graph_oid('b')),
+        );
+        let cols = 100;
+        let rows = 24;
+        let frame = render_frame(&state, cols, rows, false);
+        let rows_of_frame = rows_of(&frame);
+        let actions = strip_ansi(rows_of_frame[GRAPH_ACTIONS_ROW]);
+        let open_col = actions.find("Open details").unwrap();
+        assert_eq!(
+            graph_action_at(&state, cols, GRAPH_ACTIONS_ROW, open_col),
+            Some(GraphAction::OpenDetails)
+        );
+        let copy_col = actions.find("Copy SHA").unwrap();
+        assert_eq!(
+            graph_action_at(&state, cols, GRAPH_ACTIONS_ROW, copy_col),
+            Some(GraphAction::CopySha)
+        );
+        assert_eq!(
+            graph_row_at(&state, rows, GRAPH_LIST_START),
+            Some(graph_oid('b'))
+        );
+        assert_eq!(
+            graph_row_at(&state, rows, GRAPH_LIST_START + 1),
+            Some(graph_oid('a'))
+        );
     }
 
     #[test]

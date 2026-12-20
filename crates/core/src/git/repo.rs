@@ -133,6 +133,17 @@ impl RepositoryContext {
     }
 }
 
+/// Whether the repository is a shallow clone.
+pub fn is_shallow(root: &Path) -> bool {
+    match GitCommand::read(root, ["rev-parse", "--is-shallow-repository"])
+        .timeout(TIMEOUT_PROBE)
+        .run()
+    {
+        Ok(out) if !out.truncated => String::from_utf8_lossy(&out.stdout).trim() == "true",
+        _ => false,
+    }
+}
+
 /// Discover the repository containing `path`.
 pub fn discover(path: &Path) -> Result<RepositoryContext, GitError> {
     let out = GitCommand::read(

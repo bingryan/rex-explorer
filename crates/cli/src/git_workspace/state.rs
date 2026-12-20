@@ -1,6 +1,9 @@
 //! Workspace pane state: repository context, active view, and the Back stack.
 
+use rex_explorer_core::git::commit::{CommitPage, GitCommit};
 use rex_explorer_core::git::diff::{DiffPair, DiffSide};
+use rex_explorer_core::git::graph::{GraphBuilder, GraphRow};
+use rex_explorer_core::git::refs::GitRef;
 use rex_explorer_core::git::repo::{Head, Oid, RepoPath, RepositoryContext};
 use rex_explorer_core::git::status::{ChangeKind, GitStatus};
 
@@ -251,6 +254,104 @@ pub struct FileDiffView {
     pub old_path: Option<RepoPath>,
 }
 
+/// Commit Graph query state: pages stitched incrementally with one carried
+/// [`GraphBuilder`], plus refs/HEAD for decorations.
+#[derive(Debug, Clone, Default)]
+pub struct GraphState {
+    pub commits: Vec<GitCommit>,
+    pub refs: Vec<GitRef>,
+    pub head: Option<Oid>,
+    pub rows: Vec<GraphRow>,
+    pub builder: GraphBuilder,
+    pub has_more: bool,
+    pub shallow: bool,
+    pub loading: bool,
+    pub loading_more: bool,
+    pub error: Option<String>,
+    pub generation: Option<u64>,
+    pub max_cells: usize,
+    pub overflow: bool,
+}
+
+impl GraphState {
+    /// Append one loaded page (skip 0 resets the accumulated history).
+    pub fn apply_page(&mut self, generation: u64, skip: usize, page: CommitPage, shallow: bool) {
+        if skip == 0 {
+            self.commits.clear();
+            self.rows.clear();
+            self.max_cells = 0;
+            self.overflow = false;
+            self.builder = GraphBuilder::new().with_head(page.head.as_ref());
+            self.refs = page.refs.clone();
+            self.head = page.head.clone();
+            self.shallow = shallow;
+            self.generation = Some(generation);
+            self.loading = false;
+            self.loading_more = false;
+            self.error = None;
+        }
+        let new_rows = self.builder.rows(&page.commits);
+        for row in &new_rows {
+            let cells = row.cells.len();
+            self.max_cells = self.max_cells.max(cells.min(10));
+            if cells > 10 {
+                self.overflow = true;
+            }
+        }
+        self.rows.extend(new_rows);
+        self.commits.extend(page.commits);
+        self.has_more = page.has_more;
+        if skip > 0 {
+            self.loading_more = false;
+            self.error = None;
+        }
+    }
+
+    pub fn commit(&self, oid: &Oid) -> Option<&GitCommit> {
+        self.commits.iter().find(|commit| &commit.id == oid)
+    }
+
+    pub fn refs_for(&self, oid: &Oid) -> Vec<&GitRef> {
+        self.refs
+            .iter()
+            .filter(|git_ref| &git_ref.target == oid)
+            .collect()
+    }
+
+    /// Row index (including connector rows) of the commit with `oid`.
+    pub fn row_index_for(&self, oid: &Oid) -> Option<usize> {
+        let commit_index = self.commits.iter().position(|commit| &commit.id == oid)?;
+        self.rows
+            .iter()
+            .position(|row| row.commit == Some(commit_index))
+    }
+
+    /// Commits matching a search query in the loaded pages: subject or
+    /// author substring, or SHA prefix (case-insensitive).
+    pub fn matching_commits(&self, query: &str) -> Vec<Oid> {
+        let needle = query.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        self.commits
+            .iter()
+            .filter(|commit| commit_matches(commit, &needle))
+            .map(|commit| commit.id.clone())
+            .collect()
+    }
+}
+
+/// Case-insensitive commit search predicate; `needle` must be lowercase.
+pub fn commit_matches(commit: &GitCommit, needle: &str) -> bool {
+    commit.id.as_str().starts_with(needle)
+        || commit.subject.to_ascii_lowercase().contains(needle)
+        || commit.author_name.to_ascii_lowercase().contains(needle)
+        || commit
+            .author_email
+            .as_ref()
+            .is_some_and(|email| email.to_ascii_lowercase().contains(needle))
+}
+
 /// Changes-view query state (last good data kept across errors).
 #[derive(Debug, Clone, Default)]
 pub struct ChangesState {
@@ -276,6 +377,8 @@ pub struct GitWorkspaceState {
     pub op: OperationState,
     /// Changes query/preview state.
     pub changes: ChangesState,
+    /// Commit Graph pages, refs, and computed rows.
+    pub graph: GraphState,
     /// File Diff view data (B4b).
     pub file_diff: FileDiffView,
     /// A sidebar file click waiting for status to resolve its pair.
@@ -298,6 +401,7 @@ impl GitWorkspaceState {
             block_id: None,
             op: OperationState::default(),
             changes: ChangesState::default(),
+            graph: GraphState::default(),
             file_diff: FileDiffView::default(),
             pending_file_diff: None,
         }
@@ -343,6 +447,7 @@ impl GitWorkspaceState {
         self.back.clear();
         self.view = default_view();
         self.changes = ChangesState::default();
+        self.graph = GraphState::default();
         self.file_diff = FileDiffView::default();
         self.pending_file_diff = None;
     }
@@ -560,6 +665,76 @@ impl GitWorkspaceState {
             scroll: 0,
         });
         true
+    }
+
+    /// Default the Graph selection to HEAD (or the newest commit) when none
+    /// is stored; an existing oid selection survives refreshes.
+    pub fn resolve_graph_selection(&mut self) {
+        let Some(first) = self.graph.commits.first().map(|commit| commit.id.clone()) else {
+            return;
+        };
+        let default = self.graph.head.clone().unwrap_or(first);
+        if let ViewState::Graph { selected, .. } = &mut self.view
+            && selected.is_none()
+        {
+            *selected = Some(default);
+        }
+    }
+
+    pub fn selected_graph_commit(&self) -> Option<&GitCommit> {
+        let ViewState::Graph { selected, .. } = &self.view else {
+            return None;
+        };
+        selected.as_ref().and_then(|oid| self.graph.commit(oid))
+    }
+
+    /// Move the Graph selection by `delta` commits. Returns whether the
+    /// selection changed.
+    pub fn move_graph_selection(&mut self, delta: isize) -> bool {
+        if self.graph.commits.is_empty() {
+            return false;
+        }
+        let current = self.selected_graph_commit().map(|commit| commit.id.clone());
+        let index = current
+            .as_ref()
+            .and_then(|oid| self.graph.commits.iter().position(|c| &c.id == oid));
+        let next = match index {
+            Some(i) if delta < 0 => i.saturating_sub(delta.unsigned_abs()),
+            Some(i) if delta > 0 => (i + delta as usize).min(self.graph.commits.len() - 1),
+            Some(i) => i,
+            None => 0,
+        };
+        let oid = self.graph.commits[next].id.clone();
+        if current.as_ref() == Some(&oid) {
+            return false;
+        }
+        if let ViewState::Graph { selected, .. } = &mut self.view {
+            *selected = Some(oid);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Keep the selected Graph commit inside the visible row window.
+    pub fn reveal_selected_graph(&mut self, list_height: usize) {
+        if list_height == 0 {
+            return;
+        }
+        let ViewState::Graph { selected, top } = &mut self.view else {
+            return;
+        };
+        let Some(oid) = selected.clone() else {
+            return;
+        };
+        let Some(row) = self.graph.row_index_for(&oid) else {
+            return;
+        };
+        if row < *top {
+            *top = row;
+        } else if row >= *top + list_height {
+            *top = row + 1 - list_height;
+        }
     }
 
     /// Move the Changes selection by `delta` file rows. Returns whether the
@@ -824,6 +999,141 @@ mod tests {
         });
         state.scroll_by(5);
         assert!(matches!(state.view, ViewState::Graph { top: 5, .. }));
+    }
+
+    fn graph_commit(id: char, parents: &[char], subject: &str) -> GitCommit {
+        GitCommit {
+            id: oid(id as u32),
+            parents: parents.iter().map(|c| oid(*c as u32)).collect(),
+            author_name: "Ada".into(),
+            author_email: Some("ada@example.com".into()),
+            author_time: 1_704_067_200,
+            subject: subject.into(),
+            body: None,
+        }
+    }
+
+    #[test]
+    fn graph_pages_stitch_identically_to_one_run() {
+        let commits = vec![
+            graph_commit('c', &['b'], "C"),
+            graph_commit('b', &['a'], "B"),
+            graph_commit('a', &[], "A"),
+        ];
+        let mut stitched = GraphState::default();
+        stitched.apply_page(
+            1,
+            0,
+            CommitPage {
+                commits: commits[..2].to_vec(),
+                refs: vec![],
+                head: Some(oid('c' as u32)),
+                has_more: true,
+            },
+            false,
+        );
+        stitched.apply_page(
+            1,
+            2,
+            CommitPage {
+                commits: commits[2..].to_vec(),
+                refs: vec![],
+                head: Some(oid('c' as u32)),
+                has_more: false,
+            },
+            false,
+        );
+        let mut one_run = GraphState::default();
+        one_run.apply_page(
+            1,
+            0,
+            CommitPage {
+                commits,
+                refs: vec![],
+                head: Some(oid('c' as u32)),
+                has_more: false,
+            },
+            false,
+        );
+        assert_eq!(stitched.rows, one_run.rows);
+        assert_eq!(stitched.commits.len(), 3);
+        assert!(!stitched.has_more);
+    }
+
+    #[test]
+    fn graph_selection_survives_refresh_that_prepends_a_commit() {
+        let mut state = GitWorkspaceState::new(repo("r", "main"));
+        let page = CommitPage {
+            commits: vec![graph_commit('b', &['a'], "B"), graph_commit('a', &[], "A")],
+            refs: vec![],
+            head: Some(oid('b' as u32)),
+            has_more: false,
+        };
+        state.graph.apply_page(1, 0, page, false);
+        state.view = ViewState::Graph {
+            selected: None,
+            top: 0,
+        };
+        state.resolve_graph_selection();
+        assert_eq!(
+            state.selected_graph_commit().map(|c| c.subject.as_str()),
+            Some("B")
+        );
+        if let ViewState::Graph { selected, .. } = &mut state.view {
+            *selected = Some(oid('a' as u32));
+        }
+        let refresh = CommitPage {
+            commits: vec![
+                graph_commit('c', &['b'], "C"),
+                graph_commit('b', &['a'], "B"),
+                graph_commit('a', &[], "A"),
+            ],
+            refs: vec![],
+            head: Some(oid('c' as u32)),
+            has_more: false,
+        };
+        state.graph.apply_page(2, 0, refresh, false);
+        state.resolve_graph_selection();
+        assert_eq!(
+            state.selected_graph_commit().map(|c| c.subject.as_str()),
+            Some("A"),
+            "selection is by oid, not row index"
+        );
+    }
+
+    #[test]
+    fn graph_selection_moves_and_reveals() {
+        let mut state = GitWorkspaceState::new(repo("r", "main"));
+        let page = CommitPage {
+            commits: vec![
+                graph_commit('d', &['c'], "D"),
+                graph_commit('c', &['b'], "C"),
+                graph_commit('b', &['a'], "B"),
+                graph_commit('a', &[], "A"),
+            ],
+            refs: vec![],
+            head: Some(oid('d' as u32)),
+            has_more: false,
+        };
+        state.graph.apply_page(1, 0, page, false);
+        state.view = ViewState::Graph {
+            selected: Some(oid('d' as u32)),
+            top: 0,
+        };
+        assert!(state.move_graph_selection(1));
+        assert_eq!(
+            state.selected_graph_commit().map(|c| c.subject.as_str()),
+            Some("C")
+        );
+        assert!(state.move_graph_selection(10));
+        assert_eq!(
+            state.selected_graph_commit().map(|c| c.subject.as_str()),
+            Some("A")
+        );
+        state.reveal_selected_graph(2);
+        if let ViewState::Graph { top, .. } = &state.view {
+            assert_eq!(*top, 2, "selected row 3 is revealed with height 2");
+        }
     }
 
     #[test]
