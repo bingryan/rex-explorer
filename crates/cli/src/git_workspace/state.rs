@@ -827,12 +827,24 @@ impl GitWorkspaceState {
     }
 
     /// The file a File Diff view is showing, with its changes side when it is
-    /// a work-tree pair.
+    /// a work-tree pair. Conflicted files share the index→work-tree pair with
+    /// unstaged files, so the loaded status disambiguates them.
     pub fn file_diff_target(&self) -> Option<(ChangesSide, RepoPath)> {
         let ViewState::FileDiff { pair, path, .. } = &self.view else {
             return None;
         };
         let side = Self::side_for_pair(pair)?;
+        let side = if side == ChangesSide::Unstaged
+            && self
+                .changes
+                .status
+                .as_ref()
+                .is_some_and(|status| status.conflicted.iter().any(|p| p == path))
+        {
+            ChangesSide::Conflicted
+        } else {
+            side
+        };
         Some((side, path.clone()))
     }
 

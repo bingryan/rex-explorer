@@ -20,13 +20,10 @@ pub const ICON: char = '\u{e702}';
 const LEFT_PAD: &str = "  ";
 const RIGHT_PAD: &str = "  ";
 pub const TITLE_CONTROLS: &str = "—   ⤢   ✕";
-const CHANGES_FOOTER_HINT: &str =
-    "s stage · u unstage · d discard · c commit · Enter diff · r refresh · q close";
-const FILE_DIFF_FOOTER_HINT: &str =
-    "s stage · u unstage · d discard · b back · r refresh · q close";
 const GRAPH_FOOTER_HINT: &str =
     "Enter details · y copy SHA · / find · n next · r refresh · q close";
 const COMMIT_FOOTER_HINT: &str = "y copy SHA · Enter diff · b back · r refresh · q close";
+const CONFLICT_NOTE: &str = "resolve the conflict in your editor";
 /// Fixed rows of the Changes view (0-based terminal rows).
 pub const CHANGES_HEADER_ROW: usize = 3;
 pub const CHANGES_ACTIONS_ROW: usize = 4;
@@ -292,12 +289,31 @@ fn footer_content(state: &GitWorkspaceState, cols: usize, palette: Palette) -> S
         }
     }
     let hint = match state.view {
-        ViewState::Changes { .. } => CHANGES_FOOTER_HINT,
-        ViewState::FileDiff { .. } => FILE_DIFF_FOOTER_HINT,
-        ViewState::Graph { .. } => GRAPH_FOOTER_HINT,
-        ViewState::Commit { .. } => COMMIT_FOOTER_HINT,
+        ViewState::Changes { .. } => action_hints(&changes_action_list(state)),
+        ViewState::FileDiff { .. } => action_hints(&file_diff_action_list(state)),
+        ViewState::Graph { .. } => GRAPH_FOOTER_HINT.to_string(),
+        ViewState::Commit { .. } => COMMIT_FOOTER_HINT.to_string(),
     };
-    palette.dim(&truncate_plain(hint, width))
+    palette.dim(&truncate_plain(&hint, width))
+}
+
+/// Footer key hints for the actions actually offered (enabled) in this view.
+fn action_hints(actions: &[(ChangesAction, &'static str, bool)]) -> String {
+    let mut parts: Vec<&str> = actions
+        .iter()
+        .filter(|(_, _, enabled)| *enabled)
+        .map(|(action, _, _)| match action {
+            ChangesAction::Stage => "s stage",
+            ChangesAction::Unstage => "u unstage",
+            ChangesAction::Discard => "d discard",
+            ChangesAction::Commit => "c commit",
+            ChangesAction::OpenDiff => "Enter diff",
+            ChangesAction::Back => "b back",
+        })
+        .collect();
+    parts.push("r refresh");
+    parts.push("q close");
+    parts.join(" · ")
 }
 
 fn plural_files(count: usize) -> String {
@@ -340,7 +356,7 @@ pub fn changes_action_enabled(state: &GitWorkspaceState, action: ChangesAction) 
     match action {
         ChangesAction::Stage => selected
             .as_ref()
-            .is_some_and(|row| row.side != ChangesSide::Staged),
+            .is_some_and(|row| !matches!(row.side, ChangesSide::Staged | ChangesSide::Conflicted)),
         ChangesAction::Unstage => selected
             .as_ref()
             .is_some_and(|row| row.side == ChangesSide::Staged),
@@ -359,23 +375,24 @@ pub fn changes_action_enabled(state: &GitWorkspaceState, action: ChangesAction) 
 
 fn changes_action_list(state: &GitWorkspaceState) -> Vec<(ChangesAction, &'static str, bool)> {
     let selected = state.selected_change();
-    let mut list = vec![
-        (
+    let side = selected.as_ref().map(|row| row.side);
+    let mut list = Vec::new();
+    if side != Some(ChangesSide::Conflicted) {
+        list.push((
             ChangesAction::Stage,
             "Stage",
             changes_action_enabled(state, ChangesAction::Stage),
-        ),
-        (
+        ));
+    }
+    if !matches!(side, Some(ChangesSide::Untracked | ChangesSide::Conflicted)) {
+        list.push((
             ChangesAction::Unstage,
             "Unstage",
             changes_action_enabled(state, ChangesAction::Unstage),
-        ),
-    ];
+        ));
+    }
     // Discard is only meaningful on the unstaged side; hidden elsewhere.
-    if selected
-        .as_ref()
-        .is_some_and(|row| row.side == ChangesSide::Unstaged)
-    {
+    if side == Some(ChangesSide::Unstaged) {
         list.push((
             ChangesAction::Discard,
             "Discard…",
@@ -430,7 +447,42 @@ fn changes_actions_layout(
             col += 3;
         }
     }
+    if state
+        .selected_change()
+        .is_some_and(|row| row.side == ChangesSide::Conflicted)
+    {
+        push_note(
+            palette,
+            &mut content,
+            &mut col,
+            max_col,
+            &spans,
+            CONFLICT_NOTE,
+        );
+    }
     (content, spans)
+}
+
+/// Append a dim note after the action links when it fits.
+fn push_note(
+    palette: Palette,
+    content: &mut String,
+    col: &mut usize,
+    max_col: usize,
+    spans: &[(ChangesAction, usize, usize)],
+    note: &str,
+) {
+    let sep_len = if spans.is_empty() { 0 } else { 3 };
+    let len = chars_len(note);
+    if *col + sep_len + len > max_col {
+        return;
+    }
+    if sep_len > 0 {
+        content.push_str(&palette.dim(" · "));
+        *col += sep_len;
+    }
+    content.push_str(&palette.dim(note));
+    *col += len;
 }
 
 /// Which action link (if any) occupies `col` on `row` in the Changes view.
@@ -681,14 +733,20 @@ fn file_diff_action_list(state: &GitWorkspaceState) -> Vec<(ChangesAction, &'sta
     let target = state.file_diff_target();
     let mut list = Vec::new();
     if let Some((side, _)) = &target {
-        list.push((ChangesAction::Stage, "Stage", *side != ChangesSide::Staged));
-        list.push((
-            ChangesAction::Unstage,
-            "Unstage",
-            *side == ChangesSide::Staged,
-        ));
-        if *side == ChangesSide::Unstaged {
-            list.push((ChangesAction::Discard, "Discard…", true));
+        match side {
+            ChangesSide::Staged => {
+                list.push((ChangesAction::Stage, "Stage", false));
+                list.push((ChangesAction::Unstage, "Unstage", true));
+            }
+            ChangesSide::Unstaged => {
+                list.push((ChangesAction::Stage, "Stage", true));
+                list.push((ChangesAction::Unstage, "Unstage", false));
+                list.push((ChangesAction::Discard, "Discard…", true));
+            }
+            ChangesSide::Untracked => {
+                list.push((ChangesAction::Stage, "Stage", true));
+            }
+            ChangesSide::Conflicted => {}
         }
     }
     list.push((ChangesAction::Back, "Back", true));
@@ -729,6 +787,16 @@ fn file_diff_actions_layout(
             content.push_str(&palette.dim(" · "));
             col += 3;
         }
+    }
+    if matches!(state.file_diff_target(), Some((ChangesSide::Conflicted, _))) {
+        push_note(
+            palette,
+            &mut content,
+            &mut col,
+            max_col,
+            &spans,
+            CONFLICT_NOTE,
+        );
     }
     (content, spans)
 }
@@ -2972,6 +3040,7 @@ mod tests {
         let frame = render_frame(&state, 100, 12, false);
         let actions = rows_of(&frame)[CHANGES_ACTIONS_ROW];
         assert!(!actions.contains("Discard…"), "Discard hidden: {actions:?}");
+        assert!(!actions.contains("Unstage"), "Unstage hidden: {actions:?}");
         assert!(file_diff_action_enabled(&state, ChangesAction::Stage));
 
         let cols = 100;
@@ -2981,6 +3050,161 @@ mod tests {
             file_diff_action_at(&state, cols, CHANGES_ACTIONS_ROW, back_col),
             Some(ChangesAction::Back)
         );
+    }
+
+    #[test]
+    fn conflicted_file_diff_has_no_stage_or_discard_and_shows_note() {
+        let mut state = changes_state();
+        state.view = ViewState::Changes {
+            filter: ChangesFilter::All,
+            selected: Some((Side::Unstaged, RepoPath::new("conflict.txt").unwrap())),
+            scroll: 0,
+        };
+        let pair = state.pair_for(ChangesSide::Unstaged);
+        state.push_view(ViewState::FileDiff {
+            pair,
+            path: RepoPath::new("conflict.txt").unwrap(),
+            scroll: 0,
+        });
+        assert_eq!(
+            state.file_diff_target(),
+            Some((
+                ChangesSide::Conflicted,
+                RepoPath::new("conflict.txt").unwrap()
+            ))
+        );
+        assert!(!file_diff_action_enabled(&state, ChangesAction::Stage));
+        assert!(!file_diff_action_enabled(&state, ChangesAction::Unstage));
+        assert!(!file_diff_action_enabled(&state, ChangesAction::Discard));
+        assert!(file_diff_action_enabled(&state, ChangesAction::Back));
+        let frame = render_frame(&state, 100, 12, false);
+        let actions = strip_ansi(rows_of(&frame)[CHANGES_ACTIONS_ROW]);
+        assert!(!actions.contains("Unstage"), "{actions:?}");
+        assert!(!actions.contains("Stage"), "{actions:?}");
+        assert!(!actions.contains("Discard"), "{actions:?}");
+        assert!(
+            actions.contains("resolve the conflict in your editor"),
+            "{actions:?}"
+        );
+        let footer = strip_ansi(rows_of(&frame).last().unwrap());
+        assert!(footer.contains("b back"), "{footer:?}");
+        assert!(!footer.contains("s stage"), "{footer:?}");
+        assert!(!footer.contains("d discard"), "{footer:?}");
+    }
+
+    #[test]
+    fn conflicted_changes_row_hides_stage_and_discard() {
+        let mut state = changes_state();
+        state.view = ViewState::Changes {
+            filter: ChangesFilter::All,
+            selected: Some((Side::Unstaged, RepoPath::new("conflict.txt").unwrap())),
+            scroll: 0,
+        };
+        assert!(!changes_action_enabled(&state, ChangesAction::Stage));
+        assert!(!changes_action_enabled(&state, ChangesAction::Discard));
+        let frame = render_frame(&state, 100, 30, false);
+        let actions = strip_ansi(rows_of(&frame)[CHANGES_ACTIONS_ROW]);
+        assert!(!actions.contains("Stage"), "{actions:?}");
+        assert!(!actions.contains("Discard"), "{actions:?}");
+        assert!(
+            actions.contains("resolve the conflict in your editor"),
+            "{actions:?}"
+        );
+        let footer = strip_ansi(rows_of(&frame).last().unwrap());
+        assert!(!footer.contains("s stage"), "{footer:?}");
+        assert!(footer.contains("Enter diff"), "{footer:?}");
+    }
+
+    #[test]
+    fn untracked_rows_hide_unstage_and_hints_follow_actions() {
+        let mut state = changes_state();
+        state.view = ViewState::Changes {
+            filter: ChangesFilter::All,
+            selected: Some((Side::Unstaged, RepoPath::new("untracked.txt").unwrap())),
+            scroll: 0,
+        };
+        let frame = render_frame(&state, 100, 30, false);
+        let actions = strip_ansi(rows_of(&frame)[CHANGES_ACTIONS_ROW]);
+        assert!(!actions.contains("Unstage"), "{actions:?}");
+        assert!(actions.contains("Stage"), "{actions:?}");
+        let footer = strip_ansi(rows_of(&frame).last().unwrap());
+        assert!(!footer.contains("u unstage"), "{footer:?}");
+        assert!(footer.contains("s stage"), "{footer:?}");
+
+        let pair = state.pair_for(ChangesSide::Untracked);
+        state.push_view(ViewState::FileDiff {
+            pair,
+            path: RepoPath::new("untracked.txt").unwrap(),
+            scroll: 0,
+        });
+        let frame = render_frame(&state, 100, 12, false);
+        let actions = strip_ansi(rows_of(&frame)[CHANGES_ACTIONS_ROW]);
+        assert!(!actions.contains("Unstage"), "{actions:?}");
+        assert!(actions.contains("Stage"), "{actions:?}");
+        assert!(!actions.contains("Discard"), "{actions:?}");
+        let footer = strip_ansi(rows_of(&frame).last().unwrap());
+        assert!(
+            footer.contains("s stage · b back · r refresh · q close"),
+            "{footer:?}"
+        );
+    }
+
+    #[test]
+    fn footer_hints_list_only_offered_actions() {
+        let mut state = changes_state();
+        let frame = render_frame(&state, 100, 24, false);
+        let footer = strip_ansi(rows_of(&frame).last().unwrap());
+        assert!(
+            footer.contains("s stage · d discard · c commit · Enter diff · r refresh · q close"),
+            "{footer:?}"
+        );
+
+        state.view = ViewState::Changes {
+            filter: ChangesFilter::All,
+            selected: Some((Side::Staged, RepoPath::new("a.rs").unwrap())),
+            scroll: 0,
+        };
+        let frame = render_frame(&state, 100, 24, false);
+        let footer = strip_ansi(rows_of(&frame).last().unwrap());
+        assert!(
+            footer.contains("u unstage · c commit · Enter diff"),
+            "{footer:?}"
+        );
+        assert!(!footer.contains("s stage"), "{footer:?}");
+
+        let pair = state.pair_for(ChangesSide::Staged);
+        state.push_view(ViewState::FileDiff {
+            pair,
+            path: RepoPath::new("a.rs").unwrap(),
+            scroll: 0,
+        });
+        let frame = render_frame(&state, 100, 12, false);
+        let footer = strip_ansi(rows_of(&frame).last().unwrap());
+        assert!(
+            footer.contains("u unstage · b back · r refresh · q close"),
+            "{footer:?}"
+        );
+        assert!(!footer.contains("s stage"), "{footer:?}");
+    }
+
+    #[test]
+    fn file_diff_loading_row_names_the_new_path() {
+        let mut state = changes_state();
+        let pair = state.pair_for(ChangesSide::Unstaged);
+        state.push_view(ViewState::FileDiff {
+            pair,
+            path: RepoPath::new("a.rs").unwrap(),
+            scroll: 0,
+        });
+        state.file_diff.loading = true;
+        state.file_diff.file = None;
+        state.file_diff.pair = None;
+        state.file_diff.path = None;
+        let frame = render_frame(&state, 100, 12, false);
+        let plain = strip_ansi(&rows_of(&frame).join("\n"));
+        assert!(plain.contains("a.rs"), "{plain}");
+        assert!(plain.contains("Loading diff…"), "{plain}");
+        assert!(!plain.contains("old-content"), "{plain}");
     }
 
     fn has_sgr(text: &str) -> bool {

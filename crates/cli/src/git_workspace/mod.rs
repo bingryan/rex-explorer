@@ -435,6 +435,45 @@ fn current_diff_target(state: &GitWorkspaceState) -> Option<(DiffKey, ops::ReadJ
     }
 }
 
+/// Whether `key` requests a different File Diff file than `previous` (a new
+/// generation for the same file does not count).
+fn diff_target_changed(previous: Option<&DiffKey>, key: &DiffKey) -> bool {
+    !previous.is_some_and(|old| {
+        old.owner == DiffOwner::FileDiff
+            && old.pair == key.pair
+            && old.path == key.path
+            && old.old_path == key.old_path
+    })
+}
+
+/// Mark a new diff request as loading. Switching to another file clears the
+/// previous File Diff content so it never renders under the new path.
+fn begin_diff_request(state: &mut GitWorkspaceState, previous: Option<&DiffKey>, key: &DiffKey) {
+    match key.owner {
+        DiffOwner::FileDiff => {
+            if diff_target_changed(previous, key) {
+                state.file_diff.file = None;
+                state.file_diff.pair = None;
+                state.file_diff.path = None;
+                state.file_diff.old_path = None;
+            }
+            state.file_diff.loading = true;
+            state.file_diff.error = None;
+        }
+        DiffOwner::ChangesPreview => {
+            state.changes.preview.loading = true;
+            state.changes.preview.error = None;
+            state.changes.preview.file = None;
+        }
+        DiffOwner::CommitPreview => {
+            state.commit.preview.loading = true;
+            state.commit.preview.error = None;
+            state.commit.preview.file = None;
+            state.commit.preview.path = None;
+        }
+    }
+}
+
 /// Current write target in the Changes or File Diff view.
 fn current_action_target(state: &GitWorkspaceState) -> Option<(state::ChangesSide, RepoPath)> {
     match &state.view {
@@ -475,7 +514,10 @@ fn perform_action(
             let Some((side, path)) = target else {
                 return false;
             };
-            if side == state::ChangesSide::Staged {
+            if matches!(
+                side,
+                state::ChangesSide::Staged | state::ChangesSide::Conflicted
+            ) {
                 return false;
             }
             let job = ops::WriteJob::Stage {
@@ -937,41 +979,24 @@ pub fn run(
         let desired_diff = current_diff_target(&state);
         let desired_key = desired_diff.as_ref().map(|(key, _)| key.clone());
         if desired_key != requested_diff {
-            requested_diff = desired_key;
-            match &requested_diff {
-                Some(key) if key.owner == DiffOwner::FileDiff => {
-                    state.file_diff.loading = true;
-                    state.file_diff.error = None;
+            let previous_diff = std::mem::replace(&mut requested_diff, desired_key);
+            if let Some(key) = &requested_diff {
+                begin_diff_request(&mut state, previous_diff.as_ref(), key);
+                query_redraw = true;
+            } else {
+                if state.changes.preview.loading
+                    || state.changes.preview.file.is_some()
+                    || state.changes.preview.error.is_some()
+                {
+                    state.changes.preview = state::DiffPreview::default();
                     query_redraw = true;
                 }
-                Some(key) if key.owner == DiffOwner::ChangesPreview => {
-                    state.changes.preview.loading = true;
-                    state.changes.preview.error = None;
-                    state.changes.preview.file = None;
+                if state.commit.preview.loading
+                    || state.commit.preview.file.is_some()
+                    || state.commit.preview.error.is_some()
+                {
+                    state.commit.preview = state::DiffPreview::default();
                     query_redraw = true;
-                }
-                Some(_) => {
-                    state.commit.preview.loading = true;
-                    state.commit.preview.error = None;
-                    state.commit.preview.file = None;
-                    state.commit.preview.path = None;
-                    query_redraw = true;
-                }
-                None => {
-                    if state.changes.preview.loading
-                        || state.changes.preview.file.is_some()
-                        || state.changes.preview.error.is_some()
-                    {
-                        state.changes.preview = state::DiffPreview::default();
-                        query_redraw = true;
-                    }
-                    if state.commit.preview.loading
-                        || state.commit.preview.file.is_some()
-                        || state.commit.preview.error.is_some()
-                    {
-                        state.commit.preview = state::DiffPreview::default();
-                        query_redraw = true;
-                    }
                 }
             }
         }
@@ -2031,6 +2056,69 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn begin_diff_request_clears_the_previous_file_only_for_a_new_target() {
+        let mut state = test_state();
+        let pair = state.pair_for(state::ChangesSide::Unstaged);
+        state.file_diff.file = Some(FileDiff {
+            rel: "a.rs".into(),
+            old_rel: None,
+            lines: vec![DiffLine {
+                kind: DiffKind::Added,
+                old_no: None,
+                new_no: Some(1),
+                text: "old-content".into(),
+            }],
+            additions: 1,
+            deletions: 0,
+        });
+        state.file_diff.pair = Some(pair.clone());
+        state.file_diff.path = Some(RepoPath::new("a.rs").unwrap());
+        let old_key = DiffKey {
+            generation: 1,
+            pair: pair.clone(),
+            path: RepoPath::new("a.rs").unwrap(),
+            old_path: None,
+            context: Some(3),
+            owner: DiffOwner::FileDiff,
+        };
+        let new_key = DiffKey {
+            generation: 2,
+            pair: pair.clone(),
+            path: RepoPath::new("b.rs").unwrap(),
+            old_path: None,
+            context: Some(3),
+            owner: DiffOwner::FileDiff,
+        };
+        begin_diff_request(&mut state, Some(&old_key), &new_key);
+        assert!(state.file_diff.file.is_none(), "previous file cleared");
+        assert!(state.file_diff.pair.is_none());
+        assert!(state.file_diff.path.is_none());
+        assert!(state.file_diff.loading);
+
+        // Same file, new generation: keep showing the file while reloading.
+        state.file_diff.file = Some(FileDiff {
+            rel: "b.rs".into(),
+            old_rel: None,
+            lines: vec![],
+            additions: 0,
+            deletions: 0,
+        });
+        state.file_diff.pair = Some(pair.clone());
+        state.file_diff.path = Some(RepoPath::new("b.rs").unwrap());
+        let reload = DiffKey {
+            generation: 3,
+            pair: pair.clone(),
+            path: RepoPath::new("b.rs").unwrap(),
+            old_path: None,
+            context: Some(3),
+            owner: DiffOwner::FileDiff,
+        };
+        begin_diff_request(&mut state, Some(&new_key), &reload);
+        assert!(state.file_diff.file.is_some(), "same target keeps content");
+        assert!(state.file_diff.loading);
     }
 
     #[test]
