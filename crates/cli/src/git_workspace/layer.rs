@@ -100,11 +100,11 @@ pub struct OwnLayer {
 }
 
 /// Events the pane reacts to from its session-scoped event stream.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LayerEvent {
     SessionViewChanged,
     BlockClosed,
-    ResizeFinished,
+    ResizeFinished(Result<(), String>),
     StreamEnded,
 }
 
@@ -850,6 +850,10 @@ pub struct LayerController {
     trace: Option<DragTrace>,
     pending_view: Option<(Option<OwnLayer>, Instant)>,
     pending_save: Option<(Bounds, Instant)>,
+    /// Bounds from before an in-flight resize request, restored if it fails.
+    pending_resize: Option<(Bounds, Bounds)>,
+    /// Whether the current drag already reported a resize failure.
+    resize_error_notified: bool,
 }
 
 impl LayerController {
@@ -869,6 +873,8 @@ impl LayerController {
             trace,
             pending_view: None,
             pending_save: None,
+            pending_resize: None,
+            resize_error_notified: false,
         }
     }
 
@@ -1084,6 +1090,7 @@ impl LayerController {
         };
         let layer_cols = layer_cols.max(1) as f64;
         let layer_rows = layer_rows.max(1) as f64;
+        self.resize_error_notified = false;
         let bounds = self.current_bounds;
         let window_cols = (layer_cols / bounds[2]).max(1.0);
         let window_rows = (layer_rows / bounds[3]).max(1.0);
@@ -1181,6 +1188,7 @@ impl LayerController {
         origin: (i64, i64),
         now: Instant,
     ) -> Option<Bounds> {
+        let previous_bounds = (self.current_bounds, self.saved_bounds);
         let (col, row, suppressed, bounds) = {
             let drag = self.drag.as_mut()?;
             if drag.in_flight {
@@ -1230,6 +1238,7 @@ impl LayerController {
             });
         }
         let bounds = bounds?;
+        self.pending_resize = Some(previous_bounds);
         self.current_bounds = bounds;
         self.maximized = false;
         self.saved_bounds = bounds;
@@ -1249,6 +1258,11 @@ impl LayerController {
 
     /// Like `finish_resize`, but prefers Rex's read-back bounds when given.
     pub fn finish_resize_with(&mut self, read_back: Option<Bounds>) {
+        let in_flight = self.drag.as_ref().is_some_and(|drag| drag.in_flight);
+        if !in_flight {
+            self.pending_resize = None;
+            return;
+        }
         let (landed_bounds, land) = {
             let Some(drag) = self.drag.as_mut() else {
                 return;
@@ -1281,6 +1295,7 @@ impl LayerController {
             let landed_bounds = read_back.map(|_| drag.bounds_for(col, row));
             (landed_bounds, land)
         };
+        self.pending_resize = None;
         if self.trace.is_some() {
             self.trace_land(land.0, land.1, land.2);
         }
@@ -1289,6 +1304,29 @@ impl LayerController {
             self.saved_bounds = bounds;
             self.pending_save = Some((bounds, Instant::now()));
         }
+    }
+
+    /// A layer move failed: restore the origin and bounds from before the
+    /// request, skip the pending save, and report whether this drag still
+    /// needs the footer notice (first failure only).
+    pub fn fail_resize(&mut self) -> bool {
+        let Some((previous_bounds, previous_saved)) = self.pending_resize.take() else {
+            return false;
+        };
+        if let Some(drag) = self.drag.as_mut()
+            && drag.in_flight
+        {
+            drag.in_flight = false;
+            drag.requested_col = drag.origin_col;
+            drag.requested_row = drag.origin_row;
+            drag.request_started = None;
+        }
+        self.current_bounds = previous_bounds;
+        self.saved_bounds = previous_saved;
+        self.pending_save = None;
+        let first = !self.resize_error_notified;
+        self.resize_error_notified = true;
+        first
     }
 
     pub fn resize_in_flight(&self) -> bool {
@@ -1434,6 +1472,7 @@ mod tests {
     struct FakeRex {
         view: Value,
         calls: Mutex<Vec<Call>>,
+        resize_error: Option<String>,
     }
 
     impl FakeRex {
@@ -1441,6 +1480,15 @@ mod tests {
             Self {
                 view,
                 calls: Mutex::new(Vec::new()),
+                resize_error: None,
+            }
+        }
+
+        fn failing_resize(view: Value, error: &str) -> Self {
+            Self {
+                view,
+                calls: Mutex::new(Vec::new()),
+                resize_error: Some(error.to_string()),
             }
         }
 
@@ -1464,6 +1512,9 @@ mod tests {
                 layer: layer_id.to_string(),
                 bounds,
             });
+            if let Some(error) = &self.resize_error {
+                bail!("{error}");
+            }
             Ok(())
         }
 
@@ -1613,6 +1664,47 @@ mod tests {
         assert!(text.contains("\tland\telapsed_ms="), "{text}");
         assert!(!text.contains("candidates="), "{text}");
         assert!(text.contains("\tend\trelease"), "{text}");
+    }
+
+    #[test]
+    fn failed_resize_restores_bounds_skips_save_and_notifies_once_per_drag() {
+        let bounds = [0.2, 0.1, 0.5, 0.6];
+        let mut ctl = LayerController::new(bounds);
+        ctl.set_pane_cells(50, 24);
+        ctl.set_initial_layer(OwnLayer {
+            bounds,
+            ..own_layer()
+        });
+        let rex = FakeRex::failing_resize(view_fixture(), "rex unavailable");
+        let t0 = Instant::now();
+        assert!(ctl.drag_start(10, 1, 50, 24));
+        let requested = ctl.drag_move(15, 1, t0).expect("move");
+        assert!((requested[0] - 0.25).abs() < 1e-9, "{requested:?}");
+        assert!(ctl.resize_in_flight());
+        let result = rex
+            .resize_layer("session:s", "layer:git", requested)
+            .map_err(|error| error.to_string());
+        assert_eq!(result, Err("rex unavailable".to_string()));
+        assert!(
+            ctl.fail_resize(),
+            "first failure in the drag shows a notice"
+        );
+        assert!(!ctl.resize_in_flight());
+        assert_eq!(ctl.current_bounds, bounds);
+        assert_eq!(ctl.saved_bounds, bounds);
+        assert!(
+            ctl.poll_save(t0 + Duration::from_secs(1)).is_none(),
+            "failed move must not be saved"
+        );
+        // The failed move did not move the drag origin: the same motion
+        // resolves against the original origin and requests the same bounds.
+        let retried = ctl.drag_move(15, 1, t0).expect("retry after failure");
+        assert!((retried[0] - 0.25).abs() < 1e-9, "{retried:?}");
+        assert!(
+            !ctl.fail_resize(),
+            "a second failure in the same drag shows no second notice"
+        );
+        assert_eq!(ctl.current_bounds, bounds);
     }
 
     #[test]

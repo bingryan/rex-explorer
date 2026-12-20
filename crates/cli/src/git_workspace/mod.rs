@@ -211,8 +211,10 @@ fn submit_resize(
     tx: std::sync::mpsc::Sender<layer::LayerEvent>,
 ) {
     std::thread::spawn(move || {
-        let _ = rex.resize_layer(&session, &layer_id, bounds);
-        let _ = tx.send(layer::LayerEvent::ResizeFinished);
+        let result = rex
+            .resize_layer(&session, &layer_id, bounds)
+            .map_err(|error| error.to_string());
+        let _ = tx.send(layer::LayerEvent::ResizeFinished(result));
     });
 }
 
@@ -804,9 +806,6 @@ pub fn run(
                 && let Some(own) = layer::find_own_layer(&view, block)
             {
                 state.window_id = Some(own.window_id.clone());
-                if saved.is_none() {
-                    layers.saved_bounds = layer::default_bounds_for_window(&view, &own.window_id);
-                }
                 layers.set_initial_layer(own);
             }
             if let Ok((cols, rows)) = rex.block_size(&session, block) {
@@ -1223,27 +1222,42 @@ pub fn run(
                 Ok(layer::LayerEvent::BlockClosed) => {
                     break 'serve;
                 }
-                Ok(layer::LayerEvent::ResizeFinished) => {
+                Ok(layer::LayerEvent::ResizeFinished(result)) => {
                     // Only a move still in flight belongs to the old frame.
                     // If the drag already ended, buffered inputs are current
                     // and must not be drained.
-                    if !layers.resize_in_flight() {
-                        continue;
+                    let mut end_reason = None;
+                    if layers.resize_in_flight() {
+                        // The move landed: discard every motion event already
+                        // read or buffered on the tty (they may be in the old
+                        // coordinate frame), keep a release, queue all other
+                        // inputs in order, then adopt the landed origin.
+                        let mut drained = input_drain.drain_and_pause();
+                        let (buffered, drained_end) =
+                            drain_resize_inputs(&input_rx, &mut queued_inputs);
+                        drained += buffered;
+                        end_reason = drained_end;
+                        input_drain.resume();
+                        layers.trace_drain(drained);
                     }
-                    // The move landed: discard every motion event already
-                    // read or buffered on the tty (they may be in the old
-                    // coordinate frame), keep a release, queue all other
-                    // inputs in order, then adopt the landed origin.
-                    let mut drained = input_drain.drain_and_pause();
-                    let (buffered, end_reason) = drain_resize_inputs(&input_rx, &mut queued_inputs);
-                    drained += buffered;
-                    input_drain.resume();
-                    layers.trace_drain(drained);
+                    match result {
+                        Ok(()) => layers.finish_resize(),
+                        Err(error) => {
+                            if layers.fail_resize() {
+                                ops::show_notice(
+                                    &mut state,
+                                    false,
+                                    format!("move layer failed: {error}"),
+                                    Instant::now(),
+                                );
+                                sync_state(own_block.as_deref(), &state);
+                                paint(&mut out, &state, sync)?;
+                            }
+                        }
+                    }
                     if let Some(reason) = end_reason {
                         layers.trace_mouse_event("release", None);
                         layers.drag_end(reason);
-                    } else {
-                        layers.finish_resize();
                     }
                 }
                 Ok(layer::LayerEvent::StreamEnded) => {}
@@ -2201,6 +2215,59 @@ mod tests {
         assert!(failed);
         assert_eq!(state.changes.error.as_deref(), Some("status timed out"));
         assert!(state.changes.status.is_some(), "last good data kept");
+    }
+
+    #[test]
+    fn submit_resize_reports_rex_errors_in_resize_finished() {
+        use std::sync::mpsc;
+
+        struct FailingRex;
+        impl layer::RexLayer for FailingRex {
+            fn session_view(&self, _: &str) -> Result<serde_json::Value> {
+                Err(anyhow::anyhow!("unused"))
+            }
+            fn block_size(&self, _: &str, _: &str) -> Result<(usize, usize)> {
+                Err(anyhow::anyhow!("unused"))
+            }
+            fn resize_layer(&self, _: &str, _: &str, _: layer::Bounds) -> Result<()> {
+                Err(anyhow::anyhow!("rex denied the move"))
+            }
+            fn set_layer_state(
+                &self,
+                _: &str,
+                _: &str,
+                _: layer::LayerState,
+                _: bool,
+            ) -> Result<()> {
+                Err(anyhow::anyhow!("unused"))
+            }
+            fn close_layer(&self, _: &str, _: &str) -> Result<()> {
+                Err(anyhow::anyhow!("unused"))
+            }
+            fn spawn_events(
+                &self,
+                _: &str,
+                _: &str,
+                _: mpsc::Sender<layer::LayerEvent>,
+            ) -> Option<Box<dyn layer::LayerEventStream>> {
+                None
+            }
+        }
+
+        let (tx, rx) = mpsc::channel();
+        submit_resize(
+            Arc::new(FailingRex),
+            "session:s".into(),
+            "layer:git".into(),
+            layer::DEFAULT_BOUNDS,
+            tx,
+        );
+        match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+            layer::LayerEvent::ResizeFinished(result) => {
+                assert_eq!(result, Err("rex denied the move".to_string()));
+            }
+            other => panic!("expected ResizeFinished, got {other:?}"),
+        }
     }
 
     #[test]
