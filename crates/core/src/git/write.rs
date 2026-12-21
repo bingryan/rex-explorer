@@ -11,7 +11,7 @@ use std::ffi::OsString;
 use std::path::Component;
 
 use super::error::GitError;
-use super::exec::{GitCommand, TIMEOUT_PROBE};
+use super::exec::{GitCommand, TIMEOUT_PROBE, TIMEOUT_QUERY};
 use super::in_progress;
 use super::repo::{Oid, RepoPath, RepositoryContext};
 use super::status;

@@ -6,7 +6,8 @@ use rex_explorer_core::git::GitError;
 use rex_explorer_core::git::repo::{Oid, RepoPath, RepositoryContext, discover};
 use rex_explorer_core::git::status::status;
 use rex_explorer_core::git::write::{
-    checkout_branch, checkout_detached, cherry_pick, commit, discard, revert, stage, unstage,
+    amend, amend_info, checkout_branch, checkout_detached, cherry_pick, commit, discard, revert,
+    stage, unstage,
 };
 
 fn path(raw: &str) -> RepoPath {
