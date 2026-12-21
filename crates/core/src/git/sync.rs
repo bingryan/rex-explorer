@@ -380,7 +380,14 @@ pub fn pull_with(
     let before = head_oid(ctx);
     let args: Vec<String> = match strategy {
         PullStrategy::FastForward => vec!["pull".into(), "--no-rebase".into(), "--ff-only".into()],
-        PullStrategy::Rebase => vec!["pull".into(), "--rebase".into()],
+        PullStrategy::Rebase => {
+            let rebase = if pull_rebase_is_merges(ctx) {
+                "--rebase=merges"
+            } else {
+                "--rebase"
+            };
+            vec!["pull".into(), rebase.into()]
+        }
         PullStrategy::Merge => vec!["pull".into(), "--no-rebase".into(), "--ff".into()],
     };
     match run_network(ctx, args, opts) {
@@ -420,6 +427,21 @@ pub fn pull_with(
         }
         Err(other) => Err(other),
     }
+}
+
+/// Whether `pull.rebase=merges` is configured.
+fn pull_rebase_is_merges(ctx: &RepositoryContext) -> bool {
+    let Ok((code, out, _)) = GitCommand::read(&ctx.root, ["config", "--get", "pull.rebase"])
+        .timeout(TIMEOUT_PROBE)
+        .run_unchecked()
+    else {
+        return false;
+    };
+    code == Some(0)
+        && !out.truncated
+        && String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .eq_ignore_ascii_case("merges")
 }
 
 fn is_non_fast_forward(stderr: &str) -> bool {

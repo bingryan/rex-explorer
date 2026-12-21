@@ -479,6 +479,45 @@ fn push_uses_upstream_branch_as_destination() {
 }
 
 #[test]
+fn pull_rebase_honors_pull_rebase_merges() {
+    let Some(fixture) = SyncFixture::new() else {
+        return;
+    };
+    git_ok(&fixture.worker, &["checkout", "-q", "-b", "side"]);
+    commit_file(
+        &fixture.worker,
+        "s.txt",
+        "s\n",
+        "side commit",
+        1_704_067_230,
+    );
+    git_ok(&fixture.worker, &["checkout", "-q", "main"]);
+    commit_file(
+        &fixture.worker,
+        "m.txt",
+        "m\n",
+        "main commit",
+        1_704_067_240,
+    );
+    git_ok(
+        &fixture.worker,
+        &["merge", "-q", "--no-ff", "-m", "merge side", "side"],
+    );
+    fixture.commit_upstream("u.txt", "u\n", "upstream commit", 1_704_067_260);
+    git_ok(&fixture.worker, &["config", "pull.rebase", "merges"]);
+    let ctx = discover(&fixture.worker).unwrap();
+    let outcome = pull(&ctx, PullStrategy::Rebase).unwrap();
+    assert_eq!(outcome, PullOutcome::Rebase);
+    let history = git_ok(&fixture.worker, &["rev-list", "--parents", "HEAD"]);
+    assert!(
+        history
+            .lines()
+            .any(|line| line.split_whitespace().count() == 3),
+        "pull.rebase=merges must preserve the local merge commit:\n{history}"
+    );
+}
+
+#[test]
 fn fetch_refuses_refspecs_that_write_local_branches() {
     let Some(fixture) = SyncFixture::new() else {
         return;
