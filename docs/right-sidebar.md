@@ -668,7 +668,12 @@ filled/reversed hover box).
   because work-tree edits do not move that stamp, the dirty marker also runs
   a bounded `status` on a 5 s timer and immediately when focus returns to the
   panel — expect the `●` dirty marker and CHANGES counts to lag a work-tree
-  edit by up to 5 s. Under the header, `▾ CHANGES N` (open by default, fold
+  edit by up to 5 s. When an operation is in progress (revert, cherry-pick,
+  merge, rebase state files in the worktree's git dir), a marker row under
+  the branch reads `Cherry-pick in progress · 2 conflicts` (count omitted at
+  zero); clicking it opens the floating workspace, whose banner carries the
+  Continue (only with no conflicts) and danger-confirmed Abort actions.
+  Under the header, `▾ CHANGES N` (open by default, fold
   state memory-only like the other sections) lists `Staged / Unstaged /
   Untracked` counts (plus `Conflicted` when present) and up to 10 files as
   `kind  path` (renames `old → new`, paths middle-ellipsized on narrow panes).
@@ -690,7 +695,9 @@ filled/reversed hover box).
   `+N more` / `◂ show less` row (both turn bold on hover, not accent);
   `STASHES` is folded by default. `BRANCHES` lists local then remote
   branches (current bold with `●`, `↑a ↓b` dim when an upstream exists and
-  ahead or behind is nonzero; click opens that tip's Commit Detail), `TAGS`
+  ahead or behind is nonzero; clicking a non-current local branch routes a
+  checkout confirmation to the workspace pane — the sidebar never writes;
+  current/remote rows still open that tip's Commit Detail), `TAGS`
   lists `name  short-sha` (click opens Commit Detail), and `STASHES` lists
   `stash@{n}  message  rel-time` as display-only dim rows.
   Like CHANGES, the log/refs/stash queries run only when the `RepoStamp`
@@ -711,7 +718,9 @@ filled/reversed hover box).
   worktree admin dir mtime is part of `RepoStamp`; the 5 s status probe runs
   at most one git process per worktree and only while the section is
   visible and expanded. The Changes view header also carries a `Worktrees`
-  link when the repository has more than one worktree.
+  link when the repository has more than one worktree. The `RepoStamp` also
+  fingerprints the in-progress operation state files, so the header marker
+  appears and clears without a git process on an unchanged repository.
 - **Files** replaces the whole content area with the file tree of the
   terminal's current working directory — the focused pane of the panel's
   window (or the sibling pane when the panel itself has focus), asked of

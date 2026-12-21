@@ -846,11 +846,16 @@ On failure the five commands exit non-zero with empty stdout and stderr
 
 ## git-workspace-open
 
-`rex-explorer git-workspace-open --session <id> --repo <path> [--view changes|file-diff|graph|commit|worktrees] [--sha <oid>] [--file <path>] [--side staged|unstaged] [--format json]`
+`rex-explorer git-workspace-open --session <id> --repo <path> [--view changes|file-diff|graph|commit|worktrees|checkout] [--sha <oid>] [--file <path>] [--side staged|unstaged] [--branch <name>] [--format json]`
 — find the active window's floating layer labelled `rex-explorer git`,
 restore and focus it, and send a `navigate` request over its control socket;
 when no such layer exists, create it with `session.new_layer` running
-`rex-explorer git-workspace` at the requested target.
+`rex-explorer git-workspace` at the requested target. `--view checkout`
+requires `--branch`; it opens the branch tip's Commit Detail (with `--sha`)
+and routes a branch-checkout confirmation to the pane. The pane's own view
+also supports commit actions (compare with HEAD/working tree, revert,
+cherry-pick, checkout) and the in-progress operation banner; these are
+interactive and have no CLI JSON command or write surface.
 
 | Field      | Type    | Notes |
 |------------|---------|-------|

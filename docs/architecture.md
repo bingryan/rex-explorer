@@ -112,10 +112,19 @@ docs/                current documentation; historical notes under docs/archive
   scroll, same work-tree actions for work-tree pairs; revision pairs are
   read-only, Back), Commit Graph view (paged `--date-order --all` history,
   lane allocator with gap columns, lane cap, refs chips, bottom detail strip,
-  Open details/Copy SHA, search dialog with `n` next), and Commit Detail view
-  (subject/meta/refs/body, changed files with first-parent merge note, diff
-  preview, Copy SHA/Open diff/Go to parent/Back). Navigation uses a Back
+  Open details/Copy SHA, search dialog with `n` next, local-branch ref chips
+  checkout), Commit Detail view (subject/meta/refs/body, changed files with
+  first-parent merge note, diff preview, Copy SHA/Open diff/Go to parent/Back,
+  plus Compare with HEAD/Compare with working tree, Revert…, Cherry-pick…,
+  Checkout…), and Compare view (revision-pair file list and diff preview for
+  `<commit>..HEAD` or `<commit>..working tree`). Navigation uses a Back
   stack capped at 50; selection is kept by oid/selection, not row index.
+  In-progress operations (`REVERT_HEAD`, `CHERRY_PICK_HEAD`, `MERGE_HEAD`,
+  `rebase-merge/`, `rebase-apply/` in the worktree's own git dir) render a
+  workspace banner with the conflict count and clickable Continue (only with
+  no conflicted paths) / danger-confirmed Abort, and a matching marker in the
+  Tab3 header. Tab3 BRANCHES local rows route a branch-checkout confirmation
+  to the workspace pane (the sidebar never writes).
   It handles mouse drag on the
   title/padding rows and minimize/maximize/close controls through
   `session.resize_layer` / `session.set_layer_state` /
@@ -130,7 +139,9 @@ docs/                current documentation; historical notes under docs/archive
   changes, diffs, graph pages and commit detail; stale results dropped),
   `OperationState`, and the bounded (5 min, process-group kill) background
   dialog runner (`rex do --json … explorer_git_confirm` /
-  `explorer_git_input`). All Git commands run with `GIT_LITERAL_PATHSPECS=1`;
+  `explorer_git_input` / `explorer_git_pick`). All Git commands run with
+  `GIT_LITERAL_PATHSPECS=1`; `GIT_EDITOR=true` keeps revert, cherry-pick and
+  their `--continue` from ever opening an editor;
   repository context is refreshed on every generation bump, and work-tree
   views re-run the bounded status query every 5 s while visible and on
   focus-in.
@@ -142,8 +153,11 @@ docs/                current documentation; historical notes under docs/archive
   then remote, current bold with nonzero upstream
   ahead/behind), TAGS and display-only STASHES, all stamp-gated with CHANGES.
   Core Git reads and writes
-  (`stage`/`unstage`/`discard`/`commit`) come from
-  `crates/core/src/git/`.
+  (`stage`/`unstage`/`discard`/`commit`/`revert`/`cherry_pick`/
+  `checkout_branch`/`checkout_detached`/`continue_operation`/
+  `abort_operation`, `compare_changes`, and operation-state detection) come
+  from `crates/core/src/git/`. `RepoStamp` includes the operation state files
+  so external in-progress changes wake both the pane and the sidebar.
 - **File viewer:** `crates/cli/src/viewer.rs` renders a line-numbered,
   syntax-highlighted viewport in a separate pane and accepts wheel scrolling.
   For files that differ from Git `HEAD`, `crates/cli/src/diff.rs` (using
