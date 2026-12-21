@@ -62,6 +62,12 @@ pub(crate) trait RexClient: Send + Sync {
         repo: &std::path::Path,
         session_id: Option<&str>,
     ) -> anyhow::Result<()>;
+    fn open_git_sync(
+        &self,
+        repo: &std::path::Path,
+        session_id: Option<&str>,
+        action: crate::git_workspace::render::SyncAction,
+    ) -> anyhow::Result<()>;
     fn open_git_worktrees(
         &self,
         repo: &std::path::Path,
@@ -176,6 +182,15 @@ impl RexClient for SystemRexClient {
         open_git_graph(repo, session_id)
     }
 
+    fn open_git_sync(
+        &self,
+        repo: &std::path::Path,
+        session_id: Option<&str>,
+        action: crate::git_workspace::render::SyncAction,
+    ) -> anyhow::Result<()> {
+        open_git_sync(repo, session_id, action)
+    }
+
     fn open_git_worktrees(
         &self,
         repo: &std::path::Path,
@@ -263,6 +278,11 @@ pub(crate) enum ActionJob {
         repo: std::path::PathBuf,
         session_id: Option<String>,
     },
+    OpenGitSync {
+        repo: std::path::PathBuf,
+        session_id: Option<String>,
+        action: crate::git_workspace::render::SyncAction,
+    },
     OpenGitWorktree {
         repo: std::path::PathBuf,
         session_id: Option<String>,
@@ -317,6 +337,7 @@ impl ActionJob {
             ActionJob::OpenGitCommit { .. } => "open git commit",
             ActionJob::OpenGitCheckoutBranch { .. } => "checkout git branch",
             ActionJob::OpenGitGraph { .. } => "open git graph",
+            ActionJob::OpenGitSync { .. } => "sync git",
             ActionJob::OpenGitWorktree { .. } => "open git worktree",
             ActionJob::OpenGitWorktrees { .. } => "open git worktrees",
             ActionJob::OpenWorktreeTab { .. } => "open worktree tab",
@@ -532,6 +553,13 @@ fn run_job(client: &dyn RexClient, job: ActionJob) -> ActionResult {
         },
         ActionJob::OpenGitGraph { repo, session_id } => ActionResult::Done {
             error: result_error(client.open_git_graph(&repo, session_id.as_deref())),
+        },
+        ActionJob::OpenGitSync {
+            repo,
+            session_id,
+            action,
+        } => ActionResult::Done {
+            error: result_error(client.open_git_sync(&repo, session_id.as_deref(), action)),
         },
         ActionJob::OpenGitWorktree { repo, session_id } => ActionResult::Done {
             error: result_error(client.open_git_workspace(

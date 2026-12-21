@@ -20,6 +20,16 @@ pub enum GitError {
     Conflict { stderr: String },
     #[error("{operation} is empty")]
     Empty { operation: String },
+    #[error("Branch has diverged: {ahead} ahead, {behind} behind")]
+    Diverged { ahead: u32, behind: u32 },
+    #[error("no upstream branch configured for {branch}")]
+    NoUpstream { branch: String },
+    #[error("push rejected — pull first to integrate remote changes: {stderr}")]
+    PushRejected { stderr: String },
+    #[error("authentication required — run `git fetch` in a terminal once to cache credentials")]
+    AuthenticationRequired,
+    #[error("git {args} cancelled")]
+    Cancelled { args: String },
     #[error("git failed (code {code:?}): {stderr}")]
     Failed { code: Option<i32>, stderr: String },
     #[error("git parse error ({what}): {detail}")]
@@ -39,6 +49,11 @@ impl GitError {
             GitError::LockHeld { .. } => "LockHeld",
             GitError::Conflict { .. } => "Conflict",
             GitError::Empty { .. } => "Empty",
+            GitError::Diverged { .. } => "Diverged",
+            GitError::NoUpstream { .. } => "NoUpstream",
+            GitError::PushRejected { .. } => "PushRejected",
+            GitError::AuthenticationRequired => "AuthenticationRequired",
+            GitError::Cancelled { .. } => "Cancelled",
             GitError::Failed { .. } => "Failed",
             GitError::Parse { .. } => "Parse",
             GitError::Io(_) => "Io",

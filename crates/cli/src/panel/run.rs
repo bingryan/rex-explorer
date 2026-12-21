@@ -1291,6 +1291,16 @@ pub(crate) fn run_panel_with_client(
                                 },
                             );
                         }
+                        Some(PanelTarget::OpenGitSync { repo, action }) => {
+                            let _ = action_gate.submit(
+                                &action_worker,
+                                ActionJob::OpenGitSync {
+                                    repo: repo.clone(),
+                                    session_id: session_id.map(str::to_string),
+                                    action: *action,
+                                },
+                            );
+                        }
                         Some(PanelTarget::OpenGitWorktree { repo }) => {
                             let _ = action_gate.submit(
                                 &action_worker,

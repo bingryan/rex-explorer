@@ -9,7 +9,7 @@
 use rex_explorer_core::git::commit::CommitDetail;
 use rex_explorer_core::git::in_progress::InProgressKind;
 use rex_explorer_core::git::refs::{GitRef, RefKind};
-use rex_explorer_core::git::repo::{Oid, RepoPath};
+use rex_explorer_core::git::repo::{Head, Oid, RepoPath};
 use rex_explorer_core::git::status::FileChange;
 
 use crate::git_palette::{ColorDepth, NoticeKind, Palette, Style};
@@ -107,6 +107,62 @@ pub enum WorktreesAction {
     NewWorktree,
     Remove,
     Prune,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncAction {
+    Fetch,
+    Pull,
+    Push,
+    FetchAll,
+}
+
+impl SyncAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            SyncAction::Fetch => "Fetch",
+            SyncAction::Pull => "Pull",
+            SyncAction::Push => "Push",
+            SyncAction::FetchAll => "Fetch all",
+        }
+    }
+
+    pub fn wire_name(self) -> &'static str {
+        match self {
+            SyncAction::Fetch => "fetch",
+            SyncAction::Pull => "pull",
+            SyncAction::Push => "push",
+            SyncAction::FetchAll => "fetch_all",
+        }
+    }
+
+    pub fn from_wire(name: &str) -> Option<Self> {
+        match name {
+            "fetch" => Some(SyncAction::Fetch),
+            "pull" => Some(SyncAction::Pull),
+            "push" => Some(SyncAction::Push),
+            "fetch_all" | "fetch-all" => Some(SyncAction::FetchAll),
+            _ => None,
+        }
+    }
+}
+
+/// Why pull/push is unavailable for the current HEAD (detached/unborn).
+pub fn sync_disabled_reason(state: &GitWorkspaceState, action: SyncAction) -> Option<&'static str> {
+    match action {
+        SyncAction::Fetch | SyncAction::FetchAll => None,
+        SyncAction::Pull | SyncAction::Push => match &state.repo.head {
+            Head::Detached(_) => Some("detached HEAD — check out a branch first"),
+            Head::Unborn(_) => Some("branch has no commits yet"),
+            Head::Branch(_) => None,
+        },
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChangesHeaderLink {
+    Worktrees,
+    Sync(SyncAction),
 }
 const CLEAR: &str = "\x1b[2J\x1b[H";
 
@@ -398,7 +454,13 @@ fn footer_content(state: &GitWorkspaceState, cols: usize, palette: Palette) -> S
         return palette.notice(NoticeKind::Error, &truncate_plain(&text, width));
     }
     if let Some(active) = state.op.active_notice() {
-        return palette.notice(NoticeKind::Waiting, &truncate_plain(active, width));
+        let text = truncate_plain(active, width);
+        let mut out = palette.notice(NoticeKind::Waiting, &text);
+        if state.op.cancel.is_some() && text == active && chars_len(active) + 3 + 6 <= width {
+            out.push_str(&palette.dim(" · "));
+            out.push_str(&palette.accent("Cancel"));
+        }
+        return out;
     }
     if let Some(result) = &state.op.last_result {
         let text = sanitize_terminal_line(&result.message);
@@ -463,8 +525,45 @@ fn plural_files(count: usize) -> String {
     }
 }
 
-fn changes_header_content(state: &GitWorkspaceState, cols: usize, palette: Palette) -> String {
+fn changes_header_links(state: &GitWorkspaceState) -> Vec<(ChangesHeaderLink, &'static str, bool)> {
+    let mut links = Vec::new();
+    if state.worktrees.rows.len() > 1 {
+        links.push((ChangesHeaderLink::Worktrees, "Worktrees", true));
+    }
+    for action in [
+        SyncAction::Fetch,
+        SyncAction::Pull,
+        SyncAction::Push,
+        SyncAction::FetchAll,
+    ] {
+        links.push((
+            ChangesHeaderLink::Sync(action),
+            action.label(),
+            sync_disabled_reason(state, action).is_none(),
+        ));
+    }
+    links
+}
+
+fn changes_header_plain_len(state: &GitWorkspaceState) -> usize {
+    let branch = sanitize_terminal_line(&state.branch_label());
+    let (count, additions, deletions) = state.changes_summary();
+    chars_len(&branch)
+        + 2
+        + chars_len(&plural_files(count))
+        + 3
+        + chars_len(&format!("+{additions}"))
+        + 1
+        + chars_len(&format!("−{deletions}"))
+}
+
+fn changes_header_layout(
+    state: &GitWorkspaceState,
+    cols: usize,
+    palette: Palette,
+) -> (String, Vec<(ChangesHeaderLink, usize, usize)>) {
     let width = content_width(cols);
+    let pad = pad_len(cols);
     let branch = sanitize_terminal_line(&state.branch_label());
     let (count, additions, deletions) = state.changes_summary();
     let files = plural_files(count);
@@ -486,30 +585,28 @@ fn changes_header_content(state: &GitWorkspaceState, cols: usize, palette: Palet
     push_fitted(palette, &mut out, &mut used, width, &plus, Style::Plus);
     push_fitted(palette, &mut out, &mut used, width, " ", Style::Default);
     push_fitted(palette, &mut out, &mut used, width, &minus, Style::Minus);
-    if state.worktrees.rows.len() > 1 {
-        push_fitted(palette, &mut out, &mut used, width, "  ", Style::Meta);
-        push_fitted(
-            palette,
-            &mut out,
-            &mut used,
-            width,
-            "Worktrees",
-            Style::Accent,
-        );
+    let mut plain_used = changes_header_plain_len(state);
+    let mut spans = Vec::new();
+    for (link, label, enabled) in changes_header_links(state) {
+        let len = chars_len(label);
+        if plain_used + 2 + len > width {
+            break;
+        }
+        let start = pad + plain_used + 2;
+        out.push_str(&palette.dim("  "));
+        if enabled {
+            out.push_str(&palette.accent(label));
+        } else {
+            out.push_str(&palette.dim(label));
+        }
+        spans.push((link, start, start + len));
+        plain_used += 2 + len;
     }
-    out
+    (out, spans)
 }
 
-fn changes_header_plain_len(state: &GitWorkspaceState) -> usize {
-    let branch = sanitize_terminal_line(&state.branch_label());
-    let (count, additions, deletions) = state.changes_summary();
-    chars_len(&branch)
-        + 2
-        + chars_len(&plural_files(count))
-        + 3
-        + chars_len(&format!("+{additions}"))
-        + 1
-        + chars_len(&format!("−{deletions}"))
+fn changes_header_content(state: &GitWorkspaceState, cols: usize, palette: Palette) -> String {
+    changes_header_layout(state, cols, palette).0
 }
 
 /// Whether the `Worktrees` link in the Changes header occupies `col`.
@@ -522,14 +619,53 @@ pub fn changes_worktrees_link_at(
     if row != CHANGES_HEADER_ROW || state.worktrees.rows.len() <= 1 {
         return false;
     }
-    let width = content_width(cols);
-    let used = changes_header_plain_len(state);
-    let link = "Worktrees";
-    if used + 2 + chars_len(link) > width {
+    let (_, spans) = changes_header_layout(state, cols, Palette::new(ColorDepth::None));
+    spans.iter().any(|(link, start, end)| {
+        *link == ChangesHeaderLink::Worktrees && col >= *start && col < *end
+    })
+}
+
+/// Which sync link (if any) occupies `col` in the Changes header.
+pub fn changes_sync_action_at(
+    state: &GitWorkspaceState,
+    cols: usize,
+    row: usize,
+    col: usize,
+) -> Option<SyncAction> {
+    if row != CHANGES_HEADER_ROW {
+        return None;
+    }
+    let (_, spans) = changes_header_layout(state, cols, Palette::new(ColorDepth::None));
+    spans.into_iter().find_map(|(link, start, end)| match link {
+        ChangesHeaderLink::Sync(action) if col >= start && col < end => Some(action),
+        _ => None,
+    })
+}
+
+/// Whether the footer's `Cancel` link occupies `(row, col)`.
+pub fn footer_cancel_at(
+    state: &GitWorkspaceState,
+    cols: usize,
+    rows: usize,
+    row: usize,
+    col: usize,
+) -> bool {
+    if row + 1 != rows.max(1) || state.op.cancel.is_none() {
         return false;
     }
-    let start = pad_len(cols) + used + 2;
-    col >= start && col < start + chars_len(link)
+    let Some(active) = state.op.active_notice() else {
+        return false;
+    };
+    let width = content_width(cols);
+    if truncate_plain(active, width) != active {
+        return false;
+    }
+    let len = chars_len(active);
+    if len + 3 + 6 > width {
+        return false;
+    }
+    let start = pad_len(cols) + len + 3;
+    col >= start && col < start + 6
 }
 
 /// Whether a Changes action is enabled for the current selection/state.
@@ -1950,22 +2086,36 @@ fn graph_action_list(state: &GitWorkspaceState) -> Vec<(GraphAction, &'static st
     ]
 }
 
-fn graph_actions_layout(
+struct GraphHeaderLayout {
+    content: String,
+    actions: Vec<(GraphAction, usize, usize)>,
+    sync: Vec<(SyncAction, usize, usize)>,
+}
+
+fn graph_header_layout(
     state: &GitWorkspaceState,
     cols: usize,
     palette: Palette,
-) -> (String, Vec<(GraphAction, usize, usize)>) {
+) -> GraphHeaderLayout {
     let width = content_width(cols);
     let pad = pad_len(cols);
     let max_col = pad + width;
     let mut content = String::new();
     let mut spans = Vec::new();
+    let mut sync_spans = Vec::new();
     let mut col = pad;
     let actions = graph_action_list(state);
-    let total = actions.len();
-    for (index, (action, label, enabled)) in actions.iter().enumerate() {
+    let sync_actions = [
+        SyncAction::Fetch,
+        SyncAction::Pull,
+        SyncAction::Push,
+        SyncAction::FetchAll,
+    ];
+    let total = actions.len() + sync_actions.len();
+    let mut drawn = 0usize;
+    for (action, label, enabled) in &actions {
         let len = chars_len(label);
-        let sep_len = if index + 1 < total { 3 } else { 0 };
+        let sep_len = if drawn + 1 < total { 3 } else { 0 };
         if col + len + sep_len > max_col {
             break;
         }
@@ -1980,12 +2130,38 @@ fn graph_actions_layout(
             content.push_str(&palette.dim(label));
         }
         col += len;
-        if index + 1 < total {
+        drawn += 1;
+        if drawn < total {
             content.push_str(&palette.dim(" · "));
             col += 3;
         }
     }
-    (content, spans)
+    for action in sync_actions {
+        let label = action.label();
+        let len = chars_len(label);
+        let sep_len = if drawn + 1 < total { 3 } else { 0 };
+        if col + len + sep_len > max_col {
+            break;
+        }
+        let enabled = sync_disabled_reason(state, action).is_none();
+        sync_spans.push((action, col, col + len));
+        if enabled {
+            content.push_str(&palette.accent(label));
+        } else {
+            content.push_str(&palette.dim(label));
+        }
+        col += len;
+        drawn += 1;
+        if drawn < total {
+            content.push_str(&palette.dim(" · "));
+            col += 3;
+        }
+    }
+    GraphHeaderLayout {
+        content,
+        actions: spans,
+        sync: sync_spans,
+    }
 }
 
 pub fn graph_action_at(
@@ -1997,7 +2173,7 @@ pub fn graph_action_at(
     if row != GRAPH_ACTIONS_ROW {
         return None;
     }
-    let (_, spans) = graph_actions_layout(state, cols, Palette::new(ColorDepth::None));
+    let spans = graph_header_layout(state, cols, Palette::new(ColorDepth::None)).actions;
     spans
         .into_iter()
         .find(|(action, start, end)| {
@@ -2007,6 +2183,23 @@ pub fn graph_action_at(
                     .iter()
                     .any(|(a, _, enabled)| a == action && *enabled)
         })
+        .map(|(action, _, _)| action)
+}
+
+/// Which sync link (if any) occupies `col` on the Graph actions row.
+pub fn graph_sync_action_at(
+    state: &GitWorkspaceState,
+    cols: usize,
+    row: usize,
+    col: usize,
+) -> Option<SyncAction> {
+    if row != GRAPH_ACTIONS_ROW {
+        return None;
+    }
+    let spans = graph_header_layout(state, cols, Palette::new(ColorDepth::None)).sync;
+    spans
+        .into_iter()
+        .find(|(_, start, end)| col >= *start && col < *end)
         .map(|(action, _, _)| action)
 }
 
@@ -2142,7 +2335,7 @@ fn graph_body(
     }
     let width = content_width(cols);
     let mut out: Vec<(String, bool)> = Vec::with_capacity(target);
-    let (actions, _) = graph_actions_layout(state, cols, palette);
+    let actions = graph_header_layout(state, cols, palette).content;
     out.push((actions, false));
     let list_height = graph_list_height(rows);
     let top = match &state.view {
@@ -4915,6 +5108,97 @@ mod tests {
         assert!(
             graph_ref_at(&state, 100, 24, row_index, tag_col).is_none(),
             "tag chips are not branch checkout targets"
+        );
+    }
+
+    #[test]
+    fn changes_and_graph_headers_expose_sync_links_and_footer_cancel() {
+        let mut state = state_with("main");
+        state.changes = ChangesState {
+            status: Some(GitStatus {
+                staged: Vec::new(),
+                unstaged: Vec::new(),
+                untracked: Vec::new(),
+                conflicted: Vec::new(),
+            }),
+            ..Default::default()
+        };
+        let frame = render_frame(&state, 100, 12, false);
+        let header = strip_ansi(rows_of(&frame)[CHANGES_HEADER_ROW]).to_string();
+        for label in ["Fetch", "Pull", "Push", "Fetch all"] {
+            assert!(header.contains(label), "missing {label}: {header}");
+        }
+        let col = |label: &str| header[..header.find(label).unwrap()].chars().count();
+        assert_eq!(
+            changes_sync_action_at(&state, 100, CHANGES_HEADER_ROW, col("Fetch")),
+            Some(SyncAction::Fetch)
+        );
+        assert_eq!(
+            changes_sync_action_at(&state, 100, CHANGES_HEADER_ROW, col("Pull")),
+            Some(SyncAction::Pull)
+        );
+        assert_eq!(
+            changes_sync_action_at(&state, 100, CHANGES_HEADER_ROW, col("Push")),
+            Some(SyncAction::Push)
+        );
+        assert_eq!(
+            changes_sync_action_at(&state, 100, CHANGES_HEADER_ROW, col("Fetch all")),
+            Some(SyncAction::FetchAll)
+        );
+
+        // Footer progress notice shows Cancel while a cancellable job runs.
+        state.op.running = true;
+        state.op.running_notice = Some("fetching…");
+        state.op.cancel = Some(rex_explorer_core::git::exec::CancelToken::new());
+        let frame = render_frame(&state, 80, 12, false);
+        let footer = strip_ansi(rows_of(&frame)[11]).to_string();
+        assert!(footer.contains("fetching…"), "{footer}");
+        assert!(footer.contains("Cancel"), "{footer}");
+        let cancel_col = footer[..footer.find("Cancel").unwrap()].chars().count();
+        assert!(footer_cancel_at(&state, 80, 12, 11, cancel_col));
+        assert!(!footer_cancel_at(&state, 80, 12, 11, 0));
+        assert!(crate::git_workspace::ops::cancel_running(&mut state));
+        let frame = render_frame(&state, 80, 12, false);
+        let footer = strip_ansi(rows_of(&frame)[11]).to_string();
+        assert!(footer.contains("cancelling…"), "{footer}");
+        assert!(!footer.contains("Cancel"), "{footer}");
+
+        // Detached HEAD disables pull and push with a reason; fetch stays.
+        state.op = crate::git_workspace::ops::OperationState::default();
+        state.repo.head = Head::Detached(graph_oid('a'));
+        assert_eq!(sync_disabled_reason(&state, SyncAction::Fetch), None);
+        let pull_reason = sync_disabled_reason(&state, SyncAction::Pull).expect("disabled");
+        assert!(pull_reason.contains("detached HEAD"), "{pull_reason}");
+        assert!(sync_disabled_reason(&state, SyncAction::Push).is_some());
+        let frame = render_frame(&state, 100, 12, false);
+        let header = strip_ansi(rows_of(&frame)[CHANGES_HEADER_ROW]).to_string();
+        let pull_col = header[..header.find("Pull").unwrap()].chars().count();
+        assert_eq!(
+            changes_sync_action_at(&state, 100, CHANGES_HEADER_ROW, pull_col),
+            Some(SyncAction::Pull),
+            "disabled link stays clickable to explain why"
+        );
+
+        // Graph actions row carries the same sync links.
+        let graph = graph_state(
+            vec![graph_commit('a', &[], "A", 1_704_067_200)],
+            vec![],
+            Some(graph_oid('a')),
+        );
+        let frame = render_frame(&graph, 100, 24, false);
+        let actions = strip_ansi(rows_of(&frame)[GRAPH_ACTIONS_ROW]).to_string();
+        for label in ["Open details", "Copy SHA", "Fetch", "Pull", "Push"] {
+            assert!(actions.contains(label), "missing {label}: {actions}");
+        }
+        let fetch_col = actions[..actions.find("Fetch").unwrap()].chars().count();
+        assert_eq!(
+            graph_sync_action_at(&graph, 100, GRAPH_ACTIONS_ROW, fetch_col),
+            Some(SyncAction::Fetch)
+        );
+        let copy_col = actions[..actions.find("Copy SHA").unwrap()].chars().count();
+        assert_eq!(
+            graph_action_at(&graph, 100, GRAPH_ACTIONS_ROW, copy_col),
+            Some(GraphAction::CopySha)
         );
     }
 }

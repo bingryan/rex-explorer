@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 
 use rex_explorer_core::git::repo::{Oid, RepoPath, RepositoryContext, discover};
 
+use super::render::SyncAction;
 use super::state::{GitWorkspaceState, Side, ViewState};
 
 /// Stable short hash for file names; keeps socket paths under `sun_path`.
@@ -215,6 +216,9 @@ pub enum NavigateTarget {
         path: Option<PathBuf>,
         action: Option<WorktreeTargetAction>,
     },
+    Sync {
+        action: SyncAction,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -365,6 +369,15 @@ pub fn parse_request(line: &str) -> Result<ControlRequest, String> {
                         return Err("worktrees action requires target.path".to_string());
                     }
                     NavigateTarget::Worktrees { path, action }
+                }
+                "sync" => {
+                    let action = target_object
+                        .get("action")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| "sync target requires action".to_string())?;
+                    let action = SyncAction::from_wire(action)
+                        .ok_or_else(|| format!("unknown sync action: {action}"))?;
+                    NavigateTarget::Sync { action }
                 }
                 other => return Err(format!("unknown target kind: {other}")),
             };
@@ -879,6 +892,20 @@ mod tests {
                 assert_eq!(nav.repo.root, root.canonicalize().unwrap());
                 assert_eq!(nav.target, NavigateTarget::Graph { selected: None });
             }
+            other => panic!("expected navigate, got {other:?}"),
+        }
+
+        let sync = parse_request(&format!(
+            r#"{{"v":1,"op":"navigate","repo_root":{root_str:?},"target":{{"kind":"sync","action":"fetch"}}}}"#
+        ))
+        .unwrap();
+        match sync {
+            ControlRequest::Navigate(nav) => assert_eq!(
+                nav.target,
+                NavigateTarget::Sync {
+                    action: SyncAction::Fetch
+                }
+            ),
             other => panic!("expected navigate, got {other:?}"),
         }
 

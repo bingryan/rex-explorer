@@ -146,6 +146,22 @@ pub fn detect(ctx: &RepositoryContext) -> Option<InProgress> {
     detect_in_git_dir(&ctx.git_dir)
 }
 
+/// Refuse a write action while another operation is in progress. The state
+/// files, not the caller's view state, decide.
+pub fn refuse_in_progress(ctx: &RepositoryContext, action: &str) -> Result<(), GitError> {
+    if let Some(operation) = detect(ctx) {
+        let next = operation
+            .kind
+            .manual_hint()
+            .unwrap_or("continue or abort it first");
+        return Err(failed(format!(
+            "refusing to {action}: {} in progress; {next}",
+            operation.kind.command()
+        )));
+    }
+    Ok(())
+}
+
 /// Number of unmerged paths in the worktree (requires one status run).
 pub fn conflict_count(ctx: &RepositoryContext) -> Result<usize, GitError> {
     Ok(status(ctx)?.conflicted.len())

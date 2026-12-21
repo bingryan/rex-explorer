@@ -1,6 +1,7 @@
 use super::*;
 
 use crate::git_palette::{ColorDepth, NoticeKind, Palette, Style};
+use crate::git_workspace::render::SyncAction;
 use crate::render::sanitize_terminal_text;
 
 /// Wrap `text` in an SGR code when colors are active. Control characters are
@@ -107,6 +108,12 @@ pub enum PanelTarget {
     OpenGitWorktree { repo: std::path::PathBuf },
     /// Clicking the Tab3 WORKTREES heading opens the workspace Worktrees view.
     OpenGitWorktrees { repo: std::path::PathBuf },
+    /// A quiet Fetch / Pull / Push link in Tab3's REPOSITORY header; routed
+    /// to the workspace pane, never executed by the sidebar.
+    OpenGitSync {
+        repo: std::path::PathBuf,
+        action: SyncAction,
+    },
 }
 
 /// What a toolbar icon asks for. Kept separate from `PanelTarget` so the
@@ -2436,6 +2443,38 @@ pub(crate) fn render_git(
                     repo: info.root.clone(),
                 },
             ));
+            let sync_row = lines.len();
+            let sync_links = [
+                (SyncAction::Fetch, "Fetch"),
+                (SyncAction::Pull, "Pull"),
+                (SyncAction::Push, "Push"),
+            ];
+            let sync_plain = "  Fetch · Pull · Push";
+            if width >= crate::render::visible_len(sync_plain) {
+                let mut row = String::from("  ");
+                let mut col = 2usize;
+                for (index, (action, label)) in sync_links.iter().enumerate() {
+                    if index > 0 {
+                        row.push_str(&palette.dim(" · "));
+                        col += 3;
+                    }
+                    let start = col;
+                    col += label.chars().count();
+                    row.push_str(&palette.meta(label));
+                    hits.push(HitRow::span(
+                        sync_row,
+                        start,
+                        col,
+                        PanelTarget::OpenGitSync {
+                            repo: info.root.clone(),
+                            action: *action,
+                        },
+                    ));
+                }
+                lines.push(row);
+            } else {
+                lines.push(palette.dim(&cut_to(sync_plain, width)));
+            }
             if let Some(kind) = info.in_progress {
                 let marker_row = lines.len();
                 let conflicts = info.changes.conflicted;

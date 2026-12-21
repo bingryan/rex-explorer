@@ -119,6 +119,21 @@ docs/                current documentation; historical notes under docs/archive
   Checkout…), and Compare view (revision-pair file list and diff preview for
   `<commit>..HEAD` or `<commit>..working tree`). Navigation uses a Back
   stack capped at 50; selection is kept by oid/selection, not row index.
+  Changes and Commit Graph header actions include Fetch, Pull, Push and
+  Fetch all (Tab3's `Fetch · Pull · Push` links route to the pane over the
+  control socket). Pull is fast-forward only by default; a diverged branch
+  opens a pick dialog for Pull with rebase / Pull with merge (the user's
+  `pull.rebase` only pre-selects the first item), and conflicts land in the
+  existing Continue/Abort banner. Push without an upstream offers Push and
+  set upstream (picking the remote when several exist) and never forces.
+  Network jobs run through the `GitWriter` with a 120 s network timeout
+  (`TIMEOUT_NETWORK`), show `fetching…`/`pulling…`/`pushing…` in the footer
+  with a clickable Cancel that kills the process group, and run
+  non-interactively (`GIT_TERMINAL_PROMPT=0`, failing `GIT_ASKPASS`,
+  `GCM_INTERACTIVE=never`, `SSH_ASKPASS` removed, `-o BatchMode=yes`
+  appended to the user's `GIT_SSH_COMMAND`). Credentials are stripped from
+  remote URLs before any stderr, notice, timeout argument or JSON; auth
+  failures report a terminal-fetch hint instead of hanging.
   In-progress operations (`REVERT_HEAD`, `CHERRY_PICK_HEAD`, `MERGE_HEAD`,
   `rebase-merge/`, `rebase-apply/` in the worktree's own git dir) render a
   workspace banner with the conflict count and clickable Continue (only with
@@ -155,9 +170,11 @@ docs/                current documentation; historical notes under docs/archive
   Core Git reads and writes
   (`stage`/`unstage`/`discard`/`commit`/`revert`/`cherry_pick`/
   `checkout_branch`/`checkout_detached`/`continue_operation`/
-  `abort_operation`, `compare_changes`, and operation-state detection) come
-  from `crates/core/src/git/`. `RepoStamp` includes the operation state files
-  so external in-progress changes wake both the pane and the sidebar.
+  `abort_operation`, `compare_changes`, `sync::{fetch, fetch_all, pull,
+  push, remotes, branch_remote, preferred_pull_strategy}`, and
+  operation-state detection) come from `crates/core/src/git/`. `RepoStamp`
+  includes the operation state files so external in-progress changes wake
+  both the pane and the sidebar.
 - **File viewer:** `crates/cli/src/viewer.rs` renders a line-numbered,
   syntax-highlighted viewport in a separate pane and accepts wheel scrolling.
   For files that differ from Git `HEAD`, `crates/cli/src/diff.rs` (using

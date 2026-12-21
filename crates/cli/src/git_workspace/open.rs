@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use rex_explorer_core::git::repo::{Oid, RepoPath, discover};
 
 use super::layer::{self, WORKSPACE_LABEL};
+use super::render::SyncAction;
 use super::socket;
 use super::{OpenOptions, OpenSide, OpenView, OpenWorktreeAction, WorktreeOpen};
 
@@ -247,6 +248,25 @@ pub fn open(
             worktree: WorktreeOpen::default(),
             branch: None,
         },
+        None,
+    )
+}
+
+/// Open or reuse the workspace and route a sync action (fetch/pull/push)
+/// to the pane. The sidebar never writes; the pane runs it through GitWriter.
+pub fn open_sync(session: &str, repo: &Path, action: SyncAction) -> Result<OpenOutput> {
+    open_internal(
+        session,
+        repo,
+        OpenOptions {
+            view: OpenView::Changes,
+            sha: None,
+            file: None,
+            side: OpenSide::Unstaged,
+            worktree: WorktreeOpen::default(),
+            branch: None,
+        },
+        Some(action),
     )
 }
 
@@ -268,6 +288,7 @@ pub fn open_checkout_branch(
             worktree: WorktreeOpen::default(),
             branch: Some(branch),
         },
+        None,
     )
 }
 
@@ -288,10 +309,16 @@ pub fn open_worktree_remove(session: &str, repo: &Path, path: &Path) -> Result<O
             },
             branch: None,
         },
+        None,
     )
 }
 
-fn open_internal(session: &str, repo: &Path, options: OpenOptions<'_>) -> Result<OpenOutput> {
+fn open_internal(
+    session: &str,
+    repo: &Path,
+    options: OpenOptions<'_>,
+    sync: Option<SyncAction>,
+) -> Result<OpenOutput> {
     let OpenOptions {
         view,
         side,
@@ -307,7 +334,10 @@ fn open_internal(session: &str, repo: &Path, options: OpenOptions<'_>) -> Result
     }
     let repo_ctx = discover(repo).context("discovering the repository")?;
     let root = repo_ctx.root.display().to_string();
-    let (target, validated_sha, validated_file) = target_json(options)?;
+    let (mut target, validated_sha, validated_file) = target_json(options)?;
+    if let Some(action) = sync {
+        target = json!({ "kind": "sync", "action": action.wire_name() });
+    }
     let rex = Rex::new();
 
     let view_reply = rex.call(session, "session.view", json!({ "session_id": session }))?;
@@ -442,6 +472,15 @@ fn open_internal(session: &str, repo: &Path, options: OpenOptions<'_>) -> Result
     if let Err(error) = socket::write_owner_state(&block_id, window_id, &repo_ctx.root) {
         eprintln!("git-workspace-open: cannot record workspace owner state: {error}");
     }
+    if sync.is_some() {
+        let request = json!({
+            "v": 1,
+            "op": "navigate",
+            "repo_root": root,
+            "target": target,
+        });
+        send_navigate(&block_id, &request)?;
+    }
     Ok(OpenOutput {
         layer_id,
         block_id,
@@ -451,6 +490,6 @@ fn open_internal(session: &str, repo: &Path, options: OpenOptions<'_>) -> Result
 
 /// Run `git-workspace-open` and print the JSON document.
 pub fn run(session: &str, repo: &Path, options: OpenOptions<'_>) -> Result<()> {
-    let output = open_internal(session, repo, options)?;
+    let output = open_internal(session, repo, options, None)?;
     crate::output::print_json(&output)
 }

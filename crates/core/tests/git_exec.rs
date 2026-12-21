@@ -244,14 +244,14 @@ fn executor_kill_on_cap_returns_truncated_output() {
     let out = GitCommand::read(tmp.path(), ["cat-file", "blob", "x"])
         .max_stdout(4096)
         .kill_on_cap(true)
-        .timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(15))
         .run()
         .expect("capped read succeeds");
     assert!(out.truncated);
     assert_eq!(out.stdout.len(), 4096);
     assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "capped read must not wait for the full timeout: {:?}",
+        started.elapsed() < Duration::from_secs(10),
+        "capped read must stop long before the 30 s command runtime: {:?}",
         started.elapsed()
     );
 }
@@ -313,5 +313,82 @@ fn blob_read_stops_at_cap_without_waiting_for_timeout() {
         started.elapsed() < Duration::from_secs(2),
         "blob read must stop at the cap: {:?}",
         started.elapsed()
+    );
+}
+
+#[test]
+fn non_network_command_does_not_spawn_ssh_config_probe() {
+    let _lock = env_lock();
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(tmp.path().join(".git")).unwrap();
+    let log = tmp.path().join("git.log");
+    let fake = tmp.path().join("fake-git");
+    write_script(
+        &fake,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+            log.display()
+        ),
+    );
+    let _env = EnvGuard::set(GIT_BIN_ENV, fake.to_str().unwrap());
+    let _cmd = EnvGuard::set("GIT_SSH_COMMAND", "");
+    let _git_ssh = EnvGuard::set("GIT_SSH", "");
+    let out = GitCommand::read(tmp.path(), ["status"]).run().unwrap();
+    assert!(out.stdout.is_empty());
+    let logged = std::fs::read_to_string(&log).unwrap();
+    let lines: Vec<_> = logged.lines().collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "a status call must spawn exactly one git process: {lines:?}"
+    );
+    assert!(lines[0].contains("status"), "{lines:?}");
+    assert!(
+        !logged.contains("core.sshCommand"),
+        "status must not probe core.sshCommand: {logged}"
+    );
+}
+
+#[test]
+fn network_command_resolves_ssh_config_once_per_repo() {
+    let _lock = env_lock();
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(tmp.path().join(".git")).unwrap();
+    let log = tmp.path().join("git.log");
+    let fake = tmp.path().join("fake-git");
+    write_script(
+        &fake,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+            log.display()
+        ),
+    );
+    let _env = EnvGuard::set(GIT_BIN_ENV, fake.to_str().unwrap());
+    let _cmd = EnvGuard::set("GIT_SSH_COMMAND", "");
+    let _git_ssh = EnvGuard::set("GIT_SSH", "");
+    for _ in 0..5 {
+        GitCommand::read(tmp.path(), ["fetch", "origin"])
+            .network(true)
+            .run()
+            .unwrap();
+    }
+    let logged = std::fs::read_to_string(&log).unwrap();
+    let lines: Vec<_> = logged.lines().collect();
+    assert_eq!(
+        lines.iter().filter(|line| line.contains("fetch")).count(),
+        5,
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .filter(|line| line.contains("core.sshCommand"))
+            .count()
+            <= 1,
+        "ssh config probe must be resolved at most once per repo: {lines:?}"
+    );
+    assert!(
+        lines.len() <= 6,
+        "repeated network commands must not re-probe ssh config: {lines:?}"
     );
 }

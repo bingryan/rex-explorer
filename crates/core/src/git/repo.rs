@@ -227,11 +227,15 @@ fn check_object_format(root: &Path) -> Result<(), GitError> {
 }
 
 fn read_head(root: &Path) -> Result<Head, GitError> {
-    let symbolic = GitCommand::read(root, ["symbolic-ref", "--quiet", "--short", "HEAD"])
+    let symbolic = GitCommand::read(root, ["symbolic-ref", "--quiet", "HEAD"])
         .timeout(TIMEOUT_PROBE)
         .run();
     let branch = match symbolic {
-        Ok(out) if !out.truncated => String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        Ok(out) if !out.truncated => String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .strip_prefix("refs/heads/")
+            .unwrap_or_default()
+            .to_string(),
         Ok(_) => String::new(),
         Err(GitError::Failed { .. }) => String::new(),
         Err(err) => return Err(err),
@@ -411,7 +415,7 @@ fn resolve_git_dir(start: &Path) -> Option<PathBuf> {
     None
 }
 
-fn common_dir(git_dir: &Path) -> PathBuf {
+pub(super) fn common_dir(git_dir: &Path) -> PathBuf {
     let Ok(raw) = std::fs::read_to_string(git_dir.join("commondir")) else {
         return git_dir.to_path_buf();
     };
