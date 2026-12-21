@@ -1,15 +1,32 @@
-# Git Workspace — Phase 0 Technical Design
+# Git Workspace — Design
 
-**Status:** Draft for review (2026-12-20)
+**Status:** Implemented (v0.3.0–v0.8.0); living design notes
 **Input:** `Git Workspace Implementation Specification.md` (hereafter "spec")
 **Rex version verified:** 1.0.1, `api_revision` 31
-**Scope of this document:** Phase 0 deliverables (spec §15) — existing
-capability audit, Rex UI capability report, technical design, file list,
-revised MVP scope, and the spec changes this design depends on.
+**Scope of this document:** began as the Phase 0 deliverables (spec §15) —
+existing capability audit, Rex UI capability report, technical design, file
+list, revised MVP scope, and the spec changes this design depends on.
+Sections 1–17 are the original design record; sections 18–20 and the code on
+`main` supersede the "later phase" notes above them. User-facing behavior is
+documented in [git-workspace.md](git-workspace.md).
 
-No product code has been written for this phase. The spike scripts that
-back the UI findings lived in `/tmp/rexspike/` (`native.py` is the approved
-look and interaction; `graph.py` holds the lane allocator prototype).
+## Shipped
+
+| Version | Feature | PR |
+|---|---|---|
+| v0.3.0 | Git workspace: floating layer, Changes, File Diff, Commit Graph, Commit Detail, Tab3 Git view | #72 |
+| v0.3.1 | Files view clipped to the pane height and scrolls inside the pane | #74 |
+| v0.4.0 | Worktrees: Tab3 section, Worktrees view, read-only `git worktrees` JSON | #76 |
+| v0.4.1 | Retry backoff and review fixes for worktree/Git flows | #78 |
+| v0.5.0 | Commit actions: compare, revert, cherry-pick, checkout, in-progress banner | #80 |
+| v0.5.1 | Upgrade errors for GitHub rate limits and optional token | #82 |
+| v0.6.0 | Remote sync: fetch, pull, push | #84 |
+| v0.7.0 | Amend | #86 |
+| v0.8.0 | Native sidebar menus (`explorer_pick`, worktree row menu) | #88 |
+
+The spike scripts that backed the original UI findings lived in
+`/tmp/rexspike/` (`native.py` is the approved look and interaction;
+`graph.py` holds the lane allocator prototype).
 
 ---
 

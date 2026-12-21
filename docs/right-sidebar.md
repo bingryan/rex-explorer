@@ -263,7 +263,8 @@ Workspace Explorer (Tab1)
   the rows scroll.
 - **Tab boundary:** Tab1 ignores `model.files` and renders only spaces,
   agents, history and projects. Tab2 shares the same panel process, toolbar
-  and state, but renders only the file explorer and its viewer.
+  and state, but renders only the file explorer and its viewer; Tab3 renders
+  only the Git repository header and its sections.
 - **Pointer, keyboard and loading:** `MouseMode` enables `1003` motion plus
   `1000` button events and SGR `1006`. Motion is used only to write Rex's
   pointer-shape OSC (`ESC ]22;pointer ST` over clickable rows, `default`
@@ -272,8 +273,9 @@ Workspace Explorer (Tab1)
   Up/Down or `k`/`j` move a quiet `›` selection marker (Enter opens it),
   `1`-`9` jump to the numbered visible row, PageUp/PageDown scroll the
   workspace, `n` starts a new session, `t`/`f` switch Terminal/Files views,
-  `r` refreshes, `s` opens/closes the full keyboard-help screen, and Esc
-  clears the selection before a second Esc moves focus back to the panel
+  `r` refreshes, `s` opens/closes the full keyboard-help screen, `m` opens
+  the native Rex picker for the selected project/repository/worktree row, and
+  Esc clears the selection before a second Esc moves focus back to the panel
   window's terminal block. A dim shortcut-hint line at the bottom shortens
   with the pane width. After a session/window jump, focus moves to that
   window's terminal block (not the panel) when one can be identified. Section
@@ -337,13 +339,14 @@ Workspace Explorer (Tab1)
   and `first_seen`, `agents` flattened from the blocks with
   `block_id`/`parent_block_id`, `projects`, `selected_project`, `selected`,
   `history`); `rex-explorer
-  history` lists recent local Claude Code/Codex transcripts; `rex-explorer
+  history` lists recent local agent transcripts; `rex-explorer
   skill` prints the embedded `skill/SKILL.md` guide for agents.
 
 ## The HISTORY block
 
-Below `SPACES`/`AGENTS`, when local Claude Code, Codex, omp, or Goose
-transcripts exist, Tab1 adds a dim `HISTORY <n>` heading with a five-row
+Below `SPACES`/`AGENTS`, when local agent transcripts exist (Claude Code,
+Codex, omp, Goose, grok, droid, opencode, cline), Tab1 adds a dim
+`HISTORY <n>` heading with a five-row
 transcript preview that keeps at least one row for each agent with
 transcripts (agent logo, cleaned first-prompt/custom title, agent name,
 approximate age, and a ` · <model>` chip when a model is known — the
@@ -690,11 +693,12 @@ filled/reversed hover box).
   Untracked` counts (plus `Conflicted` when present) and up to 10 files as
   `kind  path` (renames `old → new`, paths middle-ellipsized on narrow panes).
   The row matching the workspace state file's `selected_file` in this panel's
-  window is bold. Clicking the header or `CHANGES` title opens or reuses the
-  floating Git workspace layer for the Changes view; clicking the fold marker
-  toggles the section; clicking a file row opens the workspace directly on
-  that file's File Diff view with its side (`git-workspace-open`, run on the
-  panel's `ActionWorker`).
+  window is bold. Clicking the `CHANGES` heading toggles the section; the
+  `+N more` row (when more than 10 files are changed) opens or reuses the
+  floating Git workspace layer for the Changes view; clicking a file row opens
+  the workspace directly on that file's File Diff view with its side
+  (`git-workspace-open`, run on the panel's `ActionWorker`). The Repository
+  name and branch rows likewise open the workspace's Changes view.
   Under CHANGES, `▾ COMMITS` (open by default) shows the first 20 commits of
   HEAD as a compact graph capped at 4 lanes (`…` when deeper), one line per
   commit `graph  subject  rel-time` (relative time hidden below 40 columns).
@@ -873,7 +877,7 @@ filled/reversed hover box).
 - **The actions are Rex's, not the panel's.** A click on the plus or the menu
   runs the app's own Lua action through a separate `rex do` process in the
   panel's session, so it has the user's permission and the action keeps its
-  picker, its wording and its behaviour. The two view icons and the refresh
+  picker, its wording and its behaviour. The three view icons and the refresh
   are the panel's own and run nothing outside the process.
 - **Mouse, pointer motion and a small key set are the inputs.** No drag and
   no visible terminal cursor: the cursor is hidden (`ESC[?25l`) while the
@@ -980,8 +984,8 @@ running panels keep their launch-time side; restart them or toggle the panel
 off/on to move it. A custom `layout` description still controls its own
 pane order.
 
-`explorer_panel_menu` ("Sidebar: Actions…", bound by default to
-`cmd+shift+p` on macOS and `ctrl+shift+p` elsewhere) opens a Rex picker with
+`explorer_panel_menu` ("Sidebar: Actions…", unbound by default; opt in with
+`panel_menu_key`) opens a Rex picker with
 three actions: toggle the sidebar, move it left, or move it right. Moving
 stores the side for the current session (`rex-explorer panel --set-side …`),
 so running panels update their viewer/backfill placement on the next tick,
@@ -1014,7 +1018,7 @@ their user-chosen bindings.
 
 ## Verification
 
-- Rust: `cargo test --workspace --locked -- --test-threads=1` covers CLI JSON
+- Rust: `cargo test --workspace --locked` covers CLI JSON
   contracts, panel snapshots and hit targets, fake-client `RexClient` worker
   and debounce behavior, sidebar lifecycle/backfill, width parsing, file
   tree/viewer, history scanning and cache invalidation, plugins, storage, and

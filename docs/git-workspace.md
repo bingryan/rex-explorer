@@ -1,0 +1,364 @@
+# Git workspace
+
+User guide for rex-explorer's built-in Git surfaces: the **Git view** in the
+sidebar (`Tab3`) and the floating **Git workspace** pane. For internals,
+protocols, and the phase history see
+[git-workspace-design.md](git-workspace-design.md). For the JSON contract of
+the read-only Git CLI commands see [cli-json.md](cli-json.md).
+
+The sidebar never writes Git state. Every Git write runs in the floating
+workspace pane, behind a native Rex confirmation dialog where the operation
+is destructive or rewrites history.
+
+## Opening the workspace
+
+Three entry points open or reuse the same floating layer:
+
+- **Palette**: `explorer_git_open` ("Git: Open Workspace") opens the floating
+  workspace for the focused terminal's repository (any path inside the work
+  tree). The optional `args.view` chooses the initial view (default
+  `changes`; for example `graph` or `worktrees`; views that need a specific
+  file, commit, or branch are opened from the sidebar or
+  `git-workspace-open`).
+- **Sidebar `Tab3`**: the Repository name/branch rows, the CHANGES `+N more`
+  row, file rows (directly on that file's File Diff), commit rows (Commit
+  Detail), the COMMITS tail row (Commit Graph), branch/tag rows (Commit
+  Detail), the WORKTREES heading (Worktrees view), the `Fetch · Pull · Push`
+  links, and the in-progress marker all route through the same open path.
+- **CLI**: `rex-explorer git-workspace-open --session <id> --repo <path>`
+  (see [CLI](#cli) below).
+
+There is one workspace layer per Rex window, labelled `rex-explorer git`. A
+reused layer is restored if minimized, focused, and navigated over its
+control socket. A second workspace is never created in the same window.
+Closing the layer ends its pane process; a reopened layer starts at the
+saved bounds.
+
+### Layer controls
+
+| Control | Effect |
+|---|---|
+| Drag the title row | Move the layer (resizes through `session.resize_layer`) |
+| `—` on the title row | Minimize the layer (the pane keeps running) |
+| `⤢` on the title row | Maximize to the window, or restore the saved bounds |
+| `✕`, `q`, or `Esc` | Close the layer |
+| Corner resize / Rex native close | Resize is native (SIGWINCH repaint); `Cmd+W` closes natively |
+
+Bounds are saved as a UI preference 500 ms after a drag or resize settles
+(one shared preference, not per repository). The default bounds sit beside
+the sidebar (right, left, or no sidebar).
+
+## Sidebar Git view (`Tab3`)
+
+Click the Git toolbar icon (`\u{e702}`) to show `Tab3`. The repository is the
+focused terminal's cwd resolved to its work-tree root, else the selected
+project's root; a non-repo shows `not a git repository`. Git probes run on a
+background worker, gated by a process-free repository stamp; the dirty
+status re-probes on a 5 s timer and on focus return.
+
+| Section | Content | Click |
+|---|---|---|
+| `REPOSITORY` | Repository name, branch (detached short SHA or `unborn <branch>`), nonzero `↑ahead ↓behind`, dirty count, in-progress marker, and a quiet `Fetch · Pull · Push` row | Name/branch/in-progress rows open the workspace Changes view; sync links route Fetch/Pull/Push to the pane over the control socket |
+| `CHANGES` | Group counts plus up to 10 files (`kind path +a −d`); the workspace's selected file is bold | Heading folds/unfolds; a file row opens its File Diff with its side; `+N more` opens the workspace Changes view |
+| `COMMITS` | First 20 commits of HEAD as a compact graph (4-lane cap), 5-row preview | Commit row opens Commit Detail; the dim tail row (`+N more in graph ›`, or `open graph ›` when 5 or fewer; shortened on narrow panes) opens Commit Graph |
+| `BRANCHES` | Local then remote branches, 2-row preview; current bold with `●`; upstream `↑a ↓b` when nonzero | Non-current local branch row routes a checkout confirmation to the workspace; current/remote rows open that tip's Commit Detail |
+| `WORKTREES` | 3-row preview, only when there is more than one worktree or a prunable entry | Row switches the workspace to that worktree (Changes view); heading opens Worktrees view; right-click or `m` opens the native menu: Open in new tab (`rex window new` in the same session), Remove… (clean, non-main, non-current only; routed to the workspace confirmation), Copy path |
+| `TAGS` | 2-row preview `name short-sha` | Opens Commit Detail |
+| `STASHES` | Folded by default, `stash@{n} message time` | Display-only |
+
+`+N more` / `◂ show less` rows expand and collapse the BRANCHES, TAGS, and
+WORKTREES previews; fold state is in memory. Mouse wheel and
+PageUp/PageDown scroll the Tab3 sections; the toolbar stays fixed.
+
+## Workspace views
+
+The title row shows the icon, view name, repository, branch, and the `— ⤢ ✕`
+controls. Every view keeps a one-line footer of available action hints; a
+result notice replaces it briefly.
+
+### Changes
+
+Grouped `Staged / Unstaged / Untracked / Conflicted` rows with
+`status path +a −d`; the selected file's diff preview appears below. A
+clean work tree shows `working tree clean`; only actions valid for the
+selected row/side are offered.
+
+Actions: **Stage**, **Unstage**, **Discard…**, **Commit…**, **Amend…**,
+**Open diff**, and (in File Diff) **Back**. The Changes header also carries
+`Fetch · Pull · Push · Fetch all` and, when the repository has more than one
+worktree, a `Worktrees` link.
+
+- Stage and Unstage act on the selected file immediately (no dialog).
+- Discard is offered only for unstaged rows; it confirms the file count,
+  restores tracked work-tree changes, and never touches untracked files.
+- Commit is enabled when something is staged: an input dialog asks for the
+  message, then a confirmation shows the staged count and subject. When
+  amend is available and something is staged, Commit first asks `New commit`
+  or `Amend <sha> <subject>`.
+- Amend is offered for a born, non-merge HEAD with no operation in progress.
+- Open diff opens the selected file's File Diff view.
+
+### File Diff
+
+One file, one diff pair, full scroll. A work-tree pair keeps the Changes
+actions (Stage / Unstage / Discard… / Back, according to its side). A
+revision pair (from a commit or compare) is read-only: only Back is offered.
+
+### Commit Graph
+
+Paged `--date-order --all` history (200 commits per page, loading the next
+page as the selection nears the end, capped at 2,000 commits). Rows carry
+real DAG lanes (up to 10 lanes, gap columns when deeper), inline ref chips
+(`HEAD` bold, local branch cyan, tag yellow, remote dim), relative time and
+short SHA on wide panes, and a bottom detail strip for the selected commit.
+The footer reports `loading more…`, `end of history`, or `shallow history`.
+
+| Key / control | Action |
+|---|---|
+| `Enter` | Open details (Commit Detail) |
+| `y` | Copy SHA |
+| `/` | Find commit (subject, author, or SHA prefix) |
+| `n` | Next match |
+| Click a local branch chip | Route a branch-checkout confirmation to the pane |
+| Click a remote/tag chip | Not a checkout target |
+
+The header carries `Open details · Copy SHA · Fetch · Pull · Push · Fetch
+all` as width allows.
+
+### Commit Detail
+
+Subject, author/date/SHA, refs, parents as links, body, changed files with
+stats (merge commits diff against the first parent with a `changes vs first
+parent` note), and a read-only diff preview of the selected file.
+
+Actions:
+
+- `Copy SHA`, `Open diff`, `Go to parent <short-sha>` (one per parent),
+  `Back`.
+- `Amend…` when this is HEAD and amend is offered; disabled with the reason
+  in the hint line when HEAD is pushed or tagged.
+- Secondary actions: `Compare with HEAD` (`<commit>..HEAD`), `Compare with
+  working tree` (`<commit>..working tree`), `Revert…`, `Cherry-pick…`,
+  `Checkout…` (detached HEAD).
+
+### Compare
+
+Lists the file changes for `<commit>..HEAD` or `<commit>..working tree` with
+a diff preview. `Enter` or `Open diff` opens the selected file in the
+read-only File Diff view; `b` goes back.
+
+### Worktrees
+
+Lists every worktree (current marked, branch or detached short SHA, path,
+dirty count, upstream arrows, locked/prunable tags).
+
+| Key / action | Effect |
+|---|---|
+| `Enter` / `Switch` | Switch the workspace to that worktree (Changes view) |
+| `t` / `Open in new tab` | `rex window new` in the same session |
+| `n` / `New worktree…` | Branch input → path input (prefilled `<repo-parent>/<repo-name>-<branch-slug>`, `~` expanded) → confirmation; creates a new branch worktree, then switches to it and offers `Open in new tab (t)` |
+| `d` / `Remove…` | Danger confirmation (names ignored entries when present); keeps the branch; never `--force` |
+| `p` / `Prune` | Confirmation for stale entries; runs `git worktree prune` |
+
+Removal refuses the main, current, locked, prunable, missing, or dirty
+worktree, and refuses when a session terminal is inside the target path.
+The ignored-entry snapshot shown in the dialog is re-checked at write time;
+if it changed, removal aborts and asks for a new confirmation.
+
+### In-progress operations
+
+When the worktree's git dir holds in-progress state, the workspace shows a
+banner above the view:
+
+- `Revert`, `Cherry-pick`, `Merge`, or `Rebase` in progress with the
+  conflict count.
+- **Continue** is enabled only when there are no conflicted paths; it asks
+  for confirmation.
+- **Skip** appears for an empty cherry-pick or revert (already applied),
+  without a confirmation dialog.
+- **Abort** is a danger confirmation (Cancel listed first).
+- `am`, `bisect`, and stale rebase state show a terminal hint instead of
+  Continue/Abort.
+
+Revert, cherry-pick, checkout, amend, and sync refuse to start while any
+operation is in progress.
+
+## Keys and mouse
+
+Global workspace keys (pane focused):
+
+| Key | Action |
+|---|---|
+| Up / `k`, Down / `j`, PageUp, PageDown | Move selection / scroll |
+| `Enter` | Open the selected item (diff, details, switch worktree) |
+| `b` or Backspace | Back along the navigation stack (capped at 50) |
+| `r` | Refresh |
+| `q` or `Esc` | Close the layer |
+| `s` | Stage (Changes/File Diff); `u` unstage |
+| `c` | Commit… (Changes) |
+| `d` | Discard… (Changes, unstaged only) or Remove… (Worktrees) |
+| `y` | Copy SHA (Commit Graph and Commit Detail) |
+| `/` | Find commit (Commit Graph) |
+| `n` | Next match (Commit Graph) or New worktree… (Worktrees) |
+| `t` | Open in new tab (Worktrees) |
+| `p` | Prune (Worktrees) |
+
+Mouse: left-click selects rows and activates links/actions; the wheel and
+PageUp/PageDown scroll three rows per notch (selection changes only on
+click or keys); dragging the title row moves the layer; title controls
+minimize, maximize/restore, and close.
+
+## Actions and safety
+
+| Action | Behavior | Safety |
+|---|---|---|
+| Stage / Unstage | Runs immediately; notice reports the result | Per-repository lock; path-validated arguments; unborn HEAD unstages with `rm --cached` |
+| Discard | Confirmation names the file count, detail says untracked files are not affected | `restore --worktree` on tracked paths only; untracked/unknown paths refused; `git clean` never called |
+| Commit | Message input (empty message does nothing) → confirmation naming staged count and subject; hooks run | `commit --cleanup=whitespace -F -`; nothing staged fails before writing |
+| Amend | Message input prefilled with HEAD's full message → confirmation naming the commit, staged files, and detached warning | `commit --amend --no-reset-author --cleanup=whitespace -F -`; hidden for unborn/merge/in-progress; disabled when pushed/tagged; re-checks HEAD, staged set, detached state, publish state and in-progress under the lock |
+| Revert / Cherry-pick | Confirmation naming subject and short SHA; a merge commit first asks for the mainline parent (`explorer_git_pick`) | `--no-edit`; refused while another operation is in progress or a dialog is open |
+| Checkout branch / detached | Confirmation naming the branch/branch tip or commit; detached checkout is a danger confirmation | Never forces or discards changes; git's refusal message and overwritten-file list are shown; refused while an operation is in progress |
+| Continue / Skip / Abort | Continue asks confirmation (only with no conflicts); Skip runs for an empty cherry-pick/revert; Abort is a danger confirmation | `GIT_EDITOR=true` keeps revert/cherry-pick from opening an editor |
+| New / Remove / Prune worktree | Dialog chains described above | Removal validates clean/non-main/non-current/unlocked and terminal usage; never `--force`; ignored-entry snapshot checked at write time |
+| Fetch / Pull / Push | See [Sync and authentication](#sync-and-authentication) | Never forces; non-interactive; credentials stripped |
+
+Every Git write is serialized through one `GitWriter` thread and a
+per-repository `flock` keyed by the **common git dir**, so two worktrees of
+one repository serialize against each other and against other
+rex-explorer windows (a held lock reports that another window is writing).
+A dialog is open for at most one action at a time; a second request while
+one is open shows a footer notice. Dialog calls time out after 5 minutes
+(process group killed) and a timeout, failure, cancel, Esc, or unparsable
+answer is treated as "no".
+
+No Git command constructed by the workspace passes `--force`,
+`--force-with-lease`, or a `+refspec`; rebase is only ever `--rebase` or
+`--rebase=merges`; delete paths are guarded and `git clean` is never called.
+
+## Sync and authentication
+
+`Fetch`, `Pull`, `Push`, and `Fetch all` appear in the Changes and Commit
+Graph headers; Tab3 routes the same actions to the pane.
+
+- **Fetch** prunes remote-tracking refs (`fetch --prune --no-prune-tags`).
+  It resolves the branch's configured remote; if there is none it picks
+  among remotes or offers `Fetch all remotes`. `Fetch all` runs
+  `fetch --prune --no-prune-tags --all`.
+- **Pull** is fast-forward only by default (`--no-rebase --ff-only`). A
+  diverged branch reports `Branch has diverged: N ahead, M behind` and
+  opens a picker: `Pull with rebase` / `Pull with merge`, ordered by the
+  user's `pull.rebase` but always shown. Conflicts leave the in-progress
+  banner (Continue/Abort). Detached HEAD and unborn branches disable Pull.
+- **Push** never forces. Without an upstream it asks to push and set
+  upstream (`-u`), choosing the remote when several exist. When the branch
+  tracks a differently named branch, a picker offers pushing to a new
+  same-named branch or into the upstream. A rejected non-fast-forward push
+  reports git's error and does not retry or force.
+
+Network jobs run with a 120 s timeout; the footer shows
+`fetching…`/`pulling…`/`pushing…` with a clickable **Cancel** that kills the
+process group. They run non-interactively:
+
+- `GIT_TERMINAL_PROMPT=0`, `GCM_INTERACTIVE=never`, and a failing
+  `GIT_ASKPASS` (with `SSH_ASKPASS` removed);
+- `-o BatchMode=yes` appended to the user's `GIT_SSH_COMMAND` (or
+  `ssh -o BatchMode=yes` when unset);
+- credentials embedded in remote URLs (userinfo in `scheme://…`) are
+  stripped from stderr, notices, timeout arguments, and JSON;
+- authentication failures do not prompt in the pane: the notice tells you
+  to fetch in a terminal (for example after re-authenticating), and
+  nothing waits for input.
+
+Some configurations are deliberately refused with a message telling you to
+use a terminal:
+
+- legacy remotes defined by `.git/remotes/<remote>` or
+  `.git/branches/<remote>` (their refspecs are invisible to
+  `remote.<name>.fetch`);
+- a fetch refspec that writes anywhere outside `refs/remotes/` (fetching
+  could rewrite or prune local branches);
+- `fetch.pruneTags` / `remote.<name>.pruneTags` on a pull (pull would prune
+  local-only tags);
+- `remote.<name>.mirror=true` on push (a mirror push cannot be combined
+  with a single-branch push).
+
+Pull and push also refuse detached HEAD and any in-progress operation.
+
+## CLI
+
+Read-only Git queries (any path inside the work tree for `--repo`):
+
+```sh
+rex-explorer git status --repo <path> [--format json]
+rex-explorer git log --repo <path> [--limit N] [--skip N] [--all] [--format json]
+rex-explorer git show --repo <path> --sha <oid> [--format json]
+rex-explorer git refs --repo <path> [--format json]
+rex-explorer git worktrees --repo <path> [--format json]
+```
+
+The JSON shapes are in [cli-json.md](cli-json.md).
+
+Open or reuse the floating workspace layer (always prints JSON with
+`layer_id`, `block_id`, `created`):
+
+```sh
+rex-explorer git-workspace-open --session <id> --repo <path> [--view changes|file-diff|graph|commit|worktrees|checkout] [--sha <oid>] [--file <path>] [--side staged|unstaged] [--worktree <path>] [--worktree-action remove] [--branch <name>]
+```
+
+`--view file-diff` requires `--file`; `--view commit` requires `--sha`;
+`--view checkout` requires `--branch` and routes a branch-checkout
+confirmation; `--worktree-action remove` requires `--view worktrees`. There
+is no CLI write surface for Git.
+
+## Agent-facing UI actions
+
+The workspace and sidebar call registered Lua dialog actions; they are
+UI-only and not intended for the palette (Rex has no hidden-action flag, so
+their palette titles are explicit):
+
+- `explorer_git_confirm` ("Git: Confirm") — `title`, optional `detail`,
+  `confirm`, optional `danger`; danger dialogs list Cancel first.
+- `explorer_git_input` ("Git: Input") — `title`, optional `placeholder`,
+  optional `value`.
+- `explorer_git_pick` ("Git: Pick") — `title`, optional `detail`, and
+  `options` as a JSON list of `{ id, title }`.
+- `explorer_pick` ("Sidebar: Pick") — generic picker for Tab1/Tab3 native
+  menus.
+
+All return cancellation/errors as data (`{ confirmed = false, why = … }`,
+`{ text = nil, why = … }`, `{ id = nil, why = … }`); a Rex UI error escapes
+as a Lua error and the Rust caller treats the failed call as "no".
+
+## Known limitations
+
+- **Dialogs are centered in the Rex window**, not anchored to the clicked
+  row; one dialog at a time, and a dialog left unanswered for 5 minutes is
+  treated as cancel.
+- **Amend's "pushed" check is local**: it reads `branch -r --contains HEAD`,
+  the configured upstream, and tags pointing at HEAD. A commit pushed from
+  another clone is invisible until you Fetch; remote tags are not tracked
+  locally, so any local tag prevents amending. Amending re-checks under the
+  lock, but a commit created in a terminal in the millisecond between that
+  check and the amend is amended (it stays in the reflog).
+- **Legacy/unsafe remote configurations are refused** (see the list under
+  [Sync and authentication](#sync-and-authentication)); use a terminal.
+- **Single-worktree repositories hide worktree chrome**: Tab3's `WORKTREES`
+  section is hidden unless there is more than one worktree or a prunable
+  entry; the Changes header's `Worktrees` link appears only when there is
+  more than one worktree. `git-workspace-open --view worktrees` still opens
+  the Worktrees view.
+- **Worktree removal** refuses dirty, untracked, locked, prunable, missing,
+  main, current worktrees and worktrees containing a session terminal's cwd;
+  it never forces. It snapshots ignored entries for the confirmation and
+  asks again if they changed before the write.
+- **Status freshness**: work-tree status refreshes on a bounded 5 s timer
+  and on focus return, so the dirty marker and Change counts can lag a
+  quick external edit by up to 5 s.
+- **No forward navigation**: Back restores selection and scroll from a
+  stack capped at 50; there is no Back-forward pair.
+- **New worktree creates a new branch** through the UI flow (branch → path
+  → confirm); existing-branch/detached worktree creation is not offered in
+  the workspace.
+- **Graph search and paging are capped** at 2,000 loaded commits (200 per
+  page); the footer reports `end of history` or `shallow history` at the
+  boundary.

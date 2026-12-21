@@ -2,13 +2,13 @@
 
 A workspace explorer and project manager for [Rex Terminal](https://www.superlogical.com/rex/), written in Rust.
 It tracks projects in SQLite, exposes a scriptable JSON CLI, and renders a sidebar panel inside Rex
-that shows live sessions, agents, recent Claude Code / Codex / omp / Goose / grok / droid / opencode / cline history, projects, and files.
+that shows live sessions, agents, recent Claude Code / Codex / omp / Goose / grok / droid / opencode / cline history, projects, files, and a built-in Git view.
 
 Rex remains the primary UI: `rex-explorer` registers command-palette actions and uses Rex's picker,
 input prompts, panes, and layouts. There is no standalone TUI. The sidebar is a normal terminal pane
 managed by Rex, so Rex scrolling, zooming, and layout controls keep working.
 
-https://github.com/user-attachments/assets/6d91e0e1-ec3a-41a6-822b-4a2151b57902
+https://github.com/user-attachments/assets/0cabddc5-9737-45fb-ba28-89fa15c9caa9
 
 ## Requirements
 
@@ -151,15 +151,54 @@ everything else is configured through the CLI and Rex pickers at runtime.
     sessions with agent, approximate age, and served model chip; clicking resumes and switches to a
     new Rex window.
   - **PROJECTS** — registered projects and repositories with branch and modified-file counts; rows
-    open or switch to the corresponding session/tab, and right-click opens a menu for open, files
-    view, favorites, rename, and remove registration.
+    open or switch to the corresponding session/tab, and right-click (or `m` on the selected row)
+    opens a native Rex menu for open, files view, favorites, rename, and remove registration.
   - **USAGE** — a dim, informational numeric table at the bottom of Tab1: today's summary and
     per-agent tokens plus recorded real cost (magpie-enhanced); no click targets.
-- **Files view** (`Tab2`): file tree plus a line-numbered viewer with mouse-wheel scrolling,
-  `q`/Esc close (with a dim `q or esc to close` footer hint in live Rex panes), and side-by-side
-  terminal placement. Modified Git files open a read-only full-file working-tree diff
+- **Files view** (`Tab2`): file tree that scrolls inside the pane (fixed toolbar and path header,
+  wheel and PageUp/PageDown move the viewport), plus a line-numbered viewer with mouse-wheel
+  scrolling, `q`/Esc close (with a dim `q or esc to close` footer hint in live Rex panes), and
+  side-by-side terminal placement. Modified Git files open a read-only full-file working-tree diff
   against `HEAD` (changed lines marked green/red via `similar`); clicking the same file toggles
   diff/source.
+- **Git view** (`Tab3`): the focused terminal repository's `REPOSITORY` header (name, branch /
+  detached SHA / unborn, upstream `↑ahead ↓behind`, dirty marker, in-progress operation marker,
+  and `Fetch · Pull · Push` links), then collapsible `CHANGES` (group counts and up to 10 files with
+  `+a −d` stats), `COMMITS` (first 20 commits as a compact 4-lane graph with a 5-row preview and a
+  tail row into the graph), `BRANCHES` (local then remote with upstream arrows; local rows route a
+  checkout confirmation), `WORKTREES` (when there is more than one worktree or a prunable entry;
+  right-click or `m` for a native menu), `TAGS`, and display-only `STASHES`. Click-through opens
+  the floating Git workspace on the matching view; the sections scroll with the wheel.
+- **Git workspace** (floating layer, one per Rex window): opened from the palette, Tab3, the sidebar
+  `Fetch · Pull · Push` links, or `git-workspace-open`.
+  - **Changes** — grouped Staged / Unstaged / Untracked / Conflicted rows, selected-file diff
+    preview, inline `Fetch · Pull · Push · Fetch all` links, and a `Worktrees` link when the
+    repository has more than one. Stage and unstage run immediately; discard, commit, amend and
+    worktree operations use native Rex dialogs.
+  - **File Diff, Commit Graph, Commit Detail, Compare** — full scrollable File Diff (work-tree
+    pairs offer the Changes actions; revision pairs are read-only); paged Commit Graph with real
+    DAG lanes, inline ref chips, search (`/` find, `n` next) and Open details; Commit Detail with
+    body, parents, changed files, read-only diff preview, compare with HEAD / working tree, revert,
+    cherry-pick, checkout (detached), and amend on HEAD; Compare view for `<commit>..HEAD` or
+    `<commit>..working tree`.
+  - **Commit actions and in-progress banner** — confirmations name the commit subject and short
+    SHA; a merge commit asks for its mainline parent; an in-progress revert, cherry-pick, merge or
+    rebase shows a banner with Continue (only with no conflicts), Skip (empty cherry-pick/revert)
+    and danger-confirmed Abort.
+  - **Sync** — Fetch / Fetch all (prunes), Pull (fast-forward by default; a diverged branch opens a
+    rebase/merge picker), and Push (never forced; offers set-upstream when needed). Network jobs
+    are non-interactive, time out after 120 s, show progress with a clickable Cancel, and strip
+    credentials from URLs in any message.
+  - **Amend** — offered only when HEAD is born, not a merge, and neither pushed nor tagged; detached
+    HEAD warns in the confirm; HEAD movement since the dialog aborts and asks to confirm again.
+  - **Worktrees view** — list, switch, open in a new Rex tab, new worktree (branch, path, confirm),
+    remove (clean, non-main, non-current, unlocked; danger-confirmed, never `--force`), and prune.
+  - **Layer controls** — drag the title row, minimize (`—`), maximize/restore (`⤢`), close (`✕`),
+    and native corner resize; bounds are saved after 500 ms.
+  - **Safety** — writes are serialized per repository (a per-common-git-dir lock); commands never
+    pass `--force`, `--force-with-lease` or a `+refspec`, and `git clean` is never called;
+    destructive actions use native Rex confirms; the sidebar routes writes to the workspace pane
+    and never writes Git state itself.
 - **Mouse + keyboard panel controls**: clicks, wheel scrolling, disclosure/fold toggles, and panel
   shortcuts; no alt-screen. Rex operations run on a background worker so the panel stays responsive;
   failed actions show a five-second notice in place of the shortcut footer (and on stderr).
@@ -174,8 +213,8 @@ everything else is configured through the CLI and Rex pickers at runtime.
   checks, crash isolation, and declarative facts/sections/actions.
 - **Bundled official plugins** (source in this repo, installed separately with `plugin install`):
   Git and project Tasks (`<project>/rex-explorer.toml`).
-- **Rex Lua adapter**: palette actions for projects, sessions, layouts, and the sidebar, plus one
-  `explorer_plugin_<id>` action per plugin action.
+- **Rex Lua adapter**: palette actions for projects, sessions, Git, layouts, and the sidebar, plus
+  one `explorer_plugin_<id>` action per plugin action.
 
 ### History usage data
 
@@ -243,6 +282,22 @@ The sidebar quick menu has no default shortcut: `cmd+shift+p` / `ctrl+shift+p` i
 palette, and a plugin must not claim a system shortcut. Opt in with
 `panel_menu_key = "<key>"` in `setup`.
 
+In-panel keys (when the sidebar pane has focus):
+
+| Key | Action |
+|---|---|
+| `m` | open the native Rex menu for the selected PROJECTS/repository row (Tab1) or WORKTREES row (Tab3) |
+| `s` | toggle the keyboard-help screen |
+| Up/Down, `k`/`j`, Enter, `1`–`9` | select, open, or jump to a visible row |
+| PageUp/PageDown | scroll the active scrolling view |
+| `n` / `t` / `f` / `r` | new session / Terminal view / Files view / refresh |
+| Esc | close help or clear the selection, else focus the terminal |
+
+The floating Git workspace pane has its own keys (`s` stage, `u` unstage, `c` commit, `d` discard
+or remove worktree, `y` copy SHA, `/` find commit, `n` next match or new worktree, `t` open
+worktree in a new tab, `p` prune, `b`/Backspace back, `r` refresh, `q`/Esc close, arrows/`j`/`k`
+select, Enter open) and mouse controls; see [docs/git-workspace.md](docs/git-workspace.md).
+
 Sidebar options:
 
 - `panel_side = "right" | "left"` — default side for new sessions and toggles.
@@ -275,6 +330,8 @@ All read queries support `--format json` where listed. `panel --snapshot` always
 ```sh
 rex-explorer list --format json
 rex-explorer info <project> --format json
+rex-explorer git status|log|show|refs|worktrees --repo <path> --format json
+rex-explorer git-workspace-open --session <id> --repo <path> --format json
 rex-explorer status --project <project> --color=never
 rex-explorer history --limit 10 --format json
 rex-explorer panel --snapshot
@@ -284,6 +341,11 @@ rex-explorer upgrade
 rex-explorer uninstall
 rex-explorer skill
 ```
+
+The `git …` commands are read-only (`log` takes `--limit`/`--skip`/`--all`, `show` takes `--sha`,
+`worktrees` lists worktrees with dirty/upstream summaries); `git-workspace-open` opens or reuses
+the floating workspace layer and prints JSON (`layer_id`, `block_id`, `created`). Git writes have
+no CLI surface: they happen only in the workspace pane behind user dialogs.
 
 Data lives under the platform application-data directory:
 
@@ -302,12 +364,17 @@ Built-in palette actions:
   `explorer_refresh`, `explorer_status`, `explorer_file_open`, `explorer_layout`.
 - Sidebar: `explorer_panel`, `explorer_panel_select`, `explorer_panel_menu`.
 - Sessions: `explorer_session_switch`, `explorer_session_new`.
+- Git: `explorer_git_open`.
+- UI-only (called by the sidebar/workspace, not for the palette): `explorer_git_confirm`,
+  `explorer_git_input`, `explorer_git_pick`, `explorer_pick`.
 - Plugins: `explorer_plugin_<id>` for every action declared by an installed plugin.
 
 ## Documentation
 
 - [CONTRIBUTING.md](CONTRIBUTING.md) — development environment, build/test commands, hooks, CI
 - `docs/right-sidebar.md` — sidebar, workspace explorer, file viewer, and panel lifecycle
+- `docs/git-workspace.md` — Git view and floating Git workspace user guide
+- `docs/git-workspace-design.md` — Git workspace design notes and shipped history
 - `docs/panel-mouse.md` — mouse/keyboard interactions and redraw model
 - `docs/cli-json.md` — JSON output contract
 - `docs/plugin-api.md` — plugin protocol and manifest contract
