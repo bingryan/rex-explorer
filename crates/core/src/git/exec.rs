@@ -34,6 +34,24 @@ pub const DEFAULT_MAX_STDOUT: usize = 16 * 1024 * 1024;
 /// Stderr is kept up to 8 KiB for error classification and messages.
 const MAX_STDERR: usize = 8 * 1024;
 
+/// Cooperative cancellation shared with a running command's caller.
+#[derive(Debug, Clone, Default)]
+pub struct CancelToken(Arc<AtomicBool>);
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(false)))
+    }
+
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
 /// Whether a command may modify the repository. Reads disable optional locks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GitAccess {
@@ -58,6 +76,7 @@ pub struct GitCommand<'a> {
     stdin: Option<Vec<u8>>,
     kind: GitAccess,
     kill_on_cap: bool,
+    cancel: Option<CancelToken>,
 }
 
 impl<'a> GitCommand<'a> {
@@ -71,6 +90,7 @@ impl<'a> GitCommand<'a> {
             stdin: None,
             kind: GitAccess::Read,
             kill_on_cap: false,
+            cancel: None,
         }
     }
 
@@ -137,6 +157,13 @@ impl<'a> GitCommand<'a> {
         self
     }
 
+    /// Cancel the command cooperatively: the process group is killed and the
+    /// command returns [`GitError::Cancelled`].
+    pub fn cancel_token(mut self, token: CancelToken) -> Self {
+        self.cancel = Some(token);
+        self
+    }
+
     /// Run the command and return its capped stdout.
     pub fn run(self) -> Result<GitOutput, GitError> {
         let repo = self.repo;
@@ -151,6 +178,9 @@ impl<'a> GitCommand<'a> {
     /// classifying a non-zero exit as an error.
     pub fn run_unchecked(self) -> Result<(Option<i32>, GitOutput, String), GitError> {
         let display_args = self.display_args();
+        if self.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+            return Err(GitError::Cancelled { args: display_args });
+        }
         let mut command = Command::new(git_bin());
         command
             .arg("-C")
@@ -222,6 +252,14 @@ impl<'a> GitCommand<'a> {
             }
             match child.try_wait() {
                 Ok(Some(status)) => break status,
+                Ok(None) if self.cancel.as_ref().is_some_and(CancelToken::is_cancelled) => {
+                    kill_group(&mut child, pid);
+                    let _ = child.wait();
+                    drop(stdin_tx);
+                    return Err(GitError::Cancelled {
+                        args: display_args.clone(),
+                    });
+                }
                 Ok(None) if Instant::now() >= deadline => {
                     kill_group(&mut child, pid);
                     let _ = child.wait();

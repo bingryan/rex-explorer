@@ -28,6 +28,8 @@ pub enum GitError {
     PushRejected { stderr: String },
     #[error("authentication required — run `git fetch` in a terminal once to cache credentials")]
     AuthenticationRequired,
+    #[error("git {args} cancelled")]
+    Cancelled { args: String },
     #[error("git failed (code {code:?}): {stderr}")]
     Failed { code: Option<i32>, stderr: String },
     #[error("git parse error ({what}): {detail}")]
@@ -51,6 +53,7 @@ impl GitError {
             GitError::NoUpstream { .. } => "NoUpstream",
             GitError::PushRejected { .. } => "PushRejected",
             GitError::AuthenticationRequired => "AuthenticationRequired",
+            GitError::Cancelled { .. } => "Cancelled",
             GitError::Failed { .. } => "Failed",
             GitError::Parse { .. } => "Parse",
             GitError::Io(_) => "Io",

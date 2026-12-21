@@ -30,7 +30,7 @@ pub use commit::{CommitDetail, CommitPage, GitCommit, LogQuery, log_page, show};
 pub use compare::{CompareTarget, compare_changes, head_oid};
 pub use diff::{DiffPair, DiffSide, LoadedBlob, MAX_DIFF_BYTES, load_side, load_side_with_timeout};
 pub use error::GitError;
-pub use exec::{GIT_BIN_ENV, GitAccess, GitCommand, GitOutput, sanitize_remote_urls};
+pub use exec::{CancelToken, GIT_BIN_ENV, GitAccess, GitCommand, GitOutput, sanitize_remote_urls};
 pub use graph::{GraphBuilder, GraphCell, GraphRow, graph_rows};
 pub use in_progress::{
     InProgress, InProgressKind, abort_operation, conflict_count, continue_operation, detect,
@@ -41,8 +41,8 @@ pub use repo::{
 };
 pub use status::{ChangeKind, FileChange, GitStatus};
 pub use sync::{
-    PullOutcome, PullStrategy, PushResult, SyncOptions, branch_remote, fetch, fetch_all, pull,
-    push, remotes,
+    PullOutcome, PullStrategy, PushResult, SyncOptions, branch_remote, fetch, fetch_all,
+    preferred_pull_strategy, pull, push, remotes,
 };
 pub use worktree::{
     IGNORED_DISPLAY_CAP, IGNORED_WALK_MAX_ENTRIES, IgnoredDigest, IgnoredEntries, IgnoredExample,

@@ -8,7 +8,8 @@ use rex_explorer_core::git::exec::GitCommand;
 use rex_explorer_core::git::in_progress::{InProgressKind, abort_operation, detect};
 use rex_explorer_core::git::repo::discover;
 use rex_explorer_core::git::sync::{
-    PullOutcome, PullStrategy, branch_remote, fetch, fetch_all, pull, push, remotes,
+    PullOutcome, PullStrategy, branch_remote, fetch, fetch_all, preferred_pull_strategy, pull,
+    push, remotes,
 };
 
 fn bare_remote(path: &Path) {
@@ -383,6 +384,18 @@ fn detached_head_disables_pull_and_push() {
     assert!(err.to_string().contains("detached HEAD"), "{err}");
     let err = push(&ctx, None, false).expect_err("detached push");
     assert!(err.to_string().contains("detached HEAD"), "{err}");
+}
+
+#[test]
+fn preferred_pull_strategy_reads_config_for_preselect_only() {
+    let Some(fixture) = SyncFixture::new() else {
+        return;
+    };
+    let ctx = discover(&fixture.worker).unwrap();
+    git_ok(&fixture.worker, &["config", "pull.rebase", "true"]);
+    assert_eq!(preferred_pull_strategy(&ctx), PullStrategy::Rebase);
+    git_ok(&fixture.worker, &["config", "pull.rebase", "false"]);
+    assert_eq!(preferred_pull_strategy(&ctx), PullStrategy::Merge);
 }
 
 #[test]

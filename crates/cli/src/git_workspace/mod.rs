@@ -15,6 +15,7 @@ use rex_explorer_core::git::compare::CompareTarget;
 use rex_explorer_core::git::diff::DiffPair;
 use rex_explorer_core::git::in_progress::detect as detect_in_progress;
 use rex_explorer_core::git::repo::{Oid, RepoPath, RepoStamp, discover};
+use rex_explorer_core::git::sync::PullStrategy;
 
 pub mod input;
 pub mod layer;
@@ -869,6 +870,87 @@ fn advance_graph_search(state: &mut GitWorkspaceState, initial: bool, now: Insta
     }
     ops::show_notice(state, false, format!("no commit matches {query}"), now);
     false
+}
+
+fn perform_sync_action(
+    state: &mut GitWorkspaceState,
+    writer: &ops::GitWriter,
+    dialog_tx: &std::sync::mpsc::Sender<ops::DialogOutcome>,
+    session: &str,
+    action: render::SyncAction,
+    now: Instant,
+) -> bool {
+    if let Some(reason) = render::sync_disabled_reason(state, action) {
+        ops::show_notice(
+            state,
+            false,
+            format!("cannot {}: {reason}", action.label().to_lowercase()),
+            now,
+        );
+        return true;
+    }
+    match action {
+        render::SyncAction::Fetch => {
+            let job = ops::DialogJob::Fetch {
+                repo: state.repo.clone(),
+            };
+            let _ = ops::start_dialog(state, dialog_tx, session, job, now);
+            true
+        }
+        render::SyncAction::FetchAll => {
+            let _ = ops::submit_write(
+                state,
+                writer,
+                ops::WriteJob::Fetch {
+                    repo: state.repo.clone(),
+                    remote: None,
+                    cancel: None,
+                },
+                now,
+            );
+            true
+        }
+        render::SyncAction::Pull => {
+            if refuse_in_progress_action(state, now) {
+                return true;
+            }
+            let _ = ops::submit_write(
+                state,
+                writer,
+                ops::WriteJob::Pull {
+                    repo: state.repo.clone(),
+                    strategy: PullStrategy::FastForward,
+                    cancel: None,
+                },
+                now,
+            );
+            true
+        }
+        render::SyncAction::Push => {
+            if refuse_in_progress_action(state, now) {
+                return true;
+            }
+            if state.repo.upstream.is_some() {
+                let _ = ops::submit_write(
+                    state,
+                    writer,
+                    ops::WriteJob::Push {
+                        repo: state.repo.clone(),
+                        remote: None,
+                        set_upstream: false,
+                        cancel: None,
+                    },
+                    now,
+                );
+            } else {
+                let job = ops::DialogJob::Push {
+                    repo: state.repo.clone(),
+                };
+                let _ = ops::start_dialog(state, dialog_tx, session, job, now);
+            }
+            true
+        }
+    }
 }
 
 fn perform_graph_action(
@@ -2083,7 +2165,9 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
             paint(&mut out, &state, sync)?;
         }
         while let Some(completion) = writer.try_recv() {
-            ops::finish_write(&mut state, completion, Instant::now());
+            let now = Instant::now();
+            ops::finish_write(&mut state, completion, now);
+            ops::start_pending_dialog(&mut state, &dialog_tx, &session, now);
             sync_state(own_block.as_deref(), &state);
             paint(&mut out, &state, sync)?;
         }
@@ -2235,6 +2319,9 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                                     }
                                 }
                             }
+                        } else if render::footer_cancel_at(&state, cols, rows, click.row, click.col)
+                        {
+                            redraw = ops::cancel_running(&mut state);
                         } else if let Some(action) =
                             render::banner_action_at(&state, cols, click.row, click.col)
                         {
@@ -2254,6 +2341,17 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                                     scroll: 0,
                                 });
                                 redraw = true;
+                            } else if let Some(action) =
+                                render::changes_sync_action_at(&state, cols, click.row, click.col)
+                            {
+                                redraw = perform_sync_action(
+                                    &mut state,
+                                    &writer,
+                                    &dialog_tx,
+                                    &session,
+                                    action,
+                                    Instant::now(),
+                                );
                             } else if let Some(action) =
                                 render::changes_action_at(&state, cols, click.row, click.col)
                             {
@@ -2300,6 +2398,17 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                             }
                         } else if matches!(state.view, ViewState::Graph { .. }) {
                             if let Some(action) =
+                                render::graph_sync_action_at(&state, cols, click.row, click.col)
+                            {
+                                redraw = perform_sync_action(
+                                    &mut state,
+                                    &writer,
+                                    &dialog_tx,
+                                    &session,
+                                    action,
+                                    Instant::now(),
+                                );
+                            } else if let Some(action) =
                                 render::graph_action_at(&state, cols, click.row, click.col)
                             {
                                 redraw = perform_graph_action(&mut state, action, &clipboard);
@@ -3686,5 +3795,64 @@ mod tests {
         };
         apply_navigate(&mut state, other, &mut stamp);
         assert!(state.pending_checkout.is_none());
+    }
+
+    #[test]
+    fn sync_actions_refuse_detached_head_and_in_progress_operations() {
+        let writer = ops::GitWriter::spawn();
+        let (dialog_tx, _dialog_rx) = std::sync::mpsc::channel();
+        let now = Instant::now();
+        let mut state = test_state();
+        state.repo.head = Head::Detached(oid('a'));
+        for action in [render::SyncAction::Pull, render::SyncAction::Push] {
+            assert!(perform_sync_action(
+                &mut state,
+                &writer,
+                &dialog_tx,
+                "session:s",
+                action,
+                now
+            ));
+            let notice = state.op.last_result.as_ref().expect("notice");
+            assert!(!notice.ok, "{action:?}");
+            assert!(notice.message.contains("detached HEAD"), "{notice:?}");
+            assert!(!state.op.running);
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let git_dir = tmp.path().join(".git");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::write(git_dir.join("MERGE_HEAD"), format!("{}\n", oid('a'))).unwrap();
+        let repo = RepositoryContext {
+            root: tmp.path().to_path_buf(),
+            git_dir,
+            head: Head::Branch("main".into()),
+            upstream: None,
+        };
+        let mut state = GitWorkspaceState::with_view(
+            repo,
+            ViewState::Changes {
+                filter: ChangesFilter::All,
+                selected: None,
+                scroll: 0,
+            },
+        );
+        for action in [render::SyncAction::Pull, render::SyncAction::Push] {
+            assert!(perform_sync_action(
+                &mut state,
+                &writer,
+                &dialog_tx,
+                "session:s",
+                action,
+                now
+            ));
+            let notice = state.op.last_result.as_ref().expect("notice");
+            assert!(!notice.ok, "{action:?}");
+            assert!(
+                notice.message.contains("merge in progress"),
+                "{action:?}: {notice:?}"
+            );
+            assert!(!state.op.running, "{action:?} must not start a write");
+        }
     }
 }

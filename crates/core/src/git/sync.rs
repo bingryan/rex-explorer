@@ -10,28 +10,39 @@
 use std::time::Duration;
 
 use super::error::GitError;
-use super::exec::{GitCommand, TIMEOUT_NETWORK, TIMEOUT_PROBE};
+use super::exec::{CancelToken, GitCommand, TIMEOUT_NETWORK, TIMEOUT_PROBE};
 use super::in_progress::{self, InProgressKind};
 use super::repo::{Head, RepositoryContext};
 
 /// Options shared by the network commands.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct SyncOptions {
     /// Hard deadline for one network command. Defaults to 120 s.
     pub timeout: Duration,
+    /// Cooperative cancellation for an in-flight network command.
+    pub cancel: Option<CancelToken>,
 }
 
 impl Default for SyncOptions {
     fn default() -> Self {
         Self {
             timeout: TIMEOUT_NETWORK,
+            cancel: None,
         }
     }
 }
 
 impl SyncOptions {
     pub fn with_timeout(timeout: Duration) -> Self {
-        Self { timeout }
+        Self {
+            timeout,
+            cancel: None,
+        }
+    }
+
+    pub fn with_cancel(mut self, cancel: CancelToken) -> Self {
+        self.cancel = Some(cancel);
+        self
     }
 }
 
@@ -110,10 +121,33 @@ fn run_network(
     args: Vec<String>,
     opts: &SyncOptions,
 ) -> Result<(), GitError> {
-    GitCommand::write(&ctx.root, args)
-        .timeout(opts.timeout)
-        .run()
-        .map(|_| ())
+    let mut command = GitCommand::write(&ctx.root, args).timeout(opts.timeout);
+    if let Some(cancel) = opts.cancel.clone() {
+        command = command.cancel_token(cancel);
+    }
+    command.run().map(|_| ())
+}
+
+/// The user's `pull.rebase` preference, used only to pre-select a choice in
+/// the diverged-pull picker.
+pub fn preferred_pull_strategy(ctx: &RepositoryContext) -> PullStrategy {
+    let Ok((code, out, _)) = GitCommand::read(&ctx.root, ["config", "--get", "pull.rebase"])
+        .timeout(TIMEOUT_PROBE)
+        .run_unchecked()
+    else {
+        return PullStrategy::Rebase;
+    };
+    if code != Some(0) || out.truncated {
+        return PullStrategy::Rebase;
+    }
+    let value = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .to_ascii_lowercase();
+    if matches!(value.as_str(), "false" | "no" | "off" | "0") {
+        PullStrategy::Merge
+    } else {
+        PullStrategy::Rebase
+    }
 }
 
 /// The configured remotes, sorted for deterministic pickers.

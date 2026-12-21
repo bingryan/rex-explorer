@@ -4,7 +4,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use git_fixtures::*;
-use rex_explorer_core::git::exec::{GitCommand, sanitize_remote_urls};
+use rex_explorer_core::git::exec::{CancelToken, GitCommand, sanitize_remote_urls};
 use rex_explorer_core::git::repo::{Head, RepositoryContext, discover};
 use rex_explorer_core::git::sync::{SyncOptions, fetch, fetch_with};
 use rex_explorer_core::git::{GIT_BIN_ENV, GitError};
@@ -219,6 +219,68 @@ exit 128
 }
 
 #[test]
+fn cancel_kills_the_process_group() {
+    let _lock = env_lock();
+    let tmp = tempfile::tempdir().unwrap();
+    let pid_file = tmp.path().join("cancel-child.pid");
+    let fake = tmp.path().join("fake-cancel");
+    write_script(
+        &fake,
+        &format!(
+            "#!/bin/sh\nsleep 30 &\necho $! > '{}'\nwait\n",
+            pid_file.display()
+        ),
+    );
+    let _bin = EnvGuard::set(GIT_BIN_ENV, fake.to_str().unwrap());
+    let ctx = RepositoryContext {
+        root: tmp.path().to_path_buf(),
+        git_dir: tmp.path().join(".git"),
+        head: Head::Branch("main".into()),
+        upstream: None,
+    };
+    let token = CancelToken::new();
+    let cancel = token.clone();
+    let handle = std::thread::spawn(move || {
+        fetch_with(
+            &ctx,
+            Some("origin"),
+            &SyncOptions::with_timeout(Duration::from_secs(30)).with_cancel(cancel),
+        )
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !pid_file.is_file() {
+        assert!(Instant::now() < deadline, "fake git never started");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    token.cancel();
+    let err = handle.join().unwrap().expect_err("cancelled fetch");
+    assert!(
+        matches!(err, GitError::Cancelled { .. }),
+        "expected Cancelled, got {err:?}"
+    );
+    let pid = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .to_string();
+    let mut dead = false;
+    for _ in 0..200 {
+        let status = std::process::Command::new("kill")
+            .args(["-0", &pid])
+            .status()
+            .expect("kill spawns");
+        if !status.success() {
+            dead = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        dead,
+        "cancelled child {pid} survived the process-group kill"
+    );
+}
+
+#[test]
 fn fake_ssh_timeout_kills_the_process_group() {
     let _lock = env_lock();
     if !git_available() {
@@ -248,7 +310,7 @@ fn fake_ssh_timeout_kills_the_process_group() {
     let err = fetch_with(
         &ctx,
         Some("origin"),
-        &SyncOptions::with_timeout(Duration::from_millis(1500)),
+        &SyncOptions::with_timeout(Duration::from_secs(3)),
     )
     .expect_err("fake ssh must time out");
     assert!(

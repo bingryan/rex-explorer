@@ -11,14 +11,16 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use rex_explorer_core::git::GitError;
 use rex_explorer_core::git::commit::{CommitDetail, CommitPage, LogQuery, log_page, show};
 use rex_explorer_core::git::compare::{CompareTarget, compare_changes};
 use rex_explorer_core::git::diff::{DiffPair, DiffSide};
-use rex_explorer_core::git::exec::{GitCommand, TIMEOUT_PROBE};
+use rex_explorer_core::git::exec::{CancelToken, GitCommand, TIMEOUT_PROBE};
 use rex_explorer_core::git::in_progress::{self, InProgressKind};
 use rex_explorer_core::git::refs::{GitRef, refs};
-use rex_explorer_core::git::repo::{Oid, RepoPath, RepositoryContext, discover, is_shallow};
+use rex_explorer_core::git::repo::{Head, Oid, RepoPath, RepositoryContext, discover, is_shallow};
 use rex_explorer_core::git::status::{FileChange, GitStatus, status};
+use rex_explorer_core::git::sync::{self, PullOutcome, PullStrategy, SyncOptions};
 use rex_explorer_core::git::worktree::{
     IgnoredDigest, IgnoredEntries, NewWorktree, WorktreeSummary, add_worktree, ignored_entries,
     ignored_walk_limit_label, list_worktrees, prune_worktrees, remove_worktree, worktree_summary,
@@ -37,6 +39,11 @@ pub const LOCK_HELD_MESSAGE: &str = "another rex-explorer window is writing to t
 pub const DIALOG_NOTICE: &str = "waiting for confirmation…";
 /// Footer notice while a write is running.
 pub const RUNNING_NOTICE: &str = "running git operation…";
+/// Footer notices while a network operation is running.
+pub const FETCHING_NOTICE: &str = "fetching…";
+pub const PULLING_NOTICE: &str = "pulling…";
+pub const PUSHING_NOTICE: &str = "pushing…";
+pub const CANCELLING_NOTICE: &str = "cancelling…";
 /// How long a result notice replaces the footer hint.
 pub const NOTICE_TTL: Duration = Duration::from_millis(2500);
 /// Maximum wait for one `rex do` dialog call (the user may take a while).
@@ -164,6 +171,47 @@ pub enum WriteJob {
         repo: RepositoryContext,
         kind: InProgressKind,
     },
+    Fetch {
+        repo: RepositoryContext,
+        /// `None` fetches every remote (`fetch --all`).
+        remote: Option<String>,
+        cancel: Option<CancelToken>,
+    },
+    Pull {
+        repo: RepositoryContext,
+        strategy: PullStrategy,
+        cancel: Option<CancelToken>,
+    },
+    Push {
+        repo: RepositoryContext,
+        remote: Option<String>,
+        set_upstream: bool,
+        cancel: Option<CancelToken>,
+    },
+}
+
+/// Follow-up the pane should start after a completed write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteFollowUp {
+    PullDiverged { ahead: u32, behind: u32 },
+}
+
+/// Failure of one queued write, keeping diverged pulls structured.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteError {
+    Message(String),
+    Diverged { ahead: u32, behind: u32 },
+}
+
+impl std::fmt::Display for WriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            WriteError::Message(message) => f.write_str(message),
+            WriteError::Diverged { ahead, behind } => {
+                write!(f, "Branch has diverged: {ahead} ahead, {behind} behind")
+            }
+        }
+    }
 }
 
 impl WriteJob {
@@ -182,7 +230,38 @@ impl WriteJob {
             | WriteJob::CheckoutDetached { repo, .. }
             | WriteJob::ContinueOperation { repo, .. }
             | WriteJob::AbortOperation { repo, .. }
-            | WriteJob::SkipOperation { repo, .. } => &repo.root,
+            | WriteJob::SkipOperation { repo, .. }
+            | WriteJob::Fetch { repo, .. }
+            | WriteJob::Pull { repo, .. }
+            | WriteJob::Push { repo, .. } => &repo.root,
+        }
+    }
+
+    /// Footer text while a network job is running.
+    pub fn progress_notice(&self) -> Option<&'static str> {
+        match self {
+            WriteJob::Fetch { .. } => Some(FETCHING_NOTICE),
+            WriteJob::Pull { .. } => Some(PULLING_NOTICE),
+            WriteJob::Push { .. } => Some(PUSHING_NOTICE),
+            _ => None,
+        }
+    }
+
+    pub fn cancel_token(&self) -> Option<CancelToken> {
+        match self {
+            WriteJob::Fetch { cancel, .. }
+            | WriteJob::Pull { cancel, .. }
+            | WriteJob::Push { cancel, .. } => cancel.clone(),
+            _ => None,
+        }
+    }
+
+    pub fn set_cancel(&mut self, token: CancelToken) {
+        match self {
+            WriteJob::Fetch { cancel, .. }
+            | WriteJob::Pull { cancel, .. }
+            | WriteJob::Push { cancel, .. } => *cancel = Some(token),
+            _ => {}
         }
     }
 
@@ -220,57 +299,153 @@ impl WriteJob {
             }
             WriteJob::AbortOperation { kind, .. } => format!("aborted {}", kind.command()),
             WriteJob::SkipOperation { kind, .. } => format!("skipped {}", kind.command()),
+            WriteJob::Fetch {
+                remote: Some(remote),
+                ..
+            } => format!("fetched {remote}"),
+            WriteJob::Fetch { remote: None, .. } => "fetched all remotes".to_string(),
+            WriteJob::Pull { strategy, .. } => {
+                format!("pulled ({})", strategy.label())
+            }
+            WriteJob::Push { .. } => "pushed".to_string(),
         }
     }
 
-    fn execute(self) -> Result<String, String> {
+    fn execute(self) -> Result<String, WriteError> {
         let label = self.label();
-        let result = match self {
-            WriteJob::Stage { repo, paths } => write::stage(&repo, &paths),
-            WriteJob::Unstage { repo, paths } => write::unstage(&repo, &paths),
+        let finish = |result: Result<(), GitError>| {
+            result
+                .map(|()| label.clone())
+                .map_err(|error| WriteError::Message(error.to_string()))
+        };
+        match self {
             WriteJob::Discard { repo, paths } => {
-                let before = status(&repo).map_err(|error| error.to_string())?;
-                write::discard(&repo, &paths).map_err(|error| error.to_string())?;
-                return match status(&repo) {
+                let before =
+                    status(&repo).map_err(|error| WriteError::Message(error.to_string()))?;
+                write::discard(&repo, &paths)
+                    .map_err(|error| WriteError::Message(error.to_string()))?;
+                match status(&repo) {
                     Ok(after) => Ok(discard_label(&before, &after, &paths)),
                     Err(_) => Ok(label),
-                };
+                }
             }
-            WriteJob::Commit { repo, message } => write::commit(&repo, &message),
-            WriteJob::AddWorktree { repo, path, mode } => add_worktree(&repo, &path, mode),
-            WriteJob::RemoveWorktree {
+            WriteJob::Fetch {
                 repo,
-                path,
-                expected_ignored,
-            } => remove_worktree(&repo, &path, expected_ignored),
-            WriteJob::PruneWorktrees { repo } => prune_worktrees(&repo),
-            WriteJob::Revert {
-                repo,
-                oid,
-                mainline,
-            } => write::revert(&repo, &oid, mainline),
-            WriteJob::CherryPick {
-                repo,
-                oid,
-                mainline,
-            } => write::cherry_pick(&repo, &oid, mainline),
-            WriteJob::CheckoutBranch { repo, branch } => write::checkout_branch(&repo, &branch)
-                .map_err(|error| rex_explorer_core::git::GitError::Failed {
-                    code: None,
-                    stderr: format_checkout_error(error),
-                }),
-            WriteJob::CheckoutDetached { repo, oid } => write::checkout_detached(&repo, &oid)
-                .map_err(|error| rex_explorer_core::git::GitError::Failed {
-                    code: None,
-                    stderr: format_checkout_error(error),
-                }),
-            WriteJob::ContinueOperation { repo, kind } => {
-                in_progress::continue_operation(&repo, kind)
+                remote,
+                cancel,
+            } => {
+                let opts = network_options(cancel);
+                match sync::fetch_with(&repo, remote.as_deref(), &opts) {
+                    Ok(()) => Ok(match remote {
+                        Some(remote) => format!("fetched {remote}"),
+                        None => "fetched all remotes".to_string(),
+                    }),
+                    Err(GitError::Cancelled { .. }) => {
+                        Err(WriteError::Message("fetch cancelled".to_string()))
+                    }
+                    Err(error) => Err(WriteError::Message(error.to_string())),
+                }
             }
-            WriteJob::AbortOperation { repo, kind } => in_progress::abort_operation(&repo, kind),
-            WriteJob::SkipOperation { repo, kind } => in_progress::skip_operation(&repo, kind),
-        };
-        result.map(|()| label).map_err(|error| error.to_string())
+            WriteJob::Pull {
+                repo,
+                strategy,
+                cancel,
+            } => {
+                let opts = network_options(cancel);
+                match sync::pull_with(&repo, strategy, &opts) {
+                    Ok(outcome) => Ok(pull_outcome_label(outcome)),
+                    Err(GitError::Diverged { ahead, behind }) => {
+                        Err(WriteError::Diverged { ahead, behind })
+                    }
+                    Err(GitError::Cancelled { .. }) => {
+                        Err(WriteError::Message("pull cancelled".to_string()))
+                    }
+                    Err(error) => Err(WriteError::Message(format_checkout_error(error))),
+                }
+            }
+            WriteJob::Push {
+                repo,
+                remote,
+                set_upstream,
+                cancel,
+            } => {
+                let opts = network_options(cancel);
+                match sync::push_with(&repo, remote.as_deref(), set_upstream, &opts) {
+                    Ok(result) => Ok(if result.set_upstream {
+                        format!(
+                            "pushed {} to {} and set upstream",
+                            result.branch, result.remote
+                        )
+                    } else {
+                        format!("pushed {} to {}", result.branch, result.remote)
+                    }),
+                    Err(GitError::Cancelled { .. }) => {
+                        Err(WriteError::Message("push cancelled".to_string()))
+                    }
+                    Err(error) => Err(WriteError::Message(error.to_string())),
+                }
+            }
+            job => finish(match job {
+                WriteJob::Stage { repo, paths } => write::stage(&repo, &paths),
+                WriteJob::Unstage { repo, paths } => write::unstage(&repo, &paths),
+                WriteJob::Commit { repo, message } => write::commit(&repo, &message),
+                WriteJob::AddWorktree { repo, path, mode } => add_worktree(&repo, &path, mode),
+                WriteJob::RemoveWorktree {
+                    repo,
+                    path,
+                    expected_ignored,
+                } => remove_worktree(&repo, &path, expected_ignored),
+                WriteJob::PruneWorktrees { repo } => prune_worktrees(&repo),
+                WriteJob::Revert {
+                    repo,
+                    oid,
+                    mainline,
+                } => write::revert(&repo, &oid, mainline),
+                WriteJob::CherryPick {
+                    repo,
+                    oid,
+                    mainline,
+                } => write::cherry_pick(&repo, &oid, mainline),
+                WriteJob::CheckoutBranch { repo, branch } => write::checkout_branch(&repo, &branch)
+                    .map_err(|error| rex_explorer_core::git::GitError::Failed {
+                        code: None,
+                        stderr: format_checkout_error(error),
+                    }),
+                WriteJob::CheckoutDetached { repo, oid } => write::checkout_detached(&repo, &oid)
+                    .map_err(|error| rex_explorer_core::git::GitError::Failed {
+                        code: None,
+                        stderr: format_checkout_error(error),
+                    }),
+                WriteJob::ContinueOperation { repo, kind } => {
+                    in_progress::continue_operation(&repo, kind)
+                }
+                WriteJob::AbortOperation { repo, kind } => {
+                    in_progress::abort_operation(&repo, kind)
+                }
+                WriteJob::SkipOperation { repo, kind } => in_progress::skip_operation(&repo, kind),
+                WriteJob::Discard { .. }
+                | WriteJob::Fetch { .. }
+                | WriteJob::Pull { .. }
+                | WriteJob::Push { .. } => unreachable!("handled above"),
+            }),
+        }
+    }
+}
+
+fn network_options(cancel: Option<CancelToken>) -> SyncOptions {
+    let mut opts = SyncOptions::default();
+    if let Some(cancel) = cancel {
+        opts = opts.with_cancel(cancel);
+    }
+    opts
+}
+
+fn pull_outcome_label(outcome: PullOutcome) -> String {
+    match outcome {
+        PullOutcome::UpToDate => "already up to date".to_string(),
+        PullOutcome::FastForward => "pulled (fast-forward)".to_string(),
+        PullOutcome::Rebase => "pulled (rebase)".to_string(),
+        PullOutcome::Merge => "pulled (merge)".to_string(),
     }
 }
 
@@ -310,6 +485,7 @@ pub struct WriteCompletion {
     pub label: String,
     pub result: Result<(), String>,
     pub switch_to: Option<PathBuf>,
+    pub follow_up: Option<WriteFollowUp>,
 }
 
 /// One background writer thread per pane.
@@ -326,16 +502,21 @@ impl GitWriter {
             while let Ok(job) = job_rx.recv() {
                 let fallback = job.label();
                 let switch_to = job.switch_target();
-                let result = run_locked(job);
-                let label = match &result {
-                    Ok(label) => label.clone(),
-                    Err(_) => fallback,
+                let (label, result, follow_up) = match run_locked(job) {
+                    Ok(label) => (label.clone(), Ok(()), None),
+                    Err(WriteError::Diverged { ahead, behind }) => (
+                        fallback,
+                        Err(WriteError::Diverged { ahead, behind }.to_string()),
+                        Some(WriteFollowUp::PullDiverged { ahead, behind }),
+                    ),
+                    Err(WriteError::Message(message)) => (fallback, Err(message), None),
                 };
                 let ok = result.is_ok();
                 let completion = WriteCompletion {
                     label,
-                    result: result.map(|_| ()),
+                    result,
                     switch_to: if ok { switch_to } else { None },
+                    follow_up,
                 };
                 if result_tx.send(completion).is_err() {
                     break;
@@ -408,19 +589,19 @@ fn discard_label(before: &GitStatus, after: &GitStatus, paths: &[RepoPath]) -> S
     }
 }
 
-fn run_locked(job: WriteJob) -> Result<String, String> {
+fn run_locked(job: WriteJob) -> Result<String, WriteError> {
     let dir = socket::runtime_dir();
-    lock::ensure_private_dir(&dir).map_err(|error| error.to_string())?;
+    lock::ensure_private_dir(&dir).map_err(|error| WriteError::Message(error.to_string()))?;
     let lock_path = repo_lock_path(job.repo_root());
     // A short wait absorbs an fd briefly inherited by a concurrently spawned
     // child before its CLOEXEC close on exec; a real other writer still fails
     // visibly after this window.
     let _guard = lock::acquire(&lock_path, Duration::from_millis(250)).map_err(|error| {
-        if error.to_string().contains("held") {
+        WriteError::Message(if error.to_string().contains("held") {
             LOCK_HELD_MESSAGE.to_string()
         } else {
             error.to_string()
-        }
+        })
     })?;
     job.execute()
 }
@@ -787,6 +968,12 @@ pub struct OperationState {
     pub last_result: Option<OperationResult>,
     /// When `last_result` arrived, used to expire the footer notice.
     pub result_at: Option<Instant>,
+    /// Progress text for a running network job (`fetching…`, …).
+    pub running_notice: Option<&'static str>,
+    /// Cancellation handle while a network job is running.
+    pub cancel: Option<CancelToken>,
+    /// A diverged pull waiting for its rebase/merge picker.
+    pub pending_pull_diverged: Option<(u32, u32)>,
 }
 
 impl OperationState {
@@ -795,7 +982,7 @@ impl OperationState {
         if self.dialog_open {
             Some(DIALOG_NOTICE)
         } else if self.running {
-            Some(RUNNING_NOTICE)
+            Some(self.running_notice.unwrap_or(RUNNING_NOTICE))
         } else {
             None
         }
@@ -850,19 +1037,36 @@ pub fn begin_write(state: &mut GitWorkspaceState, now: Instant) -> Result<(), St
         return Err(reason);
     }
     state.op.running = true;
+    state.op.running_notice = None;
+    state.op.cancel = None;
     state.op.last_result = None;
     state.op.result_at = None;
     Ok(())
+}
+
+/// Cancel the running network job's process group, if any.
+pub fn cancel_running(state: &mut GitWorkspaceState) -> bool {
+    let Some(token) = state.op.cancel.take() else {
+        return false;
+    };
+    token.cancel();
+    state.op.running_notice = Some(CANCELLING_NOTICE);
+    true
 }
 
 /// Apply a finished write: clear `running`, show the result notice, and bump
 /// the repository generation so the current view's queries refresh.
 pub fn finish_write(state: &mut GitWorkspaceState, completion: WriteCompletion, now: Instant) {
     state.op.running = false;
+    state.op.running_notice = None;
+    state.op.cancel = None;
     let ok = completion.result.is_ok();
     match completion.result {
         Ok(()) => state.op.set_notice(true, completion.label, now),
         Err(error) => state.op.set_notice(false, error, now),
+    }
+    if let Some(WriteFollowUp::PullDiverged { ahead, behind }) = completion.follow_up {
+        state.op.pending_pull_diverged = Some((ahead, behind));
     }
     if ok
         && let Some(path) = completion.switch_to
@@ -875,6 +1079,28 @@ pub fn finish_write(state: &mut GitWorkspaceState, completion: WriteCompletion, 
         };
     }
     state.bump_generation();
+}
+
+/// Start the diverged-pull picker when a pull reported divergence.
+pub fn start_pending_dialog(
+    state: &mut GitWorkspaceState,
+    dialog_tx: &mpsc::Sender<DialogOutcome>,
+    session: &str,
+    now: Instant,
+) -> bool {
+    let Some((ahead, behind)) = state.op.pending_pull_diverged else {
+        return false;
+    };
+    if state.op.dialog_open || state.op.running {
+        return false;
+    }
+    state.op.pending_pull_diverged = None;
+    let job = DialogJob::PullDiverged {
+        repo: state.repo.clone(),
+        ahead,
+        behind,
+    };
+    start_dialog(state, dialog_tx, session, job, now).is_ok()
 }
 
 /// Arguments for the `explorer_git_confirm` Lua action (design §11.1).
@@ -1994,6 +2220,17 @@ pub enum DialogJob {
         repo: RepositoryContext,
         prunable: usize,
     },
+    Fetch {
+        repo: RepositoryContext,
+    },
+    PullDiverged {
+        repo: RepositoryContext,
+        ahead: u32,
+        behind: u32,
+    },
+    Push {
+        repo: RepositoryContext,
+    },
 }
 
 /// What the pane should do after a dialog flow finishes.
@@ -2048,6 +2285,19 @@ pub enum DialogOutcome {
     },
     PruneWorktrees {
         repo: RepositoryContext,
+    },
+    Fetch {
+        repo: RepositoryContext,
+        remote: Option<String>,
+    },
+    Pull {
+        repo: RepositoryContext,
+        strategy: PullStrategy,
+    },
+    Push {
+        repo: RepositoryContext,
+        remote: Option<String>,
+        set_upstream: bool,
     },
     Cancelled,
     Failed(String),
@@ -2250,6 +2500,137 @@ pub fn run_dialog_job_with_bin(bin: &str, session: &str, job: DialogJob) -> Dial
                 DialogOutcome::Cancelled
             }
         }
+        DialogJob::Fetch { repo } => fetch_dialog_with_bin(bin, session, repo),
+        DialogJob::PullDiverged {
+            repo,
+            ahead,
+            behind,
+        } => {
+            let preferred = sync::preferred_pull_strategy(&repo);
+            let (first, second) = if preferred == PullStrategy::Rebase {
+                (("rebase", "Pull with rebase"), ("merge", "Pull with merge"))
+            } else {
+                (("merge", "Pull with merge"), ("rebase", "Pull with rebase"))
+            };
+            let request = PickRequest {
+                title: "Pull diverged branch".to_string(),
+                detail: Some(format!(
+                    "Branch has diverged: {ahead} ahead, {behind} behind"
+                )),
+                options: vec![
+                    (first.0.to_string(), first.1.to_string()),
+                    (second.0.to_string(), second.1.to_string()),
+                ],
+            };
+            match run_pick_with_bin(bin, session, &request).as_deref() {
+                Some("rebase") => DialogOutcome::Pull {
+                    repo,
+                    strategy: PullStrategy::Rebase,
+                },
+                Some("merge") => DialogOutcome::Pull {
+                    repo,
+                    strategy: PullStrategy::Merge,
+                },
+                _ => DialogOutcome::Cancelled,
+            }
+        }
+        DialogJob::Push { repo } => push_dialog_with_bin(bin, session, repo),
+    }
+}
+
+/// Resolve the remote for a fetch, asking only when the branch has no
+/// configured remote and several remotes exist.
+fn fetch_dialog_with_bin(bin: &str, session: &str, repo: RepositoryContext) -> DialogOutcome {
+    let remotes = match sync::remotes(&repo) {
+        Ok(remotes) => remotes,
+        Err(error) => return DialogOutcome::Failed(error.to_string()),
+    };
+    if remotes.is_empty() {
+        return DialogOutcome::Failed("no remotes configured".to_string());
+    }
+    match sync::branch_remote(&repo) {
+        Ok(Some(remote)) => {
+            return DialogOutcome::Fetch {
+                repo,
+                remote: Some(remote),
+            };
+        }
+        Ok(None) => {}
+        Err(error) => return DialogOutcome::Failed(error.to_string()),
+    }
+    let mut options: Vec<(String, String)> = remotes
+        .iter()
+        .map(|remote| (remote.clone(), remote.clone()))
+        .collect();
+    options.push(("__all__".to_string(), "Fetch all remotes".to_string()));
+    let request = PickRequest {
+        title: "Fetch from which remote?".to_string(),
+        detail: None,
+        options,
+    };
+    match run_pick_with_bin(bin, session, &request) {
+        Some(choice) if choice == "__all__" => DialogOutcome::Fetch { repo, remote: None },
+        Some(choice) if remotes.contains(&choice) => DialogOutcome::Fetch {
+            repo,
+            remote: Some(choice),
+        },
+        _ => DialogOutcome::Cancelled,
+    }
+}
+
+/// Offer "Push and set upstream", picking the remote when several exist.
+fn push_dialog_with_bin(bin: &str, session: &str, repo: RepositoryContext) -> DialogOutcome {
+    let remotes = match sync::remotes(&repo) {
+        Ok(remotes) => remotes,
+        Err(error) => return DialogOutcome::Failed(error.to_string()),
+    };
+    if remotes.is_empty() {
+        return DialogOutcome::Failed("no remotes configured".to_string());
+    }
+    let branch = match &repo.head {
+        Head::Branch(branch) => branch.clone(),
+        Head::Detached(_) => {
+            return DialogOutcome::Failed(
+                "cannot push: detached HEAD — check out a branch first".to_string(),
+            );
+        }
+        Head::Unborn(branch) => {
+            return DialogOutcome::Failed(format!(
+                "cannot push: branch {branch} has no commits yet"
+            ));
+        }
+    };
+    let remote = if remotes.len() == 1 {
+        remotes[0].clone()
+    } else {
+        let options: Vec<(String, String)> = remotes
+            .iter()
+            .map(|remote| (remote.clone(), remote.clone()))
+            .collect();
+        let request = PickRequest {
+            title: "Choose remote to push to".to_string(),
+            detail: Some(format!("Push branch {branch}")),
+            options,
+        };
+        match run_pick_with_bin(bin, session, &request) {
+            Some(choice) if remotes.contains(&choice) => choice,
+            _ => return DialogOutcome::Cancelled,
+        }
+    };
+    let request = ConfirmRequest {
+        title: "Push and set upstream?".to_string(),
+        detail: Some(format!("Push {branch} to {remote} and set it as upstream.")),
+        confirm: "Push and set upstream".to_string(),
+        danger: false,
+    };
+    if run_confirm_with_bin(bin, session, &request) {
+        DialogOutcome::Push {
+            repo,
+            remote: Some(remote),
+            set_upstream: true,
+        }
+    } else {
+        DialogOutcome::Cancelled
     }
 }
 
@@ -2311,13 +2692,21 @@ pub fn run_dialog_job(session: &str, job: DialogJob) -> DialogOutcome {
 pub fn submit_write(
     state: &mut GitWorkspaceState,
     writer: &GitWriter,
-    job: WriteJob,
+    mut job: WriteJob,
     now: Instant,
 ) -> Result<(), String> {
     begin_write(state, now)?;
+    if let Some(notice) = job.progress_notice() {
+        let token = CancelToken::new();
+        job.set_cancel(token.clone());
+        state.op.running_notice = Some(notice);
+        state.op.cancel = Some(token);
+    }
     if !writer.submit(job) {
         let message = "the git writer is not running".to_string();
         state.op.running = false;
+        state.op.running_notice = None;
+        state.op.cancel = None;
         state.op.set_notice(false, message.clone(), now);
         return Err(message);
     }
@@ -2476,6 +2865,47 @@ pub fn finish_dialog(
         }
         DialogOutcome::PruneWorktrees { repo } => {
             let _ = submit_write(state, writer, WriteJob::PruneWorktrees { repo }, now);
+        }
+        DialogOutcome::Fetch { repo, remote } => {
+            let _ = submit_write(
+                state,
+                writer,
+                WriteJob::Fetch {
+                    repo,
+                    remote,
+                    cancel: None,
+                },
+                now,
+            );
+        }
+        DialogOutcome::Pull { repo, strategy } => {
+            let _ = submit_write(
+                state,
+                writer,
+                WriteJob::Pull {
+                    repo,
+                    strategy,
+                    cancel: None,
+                },
+                now,
+            );
+        }
+        DialogOutcome::Push {
+            repo,
+            remote,
+            set_upstream,
+        } => {
+            let _ = submit_write(
+                state,
+                writer,
+                WriteJob::Push {
+                    repo,
+                    remote,
+                    set_upstream,
+                    cancel: None,
+                },
+                now,
+            );
         }
         DialogOutcome::Cancelled => {}
         DialogOutcome::Failed(error) => state.op.set_notice(false, error, now),
@@ -2738,6 +3168,7 @@ mod tests {
                 label: "staged 1 file(s)".into(),
                 result: Ok(()),
                 switch_to: None,
+                follow_up: None,
             },
             now,
         );
@@ -4677,7 +5108,10 @@ esac
             repo: linked_ctx,
             paths: vec![RepoPath::new("b.txt").unwrap()],
         });
-        assert_eq!(blocked, Err(LOCK_HELD_MESSAGE.to_string()));
+        assert_eq!(
+            blocked,
+            Err(WriteError::Message(LOCK_HELD_MESSAGE.to_string()))
+        );
     }
 
     #[cfg(unix)]
@@ -4709,5 +5143,571 @@ esac
         .unwrap_err();
         assert_eq!(error.raw_os_error(), Some(13));
         assert!(sleeps.is_empty());
+    }
+
+    fn bare_remote(path: &Path) {
+        std::fs::create_dir_all(path).unwrap();
+        git_ok(path, &["init", "-q", "--bare", "-b", "main"]);
+    }
+
+    fn commit_file(dir: &Path, file: &str, content: &str, message: &str) {
+        std::fs::write(dir.join(file), content).unwrap();
+        git_ok(dir, &["add", "--", file]);
+        git_ok(dir, &["commit", "-q", "-m", message]);
+    }
+
+    struct SyncFixture {
+        tmp: tempfile::TempDir,
+        bare: PathBuf,
+        updater: PathBuf,
+        worker: PathBuf,
+    }
+
+    impl SyncFixture {
+        fn new() -> Option<Self> {
+            if !git_available() {
+                return None;
+            }
+            let tmp = tempfile::tempdir().unwrap();
+            let bare = tmp.path().join("origin.git");
+            bare_remote(&bare);
+            let updater = tmp.path().join("updater");
+            std::fs::create_dir_all(&updater).unwrap();
+            git_ok(&updater, &["init", "-q", "-b", "main"]);
+            git_ok(&updater, &["config", "user.name", "Test"]);
+            git_ok(&updater, &["config", "user.email", "test@example.com"]);
+            git_ok(&updater, &["config", "commit.gpgsign", "false"]);
+            commit_file(&updater, "a.txt", "a\n", "init");
+            git_ok(
+                &updater,
+                &["remote", "add", "origin", bare.to_str().unwrap()],
+            );
+            git_ok(&updater, &["push", "-q", "-u", "origin", "main"]);
+            let worker = tmp.path().join("worker");
+            git_ok(
+                tmp.path(),
+                &[
+                    "clone",
+                    "-q",
+                    bare.to_str().unwrap(),
+                    worker.to_str().unwrap(),
+                ],
+            );
+            git_ok(&worker, &["config", "user.name", "Test"]);
+            git_ok(&worker, &["config", "user.email", "test@example.com"]);
+            git_ok(&worker, &["config", "commit.gpgsign", "false"]);
+            Some(Self {
+                tmp,
+                bare,
+                updater,
+                worker,
+            })
+        }
+
+        fn commit_upstream(&self, file: &str, content: &str, message: &str) {
+            commit_file(&self.updater, file, content, message);
+            git_ok(&self.updater, &["push", "-q", "origin", "main"]);
+        }
+    }
+
+    #[test]
+    fn writer_runs_fetch_pull_push_and_surfaces_dirty_pull_files() {
+        let Some(fixture) = SyncFixture::new() else {
+            return;
+        };
+        let writer = GitWriter::spawn();
+        fixture.commit_upstream("b.txt", "b\n", "upstream commit");
+        let ctx = discover(&fixture.worker).unwrap();
+        let mut state = test_state(ctx.clone());
+        let now = Instant::now();
+
+        submit_write(
+            &mut state,
+            &writer,
+            WriteJob::Fetch {
+                repo: ctx.clone(),
+                remote: Some("origin".into()),
+                cancel: None,
+            },
+            now,
+        )
+        .unwrap();
+        let fetched = writer.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(fetched.result.is_ok(), "{fetched:?}");
+        assert_eq!(fetched.label, "fetched origin");
+        finish_write(&mut state, fetched, now);
+        assert_eq!(state.repo.upstream.as_ref().map(|u| u.behind), Some(1));
+
+        // Dirty worktree refused by git keeps git's file list visible.
+        std::fs::write(fixture.worker.join("b.txt"), "dirty\n").unwrap();
+        submit_write(
+            &mut state,
+            &writer,
+            WriteJob::Pull {
+                repo: ctx.clone(),
+                strategy: PullStrategy::FastForward,
+                cancel: None,
+            },
+            now,
+        )
+        .unwrap();
+        let dirty = writer.recv_timeout(Duration::from_secs(10)).unwrap();
+        let error = dirty.result.as_ref().expect_err("dirty pull refused");
+        assert!(error.contains("b.txt"), "file list missing: {error}");
+        assert!(
+            error.contains("files:") || error.contains("overwritten"),
+            "git message missing: {error}"
+        );
+        finish_write(&mut state, dirty, now);
+        std::fs::remove_file(fixture.worker.join("b.txt")).unwrap();
+
+        submit_write(
+            &mut state,
+            &writer,
+            WriteJob::Pull {
+                repo: ctx.clone(),
+                strategy: PullStrategy::FastForward,
+                cancel: None,
+            },
+            now,
+        )
+        .unwrap();
+        let pulled = writer.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(pulled.result.is_ok(), "{pulled:?}");
+        assert_eq!(pulled.label, "pulled (fast-forward)");
+        finish_write(&mut state, pulled, now);
+        assert!(fixture.worker.join("b.txt").is_file());
+
+        commit_file(&fixture.worker, "c.txt", "c\n", "local commit");
+        submit_write(
+            &mut state,
+            &writer,
+            WriteJob::Push {
+                repo: ctx.clone(),
+                remote: None,
+                set_upstream: false,
+                cancel: None,
+            },
+            now,
+        )
+        .unwrap();
+        let pushed = writer.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(pushed.result.is_ok(), "{pushed:?}");
+        assert_eq!(pushed.label, "pushed main to origin");
+        finish_write(&mut state, pushed, now);
+        let bare_head = git_stdout(&fixture.bare, &["rev-parse", "refs/heads/main"])
+            .trim()
+            .to_string();
+        let worker_head = git_stdout(&fixture.worker, &["rev-parse", "HEAD"])
+            .trim()
+            .to_string();
+        assert_eq!(bare_head, worker_head);
+
+        // Rejected non-fast-forward: surface git's message, never force.
+        git_ok(
+            &fixture.updater,
+            &["pull", "-q", "--ff-only", "origin", "main"],
+        );
+        fixture.commit_upstream("d.txt", "d\n", "remote moved");
+        commit_file(&fixture.worker, "e.txt", "e\n", "local commit 2");
+        submit_write(
+            &mut state,
+            &writer,
+            WriteJob::Push {
+                repo: ctx.clone(),
+                remote: None,
+                set_upstream: false,
+                cancel: None,
+            },
+            now,
+        )
+        .unwrap();
+        let rejected = writer.recv_timeout(Duration::from_secs(10)).unwrap();
+        let message = rejected.result.as_ref().expect_err("remote ahead");
+        assert!(message.contains("pull"), "{message}");
+        assert!(
+            message.contains("rejected")
+                || message.contains("fetch first")
+                || message.contains("non-fast-forward"),
+            "{message}"
+        );
+        finish_write(&mut state, rejected, now);
+        let still_remote = git_stdout(&fixture.bare, &["rev-parse", "refs/heads/main"])
+            .trim()
+            .to_string();
+        assert_ne!(still_remote, worker_head, "remote was not force-updated");
+    }
+
+    #[test]
+    fn diverged_pull_follow_up_dialog_rebases_cleanly() {
+        let Some(fixture) = SyncFixture::new() else {
+            return;
+        };
+        fixture.commit_upstream("u.txt", "u\n", "remote change");
+        commit_file(&fixture.worker, "w.txt", "w\n", "local change");
+        let ctx = discover(&fixture.worker).unwrap();
+        let mut state = test_state(ctx.clone());
+        let writer = GitWriter::spawn();
+        let now = Instant::now();
+        submit_write(
+            &mut state,
+            &writer,
+            WriteJob::Pull {
+                repo: ctx.clone(),
+                strategy: PullStrategy::FastForward,
+                cancel: None,
+            },
+            now,
+        )
+        .unwrap();
+        let completion = writer.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(
+            completion.result,
+            Err("Branch has diverged: 1 ahead, 1 behind".to_string())
+        );
+        assert_eq!(
+            completion.follow_up,
+            Some(WriteFollowUp::PullDiverged {
+                ahead: 1,
+                behind: 1
+            })
+        );
+        finish_write(&mut state, completion, now);
+        assert_eq!(state.op.pending_pull_diverged, Some((1, 1)));
+        assert!(
+            state
+                .op
+                .last_result
+                .as_ref()
+                .is_some_and(|result| !result.ok && result.message.contains("diverged"))
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let rex = fake_rex(
+            tmp.path(),
+            "#!/bin/sh\ncase \" $* \" in\n  *explorer_git_pick*) printf '{\"id\":\"rebase\"}\\n';;\n  *) exit 1 ;;\nesac\n",
+        );
+        let outcome = run_dialog_job_with_bin(
+            rex.to_str().unwrap(),
+            "session:s",
+            DialogJob::PullDiverged {
+                repo: ctx.clone(),
+                ahead: 1,
+                behind: 1,
+            },
+        );
+        finish_dialog(&mut state, outcome, &writer, now);
+        let pulled = writer.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(pulled.result.is_ok(), "{pulled:?}");
+        assert_eq!(pulled.label, "pulled (rebase)");
+        let subjects = git_stdout(&fixture.worker, &["log", "-2", "--format=%s"]);
+        assert_eq!(
+            subjects.lines().collect::<Vec<_>>(),
+            vec!["local change", "remote change"]
+        );
+    }
+
+    #[test]
+    fn conflicting_rebase_and_merge_pull_show_banner() {
+        for (strategy, expected_kind) in [
+            (PullStrategy::Rebase, InProgressKind::Rebase),
+            (PullStrategy::Merge, InProgressKind::Merge),
+        ] {
+            let Some(fixture) = SyncFixture::new() else {
+                return;
+            };
+            std::fs::write(fixture.updater.join("a.txt"), "remote\n").unwrap();
+            git_ok(&fixture.updater, &["add", "a.txt"]);
+            git_ok(&fixture.updater, &["commit", "-q", "-m", "remote change"]);
+            git_ok(&fixture.updater, &["push", "-q", "origin", "main"]);
+            std::fs::write(fixture.worker.join("a.txt"), "local\n").unwrap();
+            git_ok(&fixture.worker, &["add", "a.txt"]);
+            git_ok(&fixture.worker, &["commit", "-q", "-m", "local change"]);
+
+            let ctx = discover(&fixture.worker).unwrap();
+            let mut state = test_state(ctx.clone());
+            let writer = GitWriter::spawn();
+            let now = Instant::now();
+            submit_write(
+                &mut state,
+                &writer,
+                WriteJob::Pull {
+                    repo: ctx.clone(),
+                    strategy,
+                    cancel: None,
+                },
+                now,
+            )
+            .unwrap();
+            let completion = writer.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert!(
+                completion.result.is_err(),
+                "{strategy:?}: conflict must fail: {completion:?}"
+            );
+            finish_write(&mut state, completion, now);
+            let operation = in_progress::detect(&state.repo).expect("in-progress state");
+            assert_eq!(operation.kind, expected_kind, "{strategy:?}");
+            state.in_progress = crate::git_workspace::state::InProgressState {
+                kind: Some(operation.kind),
+                conflicts: Some(1),
+                empty: false,
+                generation: Some(state.generation),
+                loading: false,
+            };
+            let frame = crate::git_workspace::render::render_frame(&state, 80, 20, false);
+            let expected = format!("{} in progress", expected_kind.label());
+            assert!(frame.contains(&expected), "{strategy:?}: {frame}");
+            assert!(frame.contains("Continue"), "{strategy:?}: {frame}");
+            assert!(frame.contains("Abort"), "{strategy:?}: {frame}");
+            let _ = fixture.tmp;
+        }
+    }
+
+    #[test]
+    fn push_dialog_offers_set_upstream_and_picks_remote() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let first = tmp.path().join("first.git");
+        let second = tmp.path().join("second.git");
+        bare_remote(&first);
+        bare_remote(&second);
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_ok(&repo, &["init", "-q", "-b", "main"]);
+        git_ok(&repo, &["config", "user.name", "Test"]);
+        git_ok(&repo, &["config", "user.email", "test@example.com"]);
+        git_ok(&repo, &["config", "commit.gpgsign", "false"]);
+        commit_file(&repo, "a.txt", "a\n", "init");
+        git_ok(&repo, &["remote", "add", "origin", first.to_str().unwrap()]);
+        git_ok(
+            &repo,
+            &["remote", "add", "upstream", second.to_str().unwrap()],
+        );
+        let ctx = discover(&repo).unwrap();
+        let mut state = test_state(ctx.clone());
+        let writer = GitWriter::spawn();
+        let rex_dir = tempfile::tempdir().unwrap();
+        let rex = fake_rex(
+            rex_dir.path(),
+            "#!/bin/sh\ncase \" $* \" in\n  *explorer_git_pick*) printf '{\"id\":\"upstream\"}\\n';;\n  *explorer_git_confirm*) printf '{\"confirmed\":true}\\n';;\n  *) exit 1 ;;\nesac\n",
+        );
+        let outcome = run_dialog_job_with_bin(
+            rex.to_str().unwrap(),
+            "session:s",
+            DialogJob::Push { repo: ctx.clone() },
+        );
+        assert!(
+            matches!(
+                &outcome,
+                DialogOutcome::Push {
+                    remote: Some(remote),
+                    set_upstream: true,
+                    ..
+                } if remote == "upstream"
+            ),
+            "{outcome:?}"
+        );
+        let now = Instant::now();
+        finish_dialog(&mut state, outcome, &writer, now);
+        let completion = writer.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(completion.result.is_ok(), "{completion:?}");
+        assert!(
+            completion.label.contains("pushed main to upstream"),
+            "{completion:?}"
+        );
+        assert!(
+            git_stdout(&second, &["rev-parse", "refs/heads/main"])
+                .trim()
+                .len()
+                == 40
+        );
+        assert!(!first.join("refs/heads/main").exists());
+        finish_write(&mut state, completion, now);
+        assert!(
+            state.repo.upstream.is_some(),
+            "upstream refreshed after push"
+        );
+
+        // Cancelling the remote picker writes nothing.
+        let cancel_dir = tempfile::tempdir().unwrap();
+        let cancel_rex = fake_rex(
+            cancel_dir.path(),
+            "#!/bin/sh\nprintf '{\"id\":null,\"why\":\"cancelled\"}\\n'\n",
+        );
+        let cancelled = run_dialog_job_with_bin(
+            cancel_rex.to_str().unwrap(),
+            "session:s",
+            DialogJob::Push { repo: ctx.clone() },
+        );
+        assert!(
+            matches!(cancelled, DialogOutcome::Cancelled),
+            "{cancelled:?}"
+        );
+    }
+
+    #[test]
+    fn fetch_dialog_picks_remote_or_all_and_skips_pick_when_unambiguous() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let first = tmp.path().join("first.git");
+        let second = tmp.path().join("second.git");
+        bare_remote(&first);
+        bare_remote(&second);
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_ok(&repo, &["init", "-q", "-b", "main"]);
+        git_ok(&repo, &["config", "user.name", "Test"]);
+        git_ok(&repo, &["config", "user.email", "test@example.com"]);
+        git_ok(&repo, &["config", "commit.gpgsign", "false"]);
+        commit_file(&repo, "a.txt", "a\n", "init");
+        git_ok(&repo, &["remote", "add", "origin", first.to_str().unwrap()]);
+        git_ok(
+            &repo,
+            &["remote", "add", "upstream", second.to_str().unwrap()],
+        );
+        let ctx = discover(&repo).unwrap();
+        let rex_dir = tempfile::tempdir().unwrap();
+        let all_rex = fake_rex(
+            rex_dir.path(),
+            "#!/bin/sh\nprintf '{\"id\":\"__all__\"}\\n'\n",
+        );
+        let outcome = run_dialog_job_with_bin(
+            all_rex.to_str().unwrap(),
+            "session:s",
+            DialogJob::Fetch { repo: ctx.clone() },
+        );
+        assert!(
+            matches!(outcome, DialogOutcome::Fetch { remote: None, .. }),
+            "{outcome:?}"
+        );
+        let pick_rex = fake_rex(
+            rex_dir.path(),
+            "#!/bin/sh\nprintf '{\"id\":\"origin\"}\\n'\n",
+        );
+        let outcome = run_dialog_job_with_bin(
+            pick_rex.to_str().unwrap(),
+            "session:s",
+            DialogJob::Fetch { repo: ctx.clone() },
+        );
+        assert!(
+            matches!(&outcome, DialogOutcome::Fetch { remote: Some(r), .. } if r == "origin"),
+            "{outcome:?}"
+        );
+
+        git_ok(&repo, &["remote", "remove", "upstream"]);
+        let ctx = discover(&repo).unwrap();
+        let never_rex = fake_rex(rex_dir.path(), "#!/bin/sh\nexit 1\n");
+        let outcome = run_dialog_job_with_bin(
+            never_rex.to_str().unwrap(),
+            "session:s",
+            DialogJob::Fetch { repo: ctx },
+        );
+        assert!(
+            matches!(&outcome, DialogOutcome::Fetch { remote: Some(r), .. } if r == "origin"),
+            "single remote needs no picker: {outcome:?}"
+        );
+    }
+
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn cancel_running_fetch_kills_process_group_and_restores_footer() {
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_ok(&repo, &["init", "-q", "-b", "main"]);
+        git_ok(&repo, &["config", "user.name", "Test"]);
+        git_ok(&repo, &["config", "user.email", "test@example.com"]);
+        git_ok(&repo, &["config", "commit.gpgsign", "false"]);
+        commit_file(&repo, "a.txt", "a\n", "init");
+        git_ok(
+            &repo,
+            &["remote", "add", "origin", "ssh://example.invalid/repo.git"],
+        );
+        let pid_file = tmp.path().join("ssh-child.pid");
+        let fake_ssh = tmp.path().join("fake-ssh");
+        write_script(
+            &fake_ssh,
+            &format!(
+                "#!/bin/sh\nsleep 30 &\necho $! > '{}'\nwait\n",
+                pid_file.display()
+            ),
+        );
+        let previous = std::env::var_os("GIT_SSH_COMMAND");
+        // SAFETY: test-only env mutation, restored below.
+        unsafe {
+            std::env::set_var("GIT_SSH_COMMAND", &fake_ssh);
+        }
+        let result = std::panic::catch_unwind(|| {
+            let ctx = discover(&repo).unwrap();
+            let mut state = test_state(ctx.clone());
+            let writer = GitWriter::spawn();
+            let now = Instant::now();
+            submit_write(
+                &mut state,
+                &writer,
+                WriteJob::Fetch {
+                    repo: ctx,
+                    remote: Some("origin".into()),
+                    cancel: None,
+                },
+                now,
+            )
+            .unwrap();
+            assert!(state.op.running);
+            assert_eq!(state.op.active_notice(), Some(FETCHING_NOTICE));
+            assert!(state.op.cancel.is_some());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !pid_file.is_file() {
+                assert!(Instant::now() < deadline, "fake ssh never started");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(cancel_running(&mut state), "cancel handle present");
+            assert_eq!(state.op.active_notice(), Some(CANCELLING_NOTICE));
+            let completion = writer.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_eq!(completion.result, Err("fetch cancelled".to_string()));
+            finish_write(&mut state, completion, now);
+            assert!(!state.op.running);
+            assert!(state.op.cancel.is_none());
+            assert_eq!(state.op.active_notice(), None);
+            let notice = state.op.last_result.as_ref().expect("notice");
+            assert!(!notice.ok);
+            assert_eq!(notice.message, "fetch cancelled");
+            let pid = std::fs::read_to_string(&pid_file)
+                .unwrap()
+                .trim()
+                .to_string();
+            let mut dead = false;
+            for _ in 0..200 {
+                let status = Command::new("kill")
+                    .args(["-0", &pid])
+                    .status()
+                    .expect("kill spawns");
+                if !status.success() {
+                    dead = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(dead, "cancelled ssh child {pid} survived");
+        });
+        // SAFETY: restore the previous value under the same test.
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var("GIT_SSH_COMMAND", value),
+                None => std::env::remove_var("GIT_SSH_COMMAND"),
+            }
+        }
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
+        }
     }
 }
