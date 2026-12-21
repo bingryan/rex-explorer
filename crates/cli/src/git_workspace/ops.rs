@@ -47,6 +47,8 @@ pub const PUSHING_NOTICE: &str = "pushing…";
 pub const CANCELLING_NOTICE: &str = "cancelling…";
 /// How long a result notice replaces the footer hint.
 pub const NOTICE_TTL: Duration = Duration::from_millis(2500);
+/// Red notice after a pull whose autostash application conflicted.
+pub const AUTOSTASH_CONFLICT_NOTICE: &str = "pulled, but your stashed changes conflict — resolve the files in Changes; your changes are also saved in the stash list";
 /// Maximum wait for one `rex do` dialog call (the user may take a while).
 pub const DIALOG_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// Maximum wait for one terminal process query during worktree removal.
@@ -354,6 +356,9 @@ impl WriteJob {
             } => {
                 let opts = network_options(cancel);
                 match sync::pull_with(&repo, strategy, &opts) {
+                    Ok(PullOutcome::AutostashConflicts) => {
+                        Err(WriteError::Message(AUTOSTASH_CONFLICT_NOTICE.to_string()))
+                    }
                     Ok(outcome) => Ok(pull_outcome_label(outcome)),
                     Err(GitError::Diverged { ahead, behind }) => {
                         Err(WriteError::Diverged { ahead, behind })
@@ -447,6 +452,7 @@ fn pull_outcome_label(outcome: PullOutcome) -> String {
         PullOutcome::FastForward => "pulled (fast-forward)".to_string(),
         PullOutcome::Rebase => "pulled (rebase)".to_string(),
         PullOutcome::Merge => "pulled (merge)".to_string(),
+        PullOutcome::AutostashConflicts => AUTOSTASH_CONFLICT_NOTICE.to_string(),
     }
 }
 
@@ -5278,6 +5284,52 @@ esac
             .trim()
             .to_string();
         assert_ne!(still_remote, worker_head, "remote was not force-updated");
+    }
+
+    #[test]
+    fn pull_reports_autostash_conflict_as_red_notice() {
+        let Some(fixture) = SyncFixture::new() else {
+            return;
+        };
+        git_ok(&fixture.worker, &["config", "merge.autoStash", "true"]);
+        fixture.commit_upstream("a.txt", "remote\n", "remote change");
+        std::fs::write(fixture.worker.join("a.txt"), "local\n").unwrap();
+        let ctx = discover(&fixture.worker).unwrap();
+        let mut state = test_state(ctx.clone());
+        let writer = GitWriter::spawn();
+        let now = Instant::now();
+        submit_write(
+            &mut state,
+            &writer,
+            WriteJob::Pull {
+                repo: ctx.clone(),
+                strategy: PullStrategy::FastForward,
+                cancel: None,
+            },
+            now,
+        )
+        .unwrap();
+        let completion = writer.recv_timeout(Duration::from_secs(10)).unwrap();
+        let message = completion
+            .result
+            .as_ref()
+            .expect_err("autostash conflict must be reported");
+        assert!(
+            message.contains("pulled, but your stashed changes conflict"),
+            "{message}"
+        );
+        assert!(message.contains("stash list"), "{message}");
+        finish_write(&mut state, completion, now);
+        assert!(
+            state
+                .op
+                .last_result
+                .as_ref()
+                .is_some_and(|result| !result.ok),
+            "notice must be an error (red)"
+        );
+        let status = rex_explorer_core::git::status::status(&ctx).unwrap();
+        assert_eq!(status.conflicted.len(), 1);
     }
 
     #[test]

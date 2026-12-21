@@ -74,6 +74,8 @@ pub enum PullOutcome {
     FastForward,
     Rebase,
     Merge,
+    /// The pull completed, but applying its autostash left unmerged paths.
+    AutostashConflicts,
 }
 
 /// The remote, pushed branch, and destination branch a successful push
@@ -383,6 +385,9 @@ pub fn pull_with(
     };
     match run_network(ctx, args, opts) {
         Ok(()) => {
+            if super::status::status(ctx).is_ok_and(|status| !status.conflicted.is_empty()) {
+                return Ok(PullOutcome::AutostashConflicts);
+            }
             let after = head_oid(ctx);
             if before.is_some() && before == after {
                 Ok(PullOutcome::UpToDate)
