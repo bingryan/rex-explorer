@@ -400,9 +400,10 @@ fn list_json_open_field_reflects_bookkeeping() {
     let _ = dir;
 }
 
-/// Write an executable script atomically (temp, sync, chmod, rename) so a
-/// sibling test process forked mid-write cannot exec a file open for writing
-/// and hit ETXTBSY on Linux.
+/// Write an executable script atomically (temp, sync, chmod, rename). Rename
+/// keeps the inode, so a sibling test process forked mid-write that inherited
+/// the open write fd can still hit ETXTBSY on Linux; the production spawn
+/// retry covers that.
 #[cfg(unix)]
 fn write_script(path: &std::path::Path, body: &str) {
     use std::os::unix::fs::PermissionsExt;
