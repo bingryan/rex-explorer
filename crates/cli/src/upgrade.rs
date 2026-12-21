@@ -26,6 +26,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::setup;
+use crate::spawn::output_with_txtbsy_retry;
 
 const REPO: &str = "bingryan/rex-explorer";
 const API_URL: &str = "https://api.github.com/repos/bingryan/rex-explorer/releases/latest";
@@ -318,7 +319,7 @@ fn fetch_text_with(
         .arg("%{http_code}");
     add_curl_auth(&mut cmd, url, token, &workspace)?;
     cmd.arg(url);
-    match cmd.output() {
+    match output_with_txtbsy_retry(&mut cmd) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             fetch_text_with_wget(url, wget_bin, token)
         }
@@ -359,7 +360,7 @@ fn fetch_text_with_wget(url: &str, wget_bin: &str, token: Option<&str>) -> Resul
         cmd.env("WGETRC", &config);
     }
     cmd.arg(url);
-    match cmd.output() {
+    match output_with_txtbsy_retry(&mut cmd) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             bail!("need `curl` or `wget` to talk to GitHub")
         }
@@ -404,7 +405,7 @@ fn fetch_to_with(
         .arg("%{http_code}");
     add_curl_auth(&mut cmd, url, token, &workspace)?;
     cmd.arg(url);
-    match cmd.output() {
+    match output_with_txtbsy_retry(&mut cmd) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             fetch_to_with_wget(url, dest, wget_bin, token)
         }
@@ -447,7 +448,7 @@ fn fetch_to_with_wget(url: &str, dest: &Path, wget_bin: &str, token: Option<&str
         cmd.env("WGETRC", &config);
     }
     cmd.arg(url);
-    match cmd.output() {
+    match output_with_txtbsy_retry(&mut cmd) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             bail!("cannot download {url}: need `curl` or `wget`")
         }
@@ -997,6 +998,7 @@ fn rewire_text(text: &str, old_dir: &str, new_dir: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::spawn::write_script;
 
     #[test]
     fn respawn_covers_only_sessions_that_have_panel_blocks() {
@@ -1162,18 +1164,6 @@ mod tests {
             rewire_text("plain config", "/root/rex-explorer/v0.2.9", "/n"),
             None
         );
-    }
-
-    fn write_script(path: &Path, body: &str) {
-        use std::io::Write;
-        use std::os::unix::fs::PermissionsExt;
-        let tmp = path.with_extension("tmp");
-        let mut file = std::fs::File::create(&tmp).unwrap();
-        file.write_all(body.as_bytes()).unwrap();
-        file.sync_all().unwrap();
-        drop(file);
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::rename(&tmp, path).unwrap();
     }
 
     fn shell_quote(value: &str) -> String {
