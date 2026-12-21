@@ -5,7 +5,7 @@
 //! directory; a held lock fails visibly with
 //! [`LOCK_HELD_MESSAGE`] instead of racing another window.
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -32,6 +32,7 @@ use serde_json::{Value, json};
 use super::socket;
 use super::state::{GitWorkspaceState, GraphSearch, ViewState, WorktreeRow, short_oid};
 use crate::lock;
+use crate::rex_do::{kill_dialog_child, read_pipe, rex_do_json, why_set};
 use crate::spawn::{output_with_txtbsy_retry, spawn_with_txtbsy_retry};
 
 /// User-visible error when another workspace window holds the repository lock.
@@ -49,8 +50,6 @@ pub const CANCELLING_NOTICE: &str = "cancelling…";
 pub const NOTICE_TTL: Duration = Duration::from_millis(2500);
 /// Red notice after a pull whose autostash application conflicted.
 pub const AUTOSTASH_CONFLICT_NOTICE: &str = "pulled, but your stashed changes conflict — resolve the files in Changes; your changes are also saved in the stash list";
-/// Maximum wait for one `rex do` dialog call (the user may take a while).
-pub const DIALOG_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// Maximum wait for one terminal process query during worktree removal.
 const PROCESS_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -1781,106 +1780,6 @@ fn remove_worktree_refusal_with_bin(
     Ok(())
 }
 
-fn read_pipe<R: Read + Send + 'static>(mut pipe: R, cap: usize) -> mpsc::Receiver<Vec<u8>> {
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let mut out = Vec::new();
-        let mut buf = [0u8; 4096];
-        loop {
-            match pipe.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    let remaining = cap.saturating_sub(out.len());
-                    if n > remaining {
-                        out.extend_from_slice(&buf[..remaining]);
-                    } else {
-                        out.extend_from_slice(&buf[..n]);
-                    }
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
-            }
-        }
-        let _ = tx.send(out);
-    });
-    rx
-}
-
-fn kill_dialog_child(child: &mut std::process::Child, pid: u32) {
-    #[cfg(unix)]
-    unsafe {
-        libc::kill(-(pid as i32), libc::SIGKILL);
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
-fn rex_do_json_with_timeout(
-    bin: &str,
-    session: &str,
-    action: &str,
-    args: &Value,
-    timeout: Duration,
-) -> Option<Value> {
-    let mut command = Command::new(bin);
-    command
-        .args([
-            "do",
-            "--json",
-            "--autostart=false",
-            "-s",
-            session,
-            action,
-            "--args",
-        ])
-        .arg(args.to_string())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
-    let mut child = spawn_with_txtbsy_retry(&mut command).ok()?;
-    let pid = child.id();
-    let stdout_rx = child.stdout.take().map(|pipe| read_pipe(pipe, 1024 * 1024));
-    let stderr_rx = child.stderr.take().map(|pipe| read_pipe(pipe, 64 * 1024));
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() >= deadline => {
-                kill_dialog_child(&mut child, pid);
-                return None;
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
-            Err(_) => {
-                kill_dialog_child(&mut child, pid);
-                return None;
-            }
-        }
-    };
-    let remaining = deadline
-        .saturating_duration_since(Instant::now())
-        .max(Duration::from_millis(100));
-    let stdout = stdout_rx?.recv_timeout(remaining).ok()?;
-    if let Some(rx) = stderr_rx {
-        let _ = rx.recv_timeout(remaining);
-    }
-    if !status.success() {
-        return None;
-    }
-    serde_json::from_slice::<Value>(&stdout).ok()
-}
-
-/// Run `rex do --json --autostart=false -s <session> <action> --args <json>`
-/// and parse its JSON result. Bounded by [`DIALOG_TIMEOUT`] with a
-/// process-group kill; any failure or timeout is `None` (treated as "no").
-fn rex_do_json(bin: &str, session: &str, action: &str, args: &Value) -> Option<Value> {
-    rex_do_json_with_timeout(bin, session, action, args, DIALOG_TIMEOUT)
-}
-
 /// Copy `text` to the system clipboard through a platform tool when one is
 /// present. Returns false when no clipboard tool succeeded (caller shows the
 /// SHA in the notice instead).
@@ -2056,15 +1955,6 @@ impl ClipboardWorker {
 
     pub fn try_recv(&self) -> Option<ClipboardNotice> {
         self.rx.try_recv().ok()
-    }
-}
-
-/// A dialog result only proceeds when no `why` reason is set.
-fn why_set(value: &Value) -> bool {
-    match value.get("why") {
-        None | Some(Value::Null) => false,
-        Some(Value::String(reason)) => !reason.is_empty(),
-        Some(_) => true,
     }
 }
 
@@ -3149,6 +3039,7 @@ pub fn finish_dialog(
 mod tests {
     use super::*;
     use crate::git_workspace::state::{ChangesFilter, ViewState};
+    use crate::rex_do::rex_do_json_with_timeout;
     use crate::spawn::{retry_with_txtbsy, write_script};
     use rex_explorer_core::git::repo::discover;
     use rex_explorer_core::git::worktree::IgnoredExample;

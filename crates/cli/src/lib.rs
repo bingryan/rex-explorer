@@ -17,6 +17,7 @@ pub mod panel;
 pub mod plugin_cmd;
 pub mod render;
 pub mod rex_bridge;
+pub(crate) mod rex_do;
 pub mod setup;
 pub(crate) mod spawn;
 pub mod upgrade;

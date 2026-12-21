@@ -2474,6 +2474,138 @@ fn fake_rex(root: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) 
     (script, ls)
 }
 
+fn write_fake_rex_script(root: &std::path::Path, body: &str) -> std::path::PathBuf {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    let script = root.join("fake-rex");
+    let tmp = root.join("fake-rex.tmp");
+    let mut file = std::fs::File::create(&tmp).unwrap();
+    file.write_all(body.as_bytes()).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::rename(&tmp, &script).unwrap();
+    script
+}
+
+fn test_panel_registry() -> (Registry, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = rex_explorer_storage::Database::open(&dir.path().join("t.sqlite")).unwrap();
+    db.migrate().unwrap();
+    (
+        Registry::new(Box::new(
+            rex_explorer_storage::store_impl::SqliteStore::new(db),
+        )),
+        dir,
+    )
+}
+
+#[test]
+fn native_menu_worker_reports_missing_action_with_reload_hint() {
+    let _lock = REX_BIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_fake_rex_script(
+        dir.path(),
+        "#!/bin/sh\nprintf 'Error: unknown action \"explorer_pick\"\\n' >&2\nexit 2\n",
+    );
+    let _guard = RexBinGuard::set(&script);
+    let (registry, _registry_dir) = test_panel_registry();
+    let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let worker = NativeMenuWorker::spawn(
+            scope,
+            &registry,
+            Some("session:s".to_string()),
+            wake_tx.clone(),
+        );
+        assert!(worker.submit(NativeMenuJob::Project {
+            project: "demo".to_string(),
+            favorite: false,
+        }));
+        match wake_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(crate::mouse::PanelInput::Wake) => {}
+            other => panic!("expected wake, got {other:?}"),
+        }
+        let done = worker.try_recv().expect("completion follows wake");
+        assert_eq!(done.effect, None);
+        assert_eq!(done.notice.as_deref(), Some(RELOAD_CONFIG_NOTICE));
+    });
+}
+
+#[test]
+fn native_menu_dialog_does_not_block_the_action_worker() {
+    let _lock = REX_BIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let body = r#"#!/bin/sh
+dir=$(dirname "$0")
+printf started > "$dir/started"
+i=0
+while [ ! -f "$dir/release" ] && [ "$i" -lt 300 ]; do
+  i=$((i + 1))
+  sleep 0.02
+done
+printf '{"id":"open"}'
+"#;
+    let script = write_fake_rex_script(dir.path(), body);
+    let _guard = RexBinGuard::set(&script);
+    let (registry, _registry_dir) = test_panel_registry();
+    let fake = std::sync::Arc::new(FakeRex::new());
+    let (action_wake_tx, action_wake_rx) = std::sync::mpsc::channel();
+    let action_worker = ActionWorker::spawn(fake.clone(), action_wake_tx);
+    let (dialog_wake_tx, dialog_wake_rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let worker = NativeMenuWorker::spawn(
+            scope,
+            &registry,
+            Some("session:s".to_string()),
+            dialog_wake_tx.clone(),
+        );
+        assert!(worker.submit(NativeMenuJob::Project {
+            project: "demo".to_string(),
+            favorite: false,
+        }));
+        let started = dir.path().join("started");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !started.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(started.exists(), "dialog started");
+
+        // The dialog is still waiting on the user; the ActionWorker must
+        // still complete an ordinary sidebar action.
+        assert!(action_worker.submit(ActionJob::SelectSession {
+            session_id: "session:a".to_string(),
+        }));
+        let done = wait_completion(&action_worker, &action_wake_rx);
+        assert!(
+            matches!(done.result, ActionResult::Done { error: None }),
+            "action completed while dialog waits"
+        );
+        assert_eq!(
+            fake.calls(),
+            vec![
+                "switch session:a None".to_string(),
+                "focus session:a None".to_string()
+            ]
+        );
+        assert!(worker.try_recv().is_none(), "dialog still open");
+
+        std::fs::write(dir.path().join("release"), "go").unwrap();
+        match dialog_wake_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(crate::mouse::PanelInput::Wake) => {}
+            other => panic!("expected dialog wake, got {other:?}"),
+        }
+        let done = worker.try_recv().expect("dialog completion");
+        assert_eq!(
+            done.effect,
+            Some(NativeMenuEffect::Project(ProjectMenuEffect::Open(
+                "demo".to_string()
+            )))
+        );
+        assert_eq!(done.notice, None);
+    });
+}
+
 fn session_row(id: &str, label: &str) -> PanelSession {
     PanelSession {
         label: label.to_string(),

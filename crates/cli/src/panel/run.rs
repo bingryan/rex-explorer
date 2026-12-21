@@ -233,1206 +233,1246 @@ pub(crate) fn run_panel_with_client(
         }
         Some(secs) => {
             let secs = secs.max(1);
-            let mut prev_lines = 0usize;
-            // Mouse mode, clicks, and the memory-only fold set live for the
-            // whole refresh loop (docs/panel-mouse.md). Mouse mode is only
-            // enabled on a real terminal: a piped `panel --refresh` has no
-            // one to click, and writing DECSET there would be noise in a log.
-            let mouse = if io::stdout().is_terminal() {
-                crate::mouse::MouseMode::enable().ok()
-            } else {
-                None
-            };
-            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            // Clicks arrive on a channel, not a queue: the wait between ticks
-            // is a `recv_timeout` on it, so a click wakes the loop at once
-            // instead of waiting out the tick. The sender is bound here (and
-            // only moved into the reader when there is one) so a panel run
-            // without a reader — piped, not a tty — never sees the channel
-            // disconnect and spin.
-            let (input_tx, input_rx) = std::sync::mpsc::channel::<crate::mouse::PanelInput>();
-            let action_worker = ActionWorker::spawn(rex_client, input_tx.clone());
-            if mouse.is_some() {
-                crate::mouse::spawn_input_reader(stop.clone(), input_tx.clone());
-            }
-            // Transcript history is scanned off the render loop. The worker
-            // reuses its per-file cache and wakes the panel when fresh rows
-            // are ready, so a cold or large transcript directory never blocks
-            // clicks or repainting.
-            let history_slot: std::sync::Arc<
-                std::sync::Mutex<Option<crate::history::HistoryFeed>>,
-            > = std::sync::Arc::new(std::sync::Mutex::new(None));
-            {
-                let slot = history_slot.clone();
-                let stop_bg = stop.clone();
-                let wake = input_tx.clone();
-                std::thread::spawn(move || {
-                    let mut scanner = crate::history::HistoryScanner::new();
-                    let mut last_feed: Option<crate::history::HistoryFeed> = None;
-                    loop {
-                        if stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
-                            return;
-                        }
-                        if let Some(feed) = scanner.recent_history(20) {
-                            let changed = last_feed.as_ref() != Some(&feed);
-                            last_feed = Some(feed.clone());
-                            if changed {
-                                if let Ok(mut guard) = slot.lock() {
-                                    *guard = Some(feed);
-                                }
-                                if wake.send(crate::mouse::PanelInput::Wake).is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                        for _ in 0..8 {
+            std::thread::scope(|scope| -> anyhow::Result<()> {
+                let mut prev_lines = 0usize;
+                // Mouse mode, clicks, and the memory-only fold set live for the
+                // whole refresh loop (docs/panel-mouse.md). Mouse mode is only
+                // enabled on a real terminal: a piped `panel --refresh` has no
+                // one to click, and writing DECSET there would be noise in a log.
+                let mouse = if io::stdout().is_terminal() {
+                    crate::mouse::MouseMode::enable().ok()
+                } else {
+                    None
+                };
+                let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                // Clicks arrive on a channel, not a queue: the wait between ticks
+                // is a `recv_timeout` on it, so a click wakes the loop at once
+                // instead of waiting out the tick. The sender is bound here (and
+                // only moved into the reader when there is one) so a panel run
+                // without a reader — piped, not a tty — never sees the channel
+                // disconnect and spin.
+                let (input_tx, input_rx) = std::sync::mpsc::channel::<crate::mouse::PanelInput>();
+                let action_worker = ActionWorker::spawn(rex_client, input_tx.clone());
+                let native_menu_worker = NativeMenuWorker::spawn(
+                    scope,
+                    registry,
+                    session_id.map(str::to_string),
+                    input_tx.clone(),
+                );
+                let mut ready_project_effects: Vec<ProjectMenuEffect> = Vec::new();
+                let mut ready_worktree_effects: Vec<WorktreeMenuEffect> = Vec::new();
+                if mouse.is_some() {
+                    crate::mouse::spawn_input_reader(stop.clone(), input_tx.clone());
+                }
+                // Transcript history is scanned off the render loop. The worker
+                // reuses its per-file cache and wakes the panel when fresh rows
+                // are ready, so a cold or large transcript directory never blocks
+                // clicks or repainting.
+                let history_slot: std::sync::Arc<
+                    std::sync::Mutex<Option<crate::history::HistoryFeed>>,
+                > = std::sync::Arc::new(std::sync::Mutex::new(None));
+                {
+                    let slot = history_slot.clone();
+                    let stop_bg = stop.clone();
+                    let wake = input_tx.clone();
+                    std::thread::spawn(move || {
+                        let mut scanner = crate::history::HistoryScanner::new();
+                        let mut last_feed: Option<crate::history::HistoryFeed> = None;
+                        loop {
                             if stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
                                 return;
                             }
-                            std::thread::sleep(std::time::Duration::from_millis(250));
+                            if let Some(feed) = scanner.recent_history(20) {
+                                let changed = last_feed.as_ref() != Some(&feed);
+                                last_feed = Some(feed.clone());
+                                if changed {
+                                    if let Ok(mut guard) = slot.lock() {
+                                        *guard = Some(feed);
+                                    }
+                                    if wake.send(crate::mouse::PanelInput::Wake).is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                            for _ in 0..8 {
+                                if stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                                    return;
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(250));
+                            }
                         }
-                    }
-                });
-            }
-            let mut collapsed: HashSet<String> = HashSet::new();
-            // Project repository expansion is memory-only, like session folds.
-            let mut project_open: HashMap<String, bool> = HashMap::new();
-            // Scroll offsets per view (rows into the SESSIONS/PROJECTS or
-            // Tab3 content); wheel notches adjust the active view's offset.
-            let mut scroll = ScrollOffsets::default();
-            // The view and the file tree's own state are memory-only, like
-            // the fold set: a panel restarted comes back on the terminal
-            // view with no folders open, which is the sane default.
-            let mut view = initial_view;
-            let mut expanded: std::collections::HashSet<String> = std::collections::HashSet::new();
-            // The Files tree root seen on the previous frame; a change means
-            // the terminal re-rooted the tree (`cd`), so the offset resets.
-            let mut files_root: Option<std::path::PathBuf> = None;
-            // The clicked tree row, kept at the same screen row after the
-            // tree rebuilds from an expand/collapse.
-            let mut files_anchor: Option<(String, usize)> = None;
-            // A click on a project updates both the stored selection and this
-            // process's explicit choice, so selecting still works when the
-            // panel was started with --project.
-            let mut explicit_ref = project_ref.clone();
-            let mut shown: Option<ShownFile> = None;
-            // Last tree that built cleanly, so a transient refresh failure
-            // (a directory mid-replace, a race) keeps the rows on screen.
-            let mut last_tree: Option<FileTree> = None;
-            // The terminal hidden while the viewer fills the content area;
-            // the terminal icon puts it back.
-            let mut hidden_terminal: Option<String> = None;
-            // Clicks woken out of the tick wait, awaiting the pass's drain.
-            let mut carried: Vec<crate::mouse::PanelInput> = Vec::new();
-            // The tab backfill: with `--ensure-tabs`, a panel whose own tab
-            // is present opens a panel in every other tab that lacks one.
-            // Rex's "New Tab" makes a bare shell; a structural event from
-            // the leader's watcher (window/block created, closed, removed,
-            // tab switched) runs the check immediately, so a new tab gets
-            // its sidebar within one wakeup. The timed interval below is
-            // the fallback for when the event stream is down — the check
-            // itself is idempotent (skips tabs that already have a panel),
-            // so at worst it costs two `rex` calls it did not need.
-            let share = 0.28f64;
-            let mut ensure_due = ensure_tabs;
-            let mut last_ensure = std::time::Instant::now();
-            // The fallback cadence: every full refresh interval, same
-            // worst-case guarantee the per-tick version gave.
-            let ensure_every = std::time::Duration::from_secs(secs.max(1));
-            // Last pane geometry the images were uploaded for, and the number
-            // of painted frames since that upload. Initialized at the period so
-            // the first frame always uploads even if `terminal_size()` returns
-            // None.
-            let mut kitty_size: Option<(usize, usize)> = None;
-            let mut kitty_ticks_since_upload = crate::kitty::PERIOD_TICKS;
-            // One leader per Rex session polls the live session list; the
-            // other panels read its snapshot (written after every poll).
-            let mut session_refresh = SessionRefresh::new();
-            let mut event_watch: crate::events::EventWatch<crate::events::RexEvents> =
-                crate::events::EventWatch::new();
-            // Keyboard selection (a target from the last frame) and the last
-            // pointer position, used for the hand pointer and arrow keys.
-            let mut selected: Option<PanelTarget> = None;
-            let mut action_gate = ActionGate::new();
-            let mut help_open = false;
-            let mut project_menu: Option<ProjectMenu> = None;
-            let mut worktree_menu: Option<WorktreeMenu> = None;
-            let mut mouse_at: Option<crate::mouse::Click> = None;
-            let mut pointer_shape: &'static str = "default";
-            let mut last_hits: Vec<HitRow>;
-            let mut history = crate::history::HistoryFeed::default();
-            // Transient footer notice for failed external actions.
-            let mut action_notice: Option<(String, std::time::Instant)> = None;
-            // Tab3/Files repository resolution and the Git header probe run
-            // on a background worker; the render loop only reads its snapshot.
-            let git_shared: std::sync::Arc<std::sync::Mutex<super::git_view::PanelGitShared>> =
-                std::sync::Arc::new(std::sync::Mutex::new(
-                    super::git_view::PanelGitShared::default(),
-                ));
-            {
-                let initial_project = effective(&explicit_ref);
-                let mut guard = git_shared.lock().unwrap_or_else(|e| e.into_inner());
-                guard.project_ref = initial_project.clone();
-                guard.fallback_root = project_root(registry, initial_project.as_deref());
-                guard.root = workspace_root(registry, initial_project.as_deref(), session_id)
-                    .or_else(|| std::env::current_dir().ok());
-            }
-            let git_worker = super::git_view::PanelGitWorker::spawn(
-                session_id.map(str::to_string),
-                git_shared.clone(),
-                input_tx.clone(),
-                stop.clone(),
-            );
-            let mut last_bg_view = view;
-            loop {
-                // Apply finished background Rex actions. A navigation action
-                // starts the debounce window on completion, so clicks that
-                // arrived while it ran are dropped too.
-                while let Some(done) = action_worker.try_recv() {
-                    action_gate.complete(&done, std::time::Instant::now());
-                    action_notice = None;
-                    match done.result {
-                        ActionResult::Done { error: Some(error) } => {
-                            eprintln!("panel: {}: {error}", done.label);
-                            action_notice = Some((
-                                format!("{}: {error}", done.label),
-                                std::time::Instant::now(),
-                            ));
-                        }
-                        ActionResult::Done { error: None } => {}
-                        ActionResult::RestoreTerminal {
-                            hidden_terminal: hidden,
-                            placed,
-                        } => {
-                            hidden_terminal = hidden;
-                            if !placed {
-                                eprintln!("panel: could not restore the terminal pane");
+                    });
+                }
+                let mut collapsed: HashSet<String> = HashSet::new();
+                // Project repository expansion is memory-only, like session folds.
+                let mut project_open: HashMap<String, bool> = HashMap::new();
+                // Scroll offsets per view (rows into the SESSIONS/PROJECTS or
+                // Tab3 content); wheel notches adjust the active view's offset.
+                let mut scroll = ScrollOffsets::default();
+                // The view and the file tree's own state are memory-only, like
+                // the fold set: a panel restarted comes back on the terminal
+                // view with no folders open, which is the sane default.
+                let mut view = initial_view;
+                let mut expanded: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                // The Files tree root seen on the previous frame; a change means
+                // the terminal re-rooted the tree (`cd`), so the offset resets.
+                let mut files_root: Option<std::path::PathBuf> = None;
+                // The clicked tree row, kept at the same screen row after the
+                // tree rebuilds from an expand/collapse.
+                let mut files_anchor: Option<(String, usize)> = None;
+                // A click on a project updates both the stored selection and this
+                // process's explicit choice, so selecting still works when the
+                // panel was started with --project.
+                let mut explicit_ref = project_ref.clone();
+                let mut shown: Option<ShownFile> = None;
+                // Last tree that built cleanly, so a transient refresh failure
+                // (a directory mid-replace, a race) keeps the rows on screen.
+                let mut last_tree: Option<FileTree> = None;
+                // The terminal hidden while the viewer fills the content area;
+                // the terminal icon puts it back.
+                let mut hidden_terminal: Option<String> = None;
+                // Clicks woken out of the tick wait, awaiting the pass's drain.
+                let mut carried: Vec<crate::mouse::PanelInput> = Vec::new();
+                // The tab backfill: with `--ensure-tabs`, a panel whose own tab
+                // is present opens a panel in every other tab that lacks one.
+                // Rex's "New Tab" makes a bare shell; a structural event from
+                // the leader's watcher (window/block created, closed, removed,
+                // tab switched) runs the check immediately, so a new tab gets
+                // its sidebar within one wakeup. The timed interval below is
+                // the fallback for when the event stream is down — the check
+                // itself is idempotent (skips tabs that already have a panel),
+                // so at worst it costs two `rex` calls it did not need.
+                let share = 0.28f64;
+                let mut ensure_due = ensure_tabs;
+                let mut last_ensure = std::time::Instant::now();
+                // The fallback cadence: every full refresh interval, same
+                // worst-case guarantee the per-tick version gave.
+                let ensure_every = std::time::Duration::from_secs(secs.max(1));
+                // Last pane geometry the images were uploaded for, and the number
+                // of painted frames since that upload. Initialized at the period so
+                // the first frame always uploads even if `terminal_size()` returns
+                // None.
+                let mut kitty_size: Option<(usize, usize)> = None;
+                let mut kitty_ticks_since_upload = crate::kitty::PERIOD_TICKS;
+                // One leader per Rex session polls the live session list; the
+                // other panels read its snapshot (written after every poll).
+                let mut session_refresh = SessionRefresh::new();
+                let mut event_watch: crate::events::EventWatch<crate::events::RexEvents> =
+                    crate::events::EventWatch::new();
+                // Keyboard selection (a target from the last frame) and the last
+                // pointer position, used for the hand pointer and arrow keys.
+                let mut selected: Option<PanelTarget> = None;
+                let mut action_gate = ActionGate::new();
+                let mut help_open = false;
+                let mut project_menu: Option<ProjectMenu> = None;
+                let mut worktree_menu: Option<WorktreeMenu> = None;
+                let mut mouse_at: Option<crate::mouse::Click> = None;
+                let mut pointer_shape: &'static str = "default";
+                let mut last_hits: Vec<HitRow>;
+                let mut history = crate::history::HistoryFeed::default();
+                // Transient footer notice for failed external actions.
+                let mut action_notice: Option<(String, std::time::Instant)> = None;
+                // Tab3/Files repository resolution and the Git header probe run
+                // on a background worker; the render loop only reads its snapshot.
+                let git_shared: std::sync::Arc<std::sync::Mutex<super::git_view::PanelGitShared>> =
+                    std::sync::Arc::new(std::sync::Mutex::new(
+                        super::git_view::PanelGitShared::default(),
+                    ));
+                {
+                    let initial_project = effective(&explicit_ref);
+                    let mut guard = git_shared.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.project_ref = initial_project.clone();
+                    guard.fallback_root = project_root(registry, initial_project.as_deref());
+                    guard.root = workspace_root(registry, initial_project.as_deref(), session_id)
+                        .or_else(|| std::env::current_dir().ok());
+                }
+                let git_worker = super::git_view::PanelGitWorker::spawn(
+                    session_id.map(str::to_string),
+                    git_shared.clone(),
+                    input_tx.clone(),
+                    stop.clone(),
+                );
+                let mut last_bg_view = view;
+                loop {
+                    // Apply finished background Rex actions. A navigation action
+                    // starts the debounce window on completion, so clicks that
+                    // arrived while it ran are dropped too.
+                    while let Some(done) = action_worker.try_recv() {
+                        action_gate.complete(&done, std::time::Instant::now());
+                        action_notice = None;
+                        match done.result {
+                            ActionResult::Done { error: Some(error) } => {
+                                eprintln!("panel: {}: {error}", done.label);
                                 action_notice = Some((
-                                    "could not restore the terminal pane".to_string(),
+                                    format!("{}: {error}", done.label),
                                     std::time::Instant::now(),
                                 ));
                             }
-                        }
-                        ActionResult::OpenInViewer {
-                            root,
-                            rel,
-                            hidden_terminal: hidden,
-                            opened,
-                        } => {
-                            hidden_terminal = hidden;
-                            if !opened {
-                                // Inline sidebar view is the fallback when
-                                // the viewer could not be opened.
-                                shown = Some(read_shown_file(&root, &rel));
+                            ActionResult::Done { error: None } => {}
+                            ActionResult::RestoreTerminal {
+                                hidden_terminal: hidden,
+                                placed,
+                            } => {
+                                hidden_terminal = hidden;
+                                if !placed {
+                                    eprintln!("panel: could not restore the terminal pane");
+                                    action_notice = Some((
+                                        "could not restore the terminal pane".to_string(),
+                                        std::time::Instant::now(),
+                                    ));
+                                }
+                            }
+                            ActionResult::OpenInViewer {
+                                root,
+                                rel,
+                                hidden_terminal: hidden,
+                                opened,
+                            } => {
+                                hidden_terminal = hidden;
+                                if !opened {
+                                    // Inline sidebar view is the fallback when
+                                    // the viewer could not be opened.
+                                    shown = Some(read_shown_file(&root, &rel));
+                                }
                             }
                         }
                     }
-                }
-                if action_notice
-                    .as_ref()
-                    .is_some_and(|(_, at)| at.elapsed().as_secs() >= 5)
-                {
-                    action_notice = None;
-                }
-                if let Ok(mut slot) = history_slot.lock()
-                    && let Some(feed) = slot.take()
-                {
-                    history = feed;
-                }
-                if let Some(stored) =
-                    session_id.and_then(|sid| read_panel_side(data_dir, Some(sid)))
-                {
-                    side = stored;
-                }
-                if ensure_tabs
-                    && let Some(sid) = session_id
-                    && (ensure_due || last_ensure.elapsed() >= ensure_every)
-                {
-                    ensure_every_tab_has_panel(sid, data_dir, secs, share, side);
-                    ensure_due = false;
-                    last_ensure = std::time::Instant::now();
-                }
-                // Read the width every frame (the divider clamps to it);
-                // the redraw itself is width-agnostic (home-anchored), so
-                // it stays correct even when the pane's reported width
-                // disagrees with its real rendering width.
-                let rule_width = panel_rule_width().unwrap_or(DIVIDER_WIDTH);
-                let project_ref = effective(&explicit_ref);
-                {
-                    let mut guard = git_shared.lock().unwrap_or_else(|e| e.into_inner());
-                    if guard.project_ref != project_ref {
-                        guard.project_ref = project_ref.clone();
-                        guard.fallback_root = project_root(registry, project_ref.as_deref());
-                        guard.root = guard
-                            .live_root
-                            .clone()
-                            .flatten()
-                            .or_else(|| guard.fallback_root.clone())
-                            .or_else(|| std::env::current_dir().ok());
-                        drop(guard);
-                        git_worker.trigger();
+                    while let Some(completion) = native_menu_worker.try_recv() {
+                        if let Some(notice) = completion.notice {
+                            eprintln!("panel: {notice}");
+                            action_notice = Some((notice, std::time::Instant::now()));
+                        }
+                        match completion.effect {
+                            Some(NativeMenuEffect::Project(effect)) => {
+                                ready_project_effects.push(effect);
+                            }
+                            Some(NativeMenuEffect::Worktree(effect)) => {
+                                ready_worktree_effects.push(effect);
+                            }
+                            None => {}
+                        }
                     }
-                }
-                if view != last_bg_view {
-                    if matches!(view, PanelView::Files | PanelView::Git) {
-                        git_worker.trigger();
-                    }
-                    last_bg_view = view;
-                }
-                {
-                    let mut guard = git_shared.lock().unwrap_or_else(|e| e.into_inner());
-                    let active = view == PanelView::Git && !collapsed.contains("git:worktrees");
-                    if guard.worktrees_active != active {
-                        guard.worktrees_active = active;
-                        drop(guard);
-                        git_worker.trigger();
-                    }
-                }
-                let sessions = if io::stdout().is_terminal() {
-                    session_refresh.sessions(session_id, data_dir)
-                } else {
-                    list_sessions(session_id)
-                };
-                // The panel's own Rex window, from the session snapshot, for
-                // highlighting the workspace state file's selected file.
-                let own_window_id = own_block().and_then(|own| {
-                    sessions.as_ref().and_then(|list| {
-                        list.iter()
-                            .flat_map(|session| session.tabs.iter())
-                            .find(|tab| tab.blocks.iter().any(|block| block.block_id == own))
-                            .map(|tab| tab.window_id.clone())
-                    })
-                });
-                if io::stdout().is_terminal() {
-                    event_watch.sync(session_refresh.is_leader(), || {
-                        crate::events::RexEvents::spawn(&resolve_rex_bin(), input_tx.clone())
-                    });
-                }
-                let mut model =
-                    build_panel_model(registry, project_ref.as_deref(), sessions, &sections)?;
-                // The root this frame's tree is built from; a file click
-                // reads against it, never a fresh resolution, since the row
-                // the person clicked belongs to this tree.
-                let mut tree_root: Option<std::path::PathBuf> = None;
-                model.view = view;
-                let (bg_root, bg_header) = {
-                    let guard = git_shared.lock().unwrap_or_else(|e| e.into_inner());
-                    (guard.root.clone(), guard.header.clone())
-                };
-                if view == PanelView::Git {
-                    model.git = bg_header;
-                    if let GitHeader::Repository(info) = &mut model.git
-                        && let Some(window_id) = &own_window_id
-                        && let Some(state) =
-                            crate::git_workspace::socket::state_for_window(window_id)
+                    if action_notice
+                        .as_ref()
+                        .is_some_and(|(_, at)| at.elapsed().as_secs() >= 5)
                     {
-                        super::git_view::apply_workspace_state(info, &state);
+                        action_notice = None;
                     }
-                }
-                if view == PanelView::Files {
-                    // The tree is rebuilt every tick: a file written by the
-                    // shell shows up without a restart, and a folder the
-                    // person just folded is expanded in the same pass.
-                    model.files = match bg_root {
-                        Some(root) => {
-                            let mut tree =
-                                refresh_file_tree(last_tree.as_ref(), root.clone(), &expanded);
-                            if tree.error.is_none() {
-                                last_tree = Some(tree.clone());
-                            }
-                            tree.shown = shown.clone();
-                            tree_root = Some(root);
-                            tree
+                    if let Ok(mut slot) = history_slot.lock()
+                        && let Some(feed) = slot.take()
+                    {
+                        history = feed;
+                    }
+                    if let Some(stored) =
+                        session_id.and_then(|sid| read_panel_side(data_dir, Some(sid)))
+                    {
+                        side = stored;
+                    }
+                    if ensure_tabs
+                        && let Some(sid) = session_id
+                        && (ensure_due || last_ensure.elapsed() >= ensure_every)
+                    {
+                        ensure_every_tab_has_panel(sid, data_dir, secs, share, side);
+                        ensure_due = false;
+                        last_ensure = std::time::Instant::now();
+                    }
+                    // Read the width every frame (the divider clamps to it);
+                    // the redraw itself is width-agnostic (home-anchored), so
+                    // it stays correct even when the pane's reported width
+                    // disagrees with its real rendering width.
+                    let rule_width = panel_rule_width().unwrap_or(DIVIDER_WIDTH);
+                    let project_ref = effective(&explicit_ref);
+                    {
+                        let mut guard = git_shared.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.project_ref != project_ref {
+                            guard.project_ref = project_ref.clone();
+                            guard.fallback_root = project_root(registry, project_ref.as_deref());
+                            guard.root = guard
+                                .live_root
+                                .clone()
+                                .flatten()
+                                .or_else(|| guard.fallback_root.clone())
+                                .or_else(|| std::env::current_dir().ok());
+                            drop(guard);
+                            git_worker.trigger();
                         }
-                        None => FileTree {
-                            root: None,
-                            ..Default::default()
-                        },
+                    }
+                    if view != last_bg_view {
+                        if matches!(view, PanelView::Files | PanelView::Git) {
+                            git_worker.trigger();
+                        }
+                        last_bg_view = view;
+                    }
+                    {
+                        let mut guard = git_shared.lock().unwrap_or_else(|e| e.into_inner());
+                        let active = view == PanelView::Git && !collapsed.contains("git:worktrees");
+                        if guard.worktrees_active != active {
+                            guard.worktrees_active = active;
+                            drop(guard);
+                            git_worker.trigger();
+                        }
+                    }
+                    let sessions = if io::stdout().is_terminal() {
+                        session_refresh.sessions(session_id, data_dir)
+                    } else {
+                        list_sessions(session_id)
                     };
-                    if reset_files_scroll_on_reroot(&mut scroll, &mut files_root, &model.files.root)
-                    {
-                        files_anchor = None;
+                    // The panel's own Rex window, from the session snapshot, for
+                    // highlighting the workspace state file's selected file.
+                    let own_window_id = own_block().and_then(|own| {
+                        sessions.as_ref().and_then(|list| {
+                            list.iter()
+                                .flat_map(|session| session.tabs.iter())
+                                .find(|tab| tab.blocks.iter().any(|block| block.block_id == own))
+                                .map(|tab| tab.window_id.clone())
+                        })
+                    });
+                    if io::stdout().is_terminal() {
+                        event_watch.sync(session_refresh.is_leader(), || {
+                            crate::events::RexEvents::spawn(&resolve_rex_bin(), input_tx.clone())
+                        });
                     }
-                    if let Some((rel, screen_row)) = files_anchor.take()
-                        && model.files.shown.is_none()
-                        && let Some(offset) = files_offset_keeping_row(
-                            &model.files.rows,
-                            &rel,
-                            screen_row,
-                            FILES_TREE_TOP_ROWS,
+                    let mut model =
+                        build_panel_model(registry, project_ref.as_deref(), sessions, &sections)?;
+                    // The root this frame's tree is built from; a file click
+                    // reads against it, never a fresh resolution, since the row
+                    // the person clicked belongs to this tree.
+                    let mut tree_root: Option<std::path::PathBuf> = None;
+                    model.view = view;
+                    let (bg_root, bg_header) = {
+                        let guard = git_shared.lock().unwrap_or_else(|e| e.into_inner());
+                        (guard.root.clone(), guard.header.clone())
+                    };
+                    if view == PanelView::Git {
+                        model.git = bg_header;
+                        if let GitHeader::Repository(info) = &mut model.git
+                            && let Some(window_id) = &own_window_id
+                            && let Some(state) =
+                                crate::git_workspace::socket::state_for_window(window_id)
+                        {
+                            super::git_view::apply_workspace_state(info, &state);
+                        }
+                    }
+                    if view == PanelView::Files {
+                        // The tree is rebuilt every tick: a file written by the
+                        // shell shows up without a restart, and a folder the
+                        // person just folded is expanded in the same pass.
+                        model.files = match bg_root {
+                            Some(root) => {
+                                let mut tree =
+                                    refresh_file_tree(last_tree.as_ref(), root.clone(), &expanded);
+                                if tree.error.is_none() {
+                                    last_tree = Some(tree.clone());
+                                }
+                                tree.shown = shown.clone();
+                                tree_root = Some(root);
+                                tree
+                            }
+                            None => FileTree {
+                                root: None,
+                                ..Default::default()
+                            },
+                        };
+                        if reset_files_scroll_on_reroot(
+                            &mut scroll,
+                            &mut files_root,
+                            &model.files.root,
+                        ) {
+                            files_anchor = None;
+                        }
+                        if let Some((rel, screen_row)) = files_anchor.take()
+                            && model.files.shown.is_none()
+                            && let Some(offset) = files_offset_keeping_row(
+                                &model.files.rows,
+                                &rel,
+                                screen_row,
+                                FILES_TREE_TOP_ROWS,
+                            )
+                        {
+                            scroll.set(PanelView::Files, offset);
+                        }
+                    }
+                    let pane_size = crate::viewer::terminal_size();
+                    let pane_height = pane_size.map(|(rows, _)| rows);
+                    let mut frame = if help_open {
+                        render_help_frame_with_logos(
+                            colorize,
+                            rule_width,
+                            pane_height,
+                            view,
+                            kitty_logos,
                         )
-                    {
-                        scroll.set(PanelView::Files, offset);
-                    }
-                }
-                let pane_size = crate::viewer::terminal_size();
-                let pane_height = pane_size.map(|(rows, _)| rows);
-                let mut frame = if help_open {
-                    render_help_frame_with_logos(
-                        colorize,
-                        rule_width,
-                        pane_height,
-                        view,
-                        kitty_logos,
-                    )
-                } else {
-                    render_panel_frame_with_logos_and_status(
-                        &model,
-                        colorize,
-                        rule_width,
-                        pane_height,
-                        &collapsed,
-                        &project_open,
-                        scroll.get(view),
-                        kitty_logos,
-                        &history,
-                        action_notice.as_ref().map(|(message, _)| message.as_str()),
-                        git_palette,
-                        mouse_at.map(|click| (click.row, click.col)),
-                    )
-                };
-                // Close a stale context menu if the project disappeared
-                // (removed elsewhere) or the view changed underneath it.
-                if let Some(menu) = &project_menu {
-                    let title = menu.project().to_string();
-                    if help_open
-                        || view != PanelView::Terminal
-                        || !model.projects.iter().any(|project| project.name == title)
-                    {
-                        project_menu = None;
-                    }
-                }
-                if let Some(menu) = &worktree_menu {
-                    let still_present = matches!(
-                        &model.git,
-                        GitHeader::Repository(info)
-                            if info.worktrees.iter().any(|worktree| worktree.path == menu.path)
-                    );
-                    if help_open || view != PanelView::Git || !still_present {
-                        worktree_menu = None;
-                    }
-                }
-                if let Some(menu) = &project_menu {
-                    apply_project_menu_overlay(&mut frame, menu, colorize, rule_width);
-                }
-                if let Some(menu) = &worktree_menu {
-                    apply_worktree_menu_overlay(&mut frame, menu, colorize, rule_width);
-                }
-                // Keep the active view's offset inside the range the last
-                // frame actually had (folds/expansion can shrink content).
-                scroll.clamp(view, frame.max_scroll);
-                // Apply buffered inputs against the frame that is about to be
-                // shown: the hits and the text come from the same render, so a
-                // click can never act on a row that has moved since.
-                let mut pending: Vec<crate::mouse::PanelInput> = Vec::new();
-                // An input the `recv_timeout` below consumed to wake the loop
-                // travels into this pass: it must be applied against this
-                // frame, not dropped because it was already received once.
-                pending.append(&mut carried);
-                while let Ok(input) = input_rx.try_recv() {
-                    pending.push(input);
-                }
-                let entries = selectable_entries(&frame);
-                let mut needs_redraw = false;
-                let mut actions: Vec<crate::mouse::PanelInput> = Vec::new();
-                let mut menu_effects: Vec<ProjectMenuEffect> = Vec::new();
-                let mut worktree_effects: Vec<WorktreeMenuEffect> = Vec::new();
-                for input in pending {
-                    if project_menu.is_some() {
-                        if let Some(effect) = handle_project_menu_input(
-                            &mut project_menu,
-                            &frame,
-                            input,
-                            &mut mouse_at,
-                            &mut needs_redraw,
-                        ) {
-                            menu_effects.push(effect);
+                    } else {
+                        render_panel_frame_with_logos_and_status(
+                            &model,
+                            colorize,
+                            rule_width,
+                            pane_height,
+                            &collapsed,
+                            &project_open,
+                            scroll.get(view),
+                            kitty_logos,
+                            &history,
+                            action_notice.as_ref().map(|(message, _)| message.as_str()),
+                            git_palette,
+                            mouse_at.map(|click| (click.row, click.col)),
+                        )
+                    };
+                    // Close a stale context menu if the project disappeared
+                    // (removed elsewhere) or the view changed underneath it.
+                    if let Some(menu) = &project_menu {
+                        let title = menu.project().to_string();
+                        if help_open
+                            || view != PanelView::Terminal
+                            || !model.projects.iter().any(|project| project.name == title)
+                        {
+                            project_menu = None;
                         }
-                        continue;
                     }
-                    if worktree_menu.is_some() {
-                        if let Some(effect) = handle_worktree_menu_input(
-                            &mut worktree_menu,
-                            &frame,
-                            input,
-                            &mut mouse_at,
-                            &mut needs_redraw,
-                        ) {
-                            worktree_effects.push(effect);
+                    if let Some(menu) = &worktree_menu {
+                        let still_present = matches!(
+                            &model.git,
+                            GitHeader::Repository(info)
+                                if info.worktrees.iter().any(|worktree| worktree.path == menu.path)
+                        );
+                        if help_open || view != PanelView::Git || !still_present {
+                            worktree_menu = None;
                         }
-                        continue;
                     }
-                    match input {
-                        crate::mouse::PanelInput::Hover(click)
-                        | crate::mouse::PanelInput::Drag(click) => {
-                            let previous =
-                                mouse_at.and_then(|current| hit_row_at(&frame.hits, current));
-                            let next = hit_row_at(&frame.hits, click);
-                            mouse_at = Some(click);
-                            if next != previous {
-                                needs_redraw = true;
+                    if let Some(menu) = &project_menu {
+                        apply_project_menu_overlay(&mut frame, menu, colorize, rule_width);
+                    }
+                    if let Some(menu) = &worktree_menu {
+                        apply_worktree_menu_overlay(&mut frame, menu, colorize, rule_width);
+                    }
+                    // Keep the active view's offset inside the range the last
+                    // frame actually had (folds/expansion can shrink content).
+                    scroll.clamp(view, frame.max_scroll);
+                    // Apply buffered inputs against the frame that is about to be
+                    // shown: the hits and the text come from the same render, so a
+                    // click can never act on a row that has moved since.
+                    let mut pending: Vec<crate::mouse::PanelInput> = Vec::new();
+                    // An input the `recv_timeout` below consumed to wake the loop
+                    // travels into this pass: it must be applied against this
+                    // frame, not dropped because it was already received once.
+                    pending.append(&mut carried);
+                    while let Ok(input) = input_rx.try_recv() {
+                        pending.push(input);
+                    }
+                    let entries = selectable_entries(&frame);
+                    let mut needs_redraw = false;
+                    let mut actions: Vec<crate::mouse::PanelInput> = Vec::new();
+                    let mut menu_effects: Vec<ProjectMenuEffect> = Vec::new();
+                    let mut worktree_effects: Vec<WorktreeMenuEffect> = Vec::new();
+                    for input in pending {
+                        if project_menu.is_some() {
+                            if let Some(effect) = handle_project_menu_input(
+                                &mut project_menu,
+                                &frame,
+                                input,
+                                &mut mouse_at,
+                                &mut needs_redraw,
+                            ) {
+                                menu_effects.push(effect);
                             }
+                            continue;
                         }
-                        crate::mouse::PanelInput::Focus(true) => {
-                            git_worker.status_now();
+                        if worktree_menu.is_some() {
+                            if let Some(effect) = handle_worktree_menu_input(
+                                &mut worktree_menu,
+                                &frame,
+                                input,
+                                &mut mouse_at,
+                                &mut needs_redraw,
+                            ) {
+                                worktree_effects.push(effect);
+                            }
+                            continue;
                         }
-                        crate::mouse::PanelInput::Focus(false)
-                        | crate::mouse::PanelInput::Release => {}
-                        crate::mouse::PanelInput::Key(key) => {
-                            if help_open {
-                                if matches!(
-                                    key,
-                                    crate::mouse::Key::Escape | crate::mouse::Key::Char('s')
-                                ) {
-                                    help_open = false;
+                        match input {
+                            crate::mouse::PanelInput::Hover(click)
+                            | crate::mouse::PanelInput::Drag(click) => {
+                                let previous =
+                                    mouse_at.and_then(|current| hit_row_at(&frame.hits, current));
+                                let next = hit_row_at(&frame.hits, click);
+                                mouse_at = Some(click);
+                                if next != previous {
                                     needs_redraw = true;
                                 }
-                                continue;
                             }
-                            match key {
-                                crate::mouse::Key::Up | crate::mouse::Key::Char('k') => {
-                                    if !entries.is_empty() {
-                                        let current = selected.as_ref().and_then(|sel| {
-                                            entries.iter().position(|(_, _, target)| target == sel)
-                                        });
-                                        let next = current
-                                            .map(|index| index.saturating_sub(1))
-                                            .unwrap_or(entries.len() - 1);
-                                        selected = Some(entries[next].2.clone());
-                                        needs_redraw = true;
-                                    }
-                                }
-                                crate::mouse::Key::Down | crate::mouse::Key::Char('j') => {
-                                    if !entries.is_empty() {
-                                        let current = selected.as_ref().and_then(|sel| {
-                                            entries.iter().position(|(_, _, target)| target == sel)
-                                        });
-                                        let next = current
-                                            .map(|index| (index + 1).min(entries.len() - 1))
-                                            .unwrap_or(0);
-                                        selected = Some(entries[next].2.clone());
-                                        needs_redraw = true;
-                                    }
-                                }
-                                crate::mouse::Key::PageUp => {
+                            crate::mouse::PanelInput::Focus(true) => {
+                                git_worker.status_now();
+                            }
+                            crate::mouse::PanelInput::Focus(false)
+                            | crate::mouse::PanelInput::Release => {}
+                            crate::mouse::PanelInput::Key(key) => {
+                                if help_open {
                                     if matches!(
-                                        view,
-                                        PanelView::Terminal | PanelView::Files | PanelView::Git
+                                        key,
+                                        crate::mouse::Key::Escape | crate::mouse::Key::Char('s')
                                     ) {
-                                        scroll.adjust(view, -10);
+                                        help_open = false;
                                         needs_redraw = true;
                                     }
+                                    continue;
                                 }
-                                crate::mouse::Key::PageDown => {
-                                    if matches!(
-                                        view,
-                                        PanelView::Terminal | PanelView::Files | PanelView::Git
-                                    ) {
-                                        scroll.adjust(view, 10);
+                                match key {
+                                    crate::mouse::Key::Up | crate::mouse::Key::Char('k') => {
+                                        if !entries.is_empty() {
+                                            let current = selected.as_ref().and_then(|sel| {
+                                                entries
+                                                    .iter()
+                                                    .position(|(_, _, target)| target == sel)
+                                            });
+                                            let next = current
+                                                .map(|index| index.saturating_sub(1))
+                                                .unwrap_or(entries.len() - 1);
+                                            selected = Some(entries[next].2.clone());
+                                            needs_redraw = true;
+                                        }
+                                    }
+                                    crate::mouse::Key::Down | crate::mouse::Key::Char('j') => {
+                                        if !entries.is_empty() {
+                                            let current = selected.as_ref().and_then(|sel| {
+                                                entries
+                                                    .iter()
+                                                    .position(|(_, _, target)| target == sel)
+                                            });
+                                            let next = current
+                                                .map(|index| (index + 1).min(entries.len() - 1))
+                                                .unwrap_or(0);
+                                            selected = Some(entries[next].2.clone());
+                                            needs_redraw = true;
+                                        }
+                                    }
+                                    crate::mouse::Key::PageUp => {
+                                        if matches!(
+                                            view,
+                                            PanelView::Terminal | PanelView::Files | PanelView::Git
+                                        ) {
+                                            scroll.adjust(view, -10);
+                                            needs_redraw = true;
+                                        }
+                                    }
+                                    crate::mouse::Key::PageDown => {
+                                        if matches!(
+                                            view,
+                                            PanelView::Terminal | PanelView::Files | PanelView::Git
+                                        ) {
+                                            scroll.adjust(view, 10);
+                                            needs_redraw = true;
+                                        }
+                                    }
+                                    crate::mouse::Key::Enter => {
+                                        if let Some(click) = selected
+                                            .as_ref()
+                                            .and_then(|target| click_for_target(&frame, target))
+                                        {
+                                            selected =
+                                                hit_at(&frame, click.row, click.col).cloned();
+                                            actions.push(crate::mouse::PanelInput::Click(click));
+                                            needs_redraw = true;
+                                        }
+                                    }
+                                    crate::mouse::Key::Escape => {
+                                        if selected.is_some() {
+                                            selected = None;
+                                        } else {
+                                            let _ = action_gate.submit(
+                                                &action_worker,
+                                                ActionJob::FocusOwnTerminal {
+                                                    session_id: session_id.map(str::to_string),
+                                                },
+                                            );
+                                        }
                                         needs_redraw = true;
                                     }
-                                }
-                                crate::mouse::Key::Enter => {
-                                    if let Some(click) = selected
-                                        .as_ref()
-                                        .and_then(|target| click_for_target(&frame, target))
-                                    {
-                                        selected = hit_at(&frame, click.row, click.col).cloned();
-                                        actions.push(crate::mouse::PanelInput::Click(click));
-                                        needs_redraw = true;
-                                    }
-                                }
-                                crate::mouse::Key::Escape => {
-                                    if selected.is_some() {
+                                    crate::mouse::Key::Char('s') => {
+                                        help_open = true;
                                         selected = None;
-                                    } else {
-                                        let _ = action_gate.submit(
-                                            &action_worker,
-                                            ActionJob::FocusOwnTerminal {
-                                                session_id: session_id.map(str::to_string),
-                                            },
-                                        );
-                                    }
-                                    needs_redraw = true;
-                                }
-                                crate::mouse::Key::Char('s') => {
-                                    help_open = true;
-                                    selected = None;
-                                    needs_redraw = true;
-                                }
-                                crate::mouse::Key::Char(ch) if ch.is_ascii_digit() && ch != '0' => {
-                                    let index = ch.to_digit(10).unwrap_or(1) as usize - 1;
-                                    if let Some((row, col, target)) = entries.get(index) {
-                                        selected = Some(target.clone());
-                                        actions.push(crate::mouse::PanelInput::Click(
-                                            crate::mouse::Click {
-                                                row: *row,
-                                                col: *col,
-                                            },
-                                        ));
                                         needs_redraw = true;
                                     }
-                                }
-                                crate::mouse::Key::Char(ch)
-                                    if matches!(ch, 'n' | 't' | 'f' | 'r') =>
-                                {
-                                    let action = match ch {
-                                        'n' => ToolbarAction::NewSession,
-                                        't' => ToolbarAction::ViewTerminal,
-                                        'f' => ToolbarAction::ViewFiles,
-                                        _ => ToolbarAction::Refresh,
-                                    };
-                                    if let Some(click) =
-                                        click_for_target(&frame, &PanelTarget::Toolbar { action })
+                                    crate::mouse::Key::Char(ch)
+                                        if ch.is_ascii_digit() && ch != '0' =>
                                     {
-                                        actions.push(crate::mouse::PanelInput::Click(click));
+                                        let index = ch.to_digit(10).unwrap_or(1) as usize - 1;
+                                        if let Some((row, col, target)) = entries.get(index) {
+                                            selected = Some(target.clone());
+                                            actions.push(crate::mouse::PanelInput::Click(
+                                                crate::mouse::Click {
+                                                    row: *row,
+                                                    col: *col,
+                                                },
+                                            ));
+                                            needs_redraw = true;
+                                        }
+                                    }
+                                    crate::mouse::Key::Char(ch)
+                                        if matches!(ch, 'n' | 't' | 'f' | 'r') =>
+                                    {
+                                        let action = match ch {
+                                            'n' => ToolbarAction::NewSession,
+                                            't' => ToolbarAction::ViewTerminal,
+                                            'f' => ToolbarAction::ViewFiles,
+                                            _ => ToolbarAction::Refresh,
+                                        };
+                                        if let Some(click) = click_for_target(
+                                            &frame,
+                                            &PanelTarget::Toolbar { action },
+                                        ) {
+                                            actions.push(crate::mouse::PanelInput::Click(click));
+                                            needs_redraw = true;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            crate::mouse::PanelInput::RightClick(click) => {
+                                mouse_at = Some(click);
+                                if !help_open && view == PanelView::Terminal {
+                                    let project_name = match hit_at(&frame, click.row, click.col) {
+                                        Some(PanelTarget::SelectProject { name })
+                                        | Some(PanelTarget::ToggleProject { name }) => {
+                                            Some(name.clone())
+                                        }
+                                        Some(PanelTarget::OpenRepo { project, .. }) => {
+                                            Some(project.clone())
+                                        }
+                                        _ => None,
+                                    };
+                                    if let Some(name) = project_name
+                                        && let Some(favorite) = model
+                                            .projects
+                                            .iter()
+                                            .find(|project| project.name == name)
+                                            .map(|project| project.favorite)
+                                    {
+                                        project_menu = Some(ProjectMenu {
+                                            mode: ProjectMenuMode::Actions {
+                                                project: name,
+                                                favorite,
+                                                selected: 0,
+                                            },
+                                            anchor: click,
+                                        });
+                                        worktree_menu = None;
+                                        selected = None;
                                         needs_redraw = true;
                                     }
-                                }
-                                _ => {}
-                            }
-                        }
-                        crate::mouse::PanelInput::RightClick(click) => {
-                            mouse_at = Some(click);
-                            if !help_open && view == PanelView::Terminal {
-                                let project_name = match hit_at(&frame, click.row, click.col) {
-                                    Some(PanelTarget::SelectProject { name })
-                                    | Some(PanelTarget::ToggleProject { name }) => {
-                                        Some(name.clone())
-                                    }
-                                    Some(PanelTarget::OpenRepo { project, .. }) => {
-                                        Some(project.clone())
-                                    }
-                                    _ => None,
-                                };
-                                if let Some(name) = project_name
-                                    && let Some(favorite) = model
-                                        .projects
+                                } else if !help_open
+                                    && view == PanelView::Git
+                                    && let Some(PanelTarget::OpenGitWorktree { repo }) =
+                                        hit_at(&frame, click.row, click.col)
+                                    && let GitHeader::Repository(info) = &model.git
+                                    && let Some(worktree) = info
+                                        .worktrees
                                         .iter()
-                                        .find(|project| project.name == name)
-                                        .map(|project| project.favorite)
+                                        .find(|worktree| &worktree.path == repo)
                                 {
-                                    project_menu = Some(ProjectMenu {
-                                        mode: ProjectMenuMode::Actions {
-                                            project: name,
-                                            favorite,
-                                            selected: 0,
-                                        },
+                                    let removable = !worktree.is_main
+                                        && !worktree.is_current
+                                        && worktree.locked.is_none()
+                                        && worktree.prunable.is_none()
+                                        && !worktree.missing
+                                        && !worktree.summary_error
+                                        && worktree.dirty_count == 0;
+                                    worktree_menu = Some(WorktreeMenu {
+                                        repo_root: info.root.clone(),
+                                        path: worktree.path.clone(),
+                                        name: worktree.name.clone(),
+                                        removable,
+                                        selected: 0,
                                         anchor: click,
                                     });
-                                    worktree_menu = None;
+                                    project_menu = None;
                                     selected = None;
                                     needs_redraw = true;
                                 }
-                            } else if !help_open
-                                && view == PanelView::Git
-                                && let Some(PanelTarget::OpenGitWorktree { repo }) =
-                                    hit_at(&frame, click.row, click.col)
-                                && let GitHeader::Repository(info) = &model.git
-                                && let Some(worktree) = info
-                                    .worktrees
-                                    .iter()
-                                    .find(|worktree| &worktree.path == repo)
-                            {
-                                let removable = !worktree.is_main
-                                    && !worktree.is_current
-                                    && worktree.locked.is_none()
-                                    && worktree.prunable.is_none()
-                                    && !worktree.missing
-                                    && !worktree.summary_error
-                                    && worktree.dirty_count == 0;
-                                worktree_menu = Some(WorktreeMenu {
-                                    repo_root: info.root.clone(),
-                                    path: worktree.path.clone(),
-                                    name: worktree.name.clone(),
-                                    removable,
-                                    selected: 0,
-                                    anchor: click,
-                                });
-                                project_menu = None;
-                                selected = None;
+                            }
+                            crate::mouse::PanelInput::Wake => {
+                                git_worker.trigger();
+                                actions.push(crate::mouse::PanelInput::Wake);
                                 needs_redraw = true;
                             }
-                        }
-                        crate::mouse::PanelInput::Wake => {
-                            git_worker.trigger();
-                            actions.push(crate::mouse::PanelInput::Wake);
-                            needs_redraw = true;
-                        }
-                        crate::mouse::PanelInput::StructuralWake => {
-                            git_worker.trigger();
-                            actions.push(crate::mouse::PanelInput::Wake);
-                            // The session's layout changed: the tab backfill
-                            // runs on this pass instead of waiting out its
-                            // fallback interval.
-                            ensure_due = true;
-                            needs_redraw = true;
-                        }
-                        other => {
-                            needs_redraw = true;
-                            actions.push(other);
+                            crate::mouse::PanelInput::StructuralWake => {
+                                git_worker.trigger();
+                                actions.push(crate::mouse::PanelInput::Wake);
+                                // The session's layout changed: the tab backfill
+                                // runs on this pass instead of waiting out its
+                                // fallback interval.
+                                ensure_due = true;
+                                needs_redraw = true;
+                            }
+                            other => {
+                                needs_redraw = true;
+                                actions.push(other);
+                            }
                         }
                     }
-                }
-                for effect in worktree_effects {
-                    needs_redraw = true;
-                    match effect {
-                        WorktreeMenuEffect::OpenInNewTab { path, name } => {
-                            let _ = action_gate.submit(
-                                &action_worker,
-                                ActionJob::OpenWorktreeTab {
-                                    path,
-                                    name,
-                                    session_id: session_id.map(str::to_string),
-                                },
-                            );
-                        }
-                        WorktreeMenuEffect::Remove { repo_root, path } => {
-                            let submitted = action_gate.submit(
-                                &action_worker,
-                                ActionJob::OpenGitWorktreeRemove {
-                                    repo_root,
-                                    path,
-                                    session_id: session_id.map(str::to_string),
-                                },
-                            );
-                            if !submitted {
-                                action_notice = Some((
+                    worktree_effects.append(&mut ready_worktree_effects);
+                    for effect in worktree_effects {
+                        needs_redraw = true;
+                        match effect {
+                            WorktreeMenuEffect::OpenInNewTab { path, name } => {
+                                let _ = action_gate.submit(
+                                    &action_worker,
+                                    ActionJob::OpenWorktreeTab {
+                                        path,
+                                        name,
+                                        session_id: session_id.map(str::to_string),
+                                    },
+                                );
+                            }
+                            WorktreeMenuEffect::Remove { repo_root, path } => {
+                                let submitted = action_gate.submit(
+                                    &action_worker,
+                                    ActionJob::OpenGitWorktreeRemove {
+                                        repo_root,
+                                        path,
+                                        session_id: session_id.map(str::to_string),
+                                    },
+                                );
+                                if !submitted {
+                                    action_notice = Some((
                                     "cannot open worktree remove dialog: another action is running"
                                         .to_string(),
                                     std::time::Instant::now(),
                                 ));
-                            }
-                        }
-                        WorktreeMenuEffect::CopyPath { path } => {
-                            let _ = action_gate.submit(
-                                &action_worker,
-                                ActionJob::CopyPath {
-                                    path: path.display().to_string(),
-                                },
-                            );
-                        }
-                    }
-                }
-                for effect in menu_effects {
-                    needs_redraw = true;
-                    match effect {
-                        ProjectMenuEffect::Open(project) => {
-                            remember_project_selection(
-                                &project,
-                                data_dir,
-                                session_id,
-                                &mut explicit_ref,
-                            );
-                            let _ = action_gate.submit(
-                                &action_worker,
-                                ActionJob::SelectProject {
-                                    project,
-                                    session_id: session_id.map(str::to_string),
-                                },
-                            );
-                        }
-                        ProjectMenuEffect::OpenFiles(project) => {
-                            remember_project_selection(
-                                &project,
-                                data_dir,
-                                session_id,
-                                &mut explicit_ref,
-                            );
-                            view = PanelView::Files;
-                            shown = None;
-                            expanded.clear();
-                        }
-                        ProjectMenuEffect::ToggleFavorite(project) => {
-                            if let Some(entry) = registered_project(registry, &project)
-                                && let Err(error) = registry.set_favorite(entry.id, !entry.favorite)
-                            {
-                                eprintln!("panel: {error}");
-                            }
-                        }
-                        ProjectMenuEffect::Rename { project, to } => {
-                            if let Some(entry) = registered_project(registry, &project) {
-                                match registry.rename(entry.id, &to) {
-                                    Ok(_) => {
-                                        let selected_name = explicit_ref
-                                            .clone()
-                                            .or_else(|| read_selection(data_dir, session_id));
-                                        if selected_name.as_deref() == Some(project.as_str()) {
-                                            explicit_ref = Some(to.clone());
-                                            if let Some(sid) = session_id {
-                                                let _ = write_selection(
-                                                    data_dir,
-                                                    sid,
-                                                    Some(to.as_str()),
-                                                );
-                                            }
-                                        }
-                                        if let Some(open) = project_open.remove(&project) {
-                                            project_open.insert(to, open);
-                                        }
-                                    }
-                                    Err(error) => eprintln!("panel: {error}"),
                                 }
                             }
-                        }
-                        ProjectMenuEffect::Remove(project) => {
-                            if let Some(entry) = registered_project(registry, &project) {
-                                match registry.remove(entry.id) {
-                                    Ok(()) => {
-                                        let selected_name = explicit_ref
-                                            .clone()
-                                            .or_else(|| read_selection(data_dir, session_id));
-                                        if selected_name.as_deref() == Some(project.as_str()) {
-                                            explicit_ref = None;
-                                            if let Some(sid) = session_id {
-                                                let _ = write_selection(data_dir, sid, None);
-                                            }
-                                        }
-                                        project_open.remove(&project);
-                                    }
-                                    Err(error) => eprintln!("panel: {error}"),
-                                }
-                            }
-                        }
-                    }
-                }
-                for input in actions {
-                    let crate::mouse::PanelInput::Click(click) = input else {
-                        if let crate::mouse::PanelInput::Scroll(direction) = input
-                            && matches!(
-                                view,
-                                PanelView::Terminal | PanelView::Files | PanelView::Git
-                            )
-                        {
-                            match direction {
-                                crate::mouse::Scroll::Up => {
-                                    scroll.adjust(view, -(PANEL_SCROLL_STEP as isize));
-                                }
-                                crate::mouse::Scroll::Down => {
-                                    scroll.adjust(view, PANEL_SCROLL_STEP as isize);
-                                }
-                            }
-                        }
-                        continue;
-                    };
-                    // The click is a frame line; `--debug-clicks` reports
-                    // what it landed on, which is the only way to diagnose a
-                    // mapping problem from outside the pane.
-                    if let Some(path) = std::env::var_os("REX_EXPLORER_DEBUG_CLICKS") {
-                        use std::io::Write as _;
-                        if let Ok(mut log) = std::fs::OpenOptions::new()
-                            .create(true)
-                            .append(true)
-                            .open(&path)
-                        {
-                            let _ = writeln!(
-                                log,
-                                "click row={} col={} hit={:?}",
-                                click.row,
-                                click.col,
-                                hit_at(&frame, click.row, click.col)
-                            );
-                        }
-                    }
-                    if help_open {
-                        help_open = false;
-                        needs_redraw = true;
-                        continue;
-                    }
-                    let hit = hit_at(&frame, click.row, click.col).cloned();
-                    let navigation = is_debounced_navigation(hit.as_ref());
-                    if navigation && !action_gate.can_navigate(std::time::Instant::now()) {
-                        // A double-click, or a click already queued while the
-                        // previous Rex call ran, must not switch/resume again.
-                        continue;
-                    }
-                    if hit.is_some() {
-                        selected = hit.clone();
-                    }
-                    match hit.as_ref() {
-                        Some(PanelTarget::Fold { session_id }) => {
-                            if !collapsed.remove(session_id) {
-                                collapsed.insert(session_id.clone());
-                            }
-                        }
-                        Some(PanelTarget::FoldAgent { block_id }) => {
-                            let key = format!("agent:{block_id}");
-                            if !collapsed.remove(&key) {
-                                collapsed.insert(key);
-                            }
-                        }
-                        Some(PanelTarget::MoreHistory) => {
-                            // The reserved `history` fold key marks the
-                            // HISTORY preview expanded; the fold set is the
-                            // storage of this memory-only toggle.
-                            if !collapsed.remove("history") {
-                                collapsed.insert("history".to_string());
-                            }
-                        }
-                        Some(PanelTarget::FoldGit { section }) => {
-                            let key = format!("git:{section}");
-                            if !collapsed.remove(&key) {
-                                collapsed.insert(key);
-                            }
-                        }
-                        Some(PanelTarget::MoreGit { section }) => {
-                            let key = format!("git:{section}:all");
-                            if !collapsed.remove(&key) {
-                                collapsed.insert(key);
-                            }
-                        }
-                        Some(PanelTarget::SelectSession { session_id }) => {
-                            let _ = action_gate.submit(
-                                &action_worker,
-                                ActionJob::SelectSession {
-                                    session_id: session_id.clone(),
-                                },
-                            );
-                        }
-                        Some(PanelTarget::OpenHistory { agent, id, cwd }) => {
-                            let _ = action_gate.submit(
-                                &action_worker,
-                                ActionJob::OpenHistory {
-                                    agent: agent.clone(),
-                                    id: id.clone(),
-                                    cwd: cwd.clone(),
-                                    session_id: session_id.map(str::to_string),
-                                },
-                            );
-                        }
-                        Some(PanelTarget::ToggleProject { name }) => {
-                            let current = project_open
-                                .get(name)
-                                .copied()
-                                .unwrap_or(model.selected_name.as_deref() == Some(name.as_str()));
-                            project_open.insert(name.clone(), !current);
-                        }
-                        Some(PanelTarget::SelectProject { name }) => {
-                            remember_project_selection(
-                                name,
-                                data_dir,
-                                session_id,
-                                &mut explicit_ref,
-                            );
-                            let _ = action_gate.submit(
-                                &action_worker,
-                                ActionJob::SelectProject {
-                                    project: name.clone(),
-                                    session_id: session_id.map(str::to_string),
-                                },
-                            );
-                        }
-                        Some(PanelTarget::OpenRepo { project, repo }) => {
-                            remember_project_selection(
-                                project,
-                                data_dir,
-                                session_id,
-                                &mut explicit_ref,
-                            );
-                            let _ = action_gate.submit(
-                                &action_worker,
-                                ActionJob::OpenRepo {
-                                    project: project.clone(),
-                                    repo: repo.clone(),
-                                    session_id: session_id.map(str::to_string),
-                                },
-                            );
-                        }
-                        Some(PanelTarget::FocusBlock {
-                            session_id,
-                            window_id,
-                            block_id,
-                        }) => {
-                            let _ = action_gate.submit(
-                                &action_worker,
-                                ActionJob::FocusBlock {
-                                    session_id: session_id.clone(),
-                                    window_id: window_id.clone(),
-                                    block_id: block_id.clone(),
-                                },
-                            );
-                        }
-                        Some(PanelTarget::Switch {
-                            session_id,
-                            window_id,
-                        }) => {
-                            let _ = action_gate.submit(
-                                &action_worker,
-                                ActionJob::Switch {
-                                    session_id: session_id.clone(),
-                                    window_id: window_id.clone(),
-                                },
-                            );
-                        }
-                        Some(PanelTarget::Toolbar { action }) => match action {
-                            // The two view icons are the panel's own: they
-                            // change what the content area draws and nothing
-                            // outside this process needs to know. Both drop
-                            // the shown file: the folder icon always lands
-                            // on the tree (a file left open from before is
-                            // not what "show the files" means), and the
-                            // terminal icon leaves the file view clean.
-                            ToolbarAction::ViewTerminal => {
-                                view = PanelView::Terminal;
-                                shown = None;
-                                // Content area follows the sidebar, VS Code
-                                // style: the terminal icon closes the viewer
-                                // and brings the terminal back full-size.
+                            WorktreeMenuEffect::CopyPath { path } => {
                                 let _ = action_gate.submit(
                                     &action_worker,
-                                    ActionJob::RestoreTerminal {
-                                        session_id: session_id.map(str::to_string),
-                                        hidden_terminal: hidden_terminal.clone(),
-                                        side,
+                                    ActionJob::CopyPath {
+                                        path: path.display().to_string(),
                                     },
                                 );
                             }
-                            ToolbarAction::ViewFiles => {
+                        }
+                    }
+                    menu_effects.append(&mut ready_project_effects);
+                    for effect in menu_effects {
+                        needs_redraw = true;
+                        match effect {
+                            ProjectMenuEffect::Open(project) => {
+                                remember_project_selection(
+                                    &project,
+                                    data_dir,
+                                    session_id,
+                                    &mut explicit_ref,
+                                );
+                                let _ = action_gate.submit(
+                                    &action_worker,
+                                    ActionJob::SelectProject {
+                                        project,
+                                        session_id: session_id.map(str::to_string),
+                                    },
+                                );
+                            }
+                            ProjectMenuEffect::OpenFiles(project) => {
+                                remember_project_selection(
+                                    &project,
+                                    data_dir,
+                                    session_id,
+                                    &mut explicit_ref,
+                                );
                                 view = PanelView::Files;
                                 shown = None;
+                                expanded.clear();
                             }
-                            ToolbarAction::ViewGit => {
-                                view = PanelView::Git;
-                                shown = None;
-                            }
-                            other => {
-                                let _ = action_gate.submit(
-                                    &action_worker,
-                                    ActionJob::Toolbar {
-                                        action: *other,
-                                        session_id: session_id.map(str::to_string),
-                                    },
-                                );
-                                // A failed action must not kill the panel.
-                                // The toggle only detaches the block; the
-                                // process keeps running so `explorer_panel` can
-                                // show the same pane again. Drawing into a
-                                // detached pane is harmless (the output is
-                                // simply not visible), so there is nothing to
-                                // stop for.
-                            }
-                        },
-                        Some(PanelTarget::File { rel, is_dir }) => {
-                            if *is_dir {
-                                // A directory folds; the tree is rebuilt from
-                                // the expanded set on the next pass, and the
-                                // clicked row is anchored to its screen row so
-                                // expanding never pushes it out of view.
-                                files_anchor = Some((rel.clone(), click.row));
-                                if !expanded.remove(rel) {
-                                    expanded.insert(rel.clone());
+                            ProjectMenuEffect::ToggleFavorite(project) => {
+                                if let Some(entry) = registered_project(registry, &project)
+                                    && let Err(error) =
+                                        registry.set_favorite(entry.id, !entry.favorite)
+                                {
+                                    eprintln!("panel: {error}");
                                 }
-                            } else if let Some(root) = &tree_root {
-                                // The file opens in the whole content area
-                                // (the terminal is hidden meanwhile); the
-                                // inline sidebar view is only the fallback
-                                // when Rex cannot be asked.
-                                let _ = action_gate.submit(
-                                    &action_worker,
-                                    ActionJob::OpenInViewer {
-                                        root: root.clone(),
-                                        rel: rel.clone(),
-                                        session_id: session_id.map(str::to_string),
-                                        hidden_terminal: hidden_terminal.clone(),
-                                        side,
-                                    },
+                            }
+                            ProjectMenuEffect::Rename { project, to } => {
+                                if let Some(entry) = registered_project(registry, &project) {
+                                    match registry.rename(entry.id, &to) {
+                                        Ok(_) => {
+                                            let selected_name = explicit_ref
+                                                .clone()
+                                                .or_else(|| read_selection(data_dir, session_id));
+                                            if selected_name.as_deref() == Some(project.as_str()) {
+                                                explicit_ref = Some(to.clone());
+                                                if let Some(sid) = session_id {
+                                                    let _ = write_selection(
+                                                        data_dir,
+                                                        sid,
+                                                        Some(to.as_str()),
+                                                    );
+                                                }
+                                            }
+                                            if let Some(open) = project_open.remove(&project) {
+                                                project_open.insert(to, open);
+                                            }
+                                        }
+                                        Err(error) => eprintln!("panel: {error}"),
+                                    }
+                                }
+                            }
+                            ProjectMenuEffect::Remove(project) => {
+                                if let Some(entry) = registered_project(registry, &project) {
+                                    match registry.remove(entry.id) {
+                                        Ok(()) => {
+                                            let selected_name = explicit_ref
+                                                .clone()
+                                                .or_else(|| read_selection(data_dir, session_id));
+                                            if selected_name.as_deref() == Some(project.as_str()) {
+                                                explicit_ref = None;
+                                                if let Some(sid) = session_id {
+                                                    let _ = write_selection(data_dir, sid, None);
+                                                }
+                                            }
+                                            project_open.remove(&project);
+                                        }
+                                        Err(error) => eprintln!("panel: {error}"),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for input in actions {
+                        let crate::mouse::PanelInput::Click(click) = input else {
+                            if let crate::mouse::PanelInput::Scroll(direction) = input
+                                && matches!(
+                                    view,
+                                    PanelView::Terminal | PanelView::Files | PanelView::Git
+                                )
+                            {
+                                match direction {
+                                    crate::mouse::Scroll::Up => {
+                                        scroll.adjust(view, -(PANEL_SCROLL_STEP as isize));
+                                    }
+                                    crate::mouse::Scroll::Down => {
+                                        scroll.adjust(view, PANEL_SCROLL_STEP as isize);
+                                    }
+                                }
+                            }
+                            continue;
+                        };
+                        // The click is a frame line; `--debug-clicks` reports
+                        // what it landed on, which is the only way to diagnose a
+                        // mapping problem from outside the pane.
+                        if let Some(path) = std::env::var_os("REX_EXPLORER_DEBUG_CLICKS") {
+                            use std::io::Write as _;
+                            if let Ok(mut log) = std::fs::OpenOptions::new()
+                                .create(true)
+                                .append(true)
+                                .open(&path)
+                            {
+                                let _ = writeln!(
+                                    log,
+                                    "click row={} col={} hit={:?}",
+                                    click.row,
+                                    click.col,
+                                    hit_at(&frame, click.row, click.col)
                                 );
                             }
                         }
-                        Some(PanelTarget::OpenGit { repo }) => {
-                            let _ = action_gate.submit(
-                                &action_worker,
-                                ActionJob::OpenGitWorkspace {
-                                    repo: repo.clone(),
-                                    session_id: session_id.map(str::to_string),
-                                    file: None,
-                                    side: None,
-                                },
-                            );
+                        if help_open {
+                            help_open = false;
+                            needs_redraw = true;
+                            continue;
                         }
-                        Some(PanelTarget::OpenGitFile { repo, path, side }) => {
-                            let _ = action_gate.submit(
-                                &action_worker,
-                                ActionJob::OpenGitWorkspace {
-                                    repo: repo.clone(),
-                                    session_id: session_id.map(str::to_string),
-                                    file: Some(path.clone()),
-                                    side: Some(side.as_str().to_string()),
-                                },
-                            );
+                        let hit = hit_at(&frame, click.row, click.col).cloned();
+                        let navigation = is_debounced_navigation(hit.as_ref());
+                        if navigation && !action_gate.can_navigate(std::time::Instant::now()) {
+                            // A double-click, or a click already queued while the
+                            // previous Rex call ran, must not switch/resume again.
+                            continue;
                         }
-                        Some(PanelTarget::OpenGitCommit { repo, oid }) => {
-                            let _ = action_gate.submit(
-                                &action_worker,
-                                ActionJob::OpenGitCommit {
-                                    repo: repo.clone(),
-                                    session_id: session_id.map(str::to_string),
-                                    oid: oid.clone(),
-                                },
-                            );
+                        if hit.is_some() {
+                            selected = hit.clone();
                         }
-                        Some(PanelTarget::OpenGitCheckoutBranch { repo, branch, oid }) => {
-                            let _ = action_gate.submit(
-                                &action_worker,
-                                ActionJob::OpenGitCheckoutBranch {
-                                    repo: repo.clone(),
-                                    session_id: session_id.map(str::to_string),
-                                    branch: branch.clone(),
-                                    oid: oid.clone(),
-                                },
-                            );
-                        }
-                        Some(PanelTarget::OpenGitGraph { repo }) => {
-                            let _ = action_gate.submit(
-                                &action_worker,
-                                ActionJob::OpenGitGraph {
-                                    repo: repo.clone(),
-                                    session_id: session_id.map(str::to_string),
-                                },
-                            );
-                        }
-                        Some(PanelTarget::OpenGitSync { repo, action }) => {
-                            let _ = action_gate.submit(
-                                &action_worker,
-                                ActionJob::OpenGitSync {
-                                    repo: repo.clone(),
-                                    session_id: session_id.map(str::to_string),
-                                    action: *action,
-                                },
-                            );
-                        }
-                        Some(PanelTarget::OpenGitWorktree { repo }) => {
-                            let _ = action_gate.submit(
-                                &action_worker,
-                                ActionJob::OpenGitWorktree {
-                                    repo: repo.clone(),
-                                    session_id: session_id.map(str::to_string),
-                                },
-                            );
-                        }
-                        Some(PanelTarget::OpenGitWorktrees { repo }) => {
-                            let _ = action_gate.submit(
-                                &action_worker,
-                                ActionJob::OpenGitWorktrees {
-                                    repo: repo.clone(),
-                                    session_id: session_id.map(str::to_string),
-                                },
-                            );
-                        }
-                        Some(PanelTarget::FileBack) => shown = None,
-                        // Menu items are handled before the normal click path.
-                        Some(PanelTarget::MenuItem { .. }) => {}
-                        // A click on a row with no target, or one a wrapped
-                        // line shifted, is a no-op by design.
-                        None => {}
-                    }
-                }
-                // Keep the keyboard selection only while its row is still
-                // on screen; a fold, view change or scroll can remove it.
-                let entries_after = selectable_entries(&frame);
-                if let Some(target) = &selected
-                    && !entries_after
-                        .iter()
-                        .any(|(_, _, row_target)| row_target == target)
-                {
-                    selected = None;
-                }
-                if let Some(target) = &selected
-                    && let Some((row, _, _)) = entries_after
-                        .iter()
-                        .find(|(_, _, row_target)| row_target == target)
-                {
-                    mark_selected_row(&mut frame, *row, colorize);
-                }
-                last_hits = frame.hits.clone();
-                crate::render::begin_synchronized(&mut out, synchronized)?;
-                let size_changed = pane_size != kitty_size;
-                if kitty_logos
-                    && crate::kitty::should_reupload(size_changed, kitty_ticks_since_upload)
-                {
-                    write!(out, "{}", crate::kitty::upload_commands())?;
-                    kitty_size = pane_size;
-                    kitty_ticks_since_upload = 0;
-                } else if kitty_logos {
-                    kitty_ticks_since_upload = kitty_ticks_since_upload.saturating_add(1);
-                }
-                match paint_plan(prev_lines, 0, rule_width) {
-                    PaintPlan::Fresh => {
-                        // No trailing newline: a full-height pane frame must
-                        // not scroll the terminal when painted at home.
-                        write!(out, "{}", frame.text)?;
-                        prev_lines = frame.text.lines().count();
-                    }
-                    PaintPlan::HomeRedraw => {
-                        prev_lines = home_rewrite_frame(&mut out, &frame.text)?;
-                    }
-                }
-                crate::render::end_synchronized(&mut out, synchronized)?;
-                // The hand pointer follows the frame under the last known
-                // pointer cell; it is one small OSC write, not a repaint.
-                let desired_pointer = match mouse_at {
-                    Some(click) if hit_at(&frame, click.row, click.col).is_some() => "pointer",
-                    _ => "default",
-                };
-                if desired_pointer != pointer_shape {
-                    write!(out, "\x1b]22;{desired_pointer}\x1b\\")?;
-                    out.flush()?;
-                    pointer_shape = desired_pointer;
-                }
-                if needs_redraw {
-                    // A click, key or wake should land immediately, not up
-                    // to `secs` later; rebuild against the fresh state now.
-                    continue;
-                }
-                let hover_hit_row = mouse_at.and_then(|click| hit_row_at(&last_hits, click));
-                // The wait between ticks *is* the channel: input wakes it at
-                // once. A follower polls the leader's cache file (and the
-                // leader lock, to take over if the leader exits) every
-                // quarter second, so only one panel asks Rex for sessions.
-                let tick = std::time::Duration::from_secs(secs);
-                let started = std::time::Instant::now();
-                loop {
-                    let elapsed = started.elapsed();
-                    if elapsed >= tick {
-                        break;
-                    }
-                    let step = (tick - elapsed).min(std::time::Duration::from_millis(250));
-                    match input_rx.recv_timeout(step) {
-                        Ok(crate::mouse::PanelInput::Hover(click))
-                        | Ok(crate::mouse::PanelInput::Drag(click)) => {
-                            let update =
-                                hover_update(&last_hits, click, pointer_shape, hover_hit_row);
-                            mouse_at = Some(click);
-                            if update.pointer_changed {
-                                write!(out, "\x1b]22;{}\x1b\\", update.pointer_shape)?;
-                                out.flush()?;
-                                pointer_shape = update.pointer_shape;
+                        match hit.as_ref() {
+                            Some(PanelTarget::Fold { session_id }) => {
+                                if !collapsed.remove(session_id) {
+                                    collapsed.insert(session_id.clone());
+                                }
                             }
-                            if update.redraw {
-                                break;
+                            Some(PanelTarget::FoldAgent { block_id }) => {
+                                let key = format!("agent:{block_id}");
+                                if !collapsed.remove(&key) {
+                                    collapsed.insert(key);
+                                }
                             }
+                            Some(PanelTarget::MoreHistory) => {
+                                // The reserved `history` fold key marks the
+                                // HISTORY preview expanded; the fold set is the
+                                // storage of this memory-only toggle.
+                                if !collapsed.remove("history") {
+                                    collapsed.insert("history".to_string());
+                                }
+                            }
+                            Some(PanelTarget::FoldGit { section }) => {
+                                let key = format!("git:{section}");
+                                if !collapsed.remove(&key) {
+                                    collapsed.insert(key);
+                                }
+                            }
+                            Some(PanelTarget::MoreGit { section }) => {
+                                let key = format!("git:{section}:all");
+                                if !collapsed.remove(&key) {
+                                    collapsed.insert(key);
+                                }
+                            }
+                            Some(PanelTarget::SelectSession { session_id }) => {
+                                let _ = action_gate.submit(
+                                    &action_worker,
+                                    ActionJob::SelectSession {
+                                        session_id: session_id.clone(),
+                                    },
+                                );
+                            }
+                            Some(PanelTarget::OpenHistory { agent, id, cwd }) => {
+                                let _ = action_gate.submit(
+                                    &action_worker,
+                                    ActionJob::OpenHistory {
+                                        agent: agent.clone(),
+                                        id: id.clone(),
+                                        cwd: cwd.clone(),
+                                        session_id: session_id.map(str::to_string),
+                                    },
+                                );
+                            }
+                            Some(PanelTarget::ToggleProject { name }) => {
+                                let current = project_open.get(name).copied().unwrap_or(
+                                    model.selected_name.as_deref() == Some(name.as_str()),
+                                );
+                                project_open.insert(name.clone(), !current);
+                            }
+                            Some(PanelTarget::SelectProject { name }) => {
+                                remember_project_selection(
+                                    name,
+                                    data_dir,
+                                    session_id,
+                                    &mut explicit_ref,
+                                );
+                                let _ = action_gate.submit(
+                                    &action_worker,
+                                    ActionJob::SelectProject {
+                                        project: name.clone(),
+                                        session_id: session_id.map(str::to_string),
+                                    },
+                                );
+                            }
+                            Some(PanelTarget::OpenRepo { project, repo }) => {
+                                remember_project_selection(
+                                    project,
+                                    data_dir,
+                                    session_id,
+                                    &mut explicit_ref,
+                                );
+                                let _ = action_gate.submit(
+                                    &action_worker,
+                                    ActionJob::OpenRepo {
+                                        project: project.clone(),
+                                        repo: repo.clone(),
+                                        session_id: session_id.map(str::to_string),
+                                    },
+                                );
+                            }
+                            Some(PanelTarget::FocusBlock {
+                                session_id,
+                                window_id,
+                                block_id,
+                            }) => {
+                                let _ = action_gate.submit(
+                                    &action_worker,
+                                    ActionJob::FocusBlock {
+                                        session_id: session_id.clone(),
+                                        window_id: window_id.clone(),
+                                        block_id: block_id.clone(),
+                                    },
+                                );
+                            }
+                            Some(PanelTarget::Switch {
+                                session_id,
+                                window_id,
+                            }) => {
+                                let _ = action_gate.submit(
+                                    &action_worker,
+                                    ActionJob::Switch {
+                                        session_id: session_id.clone(),
+                                        window_id: window_id.clone(),
+                                    },
+                                );
+                            }
+                            Some(PanelTarget::Toolbar { action }) => match action {
+                                // The two view icons are the panel's own: they
+                                // change what the content area draws and nothing
+                                // outside this process needs to know. Both drop
+                                // the shown file: the folder icon always lands
+                                // on the tree (a file left open from before is
+                                // not what "show the files" means), and the
+                                // terminal icon leaves the file view clean.
+                                ToolbarAction::ViewTerminal => {
+                                    view = PanelView::Terminal;
+                                    shown = None;
+                                    // Content area follows the sidebar, VS Code
+                                    // style: the terminal icon closes the viewer
+                                    // and brings the terminal back full-size.
+                                    let _ = action_gate.submit(
+                                        &action_worker,
+                                        ActionJob::RestoreTerminal {
+                                            session_id: session_id.map(str::to_string),
+                                            hidden_terminal: hidden_terminal.clone(),
+                                            side,
+                                        },
+                                    );
+                                }
+                                ToolbarAction::ViewFiles => {
+                                    view = PanelView::Files;
+                                    shown = None;
+                                }
+                                ToolbarAction::ViewGit => {
+                                    view = PanelView::Git;
+                                    shown = None;
+                                }
+                                other => {
+                                    let _ = action_gate.submit(
+                                        &action_worker,
+                                        ActionJob::Toolbar {
+                                            action: *other,
+                                            session_id: session_id.map(str::to_string),
+                                        },
+                                    );
+                                    // A failed action must not kill the panel.
+                                    // The toggle only detaches the block; the
+                                    // process keeps running so `explorer_panel` can
+                                    // show the same pane again. Drawing into a
+                                    // detached pane is harmless (the output is
+                                    // simply not visible), so there is nothing to
+                                    // stop for.
+                                }
+                            },
+                            Some(PanelTarget::File { rel, is_dir }) => {
+                                if *is_dir {
+                                    // A directory folds; the tree is rebuilt from
+                                    // the expanded set on the next pass, and the
+                                    // clicked row is anchored to its screen row so
+                                    // expanding never pushes it out of view.
+                                    files_anchor = Some((rel.clone(), click.row));
+                                    if !expanded.remove(rel) {
+                                        expanded.insert(rel.clone());
+                                    }
+                                } else if let Some(root) = &tree_root {
+                                    // The file opens in the whole content area
+                                    // (the terminal is hidden meanwhile); the
+                                    // inline sidebar view is only the fallback
+                                    // when Rex cannot be asked.
+                                    let _ = action_gate.submit(
+                                        &action_worker,
+                                        ActionJob::OpenInViewer {
+                                            root: root.clone(),
+                                            rel: rel.clone(),
+                                            session_id: session_id.map(str::to_string),
+                                            hidden_terminal: hidden_terminal.clone(),
+                                            side,
+                                        },
+                                    );
+                                }
+                            }
+                            Some(PanelTarget::OpenGit { repo }) => {
+                                let _ = action_gate.submit(
+                                    &action_worker,
+                                    ActionJob::OpenGitWorkspace {
+                                        repo: repo.clone(),
+                                        session_id: session_id.map(str::to_string),
+                                        file: None,
+                                        side: None,
+                                    },
+                                );
+                            }
+                            Some(PanelTarget::OpenGitFile { repo, path, side }) => {
+                                let _ = action_gate.submit(
+                                    &action_worker,
+                                    ActionJob::OpenGitWorkspace {
+                                        repo: repo.clone(),
+                                        session_id: session_id.map(str::to_string),
+                                        file: Some(path.clone()),
+                                        side: Some(side.as_str().to_string()),
+                                    },
+                                );
+                            }
+                            Some(PanelTarget::OpenGitCommit { repo, oid }) => {
+                                let _ = action_gate.submit(
+                                    &action_worker,
+                                    ActionJob::OpenGitCommit {
+                                        repo: repo.clone(),
+                                        session_id: session_id.map(str::to_string),
+                                        oid: oid.clone(),
+                                    },
+                                );
+                            }
+                            Some(PanelTarget::OpenGitCheckoutBranch { repo, branch, oid }) => {
+                                let _ = action_gate.submit(
+                                    &action_worker,
+                                    ActionJob::OpenGitCheckoutBranch {
+                                        repo: repo.clone(),
+                                        session_id: session_id.map(str::to_string),
+                                        branch: branch.clone(),
+                                        oid: oid.clone(),
+                                    },
+                                );
+                            }
+                            Some(PanelTarget::OpenGitGraph { repo }) => {
+                                let _ = action_gate.submit(
+                                    &action_worker,
+                                    ActionJob::OpenGitGraph {
+                                        repo: repo.clone(),
+                                        session_id: session_id.map(str::to_string),
+                                    },
+                                );
+                            }
+                            Some(PanelTarget::OpenGitSync { repo, action }) => {
+                                let _ = action_gate.submit(
+                                    &action_worker,
+                                    ActionJob::OpenGitSync {
+                                        repo: repo.clone(),
+                                        session_id: session_id.map(str::to_string),
+                                        action: *action,
+                                    },
+                                );
+                            }
+                            Some(PanelTarget::OpenGitWorktree { repo }) => {
+                                let _ = action_gate.submit(
+                                    &action_worker,
+                                    ActionJob::OpenGitWorktree {
+                                        repo: repo.clone(),
+                                        session_id: session_id.map(str::to_string),
+                                    },
+                                );
+                            }
+                            Some(PanelTarget::OpenGitWorktrees { repo }) => {
+                                let _ = action_gate.submit(
+                                    &action_worker,
+                                    ActionJob::OpenGitWorktrees {
+                                        repo: repo.clone(),
+                                        session_id: session_id.map(str::to_string),
+                                    },
+                                );
+                            }
+                            Some(PanelTarget::FileBack) => shown = None,
+                            // Menu items are handled before the normal click path.
+                            Some(PanelTarget::MenuItem { .. }) => {}
+                            // A click on a row with no target, or one a wrapped
+                            // line shifted, is a no-op by design.
+                            None => {}
                         }
-                        Ok(input) => {
-                            carried.push(input);
+                    }
+                    // Keep the keyboard selection only while its row is still
+                    // on screen; a fold, view change or scroll can remove it.
+                    let entries_after = selectable_entries(&frame);
+                    if let Some(target) = &selected
+                        && !entries_after
+                            .iter()
+                            .any(|(_, _, row_target)| row_target == target)
+                    {
+                        selected = None;
+                    }
+                    if let Some(target) = &selected
+                        && let Some((row, _, _)) = entries_after
+                            .iter()
+                            .find(|(_, _, row_target)| row_target == target)
+                    {
+                        mark_selected_row(&mut frame, *row, colorize);
+                    }
+                    last_hits = frame.hits.clone();
+                    crate::render::begin_synchronized(&mut out, synchronized)?;
+                    let size_changed = pane_size != kitty_size;
+                    if kitty_logos
+                        && crate::kitty::should_reupload(size_changed, kitty_ticks_since_upload)
+                    {
+                        write!(out, "{}", crate::kitty::upload_commands())?;
+                        kitty_size = pane_size;
+                        kitty_ticks_since_upload = 0;
+                    } else if kitty_logos {
+                        kitty_ticks_since_upload = kitty_ticks_since_upload.saturating_add(1);
+                    }
+                    match paint_plan(prev_lines, 0, rule_width) {
+                        PaintPlan::Fresh => {
+                            // No trailing newline: a full-height pane frame must
+                            // not scroll the terminal when painted at home.
+                            write!(out, "{}", frame.text)?;
+                            prev_lines = frame.text.lines().count();
+                        }
+                        PaintPlan::HomeRedraw => {
+                            prev_lines = home_rewrite_frame(&mut out, &frame.text)?;
+                        }
+                    }
+                    crate::render::end_synchronized(&mut out, synchronized)?;
+                    // The hand pointer follows the frame under the last known
+                    // pointer cell; it is one small OSC write, not a repaint.
+                    let desired_pointer = match mouse_at {
+                        Some(click) if hit_at(&frame, click.row, click.col).is_some() => "pointer",
+                        _ => "default",
+                    };
+                    if desired_pointer != pointer_shape {
+                        write!(out, "\x1b]22;{desired_pointer}\x1b\\")?;
+                        out.flush()?;
+                        pointer_shape = desired_pointer;
+                    }
+                    if needs_redraw {
+                        // A click, key or wake should land immediately, not up
+                        // to `secs` later; rebuild against the fresh state now.
+                        continue;
+                    }
+                    let hover_hit_row = mouse_at.and_then(|click| hit_row_at(&last_hits, click));
+                    // The wait between ticks *is* the channel: input wakes it at
+                    // once. A follower polls the leader's cache file (and the
+                    // leader lock, to take over if the leader exits) every
+                    // quarter second, so only one panel asks Rex for sessions.
+                    let tick = std::time::Duration::from_secs(secs);
+                    let started = std::time::Instant::now();
+                    loop {
+                        let elapsed = started.elapsed();
+                        if elapsed >= tick {
                             break;
                         }
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                            if session_refresh.poll(session_id, data_dir) {
-                                carried.push(crate::mouse::PanelInput::Wake);
+                        let step = (tick - elapsed).min(std::time::Duration::from_millis(250));
+                        match input_rx.recv_timeout(step) {
+                            Ok(crate::mouse::PanelInput::Hover(click))
+                            | Ok(crate::mouse::PanelInput::Drag(click)) => {
+                                let update =
+                                    hover_update(&last_hits, click, pointer_shape, hover_hit_row);
+                                mouse_at = Some(click);
+                                if update.pointer_changed {
+                                    write!(out, "\x1b]22;{}\x1b\\", update.pointer_shape)?;
+                                    out.flush()?;
+                                    pointer_shape = update.pointer_shape;
+                                }
+                                if update.redraw {
+                                    break;
+                                }
+                            }
+                            Ok(input) => {
+                                carried.push(input);
                                 break;
                             }
-                        }
-                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                            std::thread::sleep(step);
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                if session_refresh.poll(session_id, data_dir) {
+                                    carried.push(crate::mouse::PanelInput::Wake);
+                                    break;
+                                }
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                std::thread::sleep(step);
+                            }
                         }
                     }
                 }
-            }
-            #[allow(unreachable_code)]
-            {
-                stop.store(true, std::sync::atomic::Ordering::Relaxed);
-                drop(mouse);
-            }
+                #[allow(unreachable_code)]
+                {
+                    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                    drop(mouse);
+                }
+                Ok(())
+            })?;
         }
     }
     Ok(())
