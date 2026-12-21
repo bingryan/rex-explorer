@@ -210,6 +210,11 @@ fn view_for_target(target: &socket::NavigateTarget) -> ViewState {
             selected: path.clone(),
             scroll: 0,
         },
+        socket::NavigateTarget::Sync { .. } => ViewState::Changes {
+            filter: ChangesFilter::All,
+            selected: None,
+            scroll: 0,
+        },
     }
 }
 
@@ -242,6 +247,13 @@ fn apply_navigate(
     nav: socket::NavigateRequest,
     last_stamp: &mut Option<RepoStamp>,
 ) -> Option<PathBuf> {
+    if matches!(nav.target, socket::NavigateTarget::Sync { .. }) {
+        if state.repo.root != nav.repo.root {
+            state.switch_repo(nav.repo);
+            *last_stamp = Some(RepoStamp::compute(&state.repo.root));
+        }
+        return None;
+    }
     let pending_remove = match &nav.target {
         socket::NavigateTarget::Worktrees {
             path: Some(path),
@@ -2211,12 +2223,26 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                     paint(&mut out, &state, sync).map_err(|error| error.to_string())
                 }
                 socket::ControlRequest::Navigate(nav) => {
+                    let sync_action = match &nav.target {
+                        socket::NavigateTarget::Sync { action } => Some(*action),
+                        _ => None,
+                    };
                     apply_navigate_with_pending_remove(
                         &mut state,
                         nav,
                         &mut last_stamp,
                         &mut pending_worktree_remove,
                     );
+                    if let Some(action) = sync_action {
+                        perform_sync_action(
+                            &mut state,
+                            &writer,
+                            &dialog_tx,
+                            &session,
+                            action,
+                            Instant::now(),
+                        );
+                    }
                     sync_state(own_block.as_deref(), &state);
                     paint(&mut out, &state, sync).map_err(|error| error.to_string())
                 }
@@ -3854,5 +3880,45 @@ mod tests {
             );
             assert!(!state.op.running, "{action:?} must not start a write");
         }
+    }
+
+    #[test]
+    fn sync_navigation_keeps_the_current_view_and_switches_repo() {
+        let mut state = test_state();
+        state.view = ViewState::Graph {
+            selected: Some(oid('a')),
+            top: 3,
+        };
+        let mut stamp = None;
+        let same_repo = socket::NavigateRequest {
+            repo: state.repo.clone(),
+            target: socket::NavigateTarget::Sync {
+                action: render::SyncAction::Fetch,
+            },
+        };
+        assert!(apply_navigate(&mut state, same_repo, &mut stamp).is_none());
+        assert!(matches!(
+            state.view,
+            ViewState::Graph {
+                selected: Some(_),
+                top: 3
+            }
+        ));
+
+        let other_repo = RepositoryContext {
+            root: PathBuf::from("/tmp/other-repo"),
+            git_dir: PathBuf::from("/tmp/other-repo/.git"),
+            head: Head::Branch("main".into()),
+            upstream: None,
+        };
+        let other = socket::NavigateRequest {
+            repo: other_repo.clone(),
+            target: socket::NavigateTarget::Sync {
+                action: render::SyncAction::Push,
+            },
+        };
+        assert!(apply_navigate(&mut state, other, &mut stamp).is_none());
+        assert_eq!(state.repo.root, other_repo.root);
+        assert!(matches!(state.view, ViewState::Changes { .. }));
     }
 }

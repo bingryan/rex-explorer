@@ -2022,6 +2022,20 @@ impl RexClient for FakeRex {
         Ok(())
     }
 
+    fn open_git_sync(
+        &self,
+        repo: &std::path::Path,
+        session_id: Option<&str>,
+        action: crate::git_workspace::render::SyncAction,
+    ) -> anyhow::Result<()> {
+        self.log(format!(
+            "open-git-sync {} {session_id:?} {}",
+            repo.display(),
+            action.wire_name()
+        ));
+        Ok(())
+    }
+
     fn open_git_worktrees(
         &self,
         repo: &std::path::Path,
@@ -2835,6 +2849,24 @@ fn tab3_renders_repository_header_with_branch_upstream_and_dirty_marker() {
     };
     let click = click_for_target(&frame, &target).expect("git header hit");
     assert_eq!(hit_at(&frame, click.row, click.col), Some(&target));
+    let plain = strip_panel_ansi(&frame.text);
+    assert!(
+        plain.contains("Fetch · Pull · Push"),
+        "sync link row missing: {plain}"
+    );
+    for action in [
+        crate::git_workspace::render::SyncAction::Fetch,
+        crate::git_workspace::render::SyncAction::Pull,
+        crate::git_workspace::render::SyncAction::Push,
+    ] {
+        let sync_target = PanelTarget::OpenGitSync {
+            repo: std::path::PathBuf::from("/work/sandx"),
+            action,
+        };
+        let click = click_for_target(&frame, &sync_target)
+            .unwrap_or_else(|| panic!("sync link {action:?} missing"));
+        assert_eq!(hit_at(&frame, click.row, click.col), Some(&sync_target));
+    }
 }
 
 #[test]
@@ -4147,6 +4179,24 @@ fn git_header_click_job_runs_through_the_action_worker() {
             .iter()
             .any(|call| call == "open-git-graph /work/sandx Some(\"session:s\")"),
         "graph call: {:?}",
+        fake.calls()
+    );
+    assert!(gate.submit(
+        &worker,
+        ActionJob::OpenGitSync {
+            repo: std::path::PathBuf::from("/work/sandx"),
+            session_id: Some("session:s".to_string()),
+            action: crate::git_workspace::render::SyncAction::Fetch,
+        }
+    ));
+    let done = wait_completion(&worker, &wake_rx);
+    assert!(!done.navigation, "routing a sync link is not a switch");
+    gate.complete(&done, std::time::Instant::now());
+    assert!(
+        fake.calls()
+            .iter()
+            .any(|call| call == "open-git-sync /work/sandx Some(\"session:s\") fetch"),
+        "sync call: {:?}",
         fake.calls()
     );
     assert!(gate.submit(

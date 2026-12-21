@@ -829,6 +829,21 @@ pub(crate) fn open_git_graph(
     Ok(())
 }
 
+/// Route a Fetch / Pull / Push link to the workspace pane.
+pub(crate) fn open_git_sync(
+    repo: &std::path::Path,
+    session_id: Option<&str>,
+    action: crate::git_workspace::render::SyncAction,
+) -> anyhow::Result<()> {
+    let session = session_id
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!("syncing git needs a Rex session: the panel's own is unknown")
+        })?;
+    crate::git_workspace::open::open_sync(session, repo, action)?;
+    Ok(())
+}
+
 /// Open the Git workspace's Worktrees view.
 pub(crate) fn open_git_worktrees(
     repo: &std::path::Path,

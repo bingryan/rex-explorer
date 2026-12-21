@@ -126,6 +126,25 @@ impl SyncAction {
             SyncAction::FetchAll => "Fetch all",
         }
     }
+
+    pub fn wire_name(self) -> &'static str {
+        match self {
+            SyncAction::Fetch => "fetch",
+            SyncAction::Pull => "pull",
+            SyncAction::Push => "push",
+            SyncAction::FetchAll => "fetch_all",
+        }
+    }
+
+    pub fn from_wire(name: &str) -> Option<Self> {
+        match name {
+            "fetch" => Some(SyncAction::Fetch),
+            "pull" => Some(SyncAction::Pull),
+            "push" => Some(SyncAction::Push),
+            "fetch_all" | "fetch-all" => Some(SyncAction::FetchAll),
+            _ => None,
+        }
+    }
 }
 
 /// Why pull/push is unavailable for the current HEAD (detached/unborn).
