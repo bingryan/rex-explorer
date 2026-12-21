@@ -1,0 +1,400 @@
+//! Remote sync operations: fetch, pull, and push.
+//!
+//! Every command runs through the bounded executor with a network timeout
+//! ([`TIMEOUT_NETWORK`] by default), argument arrays only, and no interactive
+//! prompts. Pull is fast-forward only by default; a diverged fast-forward
+//! reports [`GitError::Diverged`] so callers can offer rebase or merge as an
+//! explicit choice. Push never forces and refuses to guess between multiple
+//! remotes.
+
+use std::time::Duration;
+
+use super::error::GitError;
+use super::exec::{GitCommand, TIMEOUT_NETWORK, TIMEOUT_PROBE};
+use super::in_progress::{self, InProgressKind};
+use super::repo::{Head, RepositoryContext};
+
+/// Options shared by the network commands.
+#[derive(Debug, Clone, Copy)]
+pub struct SyncOptions {
+    /// Hard deadline for one network command. Defaults to 120 s.
+    pub timeout: Duration,
+}
+
+impl Default for SyncOptions {
+    fn default() -> Self {
+        Self {
+            timeout: TIMEOUT_NETWORK,
+        }
+    }
+}
+
+impl SyncOptions {
+    pub fn with_timeout(timeout: Duration) -> Self {
+        Self { timeout }
+    }
+}
+
+/// Pull integration strategy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PullStrategy {
+    /// `pull --no-rebase --ff-only` (the default).
+    FastForward,
+    /// `pull --rebase`.
+    Rebase,
+    /// `pull --no-rebase --ff`.
+    Merge,
+}
+
+impl PullStrategy {
+    pub fn label(self) -> &'static str {
+        match self {
+            PullStrategy::FastForward => "fast-forward",
+            PullStrategy::Rebase => "rebase",
+            PullStrategy::Merge => "merge",
+        }
+    }
+}
+
+/// How a successful pull moved HEAD.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PullOutcome {
+    UpToDate,
+    FastForward,
+    Rebase,
+    Merge,
+}
+
+/// The remote and branch a successful push updated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushResult {
+    pub remote: String,
+    pub branch: String,
+    pub set_upstream: bool,
+}
+
+fn failed(message: impl Into<String>) -> GitError {
+    GitError::Failed {
+        code: None,
+        stderr: message.into(),
+    }
+}
+
+fn validate_remote(remote: &str) -> Result<(), GitError> {
+    if remote.is_empty()
+        || remote.starts_with('-')
+        || remote
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(failed(format!("invalid remote name: {remote:?}")));
+    }
+    Ok(())
+}
+
+fn validate_branch(branch: &str) -> Result<(), GitError> {
+    if branch.is_empty()
+        || branch.starts_with('-')
+        || branch.starts_with('+')
+        || branch
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(failed(format!("invalid branch name: {branch:?}")));
+    }
+    Ok(())
+}
+
+fn run_network(
+    ctx: &RepositoryContext,
+    args: Vec<String>,
+    opts: &SyncOptions,
+) -> Result<(), GitError> {
+    GitCommand::write(&ctx.root, args)
+        .timeout(opts.timeout)
+        .run()
+        .map(|_| ())
+}
+
+/// The configured remotes, sorted for deterministic pickers.
+pub fn remotes(ctx: &RepositoryContext) -> Result<Vec<String>, GitError> {
+    let out = GitCommand::read(&ctx.root, ["remote"])
+        .timeout(TIMEOUT_PROBE)
+        .run()?;
+    if out.truncated {
+        return Err(GitError::Parse {
+            what: "remotes",
+            detail: "git remote output truncated".to_string(),
+        });
+    }
+    let mut remotes: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect();
+    remotes.sort();
+    remotes.dedup();
+    Ok(remotes)
+}
+
+/// Read one local `branch.<name>.<key>` config value.
+fn branch_config_value(
+    ctx: &RepositoryContext,
+    branch: &str,
+    key: &str,
+) -> Result<Option<String>, GitError> {
+    let full = format!("branch.{branch}.{key}");
+    let (code, out, stderr) =
+        GitCommand::read(&ctx.root, ["config", "--local", "--get", full.as_str()])
+            .timeout(TIMEOUT_PROBE)
+            .run_unchecked()?;
+    match code {
+        Some(0) => {
+            if out.truncated {
+                return Err(GitError::Parse {
+                    what: "branch config",
+                    detail: format!("{full} output truncated"),
+                });
+            }
+            let value = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            Ok((!value.is_empty()).then_some(value))
+        }
+        Some(1) => Ok(None),
+        _ => Err(GitError::Failed { code, stderr }),
+    }
+}
+
+/// The remote for the current branch (or the sole configured remote), if it
+/// can be resolved without asking the user.
+pub fn branch_remote(ctx: &RepositoryContext) -> Result<Option<String>, GitError> {
+    let configured = match &ctx.head {
+        Head::Branch(branch) | Head::Unborn(branch) => branch_config_value(ctx, branch, "remote")?,
+        Head::Detached(_) => None,
+    };
+    if let Some(remote) = configured {
+        if remote == "." {
+            return Ok(None);
+        }
+        return Ok(Some(remote));
+    }
+    let list = remotes(ctx)?;
+    if list.len() == 1 {
+        Ok(Some(list[0].clone()))
+    } else {
+        Ok(None)
+    }
+}
+
+fn branch_name<'a>(ctx: &'a RepositoryContext, action: &str) -> Result<&'a str, GitError> {
+    match &ctx.head {
+        Head::Branch(branch) => {
+            validate_branch(branch)?;
+            Ok(branch.as_str())
+        }
+        Head::Detached(_) => Err(failed(format!(
+            "cannot {action}: detached HEAD — check out a branch first"
+        ))),
+        Head::Unborn(branch) => Err(failed(format!(
+            "cannot {action}: branch {branch} has no commits yet"
+        ))),
+    }
+}
+
+fn head_oid(ctx: &RepositoryContext) -> Option<String> {
+    let out = GitCommand::read(&ctx.root, ["rev-parse", "--verify", "--quiet", "HEAD"])
+        .timeout(TIMEOUT_PROBE)
+        .run()
+        .ok()?;
+    if out.truncated {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+/// `(ahead, behind)` of HEAD relative to `@{upstream}`.
+fn ahead_behind_upstream(ctx: &RepositoryContext) -> Option<(u32, u32)> {
+    let out = GitCommand::read(
+        &ctx.root,
+        ["rev-list", "--left-right", "--count", "@{upstream}...HEAD"],
+    )
+    .timeout(TIMEOUT_PROBE)
+    .run()
+    .ok()?;
+    if out.truncated {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut parts = text.split_whitespace();
+    let behind = parts.next()?.parse::<u32>().ok()?;
+    let ahead = parts.next()?.parse::<u32>().ok()?;
+    Some((ahead, behind))
+}
+
+/// Fetch one remote with pruning (`fetch --prune <remote>`), or every remote
+/// with `None` (`fetch --prune --all`).
+pub fn fetch(ctx: &RepositoryContext, remote: Option<&str>) -> Result<(), GitError> {
+    fetch_with(ctx, remote, &SyncOptions::default())
+}
+
+pub fn fetch_with(
+    ctx: &RepositoryContext,
+    remote: Option<&str>,
+    opts: &SyncOptions,
+) -> Result<(), GitError> {
+    let mut args = vec!["fetch".to_string(), "--prune".to_string()];
+    match remote {
+        Some(remote) => {
+            validate_remote(remote)?;
+            args.push(remote.to_string());
+        }
+        None => args.push("--all".to_string()),
+    }
+    run_network(ctx, args, opts)
+}
+
+/// Fetch every remote with pruning.
+pub fn fetch_all(ctx: &RepositoryContext) -> Result<(), GitError> {
+    fetch(ctx, None)
+}
+
+/// Pull the current branch with the given integration strategy.
+pub fn pull(ctx: &RepositoryContext, strategy: PullStrategy) -> Result<PullOutcome, GitError> {
+    pull_with(ctx, strategy, &SyncOptions::default())
+}
+
+pub fn pull_with(
+    ctx: &RepositoryContext,
+    strategy: PullStrategy,
+    opts: &SyncOptions,
+) -> Result<PullOutcome, GitError> {
+    let branch = branch_name(ctx, "pull")?.to_string();
+    in_progress::refuse_in_progress(ctx, "pull")?;
+    if branch_config_value(ctx, &branch, "merge")?.is_none() {
+        return Err(GitError::NoUpstream { branch });
+    }
+    let before = head_oid(ctx);
+    let args: Vec<String> = match strategy {
+        PullStrategy::FastForward => vec!["pull".into(), "--no-rebase".into(), "--ff-only".into()],
+        PullStrategy::Rebase => vec!["pull".into(), "--rebase".into()],
+        PullStrategy::Merge => vec!["pull".into(), "--no-rebase".into(), "--ff".into()],
+    };
+    match run_network(ctx, args, opts) {
+        Ok(()) => {
+            let after = head_oid(ctx);
+            if before.is_some() && before == after {
+                Ok(PullOutcome::UpToDate)
+            } else {
+                Ok(match strategy {
+                    PullStrategy::FastForward => PullOutcome::FastForward,
+                    PullStrategy::Rebase => PullOutcome::Rebase,
+                    PullStrategy::Merge => PullOutcome::Merge,
+                })
+            }
+        }
+        Err(GitError::Failed { code, stderr }) => {
+            if strategy == PullStrategy::FastForward
+                && is_non_fast_forward(&stderr)
+                && let Some((ahead, behind)) = ahead_behind_upstream(ctx)
+                && ahead > 0
+                && behind > 0
+            {
+                return Err(GitError::Diverged { ahead, behind });
+            }
+            if in_progress::detect(ctx).is_some_and(|operation| {
+                matches!(
+                    operation.kind,
+                    InProgressKind::Rebase | InProgressKind::Merge
+                )
+            }) {
+                return Err(GitError::Conflict { stderr });
+            }
+            Err(GitError::Failed { code, stderr })
+        }
+        Err(other) => Err(other),
+    }
+}
+
+fn is_non_fast_forward(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("not possible to fast-forward")
+        || lower.contains("cannot fast-forward")
+        || lower.contains("divergent branches")
+        || lower.contains("reconcile divergent branches")
+        || lower.contains("non-fast-forward")
+}
+
+/// Push the current branch. Without an upstream, returns
+/// [`GitError::NoUpstream`] unless `set_upstream` is true, in which case
+/// `push -u <remote> <branch>` is used. Never forces.
+pub fn push(
+    ctx: &RepositoryContext,
+    remote: Option<&str>,
+    set_upstream: bool,
+) -> Result<PushResult, GitError> {
+    push_with(ctx, remote, set_upstream, &SyncOptions::default())
+}
+
+pub fn push_with(
+    ctx: &RepositoryContext,
+    remote: Option<&str>,
+    set_upstream: bool,
+    opts: &SyncOptions,
+) -> Result<PushResult, GitError> {
+    let branch = branch_name(ctx, "push")?.to_string();
+    in_progress::refuse_in_progress(ctx, "push")?;
+    let configured_remote =
+        branch_config_value(ctx, &branch, "remote")?.filter(|remote| remote != ".");
+    let list = remotes(ctx)?;
+    let chosen_remote = match remote {
+        Some(remote) => {
+            validate_remote(remote)?;
+            remote.to_string()
+        }
+        None => {
+            if let Some(remote) = configured_remote.clone() {
+                remote
+            } else if list.len() == 1 {
+                list[0].clone()
+            } else if list.len() > 1 {
+                return Err(failed("multiple remotes configured; choose one"));
+            } else {
+                return Err(failed("no remotes configured"));
+            }
+        }
+    };
+    let has_upstream =
+        configured_remote.is_some() && branch_config_value(ctx, &branch, "merge")?.is_some();
+    if !set_upstream && !has_upstream {
+        return Err(GitError::NoUpstream { branch });
+    }
+    let mut args = vec!["push".to_string()];
+    if set_upstream {
+        args.push("-u".to_string());
+    }
+    args.push(chosen_remote.clone());
+    args.push(branch.clone());
+    match run_network(ctx, args, opts) {
+        Ok(()) => Ok(PushResult {
+            remote: chosen_remote,
+            branch,
+            set_upstream,
+        }),
+        Err(GitError::Failed { code, stderr }) => {
+            if is_push_rejected(&stderr) {
+                Err(GitError::PushRejected { stderr })
+            } else {
+                Err(GitError::Failed { code, stderr })
+            }
+        }
+        Err(other) => Err(other),
+    }
+}
+
+fn is_push_rejected(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("non-fast-forward")
+        || lower.contains("fetch first")
+        || lower.contains("updates were rejected")
+}

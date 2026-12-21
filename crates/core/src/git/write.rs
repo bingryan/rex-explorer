@@ -68,20 +68,6 @@ fn run_write(
     command.run().map(|_| ())
 }
 
-fn refuse_in_progress(ctx: &RepositoryContext, action: &str) -> Result<(), GitError> {
-    if let Some(operation) = in_progress::detect(ctx) {
-        let next = operation
-            .kind
-            .manual_hint()
-            .unwrap_or("continue or abort it first");
-        return Err(failed(format!(
-            "refusing to {action}: {} in progress; {next}",
-            operation.kind.command()
-        )));
-    }
-    Ok(())
-}
-
 fn history_args(
     operation: &str,
     oid: &Oid,
@@ -130,7 +116,7 @@ fn run_history_action(
 /// commits require `mainline` (the 1-based parent number, `-m <n>`).
 /// Refused while another operation is in progress.
 pub fn revert(ctx: &RepositoryContext, oid: &Oid, mainline: Option<u32>) -> Result<(), GitError> {
-    refuse_in_progress(ctx, "revert")?;
+    in_progress::refuse_in_progress(ctx, "revert")?;
     let args = history_args("revert", oid, mainline)?;
     run_history_action(ctx, args, in_progress::InProgressKind::Revert)
 }
@@ -142,7 +128,7 @@ pub fn cherry_pick(
     oid: &Oid,
     mainline: Option<u32>,
 ) -> Result<(), GitError> {
-    refuse_in_progress(ctx, "cherry-pick")?;
+    in_progress::refuse_in_progress(ctx, "cherry-pick")?;
     let args = history_args("cherry-pick", oid, mainline)?;
     run_history_action(ctx, args, in_progress::InProgressKind::CherryPick)
 }
@@ -158,7 +144,7 @@ pub fn checkout_branch(ctx: &RepositoryContext, branch: &str) -> Result<(), GitE
     if trimmed.starts_with('-') {
         return Err(failed(format!("invalid branch name: {branch}")));
     }
-    refuse_in_progress(ctx, "checkout")?;
+    in_progress::refuse_in_progress(ctx, "checkout")?;
     run_write(
         ctx,
         vec![
@@ -174,7 +160,7 @@ pub fn checkout_branch(ctx: &RepositoryContext, branch: &str) -> Result<(), GitE
 /// forced; git decides whether local changes can be carried). Refused while
 /// another operation is in progress.
 pub fn checkout_detached(ctx: &RepositoryContext, oid: &Oid) -> Result<(), GitError> {
-    refuse_in_progress(ctx, "checkout")?;
+    in_progress::refuse_in_progress(ctx, "checkout")?;
     run_write(
         ctx,
         vec![

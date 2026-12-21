@@ -1,0 +1,401 @@
+mod git_fixtures;
+
+use std::path::{Path, PathBuf};
+
+use git_fixtures::*;
+use rex_explorer_core::git::GitError;
+use rex_explorer_core::git::exec::GitCommand;
+use rex_explorer_core::git::in_progress::{InProgressKind, abort_operation, detect};
+use rex_explorer_core::git::repo::discover;
+use rex_explorer_core::git::sync::{
+    PullOutcome, PullStrategy, branch_remote, fetch, fetch_all, pull, push, remotes,
+};
+
+fn bare_remote(path: &Path) {
+    std::fs::create_dir_all(path).unwrap();
+    git_ok(path, &["init", "-q", "--bare", "-b", "main"]);
+}
+
+fn configure_user(repo: &Path) {
+    git_ok(repo, &["config", "user.name", "Test"]);
+    git_ok(repo, &["config", "user.email", "test@example.com"]);
+    git_ok(repo, &["config", "commit.gpgsign", "false"]);
+}
+
+fn clone_repo(parent: &Path, bare: &Path, dest: &Path) {
+    git_ok(
+        parent,
+        &[
+            "clone",
+            "-q",
+            bare.to_str().unwrap(),
+            dest.to_str().unwrap(),
+        ],
+    );
+    configure_user(dest);
+}
+
+struct SyncFixture {
+    tmp: tempfile::TempDir,
+    bare: PathBuf,
+    updater: PathBuf,
+    worker: PathBuf,
+}
+
+impl SyncFixture {
+    fn new() -> Option<Self> {
+        if !git_available() {
+            return None;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("origin.git");
+        bare_remote(&bare);
+        let updater = tmp.path().join("updater");
+        init_empty_repo(&updater);
+        commit_file(&updater, "a.txt", "a\n", "init", 1_704_067_200);
+        git_ok(
+            &updater,
+            &["remote", "add", "origin", bare.to_str().unwrap()],
+        );
+        git_ok(&updater, &["push", "-q", "-u", "origin", "main"]);
+        let worker = tmp.path().join("worker");
+        clone_repo(tmp.path(), &bare, &worker);
+        Some(Self {
+            tmp,
+            bare,
+            updater,
+            worker,
+        })
+    }
+
+    fn commit_upstream(&self, file: &str, content: &str, message: &str, timestamp: i64) -> String {
+        let oid = commit_file(&self.updater, file, content, message, timestamp);
+        git_ok(&self.updater, &["push", "-q", "origin", "main"]);
+        oid
+    }
+
+    fn commit_local(&self, file: &str, content: &str, message: &str, timestamp: i64) -> String {
+        commit_file(&self.worker, file, content, message, timestamp)
+    }
+}
+
+fn rev_parse(dir: &Path, rev: &str) -> Option<String> {
+    let out = GitCommand::read(dir, ["rev-parse", "--verify", "--quiet", rev])
+        .run()
+        .ok()?;
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+fn diverged_fixture(same_file: bool) -> Option<SyncFixture> {
+    let fixture = SyncFixture::new()?;
+    if same_file {
+        commit_file(
+            &fixture.updater,
+            "conflict.txt",
+            "remote\n",
+            "remote change",
+            1_704_067_260,
+        );
+        git_ok(&fixture.updater, &["push", "-q", "origin", "main"]);
+        commit_file(
+            &fixture.worker,
+            "conflict.txt",
+            "local\n",
+            "local change",
+            1_704_067_320,
+        );
+    } else {
+        fixture.commit_upstream("u.txt", "u\n", "remote change", 1_704_067_260);
+        fixture.commit_local("w.txt", "w\n", "local change", 1_704_067_320);
+    }
+    Some(fixture)
+}
+
+#[test]
+fn fetch_updates_behind_and_prunes_deleted_remote_branch() {
+    let Some(fixture) = SyncFixture::new() else {
+        return;
+    };
+    git_ok(&fixture.updater, &["checkout", "-q", "-b", "feature"]);
+    commit_file(&fixture.updater, "f.txt", "f\n", "feature", 1_704_067_260);
+    git_ok(&fixture.updater, &["push", "-q", "-u", "origin", "feature"]);
+    git_ok(&fixture.updater, &["checkout", "-q", "main"]);
+
+    let mut ctx = discover(&fixture.worker).unwrap();
+    assert_eq!(ctx.upstream.as_ref().map(|u| u.behind), Some(0));
+    fixture.commit_upstream("b.txt", "b\n", "upstream commit", 1_704_067_320);
+
+    fetch(&ctx, Some("origin")).unwrap();
+    ctx.refresh().unwrap();
+    assert_eq!(ctx.upstream.as_ref().map(|u| u.behind), Some(1));
+    assert!(rev_parse(&fixture.worker, "refs/remotes/origin/feature").is_some());
+
+    git_ok(
+        &fixture.updater,
+        &["push", "-q", "origin", "--delete", "feature"],
+    );
+    fetch(&ctx, Some("origin")).unwrap();
+    assert!(
+        rev_parse(&fixture.worker, "refs/remotes/origin/feature").is_none(),
+        "deleted remote branch must be pruned"
+    );
+}
+
+#[test]
+fn fetch_all_accepts_file_url_remote() {
+    let Some(fixture) = SyncFixture::new() else {
+        return;
+    };
+    let url = format!("file://{}", fixture.bare.display());
+    git_ok(&fixture.worker, &["remote", "set-url", "origin", &url]);
+    fixture.commit_upstream("b.txt", "b\n", "upstream commit", 1_704_067_260);
+    let mut ctx = discover(&fixture.worker).unwrap();
+    fetch_all(&ctx).unwrap();
+    ctx.refresh().unwrap();
+    assert_eq!(ctx.upstream.as_ref().map(|u| u.behind), Some(1));
+}
+
+#[test]
+fn pull_fast_forwards_to_upstream() {
+    let Some(fixture) = SyncFixture::new() else {
+        return;
+    };
+    let target = fixture.commit_upstream("b.txt", "b\n", "upstream commit", 1_704_067_260);
+    let mut ctx = discover(&fixture.worker).unwrap();
+    let outcome = pull(&ctx, PullStrategy::FastForward).unwrap();
+    assert_eq!(outcome, PullOutcome::FastForward);
+    assert_eq!(
+        rev_parse(&fixture.worker, "HEAD").as_deref(),
+        Some(target.as_str())
+    );
+    assert!(fixture.worker.join("b.txt").is_file());
+    ctx.refresh().unwrap();
+    let upstream = ctx.upstream.expect("upstream stays configured");
+    assert_eq!((upstream.ahead, upstream.behind), (0, 0));
+}
+
+#[test]
+fn diverged_pull_reports_counts_and_rebases_cleanly() {
+    let Some(fixture) = diverged_fixture(false) else {
+        return;
+    };
+    let ctx = discover(&fixture.worker).unwrap();
+    let local_before = rev_parse(&fixture.worker, "HEAD");
+    let err = pull(&ctx, PullStrategy::FastForward).expect_err("must diverge");
+    assert!(
+        matches!(
+            err,
+            GitError::Diverged {
+                ahead: 1,
+                behind: 1
+            }
+        ),
+        "expected Diverged, got {err:?}"
+    );
+    assert_eq!(err.to_string(), "Branch has diverged: 1 ahead, 1 behind");
+    assert_eq!(rev_parse(&fixture.worker, "HEAD"), local_before);
+
+    let outcome = pull(&ctx, PullStrategy::Rebase).unwrap();
+    assert_eq!(outcome, PullOutcome::Rebase);
+    assert!(fixture.worker.join("u.txt").is_file());
+    assert!(fixture.worker.join("w.txt").is_file());
+    let parents = git_ok(
+        &fixture.worker,
+        &["rev-list", "--parents", "-n", "1", "HEAD"],
+    );
+    assert_eq!(
+        parents.split_whitespace().count(),
+        2,
+        "linear rebase history"
+    );
+    let subjects = git_ok(&fixture.worker, &["log", "-2", "--format=%s"]);
+    assert_eq!(
+        subjects.lines().collect::<Vec<_>>(),
+        vec!["local change", "remote change"]
+    );
+}
+
+#[test]
+fn diverged_pull_merges_cleanly() {
+    let Some(fixture) = diverged_fixture(false) else {
+        return;
+    };
+    let ctx = discover(&fixture.worker).unwrap();
+    let err = pull(&ctx, PullStrategy::FastForward).expect_err("must diverge");
+    assert!(matches!(err, GitError::Diverged { .. }), "{err:?}");
+    let outcome = pull(&ctx, PullStrategy::Merge).unwrap();
+    assert_eq!(outcome, PullOutcome::Merge);
+    let parents = git_ok(
+        &fixture.worker,
+        &["rev-list", "--parents", "-n", "1", "HEAD"],
+    );
+    assert_eq!(
+        parents.split_whitespace().count(),
+        3,
+        "merge commit has two parents"
+    );
+    assert!(fixture.worker.join("u.txt").is_file());
+    assert!(fixture.worker.join("w.txt").is_file());
+}
+
+#[test]
+fn conflicting_rebase_and_merge_land_in_progress_state() {
+    let Some(fixture) = diverged_fixture(true) else {
+        return;
+    };
+    let ctx = discover(&fixture.worker).unwrap();
+    let err = pull(&ctx, PullStrategy::Rebase).expect_err("rebase conflict");
+    assert!(
+        matches!(err, GitError::Conflict { .. }),
+        "expected Conflict, got {err:?}"
+    );
+    let operation = detect(&ctx).expect("rebase in progress");
+    assert_eq!(operation.kind, InProgressKind::Rebase);
+    abort_operation(&ctx, InProgressKind::Rebase).unwrap();
+    assert!(detect(&ctx).is_none());
+
+    let err = pull(&ctx, PullStrategy::Merge).expect_err("merge conflict");
+    assert!(
+        matches!(err, GitError::Conflict { .. }),
+        "expected Conflict, got {err:?}"
+    );
+    let operation = detect(&ctx).expect("merge in progress");
+    assert_eq!(operation.kind, InProgressKind::Merge);
+}
+
+#[test]
+fn push_fast_forwards_remote_branch() {
+    let Some(fixture) = SyncFixture::new() else {
+        return;
+    };
+    let local = fixture.commit_local("w.txt", "w\n", "local commit", 1_704_067_260);
+    let ctx = discover(&fixture.worker).unwrap();
+    let result = push(&ctx, None, false).unwrap();
+    assert_eq!(result.remote, "origin");
+    assert_eq!(result.branch, "main");
+    assert!(!result.set_upstream);
+    assert_eq!(
+        rev_parse(&fixture.bare, "refs/heads/main").as_deref(),
+        Some(local.as_str())
+    );
+}
+
+#[test]
+fn push_rejected_non_fast_forward_never_forces() {
+    let Some(fixture) = SyncFixture::new() else {
+        return;
+    };
+    let remote = fixture.commit_upstream("b.txt", "b\n", "remote commit", 1_704_067_260);
+    fixture.commit_local("w.txt", "w\n", "local commit", 1_704_067_320);
+    let ctx = discover(&fixture.worker).unwrap();
+    let err = push(&ctx, None, false).expect_err("remote moved ahead");
+    assert!(
+        matches!(err, GitError::PushRejected { .. }),
+        "expected PushRejected, got {err:?}"
+    );
+    let message = err.to_string();
+    assert!(
+        message.to_lowercase().contains("rejected")
+            || message.to_lowercase().contains("fetch first")
+            || message.to_lowercase().contains("non-fast-forward"),
+        "git's rejection message must surface: {message}"
+    );
+    assert!(message.to_lowercase().contains("pull"), "{message}");
+    assert_eq!(
+        rev_parse(&fixture.bare, "refs/heads/main").as_deref(),
+        Some(remote.as_str()),
+        "remote must not be force-updated"
+    );
+}
+
+#[test]
+fn push_without_upstream_requires_set_upstream() {
+    let tmp = tempfile::tempdir().unwrap();
+    if !git_available() {
+        return;
+    }
+    let bare = tmp.path().join("origin.git");
+    bare_remote(&bare);
+    let repo = tmp.path().join("repo");
+    init_empty_repo(&repo);
+    commit_file(&repo, "a.txt", "a\n", "init", 1_704_067_200);
+    git_ok(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    let ctx = discover(&repo).unwrap();
+    let err = push(&ctx, None, false).expect_err("no upstream");
+    assert!(matches!(err, GitError::NoUpstream { .. }), "{err:?}");
+    assert!(
+        rev_parse(&bare, "refs/heads/main").is_none(),
+        "refused push writes nothing"
+    );
+
+    let result = push(&ctx, Some("origin"), true).unwrap();
+    assert!(result.set_upstream);
+    assert_eq!(result.remote, "origin");
+    assert!(rev_parse(&bare, "refs/heads/main").is_some());
+    assert_eq!(
+        git_ok(&repo, &["config", "--local", "--get", "branch.main.remote"]).trim(),
+        "origin"
+    );
+    assert_eq!(
+        git_ok(&repo, &["config", "--local", "--get", "branch.main.merge"]).trim(),
+        "refs/heads/main"
+    );
+    let refreshed = discover(&repo).unwrap();
+    assert!(refreshed.upstream.is_some());
+}
+
+#[test]
+fn multiple_remotes_are_listed_and_explicit_remote_is_used() {
+    let tmp = tempfile::tempdir().unwrap();
+    if !git_available() {
+        return;
+    }
+    let first = tmp.path().join("first.git");
+    let second = tmp.path().join("second.git");
+    bare_remote(&first);
+    bare_remote(&second);
+    let repo = tmp.path().join("repo");
+    init_empty_repo(&repo);
+    commit_file(&repo, "a.txt", "a\n", "init", 1_704_067_200);
+    git_ok(&repo, &["remote", "add", "origin", first.to_str().unwrap()]);
+    git_ok(
+        &repo,
+        &["remote", "add", "upstream", second.to_str().unwrap()],
+    );
+    let ctx = discover(&repo).unwrap();
+    assert_eq!(remotes(&ctx).unwrap(), vec!["origin", "upstream"]);
+    assert_eq!(branch_remote(&ctx).unwrap(), None);
+    let err = push(&ctx, None, true).expect_err("must pick a remote");
+    assert!(err.to_string().contains("multiple remotes"), "{err}");
+    push(&ctx, Some("upstream"), true).unwrap();
+    assert!(rev_parse(&second, "refs/heads/main").is_some());
+    assert!(rev_parse(&first, "refs/heads/main").is_none());
+}
+
+#[test]
+fn detached_head_disables_pull_and_push() {
+    let Some(fixture) = SyncFixture::new() else {
+        return;
+    };
+    git_ok(&fixture.worker, &["checkout", "-q", "--detach", "HEAD"]);
+    let ctx = discover(&fixture.worker).unwrap();
+    let err = pull(&ctx, PullStrategy::FastForward).expect_err("detached pull");
+    assert!(err.to_string().contains("detached HEAD"), "{err}");
+    let err = push(&ctx, None, false).expect_err("detached push");
+    assert!(err.to_string().contains("detached HEAD"), "{err}");
+}
+
+#[test]
+fn pull_and_push_refuse_while_operation_in_progress() {
+    let Some(fixture) = SyncFixture::new() else {
+        return;
+    };
+    let ctx = discover(&fixture.worker).unwrap();
+    let head = rev_parse(&fixture.worker, "HEAD").unwrap();
+    std::fs::write(fixture.worker.join(".git/MERGE_HEAD"), format!("{head}\n")).unwrap();
+    let err = pull(&ctx, PullStrategy::FastForward).expect_err("merge in progress");
+    assert!(err.to_string().contains("refusing to pull"), "{err}");
+    let err = push(&ctx, None, false).expect_err("merge in progress");
+    assert!(err.to_string().contains("refusing to push"), "{err}");
+    let _ = fixture.tmp;
+}

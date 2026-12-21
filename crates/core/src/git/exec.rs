@@ -25,6 +25,8 @@ pub const TIMEOUT_PROBE: Duration = Duration::from_secs(2);
 pub const TIMEOUT_QUERY: Duration = Duration::from_secs(5);
 /// Timeout for writes (`add`, `restore`, `commit`; hooks may run).
 pub const TIMEOUT_WRITE: Duration = Duration::from_secs(30);
+/// Timeout for network operations (`fetch`, `pull`, `push`).
+pub const TIMEOUT_NETWORK: Duration = Duration::from_secs(120);
 
 /// Default stdout cap: 16 MiB. Large enough for any normal page/blob while
 /// still bounding memory for a runaway command.

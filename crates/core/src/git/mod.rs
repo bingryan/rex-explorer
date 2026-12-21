@@ -22,6 +22,7 @@ pub mod in_progress;
 pub mod refs;
 pub mod repo;
 pub mod status;
+pub mod sync;
 pub mod worktree;
 pub mod write;
 
@@ -39,6 +40,10 @@ pub use repo::{
     Head, Oid, RepoPath, RepoStamp, RepositoryContext, Upstream, decorations, discover,
 };
 pub use status::{ChangeKind, FileChange, GitStatus};
+pub use sync::{
+    PullOutcome, PullStrategy, PushResult, SyncOptions, branch_remote, fetch, fetch_all, pull,
+    push, remotes,
+};
 pub use worktree::{
     IGNORED_DISPLAY_CAP, IGNORED_WALK_MAX_ENTRIES, IgnoredDigest, IgnoredEntries, IgnoredExample,
     MAX_IGNORED_EXAMPLES, NewWorktree, Worktree, WorktreeSummary, add_worktree, ignored_entries,
