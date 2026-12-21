@@ -12,6 +12,7 @@ use rex_explorer_core::git::in_progress::InProgressKind;
 use rex_explorer_core::git::refs::GitRef;
 use rex_explorer_core::git::repo::{Head, Oid, RepoPath, RepositoryContext};
 use rex_explorer_core::git::status::{ChangeKind, FileChange, GitStatus};
+use rex_explorer_core::git::write::AmendInfo;
 
 use crate::diff::FileDiff;
 
@@ -513,6 +514,13 @@ pub struct ChangesState {
     pub loaded_generation: Option<u64>,
 }
 
+/// Fresh amend availability for the current HEAD generation.
+#[derive(Debug, Clone, Default)]
+pub struct AmendState {
+    pub generation: Option<u64>,
+    pub info: Option<AmendInfo>,
+}
+
 /// A sidebar file click waiting for a fresh status to resolve its pair.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingFileDiff {
@@ -550,6 +558,8 @@ pub struct GitWorkspaceState {
     pub compare: CompareState,
     /// In-progress operation banner state.
     pub in_progress: InProgressState,
+    /// Amend availability for the last commit.
+    pub amend: AmendState,
     /// A sidebar file click waiting for status to resolve its pair.
     pub pending_file_diff: Option<PendingFileDiff>,
     /// Pending branch checkout requested from the sidebar or a ref chip.
@@ -581,6 +591,7 @@ impl GitWorkspaceState {
             file_diff: FileDiffView::default(),
             compare: CompareState::default(),
             in_progress: InProgressState::default(),
+            amend: AmendState::default(),
             pending_file_diff: None,
             pending_checkout: None,
             worktrees: WorktreesState::default(),
@@ -633,6 +644,7 @@ impl GitWorkspaceState {
         self.file_diff = FileDiffView::default();
         self.compare = CompareState::default();
         self.in_progress = InProgressState::default();
+        self.amend = AmendState::default();
         self.pending_file_diff = None;
         self.pending_checkout = None;
         self.worktrees = WorktreesState::default();
@@ -642,6 +654,44 @@ impl GitWorkspaceState {
         self.generation = self.generation.wrapping_add(1);
         let _ = self.repo.refresh();
         self.generation
+    }
+
+    /// Amend facts for the current repository generation, if loaded.
+    pub fn amend_info(&self) -> Option<&AmendInfo> {
+        (self.amend.generation == Some(self.generation))
+            .then_some(self.amend.info.as_ref())
+            .flatten()
+    }
+
+    /// Whether the Commit Detail view is showing HEAD.
+    pub fn viewing_head_commit(&self) -> bool {
+        let ViewState::Commit { id, .. } = &self.view else {
+            return false;
+        };
+        self.amend_info().is_some_and(|info| &info.head == id)
+    }
+
+    /// Whether an `Amend…` link belongs in the current view: HEAD exists, is
+    /// not a merge, and no operation is in progress.
+    pub fn amend_offered(&self) -> bool {
+        self.in_progress.kind.is_none() && self.amend_info().is_some_and(|info| !info.merge)
+    }
+
+    /// Whether the amend action can run (offered and HEAD is not pushed).
+    pub fn amend_enabled(&self) -> bool {
+        self.amend_offered() && self.amend_info().is_some_and(|info| !info.pushed)
+    }
+
+    /// Shown on the disabled amend link and in the hint line when HEAD is
+    /// already reachable from a remote.
+    pub fn amend_disabled_reason(&self) -> Option<&'static str> {
+        let visible = match &self.view {
+            ViewState::Changes { .. } => self.amend_offered(),
+            ViewState::Commit { .. } => self.amend_offered() && self.viewing_head_commit(),
+            _ => false,
+        };
+        (visible && self.amend_info().is_some_and(|info| info.pushed))
+            .then_some("already pushed — amending would require a force push")
     }
 
     /// Move the active view's scroll offset by `delta` rows (negative = up).

@@ -834,6 +834,19 @@ fn perform_action(
             let _ = ops::start_dialog(state, dialog_tx, session, job, now);
             true
         }
+        render::ChangesAction::Amend => {
+            if !in_changes || !state.amend_enabled() {
+                return false;
+            }
+            if refuse_in_progress_action(state, now) {
+                return true;
+            }
+            let job = ops::DialogJob::Amend {
+                repo: state.repo.clone(),
+            };
+            let _ = ops::start_dialog(state, dialog_tx, session, job, now);
+            true
+        }
     }
 }
 
@@ -1177,7 +1190,8 @@ fn perform_commit_action(
         | render::CommitAction::CompareTree
         | render::CommitAction::Revert
         | render::CommitAction::CherryPick
-        | render::CommitAction::Checkout => false,
+        | render::CommitAction::Checkout
+        | render::CommitAction::Amend => false,
     }
 }
 
@@ -1214,6 +1228,19 @@ fn perform_commit_git_action(
     let subject = detail.commit.subject.clone();
     let parents = detail.commit.parents.clone();
     match action {
+        render::CommitAction::Amend => {
+            if !state.amend_enabled() || !state.viewing_head_commit() {
+                return false;
+            }
+            if refuse_in_progress_action(state, now) {
+                return true;
+            }
+            let job = ops::DialogJob::Amend {
+                repo: state.repo.clone(),
+            };
+            let _ = ops::start_dialog(state, dialog_tx, session, job, now);
+            true
+        }
         render::CommitAction::CompareHead | render::CommitAction::CompareTree => {
             let target = if action == render::CommitAction::CompareHead {
                 CompareTarget::Head
@@ -1462,6 +1489,7 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
     let mut submitted_commit: Option<(u64, Oid)> = None;
     let mut submitted_compare: Option<(u64, Oid, CompareTarget)> = None;
     let mut submitted_operation: Option<u64> = None;
+    let mut submitted_amend: Option<u64> = None;
     let mut submitted_worktrees: Option<u64> = None;
     let mut queued_navigates: Vec<socket::ControlMessage> = Vec::new();
     let mut last_needs_changes = false;
@@ -1619,6 +1647,21 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
         {
             submitted_operation = Some(state.generation);
             state.in_progress.loading = true;
+        }
+        let needs_amend = matches!(
+            state.view,
+            ViewState::Changes { .. } | ViewState::Commit { .. }
+        );
+        if needs_amend
+            && state.amend.generation != Some(state.generation)
+            && submitted_amend != Some(state.generation)
+            && reader.submit(ops::ReadJob::AmendStatus {
+                generation: state.generation,
+                repo: state.repo.clone(),
+            })
+        {
+            submitted_amend = Some(state.generation);
+            query_redraw = true;
         }
         let needs_worktrees = match &state.view {
             ViewState::Worktrees { .. } => state.worktrees.generation != Some(state.generation),
@@ -1877,6 +1920,23 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                             query_redraw = true;
                         }
                     }
+                }
+                ops::ReadResult::AmendStatus {
+                    generation,
+                    repo_root,
+                    result,
+                } => {
+                    if submitted_amend == Some(generation) {
+                        submitted_amend = None;
+                    }
+                    if generation != state.generation || repo_root != state.repo.root {
+                        continue;
+                    }
+                    state.amend = state::AmendState {
+                        generation: Some(generation),
+                        info: result.unwrap_or(None),
+                    };
+                    query_redraw = true;
                 }
                 ops::ReadResult::OperationStatus {
                     generation,
@@ -2477,7 +2537,8 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                                     | render::CommitAction::CompareTree
                                     | render::CommitAction::Revert
                                     | render::CommitAction::CherryPick
-                                    | render::CommitAction::Checkout => perform_commit_git_action(
+                                    | render::CommitAction::Checkout
+                                    | render::CommitAction::Amend => perform_commit_git_action(
                                         &mut state,
                                         &dialog_tx,
                                         &session,

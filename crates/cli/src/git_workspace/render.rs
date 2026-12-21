@@ -64,6 +64,7 @@ pub enum ChangesAction {
     Unstage,
     Discard,
     Commit,
+    Amend,
     OpenDiff,
     Back,
 }
@@ -78,6 +79,7 @@ pub enum GraphAction {
 pub enum CommitAction {
     CopySha,
     OpenDiff,
+    Amend,
     Parent(usize),
     CompareHead,
     CompareTree,
@@ -474,6 +476,9 @@ fn footer_content(state: &GitWorkspaceState, cols: usize, palette: Palette) -> S
             &text,
         );
     }
+    if let Some(reason) = state.amend_disabled_reason() {
+        return palette.dim(&truncate_plain(reason, width));
+    }
     if matches!(state.view, ViewState::Graph { .. }) {
         if state.graph.loading_more {
             return palette.dim(&truncate_plain("loading more…", width));
@@ -502,12 +507,13 @@ fn footer_content(state: &GitWorkspaceState, cols: usize, palette: Palette) -> S
 fn action_hints(actions: &[(ChangesAction, &'static str, bool)]) -> String {
     let mut parts: Vec<&str> = actions
         .iter()
-        .filter(|(_, _, enabled)| *enabled)
+        .filter(|(action, _, enabled)| *enabled && *action != ChangesAction::Amend)
         .map(|(action, _, _)| match action {
             ChangesAction::Stage => "s stage",
             ChangesAction::Unstage => "u unstage",
             ChangesAction::Discard => "d discard",
             ChangesAction::Commit => "c commit",
+            ChangesAction::Amend => "Amend…",
             ChangesAction::OpenDiff => "Enter diff",
             ChangesAction::Back => "b back",
         })
@@ -686,6 +692,7 @@ pub fn changes_action_enabled(state: &GitWorkspaceState, action: ChangesAction) 
             .status
             .as_ref()
             .is_some_and(|status| !status.staged.is_empty()),
+        ChangesAction::Amend => state.amend_enabled(),
         ChangesAction::OpenDiff => selected.is_some(),
         ChangesAction::Back => matches!(state.view, ViewState::FileDiff { .. }),
     }
@@ -722,6 +729,13 @@ fn changes_action_list(state: &GitWorkspaceState) -> Vec<(ChangesAction, &'stati
         "Commit…",
         changes_action_enabled(state, ChangesAction::Commit),
     ));
+    if state.amend_offered() {
+        list.push((
+            ChangesAction::Amend,
+            "Amend…",
+            changes_action_enabled(state, ChangesAction::Amend),
+        ));
+    }
     list.push((
         ChangesAction::OpenDiff,
         "Open diff",
@@ -2497,6 +2511,13 @@ fn commit_action_list(state: &GitWorkspaceState) -> Vec<(CommitAction, String, b
     let has_detail = state.commit.detail.is_some();
     let mut list = Vec::new();
     list.push((CommitAction::CopySha, "Copy SHA".to_string(), has_detail));
+    if has_detail && state.viewing_head_commit() && state.amend_offered() {
+        list.push((
+            CommitAction::Amend,
+            "Amend…".to_string(),
+            state.amend_enabled(),
+        ));
+    }
     list.push((
         CommitAction::OpenDiff,
         "Open diff".to_string(),
@@ -3062,6 +3083,7 @@ mod tests {
     use rex_explorer_core::git::refs::{GitRef, RefKind};
     use rex_explorer_core::git::repo::{Head, Oid, RepoPath, RepositoryContext};
     use rex_explorer_core::git::status::{ChangeKind, FileChange, GitStatus};
+    use rex_explorer_core::git::write::AmendInfo;
     use std::path::PathBuf;
 
     fn state_with(branch: &str) -> GitWorkspaceState {
@@ -5199,6 +5221,134 @@ mod tests {
         assert_eq!(
             graph_action_at(&graph, 100, GRAPH_ACTIONS_ROW, copy_col),
             Some(GraphAction::CopySha)
+        );
+    }
+
+    fn amend_info(head: Oid, pushed: bool, merge: bool, detached: bool) -> AmendInfo {
+        AmendInfo {
+            head,
+            message: "init".into(),
+            detached,
+            merge,
+            pushed,
+        }
+    }
+
+    #[test]
+    fn changes_amend_link_hidden_for_unborn_merge_in_progress_and_disabled_when_pushed() {
+        let mut state = changes_state();
+        state.amend = super::super::state::AmendState {
+            generation: Some(state.generation),
+            info: Some(amend_info(graph_oid('a'), false, false, false)),
+        };
+        assert!(state.amend_offered());
+        assert!(state.amend_enabled());
+        assert!(changes_action_enabled(&state, ChangesAction::Amend));
+        let frame = render_frame(&state, 100, 32, false);
+        let actions = strip_ansi(rows_of(&frame)[CHANGES_ACTIONS_ROW]).to_string();
+        assert!(actions.contains("Amend…"), "{actions}");
+        let amend_col = actions[..actions.find("Amend…").unwrap()].chars().count();
+        assert_eq!(
+            changes_action_at(&state, 100, CHANGES_ACTIONS_ROW, amend_col),
+            Some(ChangesAction::Amend)
+        );
+
+        // Pushed: visible but disabled, with the reason in the hint line.
+        state.amend.info = Some(amend_info(graph_oid('a'), true, false, false));
+        assert!(state.amend_offered());
+        assert!(!state.amend_enabled());
+        assert!(!changes_action_enabled(&state, ChangesAction::Amend));
+        assert_eq!(
+            state.amend_disabled_reason(),
+            Some("already pushed — amending would require a force push")
+        );
+        let frame = render_frame(&state, 100, 32, false);
+        let actions = strip_ansi(rows_of(&frame)[CHANGES_ACTIONS_ROW]).to_string();
+        assert!(actions.contains("Amend…"), "disabled link shown: {actions}");
+        let footer = strip_ansi(rows_of(&frame).last().unwrap()).to_string();
+        assert!(
+            footer.contains("already pushed — amending would require a force push"),
+            "{footer}"
+        );
+        let amend_col = actions[..actions.find("Amend…").unwrap()].chars().count();
+        assert_eq!(
+            changes_action_at(&state, 100, CHANGES_ACTIONS_ROW, amend_col),
+            None,
+            "disabled amend is not clickable"
+        );
+
+        // Merge HEAD: hidden.
+        state.amend.info = Some(amend_info(graph_oid('a'), false, true, false));
+        assert!(!state.amend_offered());
+        let frame = render_frame(&state, 100, 32, false);
+        let actions = strip_ansi(rows_of(&frame)[CHANGES_ACTIONS_ROW]).to_string();
+        assert!(!actions.contains("Amend…"), "{actions}");
+
+        // In-progress operation: hidden.
+        state.amend.info = Some(amend_info(graph_oid('a'), false, false, false));
+        state.in_progress.kind = Some(InProgressKind::CherryPick);
+        assert!(!state.amend_offered());
+        let frame = render_frame(&state, 100, 32, false);
+        let actions = strip_ansi(rows_of(&frame)[CHANGES_ACTIONS_ROW]).to_string();
+        assert!(!actions.contains("Amend…"), "{actions}");
+
+        // Unborn HEAD (no amend info): hidden.
+        state.in_progress.kind = None;
+        state.amend.info = None;
+        assert!(!state.amend_offered());
+        let frame = render_frame(&state, 100, 32, false);
+        let actions = strip_ansi(rows_of(&frame)[CHANGES_ACTIONS_ROW]).to_string();
+        assert!(!actions.contains("Amend…"), "{actions}");
+    }
+
+    #[test]
+    fn commit_detail_amend_only_for_head_and_disabled_when_pushed() {
+        let head = graph_oid('c');
+        let mut state = commit_detail_state(
+            graph_commit('c', &['b'], "HEAD subject", 1_704_067_200),
+            vec![],
+        );
+        state.amend = super::super::state::AmendState {
+            generation: Some(state.generation),
+            info: Some(amend_info(head.clone(), false, false, true)),
+        };
+        assert!(state.viewing_head_commit());
+        let frame = render_frame(&state, 100, 24, false);
+        let actions = strip_ansi(rows_of(&frame)[COMMIT_ACTIONS_ROW]).to_string();
+        assert!(actions.contains("Amend…"), "{actions}");
+        let amend_col = actions[..actions.find("Amend…").unwrap()].chars().count();
+        assert_eq!(
+            commit_action_at(&state, 100, COMMIT_ACTIONS_ROW, amend_col),
+            Some(CommitAction::Amend)
+        );
+        // Non-head commit hides the link.
+        let mut other = commit_detail_state(
+            graph_commit('d', &['c'], "Other subject", 1_704_067_200),
+            vec![],
+        );
+        other.amend = super::super::state::AmendState {
+            generation: Some(other.generation),
+            info: Some(amend_info(head.clone(), false, false, false)),
+        };
+        assert!(!other.viewing_head_commit());
+        let frame = render_frame(&other, 100, 24, false);
+        let actions = strip_ansi(rows_of(&frame)[COMMIT_ACTIONS_ROW]).to_string();
+        assert!(!actions.contains("Amend…"), "{actions}");
+
+        // Pushed HEAD: disabled with reason in the footer hint line.
+        state.amend.info = Some(amend_info(head, true, false, false));
+        let frame = render_frame(&state, 100, 24, false);
+        let actions = strip_ansi(rows_of(&frame)[COMMIT_ACTIONS_ROW]).to_string();
+        assert!(actions.contains("Amend…"), "{actions}");
+        let amend_col = actions[..actions.find("Amend…").unwrap()].chars().count();
+        assert_eq!(
+            commit_action_at(&state, 100, COMMIT_ACTIONS_ROW, amend_col),
+            None
+        );
+        let footer = strip_ansi(rows_of(&frame).last().unwrap()).to_string();
+        assert!(
+            footer.contains("already pushed — amending would require a force push"),
+            "{footer}"
         );
     }
 }
