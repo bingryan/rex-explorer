@@ -227,11 +227,15 @@ fn check_object_format(root: &Path) -> Result<(), GitError> {
 }
 
 fn read_head(root: &Path) -> Result<Head, GitError> {
-    let symbolic = GitCommand::read(root, ["symbolic-ref", "--quiet", "--short", "HEAD"])
+    let symbolic = GitCommand::read(root, ["symbolic-ref", "--quiet", "HEAD"])
         .timeout(TIMEOUT_PROBE)
         .run();
     let branch = match symbolic {
-        Ok(out) if !out.truncated => String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        Ok(out) if !out.truncated => String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .strip_prefix("refs/heads/")
+            .unwrap_or_default()
+            .to_string(),
         Ok(_) => String::new(),
         Err(GitError::Failed { .. }) => String::new(),
         Err(err) => return Err(err),

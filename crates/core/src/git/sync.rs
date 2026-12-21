@@ -76,11 +76,13 @@ pub enum PullOutcome {
     Merge,
 }
 
-/// The remote and branch a successful push updated.
+/// The remote, pushed branch, and destination branch a successful push
+/// updated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PushResult {
     pub remote: String,
     pub branch: String,
+    pub destination: String,
     pub set_upstream: bool,
 }
 
@@ -359,6 +361,46 @@ fn is_non_fast_forward(stderr: &str) -> bool {
         || lower.contains("non-fast-forward")
 }
 
+/// The remote branch a push of `branch` to `remote` updates: the configured
+/// upstream branch (`branch.<branch>.merge`, stripped of `refs/heads/`) when
+/// that branch tracks `remote` and exists on it as a remote-tracking ref,
+/// otherwise `branch`.
+pub fn push_destination(
+    ctx: &RepositoryContext,
+    branch: &str,
+    remote: &str,
+) -> Result<String, GitError> {
+    validate_branch(branch)?;
+    validate_remote(remote)?;
+    let configured_remote =
+        branch_config_value(ctx, branch, "remote")?.filter(|configured| configured != ".");
+    if configured_remote.as_deref() != Some(remote) {
+        return Ok(branch.to_string());
+    }
+    let Some(merge) = branch_config_value(ctx, branch, "merge")? else {
+        return Ok(branch.to_string());
+    };
+    let Some(destination) = merge.strip_prefix("refs/heads/") else {
+        return Ok(branch.to_string());
+    };
+    if destination.is_empty() || validate_branch(destination).is_err() {
+        return Ok(branch.to_string());
+    }
+    let tracking = format!("refs/remotes/{remote}/{destination}");
+    let exists = GitCommand::read(
+        &ctx.root,
+        ["rev-parse", "--verify", "--quiet", tracking.as_str()],
+    )
+    .timeout(TIMEOUT_PROBE)
+    .run()
+    .is_ok_and(|out| !out.truncated);
+    if exists {
+        Ok(destination.to_string())
+    } else {
+        Ok(branch.to_string())
+    }
+}
+
 /// Push the current branch. Without an upstream, returns
 /// [`GitError::NoUpstream`] unless `set_upstream` is true, in which case
 /// `push -u <remote> <branch>` is used. Never forces.
@@ -403,16 +445,18 @@ pub fn push_with(
     if !set_upstream && !has_upstream {
         return Err(GitError::NoUpstream { branch });
     }
+    let destination = push_destination(ctx, &branch, &chosen_remote)?;
     let mut args = vec!["push".to_string()];
     if set_upstream {
         args.push("-u".to_string());
     }
     args.push(chosen_remote.clone());
-    args.push(branch.clone());
+    args.push(format!("refs/heads/{branch}:refs/heads/{destination}"));
     match run_network(ctx, args, opts) {
         Ok(()) => Ok(PushResult {
             remote: chosen_remote,
             branch,
+            destination,
             set_upstream,
         }),
         Err(GitError::Failed { code, stderr }) => {

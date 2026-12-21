@@ -412,3 +412,68 @@ fn pull_and_push_refuse_while_operation_in_progress() {
     assert!(err.to_string().contains("refusing to push"), "{err}");
     let _ = fixture.tmp;
 }
+
+#[test]
+fn push_refspec_cannot_be_forced_by_remote_push_config() {
+    let Some(fixture) = SyncFixture::new() else {
+        return;
+    };
+    git_ok(
+        &fixture.worker,
+        &["config", "remote.origin.push", "+refs/heads/*:refs/heads/*"],
+    );
+    let remote = fixture.commit_upstream("b.txt", "b\n", "remote commit", 1_704_067_260);
+    fixture.commit_local("w.txt", "w\n", "local commit", 1_704_067_320);
+    let ctx = discover(&fixture.worker).unwrap();
+    let err = push(&ctx, None, false).expect_err("non-fast-forward must be rejected");
+    assert!(
+        matches!(err, GitError::PushRejected { .. }),
+        "expected PushRejected, got {err:?}"
+    );
+    assert_eq!(
+        rev_parse(&fixture.bare, "refs/heads/main").as_deref(),
+        Some(remote.as_str()),
+        "remote must not be force-updated by push config"
+    );
+}
+
+#[test]
+fn push_succeeds_when_a_tag_shares_the_branch_name() {
+    let Some(fixture) = SyncFixture::new() else {
+        return;
+    };
+    let local = fixture.commit_local("w.txt", "w\n", "local commit", 1_704_067_260);
+    git_ok(&fixture.worker, &["tag", "main"]);
+    let ctx = discover(&fixture.worker).unwrap();
+    push(&ctx, None, false).expect("explicit branch refspec ignores the tag");
+    assert_eq!(
+        rev_parse(&fixture.bare, "refs/heads/main").as_deref(),
+        Some(local.as_str())
+    );
+}
+
+#[test]
+fn push_uses_upstream_branch_as_destination() {
+    let Some(fixture) = SyncFixture::new() else {
+        return;
+    };
+    git_ok(&fixture.worker, &["checkout", "-q", "-b", "feature"]);
+    git_ok(
+        &fixture.worker,
+        &["branch", "--set-upstream-to=origin/main", "feature"],
+    );
+    let local = fixture.commit_local("f.txt", "f\n", "feature commit", 1_704_067_260);
+    let ctx = discover(&fixture.worker).unwrap();
+    let result = push(&ctx, None, false).unwrap();
+    assert_eq!(result.remote, "origin");
+    assert_eq!(result.branch, "feature");
+    assert_eq!(
+        rev_parse(&fixture.bare, "refs/heads/main").as_deref(),
+        Some(local.as_str()),
+        "feature tracking origin/main pushes to main"
+    );
+    assert!(
+        rev_parse(&fixture.bare, "refs/heads/feature").is_none(),
+        "must not create a feature branch on the remote"
+    );
+}

@@ -2565,9 +2565,18 @@ fn push_dialog_with_bin(bin: &str, session: &str, repo: RepositoryContext) -> Di
             _ => return DialogOutcome::Cancelled,
         }
     };
+    let destination = match sync::push_destination(&repo, &branch, &remote) {
+        Ok(destination) => destination,
+        Err(error) => return DialogOutcome::Failed(error.to_string()),
+    };
+    let detail = if destination == branch {
+        format!("Push {branch} to {remote} and set it as upstream.")
+    } else {
+        format!("Push {branch} to {destination} on {remote} and set it as upstream.")
+    };
     let request = ConfirmRequest {
         title: "Push and set upstream?".to_string(),
-        detail: Some(format!("Push {branch} to {remote} and set it as upstream.")),
+        detail: Some(detail),
         confirm: "Push and set upstream".to_string(),
         danger: false,
     };
@@ -5477,6 +5486,38 @@ esac
         assert!(
             matches!(cancelled, DialogOutcome::Cancelled),
             "{cancelled:?}"
+        );
+    }
+
+    #[test]
+    fn push_dialog_names_the_upstream_destination_branch() {
+        let Some(fixture) = SyncFixture::new() else {
+            return;
+        };
+        git_ok(&fixture.worker, &["checkout", "-q", "-b", "feature"]);
+        git_ok(
+            &fixture.worker,
+            &["branch", "--set-upstream-to=origin/main", "feature"],
+        );
+        commit_file(&fixture.worker, "f.txt", "f\n", "feature");
+        let ctx = discover(&fixture.worker).unwrap();
+        let rex_dir = tempfile::tempdir().unwrap();
+        let log = rex_dir.path().join("rex-args.log");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\ncase \" $* \" in\n  *explorer_git_confirm*) printf '{{\"confirmed\":true}}\\n' ;;\n  *) exit 1 ;;\nesac\n",
+            log.display()
+        );
+        let rex = fake_rex(rex_dir.path(), &script);
+        let outcome = run_dialog_job_with_bin(
+            rex.to_str().unwrap(),
+            "session:s",
+            DialogJob::Push { repo: ctx.clone() },
+        );
+        assert!(matches!(outcome, DialogOutcome::Push { .. }), "{outcome:?}");
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            logged.contains("Push feature to main on origin"),
+            "confirm dialog must name the destination branch: {logged}"
         );
     }
 
