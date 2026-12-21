@@ -1013,3 +1013,46 @@ navigated from the sidebar and workspace pane.
 - **Nested tags on older Git**: `refs()` peels tags that `for-each-ref`
   leaves as `tag` on Git 2.39 with one batched `rev-parse <tag>^{}` for all
   such tags in the same query instead of one process per tag.
+
+---
+
+## 19. Remote sync (follow-up 2)
+
+Implemented on top of the workspace pane.
+
+- **Core** (`crates/core/src/git/sync.rs`): `remotes`, `branch_remote`,
+  `fetch` / `fetch_all` (`fetch --prune <remote>` or `--prune --all`),
+  `pull` (`--no-rebase --ff-only` default; `--rebase`; `--no-rebase --ff`),
+  `push` (`push <remote> <branch>` or `-u`; never `--force`,
+  `--force-with-lease`, or a `+refspec`), and `preferred_pull_strategy`
+  (`pull.rebase`, used only to order the diverged picker). A diverged
+  fast-forward reports `GitError::Diverged { ahead, behind }`
+  (`Branch has diverged: N ahead, M behind`); rebase/merge conflicts leave
+  the existing state files and map to `GitError::Conflict`; rejected
+  non-fast-forward pushes map to `GitError::PushRejected`. Pull/push refuse
+  detached HEAD and any in-progress operation.
+- **Network safety**: all commands run through `GitCommand` with the 120 s
+  `TIMEOUT_NETWORK` class and cooperative `CancelToken` killing the process
+  group. Auth is non-interactive: `GIT_TERMINAL_PROMPT=0`,
+  `GCM_INTERACTIVE=never`, a failing `GIT_ASKPASS`,
+  `SSH_ASKPASS` removed, and `-o BatchMode=yes` appended to the user's
+  `GIT_SSH_COMMAND` (or `ssh -o BatchMode=yes` when unset). Auth failures
+  return a terminal-fetch hint; `sanitize_remote_urls` strips userinfo from
+  every `scheme://...` URL in stderr, timeout arguments, notices, and JSON.
+- **Workspace**: Changes and Commit Graph headers carry Fetch, Pull, Push
+  and Fetch all. Fetch resolves the branch remote (picking among remotes or
+  Fetch all when ambiguous); Push without an upstream offers Push and set
+  upstream with a remote picker. Network jobs show
+  `fetching…`/`pulling…`/`pushing…` plus a clickable Cancel in the footer.
+  A diverged pull opens the rebase/merge picker; conflicts land in the
+  existing Continue/Abort banner.
+- **Sidebar Tab3**: the Repository header has a quiet `Fetch · Pull · Push`
+  row routed to the workspace pane through the open path and a new
+  `{"kind":"sync","action":...}` navigate target; the sidebar never writes.
+- **Tests**: local bare remotes (`file://` and plain paths) cover fetch
+  pruning/behind counts, fast-forward pull, diverged and clean/conflicting
+  rebase/merge, push fast-forward/rejection/set-upstream/multi-remote,
+  detached/in-progress refusal, mock auth-failure redaction, unreachable
+  `http://127.0.0.1:9/x.git`, fake-ssh timeout/cancel process-group kill,
+  dialog flows, footer Cancel, and Tab3 routing. No test touches the
+  network.

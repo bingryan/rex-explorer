@@ -673,6 +673,12 @@ filled/reversed hover box).
   the branch reads `Cherry-pick in progress · 2 conflicts` (count omitted at
   zero); clicking it opens the floating workspace, whose banner carries the
   Continue (only with no conflicts) and danger-confirmed Abort actions.
+  A quiet `Fetch · Pull · Push` row sits directly under the branch line;
+  clicking a link opens or reuses the floating workspace and routes the sync
+  action to it over the control socket (the sidebar never writes). The
+  workspace's Changes and Commit Graph headers also expose Fetch, Pull, Push
+  and Fetch all, with `fetching…`/`pulling…`/`pushing…` progress and a
+  clickable Cancel while a network job runs.
   Under the header, `▾ CHANGES N` (open by default, fold
   state memory-only like the other sections) lists `Staged / Unstaged /
   Untracked` counts (plus `Conflicted` when present) and up to 10 files as

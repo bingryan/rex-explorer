@@ -144,7 +144,22 @@ path. Worktree creation, removal (clean, non-main, non-current, no
 existing `explorer_git_input` / `explorer_git_confirm` dialogs and the
 per-repository lock keyed by the common git dir; Tab3's WORKTREES row menu
 also offers Open in new tab (`rex window new` in the same session) and
-Copy path. No new Lua action is required.
+Copy path. The Tab3 `Fetch · Pull · Push` row routes through the same open
+path with a `{"kind":"sync","action":"fetch"|"pull"|"push"|"fetch_all"}`
+navigate target; the workspace's Changes and Commit Graph headers expose
+the same actions. Fetch prunes (`--prune <remote>` or `--all` via Fetch
+all), Pull uses `--ff-only` first and offers a rebase/merge picker on
+divergence (preselected from `pull.rebase`, never skipping the picker),
+conflicts land in the Continue/Abort banner, and Push offers Push and set
+upstream (`-u`, picking among multiple remotes) and never forces. Network
+jobs use the `GitWriter` and per-repo lock with a 120 s timeout, report
+progress plus clickable Cancel in the footer (Cancel kills the process
+group), and run non-interactively: `GIT_TERMINAL_PROMPT=0`,
+`GCM_INTERACTIVE=never`, failing `GIT_ASKPASS`, removed `SSH_ASKPASS`,
+and `-o BatchMode=yes` appended to the user's `GIT_SSH_COMMAND`.
+Credentials are stripped from remote URLs before stderr, notices,
+timeout arguments, or JSON; authentication failures show a clear
+terminal-fetch hint. No new Lua action is required.
 
 The workspace pane has one `GitWriter` thread and one `GitReader` thread:
 writes serialize behind a per-repository `flock` lock (a held lock reports
