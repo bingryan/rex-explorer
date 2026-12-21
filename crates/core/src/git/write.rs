@@ -258,6 +258,198 @@ pub fn discard(ctx: &RepositoryContext, paths: &[RepoPath]) -> Result<(), GitErr
     )
 }
 
+/// Fresh facts about the current HEAD used to decide whether `Amend…` can be
+/// offered. `Detached` is allowed (the UI warns), merges and pushed commits
+/// are not amendable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AmendInfo {
+    pub head: Oid,
+    pub message: String,
+    pub detached: bool,
+    pub merge: bool,
+    pub pushed: bool,
+}
+
+/// Resolve HEAD's commit id, or `None` on an unborn branch.
+fn resolve_head_oid(ctx: &RepositoryContext) -> Result<Option<Oid>, GitError> {
+    let (code, out, stderr) =
+        GitCommand::read(&ctx.root, ["rev-parse", "--verify", "--quiet", "HEAD"])
+            .timeout(TIMEOUT_PROBE)
+            .run_unchecked()?;
+    match code {
+        Some(0) => {
+            if out.truncated {
+                return Err(GitError::Parse {
+                    what: "head",
+                    detail: "rev-parse output truncated".to_string(),
+                });
+            }
+            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            Oid::new(&text).map(Some)
+        }
+        Some(1) | Some(128) => Ok(None),
+        _ => Err(GitError::Failed { code, stderr }),
+    }
+}
+
+fn head_is_detached(ctx: &RepositoryContext) -> Result<bool, GitError> {
+    let (code, _, stderr) = GitCommand::read(&ctx.root, ["symbolic-ref", "--quiet", "HEAD"])
+        .timeout(TIMEOUT_PROBE)
+        .run_unchecked()?;
+    match code {
+        Some(0) => Ok(false),
+        Some(1) => Ok(true),
+        _ => Err(GitError::Failed { code, stderr }),
+    }
+}
+
+fn head_message_for(ctx: &RepositoryContext, oid: &Oid) -> Result<String, GitError> {
+    let out = GitCommand::read(
+        &ctx.root,
+        [
+            "show",
+            "--no-show-signature",
+            "-s",
+            "--format=%B",
+            oid.as_str(),
+        ],
+    )
+    .timeout(TIMEOUT_QUERY)
+    .run()?;
+    if out.truncated {
+        return Err(GitError::Parse {
+            what: "head message",
+            detail: "show output truncated".to_string(),
+        });
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .trim_end_matches('\n')
+        .to_string())
+}
+
+fn head_is_merge_oid(ctx: &RepositoryContext, oid: &Oid) -> Result<bool, GitError> {
+    let out = GitCommand::read(
+        &ctx.root,
+        ["rev-list", "--parents", "-n", "1", oid.as_str()],
+    )
+    .timeout(TIMEOUT_PROBE)
+    .run()?;
+    if out.truncated {
+        return Err(GitError::Parse {
+            what: "head parents",
+            detail: "rev-list output truncated".to_string(),
+        });
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    Ok(text.split_whitespace().count() > 2)
+}
+
+/// Whether HEAD is reachable from any remote-tracking branch or from the
+/// configured upstream. Pushed commits stay amendable only in a terminal
+/// (force push); the workspace never offers that.
+fn head_is_pushed_oid(ctx: &RepositoryContext, oid: &Oid) -> Result<bool, GitError> {
+    let out = GitCommand::read(&ctx.root, ["branch", "-r", "--contains", oid.as_str()])
+        .timeout(TIMEOUT_QUERY)
+        .run()?;
+    if out.truncated {
+        return Err(GitError::Parse {
+            what: "remote branches",
+            detail: "branch -r output truncated".to_string(),
+        });
+    }
+    if !String::from_utf8_lossy(&out.stdout).trim().is_empty() {
+        return Ok(true);
+    }
+    // Check the configured upstream explicitly too: it can point outside
+    // refs/remotes (for example a local branch or a non-standard refspec).
+    let (code, upstream, stderr) = GitCommand::read(
+        &ctx.root,
+        ["rev-parse", "--verify", "--quiet", "@{upstream}"],
+    )
+    .timeout(TIMEOUT_PROBE)
+    .run_unchecked()?;
+    match code {
+        Some(0) => {}
+        Some(1) | Some(128) => return Ok(false),
+        _ => return Err(GitError::Failed { code, stderr }),
+    }
+    if upstream.truncated {
+        return Err(GitError::Parse {
+            what: "upstream",
+            detail: "rev-parse output truncated".to_string(),
+        });
+    }
+    let (code, _, stderr) = GitCommand::read(
+        &ctx.root,
+        ["merge-base", "--is-ancestor", oid.as_str(), "@{upstream}"],
+    )
+    .timeout(TIMEOUT_QUERY)
+    .run_unchecked()?;
+    match code {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(GitError::Failed { code, stderr }),
+    }
+}
+
+/// Fresh availability facts for amending the last commit. `Ok(None)` means
+/// HEAD is unborn.
+pub fn amend_info(ctx: &RepositoryContext) -> Result<Option<AmendInfo>, GitError> {
+    let Some(head) = resolve_head_oid(ctx)? else {
+        return Ok(None);
+    };
+    let message = head_message_for(ctx, &head)?;
+    let detached = head_is_detached(ctx)?;
+    let merge = head_is_merge_oid(ctx, &head)?;
+    let pushed = head_is_pushed_oid(ctx, &head)?;
+    Ok(Some(AmendInfo {
+        head,
+        message,
+        detached,
+        merge,
+        pushed,
+    }))
+}
+
+/// Amend the last commit with `message` on stdin (`git commit --amend -F -`).
+/// No staged changes are required; if something is staged it joins the amended
+/// commit. The author is kept (`--no-reset-author`). All availability checks
+/// run again here, under the caller's repository lock: `expected_head` must
+/// still be HEAD (otherwise "HEAD changed, confirm again"), the repository
+/// must have no in-progress operation, HEAD must not be a merge, and HEAD must
+/// not be reachable from a remote-tracking ref or upstream.
+pub fn amend(ctx: &RepositoryContext, message: &str, expected_head: &Oid) -> Result<(), GitError> {
+    if message.trim().is_empty() {
+        return Err(failed("commit message is empty"));
+    }
+    in_progress::refuse_in_progress(ctx, "amend")?;
+    let Some(current) = resolve_head_oid(ctx)? else {
+        return Err(failed("cannot amend: HEAD has no commits yet"));
+    };
+    if &current != expected_head {
+        return Err(failed("HEAD changed, confirm again"));
+    }
+    if head_is_merge_oid(ctx, &current)? {
+        return Err(failed("cannot amend a merge commit"));
+    }
+    if head_is_pushed_oid(ctx, &current)? {
+        return Err(failed(
+            "already pushed — amending would require a force push",
+        ));
+    }
+    run_write(
+        ctx,
+        vec![
+            OsString::from("commit"),
+            OsString::from("--amend"),
+            OsString::from("--no-reset-author"),
+            OsString::from("-F"),
+            OsString::from("-"),
+        ],
+        Some(message.as_bytes().to_vec()),
+    )
+}
+
 /// Commit the staged index with `message` on stdin (`git commit -F -`).
 /// Empty/whitespace messages and an empty index are refused; hook and
 /// conflict failures surface as [`GitError`] with their stderr intact.

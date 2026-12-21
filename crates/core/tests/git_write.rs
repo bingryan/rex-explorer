@@ -727,3 +727,202 @@ fn index_lock_maps_to_lock_held() {
     );
     let _ = std::fs::remove_file(lock);
 }
+
+#[test]
+fn amend_message_only_keeps_author_and_updates_the_commit() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_with_commit(&root);
+    git_ok(&root, &["config", "user.name", "Changed Committer"]);
+    let ctx = discover(&root).unwrap();
+    let info = amend_info(&ctx).unwrap().expect("born HEAD");
+    assert_eq!(
+        info.head.as_str(),
+        git_ok(&root, &["rev-parse", "HEAD"]).trim()
+    );
+    assert_eq!(info.message, "init");
+    assert!(!info.detached && !info.merge && !info.pushed);
+    let old = info.head.clone();
+    amend(&ctx, "amended subject\n\nbody line\n", &old).unwrap();
+    let new = git_ok(&root, &["rev-parse", "HEAD"]).trim().to_string();
+    assert_ne!(old.as_str(), new, "amend creates a new commit id");
+    assert_eq!(
+        git_ok(&root, &["log", "-1", "--format=%B"]).trim(),
+        "amended subject\n\nbody line"
+    );
+    assert_eq!(
+        git_ok(&root, &["log", "-1", "--format=%an <%ae>"]).trim(),
+        "Test Author <test@example.com>",
+        "author is kept"
+    );
+    assert_eq!(
+        git_ok(&root, &["rev-list", "--count", "HEAD"]).trim(),
+        "1",
+        "still one commit"
+    );
+}
+
+#[test]
+fn amend_with_staged_changes_includes_them() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_with_commit(&root);
+    let ctx = discover(&root).unwrap();
+    let old = amend_info(&ctx).unwrap().unwrap().head;
+    std::fs::write(root.join("b.txt"), "b\n").unwrap();
+    stage(&ctx, &[path("b.txt")]).unwrap();
+    amend(&ctx, "with staged file", &old).unwrap();
+    let files = git_ok(&root, &["show", "--name-only", "--format=", "HEAD"]);
+    assert!(files.contains("b.txt"), "{files}");
+    assert_eq!(
+        git_ok(&root, &["status", "--porcelain"]).trim(),
+        "",
+        "index is clean after amend"
+    );
+}
+
+#[test]
+fn amend_info_reports_unborn_merge_pushed_and_detached() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    // Unborn HEAD.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("unborn");
+    init_empty_repo(&root);
+    let ctx = discover(&root).unwrap();
+    assert!(amend_info(&ctx).unwrap().is_none());
+    let bogus = Oid::new(&"a".repeat(40)).unwrap();
+    let err = amend(&ctx, "msg", &bogus).expect_err("unborn refused");
+    assert!(err.to_string().contains("no commits yet"), "{err}");
+
+    // Merge HEAD.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("merge");
+    init_with_commit(&root);
+    git_ok(&root, &["switch", "-q", "-c", "feature"]);
+    commit_file(&root, "f.txt", "f\n", "feature", 1_704_067_260);
+    git_ok(&root, &["switch", "-q", "main"]);
+    commit_file(&root, "m.txt", "m\n", "main", 1_704_067_320);
+    git_ok(&root, &["merge", "--no-ff", "-q", "-m", "merge", "feature"]);
+    let ctx = discover(&root).unwrap();
+    let info = amend_info(&ctx).unwrap().expect("born HEAD");
+    assert!(info.merge, "{info:?}");
+    let err = amend(&ctx, "msg", &info.head).expect_err("merge refused");
+    assert!(err.to_string().contains("merge"), "{err}");
+
+    // Pushed HEAD via a remote-tracking ref.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("pushed");
+    init_with_commit(&root);
+    let ctx = discover(&root).unwrap();
+    let head = amend_info(&ctx).unwrap().unwrap().head;
+    git_ok(
+        &root,
+        &["update-ref", "refs/remotes/origin/main", head.as_str()],
+    );
+    let info = amend_info(&ctx).unwrap().expect("born HEAD");
+    assert!(info.pushed, "{info:?}");
+    let err = amend(&ctx, "msg", &head).expect_err("pushed refused");
+    assert!(
+        err.to_string()
+            .contains("already pushed — amending would require a force push"),
+        "{err}"
+    );
+
+    // Detached HEAD is still amendable; the UI warns.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("detached");
+    init_with_commit(&root);
+    git_ok(&root, &["switch", "-q", "--detach", "HEAD"]);
+    let ctx = discover(&root).unwrap();
+    let info = amend_info(&ctx).unwrap().expect("born HEAD");
+    assert!(info.detached, "{info:?}");
+    amend(&ctx, "detached amend", &info.head).unwrap();
+    assert_eq!(
+        git_ok(&root, &["log", "-1", "--format=%s"]).trim(),
+        "detached amend"
+    );
+}
+
+#[test]
+fn amend_aborts_when_head_moved_or_was_pushed_or_operation_in_progress() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    // HEAD moved between dialog and write.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("moved");
+    init_with_commit(&root);
+    let ctx = discover(&root).unwrap();
+    let expected = amend_info(&ctx).unwrap().unwrap().head;
+    commit_file(&root, "b.txt", "b\n", "moved on", 1_704_067_260);
+    let err = amend(&ctx, "msg", &expected).expect_err("moved HEAD");
+    assert!(
+        err.to_string().contains("HEAD changed, confirm again"),
+        "{err}"
+    );
+
+    // HEAD pushed between dialog and write.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("pushed-late");
+    init_with_commit(&root);
+    let ctx = discover(&root).unwrap();
+    let expected = amend_info(&ctx).unwrap().unwrap().head;
+    git_ok(
+        &root,
+        &["update-ref", "refs/remotes/origin/main", expected.as_str()],
+    );
+    let err = amend(&ctx, "msg", &expected).expect_err("pushed late");
+    assert!(err.to_string().contains("already pushed"), "{err}");
+
+    // In-progress operation.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("in-progress");
+    init_with_commit(&root);
+    let ctx = discover(&root).unwrap();
+    let expected = amend_info(&ctx).unwrap().unwrap().head;
+    std::fs::write(root.join(".git/CHERRY_PICK_HEAD"), expected.as_str()).unwrap();
+    let err = amend(&ctx, "msg", &expected).expect_err("in-progress");
+    assert!(err.to_string().contains("cherry-pick in progress"), "{err}");
+}
+
+#[test]
+fn amend_rejects_empty_message_and_failing_hooks_without_moving_head() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_with_commit(&root);
+    let ctx = discover(&root).unwrap();
+    let expected = amend_info(&ctx).unwrap().unwrap().head;
+    let before = git_ok(&root, &["rev-parse", "HEAD"]);
+    let err = amend(&ctx, "  \n\t ", &expected).expect_err("empty message");
+    assert!(err.to_string().contains("empty"), "{err}");
+    let hook = root.join(".git/hooks/commit-msg");
+    std::fs::write(&hook, "#!/bin/sh\necho 'commit-msg says no' >&2\nexit 1\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let err = amend(&ctx, "should fail", &expected).expect_err("hook fails");
+    assert!(err.to_string().contains("commit-msg says no"), "{err}");
+    assert_eq!(
+        git_ok(&root, &["rev-parse", "HEAD"]),
+        before,
+        "HEAD unchanged"
+    );
+}
