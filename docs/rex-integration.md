@@ -84,6 +84,7 @@ evidence and adapt instead of guessing.
 | `explorer_git_confirm` | confirm dialog | UI-only: `rex.ui.pick` confirm/cancel for the workspace pane; danger dialogs list Cancel first; argument errors return `{ confirmed, why }`; a `rex.ui.pick` error escapes as a Lua error (Rex has no action error hook, so the Rust caller treats the failed call as no) |
 | `explorer_git_input` | input dialog | UI-only: `rex.ui.input` text input for the workspace pane; argument errors return `{ text, why }`; a `rex.ui.input` error escapes and is treated as no |
 | `explorer_git_pick` | picker dialog | UI-only: `rex.ui.pick` single choice for the workspace pane (merge mainline parent selection); `options` is a JSON list of `{ id, title }`; returns `{ id, why }`; errors return `{ id = nil, why }`, UI errors escape and are treated as no |
+| `explorer_pick` | picker dialog | UI-only: generic `rex.ui.pick` single choice for sidebar row menus; `title`, optional `placeholder`, and `items` as a JSON list (or Lua table) of `{ id, title, icon?, destructive? }`; returns `{ id, why }`; argument/availability errors return `{ id = nil, why }`, UI errors escape and are treated as no. Never runs the CLI or git |
 | `explorer_plugin_<id>` | none | Run a plugin-declared action through `plugin run <id>` |
 
 `explorer_panel` has a default binding (`panel_key`). `explorer_panel_menu` has
@@ -116,7 +117,12 @@ disabled through `setup`.
 
 The sidebar is a normal Rex terminal pane (`rex-explorer panel --refresh N`)
 managed by Rex. It supports Tab1 Workspace Explorer (`SPACES`, `AGENTS`,
-`HISTORY`, `PROJECTS`) and Tab2 Files plus a separate viewer pane. See
+`HISTORY`, `PROJECTS`), Tab2 Files plus a separate viewer pane, and Tab3 Git
+workspace summary. Right-clicking project, repository, or worktree rows (or
+pressing `m` on the selected row) opens native Rex pickers through
+`explorer_pick` / `explorer_git_input` / `explorer_git_confirm` on a dedicated
+panel dialog thread; pickers open centered in the Rex window. If the adapter
+is old and the action is missing, the footer suggests `rex config reload`. See
 `docs/right-sidebar.md` and `docs/panel-mouse.md` for layout, input, and
 lifecycle details.
 

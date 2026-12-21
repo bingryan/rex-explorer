@@ -13,6 +13,7 @@
 --   explorer_remove     pick a project, confirm, drop its registration only
 --   explorer_rename     pick a project, type a new name
 --   explorer_favorite   pick a project, toggle its favorite flag
+--   explorer_pick       generic UI-only picker for sidebar row menus
 --   explorer_status     split a status pane for the current project
 --   explorer_layout     open the configured layout in the project's session
 -- Refresh and discover arrive in Task 1.5.

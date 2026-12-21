@@ -489,9 +489,15 @@ words so the terms match what the app shows.
   expands/collapses repositories, the rest of the project row selects the
   project and opens or switches to its session, and a repository row selects
   the parent project and opens or reuses its tab. Right-clicking a project or
-  repository row opens a context menu for Open, Open in Files View,
-  Add/Remove Favorites, Rename…, and Remove Registration… (with confirmation;
-  files on disk are not deleted). Backspace edits inline rename input. Session,
+  repository row opens a native Rex picker (centered in the Rex window, not
+  at the clicked row) for Open, Open in Files View, Add/Remove Favorites,
+  Rename…, and Remove Registration… (with a danger confirmation; only the
+  registration is removed and files on disk are not deleted). The same picker
+  opens for the keyboard-selected row with `m`. The dialog runs on a dedicated
+  panel dialog thread through `rex do`, so it never blocks the `ActionWorker`;
+  a second menu request while one is open shows a footer notice. If the
+  running Rex adapter is old and lacks the action, the footer says to reload
+  Rex config (`rex config reload`) instead of failing silently. Session,
   window, agent, history, and project row activations are debounced 400 ms
   after completion so a rapid double-click cannot switch or resume multiple
   times. Rex actions run off the render loop; failures keep the frame and show
@@ -500,7 +506,7 @@ words so the terms match what the app shows.
   Tab2's file tree, Tab3's repository sections — three rows per notch. The
   panel also takes pointer motion (hand cursor only) and the small key set
   documented in `docs/panel-mouse.md` (selection with arrows/`j`/`k` + Enter,
-  `1`-`9`, PageUp/PageDown, `n`/`t`/`f`/`r`, Esc, Backspace); there is no drag.
+  `1`-`9`, PageUp/PageDown, `n`/`t`/`f`/`r`, `m`, Esc); there is no drag.
   (The content-area viewer is a separate pane and handles wheel to scroll
   its file.) The design and verification are in `docs/panel-mouse.md`.
 
@@ -717,10 +723,12 @@ filled/reversed hover box).
   `↑a ↓b` when nonzero, dim `locked`/`prunable` tags, and the parent dir dim
   when two worktree names collide. Clicking a row switches the floating Git
   workspace to that worktree (Changes view); clicking the `WORKTREES`
-  heading opens the workspace Worktrees view. Right-clicking a row opens the
-  context menu: Open in new tab (`rex window new` in the same session),
-  Remove… (only for clean, non-main, non-current worktrees; confirm dialog
-  then a locked `worktree remove` without `--force`), and Copy path. The
+  heading opens the workspace Worktrees view. Right-clicking a row (or
+  pressing `m` on the keyboard-selected row) opens a native Rex picker,
+  centered in the Rex window: Open in new tab (`rex window new` in the same
+  session), Remove… (only for clean, non-main, non-current worktrees; the
+  sidebar routes it to the workspace pane's confirm dialog and never writes
+  Git state), and Copy path. The
   worktree admin dir mtime is part of `RepoStamp`; the 5 s status probe runs
   at most one git process per worktree and only while the section is
   visible and expanded. The Changes view header also carries a `Worktrees`

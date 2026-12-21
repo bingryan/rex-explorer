@@ -4,7 +4,8 @@
 2026-12-17 for mouse-wheel scrolling in the file viewer and workspace
 content, plus the Workspace Explorer Tab1 row interactions, pointer motion
 (hand pointer), and the panel's small keyboard navigation/shortcut set;
-extended for the Tab1 project right-click context menu. Implements what
+extended for native Rex dialog context menus on Tab1 PROJECTS and Tab3
+WORKTREES rows. Implements what
 the archived V3 design spec (`docs/archive/rex-explorer-v3.md` §16 rule 8) asks
 for before a new Rex dependency.
 
@@ -31,9 +32,9 @@ The panel keeps all three bans:
   needed by the focused panel: Up/Down (and `k`/`j`) move the selection,
   Enter opens it, `1`–`9` jump to a visible row, PageUp/PageDown scroll the
   workspace, `n` starts a new session, `t`/`f` switch views, `r` refreshes,
-  Esc clears the selection, and Backspace deletes a character while renaming
-  from the project context menu. The viewer scrolls on the wheel and closes
-  on plain `q` or Esc. This is a deliberate, dated extension of the rule 3
+  Esc clears the selection, and `m` opens the native Rex picker for the
+  selected project/repository/worktree row. The viewer scrolls on the wheel
+  and closes on plain `q` or Esc. This is a deliberate, dated extension of the rule 3
   exception; no `crossterm` or alt-screen is introduced.
 
 What rule 3's *spirit* warned against — "a second notion of selected beside
@@ -162,8 +163,9 @@ mapping as the original panel:
 | PageUp/PageDown | scroll the Tab1 workspace 10 rows |
 | `n` / `t` / `f` / `r` | new session / Terminal view / Files view / refresh |
 | `s` | open/close the full keyboard-help screen (Esc or a click also closes it) |
+| `m` | open the native Rex picker for the keyboard-selected project/repository row (Tab1) or worktree row (Tab3); ignored when no matching row is selected |
 | Esc | close help or clear the selection; with no selection, focus this panel window's terminal block |
-| Right-click a project or repository row | open the project context menu at that cell; right-click elsewhere is ignored |
+| Right-click a project or repository row (Tab1) or worktree row (Tab3) | open the native Rex picker for that row; right-click elsewhere is ignored |
 
 `SgrReader::feed_inputs` returns left presses, motion, wheel notches, and the
 small key set in order; the panel's single input reader sends `PanelInput`
@@ -177,38 +179,55 @@ window rows, `AGENTS` rows, `HISTORY` rows, and `PROJECTS` rows) run on a
 single background worker and share a 400 ms debounce measured from completion
 of the previous action. A second click — including one queued while the
 previous `rex` command was running — is dropped, so a double-click switches
-once or resumes one history session instead of opening several. Folds, context
-menus, toolbar/view changes, and file-tree clicks are local and remain
-immediate. Failed background actions leave the frame intact and show the error
-in place of the shortcut footer for five seconds (and on stderr); transcript
-history is rescanned off the render loop with a per-file mtime cache.
+once or resumes one history session instead of opening several. Folds,
+toolbar/view changes, and file-tree clicks are local and remain immediate.
+Native row menus run their dialogs on a dedicated panel dialog thread through
+`rex do --json --autostart=false -s <session> …`, separate from the
+`ActionWorker`, so a picker waiting on the user never blocks other sidebar
+actions (and vice versa). Registry writes are performed on that dialog thread.
+Failed background actions leave the frame intact and show the error in place
+of the shortcut footer for five seconds (and on stderr); transcript history is
+rescanned off the render loop with a per-file mtime cache.
 
 Hover backgrounds and tooltips remain intentionally absent: motion is used
 only for the hand pointer, matching the user's no-filled-hover-box decision.
 Selected/keyboard state is glyph colour/bold plus the leading `›` marker.
 
-### Project context menu
+### Native row menus (Tab1 PROJECTS, Tab3 WORKTREES)
 
-Right-clicking a `PROJECTS` row (or one of its repository rows) opens a
-memory-only modal popup anchored at the click cell and clamped inside the
-pane. The popup blanks the rows it covers and replaces their hit targets with
-`PanelTarget::MenuItem` spans, so clicks cannot fall through to the panel
-underneath. Its items are:
+Right-clicking a `PROJECTS` row (or one of its repository rows), or pressing
+`m` on the keyboard-selected row, opens a native Rex picker (`rex.ui.pick`,
+registered as the UI-only `explorer_pick` Lua action). Rex pickers open
+centered in the Rex window, not at the clicked row or cell. The picker runs
+through `rex do --json --autostart=false -s <session>` on a dedicated panel
+dialog thread; one dialog at a time, and a second request while one is open
+shows a `a dialog is already open` notice in the footer. The `ActionWorker`
+stays free while the dialog waits.
+
+Tab1 project/repository items and effects:
 
 | Item | Action |
 |---|---|
 | Open | same as a left-click on the project row: remember selection and run `explorer_open` |
 | Open in Files View | remember selection, switch Tab2, clear the shown file/folds |
-| Add to Favorites / Remove from Favorites | toggle the registry favorite flag |
-| Rename… | inline input prefilled with the current name; type/Backspace edit, Enter saves through the registry, Esc cancels; selection/project-open keys follow the new name |
-| Remove Registration… | opens a confirmation modal whose default is Cancel and whose confirm row says files on disk are NOT deleted; confirming removes only the registry row and clears the selection if needed |
-| Cancel | close the menu |
+| Add to Favorites / Remove from Favorites | toggle the registry favorite flag on the dialog thread |
+| Rename… | opens `explorer_git_input` (title `Rename project`, prefilled with the current name); non-empty, changed names rename through the registry on the dialog thread; blank or unchanged names do nothing |
+| Remove Registration… | opens `explorer_git_confirm` with `danger = true` (Cancel listed first) and detail `Only the registration is removed; files on disk are not deleted.`; confirming removes only the registry row and clears the selection if needed |
+| Cancel | closes the picker and changes nothing |
 
-Up/Down (and `k`/`j`) move the menu selection; Enter activates it; Esc closes;
-a click on an item activates it; a click outside (or a right-click) closes the
-menu without firing the row behind it. `ConfirmRemove` starts with Cancel
-selected. The popup and its menus are intentionally not persisted across a
-panel restart.
+Tab3 WORKTREES items and effects:
+
+| Item | Action |
+|---|---|
+| Open in new tab | run `rex window new` in the same session |
+| Remove… | shown only for clean, non-main, non-current worktrees; routes to the Git workspace pane's worktree-remove confirmation (the sidebar never writes Git state) |
+| Copy path | copy the worktree path |
+| Cancel | closes the picker and changes nothing |
+
+Cancel, Esc, a `why` reason, timeout, or bad JSON all change nothing. If the
+running Rex adapter does not register the dialog action yet (an old config not
+reloaded), the footer shows ``reload Rex config (`rex config reload`) to
+enable menus`` instead of failing silently. No menu box is drawn inside the panel.
 
 ## View clicks
 
@@ -285,11 +304,13 @@ the pane cannot be reached.
   repository-row selection, pane counts, active markers, absence of the old
   bottom selected context, footer anchoring across scrolling, viewport
   clamping, long-row truncation at 24/30/56 columns, empty states, and the
-  Tab1/Tab2 boundary. Context-menu tests cover the overlaid action box and hit
-  replacement, the remove-confirmation warning, keyboard navigation/
-  confirmation, inline rename editing, and clicks outside the menu not
-  activating the underlying row; `mouse.rs` tests cover right-press
-  classification and Backspace parsing. Debounce tests cover the
+  Tab1/Tab2 boundary. Native-menu tests cover the generic Lua picker, the
+  dedicated dialog-thread worker against a fake `rex` binary (open, Files
+  View, favorite toggle, rename prefill/same/blank/cancel, danger confirm
+  remove, cancel paths, repository and worktree rows, missing-action reload
+  hint, second-request notice, ActionWorker staying free while a dialog
+  waits), and the render check that no drawn menu box remains; `mouse.rs`
+  tests cover right-press classification. Debounce tests cover the
   completion-based 400 ms window and target classification. Fake `RexClient`
   tests cover in-flight rejection, completion-based debounce, failed-action
   results without focus, worker dispatch for switch/focus/viewer/restore, and
