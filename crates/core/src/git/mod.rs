@@ -17,6 +17,7 @@ pub mod diff;
 pub mod error;
 pub mod exec;
 pub mod graph;
+pub mod in_progress;
 pub mod refs;
 pub mod repo;
 pub mod status;
@@ -28,6 +29,9 @@ pub use diff::{DiffPair, DiffSide, LoadedBlob, MAX_DIFF_BYTES, load_side, load_s
 pub use error::GitError;
 pub use exec::{GIT_BIN_ENV, GitAccess, GitCommand, GitOutput};
 pub use graph::{GraphBuilder, GraphCell, GraphRow, graph_rows};
+pub use in_progress::{
+    InProgress, InProgressKind, abort_operation, conflict_count, continue_operation, detect,
+};
 pub use refs::{GitRef, GitStash, RefKind};
 pub use repo::{
     Head, Oid, RepoPath, RepoStamp, RepositoryContext, Upstream, decorations, discover,

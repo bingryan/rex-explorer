@@ -12,6 +12,7 @@ use std::path::Component;
 
 use super::error::GitError;
 use super::exec::{GitCommand, TIMEOUT_PROBE};
+use super::in_progress;
 use super::repo::{Oid, RepoPath, RepositoryContext};
 use super::status;
 
@@ -67,28 +68,11 @@ fn run_write(
     command.run().map(|_| ())
 }
 
-/// Name of the first in-progress operation recorded in the worktree's own
-/// git dir, for the write guard below. The full detector lives in
-/// `in_progress`; this local probe keeps history actions self-contained.
-fn in_progress_label(ctx: &RepositoryContext) -> Option<&'static str> {
-    let dir = &ctx.git_dir;
-    if dir.join("REVERT_HEAD").exists() {
-        Some("revert")
-    } else if dir.join("CHERRY_PICK_HEAD").exists() {
-        Some("cherry-pick")
-    } else if dir.join("MERGE_HEAD").exists() {
-        Some("merge")
-    } else if dir.join("rebase-merge").is_dir() || dir.join("rebase-apply").is_dir() {
-        Some("rebase")
-    } else {
-        None
-    }
-}
-
 fn refuse_in_progress(ctx: &RepositoryContext, action: &str) -> Result<(), GitError> {
-    if let Some(operation) = in_progress_label(ctx) {
+    if let Some(operation) = in_progress::detect(ctx) {
         return Err(failed(format!(
-            "refusing to {action}: {operation} in progress; continue or abort it first"
+            "refusing to {action}: {} in progress; continue or abort it first",
+            operation.kind.command()
         )));
     }
     Ok(())
@@ -117,12 +101,12 @@ fn history_args(
 fn run_history_action(
     ctx: &RepositoryContext,
     args: Vec<OsString>,
-    state_file: &str,
+    expected: in_progress::InProgressKind,
 ) -> Result<(), GitError> {
     match GitCommand::write(&ctx.root, args).run() {
         Ok(_) => Ok(()),
         Err(GitError::Failed { code, stderr }) => {
-            if ctx.git_dir.join(state_file).exists() {
+            if in_progress::detect(ctx).is_some_and(|operation| operation.kind == expected) {
                 Err(GitError::Conflict { stderr })
             } else {
                 Err(GitError::Failed { code, stderr })
@@ -138,7 +122,7 @@ fn run_history_action(
 pub fn revert(ctx: &RepositoryContext, oid: &Oid, mainline: Option<u32>) -> Result<(), GitError> {
     refuse_in_progress(ctx, "revert")?;
     let args = history_args("revert", oid, mainline)?;
-    run_history_action(ctx, args, "REVERT_HEAD")
+    run_history_action(ctx, args, in_progress::InProgressKind::Revert)
 }
 
 /// Cherry-pick `oid` with `git cherry-pick --no-edit`. Merge commits require
@@ -150,7 +134,7 @@ pub fn cherry_pick(
 ) -> Result<(), GitError> {
     refuse_in_progress(ctx, "cherry-pick")?;
     let args = history_args("cherry-pick", oid, mainline)?;
-    run_history_action(ctx, args, "CHERRY_PICK_HEAD")
+    run_history_action(ctx, args, in_progress::InProgressKind::CherryPick)
 }
 
 /// Switch to an existing branch with `git switch <branch>` (never forced;
