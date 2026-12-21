@@ -107,7 +107,13 @@ fn run_history_action(
         Ok(_) => Ok(()),
         Err(GitError::Failed { code, stderr }) => {
             if in_progress::detect(ctx).is_some_and(|operation| operation.kind == expected) {
-                Err(GitError::Conflict { stderr })
+                if in_progress::is_empty_operation(ctx).unwrap_or(false) {
+                    Err(GitError::Empty {
+                        operation: expected.command().to_string(),
+                    })
+                } else {
+                    Err(GitError::Conflict { stderr })
+                }
             } else {
                 Err(GitError::Failed { code, stderr })
             }

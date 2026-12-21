@@ -67,6 +67,11 @@ impl InProgressKind {
             _ => None,
         }
     }
+
+    /// Whether an empty continuation can be skipped (`cherry-pick --skip`).
+    pub fn skip_available(self) -> bool {
+        matches!(self, InProgressKind::CherryPick | InProgressKind::Revert)
+    }
 }
 
 /// One detected in-progress operation.
@@ -132,6 +137,25 @@ pub fn detect(ctx: &RepositoryContext) -> Option<InProgress> {
 /// Number of unmerged paths in the worktree (requires one status run).
 pub fn conflict_count(ctx: &RepositoryContext) -> Result<usize, GitError> {
     Ok(status(ctx)?.conflicted.len())
+}
+
+/// Whether the in-progress cherry-pick/revert would commit an empty result:
+/// the state file is present, no conflicts remain, and nothing is staged
+/// relative to HEAD (for example a patch that is already applied).
+pub fn is_empty_operation(ctx: &RepositoryContext) -> Result<bool, GitError> {
+    let Some(operation) = detect(ctx) else {
+        return Ok(false);
+    };
+    if !operation.kind.skip_available() || conflict_count(ctx)? > 0 {
+        return Ok(false);
+    }
+    let (code, _, stderr) =
+        GitCommand::read(&ctx.root, ["diff", "--cached", "--quiet"]).run_unchecked()?;
+    match code {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(GitError::Failed { code, stderr }),
+    }
 }
 
 fn failed(message: impl Into<String>) -> GitError {
@@ -204,4 +228,13 @@ pub fn abort_operation(ctx: &RepositoryContext, expected: InProgressKind) -> Res
         )));
     }
     run_operation(ctx, [expected.command(), "--abort"])
+}
+
+/// Skip the current empty cherry-pick/revert entry (`<op> --skip`).
+pub fn skip_operation(ctx: &RepositoryContext, expected: InProgressKind) -> Result<(), GitError> {
+    expect_operation(ctx, expected)?;
+    if !expected.skip_available() {
+        return Err(failed(format!("cannot skip {}", expected.command())));
+    }
+    run_operation(ctx, [expected.command(), "--skip"])
 }

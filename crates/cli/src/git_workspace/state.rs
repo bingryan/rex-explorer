@@ -336,15 +336,19 @@ pub struct FileDiffView {
 pub struct InProgressState {
     pub kind: Option<InProgressKind>,
     pub conflicts: Option<usize>,
+    /// Cherry-pick/revert with no conflicts and nothing staged vs HEAD.
+    pub empty: bool,
     pub generation: Option<u64>,
     pub loading: bool,
 }
 
 impl InProgressState {
-    /// `Continue` is offered only when the operation is detected and no
-    /// conflicted paths remain.
+    /// `Continue` is offered only when the operation is detected, no
+    /// conflicted paths remain, and the result is not empty.
     pub fn continue_enabled(&self) -> bool {
-        self.kind.is_some_and(|kind| kind.continue_available()) && self.conflicts == Some(0)
+        !self.empty
+            && self.kind.is_some_and(|kind| kind.continue_available())
+            && self.conflicts == Some(0)
     }
 }
 

@@ -18,6 +18,8 @@ pub enum GitError {
     LockHeld { lock: PathBuf },
     #[error("git conflict: {stderr}")]
     Conflict { stderr: String },
+    #[error("{operation} is empty")]
+    Empty { operation: String },
     #[error("git failed (code {code:?}): {stderr}")]
     Failed { code: Option<i32>, stderr: String },
     #[error("git parse error ({what}): {detail}")]
@@ -36,6 +38,7 @@ impl GitError {
             GitError::Timeout { .. } => "Timeout",
             GitError::LockHeld { .. } => "LockHeld",
             GitError::Conflict { .. } => "Conflict",
+            GitError::Empty { .. } => "Empty",
             GitError::Failed { .. } => "Failed",
             GitError::Parse { .. } => "Parse",
             GitError::Io(_) => "Io",

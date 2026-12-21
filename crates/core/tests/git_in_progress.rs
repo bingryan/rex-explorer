@@ -3,6 +3,7 @@ mod git_fixtures;
 use git_fixtures::*;
 use rex_explorer_core::git::in_progress::{
     InProgressKind, abort_operation, conflict_count, continue_operation, detect,
+    is_empty_operation, skip_operation,
 };
 use rex_explorer_core::git::repo::{Oid, RepoPath, RepositoryContext, discover};
 use rex_explorer_core::git::status::status;
@@ -430,4 +431,74 @@ fn am_in_progress_is_am_and_refuses_continue_and_abort() {
     );
 
     git_ok(&root, &["am", "--abort"]);
+}
+
+#[test]
+fn empty_cherry_pick_reports_empty_and_skip_clears_state() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    commit_file(&root, "a.txt", "base\n", "base", 1_704_067_200);
+    git_ok(&root, &["checkout", "-q", "-b", "feature"]);
+    let feature = commit_file(&root, "b.txt", "b\n", "add b", 1_704_067_260);
+    git_ok(&root, &["checkout", "-q", "main"]);
+    let ctx = discover(&root).unwrap();
+    let feature = Oid::new(&feature).unwrap();
+    cherry_pick(&ctx, &feature, None).unwrap();
+    let head = git_ok(&root, &["rev-parse", "HEAD"]).trim().to_string();
+
+    let err = cherry_pick(&ctx, &feature, None).expect_err("already applied");
+    assert!(
+        matches!(err, rex_explorer_core::git::GitError::Empty { .. }),
+        "expected Empty, got {err:?}"
+    );
+    assert_eq!(
+        detect(&ctx).map(|op| op.kind),
+        Some(InProgressKind::CherryPick)
+    );
+    assert_eq!(conflict_count(&ctx).unwrap(), 0);
+    assert!(
+        is_empty_operation(&ctx).unwrap(),
+        "state present, zero conflicts, nothing staged vs HEAD"
+    );
+
+    skip_operation(&ctx, InProgressKind::CherryPick).unwrap();
+    assert!(detect(&ctx).is_none(), "skip clears CHERRY_PICK_HEAD");
+    assert_eq!(
+        git_ok(&root, &["rev-parse", "HEAD"]).trim(),
+        head,
+        "skip leaves HEAD unchanged"
+    );
+    assert_eq!(git_ok(&root, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn empty_revert_after_conflict_resolution_is_detected_and_skipped() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let (_tmp, ctx, feature) = conflicting_repo();
+    let err = revert(&ctx, &feature, None).expect_err("conflict");
+    assert!(matches!(
+        err,
+        rex_explorer_core::git::GitError::Conflict { .. }
+    ));
+    assert_eq!(detect(&ctx).map(|op| op.kind), Some(InProgressKind::Revert));
+    // Resolve the conflict to HEAD: the revert becomes empty in place.
+    resolve_conflict(&ctx, "main\n");
+    assert_eq!(conflict_count(&ctx).unwrap(), 0);
+    assert!(
+        is_empty_operation(&ctx).unwrap(),
+        "REVERT_HEAD with zero conflicts and nothing staged is empty"
+    );
+    let head = git_ok(&ctx.root, &["rev-parse", "HEAD"]).trim().to_string();
+    skip_operation(&ctx, InProgressKind::Revert).unwrap();
+    assert!(detect(&ctx).is_none(), "revert --skip clears REVERT_HEAD");
+    assert_eq!(git_ok(&ctx.root, &["rev-parse", "HEAD"]).trim(), head);
+    assert_eq!(git_ok(&ctx.root, &["status", "--porcelain"]), "");
 }

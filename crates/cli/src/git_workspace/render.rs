@@ -7,6 +7,7 @@
 //! through [`sanitize_terminal_line`] before any styling is added.
 
 use rex_explorer_core::git::commit::CommitDetail;
+use rex_explorer_core::git::in_progress::InProgressKind;
 use rex_explorer_core::git::refs::{GitRef, RefKind};
 use rex_explorer_core::git::repo::{Oid, RepoPath};
 use rex_explorer_core::git::status::FileChange;
@@ -95,6 +96,7 @@ pub enum CompareAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BannerAction {
     Continue,
+    Skip,
     Abort,
 }
 
@@ -306,7 +308,15 @@ fn banner_content(
     let mut content = String::new();
     let mut spans = Vec::new();
     let mut col = pad;
-    let prefix = format!("{} in progress", kind.label());
+    let empty = state.in_progress.empty && kind.skip_available();
+    let prefix = if empty {
+        match kind {
+            InProgressKind::CherryPick => "Cherry-pick is empty (already applied)".to_string(),
+            _ => format!("{} is empty", kind.label()),
+        }
+    } else {
+        format!("{} in progress", kind.label())
+    };
     let budget = max_col.saturating_sub(col);
     let fitted = truncate_plain(&prefix, budget);
     content.push_str(&palette.notice(NoticeKind::Waiting, &fitted));
@@ -321,20 +331,30 @@ fn banner_content(
         content.push_str(&palette.meta(&fitted));
         return (content, spans);
     }
-    let conflict_text = match state.in_progress.conflicts {
-        Some(1) => " · 1 conflict".to_string(),
-        Some(count) => format!(" · {count} conflicts"),
-        None => " · checking conflicts…".to_string(),
-    };
-    let budget = max_col.saturating_sub(col);
-    let fitted = truncate_plain(&conflict_text, budget);
-    content.push_str(&palette.meta(&fitted));
-    col += chars_len(&fitted);
+    if !empty {
+        let conflict_text = match state.in_progress.conflicts {
+            Some(1) => " · 1 conflict".to_string(),
+            Some(count) => format!(" · {count} conflicts"),
+            None => " · checking conflicts…".to_string(),
+        };
+        let budget = max_col.saturating_sub(col);
+        let fitted = truncate_plain(&conflict_text, budget);
+        content.push_str(&palette.meta(&fitted));
+        col += chars_len(&fitted);
+    }
     let continue_enabled = state.in_progress.continue_enabled();
-    for (action, label, enabled) in [
-        (BannerAction::Continue, "Continue", continue_enabled),
-        (BannerAction::Abort, "Abort", kind.abort_available()),
-    ] {
+    let actions: &[(BannerAction, &str, bool)] = if empty {
+        &[
+            (BannerAction::Skip, "Skip", true),
+            (BannerAction::Abort, "Abort", kind.abort_available()),
+        ]
+    } else {
+        &[
+            (BannerAction::Continue, "Continue", continue_enabled),
+            (BannerAction::Abort, "Abort", kind.abort_available()),
+        ]
+    };
+    for &(action, label, enabled) in actions {
         if col + 3 + chars_len(label) > max_col {
             break;
         }
@@ -4727,6 +4747,7 @@ mod tests {
         state.in_progress = crate::git_workspace::state::InProgressState {
             kind: Some(InProgressKind::CherryPick),
             conflicts: Some(2),
+            empty: false,
             generation: Some(1),
             loading: false,
         };
@@ -4792,6 +4813,7 @@ mod tests {
             state.in_progress = crate::git_workspace::state::InProgressState {
                 kind: Some(kind),
                 conflicts: Some(0),
+                empty: false,
                 generation: Some(1),
                 loading: false,
             };
@@ -4804,6 +4826,40 @@ mod tests {
                 banner_action_at(&state, 120, BANNER_ROW, 2),
                 None,
                 "no clickable actions for {kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn banner_empty_operation_offers_skip_and_abort() {
+        let mut state = changes_state();
+        for (kind, text) in [
+            (
+                InProgressKind::CherryPick,
+                "Cherry-pick is empty (already applied) · Skip · Abort",
+            ),
+            (InProgressKind::Revert, "Revert is empty · Skip · Abort"),
+        ] {
+            state.in_progress = crate::git_workspace::state::InProgressState {
+                kind: Some(kind),
+                conflicts: Some(0),
+                empty: true,
+                generation: Some(1),
+                loading: false,
+            };
+            let frame = render_frame(&state, 120, 12, false);
+            let banner = strip_ansi(rows_of(&frame)[BANNER_ROW]);
+            assert!(banner.contains(text), "{banner}");
+            assert!(!banner.contains("Continue"), "{banner}");
+            let skip_col = banner.find("Skip").unwrap();
+            assert_eq!(
+                banner_action_at(&state, 120, BANNER_ROW, skip_col),
+                Some(BannerAction::Skip)
+            );
+            let abort_col = banner.find("Abort").unwrap();
+            assert_eq!(
+                banner_action_at(&state, 120, BANNER_ROW, abort_col),
+                Some(BannerAction::Abort)
             );
         }
     }

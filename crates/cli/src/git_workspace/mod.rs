@@ -1207,6 +1207,7 @@ fn perform_compare_action(state: &mut GitWorkspaceState, action: render::Compare
 
 fn perform_banner_action(
     state: &mut GitWorkspaceState,
+    writer: &ops::GitWriter,
     dialog_tx: &std::sync::mpsc::Sender<ops::DialogOutcome>,
     session: &str,
     action: render::BannerAction,
@@ -1215,6 +1216,9 @@ fn perform_banner_action(
     let Some(kind) = state.in_progress.kind else {
         return false;
     };
+    if !kind.continue_available() {
+        return false;
+    }
     let job = match action {
         render::BannerAction::Continue => {
             if !state.in_progress.continue_enabled() {
@@ -1237,6 +1241,18 @@ fn perform_banner_action(
             repo: state.repo.clone(),
             kind,
         },
+        render::BannerAction::Skip => {
+            let _ = ops::submit_write(
+                state,
+                writer,
+                ops::WriteJob::SkipOperation {
+                    repo: state.repo.clone(),
+                    kind,
+                },
+                now,
+            );
+            return true;
+        }
     };
     let _ = ops::start_dialog(state, dialog_tx, session, job, now);
     true
@@ -1770,10 +1786,11 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                         continue;
                     }
                     match result {
-                        Ok((kind, conflicts)) => {
+                        Ok((kind, conflicts, empty)) => {
                             state.in_progress = state::InProgressState {
                                 kind,
                                 conflicts,
+                                empty,
                                 generation: Some(generation),
                                 loading: false,
                             };
@@ -2242,6 +2259,7 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                         {
                             redraw = perform_banner_action(
                                 &mut state,
+                                &writer,
                                 &dialog_tx,
                                 &session,
                                 action,
@@ -3609,13 +3627,16 @@ mod tests {
         state.in_progress = state::InProgressState {
             kind: Some(rex_explorer_core::git::in_progress::InProgressKind::CherryPick),
             conflicts: Some(2),
+            empty: false,
             generation: Some(1),
             loading: false,
         };
         let (dialog_tx, _dialog_rx) = std::sync::mpsc::channel();
+        let writer = ops::GitWriter::spawn();
         let now = Instant::now();
         assert!(perform_banner_action(
             &mut state,
+            &writer,
             &dialog_tx,
             "session:s",
             render::BannerAction::Continue,
@@ -3627,6 +3648,31 @@ mod tests {
             notice.message.contains("resolve 2 conflicted files"),
             "{notice:?}"
         );
+    }
+
+    #[test]
+    fn banner_skip_submits_write_without_dialog() {
+        let mut state = test_state();
+        state.in_progress = state::InProgressState {
+            kind: Some(rex_explorer_core::git::in_progress::InProgressKind::CherryPick),
+            conflicts: Some(0),
+            empty: true,
+            generation: Some(1),
+            loading: false,
+        };
+        let (dialog_tx, _dialog_rx) = std::sync::mpsc::channel();
+        let writer = ops::GitWriter::spawn();
+        let now = Instant::now();
+        assert!(perform_banner_action(
+            &mut state,
+            &writer,
+            &dialog_tx,
+            "session:s",
+            render::BannerAction::Skip,
+            now,
+        ));
+        assert!(!state.op.dialog_open, "Skip does not open a dialog");
+        assert!(state.op.running, "Skip submits a write immediately");
     }
 
     #[test]

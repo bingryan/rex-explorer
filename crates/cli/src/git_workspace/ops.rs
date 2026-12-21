@@ -160,6 +160,10 @@ pub enum WriteJob {
         repo: RepositoryContext,
         kind: InProgressKind,
     },
+    SkipOperation {
+        repo: RepositoryContext,
+        kind: InProgressKind,
+    },
 }
 
 impl WriteJob {
@@ -177,7 +181,8 @@ impl WriteJob {
             | WriteJob::CheckoutBranch { repo, .. }
             | WriteJob::CheckoutDetached { repo, .. }
             | WriteJob::ContinueOperation { repo, .. }
-            | WriteJob::AbortOperation { repo, .. } => &repo.root,
+            | WriteJob::AbortOperation { repo, .. }
+            | WriteJob::SkipOperation { repo, .. } => &repo.root,
         }
     }
 
@@ -214,6 +219,7 @@ impl WriteJob {
                 format!("continued {}", kind.command())
             }
             WriteJob::AbortOperation { kind, .. } => format!("aborted {}", kind.command()),
+            WriteJob::SkipOperation { kind, .. } => format!("skipped {}", kind.command()),
         }
     }
 
@@ -262,6 +268,7 @@ impl WriteJob {
                 in_progress::continue_operation(&repo, kind)
             }
             WriteJob::AbortOperation { repo, kind } => in_progress::abort_operation(&repo, kind),
+            WriteJob::SkipOperation { repo, kind } => in_progress::skip_operation(&repo, kind),
         };
         result.map(|()| label).map_err(|error| error.to_string())
     }
@@ -504,7 +511,7 @@ pub enum ReadResult {
     OperationStatus {
         generation: u64,
         repo_root: PathBuf,
-        result: Result<(Option<InProgressKind>, Option<usize>), String>,
+        result: Result<(Option<InProgressKind>, Option<usize>, bool), String>,
     },
 }
 
@@ -633,11 +640,13 @@ impl GitReader {
                     ReadJob::OperationStatus { generation, repo } => {
                         let repo_root = repo.root.clone();
                         let result = match in_progress::detect(&repo) {
-                            Some(operation) => Ok((
-                                Some(operation.kind),
-                                in_progress::conflict_count(&repo).ok(),
-                            )),
-                            None => Ok((None, None)),
+                            Some(operation) => {
+                                let conflicts = in_progress::conflict_count(&repo).ok();
+                                let empty = conflicts == Some(0)
+                                    && in_progress::is_empty_operation(&repo).unwrap_or(false);
+                                Ok((Some(operation.kind), conflicts, empty))
+                            }
+                            None => Ok((None, None, false)),
                         };
                         ReadResult::OperationStatus {
                             generation,
@@ -4486,6 +4495,36 @@ esac
             std::fs::read_to_string(ctx.root.join("a.txt")).unwrap(),
             "resolved\n"
         );
+    }
+
+    #[test]
+    fn skip_write_job_skips_empty_cherry_pick() {
+        if !git_available() {
+            return;
+        }
+        let (_tmp, ctx) = test_repo();
+        git_ok(&ctx.root, &["checkout", "-q", "-b", "feature"]);
+        std::fs::write(ctx.root.join("b.txt"), "b\n").unwrap();
+        git_ok(&ctx.root, &["add", "b.txt"]);
+        git_ok(&ctx.root, &["commit", "-q", "-m", "add b"]);
+        let feature = Oid::new(git_stdout(&ctx.root, &["rev-parse", "HEAD"]).trim()).unwrap();
+        git_ok(&ctx.root, &["checkout", "-q", "main"]);
+        write::cherry_pick(&ctx, &feature, None).unwrap();
+        let err = write::cherry_pick(&ctx, &feature, None).expect_err("already applied");
+        assert!(
+            matches!(err, rex_explorer_core::git::GitError::Empty { .. }),
+            "expected Empty, got {err:?}"
+        );
+
+        let writer = GitWriter::spawn();
+        assert!(writer.submit(WriteJob::SkipOperation {
+            repo: ctx.clone(),
+            kind: InProgressKind::CherryPick,
+        }));
+        let completion = writer.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(completion.result.is_ok(), "{completion:?}");
+        assert_eq!(completion.label, "skipped cherry-pick");
+        assert!(in_progress::detect(&ctx).is_none());
     }
 
     #[test]
