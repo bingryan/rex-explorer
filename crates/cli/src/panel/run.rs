@@ -377,8 +377,6 @@ pub(crate) fn run_panel_with_client(
                 let mut selected: Option<PanelTarget> = None;
                 let mut action_gate = ActionGate::new();
                 let mut help_open = false;
-                let mut project_menu: Option<ProjectMenu> = None;
-                let mut worktree_menu: Option<WorktreeMenu> = None;
                 let mut mouse_at: Option<crate::mouse::Click> = None;
                 let mut pointer_shape: &'static str = "default";
                 let mut last_hits: Vec<HitRow>;
@@ -632,33 +630,6 @@ pub(crate) fn run_panel_with_client(
                             mouse_at.map(|click| (click.row, click.col)),
                         )
                     };
-                    // Close a stale context menu if the project disappeared
-                    // (removed elsewhere) or the view changed underneath it.
-                    if let Some(menu) = &project_menu {
-                        let title = menu.project().to_string();
-                        if help_open
-                            || view != PanelView::Terminal
-                            || !model.projects.iter().any(|project| project.name == title)
-                        {
-                            project_menu = None;
-                        }
-                    }
-                    if let Some(menu) = &worktree_menu {
-                        let still_present = matches!(
-                            &model.git,
-                            GitHeader::Repository(info)
-                                if info.worktrees.iter().any(|worktree| worktree.path == menu.path)
-                        );
-                        if help_open || view != PanelView::Git || !still_present {
-                            worktree_menu = None;
-                        }
-                    }
-                    if let Some(menu) = &project_menu {
-                        apply_project_menu_overlay(&mut frame, menu, colorize, rule_width);
-                    }
-                    if let Some(menu) = &worktree_menu {
-                        apply_worktree_menu_overlay(&mut frame, menu, colorize, rule_width);
-                    }
                     // Keep the active view's offset inside the range the last
                     // frame actually had (folds/expansion can shrink content).
                     scroll.clamp(view, frame.max_scroll);
@@ -676,33 +647,7 @@ pub(crate) fn run_panel_with_client(
                     let entries = selectable_entries(&frame);
                     let mut needs_redraw = false;
                     let mut actions: Vec<crate::mouse::PanelInput> = Vec::new();
-                    let mut menu_effects: Vec<ProjectMenuEffect> = Vec::new();
-                    let mut worktree_effects: Vec<WorktreeMenuEffect> = Vec::new();
                     for input in pending {
-                        if project_menu.is_some() {
-                            if let Some(effect) = handle_project_menu_input(
-                                &mut project_menu,
-                                &frame,
-                                input,
-                                &mut mouse_at,
-                                &mut needs_redraw,
-                            ) {
-                                menu_effects.push(effect);
-                            }
-                            continue;
-                        }
-                        if worktree_menu.is_some() {
-                            if let Some(effect) = handle_worktree_menu_input(
-                                &mut worktree_menu,
-                                &frame,
-                                input,
-                                &mut mouse_at,
-                                &mut needs_redraw,
-                            ) {
-                                worktree_effects.push(effect);
-                            }
-                            continue;
-                        }
                         match input {
                             crate::mouse::PanelInput::Hover(click)
                             | crate::mouse::PanelInput::Drag(click) => {
@@ -915,8 +860,7 @@ pub(crate) fn run_panel_with_client(
                             }
                         }
                     }
-                    worktree_effects.append(&mut ready_worktree_effects);
-                    for effect in worktree_effects {
+                    for effect in ready_worktree_effects.drain(..) {
                         needs_redraw = true;
                         match effect {
                             WorktreeMenuEffect::OpenInNewTab { path, name } => {
@@ -956,8 +900,7 @@ pub(crate) fn run_panel_with_client(
                             }
                         }
                     }
-                    menu_effects.append(&mut ready_project_effects);
-                    for effect in menu_effects {
+                    for effect in ready_project_effects.drain(..) {
                         needs_redraw = true;
                         match effect {
                             ProjectMenuEffect::Open(project) => {
@@ -1345,8 +1288,6 @@ pub(crate) fn run_panel_with_client(
                                 );
                             }
                             Some(PanelTarget::FileBack) => shown = None,
-                            // Menu items are handled before the normal click path.
-                            Some(PanelTarget::MenuItem { .. }) => {}
                             // A click on a row with no target, or one a wrapped
                             // line shifted, is a no-op by design.
                             None => {}

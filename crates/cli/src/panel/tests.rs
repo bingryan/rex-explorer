@@ -1601,233 +1601,6 @@ fn parent_links_survive_polls_and_explicit_links_win() {
     );
 }
 
-fn menu_test_frame() -> PanelFrame {
-    let text = (0..30)
-        .map(|row| format!("row {row:02}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    PanelFrame {
-        text,
-        hits: vec![HitRow::whole_row(
-            10,
-            PanelTarget::SelectProject {
-                name: "demo".to_string(),
-            },
-        )],
-        max_scroll: 0,
-    }
-}
-
-#[test]
-fn project_context_menu_overlays_the_frame_and_replaces_covered_hits() {
-    let menu = ProjectMenu {
-        mode: ProjectMenuMode::Actions {
-            project: "demo".to_string(),
-            favorite: false,
-            selected: 0,
-        },
-        anchor: crate::mouse::Click { row: 10, col: 5 },
-    };
-    let mut frame = menu_test_frame();
-    apply_project_menu_overlay(&mut frame, &menu, false, 40);
-    let text = &frame.text;
-    assert!(text.contains("Actions · demo"), "{text}");
-    assert!(text.contains("Open in Files View"), "{text}");
-    assert!(text.contains("Add to Favorites"), "{text}");
-    assert!(text.contains("Rename…"), "{text}");
-    assert!(text.contains("Remove Registration…"), "{text}");
-    assert!(text.contains("Cancel"), "{text}");
-    assert!(text.contains("› Open"), "first item is selected: {text}");
-    // Every menu row fits exactly in the pane width.
-    let lines: Vec<&str> = text.lines().collect();
-    for line in &lines[10..18] {
-        assert_eq!(crate::render::visible_len(line), 40, "{line:?}");
-    }
-    assert!(
-        !frame
-            .hits
-            .iter()
-            .any(|hit| matches!(hit.target, PanelTarget::SelectProject { .. })),
-        "the covered row's click target is removed"
-    );
-    let indexes: Vec<usize> = frame
-        .hits
-        .iter()
-        .filter_map(|hit| match hit.target {
-            PanelTarget::MenuItem { index } => Some(index),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(indexes, vec![0, 1, 2, 3, 4, 5]);
-}
-
-#[test]
-fn remove_confirmation_menu_warns_that_files_are_untouched() {
-    let menu = ProjectMenu {
-        mode: ProjectMenuMode::ConfirmRemove {
-            project: "demo".to_string(),
-            selected: 0,
-        },
-        anchor: crate::mouse::Click { row: 10, col: 5 },
-    };
-    let mut frame = menu_test_frame();
-    apply_project_menu_overlay(&mut frame, &menu, false, 44);
-    assert!(frame.text.contains("Remove \"demo\"?"), "{}", frame.text);
-    assert!(
-        frame.text.contains("Files on disk are NOT deleted."),
-        "{}",
-        frame.text
-    );
-    let indexes: Vec<usize> = frame
-        .hits
-        .iter()
-        .filter_map(|hit| match hit.target {
-            PanelTarget::MenuItem { index } => Some(index),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(indexes, vec![0, 1]);
-}
-
-#[test]
-fn project_menu_keys_cycle_activate_and_confirm_removal() {
-    let frame = PanelFrame {
-        text: String::new(),
-        hits: Vec::new(),
-        max_scroll: 0,
-    };
-    let mut menu = Some(ProjectMenu {
-        mode: ProjectMenuMode::Actions {
-            project: "demo".to_string(),
-            favorite: false,
-            selected: 0,
-        },
-        anchor: crate::mouse::Click { row: 10, col: 5 },
-    });
-    let mut mouse_at = None;
-    let mut redraw = false;
-    let down = handle_project_menu_input(
-        &mut menu,
-        &frame,
-        crate::mouse::PanelInput::Key(crate::mouse::Key::Down),
-        &mut mouse_at,
-        &mut redraw,
-    );
-    assert!(down.is_none());
-    assert!(redraw);
-    let open_files = handle_project_menu_input(
-        &mut menu,
-        &frame,
-        crate::mouse::PanelInput::Key(crate::mouse::Key::Enter),
-        &mut mouse_at,
-        &mut redraw,
-    );
-    assert_eq!(
-        open_files,
-        Some(ProjectMenuEffect::OpenFiles("demo".to_string()))
-    );
-    assert!(menu.is_none(), "an action closes the menu");
-
-    // Remove asks for confirmation first.
-    menu = Some(ProjectMenu {
-        mode: ProjectMenuMode::Actions {
-            project: "demo".to_string(),
-            favorite: true,
-            selected: 4,
-        },
-        anchor: crate::mouse::Click { row: 10, col: 5 },
-    });
-    let confirm = handle_project_menu_input(
-        &mut menu,
-        &frame,
-        crate::mouse::PanelInput::Key(crate::mouse::Key::Enter),
-        &mut mouse_at,
-        &mut redraw,
-    );
-    assert!(confirm.is_none());
-    assert!(matches!(
-        menu.as_ref().map(|m| &m.mode),
-        Some(ProjectMenuMode::ConfirmRemove { selected: 0, .. })
-    ));
-    handle_project_menu_input(
-        &mut menu,
-        &frame,
-        crate::mouse::PanelInput::Key(crate::mouse::Key::Down),
-        &mut mouse_at,
-        &mut redraw,
-    );
-    let remove = handle_project_menu_input(
-        &mut menu,
-        &frame,
-        crate::mouse::PanelInput::Key(crate::mouse::Key::Enter),
-        &mut mouse_at,
-        &mut redraw,
-    );
-    assert_eq!(remove, Some(ProjectMenuEffect::Remove("demo".to_string())));
-    assert!(menu.is_none());
-}
-
-#[test]
-fn project_menu_rename_edits_inline_and_returns_the_new_name() {
-    let frame = PanelFrame {
-        text: String::new(),
-        hits: Vec::new(),
-        max_scroll: 0,
-    };
-    let mut menu = Some(ProjectMenu {
-        mode: ProjectMenuMode::Actions {
-            project: "demo".to_string(),
-            favorite: false,
-            selected: 3,
-        },
-        anchor: crate::mouse::Click { row: 10, col: 5 },
-    });
-    let mut mouse_at = None;
-    let mut redraw = false;
-    assert!(
-        handle_project_menu_input(
-            &mut menu,
-            &frame,
-            crate::mouse::PanelInput::Key(crate::mouse::Key::Enter),
-            &mut mouse_at,
-            &mut redraw,
-        )
-        .is_none()
-    );
-    assert!(matches!(
-        menu.as_ref().map(|m| &m.mode),
-        Some(ProjectMenuMode::Rename { input, .. }) if input == "demo"
-    ));
-    for key in [
-        crate::mouse::Key::Char('2'),
-        crate::mouse::Key::Backspace,
-        crate::mouse::Key::Char('3'),
-    ] {
-        handle_project_menu_input(
-            &mut menu,
-            &frame,
-            crate::mouse::PanelInput::Key(key),
-            &mut mouse_at,
-            &mut redraw,
-        );
-    }
-    let effect = handle_project_menu_input(
-        &mut menu,
-        &frame,
-        crate::mouse::PanelInput::Key(crate::mouse::Key::Enter),
-        &mut mouse_at,
-        &mut redraw,
-    );
-    assert_eq!(
-        effect,
-        Some(ProjectMenuEffect::Rename {
-            project: "demo".to_string(),
-            to: "demo3".to_string(),
-        })
-    );
-    assert!(menu.is_none());
-}
-
 #[test]
 fn navigation_clicks_are_debounced_without_throttling_local_rows() {
     let base = std::time::Instant::now();
@@ -2260,64 +2033,6 @@ fn worker_jobs_dispatch_switch_focus_viewer_and_terminal_restore() {
 }
 
 #[test]
-fn project_menu_click_outside_closes_without_activating_underlying_row() {
-    let mut frame = menu_test_frame();
-    let mut menu = Some(ProjectMenu {
-        mode: ProjectMenuMode::Actions {
-            project: "demo".to_string(),
-            favorite: false,
-            selected: 0,
-        },
-        anchor: crate::mouse::Click { row: 10, col: 5 },
-    });
-    apply_project_menu_overlay(&mut frame, menu.as_ref().unwrap(), false, 40);
-    let mut mouse_at = None;
-    let mut redraw = false;
-    // Row 0 still carries no menu item; clicking it must not reach the
-    // project row selected by the anchor before the overlay.
-    let effect = handle_project_menu_input(
-        &mut menu,
-        &frame,
-        crate::mouse::PanelInput::Click(crate::mouse::Click { row: 0, col: 0 }),
-        &mut mouse_at,
-        &mut redraw,
-    );
-    assert!(effect.is_none());
-    assert!(menu.is_none());
-    assert!(redraw);
-
-    let mut menu = Some(ProjectMenu {
-        mode: ProjectMenuMode::Actions {
-            project: "demo".to_string(),
-            favorite: false,
-            selected: 0,
-        },
-        anchor: crate::mouse::Click { row: 10, col: 5 },
-    });
-    apply_project_menu_overlay(&mut frame, menu.as_ref().unwrap(), false, 40);
-    let hit = frame
-        .hits
-        .iter()
-        .find(|hit| hit.target == PanelTarget::MenuItem { index: 0 })
-        .expect("open item hit");
-    let anchor_click = crate::mouse::Click {
-        row: hit.row,
-        col: hit.cols.map(|(start, _)| start).unwrap_or(0),
-    };
-    let click_anchor = handle_project_menu_input(
-        &mut menu,
-        &frame,
-        crate::mouse::PanelInput::Click(anchor_click),
-        &mut mouse_at,
-        &mut redraw,
-    );
-    assert_eq!(
-        click_anchor,
-        Some(ProjectMenuEffect::Open("demo".to_string()))
-    );
-}
-
-#[test]
 fn action_job_navigation_classification_matches_debounced_targets() {
     let navigation = [
         ActionJob::SelectSession {
@@ -2646,6 +2361,31 @@ fn run_project_menu(
             favorite,
         },
     )
+}
+
+#[test]
+fn render_never_draws_a_sidebar_menu_box() {
+    let model = PanelModel {
+        sessions: None,
+        projects: vec![PanelProject {
+            name: "demo".to_string(),
+            favorite: false,
+            available: true,
+            open: None,
+            repos: Vec::new(),
+        }],
+        selected_name: Some("demo".to_string()),
+        selected: None,
+        view: PanelView::Terminal,
+        files: FileTree::default(),
+        git: GitHeader::default(),
+    };
+    let frame = render_panel_frame(&model, false, 60, &HashSet::new());
+    assert!(!frame.text.contains("Actions ·"), "{}", frame.text);
+    assert!(!frame.text.contains("Remove \"demo\"?"), "{}", frame.text);
+    assert!(!frame.text.contains("┌─"), "{}", frame.text);
+    let help = render_help_frame(false, 60, None, PanelView::Terminal);
+    assert!(help.text.contains("menu for selected row"), "{}", help.text);
 }
 
 #[test]
@@ -5666,105 +5406,6 @@ fn tab3_worktree_summary_error_shows_question_mark() {
     assert!(
         plain.contains(" ?"),
         "unknown summary must render as a meta question mark: {plain}"
-    );
-}
-
-#[test]
-fn tab3_worktree_menu_entries_removable_rules_and_effects() {
-    let mut menu = WorktreeMenu {
-        repo_root: std::path::PathBuf::from("/work/repo"),
-        path: std::path::PathBuf::from("/work/feat"),
-        name: "feat".into(),
-        removable: true,
-        selected: 0,
-        anchor: crate::mouse::Click { row: 3, col: 1 },
-    };
-    let (lines, _) = build_worktree_menu_box(&menu, 60, false);
-    let text = lines.join("\n");
-    assert!(text.contains("Open in new tab"), "{text}");
-    assert!(text.contains("Remove…"), "{text}");
-    assert!(text.contains("Copy path"), "{text}");
-
-    let mut non_removable = menu.clone();
-    non_removable.removable = false;
-    let (lines, _) = build_worktree_menu_box(&non_removable, 60, false);
-    let text = lines.join("\n");
-    assert!(
-        !text.contains("Remove…"),
-        "main/current/dirty hides remove: {text}"
-    );
-    assert!(text.contains("Copy path"), "{text}");
-
-    let mut frame = PanelFrame {
-        text: "row\nrow\nrow\nrow\nrow\n".into(),
-        hits: Vec::new(),
-        max_scroll: 0,
-    };
-    apply_worktree_menu_overlay(&mut frame, &menu, false, 60);
-    let mut mouse_at = None;
-    let mut needs_redraw = false;
-    // Down selects Remove…, Enter returns the remove effect.
-    let effect = handle_worktree_menu_input(
-        &mut Some(menu.clone()),
-        &frame,
-        crate::mouse::PanelInput::Key(crate::mouse::Key::Down),
-        &mut mouse_at,
-        &mut needs_redraw,
-    );
-    assert!(effect.is_none());
-    let mut open = Some(menu.clone());
-    let _ = handle_worktree_menu_input(
-        &mut open,
-        &frame,
-        crate::mouse::PanelInput::Key(crate::mouse::Key::Down),
-        &mut mouse_at,
-        &mut needs_redraw,
-    );
-    let effect = handle_worktree_menu_input(
-        &mut open,
-        &frame,
-        crate::mouse::PanelInput::Key(crate::mouse::Key::Enter),
-        &mut mouse_at,
-        &mut needs_redraw,
-    );
-    assert!(
-        matches!(
-            effect,
-            Some(WorktreeMenuEffect::Remove { ref path, .. }) if path == &menu.path
-        ),
-        "remove effect: {effect:?}"
-    );
-    assert!(open.is_none(), "menu closes after activation");
-
-    // Click on Copy path returns the copy effect.
-    let mut open = Some(menu.clone());
-    let copy_click =
-        click_for_target(&frame, &PanelTarget::MenuItem { index: 2 }).expect("copy path menu hit");
-    let effect = handle_worktree_menu_input(
-        &mut open,
-        &frame,
-        crate::mouse::PanelInput::Click(copy_click),
-        &mut mouse_at,
-        &mut needs_redraw,
-    );
-    assert!(
-        matches!(effect, Some(WorktreeMenuEffect::CopyPath { ref path }) if path == &menu.path),
-        "copy effect: {effect:?}"
-    );
-
-    // Open in new tab is index 0.
-    menu.selected = 0;
-    let mut open = Some(menu);
-    let effect = handle_worktree_menu_input(
-        &mut open,
-        &frame,
-        crate::mouse::PanelInput::Key(crate::mouse::Key::Enter),
-        &mut mouse_at,
-        &mut needs_redraw,
-    );
-    assert!(
-        matches!(effect, Some(WorktreeMenuEffect::OpenInNewTab { ref name, .. }) if name == "feat"),
-        "open tab effect: {effect:?}"
     );
 }
 
