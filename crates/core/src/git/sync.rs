@@ -274,17 +274,82 @@ pub fn fetch(ctx: &RepositoryContext, remote: Option<&str>) -> Result<(), GitErr
     fetch_with(ctx, remote, &SyncOptions::default())
 }
 
+/// Read every `remote.<name>.fetch` refspec. Probe failures are ignored so
+/// the fetch itself reports the real error (and test doubles that do not
+/// implement `git config` do not break).
+fn remote_fetch_refspecs(ctx: &RepositoryContext, remote: &str) -> Vec<String> {
+    if !ctx.git_dir.is_dir() {
+        return Vec::new();
+    }
+    let key = format!("remote.{remote}.fetch");
+    let Ok((code, out, _)) = GitCommand::read(&ctx.root, ["config", "--get-all", key.as_str()])
+        .timeout(TIMEOUT_PROBE)
+        .run_unchecked()
+    else {
+        return Vec::new();
+    };
+    if code != Some(0) || out.truncated {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Whether a fetch refspec writes anywhere outside `refs/remotes/`.
+fn refspec_writes_local_refs(refspec: &str) -> bool {
+    let refspec = refspec.trim();
+    if refspec.starts_with('^') {
+        return false;
+    }
+    let Some((_, destination)) = refspec.split_once(':') else {
+        return false;
+    };
+    let destination = destination.trim();
+    !destination.is_empty() && !destination.starts_with("refs/remotes/")
+}
+
+/// Refuse a fetch whose configured refspecs write outside `refs/remotes/`:
+/// pruning or forced updates would otherwise rewrite or delete local branches.
+fn refuse_local_branch_fetches(
+    ctx: &RepositoryContext,
+    remotes: &[String],
+) -> Result<(), GitError> {
+    for remote in remotes {
+        for refspec in remote_fetch_refspecs(ctx, remote) {
+            if refspec_writes_local_refs(&refspec) {
+                return Err(failed(format!(
+                    "refusing to fetch {remote}: remote.{remote}.fetch refspec {refspec:?} writes outside refs/remotes/ — this remote writes local branches; fetch it in a terminal"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn fetch_with(
     ctx: &RepositoryContext,
     remote: Option<&str>,
     opts: &SyncOptions,
 ) -> Result<(), GitError> {
-    let mut args = vec!["fetch".to_string(), "--prune".to_string()];
-    match remote {
+    let selected = match remote {
         Some(remote) => {
             validate_remote(remote)?;
-            args.push(remote.to_string());
+            vec![remote.to_string()]
         }
+        None => remotes(ctx)?,
+    };
+    refuse_local_branch_fetches(ctx, &selected)?;
+    let mut args = vec![
+        "fetch".to_string(),
+        "--prune".to_string(),
+        "--no-prune-tags".to_string(),
+    ];
+    match remote {
+        Some(remote) => args.push(remote.to_string()),
         None => args.push("--all".to_string()),
     }
     run_network(ctx, args, opts)

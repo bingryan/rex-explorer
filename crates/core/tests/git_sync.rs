@@ -477,3 +477,59 @@ fn push_uses_upstream_branch_as_destination() {
         "must not create a feature branch on the remote"
     );
 }
+
+#[test]
+fn fetch_refuses_refspecs_that_write_local_branches() {
+    let Some(fixture) = SyncFixture::new() else {
+        return;
+    };
+    git_ok(&fixture.worker, &["checkout", "-q", "-b", "local"]);
+    let local = fixture.commit_local("l.txt", "l\n", "unpushed", 1_704_067_260);
+    git_ok(
+        &fixture.worker,
+        &[
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/heads/*",
+        ],
+    );
+    let ctx = discover(&fixture.worker).unwrap();
+    let err = fetch(&ctx, Some("origin")).expect_err("mirror refspec must be refused");
+    let message = err.to_string();
+    assert!(
+        message.contains("this remote writes local branches"),
+        "{message}"
+    );
+    assert!(
+        message.contains("+refs/heads/*:refs/heads/*"),
+        "message must name the refspec: {message}"
+    );
+    assert_eq!(
+        rev_parse(&fixture.worker, "refs/heads/local").as_deref(),
+        Some(local.as_str()),
+        "fetch must not prune the local branch"
+    );
+    let err = fetch_all(&ctx).expect_err("fetch all must refuse too");
+    assert!(
+        err.to_string()
+            .contains("this remote writes local branches"),
+        "{err}"
+    );
+}
+
+#[test]
+fn fetch_never_prunes_local_only_tags() {
+    let Some(fixture) = SyncFixture::new() else {
+        return;
+    };
+    let head = rev_parse(&fixture.worker, "HEAD").unwrap();
+    git_ok(&fixture.worker, &["tag", "local-only"]);
+    git_ok(&fixture.worker, &["config", "fetch.pruneTags", "true"]);
+    let ctx = discover(&fixture.worker).unwrap();
+    fetch(&ctx, Some("origin")).unwrap();
+    assert_eq!(
+        rev_parse(&fixture.worker, "refs/tags/local-only").as_deref(),
+        Some(head.as_str()),
+        "fetch prune must not delete local-only tags"
+    );
+}
