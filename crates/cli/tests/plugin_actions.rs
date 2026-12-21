@@ -64,9 +64,10 @@ project_actions = true
     )
 }
 
-/// Copy an executable binary into a temp name and rename it into place so a
-/// sibling test process forked mid-copy cannot exec a file still being
-/// written and hit ETXTBSY on Linux.
+/// Copy an executable binary into a temp name and rename it into place. Rename
+/// keeps the inode, so a sibling test process forked mid-copy that inherited
+/// the open write fd can still hit ETXTBSY on Linux; the production spawn
+/// retry covers that.
 fn install_bin(src: &Path, dst: &Path) {
     let tmp = dst.with_extension("tmp");
     std::fs::copy(src, &tmp).unwrap();

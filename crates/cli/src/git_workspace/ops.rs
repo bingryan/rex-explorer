@@ -1007,9 +1007,10 @@ struct SessionTerminalCwd {
 
 /// Spawning a freshly replaced `rex` binary can transiently fail with ETXTBSY
 /// (`Text file busy`, errno 26) on Linux while the old writer still holds the
-/// file; retry briefly so an upgrade does not fail the command.
-const TXTBSY_ATTEMPTS: u32 = 8;
-const TXTBSY_DELAY: Duration = Duration::from_millis(25);
+/// file; retry with exponential backoff capped near one second so an upgrade
+/// does not fail the command.
+const TXTBSY_INITIAL_DELAY_MS: u64 = 10;
+const TXTBSY_TOTAL_DELAY_CAP: Duration = Duration::from_millis(1000);
 
 fn is_txtbsy(error: &std::io::Error) -> bool {
     #[cfg(unix)]
@@ -1023,32 +1024,38 @@ fn is_txtbsy(error: &std::io::Error) -> bool {
     }
 }
 
-fn spawn_with_txtbsy_retry(command: &mut Command) -> std::io::Result<std::process::Child> {
-    let mut attempt = 0;
+/// Retry `run` while it fails with ETXTBSY, sleeping 10, 20, 40, … ms between
+/// attempts until the accumulated delay would exceed one second. Any other
+/// error, or the final ETXTBSY once the budget is spent, is returned unchanged.
+fn retry_with_txtbsy<T>(
+    mut run: impl FnMut() -> std::io::Result<T>,
+    mut sleep: impl FnMut(Duration),
+) -> std::io::Result<T> {
+    let mut total = Duration::ZERO;
+    let mut delay_ms = TXTBSY_INITIAL_DELAY_MS;
     loop {
-        match command.spawn() {
-            Ok(child) => return Ok(child),
-            Err(error) if is_txtbsy(&error) && attempt < TXTBSY_ATTEMPTS => {
-                attempt += 1;
-                std::thread::sleep(TXTBSY_DELAY);
+        match run() {
+            Ok(value) => return Ok(value),
+            Err(error) if is_txtbsy(&error) => {
+                let delay = Duration::from_millis(delay_ms);
+                if total + delay > TXTBSY_TOTAL_DELAY_CAP {
+                    return Err(error);
+                }
+                sleep(delay);
+                total += delay;
+                delay_ms *= 2;
             }
             Err(error) => return Err(error),
         }
     }
 }
 
+fn spawn_with_txtbsy_retry(command: &mut Command) -> std::io::Result<std::process::Child> {
+    retry_with_txtbsy(|| command.spawn(), std::thread::sleep)
+}
+
 fn output_with_txtbsy_retry(command: &mut Command) -> std::io::Result<std::process::Output> {
-    let mut attempt = 0;
-    loop {
-        match command.output() {
-            Ok(output) => return Ok(output),
-            Err(error) if is_txtbsy(&error) && attempt < TXTBSY_ATTEMPTS => {
-                attempt += 1;
-                std::thread::sleep(TXTBSY_DELAY);
-            }
-            Err(error) => return Err(error),
-        }
-    }
+    retry_with_txtbsy(|| command.output(), std::thread::sleep)
 }
 
 fn rex_session_view_with_bin(bin: &str, session: &str) -> Result<Value, String> {
@@ -2140,8 +2147,9 @@ mod tests {
     }
 
     /// Write an executable script atomically: write and sync a temp file,
-    /// chmod it, then rename into place. Spawning a script that is still open
-    /// for writing in a forked sibling hits ETXTBSY on Linux.
+    /// chmod it, then rename into place. Rename keeps the inode, so a forked
+    /// sibling that inherited the open write fd can still hit ETXTBSY when
+    /// executing the script on Linux; the production spawn retry covers that.
     fn write_script(path: &Path, body: &str) {
         use std::io::Write;
         use std::os::unix::fs::PermissionsExt;
@@ -3398,5 +3406,36 @@ esac
             paths: vec![RepoPath::new("b.txt").unwrap()],
         });
         assert_eq!(blocked, Err(LOCK_HELD_MESSAGE.to_string()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn txtbsy_retry_uses_exponential_backoff_under_a_one_second_cap() {
+        let mut sleeps = Vec::new();
+        let error = retry_with_txtbsy::<()>(
+            || Err(std::io::Error::from_raw_os_error(26)),
+            |delay| sleeps.push(delay),
+        )
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(26));
+        let expected: Vec<Duration> = [10u64, 20, 40, 80, 160, 320]
+            .into_iter()
+            .map(Duration::from_millis)
+            .collect();
+        assert_eq!(sleeps, expected);
+        assert!(sleeps.iter().sum::<Duration>() <= Duration::from_secs(1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn txtbsy_retry_does_not_sleep_for_other_errors() {
+        let mut sleeps = Vec::new();
+        let error = retry_with_txtbsy::<()>(
+            || Err(std::io::Error::from_raw_os_error(13)),
+            |delay| sleeps.push(delay),
+        )
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(13));
+        assert!(sleeps.is_empty());
     }
 }
