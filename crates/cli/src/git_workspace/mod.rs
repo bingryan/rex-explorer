@@ -1168,8 +1168,6 @@ fn perform_checkout_branch(
     dialog_tx: &std::sync::mpsc::Sender<ops::DialogOutcome>,
     session: &str,
     branch: &str,
-    oid: Oid,
-    subject: Option<String>,
     now: Instant,
 ) -> bool {
     if state.repo.head == rex_explorer_core::git::repo::Head::Branch(branch.to_string()) {
@@ -1182,8 +1180,6 @@ fn perform_checkout_branch(
     let job = ops::DialogJob::CheckoutBranch {
         repo: state.repo.clone(),
         branch: branch.to_string(),
-        oid: Some(oid),
-        subject,
     };
     let _ = ops::start_dialog(state, dialog_tx, session, job, now);
     true
@@ -1883,32 +1879,16 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
             && !state.op.dialog_open
             && !state.op.running
         {
-            let (ready, oid, subject) = match &state.view {
-                ViewState::Commit { id, .. } => match state
-                    .commit
-                    .detail
-                    .as_ref()
-                    .filter(|detail| &detail.commit.id == id)
-                {
-                    Some(detail) => (true, Some(id.clone()), Some(detail.commit.subject.clone())),
-                    None => (false, None, None),
-                },
-                _ => (true, None, None),
-            };
-            if ready {
-                state.pending_checkout = None;
-                let now = Instant::now();
-                if !refuse_in_progress_action(&mut state, now) {
-                    let job = ops::DialogJob::CheckoutBranch {
-                        repo: state.repo.clone(),
-                        branch,
-                        oid,
-                        subject,
-                    };
-                    let _ = ops::start_dialog(&mut state, &dialog_tx, &session, job, now);
-                }
-                query_redraw = true;
+            state.pending_checkout = None;
+            let now = Instant::now();
+            if !refuse_in_progress_action(&mut state, now) {
+                let job = ops::DialogJob::CheckoutBranch {
+                    repo: state.repo.clone(),
+                    branch,
+                };
+                let _ = ops::start_dialog(&mut state, &dialog_tx, &session, job, now);
             }
+            query_redraw = true;
         }
         clear_pending_worktree_remove_outside_worktrees(&state, &mut pending_worktree_remove);
         if let Some(path) = pending_worktree_remove.clone()
@@ -2326,17 +2306,11 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                             } else if let Some(git_ref) =
                                 render::graph_ref_at(&state, cols, rows, click.row, click.col)
                             {
-                                let subject = state
-                                    .graph
-                                    .commit(&git_ref.target)
-                                    .map(|commit| commit.subject.clone());
                                 redraw = perform_checkout_branch(
                                     &mut state,
                                     &dialog_tx,
                                     &session,
                                     &git_ref.name,
-                                    git_ref.target.clone(),
-                                    subject,
                                     Instant::now(),
                                 );
                             } else if let Some(oid) = render::graph_row_at(&state, rows, click.row)
@@ -3606,8 +3580,6 @@ mod tests {
             &dialog_tx,
             "session:s",
             "feature",
-            oid('a'),
-            Some("Feature".into()),
             now,
         ));
         assert!(!state.op.dialog_open, "refusal must not open a dialog");
@@ -3629,8 +3601,6 @@ mod tests {
             &dialog_tx,
             "session:s",
             "feature",
-            oid('a'),
-            Some("Feature".into()),
             now,
         ));
         assert!(!state.op.dialog_open, "bisect refusal opens no dialog");

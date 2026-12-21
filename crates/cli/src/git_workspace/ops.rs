@@ -1912,12 +1912,30 @@ pub fn continue_confirmation(kind: InProgressKind) -> ConfirmRequest {
 
 /// Danger confirmation for aborting an in-progress operation.
 pub fn abort_confirmation(kind: InProgressKind) -> ConfirmRequest {
-    ConfirmRequest {
-        title: format!("Abort {}?", kind.label()),
-        detail: Some(format!(
+    let detail = match kind {
+        InProgressKind::Merge => concat!(
+            "Discards the in-progress merge and may not restore uncommitted ",
+            "changes that existed before the merge."
+        )
+        .to_string(),
+        InProgressKind::Rebase => concat!(
+            "Discards the in-progress rebase and drops commits already ",
+            "rewritten (recoverable from the reflog)."
+        )
+        .to_string(),
+        InProgressKind::CherryPick | InProgressKind::Revert => format!(
             "Discards the in-progress {} and restores HEAD and the working tree.",
             kind.command()
-        )),
+        ),
+        InProgressKind::Am | InProgressKind::Bisect => format!(
+            "Cannot abort {} here; {}",
+            kind.command(),
+            kind.manual_hint().unwrap_or("finish it in the terminal")
+        ),
+    };
+    ConfirmRequest {
+        title: format!("Abort {}?", kind.label()),
+        detail: Some(detail),
         confirm: format!("Abort {}", kind.command()),
         danger: true,
     }
@@ -1945,8 +1963,6 @@ pub enum DialogJob {
     CheckoutBranch {
         repo: RepositoryContext,
         branch: String,
-        oid: Option<Oid>,
-        subject: Option<String>,
     },
     CheckoutDetached {
         repo: RepositoryContext,
@@ -2195,24 +2211,19 @@ pub fn run_dialog_job_with_bin(bin: &str, session: &str, job: DialogJob) -> Dial
                 DialogOutcome::Cancelled
             }
         }
-        DialogJob::CheckoutBranch {
-            repo,
-            branch,
-            oid,
-            subject,
-        } => {
-            let (oid, subject) = match (oid, subject) {
-                (Some(oid), Some(subject)) => (oid, subject),
-                _ => match resolve_branch_commit(&repo, &branch) {
-                    Ok(resolved) => resolved,
-                    Err(error) => return DialogOutcome::Failed(error),
-                },
+        DialogJob::CheckoutBranch { repo, branch } => {
+            let (oid, subject) = match resolve_branch_commit(&repo, &branch) {
+                Ok(resolved) => resolved,
+                Err(error) => return DialogOutcome::Failed(error),
             };
             let request = checkout_branch_confirmation(&branch, &oid, &subject);
-            if run_confirm_with_bin(bin, session, &request) {
-                DialogOutcome::CheckoutBranch { repo, branch }
-            } else {
-                DialogOutcome::Cancelled
+            if !run_confirm_with_bin(bin, session, &request) {
+                return DialogOutcome::Cancelled;
+            }
+            match resolve_branch_commit(&repo, &branch) {
+                Ok((after, _)) if after == oid => DialogOutcome::CheckoutBranch { repo, branch },
+                Ok(_) => DialogOutcome::Failed("branch moved, confirm again".to_string()),
+                Err(error) => DialogOutcome::Failed(error),
             }
         }
         DialogJob::CheckoutDetached { repo, oid, subject } => {
@@ -4071,6 +4082,39 @@ exit 2
     }
 
     #[test]
+    fn abort_confirmation_wording_matches_operation_kind() {
+        let merge = abort_confirmation(InProgressKind::Merge);
+        assert!(
+            merge
+                .detail
+                .as_deref()
+                .unwrap()
+                .contains("may not restore uncommitted changes that existed before the merge"),
+            "{merge:?}"
+        );
+        let rebase = abort_confirmation(InProgressKind::Rebase);
+        assert!(
+            rebase
+                .detail
+                .as_deref()
+                .unwrap()
+                .contains("drops commits already rewritten (recoverable from the reflog)"),
+            "{rebase:?}"
+        );
+        for kind in [InProgressKind::CherryPick, InProgressKind::Revert] {
+            let request = abort_confirmation(kind);
+            assert!(
+                request
+                    .detail
+                    .as_deref()
+                    .unwrap()
+                    .contains("restores HEAD and the working tree"),
+                "{request:?}"
+            );
+        }
+    }
+
+    #[test]
     fn merge_pick_and_confirm_cancel_paths_write_nothing() {
         if !git_available() {
             return;
@@ -4237,8 +4281,6 @@ esac
             DialogJob::CheckoutBranch {
                 repo: ctx.clone(),
                 branch: "feature".into(),
-                oid: Some(feature_oid.clone()),
-                subject: Some("feature commit".into()),
             },
             DialogJob::CheckoutDetached {
                 repo: ctx.clone(),
@@ -4275,8 +4317,6 @@ esac
             DialogJob::CheckoutBranch {
                 repo: ctx.clone(),
                 branch: "feature".into(),
-                oid: None,
-                subject: None,
             },
         );
         assert!(
@@ -4295,6 +4335,93 @@ esac
         assert_eq!(
             git_stdout(&ctx.root, &["symbolic-ref", "--short", "HEAD"]).trim(),
             "feature"
+        );
+    }
+
+    #[test]
+    fn checkout_branch_resolves_tip_at_confirm_time_and_aborts_if_moved() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let (_repo_tmp, ctx) = test_repo();
+        git_ok(&ctx.root, &["checkout", "-q", "-b", "feature"]);
+        std::fs::write(ctx.root.join("b.txt"), "b\n").unwrap();
+        git_ok(&ctx.root, &["add", "b.txt"]);
+        git_ok(&ctx.root, &["commit", "-q", "-m", "first tip"]);
+        std::fs::write(ctx.root.join("b.txt"), "b2\n").unwrap();
+        git_ok(&ctx.root, &["add", "b.txt"]);
+        git_ok(&ctx.root, &["commit", "-q", "-m", "second tip"]);
+        let tip = git_stdout(&ctx.root, &["rev-parse", "HEAD"])
+            .trim()
+            .to_string();
+        git_ok(&ctx.root, &["checkout", "-q", "main"]);
+        let main_head = git_stdout(&ctx.root, &["rev-parse", "HEAD"])
+            .trim()
+            .to_string();
+        let head_before = git_stdout(&ctx.root, &["rev-parse", "HEAD"]);
+
+        let log = tmp.path().join("rex.log");
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> {log:?}
+case " $* " in
+  *" explorer_git_confirm "*)
+    printf '{{"confirmed":false,"why":"cancelled"}}\n' ;;
+  *) exit 1 ;;
+esac
+"#
+        );
+        let cancel = fake_rex(tmp.path(), &script);
+        let outcome = run_dialog_job_with_bin(
+            cancel.to_str().unwrap(),
+            "session:s",
+            DialogJob::CheckoutBranch {
+                repo: ctx.clone(),
+                branch: "feature".into(),
+            },
+        );
+        assert!(matches!(outcome, DialogOutcome::Cancelled), "{outcome:?}");
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            logged.contains(&tip[..7]),
+            "confirm must name the fresh tip: {logged}"
+        );
+        assert!(logged.contains("second tip"), "{logged}");
+
+        let moving_script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> {log:?}
+case " $* " in
+  *" explorer_git_confirm "*)
+    git -C {root:?} branch -f feature {main_head}
+    printf '{{"confirmed":true}}\n' ;;
+  *) exit 1 ;;
+esac
+"#,
+            log = log,
+            root = ctx.root,
+            main_head = main_head,
+        );
+        let moving = fake_rex(tmp.path(), &moving_script);
+        let outcome = run_dialog_job_with_bin(
+            moving.to_str().unwrap(),
+            "session:s",
+            DialogJob::CheckoutBranch {
+                repo: ctx.clone(),
+                branch: "feature".into(),
+            },
+        );
+        match outcome {
+            DialogOutcome::Failed(reason) => {
+                assert!(reason.contains("branch moved, confirm again"), "{reason}");
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        assert_eq!(
+            git_stdout(&ctx.root, &["rev-parse", "HEAD"]),
+            head_before,
+            "moved branch aborts without switching"
         );
     }
 
