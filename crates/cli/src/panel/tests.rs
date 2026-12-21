@@ -2234,6 +2234,7 @@ fn native_menu_worker_reports_missing_action_with_reload_hint() {
             wake_tx.clone(),
         );
         assert!(worker.submit(NativeMenuJob::Project {
+            id: uuid::Uuid::nil(),
             project: "demo".to_string(),
             favorite: false,
         }));
@@ -2276,6 +2277,7 @@ printf '{"id":"open"}'
             dialog_wake_tx.clone(),
         );
         assert!(worker.submit(NativeMenuJob::Project {
+            id: uuid::Uuid::nil(),
             project: "demo".to_string(),
             favorite: false,
         }));
@@ -2337,6 +2339,41 @@ esac
     write_fake_rex_script(root, body)
 }
 
+/// Fake `rex` whose named dialog (e.g. `explorer_pick`) writes `started` and
+/// waits for `release` before answering, so a test can change the registry
+/// while the dialog is open.
+fn blocking_menu_rex_script(root: &std::path::Path, action: &str) -> std::path::PathBuf {
+    let body = format!(
+        r#"#!/bin/sh
+dir=$(dirname "$0")
+for arg in "$@"; do
+  printf '%s\n' "$arg" >> "$dir/calls"
+done
+case " $* " in
+  *" explorer_pick "*)
+    if [ "{action}" = "explorer_pick" ]; then printf started > "$dir/started"; while [ ! -f "$dir/release" ]; do sleep 0.02; done; fi
+    cat "$dir/pick" ;;
+  *" explorer_git_input "*)
+    if [ "{action}" = "explorer_git_input" ]; then printf started > "$dir/started"; while [ ! -f "$dir/release" ]; do sleep 0.02; done; fi
+    cat "$dir/input" ;;
+  *" explorer_git_confirm "*)
+    if [ "{action}" = "explorer_git_confirm" ]; then printf started > "$dir/started"; while [ ! -f "$dir/release" ]; do sleep 0.02; done; fi
+    cat "$dir/confirm" ;;
+  *) exit 1 ;;
+esac
+"#
+    );
+    write_fake_rex_script(root, &body)
+}
+
+fn wait_for_path(path: &std::path::Path) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !path.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(path.exists(), "timed out waiting for {}", path.display());
+}
+
 fn menu_registry_with_demo() -> (Registry, tempfile::TempDir, tempfile::TempDir) {
     let (registry, registry_dir) = test_panel_registry();
     let root = tempfile::tempdir().unwrap();
@@ -2352,11 +2389,19 @@ fn run_project_menu(
     project: &str,
     favorite: bool,
 ) -> NativeMenuCompletion {
+    let id = registry
+        .list()
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.name == project)
+        .map(|entry| entry.id)
+        .unwrap_or_else(uuid::Uuid::nil);
     run_native_menu_job_with_bin(
         registry,
         bin.to_str().unwrap(),
         Some("session:s"),
         NativeMenuJob::Project {
+            id,
             project: project.to_string(),
             favorite,
         },
@@ -2390,6 +2435,12 @@ fn render_never_draws_a_sidebar_menu_box() {
 
 #[test]
 fn project_menu_job_for_target_maps_project_and_repository_rows() {
+    let (registry, _registry_dir) = test_panel_registry();
+    let root = tempfile::tempdir().unwrap();
+    let demo = registry
+        .register(root.path(), Some("demo".to_string()))
+        .unwrap();
+    registry.set_favorite(demo.id, true).unwrap();
     let model = PanelModel {
         sessions: None,
         projects: vec![PanelProject {
@@ -2423,15 +2474,16 @@ fn project_menu_job_for_target_maps_project_and_repository_rows() {
         },
     ] {
         assert_eq!(
-            project_menu_job_for_target(&target, &model),
+            project_menu_job_for_target(&target, &model, &registry),
             Some(NativeMenuJob::Project {
+                id: demo.id,
                 project: "demo".to_string(),
                 favorite: true,
             })
         );
     }
     assert_eq!(
-        project_menu_job_for_target(&PanelTarget::FileBack, &model),
+        project_menu_job_for_target(&PanelTarget::FileBack, &model, &registry),
         None
     );
 }
@@ -2466,7 +2518,7 @@ fn project_menu_open_files_and_favorite_flows() {
     // Favorite writes the registry on the dialog thread and returns the
     // effect; cancelling leaves the flag untouched.
     std::fs::write(dir.path().join("pick"), r#"{"id":"favorite"}"#).unwrap();
-    let favorite = run_project_menu(&registry, &script, "demo", true);
+    let favorite = run_project_menu(&registry, &script, "demo", false);
     assert_eq!(
         favorite.effect,
         Some(NativeMenuEffect::Project(
@@ -2479,7 +2531,7 @@ fn project_menu_open_files_and_favorite_flows() {
     let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();
     assert!(calls.contains("explorer_pick"), "{calls}");
     assert!(
-        calls.contains("Remove from Favorites"),
+        calls.contains("Add to Favorites"),
         "favorite label reflects passed state: {calls}"
     );
 }
@@ -2584,6 +2636,157 @@ fn project_menu_remove_requires_danger_confirm_and_cancel_writes_nothing() {
 }
 
 #[test]
+fn favorite_choice_is_idempotent_when_another_panel_toggles_it() {
+    let _lock = REX_BIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let script = blocking_menu_rex_script(dir.path(), "explorer_pick");
+    let _guard = RexBinGuard::set(&script);
+    let (registry, _registry_dir, _root) = menu_registry_with_demo();
+    let id = registry.list().unwrap()[0].id;
+    assert!(!registry.list().unwrap()[0].favorite);
+    std::fs::write(dir.path().join("pick"), r#"{"id":"favorite"}"#).unwrap();
+
+    let favorite = std::thread::scope(|scope| {
+        let dialog = scope.spawn(|| run_project_menu(&registry, &script, "demo", false));
+        wait_for_path(&dir.path().join("started"));
+        // Another panel toggles the flag on while the user's dialog is open.
+        registry.set_favorite(id, true).unwrap();
+        std::fs::write(dir.path().join("release"), "go").unwrap();
+        dialog.join().unwrap()
+    });
+    assert_eq!(
+        favorite.effect,
+        Some(NativeMenuEffect::Project(
+            ProjectMenuEffect::ToggleFavorite("demo".to_string())
+        ))
+    );
+    assert!(
+        registry.get(id).unwrap().favorite,
+        "the user's choice (add to favorites) is applied, not inverted"
+    );
+}
+
+#[test]
+fn rename_swap_while_dialog_open_acts_on_the_original_project() {
+    let _lock = REX_BIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let script = blocking_menu_rex_script(dir.path(), "explorer_git_input");
+    let _guard = RexBinGuard::set(&script);
+    let (registry, _registry_dir) = test_panel_registry();
+    let root_a = tempfile::tempdir().unwrap();
+    let root_b = tempfile::tempdir().unwrap();
+    let alpha = registry
+        .register(root_a.path(), Some("alpha".to_string()))
+        .unwrap();
+    let beta = registry
+        .register(root_b.path(), Some("beta".to_string()))
+        .unwrap();
+    std::fs::write(dir.path().join("pick"), r#"{"id":"rename"}"#).unwrap();
+    std::fs::write(dir.path().join("input"), r#"{"text":"gamma"}"#).unwrap();
+
+    let renamed = std::thread::scope(|scope| {
+        let dialog = scope.spawn(|| run_project_menu(&registry, &script, "alpha", false));
+        wait_for_path(&dir.path().join("started"));
+        // Another panel swaps the names while the rename dialog is open.
+        registry.rename(alpha.id, "tmp-alpha").unwrap();
+        registry.rename(beta.id, "alpha").unwrap();
+        registry.rename(alpha.id, "beta").unwrap();
+        std::fs::write(dir.path().join("release"), "go").unwrap();
+        dialog.join().unwrap()
+    });
+    assert_eq!(
+        renamed.effect,
+        Some(NativeMenuEffect::Project(ProjectMenuEffect::Rename {
+            project: "alpha".to_string(),
+            to: "gamma".to_string(),
+        }))
+    );
+    assert_eq!(
+        registry.get(alpha.id).unwrap().name,
+        "gamma",
+        "original project renamed by id despite the name swap"
+    );
+    assert_eq!(registry.get(beta.id).unwrap().name, "alpha");
+}
+
+#[test]
+fn menu_for_unregistered_project_reports_not_registered() {
+    let _lock = REX_BIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let script = blocking_menu_rex_script(dir.path(), "explorer_pick");
+    let _guard = RexBinGuard::set(&script);
+    let (registry, _registry_dir, _root) = menu_registry_with_demo();
+    let id = registry.list().unwrap()[0].id;
+    std::fs::write(dir.path().join("pick"), r#"{"id":"favorite"}"#).unwrap();
+
+    let gone = std::thread::scope(|scope| {
+        let dialog = scope.spawn(|| run_project_menu(&registry, &script, "demo", false));
+        wait_for_path(&dir.path().join("started"));
+        registry.remove(id).unwrap();
+        std::fs::write(dir.path().join("release"), "go").unwrap();
+        dialog.join().unwrap()
+    });
+    assert_eq!(gone.effect, None);
+    assert_eq!(gone.notice.as_deref(), Some("project no longer registered"));
+}
+
+#[test]
+fn panel_exit_does_not_wait_for_an_open_dialog() {
+    let _lock = REX_BIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let body = r#"#!/bin/sh
+dir=$(dirname "$0")
+printf '%s' "$$" > "$dir/pid"
+sleep 30
+"#;
+    let script = write_fake_rex_script(dir.path(), body);
+    let _guard = RexBinGuard::set(&script);
+    let (registry, _registry_dir) = test_panel_registry();
+    let (wake_tx, _wake_rx) = std::sync::mpsc::channel();
+    let started = std::time::Instant::now();
+    std::thread::scope(|scope| {
+        let worker = NativeMenuWorker::spawn(
+            scope,
+            &registry,
+            Some("session:s".to_string()),
+            wake_tx.clone(),
+        );
+        assert!(worker.submit(NativeMenuJob::Project {
+            id: uuid::Uuid::nil(),
+            project: "demo".to_string(),
+            favorite: false,
+        }));
+        wait_for_path(&dir.path().join("pid"));
+        // The panel loop has ended: dropping the worker and leaving the scope
+        // must kill the in-flight dialog instead of joining for up to 5 min.
+        drop(worker);
+    });
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "panel exit waited {:?} for an open dialog",
+        started.elapsed()
+    );
+    let pid: i32 = std::fs::read_to_string(dir.path().join("pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    loop {
+        // SAFETY: signal 0 only probes for the process group's existence.
+        let alive = unsafe { libc::kill(-pid, 0) == 0 };
+        if !alive {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "dialog child process group {pid} survived panel exit"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[test]
 fn second_menu_request_while_dialog_open_reports_notice() {
     let _lock = REX_BIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
@@ -2610,6 +2813,7 @@ printf '{"id":"cancel"}'
         );
         let mut dialog = MenuDialogState::new();
         let job = NativeMenuJob::Project {
+            id: uuid::Uuid::nil(),
             project: "demo".to_string(),
             favorite: false,
         };

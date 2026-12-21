@@ -1,5 +1,15 @@
 use super::*;
 
+/// Set when the pane receives SIGHUP/SIGTERM so the loop exits promptly.
+static TERMINATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Kill any open menu dialog and ask the loop to exit. The handler only uses
+/// atomics and `kill(2)`, both async-signal-safe.
+extern "C" fn on_terminate(_: libc::c_int) {
+    TERMINATE.store(true, std::sync::atomic::Ordering::Relaxed);
+    super::native_menu::kill_active_dialog();
+}
+
 /// Runtime options for one panel process.
 pub struct PanelRunOptions<'a> {
     pub project_ref: Option<String>,
@@ -256,6 +266,19 @@ pub(crate) fn run_panel_with_client(
                     None
                 };
                 let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                TERMINATE.store(false, std::sync::atomic::Ordering::Relaxed);
+                // SAFETY: the handler only stores atomics and kills the dialog
+                // child process group, both async-signal-safe.
+                unsafe {
+                    libc::signal(
+                        libc::SIGHUP,
+                        on_terminate as *const () as libc::sighandler_t,
+                    );
+                    libc::signal(
+                        libc::SIGTERM,
+                        on_terminate as *const () as libc::sighandler_t,
+                    );
+                }
                 // Clicks arrive on a channel, not a queue: the wait between ticks
                 // is a `recv_timeout` on it, so a click wakes the loop at once
                 // instead of waiting out the tick. The sender is bound here (and
@@ -405,6 +428,9 @@ pub(crate) fn run_panel_with_client(
                 );
                 let mut last_bg_view = view;
                 loop {
+                    if TERMINATE.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
                     // Apply finished background Rex actions. A navigation action
                     // starts the debounce window on completion, so clicks that
                     // arrived while it ran are dropped too.
@@ -753,9 +779,9 @@ pub(crate) fn run_panel_with_client(
                                     }
                                     crate::mouse::Key::Char('m') => {
                                         let job = selected.as_ref().and_then(|target| match view {
-                                            PanelView::Terminal => {
-                                                project_menu_job_for_target(target, &model)
-                                            }
+                                            PanelView::Terminal => project_menu_job_for_target(
+                                                target, &model, registry,
+                                            ),
                                             PanelView::Git => {
                                                 worktree_menu_job_for_target(target, &model)
                                             }
@@ -811,7 +837,7 @@ pub(crate) fn run_panel_with_client(
                                 if !help_open && view == PanelView::Terminal {
                                     let job =
                                         hit_at(&frame, click.row, click.col).and_then(|target| {
-                                            project_menu_job_for_target(target, &model)
+                                            project_menu_job_for_target(target, &model, registry)
                                         });
                                     if let Some(job) = job {
                                         submit_native_menu(

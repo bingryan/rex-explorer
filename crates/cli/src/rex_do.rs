@@ -7,6 +7,7 @@
 
 use std::io::Read;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -74,12 +75,82 @@ pub(crate) fn read_pipe<R: Read + Send + 'static>(
 }
 
 pub(crate) fn kill_dialog_child(child: &mut std::process::Child, pid: u32) {
-    #[cfg(unix)]
-    unsafe {
-        libc::kill(-(pid as i32), libc::SIGKILL);
-    }
+    kill_process_group(pid as i32);
     let _ = child.kill();
     let _ = child.wait();
+}
+
+fn kill_process_group(pgid: i32) {
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(-pgid, libc::SIGKILL);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pgid;
+    }
+}
+
+/// Tracks the in-flight `rex do` child's process group so a pane can cancel
+/// an open dialog on exit or signal without waiting for [`DIALOG_TIMEOUT`].
+pub(crate) struct ActiveDialog {
+    pgid: AtomicI32,
+    cancelled: AtomicBool,
+}
+
+impl ActiveDialog {
+    pub(crate) const fn new() -> Self {
+        Self {
+            pgid: AtomicI32::new(0),
+            cancelled: AtomicBool::new(false),
+        }
+    }
+
+    /// Clear prior cancellation so a new panel run can open dialogs.
+    pub(crate) fn reset(&self) {
+        self.pgid.store(0, Ordering::SeqCst);
+        self.cancelled.store(false, Ordering::SeqCst);
+    }
+
+    /// Kill the active dialog process group and cancel future children.
+    /// Async-signal-safe: atomic operations plus `kill(2)` only.
+    pub(crate) fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        let pgid = self.pgid.swap(0, Ordering::SeqCst);
+        if pgid > 0 {
+            kill_process_group(pgid);
+        }
+    }
+
+    /// Register a freshly spawned child; `false` means a cancel raced the
+    /// spawn and the child's group was already killed.
+    fn register(&self, pid: u32) -> bool {
+        let pgid = pid as i32;
+        self.pgid.store(pgid, Ordering::SeqCst);
+        if self.cancelled.load(Ordering::SeqCst) {
+            self.clear(pid);
+            kill_process_group(pgid);
+            return false;
+        }
+        true
+    }
+
+    fn clear(&self, pid: u32) {
+        let _ = self
+            .pgid
+            .compare_exchange(pid as i32, 0, Ordering::SeqCst, Ordering::SeqCst);
+    }
+}
+
+struct ActiveDialogGuard<'a> {
+    tracker: &'a ActiveDialog,
+    pid: u32,
+}
+
+impl Drop for ActiveDialogGuard<'_> {
+    fn drop(&mut self) {
+        self.tracker.clear(self.pid);
+    }
 }
 
 /// Run `rex do --json --autostart=false -s <session> <action> --args <json>`
@@ -90,6 +161,19 @@ pub(crate) fn rex_do_json_result_with_timeout(
     action: &str,
     args: &Value,
     timeout: Duration,
+) -> Result<Value, RexDoError> {
+    rex_do_json_result_with_timeout_and_tracker(bin, session, action, args, timeout, None)
+}
+
+/// Like [`rex_do_json_result_with_timeout`], optionally registering the
+/// child's process group with `tracker` so it can be killed on pane exit.
+pub(crate) fn rex_do_json_result_with_timeout_and_tracker(
+    bin: &str,
+    session: &str,
+    action: &str,
+    args: &Value,
+    timeout: Duration,
+    tracker: Option<&ActiveDialog>,
 ) -> Result<Value, RexDoError> {
     let mut command = Command::new(bin);
     command
@@ -114,6 +198,13 @@ pub(crate) fn rex_do_json_result_with_timeout(
     let mut child = spawn_with_txtbsy_retry(&mut command)
         .map_err(|error| RexDoError::Spawn(format!("failed to run `{bin}`: {error}")))?;
     let pid = child.id();
+    if let Some(tracker) = tracker
+        && !tracker.register(pid)
+    {
+        kill_dialog_child(&mut child, pid);
+        return Err(RexDoError::Spawn("dialog cancelled".to_string()));
+    }
+    let _registration = tracker.map(|tracker| ActiveDialogGuard { tracker, pid });
     let stdout_rx = child.stdout.take().map(|pipe| read_pipe(pipe, 1024 * 1024));
     let stderr_rx = child.stderr.take().map(|pipe| read_pipe(pipe, 64 * 1024));
     let deadline = Instant::now() + timeout;
@@ -159,16 +250,6 @@ pub(crate) fn rex_do_json_result_with_timeout(
         });
     }
     serde_json::from_slice::<Value>(&stdout).map_err(|error| RexDoError::BadJson(error.to_string()))
-}
-
-/// Run one `rex do` dialog call bounded by [`DIALOG_TIMEOUT`].
-pub(crate) fn rex_do_json_result(
-    bin: &str,
-    session: &str,
-    action: &str,
-    args: &Value,
-) -> Result<Value, RexDoError> {
-    rex_do_json_result_with_timeout(bin, session, action, args, DIALOG_TIMEOUT)
 }
 
 /// Run one `rex do` dialog call and parse its JSON result. Any failure or
