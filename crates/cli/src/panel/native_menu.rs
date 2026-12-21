@@ -20,8 +20,60 @@ use super::*;
 pub(crate) const RELOAD_CONFIG_NOTICE: &str =
     "reload Rex config (`rex config reload`) to enable menus";
 /// Footer notice when a second menu request arrives while one dialog waits.
-#[allow(dead_code)]
 pub(crate) const DIALOG_OPEN_NOTICE: &str = "a dialog is already open";
+
+/// One-at-a-time guard for the panel's native menu dialogs.
+pub(crate) struct MenuDialogState {
+    open: bool,
+}
+
+impl MenuDialogState {
+    pub(crate) fn new() -> Self {
+        Self { open: false }
+    }
+
+    pub(crate) fn finish(&mut self) {
+        self.open = false;
+    }
+
+    pub(crate) fn submit(
+        &mut self,
+        worker: &NativeMenuWorker,
+        job: NativeMenuJob,
+    ) -> Result<(), &'static str> {
+        if self.open {
+            return Err(DIALOG_OPEN_NOTICE);
+        }
+        if worker.submit(job) {
+            self.open = true;
+            Ok(())
+        } else {
+            Err("menu dialog unavailable")
+        }
+    }
+}
+
+/// Map a Tab1 project or repository row target to its native menu job.
+pub(crate) fn project_menu_job_for_target(
+    target: &PanelTarget,
+    model: &PanelModel,
+) -> Option<NativeMenuJob> {
+    let project = match target {
+        PanelTarget::SelectProject { name } | PanelTarget::ToggleProject { name } => name,
+        PanelTarget::OpenRepo { project, .. } => project,
+        _ => return None,
+    };
+    let favorite = model
+        .projects
+        .iter()
+        .find(|entry| entry.name == *project)
+        .map(|entry| entry.favorite)
+        .unwrap_or(false);
+    Some(NativeMenuJob::Project {
+        project: project.clone(),
+        favorite,
+    })
+}
 
 /// One choice sent to the generic `explorer_pick` Lua action.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,13 +132,13 @@ pub(crate) fn worktree_menu_items(removable: bool) -> Vec<PickItem> {
     items
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum NativeMenuJob {
     Project {
         project: String,
         favorite: bool,
     },
+    #[allow(dead_code)]
     Worktree {
         repo_root: PathBuf,
         path: PathBuf,
@@ -416,7 +468,6 @@ impl NativeMenuWorker {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn submit(&self, job: NativeMenuJob) -> bool {
         self.jobs
             .as_ref()

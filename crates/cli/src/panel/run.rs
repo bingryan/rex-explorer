@@ -99,6 +99,17 @@ struct HoverUpdate {
     redraw: bool,
 }
 
+fn submit_native_menu(
+    menu_dialog: &mut MenuDialogState,
+    worker: &NativeMenuWorker,
+    action_notice: &mut Option<(String, std::time::Instant)>,
+    job: NativeMenuJob,
+) {
+    if let Err(notice) = menu_dialog.submit(worker, job) {
+        *action_notice = Some((notice.to_string(), std::time::Instant::now()));
+    }
+}
+
 /// The frame row of the hit under `click`, if any.
 fn hit_row_at(hits: &[HitRow], click: crate::mouse::Click) -> Option<usize> {
     hits.iter()
@@ -261,6 +272,7 @@ pub(crate) fn run_panel_with_client(
                 );
                 let mut ready_project_effects: Vec<ProjectMenuEffect> = Vec::new();
                 let mut ready_worktree_effects: Vec<WorktreeMenuEffect> = Vec::new();
+                let mut menu_dialog = MenuDialogState::new();
                 if mouse.is_some() {
                     crate::mouse::spawn_input_reader(stop.clone(), input_tx.clone());
                 }
@@ -439,6 +451,7 @@ pub(crate) fn run_panel_with_client(
                         }
                     }
                     while let Some(completion) = native_menu_worker.try_recv() {
+                        menu_dialog.finish();
                         if let Some(notice) = completion.notice {
                             eprintln!("panel: {notice}");
                             action_notice = Some((notice, std::time::Instant::now()));
@@ -793,6 +806,23 @@ pub(crate) fn run_panel_with_client(
                                         selected = None;
                                         needs_redraw = true;
                                     }
+                                    crate::mouse::Key::Char('m') => {
+                                        let job = selected.as_ref().and_then(|target| match view {
+                                            PanelView::Terminal => {
+                                                project_menu_job_for_target(target, &model)
+                                            }
+                                            _ => None,
+                                        });
+                                        if let Some(job) = job {
+                                            submit_native_menu(
+                                                &mut menu_dialog,
+                                                &native_menu_worker,
+                                                &mut action_notice,
+                                                job,
+                                            );
+                                            needs_redraw = true;
+                                        }
+                                    }
                                     crate::mouse::Key::Char(ch)
                                         if ch.is_ascii_digit() && ch != '0' =>
                                     {
@@ -831,32 +861,17 @@ pub(crate) fn run_panel_with_client(
                             crate::mouse::PanelInput::RightClick(click) => {
                                 mouse_at = Some(click);
                                 if !help_open && view == PanelView::Terminal {
-                                    let project_name = match hit_at(&frame, click.row, click.col) {
-                                        Some(PanelTarget::SelectProject { name })
-                                        | Some(PanelTarget::ToggleProject { name }) => {
-                                            Some(name.clone())
-                                        }
-                                        Some(PanelTarget::OpenRepo { project, .. }) => {
-                                            Some(project.clone())
-                                        }
-                                        _ => None,
-                                    };
-                                    if let Some(name) = project_name
-                                        && let Some(favorite) = model
-                                            .projects
-                                            .iter()
-                                            .find(|project| project.name == name)
-                                            .map(|project| project.favorite)
-                                    {
-                                        project_menu = Some(ProjectMenu {
-                                            mode: ProjectMenuMode::Actions {
-                                                project: name,
-                                                favorite,
-                                                selected: 0,
-                                            },
-                                            anchor: click,
+                                    let job =
+                                        hit_at(&frame, click.row, click.col).and_then(|target| {
+                                            project_menu_job_for_target(target, &model)
                                         });
-                                        worktree_menu = None;
+                                    if let Some(job) = job {
+                                        submit_native_menu(
+                                            &mut menu_dialog,
+                                            &native_menu_worker,
+                                            &mut action_notice,
+                                            job,
+                                        );
                                         selected = None;
                                         needs_redraw = true;
                                     }
@@ -981,57 +996,39 @@ pub(crate) fn run_panel_with_client(
                                 shown = None;
                                 expanded.clear();
                             }
-                            ProjectMenuEffect::ToggleFavorite(project) => {
-                                if let Some(entry) = registered_project(registry, &project)
-                                    && let Err(error) =
-                                        registry.set_favorite(entry.id, !entry.favorite)
-                                {
-                                    eprintln!("panel: {error}");
-                                }
+                            ProjectMenuEffect::ToggleFavorite(_) => {
+                                // Registry write already happened on the dialog
+                                // thread; the next model build shows the result.
                             }
                             ProjectMenuEffect::Rename { project, to } => {
-                                if let Some(entry) = registered_project(registry, &project) {
-                                    match registry.rename(entry.id, &to) {
-                                        Ok(_) => {
-                                            let selected_name = explicit_ref
-                                                .clone()
-                                                .or_else(|| read_selection(data_dir, session_id));
-                                            if selected_name.as_deref() == Some(project.as_str()) {
-                                                explicit_ref = Some(to.clone());
-                                                if let Some(sid) = session_id {
-                                                    let _ = write_selection(
-                                                        data_dir,
-                                                        sid,
-                                                        Some(to.as_str()),
-                                                    );
-                                                }
-                                            }
-                                            if let Some(open) = project_open.remove(&project) {
-                                                project_open.insert(to, open);
-                                            }
-                                        }
-                                        Err(error) => eprintln!("panel: {error}"),
+                                // Registry rename already happened on the dialog
+                                // thread; update the panel's local selection state.
+                                let selected_name = explicit_ref
+                                    .clone()
+                                    .or_else(|| read_selection(data_dir, session_id));
+                                if selected_name.as_deref() == Some(project.as_str()) {
+                                    explicit_ref = Some(to.clone());
+                                    if let Some(sid) = session_id {
+                                        let _ = write_selection(data_dir, sid, Some(to.as_str()));
                                     }
+                                }
+                                if let Some(open) = project_open.remove(&project) {
+                                    project_open.insert(to, open);
                                 }
                             }
                             ProjectMenuEffect::Remove(project) => {
-                                if let Some(entry) = registered_project(registry, &project) {
-                                    match registry.remove(entry.id) {
-                                        Ok(()) => {
-                                            let selected_name = explicit_ref
-                                                .clone()
-                                                .or_else(|| read_selection(data_dir, session_id));
-                                            if selected_name.as_deref() == Some(project.as_str()) {
-                                                explicit_ref = None;
-                                                if let Some(sid) = session_id {
-                                                    let _ = write_selection(data_dir, sid, None);
-                                                }
-                                            }
-                                            project_open.remove(&project);
-                                        }
-                                        Err(error) => eprintln!("panel: {error}"),
+                                // Registry removal already happened on the dialog
+                                // thread; clear local selection/expansion state.
+                                let selected_name = explicit_ref
+                                    .clone()
+                                    .or_else(|| read_selection(data_dir, session_id));
+                                if selected_name.as_deref() == Some(project.as_str()) {
+                                    explicit_ref = None;
+                                    if let Some(sid) = session_id {
+                                        let _ = write_selection(data_dir, sid, None);
                                     }
                                 }
+                                project_open.remove(&project);
                             }
                         }
                     }

@@ -16,6 +16,7 @@ pub(crate) struct ProjectMenu {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ProjectMenuMode {
+    #[allow(dead_code)]
     Actions {
         project: String,
         favorite: bool,
