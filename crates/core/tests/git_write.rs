@@ -6,9 +6,17 @@ use rex_explorer_core::git::GitError;
 use rex_explorer_core::git::repo::{Oid, RepoPath, RepositoryContext, discover};
 use rex_explorer_core::git::status::status;
 use rex_explorer_core::git::write::{
-    amend, amend_info, checkout_branch, checkout_detached, cherry_pick, commit, discard, revert,
-    stage, unstage,
+    AmendExpectation, amend, amend_info, checkout_branch, checkout_detached, cherry_pick, commit,
+    discard, revert, stage, unstage,
 };
+
+fn expectation(head: Oid) -> AmendExpectation {
+    AmendExpectation {
+        head,
+        detached: false,
+        staged: Vec::new(),
+    }
+}
 
 fn path(raw: &str) -> RepoPath {
     RepoPath::new(raw).unwrap()
@@ -746,8 +754,9 @@ fn amend_message_only_keeps_author_and_updates_the_commit() {
     );
     assert_eq!(info.message, "init");
     assert!(!info.detached && !info.merge && !info.pushed);
+    assert!(info.tag.is_none() && info.staged.is_empty(), "{info:?}");
     let old = info.head.clone();
-    amend(&ctx, "amended subject\n\nbody line\n", &old).unwrap();
+    amend(&ctx, "amended subject\n\nbody line\n", &info.expectation()).unwrap();
     let new = git_ok(&root, &["rev-parse", "HEAD"]).trim().to_string();
     assert_ne!(old.as_str(), new, "amend creates a new commit id");
     assert_eq!(
@@ -779,7 +788,9 @@ fn amend_with_staged_changes_includes_them() {
     let old = amend_info(&ctx).unwrap().unwrap().head;
     std::fs::write(root.join("b.txt"), "b\n").unwrap();
     stage(&ctx, &[path("b.txt")]).unwrap();
-    amend(&ctx, "with staged file", &old).unwrap();
+    let expected = amend_info(&ctx).unwrap().unwrap().expectation();
+    assert_eq!(expected.head, old);
+    amend(&ctx, "with staged file", &expected).unwrap();
     let files = git_ok(&root, &["show", "--name-only", "--format=", "HEAD"]);
     assert!(files.contains("b.txt"), "{files}");
     assert_eq!(
@@ -802,7 +813,7 @@ fn amend_info_reports_unborn_merge_pushed_and_detached() {
     let ctx = discover(&root).unwrap();
     assert!(amend_info(&ctx).unwrap().is_none());
     let bogus = Oid::new(&"a".repeat(40)).unwrap();
-    let err = amend(&ctx, "msg", &bogus).expect_err("unborn refused");
+    let err = amend(&ctx, "msg", &expectation(bogus)).expect_err("unborn refused");
     assert!(err.to_string().contains("no commits yet"), "{err}");
 
     // Merge HEAD.
@@ -817,7 +828,7 @@ fn amend_info_reports_unborn_merge_pushed_and_detached() {
     let ctx = discover(&root).unwrap();
     let info = amend_info(&ctx).unwrap().expect("born HEAD");
     assert!(info.merge, "{info:?}");
-    let err = amend(&ctx, "msg", &info.head).expect_err("merge refused");
+    let err = amend(&ctx, "msg", &info.expectation()).expect_err("merge refused");
     assert!(err.to_string().contains("merge"), "{err}");
 
     // Pushed HEAD via a remote-tracking ref.
@@ -832,7 +843,7 @@ fn amend_info_reports_unborn_merge_pushed_and_detached() {
     );
     let info = amend_info(&ctx).unwrap().expect("born HEAD");
     assert!(info.pushed, "{info:?}");
-    let err = amend(&ctx, "msg", &head).expect_err("pushed refused");
+    let err = amend(&ctx, "msg", &info.expectation()).expect_err("pushed refused");
     assert!(
         err.to_string()
             .contains("already pushed — amending would require a force push"),
@@ -847,7 +858,7 @@ fn amend_info_reports_unborn_merge_pushed_and_detached() {
     let ctx = discover(&root).unwrap();
     let info = amend_info(&ctx).unwrap().expect("born HEAD");
     assert!(info.detached, "{info:?}");
-    amend(&ctx, "detached amend", &info.head).unwrap();
+    amend(&ctx, "detached amend", &info.expectation()).unwrap();
     assert_eq!(
         git_ok(&root, &["log", "-1", "--format=%s"]).trim(),
         "detached amend"
@@ -865,7 +876,7 @@ fn amend_aborts_when_head_moved_or_was_pushed_or_operation_in_progress() {
     let root = tmp.path().join("moved");
     init_with_commit(&root);
     let ctx = discover(&root).unwrap();
-    let expected = amend_info(&ctx).unwrap().unwrap().head;
+    let expected = amend_info(&ctx).unwrap().unwrap().expectation();
     commit_file(&root, "b.txt", "b\n", "moved on", 1_704_067_260);
     let err = amend(&ctx, "msg", &expected).expect_err("moved HEAD");
     assert!(
@@ -878,10 +889,14 @@ fn amend_aborts_when_head_moved_or_was_pushed_or_operation_in_progress() {
     let root = tmp.path().join("pushed-late");
     init_with_commit(&root);
     let ctx = discover(&root).unwrap();
-    let expected = amend_info(&ctx).unwrap().unwrap().head;
+    let expected = amend_info(&ctx).unwrap().unwrap().expectation();
     git_ok(
         &root,
-        &["update-ref", "refs/remotes/origin/main", expected.as_str()],
+        &[
+            "update-ref",
+            "refs/remotes/origin/main",
+            expected.head.as_str(),
+        ],
     );
     let err = amend(&ctx, "msg", &expected).expect_err("pushed late");
     assert!(err.to_string().contains("already pushed"), "{err}");
@@ -891,8 +906,8 @@ fn amend_aborts_when_head_moved_or_was_pushed_or_operation_in_progress() {
     let root = tmp.path().join("in-progress");
     init_with_commit(&root);
     let ctx = discover(&root).unwrap();
-    let expected = amend_info(&ctx).unwrap().unwrap().head;
-    std::fs::write(root.join(".git/CHERRY_PICK_HEAD"), expected.as_str()).unwrap();
+    let expected = amend_info(&ctx).unwrap().unwrap().expectation();
+    std::fs::write(root.join(".git/CHERRY_PICK_HEAD"), expected.head.as_str()).unwrap();
     let err = amend(&ctx, "msg", &expected).expect_err("in-progress");
     assert!(err.to_string().contains("cherry-pick in progress"), "{err}");
 }
@@ -907,7 +922,7 @@ fn amend_rejects_empty_message_and_failing_hooks_without_moving_head() {
     let root = tmp.path().join("repo");
     init_with_commit(&root);
     let ctx = discover(&root).unwrap();
-    let expected = amend_info(&ctx).unwrap().unwrap().head;
+    let expected = amend_info(&ctx).unwrap().unwrap().expectation();
     let before = git_ok(&root, &["rev-parse", "HEAD"]);
     let err = amend(&ctx, "  \n\t ", &expected).expect_err("empty message");
     assert!(err.to_string().contains("empty"), "{err}");
@@ -924,5 +939,120 @@ fn amend_rejects_empty_message_and_failing_hooks_without_moving_head() {
         git_ok(&root, &["rev-parse", "HEAD"]),
         before,
         "HEAD unchanged"
+    );
+}
+
+#[test]
+fn amend_aborts_when_staged_set_detached_state_or_tag_changed_since_dialog() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    // Staged set changed after the dialog.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("staged-changed");
+    init_with_commit(&root);
+    let ctx = discover(&root).unwrap();
+    let expected = amend_info(&ctx).unwrap().unwrap().expectation();
+    std::fs::write(root.join("b.txt"), "b\n").unwrap();
+    stage(&ctx, &[path("b.txt")]).unwrap();
+    let err = amend(&ctx, "msg", &expected).expect_err("staged set changed");
+    assert!(
+        err.to_string()
+            .contains("staged changes changed, confirm again"),
+        "{err}"
+    );
+
+    // Detached state changed at the same HEAD oid.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("detached-changed");
+    init_with_commit(&root);
+    let ctx = discover(&root).unwrap();
+    let expected = amend_info(&ctx).unwrap().unwrap().expectation();
+    assert!(!expected.detached);
+    git_ok(&root, &["switch", "-q", "--detach", "HEAD"]);
+    let err = amend(&ctx, "msg", &expected).expect_err("detached state changed");
+    assert!(
+        err.to_string()
+            .contains("HEAD detached state changed, confirm again"),
+        "{err}"
+    );
+
+    // Tagged after the dialog.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("tagged-late");
+    init_with_commit(&root);
+    let ctx = discover(&root).unwrap();
+    let expected = amend_info(&ctx).unwrap().unwrap().expectation();
+    git_ok(&root, &["tag", "v9"]);
+    let err = amend(&ctx, "msg", &expected).expect_err("tagged late");
+    assert!(
+        err.to_string()
+            .contains("HEAD is tagged (v9) — amending would leave the tag on the old commit"),
+        "{err}"
+    );
+}
+
+#[test]
+fn amend_refuses_head_tagged_even_when_only_the_tag_was_pushed() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_with_commit(&root);
+    let bare = tmp.path().join("origin.git");
+    git_ok(
+        tmp.path(),
+        &["init", "-q", "--bare", bare.to_str().unwrap()],
+    );
+    git_ok(&root, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    git_ok(&root, &["tag", "v4"]);
+    git_ok(&root, &["push", "-q", "origin", "v4"]);
+    let ctx = discover(&root).unwrap();
+    let info = amend_info(&ctx).unwrap().expect("born HEAD");
+    assert!(info.pushed, "a tag makes HEAD published: {info:?}");
+    assert_eq!(info.tag.as_deref(), Some("v4"), "{info:?}");
+    let err = amend(&ctx, "msg", &info.expectation()).expect_err("tagged HEAD refused");
+    assert!(
+        err.to_string()
+            .contains("HEAD is tagged (v4) — amending would leave the tag on the old commit"),
+        "{err}"
+    );
+    assert_eq!(
+        git_ok(&root, &["log", "-1", "--format=%s"]).trim(),
+        "init",
+        "HEAD is unchanged"
+    );
+}
+
+#[test]
+fn commit_and_amend_cleanup_keep_hash_lines_with_strip_config() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_with_commit(&root);
+    git_ok(&root, &["config", "commit.cleanup", "strip"]);
+    let ctx = discover(&root).unwrap();
+
+    std::fs::write(root.join("b.txt"), "b\n").unwrap();
+    stage(&ctx, &[path("b.txt")]).unwrap();
+    commit(&ctx, "subject\n\n# keep this line\n").unwrap();
+    assert_eq!(
+        git_ok(&root, &["log", "-1", "--format=%B"]).trim(),
+        "subject\n\n# keep this line",
+        "normal commit keeps hash lines"
+    );
+
+    let info = amend_info(&ctx).unwrap().expect("born HEAD");
+    amend(&ctx, "amended\n\n# keep amend line\n", &info.expectation()).unwrap();
+    assert_eq!(
+        git_ok(&root, &["log", "-1", "--format=%B"]).trim(),
+        "amended\n\n# keep amend line",
+        "amend keeps hash lines"
     );
 }

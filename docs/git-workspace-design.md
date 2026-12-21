@@ -1064,29 +1064,53 @@ Implemented on top of the workspace pane.
 Implemented on top of the workspace pane.
 
 - **Core** (`crates/core/src/git/write.rs`): `amend_info` reads fresh HEAD
-  facts (oid, full `%B` message, detached, merge via parent count, pushed via
-  `branch -r --contains HEAD` plus an explicit upstream ancestry check).
-  `amend(ctx, message, expected_head)` re-runs every check under the caller's
-  repository lock — empty message, `refuse_in_progress`, unborn, HEAD moved
-  since the dialog opened (`HEAD changed, confirm again`), merge, and pushed —
-  then runs `commit --amend --no-reset-author -F -` with the message on stdin
-  (no staged changes required; hooks run and failures surface as errors).
+  facts (oid, full `%B` message, detached, merge via parent count, published
+  via `branch -r --contains HEAD` plus an explicit upstream ancestry check,
+  or any tag pointing at HEAD via `tag --points-at HEAD`, plus the sorted
+  staged paths in the index). `amend(ctx, message, expected)` re-runs every
+  check under the caller's repository lock — empty message,
+  `refuse_in_progress`, unborn, HEAD moved since the dialog opened
+  (`HEAD changed, confirm again`), merge, published (`HEAD is tagged (v4) —
+  amending would leave the tag on the old commit` or `already pushed —
+  amending would require a force push`), detached state changed, and staged
+  set changed (`… changed, confirm again`) — then runs
+  `commit --amend --no-reset-author --cleanup=whitespace -F -` with the
+  message on stdin (no staged changes required; hooks run and failures
+  surface as errors). `--cleanup=whitespace` is also passed to normal
+  `commit` so `commit.cleanup=strip` cannot drop `#` lines the user typed.
 - **Workspace**: a generation-tagged `AmendStatus` read job feeds
   `GitWorkspaceState::amend`; render checks its generation so stale facts
   never offer amend. Changes and HEAD's Commit Detail show `Amend…` when HEAD
-  is born, not a merge, and no operation is in progress. Pushed HEAD shows
-  `Amend…` disabled and replaces the footer hint with "already pushed —
-  amending would require a force push". Detached HEAD is allowed and warns in
-  the confirm. When something is staged and amend is available, Changes'
-  `Commit…` opens a picker (`New commit` first, then
-  `Amend <short sha> <subject>`), prefilled input, and confirm; otherwise the
-  existing commit chain is unchanged. Both flows return
-  `DialogOutcome::Amend` and submit `WriteJob::Amend` with the HEAD oid
-  captured at dialog time; the success notice names old → new short SHA and
-  the reflog.
+  is born, not a merge, and no operation is in progress. Pushed or tagged
+  HEAD shows `Amend…` disabled and replaces the footer hint with the matching
+  reason ("already pushed — amending would require a force push" or "HEAD is
+  tagged (v4) — amending would leave the tag on the old commit"). Detached
+  HEAD is allowed and warns in the confirm: "HEAD is detached: the amended
+  commit will be reachable only from HEAD and the reflog once you check out
+  something else — create a branch first to keep it". When something is
+  staged and amend is available, Changes' `Commit…` opens a picker
+  (`New commit` first, then `Amend <short sha> <subject>`), prefilled input,
+  and confirm; otherwise the existing commit chain is unchanged. The confirm
+  detail lists up to 3 staged files ("N staged file(s) will be added to this
+  commit (…)") and the button becomes `Amend with N staged file(s)`; with
+  nothing staged it says "Only the message changes." Both flows return
+  `DialogOutcome::Amend` and submit `WriteJob::Amend` with the dialog-time
+  expectation (HEAD oid, detached state, staged set); the success notice
+  names old → new short SHA and the reflog.
+- **Limitations and race**:
+  - Pushed detection reads local state only (`branch -r --contains HEAD` and
+    `@{upstream}`). A commit pushed from another clone and not fetched here
+    is not detected — Fetch first. Remote tags are not tracked locally, so
+    any local tag pointing at HEAD is treated as published.
+  - `git commit --amend` runs as a re-check under the repository lock followed
+    by the porcelain commit (so commit-msg hooks and signing still run). A
+    commit created in a terminal in the millisecond window between the check
+    and the amend is amended instead; it stays in the reflog.
 - **Tests**: core `git_write` covers message-only amend, staged amend, author
-  kept, unborn/merge/pushed/detached info, moved/pushed-between-dialog-and-write
-  aborts, in-progress refusal, empty message and hook failure; CLI tests
-  cover the dialog chain, picker order and cancel paths, exact failure notices,
-  detached warning, and the hidden/disabled render states. No force push and
-  no new Lua action.
+  kept, tagged-only-pushed refusal (local bare remote), unborn/merge/pushed/
+  tagged/detached info, moved/pushed/tagged/staged-set/detached-changed
+  between-dialog-and-write aborts, in-progress refusal, empty message, hook
+  failure, and `commit.cleanup=strip` hash-line preservation; CLI tests cover
+  the dialog chain, picker order and cancel paths, staged-file confirmation
+  wording, exact failure notices, detached warning, and the hidden/disabled
+  render states. No force push and no new Lua action.

@@ -677,21 +677,25 @@ impl GitWorkspaceState {
         self.in_progress.kind.is_none() && self.amend_info().is_some_and(|info| !info.merge)
     }
 
-    /// Whether the amend action can run (offered and HEAD is not pushed).
+    /// Whether the amend action can run (offered and HEAD is not published).
     pub fn amend_enabled(&self) -> bool {
-        self.amend_offered() && self.amend_info().is_some_and(|info| !info.pushed)
+        self.amend_offered()
+            && self
+                .amend_info()
+                .is_some_and(|info| info.published_reason().is_none())
     }
 
     /// Shown on the disabled amend link and in the hint line when HEAD is
-    /// already reachable from a remote.
-    pub fn amend_disabled_reason(&self) -> Option<&'static str> {
+    /// already published (reachable from a remote or tagged).
+    pub fn amend_disabled_reason(&self) -> Option<String> {
         let visible = match &self.view {
             ViewState::Changes { .. } => self.amend_offered(),
             ViewState::Commit { .. } => self.amend_offered() && self.viewing_head_commit(),
             _ => false,
         };
-        (visible && self.amend_info().is_some_and(|info| info.pushed))
-            .then_some("already pushed — amending would require a force push")
+        visible
+            .then(|| self.amend_info().and_then(AmendInfo::published_reason))
+            .flatten()
     }
 
     /// Move the active view's scroll offset by `delta` rows (negative = up).

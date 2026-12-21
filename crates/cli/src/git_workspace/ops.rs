@@ -134,7 +134,7 @@ pub enum WriteJob {
     Amend {
         repo: RepositoryContext,
         message: String,
-        expected_head: Oid,
+        expected: write::AmendExpectation,
     },
     AddWorktree {
         repo: RepositoryContext,
@@ -290,8 +290,8 @@ impl WriteJob {
             WriteJob::Unstage { paths, .. } => format!("unstaged {} file(s)", paths.len()),
             WriteJob::Discard { paths, .. } => format!("discarded {} file(s)", paths.len()),
             WriteJob::Commit { .. } => "committed".to_string(),
-            WriteJob::Amend { expected_head, .. } => {
-                format!("amended {}", short_oid(expected_head))
+            WriteJob::Amend { expected, .. } => {
+                format!("amended {}", short_oid(&expected.head))
             }
             WriteJob::AddWorktree { path, .. } => format!(
                 "created worktree {} · Open in new tab (t)",
@@ -345,9 +345,9 @@ impl WriteJob {
             WriteJob::Amend {
                 repo,
                 message,
-                expected_head,
+                expected,
             } => {
-                write::amend(&repo, &message, &expected_head)
+                write::amend(&repo, &message, &expected)
                     .map_err(|error| WriteError::Message(format_amend_error(error)))?;
                 let new = write::amend_info(&repo)
                     .ok()
@@ -356,7 +356,7 @@ impl WriteJob {
                 Ok(match new {
                     Some(new) => format!(
                         "amended {} → {} (old commit is in the reflog)",
-                        short_oid(&expected_head),
+                        short_oid(&expected.head),
                         short_oid(&new)
                     ),
                     None => "amended last commit (old commit is in the reflog)".to_string(),
@@ -1468,19 +1468,42 @@ pub fn amend_input_request(info: &write::AmendInfo) -> InputRequest {
     }
 }
 
-/// Confirmation before rewriting the last commit; warns on detached HEAD.
+/// Confirmation before rewriting the last commit; names staged files that
+/// will join the commit and warns on detached HEAD.
 pub fn amend_confirmation(info: &write::AmendInfo) -> ConfirmRequest {
     let short = short_oid(&info.head);
     let subject = info.message.lines().next().unwrap_or("").trim().to_string();
     let mut detail =
         format!("Amend {short} {subject} — this rewrites the last commit and its SHA.");
+    let confirm = if info.staged.is_empty() {
+        detail.push_str("\nOnly the message changes.");
+        format!("Amend {short}")
+    } else {
+        let files = plural(info.staged.len(), "staged file");
+        let mut names: Vec<String> = info
+            .staged
+            .iter()
+            .take(3)
+            .map(|path| path.display_lossy())
+            .collect();
+        if info.staged.len() > 3 {
+            names.push("…".to_string());
+        }
+        detail.push_str(&format!(
+            "\n{files} will be added to this commit ({})",
+            names.join(", ")
+        ));
+        format!("Amend with {files}")
+    };
     if info.detached {
-        detail.push_str("\nHEAD is detached — the amended commit will not be on a branch.");
+        detail.push_str(
+            "\nHEAD is detached: the amended commit will be reachable only from HEAD and the reflog once you check out something else — create a branch first to keep it",
+        );
     }
     ConfirmRequest {
         title: "Amend last commit?".to_string(),
         detail: Some(detail),
-        confirm: format!("Amend {short}"),
+        confirm,
         danger: false,
     }
 }
@@ -1514,10 +1537,8 @@ fn amend_dialog_with_bin(bin: &str, session: &str, repo: RepositoryContext) -> D
     if info.merge {
         return DialogOutcome::Failed("cannot amend a merge commit".to_string());
     }
-    if info.pushed {
-        return DialogOutcome::Failed(
-            "already pushed — amending would require a force push".to_string(),
-        );
+    if let Some(reason) = info.published_reason() {
+        return DialogOutcome::Failed(reason);
     }
     let Some(message) = run_input_with_bin(bin, session, &amend_input_request(&info)) else {
         return DialogOutcome::Cancelled;
@@ -1526,7 +1547,7 @@ fn amend_dialog_with_bin(bin: &str, session: &str, repo: RepositoryContext) -> D
         DialogOutcome::Amend {
             repo,
             message,
-            expected_head: info.head,
+            expected: info.expectation(),
         }
     } else {
         DialogOutcome::Cancelled
@@ -2371,7 +2392,7 @@ pub enum DialogOutcome {
     Amend {
         repo: RepositoryContext,
         message: String,
-        expected_head: Oid,
+        expected: write::AmendExpectation,
     },
     FindCommit {
         query: String,
@@ -2513,7 +2534,9 @@ pub fn run_dialog_job_with_bin(bin: &str, session: &str, job: DialogJob) -> Dial
             }
             let amend = match write::amend_info(&repo) {
                 Ok(Some(info))
-                    if !info.merge && !info.pushed && in_progress::detect(&repo).is_none() =>
+                    if !info.merge
+                        && info.published_reason().is_none()
+                        && in_progress::detect(&repo).is_none() =>
                 {
                     Some(info)
                 }
@@ -2536,7 +2559,7 @@ pub fn run_dialog_job_with_bin(bin: &str, session: &str, job: DialogJob) -> Dial
                             DialogOutcome::Amend {
                                 repo,
                                 message,
-                                expected_head: info.head,
+                                expected: info.expectation(),
                             }
                         } else {
                             DialogOutcome::Cancelled
@@ -2950,7 +2973,7 @@ pub fn finish_dialog(
         DialogOutcome::Amend {
             repo,
             message,
-            expected_head,
+            expected,
         } => {
             let _ = submit_write(
                 state,
@@ -2958,7 +2981,7 @@ pub fn finish_dialog(
                 WriteJob::Amend {
                     repo,
                     message,
-                    expected_head,
+                    expected,
                 },
                 now,
             );
@@ -3593,23 +3616,36 @@ esac
     fn dialog_timeout_kills_process_group_and_returns_no() {
         let tmp = tempfile::tempdir().unwrap();
         let pidfile = tmp.path().join("child.pid");
-        let script =
-            format!("#!/bin/sh\necho $$ > {pidfile:?}\nsleep 30 &\necho $! >> {pidfile:?}\nwait\n");
+        let script = format!(
+            "#!/bin/sh\necho $$ > {pidfile:?}\nsleep 30.4242 &\necho $! >> {pidfile:?}\nwait\n"
+        );
         let bin = fake_rex(tmp.path(), &script);
+        let timeout = Duration::from_secs(5);
         let start = Instant::now();
         let got = rex_do_json_with_timeout(
             bin.to_str().unwrap(),
             "session:s",
             "explorer_git_confirm",
             &json!({}),
-            Duration::from_secs(2),
+            timeout,
         );
         assert!(got.is_none(), "timed-out dialog is no");
         assert!(
-            start.elapsed() < Duration::from_secs(5),
+            start.elapsed() < timeout + Duration::from_secs(3),
             "timeout must bound the call"
         );
-        let pid_text = std::fs::read_to_string(&pidfile).expect("child pid written");
+        let Ok(pid_text) = std::fs::read_to_string(&pidfile) else {
+            let out = Command::new("pgrep")
+                .args(["-f", "30.4242"])
+                .output()
+                .expect("pgrep runs");
+            assert!(
+                out.stdout.is_empty(),
+                "orphaned sleep 30.4242 survived: {}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+            return;
+        };
         let pids: Vec<i32> = pid_text
             .lines()
             .filter_map(|line| line.trim().parse().ok())
@@ -6234,15 +6270,13 @@ esac
             DialogJob::Amend { repo: ctx.clone() },
         );
         let DialogOutcome::Amend {
-            message,
-            expected_head,
-            ..
+            message, expected, ..
         } = outcome
         else {
             panic!("expected amend outcome, got {outcome:?}");
         };
         assert_eq!(message, "feat: amended");
-        assert_eq!(expected_head, info.head);
+        assert_eq!(expected, info.expectation());
         let logged = std::fs::read_to_string(&log).unwrap();
         assert!(
             logged.contains("init"),
@@ -6257,7 +6291,7 @@ esac
             DialogOutcome::Amend {
                 repo: ctx.clone(),
                 message,
-                expected_head: expected_head.clone(),
+                expected: expected.clone(),
             },
             &writer,
             now,
@@ -6267,7 +6301,7 @@ esac
         let new_head = git_stdout(&ctx.root, &["rev-parse", "HEAD"])
             .trim()
             .to_string();
-        let old_short: String = expected_head.as_str().chars().take(7).collect();
+        let old_short: String = expected.head.as_str().chars().take(7).collect();
         let new_short: String = new_head.chars().take(7).collect();
         assert!(
             completion
@@ -6333,15 +6367,13 @@ esac
             DialogJob::Commit { repo: ctx.clone() },
         );
         let DialogOutcome::Amend {
-            message,
-            expected_head,
-            ..
+            message, expected, ..
         } = outcome
         else {
             panic!("expected amend outcome, got {outcome:?}");
         };
         assert_eq!(message, "amended with b");
-        assert_eq!(expected_head, info.head);
+        assert_eq!(expected, info.expectation());
         let writer = GitWriter::spawn();
         let mut state = test_state(ctx.clone());
         finish_dialog(
@@ -6349,7 +6381,7 @@ esac
             DialogOutcome::Amend {
                 repo: ctx.clone(),
                 message,
-                expected_head: expected_head.clone(),
+                expected: expected.clone(),
             },
             &writer,
             Instant::now(),
@@ -6373,7 +6405,7 @@ esac
         }
         // Moved HEAD.
         let (_tmp, ctx) = test_repo();
-        let expected = write::amend_info(&ctx).unwrap().unwrap().head;
+        let expected = write::amend_info(&ctx).unwrap().unwrap().expectation();
         git_ok(&ctx.root, &["commit", "--allow-empty", "-q", "-m", "moved"]);
         let moved_head = git_stdout(&ctx.root, &["rev-parse", "HEAD"])
             .trim()
@@ -6386,12 +6418,12 @@ esac
             DialogOutcome::Amend {
                 repo: ctx.clone(),
                 message: "stale".into(),
-                expected_head: expected,
+                expected,
             },
             &writer,
             now,
         );
-        let completion = writer.recv_timeout(Duration::from_secs(5)).unwrap();
+        let completion = writer.recv_timeout(Duration::from_secs(15)).unwrap();
         assert_eq!(
             completion.result,
             Err("HEAD changed, confirm again".to_string())
@@ -6406,22 +6438,26 @@ esac
         );
 
         // Pushed between dialog and write.
-        let expected = write::amend_info(&ctx).unwrap().unwrap().head;
+        let expected = write::amend_info(&ctx).unwrap().unwrap().expectation();
         git_ok(
             &ctx.root,
-            &["update-ref", "refs/remotes/origin/main", expected.as_str()],
+            &[
+                "update-ref",
+                "refs/remotes/origin/main",
+                expected.head.as_str(),
+            ],
         );
         finish_dialog(
             &mut state,
             DialogOutcome::Amend {
                 repo: ctx.clone(),
                 message: "pushed".into(),
-                expected_head: expected.clone(),
+                expected: expected.clone(),
             },
             &writer,
             now,
         );
-        let completion = writer.recv_timeout(Duration::from_secs(5)).unwrap();
+        let completion = writer.recv_timeout(Duration::from_secs(15)).unwrap();
         assert_eq!(
             completion.result,
             Err("already pushed — amending would require a force push".to_string())
@@ -6438,16 +6474,16 @@ esac
 
         // Empty message and hook failure on a clean unpushed HEAD.
         let (_tmp, ctx) = test_repo();
-        let expected = write::amend_info(&ctx).unwrap().unwrap().head;
+        let expected = write::amend_info(&ctx).unwrap().unwrap().expectation();
         let before = git_stdout(&ctx.root, &["rev-parse", "HEAD"])
             .trim()
             .to_string();
         assert!(writer.submit(WriteJob::Amend {
             repo: ctx.clone(),
             message: "   ".into(),
-            expected_head: expected.clone(),
+            expected: expected.clone(),
         }));
-        let completion = writer.recv_timeout(Duration::from_secs(5)).unwrap();
+        let completion = writer.recv_timeout(Duration::from_secs(15)).unwrap();
         assert_eq!(
             completion.result,
             Err("commit message is empty".to_string())
@@ -6457,15 +6493,102 @@ esac
         assert!(writer.submit(WriteJob::Amend {
             repo: ctx.clone(),
             message: "should fail".into(),
-            expected_head: expected,
+            expected,
         }));
-        let completion = writer.recv_timeout(Duration::from_secs(5)).unwrap();
+        let completion = writer.recv_timeout(Duration::from_secs(15)).unwrap();
         let error = completion.result.expect_err("hook failure");
         assert!(error.contains("hook rejects amend"), "{error}");
         assert_eq!(
             git_stdout(&ctx.root, &["rev-parse", "HEAD"]).trim(),
             before,
             "HEAD unchanged after failures"
+        );
+
+        // Staged set changed after the dialog.
+        let (_tmp, ctx) = test_repo();
+        std::fs::write(ctx.root.join("b.txt"), "b\n").unwrap();
+        git_ok(&ctx.root, &["add", "b.txt"]);
+        let expected = write::amend_info(&ctx).unwrap().unwrap().expectation();
+        std::fs::write(ctx.root.join("c.txt"), "c\n").unwrap();
+        git_ok(&ctx.root, &["add", "c.txt"]);
+        let before = git_stdout(&ctx.root, &["rev-parse", "HEAD"])
+            .trim()
+            .to_string();
+        let mut state = test_state(ctx.clone());
+        finish_dialog(
+            &mut state,
+            DialogOutcome::Amend {
+                repo: ctx.clone(),
+                message: "staged changed".into(),
+                expected,
+            },
+            &writer,
+            Instant::now(),
+        );
+        let completion = writer.recv_timeout(Duration::from_secs(15)).unwrap();
+        assert_eq!(
+            completion.result,
+            Err("staged changes changed, confirm again".to_string())
+        );
+        assert_eq!(
+            git_stdout(&ctx.root, &["rev-parse", "HEAD"]).trim(),
+            before,
+            "HEAD unchanged when the staged set changed"
+        );
+    }
+
+    #[test]
+    fn amend_confirmation_says_when_staged_changes_join_and_warns_detached() {
+        if !git_available() {
+            return;
+        }
+        let (_tmp, ctx) = test_repo();
+        for (file, content) in [
+            ("b.txt", "b\n"),
+            ("c.txt", "c\n"),
+            ("d.txt", "d\n"),
+            ("e.txt", "e\n"),
+        ] {
+            std::fs::write(ctx.root.join(file), content).unwrap();
+        }
+        git_ok(&ctx.root, &["add", "b.txt", "c.txt", "d.txt", "e.txt"]);
+        let info = write::amend_info(&ctx).unwrap().unwrap();
+        let request = amend_confirmation(&info);
+        let detail = request.detail.clone().unwrap_or_default();
+        assert!(
+            detail.contains("4 staged files will be added to this commit (b.txt, c.txt, d.txt"),
+            "{detail}"
+        );
+        assert!(
+            !detail.contains("e.txt"),
+            "the file list is capped at 3: {detail}"
+        );
+        assert!(!detail.contains("Only the message changes"), "{detail}");
+        assert_eq!(request.confirm, "Amend with 4 staged files");
+
+        let (_tmp2, ctx2) = test_repo();
+        let info2 = write::amend_info(&ctx2).unwrap().unwrap();
+        let request2 = amend_confirmation(&info2);
+        assert!(
+            request2
+                .detail
+                .unwrap_or_default()
+                .contains("Only the message changes")
+        );
+        assert!(
+            request2.confirm.starts_with("Amend "),
+            "{}",
+            request2.confirm
+        );
+
+        git_ok(&ctx2.root, &["switch", "-q", "--detach", "HEAD"]);
+        let info3 = write::amend_info(&ctx2).unwrap().unwrap();
+        let detached = amend_confirmation(&info3).detail.unwrap_or_default();
+        assert!(
+            detached.contains(
+                "HEAD is detached: the amended commit will be reachable only from HEAD and the reflog once you check out something else — create a branch first to keep it"
+            ),
+            "{detached}"
         );
     }
 

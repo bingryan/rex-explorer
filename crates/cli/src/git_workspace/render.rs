@@ -477,7 +477,7 @@ fn footer_content(state: &GitWorkspaceState, cols: usize, palette: Palette) -> S
         );
     }
     if let Some(reason) = state.amend_disabled_reason() {
-        return palette.dim(&truncate_plain(reason, width));
+        return palette.dim(&truncate_plain(&reason, width));
     }
     if matches!(state.view, ViewState::Graph { .. }) {
         if state.graph.loading_more {
@@ -5231,6 +5231,8 @@ mod tests {
             detached,
             merge,
             pushed,
+            tag: None,
+            staged: vec![],
         }
     }
 
@@ -5259,7 +5261,7 @@ mod tests {
         assert!(!state.amend_enabled());
         assert!(!changes_action_enabled(&state, ChangesAction::Amend));
         assert_eq!(
-            state.amend_disabled_reason(),
+            state.amend_disabled_reason().as_deref(),
             Some("already pushed — amending would require a force push")
         );
         let frame = render_frame(&state, 100, 32, false);
@@ -5275,6 +5277,26 @@ mod tests {
             changes_action_at(&state, 100, CHANGES_ACTIONS_ROW, amend_col),
             None,
             "disabled amend is not clickable"
+        );
+
+        // Tagged HEAD is published too: visible, disabled with the tag reason.
+        state.amend.info = Some(AmendInfo {
+            tag: Some("v4".into()),
+            ..amend_info(graph_oid('a'), true, false, false)
+        });
+        assert!(state.amend_offered());
+        assert!(!state.amend_enabled());
+        assert_eq!(
+            state.amend_disabled_reason().as_deref(),
+            Some("HEAD is tagged (v4) — amending would leave the tag on the old commit")
+        );
+        let frame = render_frame(&state, 100, 32, false);
+        let actions = strip_ansi(rows_of(&frame)[CHANGES_ACTIONS_ROW]).to_string();
+        assert!(actions.contains("Amend…"), "disabled link shown: {actions}");
+        let footer = strip_ansi(rows_of(&frame).last().unwrap()).to_string();
+        assert!(
+            footer.contains("HEAD is tagged (v4) — amending would leave the tag on the old commit"),
+            "{footer}"
         );
 
         // Merge HEAD: hidden.
