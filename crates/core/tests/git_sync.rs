@@ -756,6 +756,75 @@ fn pull_rebase_honors_branch_rebase_config_and_m_shorthand() {
 }
 
 #[test]
+fn fetch_and_pull_refuse_legacy_remotes_file() {
+    let Some(fixture) = SyncFixture::new() else {
+        return;
+    };
+    let local = fixture.commit_local("l.txt", "l\n", "local commit", 1_704_067_260);
+    let legacy = fixture.worker.join(".git").join("remotes");
+    std::fs::create_dir_all(&legacy).unwrap();
+    std::fs::write(
+        legacy.join("leg"),
+        format!(
+            "URL: {}\nPull: +refs/heads/*:refs/heads/*\n",
+            fixture.bare.display()
+        ),
+    )
+    .unwrap();
+    git_ok(&fixture.worker, &["config", "branch.main.remote", "leg"]);
+    git_ok(
+        &fixture.worker,
+        &["config", "branch.main.merge", "refs/heads/main"],
+    );
+    let ctx = discover(&fixture.worker).unwrap();
+
+    let err = fetch(&ctx, Some("leg")).expect_err("legacy remotes file must be refused");
+    let message = err.to_string();
+    assert!(message.contains("legacy remote definition"), "{message}");
+    assert!(message.contains("use a terminal"), "{message}");
+
+    let err = pull(&ctx, PullStrategy::FastForward).expect_err("legacy pull must be refused");
+    let message = err.to_string();
+    assert!(message.contains("legacy remote definition"), "{message}");
+    assert_eq!(
+        rev_parse(&fixture.worker, "refs/heads/main").as_deref(),
+        Some(local.as_str()),
+        "refused legacy pull must not overwrite the local commit"
+    );
+}
+
+#[test]
+fn fetch_and_pull_refuse_legacy_branches_file() {
+    let Some(fixture) = SyncFixture::new() else {
+        return;
+    };
+    let local = fixture.commit_local("l.txt", "l\n", "local commit", 1_704_067_260);
+    let legacy = fixture.worker.join(".git").join("branches");
+    std::fs::create_dir_all(&legacy).unwrap();
+    std::fs::write(legacy.join("leg"), format!("{}\n", fixture.bare.display())).unwrap();
+    git_ok(&fixture.worker, &["config", "branch.main.remote", "leg"]);
+    git_ok(
+        &fixture.worker,
+        &["config", "branch.main.merge", "refs/heads/main"],
+    );
+    let ctx = discover(&fixture.worker).unwrap();
+
+    let err = fetch(&ctx, Some("leg")).expect_err("legacy branches file must be refused");
+    let message = err.to_string();
+    assert!(message.contains("legacy remote definition"), "{message}");
+    assert!(message.contains("use a terminal"), "{message}");
+
+    let err = pull(&ctx, PullStrategy::FastForward).expect_err("legacy pull must be refused");
+    let message = err.to_string();
+    assert!(message.contains("legacy remote definition"), "{message}");
+    assert_eq!(
+        rev_parse(&fixture.worker, "refs/heads/main").as_deref(),
+        Some(local.as_str()),
+        "refused legacy pull must not move HEAD"
+    );
+}
+
+#[test]
 fn push_new_branch_destination_sets_upstream() {
     let Some(fixture) = SyncFixture::new() else {
         return;

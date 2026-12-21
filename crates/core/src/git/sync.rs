@@ -7,6 +7,7 @@
 //! explicit choice. Push never forces and refuses to guess between multiple
 //! remotes.
 
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -14,7 +15,7 @@ use std::time::Duration;
 use super::error::GitError;
 use super::exec::{CancelToken, GIT_BIN_ENV, GitCommand, TIMEOUT_NETWORK, TIMEOUT_PROBE};
 use super::in_progress::{self, InProgressKind};
-use super::repo::{Head, RepositoryContext};
+use super::repo::{Head, RepositoryContext, common_dir};
 
 /// Options shared by the network commands.
 #[derive(Debug, Clone)]
@@ -134,6 +135,12 @@ fn validate_merge_source(source: &str) -> Result<(), GitError> {
     Ok(())
 }
 
+/// Whether `git pull -h` advertises the negatable `--all` flag (added with
+/// `--no-all` in 2.44).
+fn pull_help_supports_no_all(help: &str) -> bool {
+    help.contains("--no-all") || help.contains("--[no-]all")
+}
+
 /// Whether the installed Git supports `pull --no-all` (added in 2.44).
 fn git_supports_pull_no_all() -> bool {
     static SUPPORT: LazyLock<bool> = LazyLock::new(|| {
@@ -152,7 +159,7 @@ fn git_supports_pull_no_all() -> bool {
         };
         let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
         text.push_str(&String::from_utf8_lossy(&output.stderr));
-        text.contains("--no-all")
+        pull_help_supports_no_all(&text)
     });
     *SUPPORT
 }
@@ -365,29 +372,54 @@ pub fn fetch(ctx: &RepositoryContext, remote: Option<&str>) -> Result<(), GitErr
     fetch_with(ctx, remote, &SyncOptions::default())
 }
 
-/// Read every `remote.<name>.fetch` refspec. Probe failures are ignored so
-/// the fetch itself reports the real error (and test doubles that do not
-/// implement `git config` do not break).
-fn remote_fetch_refspecs(ctx: &RepositoryContext, remote: &str) -> Vec<String> {
-    if !ctx.git_dir.is_dir() {
-        return Vec::new();
-    }
+/// Read every `remote.<name>.fetch` refspec. Probe failures fail closed so a
+/// remote with an unreadable refspec configuration cannot bypass the local
+/// branch guard. A missing key (exit 1) is an empty refspec list.
+fn remote_fetch_refspecs(ctx: &RepositoryContext, remote: &str) -> Result<Vec<String>, GitError> {
     let key = format!("remote.{remote}.fetch");
-    let Ok((code, out, _)) = GitCommand::read(&ctx.root, ["config", "--get-all", key.as_str()])
+    let probe_failed = |detail: String| {
+        failed(format!(
+            "refusing to fetch {remote}: could not read {key}: {detail} — use a terminal"
+        ))
+    };
+    let (code, out, stderr) = GitCommand::read(&ctx.root, ["config", "--get-all", key.as_str()])
         .timeout(TIMEOUT_PROBE)
         .run_unchecked()
-    else {
-        return Vec::new();
-    };
-    if code != Some(0) || out.truncated {
-        return Vec::new();
+        .map_err(|err| probe_failed(err.to_string()))?;
+    match code {
+        Some(0) => {
+            if out.truncated {
+                return Err(probe_failed("output truncated".to_string()));
+            }
+            Ok(String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_string)
+                .collect())
+        }
+        Some(1) => Ok(Vec::new()),
+        other => {
+            let detail = stderr.trim();
+            Err(probe_failed(if detail.is_empty() {
+                format!("git exited with {other:?}")
+            } else {
+                detail.to_string()
+            }))
+        }
     }
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(str::to_string)
-        .collect()
+}
+
+/// Path of a legacy `.git/remotes/<remote>` or `.git/branches/<remote>`
+/// definition, whose fetch refspecs are invisible to `remote.<name>.fetch`.
+fn legacy_remote_definition(ctx: &RepositoryContext, remote: &str) -> Option<PathBuf> {
+    let common = common_dir(&ctx.git_dir);
+    [
+        common.join("remotes").join(remote),
+        common.join("branches").join(remote),
+    ]
+    .into_iter()
+    .find(|path| path.exists())
 }
 
 /// Whether a fetch refspec writes anywhere outside `refs/remotes/`.
@@ -410,7 +442,13 @@ fn refuse_local_branch_fetches(
     remotes: &[String],
 ) -> Result<(), GitError> {
     for remote in remotes {
-        for refspec in remote_fetch_refspecs(ctx, remote) {
+        if let Some(path) = legacy_remote_definition(ctx, remote) {
+            return Err(failed(format!(
+                "refusing to fetch {remote}: legacy remote definition {} exists — use a terminal",
+                path.display()
+            )));
+        }
+        for refspec in remote_fetch_refspecs(ctx, remote)? {
             if refspec_writes_local_refs(&refspec) {
                 return Err(failed(format!(
                     "refusing to fetch {remote}: remote.{remote}.fetch refspec {refspec:?} writes outside refs/remotes/ — this remote writes local branches; fetch it in a terminal"
@@ -745,4 +783,22 @@ fn is_push_rejected(stderr: &str) -> bool {
     lower.contains("non-fast-forward")
         || lower.contains("fetch first")
         || lower.contains("updates were rejected")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pull_help_supports_no_all;
+
+    #[test]
+    fn pull_help_accepts_negatable_all_flag() {
+        assert!(pull_help_supports_no_all(
+            "    --no-all              fetch from all remotes"
+        ));
+        assert!(pull_help_supports_no_all(
+            "    --[no-]all            fetch from all remotes"
+        ));
+        assert!(!pull_help_supports_no_all(
+            "    --all                 fetch from all remotes"
+        ));
+    }
 }

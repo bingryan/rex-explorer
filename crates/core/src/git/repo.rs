@@ -415,7 +415,7 @@ fn resolve_git_dir(start: &Path) -> Option<PathBuf> {
     None
 }
 
-fn common_dir(git_dir: &Path) -> PathBuf {
+pub(super) fn common_dir(git_dir: &Path) -> PathBuf {
     let Ok(raw) = std::fs::read_to_string(git_dir.join("commondir")) else {
         return git_dir.to_path_buf();
     };

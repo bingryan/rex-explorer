@@ -115,6 +115,21 @@ fn sanitize_remote_urls_strips_userinfo_everywhere() {
         sanitize_remote_urls("https://u:p#x@host/repo.git"),
         "https://host/repo.git"
     );
+    assert_eq!(
+        sanitize_remote_urls("https://host:8080/path?e=a@b.c"),
+        "https://host:8080/path?e=a@b.c",
+        "a port colon must not be mistaken for credentials"
+    );
+    assert_eq!(
+        sanitize_remote_urls("https://host:443/@scope/pkg"),
+        "https://host:443/@scope/pkg",
+        "a port before an @-scoped path must be preserved"
+    );
+    assert_eq!(
+        sanitize_remote_urls("'https://host:8080/r','a@b.c'"),
+        "'https://host:8080/r','a@b.c'",
+        "quoted and comma-separated tokens must not join credentials"
+    );
 }
 
 #[test]
@@ -166,6 +181,47 @@ fn sanitize_remote_urls_strips_tricky_userinfo_in_quotes_and_parens() {
             );
         }
     }
+}
+
+#[test]
+fn fetch_refuses_when_refspec_probe_fails() {
+    let _lock = env_lock();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    commit_file(&root, "a.txt", "a\n", "init", 1_704_067_200);
+    git_ok(
+        &root,
+        &["remote", "add", "origin", "https://example.invalid/x.git"],
+    );
+    let ctx = discover(&root).unwrap();
+    let log = tmp.path().join("fake-git.log");
+    let fake = tmp.path().join("fake-git");
+    write_script(
+        &fake,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\necho 'fatal: simulated config failure' >&2\nexit 2\n",
+            log.display()
+        ),
+    );
+    let _bin = EnvGuard::set(GIT_BIN_ENV, fake.to_str().unwrap());
+    let err = fetch(&ctx, Some("origin")).expect_err("failed probe must fail closed");
+    let message = err.to_string();
+    assert!(
+        message.contains("could not read remote.origin.fetch"),
+        "{message}"
+    );
+    assert!(message.contains("use a terminal"), "{message}");
+    let logged = std::fs::read_to_string(&log).unwrap_or_default();
+    assert_eq!(
+        logged.lines().count(),
+        1,
+        "fetch must stop after the failed probe: {logged:?}"
+    );
+    assert!(
+        logged.contains("config --get-all remote.origin.fetch"),
+        "probe must have been attempted: {logged:?}"
+    );
 }
 
 #[test]
@@ -274,6 +330,9 @@ fn auth_failure_is_clear_and_credentials_never_surface() {
     write_script(
         &fake,
         r#"#!/bin/sh
+case " $* " in
+  *" config "*) exit 1 ;;
+esac
 printf "fatal: Authentication failed for 'https://user:hunter2@host/x.git/'\n" >&2
 exit 128
 "#,
@@ -303,6 +362,9 @@ exit 128
     write_script(
         &fake_failed,
         r#"#!/bin/sh
+case " $* " in
+  *" config "*) exit 1 ;;
+esac
 printf "fatal: unable to access 'https://user:hunter2@host/x.git/': Could not resolve host: host\n" >&2
 exit 128
 "#,
@@ -347,7 +409,7 @@ fn cancel_kills_the_process_group() {
     write_script(
         &fake,
         &format!(
-            "#!/bin/sh\nsleep 30 &\necho $! > '{}'\nwait\n",
+            "#!/bin/sh\ncase \" $* \" in *\" config \"*) exit 1 ;; esac\nsleep 30 &\necho $! > '{}'\nwait\n",
             pid_file.display()
         ),
     );

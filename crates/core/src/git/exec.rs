@@ -531,6 +531,17 @@ fn resolve_ssh_command(repo: &Path) -> Option<OsString> {
     Some(OsString::from("ssh -o BatchMode=yes"))
 }
 
+/// Whether a URL authority is `host:<digits>` (a port, not credentials).
+fn authority_is_host_port(authority: &str) -> bool {
+    let Some((host, port)) = authority.split_once(':') else {
+        return false;
+    };
+    !host.is_empty()
+        && !host.contains('@')
+        && !port.is_empty()
+        && port.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 /// Remove credentials from every `scheme://...` URL in text.
 /// Applied before any Git stderr, error, timeout argument list, notice, or
 /// JSON output so credentials never surface.
@@ -567,14 +578,16 @@ pub fn sanitize_remote_urls(text: &str) -> String {
                 out.push_str(&authority[at + 1..]);
             }
             cursor = authority_end;
-        } else if authority.contains(':') {
+        } else if authority.contains(':') && !authority_is_host_port(authority) {
             // The authority was cut at a path delimiter (`/ ? #`), but the
             // userinfo may contain one too (`https://u:p/x@host`). Recover the
-            // last `@` before the next whitespace/control and strip
-            // colon-bearing userinfo so credentials cannot leak.
+            // last `@` before the next whitespace/control/token delimiter and
+            // strip colon-bearing userinfo so credentials cannot leak.
             let token_end = text[authority_start..]
                 .char_indices()
-                .find(|(_, ch)| ch.is_whitespace() || ch.is_control())
+                .find(|(_, ch)| {
+                    ch.is_whitespace() || ch.is_control() || matches!(ch, '\'' | '"' | ')' | ',')
+                })
                 .map(|(offset, _)| authority_start + offset)
                 .unwrap_or(text.len());
             let token = &text[authority_start..token_end];
