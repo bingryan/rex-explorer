@@ -610,7 +610,7 @@ prints one JSON object and exits (always JSON, no `--format` flag):
 | `projects` | array | registered projects with nested repositories |
 | `selected_project` | string or null | selected project name |
 | `selected` | object or null | selected project detail: `name`, `path`, `session_label`, `repositories` |
-| `history` | array | recent local Claude Code/Codex transcript sessions (same shape as `history` command, up to 20) |
+| `history` | array | recent local agent sessions (same shape as `history` command, up to 20) |
 
 Raw Program Status `status` strings (`idle`, `working`, `done`, `blocked`,
 `error`, or unknown/verbatim) are preserved; the UI's marks/labels and
@@ -618,15 +618,18 @@ urgency grouping are presentation only.
 
 ## history
 
-`rex-explorer history [--limit N] [--format json]` lists recent local Claude
-Code and Codex transcript sessions read-only from `~/.claude/projects` and
-`~/.codex/{sessions,archived_sessions}` (newest first, default limit 20).
-Each JSON row has `id`, `agent` (`claude` or `codex`), `cwd` (string or
-null), `title` (custom title or cleaned first user prompt), `last_active`
-(file mtime as Unix seconds), `tokens` (number), `cost` (number or null:
-magpie gateway credits when > 0, else native recorded cost), and `model`
-(string or null: magpie served model). Injected/system prompts, sidechains,
-and Codex subagents are skipped; transcript copies are never created.
+`rex-explorer history [--limit N] [--format json]` lists recent local agent
+sessions read-only from their local transcript files and usage databases
+(newest first, default limit 20): Claude Code (`~/.claude/projects`), Codex
+(`~/.codex/{sessions,archived_sessions}`), omp (`~/.omp`), Goose, grok,
+droid, opencode, and cline. Each JSON row has `id`, `agent` (`claude`,
+`codex`, `omp`, `goose`, `grok`, `droid`, `opencode`, or `cline`), `cwd`
+(string or null), `title` (custom title or cleaned first user prompt),
+`last_active` (file mtime as Unix seconds), `tokens` (number), `cost`
+(number or null: magpie gateway credits when > 0, else native recorded
+cost), and `model` (string or null: the agent's recorded model, or the
+magpie served model when it wins). Injected/system prompts, sidechains, and
+Codex subagents are skipped; transcript copies are never created.
 
 ## skill
 
@@ -846,15 +849,19 @@ On failure the five commands exit non-zero with empty stdout and stderr
 
 ## git-workspace-open
 
-`rex-explorer git-workspace-open --session <id> --repo <path> [--view changes|file-diff|graph|commit|worktrees|checkout] [--sha <oid>] [--file <path>] [--side staged|unstaged] [--branch <name>] [--format json]`
+`rex-explorer git-workspace-open --session <id> --repo <path> [--view changes|file-diff|graph|commit|worktrees|checkout] [--sha <oid>] [--file <path>] [--side staged|unstaged] [--worktree <path>] [--worktree-action remove] [--branch <name>] [--format json]`
 — find the active window's floating layer labelled `rex-explorer git`,
 restore and focus it, and send a `navigate` request over its control socket;
 when no such layer exists, create it with `session.new_layer` running
-`rex-explorer git-workspace` at the requested target. `--view checkout`
-requires `--branch`; it opens the branch tip's Commit Detail (with `--sha`)
-and routes a branch-checkout confirmation to the pane. The pane's own view
-also supports commit actions (compare with HEAD/working tree, revert,
-cherry-pick, checkout) and the in-progress operation banner; these are
+`rex-explorer git-workspace` at the requested target. The command always
+prints JSON (`--format` is accepted as a global flag). `--view file-diff`
+requires `--file`; `--view commit` requires `--sha`; `--view checkout`
+requires `--branch` and routes a branch-checkout confirmation to the pane;
+`--worktree-action remove` requires `--view worktrees` and starts the
+worktree-remove confirmation for `--worktree` (an absolute path). The pane's
+own view also supports commit actions (compare with HEAD/working tree,
+revert, cherry-pick, checkout), amend, sync (fetch/pull/push), worktree
+add/remove/prune, and the in-progress operation banner; these are
 interactive and have no CLI JSON command or write surface.
 
 | Field      | Type    | Notes |

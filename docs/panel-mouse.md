@@ -5,7 +5,8 @@
 content, plus the Workspace Explorer Tab1 row interactions, pointer motion
 (hand pointer), and the panel's small keyboard navigation/shortcut set;
 extended for native Rex dialog context menus on Tab1 PROJECTS and Tab3
-WORKTREES rows. Implements what
+WORKTREES rows; the floating Git workspace pane has its own approved input
+set documented in [git-workspace.md](git-workspace.md). Implements what
 the archived V3 design spec (`docs/archive/rex-explorer-v3.md` §16 rule 8) asks
 for before a new Rex dependency.
 
@@ -31,9 +32,10 @@ The panel keeps all three bans:
   parses SGR mouse sequences itself and adds only the user-approved keys
   needed by the focused panel: Up/Down (and `k`/`j`) move the selection,
   Enter opens it, `1`–`9` jump to a visible row, PageUp/PageDown scroll the
-  workspace, `n` starts a new session, `t`/`f` switch views, `r` refreshes,
-  Esc clears the selection, and `m` opens the native Rex picker for the
-  selected project/repository/worktree row. The viewer scrolls on the wheel
+  active view, `n` starts a new session, `t`/`f` switch to Terminal/Files
+  views, `r` refreshes, `s` toggles help, Esc clears the selection, and `m`
+  opens the native Rex picker for the selected project/repository/worktree
+  row. The viewer scrolls on the wheel
   and closes on plain `q` or Esc. This is a deliberate, dated extension of the rule 3
   exception; no `crossterm` or alt-screen is introduced.
 
@@ -155,12 +157,12 @@ mapping as the original panel:
 | Rest of a project row | select the project (write the existing per-session selection file and update the running panel's explicit reference) and open or switch to its Rex session through `explorer_open` (`SelectProject`) |
 | A repository row | select the parent project and open or reuse its tab in that session through `explorer_open_repo` (`OpenRepo`) |
 | Empty `+ New session` row | runs the existing `explorer_session_new` toolbar action |
-| Wheel up/down | move the workspace scroll offset by 3 rows per notch (`PanelInput::Scroll`), clamped to `frame.max_scroll`; ignored in Tab2/file view |
+| Wheel up/down | move the active view's scroll offset by 3 rows per notch (`PanelInput::Scroll`), clamped to `frame.max_scroll` — Tab1 workspace, Tab2 file tree/inline file body, Tab3 repository sections |
 | Pointer motion | writes OSC 22 hand cursor (`pointer`) over any hit row and `default` elsewhere; resets on exit; no hover background/tooltip |
 | Up/Down, `k`/`j` | move the quiet `›` keyboard selection between clickable rows (fold/select rows choose the select action); selection scrolls away when its row leaves the frame |
 | Enter | activate the selected row through the same target dispatch as a click |
 | `1`–`9` | activate the visible selectable row by position |
-| PageUp/PageDown | scroll the Tab1 workspace 10 rows |
+| PageUp/PageDown | scroll the active view 10 rows (Tab1 workspace, Tab2 file tree/inline file, Tab3 repository sections) |
 | `n` / `t` / `f` / `r` | new session / Terminal view / Files view / refresh |
 | `s` | open/close the full keyboard-help screen (Esc or a click also closes it) |
 | `m` | open the native Rex picker for the keyboard-selected project/repository row (Tab1) or worktree row (Tab3); ignored when no matching row is selected |
@@ -231,10 +233,11 @@ enable menus`` instead of failing silently. No menu box is drawn inside the pane
 
 ## View clicks
 
-The toolbar's two view icons pick the content area: Workspace Explorer
-(Tab1, default) and Files Explorer (Tab2), the file tree of the focused
+The toolbar's three view icons pick the content area: Workspace Explorer
+(Tab1, default), Files Explorer (Tab2) — the file tree of the focused
 terminal's working directory (like frex's tree; falls back to the selected
-project's root, then the panel's own cwd). Each
+project's root, then the panel's own cwd) — and Git (Tab3), the focused
+terminal repository's header and collapsible sections. Each
 toolbar button is a 3-column slot (padding, glyph, padding) with 1-column
 gaps and a leading margin; all three slot columns are the click target, while
 gaps, wider-row columns, and the blank spacer row beneath the toolbar are
@@ -354,7 +357,7 @@ session snapshot; then added session urgency-group headings, the `←`
 current-session marker, agent/approximate-age row metadata, the bottom
 shortcut-hint footer and `s` help screen, terminal focus after jumps/Esc,
 `panel --snapshot`, the embedded `rex-explorer skill` guide, and a
-`HISTORY` section for recent local Claude Code/Codex transcripts
+`HISTORY` section for recent local agent transcripts
 (`rex-explorer history`), with click-to-resume rows opening a new Rex window
 and switching/focusing it.
 Same rule-3 boundary: no alt-screen and no `crossterm`.

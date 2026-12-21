@@ -49,17 +49,47 @@ Read-only queries are safe to run without asking. Commands print JSON with
 - Do not treat a cached open-session snapshot as a liveness claim; the
   `sessions` field of `panel --snapshot` is the live Rex list.
 
+## Git (read-only queries)
+
+All of these are read-only and safe to run for inspection:
+
+- `rex-explorer git status --repo <path> --format json` — repository root,
+  git dir, HEAD (`branch`/`detached`/`unborn`), upstream ahead/behind, and
+  staged/unstaged/untracked/conflicted paths with line stats.
+- `rex-explorer git log --repo <path> [--limit N] [--skip N] [--all] --format json`
+  — one page of `--date-order` commits (default limit 200) plus `refs`,
+  `head`, and `has_more`.
+- `rex-explorer git show --repo <path> --sha <oid> --format json` — one
+  commit with its body and changed files (merges diff against first parent).
+- `rex-explorer git refs --repo <path> --format json` — HEAD, local/remote
+  branches, tags, and stashes.
+- `rex-explorer git worktrees --repo <path> --format json` — worktrees with
+  per-worktree dirty and upstream summaries.
+
+`rex-explorer git-workspace-open --session <id> --repo <path> [--view
+changes|file-diff|graph|commit|worktrees|checkout] [--sha <oid>] [--file <path>]
+[--side staged|unstaged] [--worktree <path>] [--worktree-action remove]
+[--branch <name>]` opens or reuses the floating Git workspace layer in the
+user's Rex window and prints JSON (`layer_id`, `block_id`, `created`). It is a
+UI action, not a Git write.
+
+Git writes (stage, unstage, discard, commit, amend, revert, cherry-pick,
+checkout, sync, worktree add/remove/prune) happen only through the workspace
+pane with user confirmation; there is no CLI write surface. Agents should
+run plain `git` themselves and never force; the sidebar/workspace is for the
+human. User docs: `docs/git-workspace.md`.
+
 ## Local session history
 
-- `rex-explorer history [--limit N] [--format json]` — recent Claude Code and
-  Codex transcript sessions found read-only under `~/.claude/projects` and
-  `~/.codex/{sessions,archived_sessions}`. Each row has `agent`, `cwd`,
+- `rex-explorer history [--limit N] [--format json]` — recent local agent
+  sessions (Claude Code, Codex, omp, Goose, grok, droid, opencode, cline)
+  found read-only under their local stores. Each row has `agent`, `cwd`,
   `title` (first user prompt or custom title), `last_active` (Unix seconds),
-  and `id`. The panel's `HISTORY` preview shows five newest rows while
-  keeping at least one row for each agent with transcripts; clicking a row
-  resumes that transcript in a new Rex window (`claude --resume <id>` or
-  `codex resume <id>`) and switches/focuses it. `panel --snapshot` includes
-  a `history` array.
+  `tokens`, `cost`, `model`, and `id`. The panel's `HISTORY` preview shows
+  five newest rows while keeping at least one row for each agent with
+  transcripts; clicking a Claude/Codex row resumes that transcript in a new
+  Rex window (`claude --resume <id>` or `codex resume <id>`) and
+  switches/focuses it. `panel --snapshot` includes a `history` array.
   Searching history sessions is not implemented yet.
 
 ## Source and docs
@@ -68,7 +98,8 @@ Read-only queries are safe to run without asking. Commands print JSON with
 - Repo work guidance: `AGENTS.md` (commands, layer rules, conventions, the
   sidebar AGENTS parent-child tree playbook).
 - Human docs: `docs/architecture.md`, `docs/right-sidebar.md`,
-  `docs/panel-mouse.md`, `docs/cli-json.md`.
+  `docs/panel-mouse.md`, `docs/cli-json.md`, `docs/git-workspace.md`,
+  `docs/git-workspace-design.md`.
 - Mutating commands (`add`, `remove`, `rename`, `favorite`, `open`, `open-file`,
   `repo`) change the user's registry or Rex state; ask before running them.
   `open-file` opens a project file in the session's viewer pane.

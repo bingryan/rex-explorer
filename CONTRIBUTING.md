@@ -31,12 +31,15 @@ Or run the individual commands directly:
 ```sh
 cargo build --release --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked -- --test-threads=1
+cargo test --workspace --locked
 luajit lua/tests/test_rex_explorer.lua
 ```
 
-Tests MUST run single-threaded: some suites depend on process env and the `ROOT_CACHE` global.
-Do not remove `--test-threads=1`.
+Tests run with default parallelism. Every test that mutates process env
+(`REX_EXPLORER_REX_BIN`, `REX_EXPLORER_GIT_BIN`, ...) must hold its file's env
+lock (`EnvGuard`/`ENV_LOCK` in `tests/plugin_behaviors.rs` and
+`tests/rex_open.rs`, `REX_BIN_LOCK` in `crates/cli/src/panel/tests.rs`); never
+set or remove env variables bare in a new test.
 
 Run shell checks with:
 
@@ -82,8 +85,9 @@ test suite.
 |---|---|
 | `crates/core` | Domain model, config, discovery, registry; no UI or SQLite dependency |
 | `crates/storage` | SQLite persistence, append-only migrations, repositories |
-| `crates/cli` | `rex-explorer` binary, CLI commands, sidebar/viewer/status renderers, Rex bridge, history |
-| `crates/cli/src/panel` | Panel submodules: model, sessions, render, run loop, `RexClient` worker, input, menu, files, lifecycle, viewer bridge |
+| `crates/cli` | `rex-explorer` binary, CLI commands, sidebar/viewer/status renderers, Git workspace, Rex bridge, history |
+| `crates/cli/src/panel` | Panel submodules: model, sessions, render, run loop, `RexClient` worker, input, menu, native menus, files, `git_view`, lifecycle, viewer bridge |
+| `crates/cli/src/git_workspace` | Floating Git workspace pane: state, render, input, layer controls, control socket, open path |
 | `crates/plugin-api` | Plugin manifest and JSON-RPC protocol types |
 | `crates/plugin-runtime` | Plugin discovery, validation, process lifecycle, RPC, contributions |
 | `crates/official-plugins` | Git and Tasks plugins |

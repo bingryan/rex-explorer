@@ -129,7 +129,7 @@ lifecycle details.
 ### Git workspace pane
 
 `explorer_git_open` shells out to
-`rex-explorer git-workspace-open --session <id> --repo <cwd> --view <changes|file-diff|graph|commit|worktrees|checkout> [--sha <oid>] [--file <path>] [--side staged|unstaged] [--branch <name>] --format json`,
+`rex-explorer git-workspace-open --session <id> --repo <cwd> --view <changes|file-diff|graph|commit|worktrees|checkout> [--sha <oid>] [--file <path>] [--side staged|unstaged] [--worktree <path>] [--worktree-action remove] [--branch <name>] --format json`,
 which finds the active window's floating layer labelled `rex-explorer git`
 whose block id is recorded in a workspace state file for that window (a
 label-only match never reuses a user block): minimized layers are restored
@@ -242,6 +242,9 @@ renders a primary-screen status pane: header (name, path, session),
 `REPOSITORIES` (branch, dirty, ahead/behind), and plugin `EXTENSIONS` sections
 (for example Git and Tasks). No alt-screen is used, so Rex native scroll, search,
 and zoom keep working.
+
+For the user-facing view, keys, action safety rules, sync/auth behavior and
+known limitations, see [git-workspace.md](git-workspace.md).
 
 ## Plugins
 

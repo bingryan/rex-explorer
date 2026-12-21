@@ -40,7 +40,8 @@ crates/
  ├─ cli              rex-explorer binary, commands, sidebar/viewer/status
  │                   renderers, Rex bridge, history scanner
  │  ├─ src/panel/     panel model, sessions, render, run loop, RexClient
- │  │                 worker, input, menu, files, lifecycle, viewer bridge
+ │  │                 worker, input, menu, native menus, files, git_view,
+ │  │                 lifecycle, viewer bridge
  │  └─ src/git_workspace/  floating Git workspace pane: state, render,
  │                    input, layer controls, control socket, open path
  ├─ plugin-api       manifest, capabilities, JSON-RPC protocol types
@@ -98,13 +99,15 @@ docs/                current documentation; historical notes under docs/archive
   and blocks, agents, history, and plugin sections into a pure `PanelModel`
   (`model.rs`, `sessions.rs`), renders a frame plus hit regions (`render.rs`,
   `files.rs`), and runs the refresh loop (`run.rs`) with event-driven wakeups.
-  `rex_client.rs` owns `RexClient`, `SystemRexClient`, `ActionWorker`,
-  `ActionGate`, and the action job/completion types; `native_menu.rs` runs
-  native Rex picker/confirm/input dialogs on a dedicated dialog thread
-  (`menu.rs` holds their effects), `rex_do.rs` is the shared bounded `rex do`
-  dialog runner used with the Git workspace, and `input.rs`, `lifecycle.rs`,
-  and `viewer_bridge.rs` cover hit/selection mapping, tab backfill, and
-  viewer placement. Live width comes from Rex's `block size` with an
+  `git_view.rs` resolves the Tab3 repository header and sections on the
+  panel's background Git worker. `rex_client.rs` owns `RexClient`,
+  `SystemRexClient`, `ActionWorker`, `ActionGate`, and the action
+  job/completion types; `native_menu.rs` runs native Rex
+  picker/confirm/input dialogs on a dedicated dialog thread (`menu.rs` holds
+  their effects), `rex_do.rs` is the shared bounded `rex do` dialog runner
+  used with the Git workspace, and `input.rs`, `lifecycle.rs`, and
+  `viewer_bridge.rs` cover hit/selection mapping, tab backfill, and viewer
+  placement. Live width comes from Rex's `block size` with an
   environment/pty fallback (`docs/right-sidebar.md`).
 - **Git workspace pane:** `crates/cli/src/git_workspace/` is the floating
   layer's interactive pane (`rex-explorer git-workspace`, hidden from help).
@@ -202,10 +205,12 @@ docs/                current documentation; historical notes under docs/archive
   `docs/cli-json.md`. Success is exit 0 plus exactly one JSON document on stdout;
   failure is nonzero exit plus readable stderr; optional values are `null`, never
   omitted. Lua consumes this via `rex.json.decode`.
-- **History:** `crates/cli/src/history.rs` scans local Claude Code and Codex
-  transcript files read-only; `HistoryCache` caches parsed heads by
-  `(path, mtime)` and the live panel scans in a background thread. Clicking a
-  history row resumes it in a new Rex window.
+- **History:** `crates/cli/src/history.rs` scans local Claude Code, Codex,
+  omp, Goose, grok, droid, opencode, and cline sessions read-only from their
+  transcript files and usage databases; `HistoryCache` caches parsed heads by
+  `(path, mtime)` (and source database keys) and the live panel scans in a
+  background thread. Clicking a Claude/Codex history row resumes it in a new
+  Rex window.
 - **Platform:** supported on macOS and Linux. Windows is unsupported because
   the panel/plugin runtime relies on Unix process groups, signals, and
   executable permission bits.
