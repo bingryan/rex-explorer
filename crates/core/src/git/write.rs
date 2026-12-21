@@ -12,7 +12,8 @@ use std::path::Component;
 
 use super::error::GitError;
 use super::exec::{GitCommand, TIMEOUT_PROBE};
-use super::repo::{RepoPath, RepositoryContext};
+use super::in_progress;
+use super::repo::{Oid, RepoPath, RepositoryContext};
 use super::status;
 
 fn failed(message: impl Into<String>) -> GitError {
@@ -65,6 +66,125 @@ fn run_write(
         command = command.stdin(bytes);
     }
     command.run().map(|_| ())
+}
+
+fn refuse_in_progress(ctx: &RepositoryContext, action: &str) -> Result<(), GitError> {
+    if let Some(operation) = in_progress::detect(ctx) {
+        let next = operation
+            .kind
+            .manual_hint()
+            .unwrap_or("continue or abort it first");
+        return Err(failed(format!(
+            "refusing to {action}: {} in progress; {next}",
+            operation.kind.command()
+        )));
+    }
+    Ok(())
+}
+
+fn history_args(
+    operation: &str,
+    oid: &Oid,
+    mainline: Option<u32>,
+) -> Result<Vec<OsString>, GitError> {
+    if mainline == Some(0) {
+        return Err(failed("mainline parent must be 1 or greater"));
+    }
+    let mut args: Vec<OsString> = vec![OsString::from(operation), OsString::from("--no-edit")];
+    if let Some(mainline) = mainline {
+        args.push(OsString::from("-m"));
+        args.push(OsString::from(mainline.to_string()));
+    }
+    args.push(OsString::from(oid.as_str()));
+    Ok(args)
+}
+
+/// Run a history action and classify a failure as [`GitError::Conflict`]
+/// whenever the operation's state file exists afterwards. The state file,
+/// not only stderr text, decides that the repository is left mid-operation.
+fn run_history_action(
+    ctx: &RepositoryContext,
+    args: Vec<OsString>,
+    expected: in_progress::InProgressKind,
+) -> Result<(), GitError> {
+    match GitCommand::write(&ctx.root, args).run() {
+        Ok(_) => Ok(()),
+        Err(GitError::Failed { code, stderr }) => {
+            if in_progress::detect(ctx).is_some_and(|operation| operation.kind == expected) {
+                if in_progress::is_empty_operation(ctx).unwrap_or(false) {
+                    Err(GitError::Empty {
+                        operation: expected.command().to_string(),
+                    })
+                } else {
+                    Err(GitError::Conflict { stderr })
+                }
+            } else {
+                Err(GitError::Failed { code, stderr })
+            }
+        }
+        Err(other) => Err(other),
+    }
+}
+
+/// Revert `oid` with `git revert --no-edit` (no editor ever opens). Merge
+/// commits require `mainline` (the 1-based parent number, `-m <n>`).
+/// Refused while another operation is in progress.
+pub fn revert(ctx: &RepositoryContext, oid: &Oid, mainline: Option<u32>) -> Result<(), GitError> {
+    refuse_in_progress(ctx, "revert")?;
+    let args = history_args("revert", oid, mainline)?;
+    run_history_action(ctx, args, in_progress::InProgressKind::Revert)
+}
+
+/// Cherry-pick `oid` with `git cherry-pick --no-edit`. Merge commits require
+/// `mainline` (`-m <n>`). Refused while another operation is in progress.
+pub fn cherry_pick(
+    ctx: &RepositoryContext,
+    oid: &Oid,
+    mainline: Option<u32>,
+) -> Result<(), GitError> {
+    refuse_in_progress(ctx, "cherry-pick")?;
+    let args = history_args("cherry-pick", oid, mainline)?;
+    run_history_action(ctx, args, in_progress::InProgressKind::CherryPick)
+}
+
+/// Switch to an existing branch with `git switch <branch>` (never forced;
+/// git decides whether local changes can be carried). Refused while another
+/// operation is in progress.
+pub fn checkout_branch(ctx: &RepositoryContext, branch: &str) -> Result<(), GitError> {
+    let trimmed = branch.trim();
+    if trimmed.is_empty() {
+        return Err(failed("branch name is empty"));
+    }
+    if trimmed.starts_with('-') {
+        return Err(failed(format!("invalid branch name: {branch}")));
+    }
+    refuse_in_progress(ctx, "checkout")?;
+    run_write(
+        ctx,
+        vec![
+            OsString::from("switch"),
+            OsString::from("--"),
+            OsString::from(trimmed),
+        ],
+        None,
+    )
+}
+
+/// Detached checkout of a commit with `git switch --detach <oid>` (never
+/// forced; git decides whether local changes can be carried). Refused while
+/// another operation is in progress.
+pub fn checkout_detached(ctx: &RepositoryContext, oid: &Oid) -> Result<(), GitError> {
+    refuse_in_progress(ctx, "checkout")?;
+    run_write(
+        ctx,
+        vec![
+            OsString::from("switch"),
+            OsString::from("--detach"),
+            OsString::from("--"),
+            OsString::from(oid.as_str()),
+        ],
+        None,
+    )
 }
 
 fn path_command(head: &[&str], paths: &[OsString]) -> Vec<OsString> {

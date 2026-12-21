@@ -133,6 +133,9 @@ enum Commands {
         /// Action to start for the selected worktree
         #[arg(long, value_enum)]
         worktree_action: Option<rex_explorer_cli::git_workspace::OpenWorktreeAction>,
+        /// Branch to check out with `--view checkout`
+        #[arg(long, allow_hyphen_values = true)]
+        branch: Option<String>,
     },
     /// Internal: interactive Git workspace pane (renders to a tty)
     #[command(hide = true)]
@@ -161,6 +164,9 @@ enum Commands {
         /// Action to start for the selected worktree
         #[arg(long, value_enum)]
         worktree_action: Option<rex_explorer_cli::git_workspace::OpenWorktreeAction>,
+        /// Branch to check out with `--view checkout`
+        #[arg(long, allow_hyphen_values = true)]
+        branch: Option<String>,
     },
     /// Removed in V3.2: rex-explorer is headless (error exit if invoked)
     Tui,
@@ -462,17 +468,21 @@ fn main() -> Result<()> {
             side,
             worktree,
             worktree_action,
+            branch,
         }) => {
             return rex_explorer_cli::git_workspace::open::run(
                 &session,
                 &repo,
-                view,
-                sha.as_deref(),
-                file.as_deref(),
-                side,
-                rex_explorer_cli::git_workspace::WorktreeOpen {
-                    path: worktree.as_deref(),
-                    action: worktree_action,
+                rex_explorer_cli::git_workspace::OpenOptions {
+                    view,
+                    sha: sha.as_deref(),
+                    file: file.as_deref(),
+                    side,
+                    worktree: rex_explorer_cli::git_workspace::WorktreeOpen {
+                        path: worktree.as_deref(),
+                        action: worktree_action,
+                    },
+                    branch: branch.as_deref(),
                 },
             );
         }
@@ -485,17 +495,21 @@ fn main() -> Result<()> {
             side,
             worktree,
             worktree_action,
+            branch,
         }) => {
             return rex_explorer_cli::git_workspace::run(
                 session,
                 &repo,
-                view,
-                sha.as_deref(),
-                file.as_deref(),
-                side,
-                rex_explorer_cli::git_workspace::WorktreeOpen {
-                    path: worktree.as_deref(),
-                    action: worktree_action,
+                rex_explorer_cli::git_workspace::OpenOptions {
+                    view,
+                    sha: sha.as_deref(),
+                    file: file.as_deref(),
+                    side,
+                    worktree: rex_explorer_cli::git_workspace::WorktreeOpen {
+                        path: worktree.as_deref(),
+                        action: worktree_action,
+                    },
+                    branch: branch.as_deref(),
                 },
             );
         }

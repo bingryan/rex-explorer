@@ -1271,6 +1271,17 @@ pub(crate) fn run_panel_with_client(
                                 },
                             );
                         }
+                        Some(PanelTarget::OpenGitCheckoutBranch { repo, branch, oid }) => {
+                            let _ = action_gate.submit(
+                                &action_worker,
+                                ActionJob::OpenGitCheckoutBranch {
+                                    repo: repo.clone(),
+                                    session_id: session_id.map(str::to_string),
+                                    branch: branch.clone(),
+                                    oid: oid.clone(),
+                                },
+                            );
+                        }
                         Some(PanelTarget::OpenGitGraph { repo }) => {
                             let _ = action_gate.submit(
                                 &action_worker,

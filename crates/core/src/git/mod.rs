@@ -13,10 +13,12 @@
 use std::path::Path;
 
 pub mod commit;
+pub mod compare;
 pub mod diff;
 pub mod error;
 pub mod exec;
 pub mod graph;
+pub mod in_progress;
 pub mod refs;
 pub mod repo;
 pub mod status;
@@ -24,10 +26,14 @@ pub mod worktree;
 pub mod write;
 
 pub use commit::{CommitDetail, CommitPage, GitCommit, LogQuery, log_page, show};
+pub use compare::{CompareTarget, compare_changes, head_oid};
 pub use diff::{DiffPair, DiffSide, LoadedBlob, MAX_DIFF_BYTES, load_side, load_side_with_timeout};
 pub use error::GitError;
 pub use exec::{GIT_BIN_ENV, GitAccess, GitCommand, GitOutput};
 pub use graph::{GraphBuilder, GraphCell, GraphRow, graph_rows};
+pub use in_progress::{
+    InProgress, InProgressKind, abort_operation, conflict_count, continue_operation, detect,
+};
 pub use refs::{GitRef, GitStash, RefKind};
 pub use repo::{
     Head, Oid, RepoPath, RepoStamp, RepositoryContext, Upstream, decorations, discover,
@@ -39,7 +45,9 @@ pub use worktree::{
     ignored_walk_limit_label, list_worktrees, parse_ignored_entries, prune_worktrees,
     remove_worktree, worktree_summary,
 };
-pub use write::{commit, discard, stage, unstage};
+pub use write::{
+    checkout_branch, checkout_detached, cherry_pick, commit, discard, revert, stage, unstage,
+};
 
 /// Current branch for `root`, when it can be resolved without spawning a
 /// process: a symbolic `HEAD` (`ref: refs/heads/<name>`) or a worktree

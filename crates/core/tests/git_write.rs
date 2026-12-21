@@ -3,9 +3,11 @@ mod git_fixtures;
 use git_fixtures::*;
 use rex_explorer_core::git::GIT_BIN_ENV;
 use rex_explorer_core::git::GitError;
-use rex_explorer_core::git::repo::{RepoPath, discover};
+use rex_explorer_core::git::repo::{Oid, RepoPath, RepositoryContext, discover};
 use rex_explorer_core::git::status::status;
-use rex_explorer_core::git::write::{commit, discard, stage, unstage};
+use rex_explorer_core::git::write::{
+    checkout_branch, checkout_detached, cherry_pick, commit, discard, revert, stage, unstage,
+};
 
 fn path(raw: &str) -> RepoPath {
     RepoPath::new(raw).unwrap()
@@ -377,6 +379,331 @@ fn discard_literal_magic_prefix_filename_leaves_other_files_untouched() {
         std::fs::read_to_string(root.join("other.txt")).unwrap(),
         "edited other.txt\n"
     );
+}
+
+/// Repository with `base`, then branch `feature` changing `a.txt` to
+/// `feature`, then `main` changing `a.txt` to `main`. Reverting or
+/// cherry-picking the feature commit onto main conflicts on `a.txt`.
+fn conflicting_repo() -> (tempfile::TempDir, RepositoryContext, Oid) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    commit_file(&root, "a.txt", "base\n", "base", 1_704_067_200);
+    git_ok(&root, &["checkout", "-q", "-b", "feature"]);
+    let feature = commit_file(&root, "a.txt", "feature\n", "feature change", 1_704_067_260);
+    git_ok(&root, &["checkout", "-q", "main"]);
+    commit_file(&root, "a.txt", "main\n", "main change", 1_704_067_320);
+    let ctx = discover(&root).unwrap();
+    (tmp, ctx, Oid::new(&feature).unwrap())
+}
+
+#[test]
+fn revert_creates_an_inverse_commit_without_an_editor() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_with_commit(&root);
+    let target = commit_file(&root, "b.txt", "b\n", "add b", 1_704_067_260);
+    let ctx = discover(&root).unwrap();
+    let head_before = git_ok(&root, &["rev-parse", "HEAD"]).trim().to_string();
+    revert(&ctx, &Oid::new(&target).unwrap(), None).unwrap();
+    let head_after = git_ok(&root, &["rev-parse", "HEAD"]).trim().to_string();
+    assert_ne!(head_before, head_after, "revert creates a commit");
+    assert!(!root.join("b.txt").exists(), "reverted file is removed");
+    let subject = git_ok(&root, &["log", "-1", "--format=%s"]);
+    assert!(subject.contains("Revert \"add b\""), "{subject:?}");
+    assert!(
+        !root.join(".git/REVERT_HEAD").exists(),
+        "a clean revert leaves no in-progress state"
+    );
+    assert_eq!(
+        git_ok(&root, &["rev-list", "--parents", "-n", "1", "HEAD"])
+            .split_whitespace()
+            .count(),
+        2,
+        "revert commit has one parent"
+    );
+}
+
+#[test]
+fn revert_conflict_is_classified_and_leaves_state_file() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let (_tmp, ctx, feature) = conflicting_repo();
+    let head_before = git_ok(&ctx.root, &["rev-parse", "HEAD"]);
+    let err = revert(&ctx, &feature, None).expect_err("revert must conflict");
+    assert!(matches!(err, GitError::Conflict { .. }), "{err:?}");
+    assert!(
+        ctx.git_dir.join("REVERT_HEAD").exists(),
+        "REVERT_HEAD records the in-progress revert in the worktree git dir"
+    );
+    let status = status(&ctx).unwrap();
+    assert!(
+        status.conflicted.contains(&RepoPath::new("a.txt").unwrap()),
+        "a.txt is conflicted: {status:?}"
+    );
+    assert_eq!(
+        git_ok(&ctx.root, &["rev-parse", "HEAD"]),
+        head_before,
+        "conflict leaves HEAD untouched"
+    );
+}
+
+#[test]
+fn cherry_pick_clean_and_conflict() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    // Clean cherry-pick onto a fresh branch.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    commit_file(&root, "a.txt", "a\n", "base", 1_704_067_200);
+    git_ok(&root, &["checkout", "-q", "-b", "feature"]);
+    let feature = commit_file(&root, "b.txt", "b\n", "add b", 1_704_067_260);
+    git_ok(&root, &["checkout", "-q", "main"]);
+    let ctx = discover(&root).unwrap();
+    cherry_pick(&ctx, &Oid::new(&feature).unwrap(), None).unwrap();
+    assert_eq!(std::fs::read_to_string(root.join("b.txt")).unwrap(), "b\n");
+    let subject = git_ok(&root, &["log", "-1", "--format=%s"]);
+    assert_eq!(subject.trim(), "add b", "cherry-pick keeps the message");
+    assert!(!root.join(".git/CHERRY_PICK_HEAD").exists());
+
+    // Conflict case.
+    let (_tmp2, ctx, feature) = conflicting_repo();
+    let head_before = git_ok(&ctx.root, &["rev-parse", "HEAD"]);
+    let err = cherry_pick(&ctx, &feature, None).expect_err("cherry-pick must conflict");
+    assert!(matches!(err, GitError::Conflict { .. }), "{err:?}");
+    assert!(ctx.git_dir.join("CHERRY_PICK_HEAD").exists());
+    assert_eq!(git_ok(&ctx.root, &["rev-parse", "HEAD"]), head_before);
+}
+
+#[test]
+fn revert_merge_requires_mainline_and_honors_parent_choice() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    commit_file(&root, "base.txt", "base\n", "base", 1_704_067_200);
+    git_ok(&root, &["checkout", "-q", "-b", "feature"]);
+    commit_file(&root, "feature.txt", "f\n", "feature", 1_704_067_260);
+    git_ok(&root, &["checkout", "-q", "main"]);
+    commit_file(&root, "main.txt", "m\n", "main", 1_704_067_320);
+    let merge = merge_at(&root, "feature", "merge feature", 1_704_067_380);
+    let ctx = discover(&root).unwrap();
+    let merge = Oid::new(&merge).unwrap();
+
+    let err = revert(&ctx, &merge, None).expect_err("merge revert needs -m");
+    assert!(err.to_string().contains("-m"), "{err}");
+
+    // Mainline 1 (main): the merge added feature.txt, so reverting removes it.
+    revert(&ctx, &merge, Some(1)).unwrap();
+    assert!(
+        !root.join("feature.txt").exists(),
+        "mainline 1 reverts feature.txt"
+    );
+    assert!(root.join("main.txt").exists(), "mainline 1 keeps main.txt");
+
+    // Reset and revert with mainline 2 (feature): the merge added main.txt
+    // relative to feature, so reverting removes main.txt and keeps feature.txt.
+    git_ok(&root, &["reset", "--hard", merge.as_str()]);
+    revert(&ctx, &merge, Some(2)).unwrap();
+    assert!(
+        !root.join("main.txt").exists(),
+        "mainline 2 reverts main.txt"
+    );
+    assert!(
+        root.join("feature.txt").exists(),
+        "mainline 2 keeps feature.txt"
+    );
+
+    let err = revert(&ctx, &merge, Some(0)).expect_err("mainline 0 is invalid");
+    assert!(err.to_string().contains("mainline"), "{err}");
+}
+
+#[test]
+fn cherry_pick_merge_honors_mainline_choice() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    let base = commit_file(&root, "base.txt", "base\n", "base", 1_704_067_200);
+    git_ok(&root, &["checkout", "-q", "-b", "feature"]);
+    commit_file(&root, "feature.txt", "f\n", "feature", 1_704_067_260);
+    git_ok(&root, &["checkout", "-q", "main"]);
+    commit_file(&root, "main.txt", "m\n", "main", 1_704_067_320);
+    let merge = merge_at(&root, "feature", "merge feature", 1_704_067_380);
+    let merge = Oid::new(&merge).unwrap();
+
+    git_ok(&root, &["checkout", "-q", "-b", "pick1", &base]);
+    let ctx = discover(&root).unwrap();
+    cherry_pick(&ctx, &merge, Some(1)).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("feature.txt")).unwrap(),
+        "f\n"
+    );
+    assert!(
+        !root.join("main.txt").exists(),
+        "mainline 1 picks only feature"
+    );
+
+    git_ok(&root, &["checkout", "-q", "-b", "pick2", &base]);
+    let ctx = discover(&root).unwrap();
+    cherry_pick(&ctx, &merge, Some(2)).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("main.txt")).unwrap(),
+        "m\n"
+    );
+    assert!(
+        !root.join("feature.txt").exists(),
+        "mainline 2 picks only main"
+    );
+}
+
+#[test]
+fn checkout_branch_clean_and_compatible_changes_carried() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    commit_file(&root, "a.txt", "a\n", "base", 1_704_067_200);
+    commit_file(
+        &root,
+        "untouched.txt",
+        "base\n",
+        "add untouched",
+        1_704_067_230,
+    );
+    git_ok(&root, &["checkout", "-q", "-b", "feature"]);
+    commit_file(&root, "feature.txt", "f\n", "feature", 1_704_067_260);
+    git_ok(&root, &["checkout", "-q", "main"]);
+    let ctx = discover(&root).unwrap();
+
+    checkout_branch(&ctx, "feature").unwrap();
+    assert_eq!(
+        git_ok(&root, &["symbolic-ref", "--short", "HEAD"]).trim(),
+        "feature"
+    );
+
+    // A compatible local edit is carried across the switch.
+    std::fs::write(root.join("untouched.txt"), "local edit\n").unwrap();
+    checkout_branch(&ctx, "main").unwrap();
+    assert_eq!(
+        git_ok(&root, &["symbolic-ref", "--short", "HEAD"]).trim(),
+        "main"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("untouched.txt")).unwrap(),
+        "local edit\n",
+        "compatible change is carried"
+    );
+}
+
+#[test]
+fn checkout_refuses_overwrite_and_leaves_the_tree_untouched() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    commit_file(&root, "a.txt", "base\n", "base", 1_704_067_200);
+    git_ok(&root, &["checkout", "-q", "-b", "feature"]);
+    commit_file(&root, "a.txt", "feature\n", "feature", 1_704_067_260);
+    git_ok(&root, &["checkout", "-q", "main"]);
+    let ctx = discover(&root).unwrap();
+    std::fs::write(root.join("a.txt"), "dirty\n").unwrap();
+
+    let err = checkout_branch(&ctx, "feature").expect_err("dirty overwrite must refuse");
+    let message = err.to_string();
+    assert!(message.contains("would be overwritten"), "{message}");
+    assert!(message.contains("a.txt"), "{message}");
+    assert_eq!(
+        git_ok(&root, &["symbolic-ref", "--short", "HEAD"]).trim(),
+        "main",
+        "branch unchanged"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "dirty\n",
+        "local change untouched, no force/discard"
+    );
+    assert_eq!(
+        git_ok(&root, &["status", "--porcelain"]),
+        " M a.txt\n",
+        "tree unchanged"
+    );
+}
+
+#[test]
+fn detached_checkout_switches_to_the_commit() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    commit_file(&root, "a.txt", "a\n", "base", 1_704_067_200);
+    git_ok(&root, &["checkout", "-q", "-b", "feature"]);
+    let target = commit_file(&root, "feature.txt", "f\n", "feature", 1_704_067_260);
+    git_ok(&root, &["checkout", "-q", "main"]);
+    let ctx = discover(&root).unwrap();
+    let oid = Oid::new(&target).unwrap();
+    checkout_detached(&ctx, &oid).unwrap();
+    let head = git_ok(&root, &["rev-parse", "HEAD"]).trim().to_string();
+    assert_eq!(head, target);
+    assert_eq!(
+        git_ok(&root, &["rev-parse", "--abbrev-ref", "HEAD"]).trim(),
+        "HEAD",
+        "detached HEAD has no symbolic branch"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("feature.txt")).unwrap(),
+        "f\n"
+    );
+}
+
+#[test]
+fn history_actions_and_checkout_refuse_while_an_operation_is_in_progress() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let (_tmp, ctx, feature) = conflicting_repo();
+    // Start a real cherry-pick conflict.
+    let conflict = cherry_pick(&ctx, &feature, None).expect_err("conflict");
+    assert!(matches!(conflict, GitError::Conflict { .. }));
+    let head = git_ok(&ctx.root, &["rev-parse", "HEAD"]);
+    let tree = git_ok(&ctx.root, &["status", "--porcelain"]);
+
+    let err = revert(&ctx, &feature, None).expect_err("revert refused");
+    assert!(err.to_string().contains("cherry-pick in progress"), "{err}");
+    let err = cherry_pick(&ctx, &feature, None).expect_err("cherry-pick refused");
+    assert!(err.to_string().contains("cherry-pick in progress"), "{err}");
+    let err = checkout_branch(&ctx, "main").expect_err("checkout refused");
+    assert!(err.to_string().contains("cherry-pick in progress"), "{err}");
+    let err = checkout_detached(&ctx, &feature).expect_err("detached refused");
+    assert!(err.to_string().contains("cherry-pick in progress"), "{err}");
+
+    assert_eq!(git_ok(&ctx.root, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git_ok(&ctx.root, &["status", "--porcelain"]), tree);
 }
 
 #[test]

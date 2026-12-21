@@ -83,6 +83,7 @@ evidence and adapt instead of guessing.
 | `explorer_git_open` | none | Open or reuse the floating Git workspace for the focused terminal's repository (optional `args.view`) |
 | `explorer_git_confirm` | confirm dialog | UI-only: `rex.ui.pick` confirm/cancel for the workspace pane; danger dialogs list Cancel first; argument errors return `{ confirmed, why }`; a `rex.ui.pick` error escapes as a Lua error (Rex has no action error hook, so the Rust caller treats the failed call as no) |
 | `explorer_git_input` | input dialog | UI-only: `rex.ui.input` text input for the workspace pane; argument errors return `{ text, why }`; a `rex.ui.input` error escapes and is treated as no |
+| `explorer_git_pick` | picker dialog | UI-only: `rex.ui.pick` single choice for the workspace pane (merge mainline parent selection); `options` is a JSON list of `{ id, title }`; returns `{ id, why }`; errors return `{ id = nil, why }`, UI errors escape and are treated as no |
 | `explorer_plugin_<id>` | none | Run a plugin-declared action through `plugin run <id>` |
 
 `explorer_panel` has a default binding (`panel_key`). `explorer_panel_menu` has
@@ -122,7 +123,7 @@ lifecycle details.
 ### Git workspace pane
 
 `explorer_git_open` shells out to
-`rex-explorer git-workspace-open --session <id> --repo <cwd> --view <changes|file-diff|graph|commit|worktrees> [--sha <oid>] [--file <path>] [--side staged|unstaged] --format json`,
+`rex-explorer git-workspace-open --session <id> --repo <cwd> --view <changes|file-diff|graph|commit|worktrees|checkout> [--sha <oid>] [--file <path>] [--side staged|unstaged] [--branch <name>] --format json`,
 which finds the active window's floating layer labelled `rex-explorer git`
 whose block id is recorded in a workspace state file for that window (a
 label-only match never reuses a user block): minimized layers are restored
@@ -131,8 +132,8 @@ request over the pane's control socket. When no layer exists it creates one
 with `session.new_layer` running `rex-explorer git-workspace --session <id>
 --repo <root> --view …` directly (no tty shell wrapper). The pane
 (`crates/cli/src/git_workspace/`) owns its workspace state, Changes, File
-Diff, Commit Graph, Commit Detail and Worktrees views, rendering, input,
-layer drag/minimize/maximize/close controls,
+Diff, Commit Graph, Commit Detail, Compare and Worktrees views, rendering,
+input, layer drag/minimize/maximize/close controls,
 debounced bounds preference, and the control socket plus per-block state
 file (`s-<hash(block)>.json`, recording `window_id` and `block_id`) in the
 private per-user runtime directory. The sidebar's Tab3 Repository header,
@@ -158,13 +159,31 @@ end), and sanitizes every text field. The Commit Graph view pages
 `--date-order --all` with refs inline, lane colors, a bottom detail strip,
 `Enter` Open details, `y` Copy SHA, `/` Find commit (subject/author/SHA
 prefix dialog, `n` next match, loading up to 2,000 commits) and a dim
-end/shallow-history footer. Commit Detail renders the subject, author/date/
-SHA, refs, body, changed files (merges diff against the first parent with a
-`changes vs first parent` note), and a read-only revision diff preview;
-actions are Copy SHA, Open diff, one `Go to parent` link per parent, and
-Back. The Back stack (capped at 50) restores selection and scroll; a missing
-or gc'd commit shows a recoverable empty state with Back. File Diff for a
-revision pair is read-only (no stage/discard actions). Stage/Unstage run
+end/shallow-history footer. Local-branch ref chips in Graph rows and Commit
+Detail refs route a branch-checkout confirmation to the pane (remote/tag
+chips are not checkout targets). Commit Detail renders the subject,
+author/date/SHA, refs, body, changed files (merges diff against the first
+parent with a `changes vs first parent` note), and a read-only revision diff
+preview; its action rows offer Copy SHA, Open diff, Go to parent links, Back,
+and Compare with HEAD / Compare with working tree, Revert…, Cherry-pick… and
+Checkout… (detached). Compare views list the tracked file changes for
+`<commit>..HEAD` (`Rev(commit)` vs `Rev(HEAD)`) or `<commit>..working tree`
+(`Rev(commit)` vs `WorkTree`) with a diff preview, and open any file in the
+read-only File Diff view. Revert/cherry-pick use `--no-edit`; merge commits
+first ask `explorer_git_pick` to choose the `-m` mainline parent, then
+confirm. Every action has a confirmation naming the commit subject and short
+SHA (detached checkout and Abort are danger dialogs with Cancel first); every
+cancel path writes nothing. Revert, cherry-pick and checkout refuse while
+another operation is in progress, and checkout never forces/discards changes:
+if git refuses because local changes would be overwritten, the notice shows
+git's message and the overwritten file list. In-progress state files are read
+from the worktree's own git dir; a workspace banner shows
+`<Operation> in progress · N conflicts · Continue · Abort` (Continue enabled
+only with no conflicted paths, Abort danger-confirmed), and Tab3's Repository
+header shows the matching marker linking to the workspace. The Back stack
+(capped at 50) restores selection and scroll; a missing or gc'd commit shows
+a recoverable empty state with Back. File Diff for a revision pair is
+read-only (no stage/discard actions). Stage/Unstage run
 immediately; Discard asks `explorer_git_confirm` naming the file count and
 "Untracked files are not affected" (untracked paths are refused by core
 too); Commit asks `explorer_git_input` then `explorer_git_confirm` showing
@@ -177,8 +196,9 @@ never spawn git; the Rex UI call itself is not wrapped in `pcall` because
 Rex's picker yields across it — live-verified, a `pcall` turns a working
 dialog into `why = "failed"`). Danger confirmations list Cancel first.
 `rex.action` exposes no hidden flag or error hook (`rex actions --json`), so
-their palette titles are explicit: `Git: Confirm` and `Git: Input`; UI errors
-escape the action and the Rust caller treats the failed call as no.
+their palette titles are explicit: `Git: Confirm`, `Git: Input` and
+`Git: Pick`; UI errors escape the action and the Rust caller treats the
+failed call as no.
 
 `rex-explorer status --project <id> [--refresh N] [--color auto|always|never]`
 renders a primary-screen status pane: header (name, path, session),

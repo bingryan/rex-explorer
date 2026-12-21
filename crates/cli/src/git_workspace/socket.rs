@@ -207,6 +207,10 @@ pub enum NavigateTarget {
     Commit {
         id: Oid,
     },
+    CheckoutBranch {
+        branch: String,
+        oid: Option<Oid>,
+    },
     Worktrees {
         path: Option<PathBuf>,
         action: Option<WorktreeTargetAction>,
@@ -315,6 +319,25 @@ pub fn parse_request(line: &str) -> Result<ControlRequest, String> {
                         .ok_or_else(|| "commit target requires sha".to_string())?;
                     let id = Oid::new(sha).map_err(|error| error.to_string())?;
                     NavigateTarget::Commit { id }
+                }
+                "checkout_branch" => {
+                    let branch = target_object
+                        .get("branch")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|branch| !branch.is_empty())
+                        .ok_or_else(|| "checkout_branch target requires branch".to_string())?;
+                    let oid = match target_object.get("sha") {
+                        Some(Value::String(sha)) => {
+                            Some(Oid::new(sha).map_err(|error| error.to_string())?)
+                        }
+                        Some(Value::Null) | None => None,
+                        Some(_) => return Err("target.sha must be a string".to_string()),
+                    };
+                    NavigateTarget::CheckoutBranch {
+                        branch: branch.to_string(),
+                        oid,
+                    }
                 }
                 "worktrees" => {
                     let path = match target_object.get("path") {
@@ -576,6 +599,17 @@ pub fn state_json(state: &GitWorkspaceState) -> Value {
             None,
             Some(path.display_lossy()),
             state.file_diff_target().map(|(side, _)| side.as_str()),
+        ),
+        ViewState::Compare {
+            commit, selected, ..
+        } => (
+            "compare",
+            Some(commit.as_str().to_string()),
+            selected
+                .as_ref()
+                .or_else(|| state.selected_compare_file().map(|c| &c.path))
+                .map(|path| path.display_lossy()),
+            None,
         ),
         ViewState::Worktrees { .. } => ("worktrees", None, None, None),
     };

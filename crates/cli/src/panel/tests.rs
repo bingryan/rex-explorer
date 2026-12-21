@@ -1999,6 +1999,20 @@ impl RexClient for FakeRex {
         Ok(())
     }
 
+    fn open_git_checkout_branch(
+        &self,
+        repo: &std::path::Path,
+        session_id: Option<&str>,
+        branch: &str,
+        oid: &str,
+    ) -> anyhow::Result<()> {
+        self.log(format!(
+            "open-git-checkout-branch {} {session_id:?} {branch} {oid}",
+            repo.display()
+        ));
+        Ok(())
+    }
+
     fn open_git_graph(
         &self,
         repo: &std::path::Path,
@@ -2770,7 +2784,35 @@ fn panel_git_repo(name: &str, head: &str, upstream: Option<(u32, u32)>, dirty: b
         tags: Vec::new(),
         stashes: Vec::new(),
         selected_sha: None,
+        in_progress: None,
     })
+}
+
+#[test]
+fn tab3_header_marker_shows_in_progress_operation_and_conflicts() {
+    let mut header = panel_git_repo("repo", "main", None, true);
+    if let GitHeader::Repository(info) = &mut header {
+        info.in_progress = Some(rex_explorer_core::git::in_progress::InProgressKind::CherryPick);
+        info.changes.conflicted = 2;
+        info.changes.unstaged = 2;
+        info.dirty = true;
+    }
+    let model = panel_git_model(header);
+    let frame = render_panel_frame(&model, false, 60, &HashSet::new());
+    let plain = strip_panel_ansi(&frame.text);
+    assert!(
+        plain.contains("Cherry-pick in progress · 2 conflicts"),
+        "{plain}"
+    );
+    let marker_row = frame
+        .text
+        .lines()
+        .position(|line| line.contains("Cherry-pick in progress"))
+        .expect("marker row");
+    let target = PanelTarget::OpenGit {
+        repo: std::path::PathBuf::from("/work/repo"),
+    };
+    assert_eq!(hit_at(&frame, marker_row, 0), Some(&target));
 }
 
 #[test]
@@ -4109,6 +4151,27 @@ fn git_header_click_job_runs_through_the_action_worker() {
     );
     assert!(gate.submit(
         &worker,
+        ActionJob::OpenGitCheckoutBranch {
+            repo: std::path::PathBuf::from("/work/sandx"),
+            session_id: Some("session:s".to_string()),
+            branch: "feature".to_string(),
+            oid: "b".repeat(40),
+        }
+    ));
+    let done = wait_completion(&worker, &wake_rx);
+    assert!(!done.navigation);
+    gate.complete(&done, std::time::Instant::now());
+    assert!(
+        fake.calls().iter().any(|call| call
+            == &format!(
+                "open-git-checkout-branch /work/sandx Some(\"session:s\") feature {}",
+                "b".repeat(40)
+            )),
+        "checkout branch call: {:?}",
+        fake.calls()
+    );
+    assert!(gate.submit(
+        &worker,
         ActionJob::OpenGitWorktreeRemove {
             repo_root: std::path::PathBuf::from("/work/sandx"),
             path: std::path::PathBuf::from("/work/sandx-feat"),
@@ -4416,13 +4479,25 @@ fn tab3_branches_and_tags_preview_more_show_less_fold_and_hits() {
         Some(&tag_more)
     );
     let recent_oid: u32 = "recent-local".bytes().map(u32::from).sum();
-    let recent_target = PanelTarget::OpenGitCommit {
+    let recent_target = PanelTarget::OpenGitCheckoutBranch {
         repo: std::path::PathBuf::from("/work/repo"),
+        branch: "recent-local".into(),
         oid: format!("{recent_oid:040x}"),
     };
+    let branch_click = click_for_target(&frame, &recent_target).expect("local branch checkout hit");
+    assert_eq!(
+        hit_at(&frame, branch_click.row, branch_click.col),
+        Some(&recent_target),
+        "local branch row routes checkout to the pane"
+    );
+    let current_oid: u32 = "main".bytes().map(u32::from).sum();
+    let current_target = PanelTarget::OpenGitCommit {
+        repo: std::path::PathBuf::from("/work/repo"),
+        oid: format!("{current_oid:040x}"),
+    };
     assert!(
-        click_for_target(&frame, &recent_target).is_some(),
-        "branch row stays clickable"
+        click_for_target(&frame, &current_target).is_some(),
+        "current branch row remains a commit link"
     );
     let v3_oid: u32 = "v3".bytes().map(u32::from).sum();
     let v3_target = PanelTarget::OpenGitCommit {

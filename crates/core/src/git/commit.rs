@@ -172,7 +172,7 @@ pub fn log_page(ctx: &RepositoryContext, query: LogQuery) -> Result<CommitPage, 
     })
 }
 
-fn parse_name_status(raw: &[u8]) -> Result<Vec<FileChange>, GitError> {
+pub(crate) fn parse_name_status(raw: &[u8]) -> Result<Vec<FileChange>, GitError> {
     let tokens: Vec<&[u8]> = raw.split(|b| *b == 0).collect();
     let mut files = Vec::new();
     let mut i = 0;

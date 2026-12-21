@@ -94,6 +94,13 @@ pub enum PanelTarget {
         repo: std::path::PathBuf,
         oid: String,
     },
+    /// Clicking a Tab3 local branch row routes a checkout confirm to the
+    /// workspace pane (the sidebar never writes).
+    OpenGitCheckoutBranch {
+        repo: std::path::PathBuf,
+        branch: String,
+        oid: String,
+    },
     /// Open the Git workspace's Commit Graph view (selecting HEAD).
     OpenGitGraph { repo: std::path::PathBuf },
     /// Clicking a Tab3 WORKTREES row switches the workspace to that worktree.
@@ -2429,6 +2436,30 @@ pub(crate) fn render_git(
                     repo: info.root.clone(),
                 },
             ));
+            if let Some(kind) = info.in_progress {
+                let marker_row = lines.len();
+                let conflicts = info.changes.conflicted;
+                let text = if conflicts > 0 {
+                    format!(
+                        "  {} in progress · {conflicts} {}",
+                        kind.label(),
+                        if conflicts == 1 {
+                            "conflict"
+                        } else {
+                            "conflicts"
+                        }
+                    )
+                } else {
+                    format!("  {} in progress", kind.label())
+                };
+                lines.push(palette.notice(NoticeKind::Waiting, &cut_to(&text, width)));
+                hits.push(HitRow::whole_row(
+                    marker_row,
+                    PanelTarget::OpenGit {
+                        repo: info.root.clone(),
+                    },
+                ));
+            }
             lines.push(String::new());
 
             // CHANGES section (open by default).
@@ -2561,13 +2592,19 @@ pub(crate) fn render_git(
                             .collect()
                     };
                     lines.push(line);
-                    hits.push(HitRow::whole_row(
-                        row_index,
+                    let target = if !branch.remote && !branch.current {
+                        PanelTarget::OpenGitCheckoutBranch {
+                            repo: info.root.clone(),
+                            branch: branch.name.clone(),
+                            oid: branch.oid.clone(),
+                        }
+                    } else {
                         PanelTarget::OpenGitCommit {
                             repo: info.root.clone(),
                             oid: branch.oid.clone(),
-                        },
-                    ));
+                        }
+                    };
+                    hits.push(HitRow::whole_row(row_index, target));
                 }
                 if branches_expanded && info.branches.len() > 2 {
                     render_git_more_row(

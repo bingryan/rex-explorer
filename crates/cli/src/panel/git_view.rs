@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use rex_explorer_core::git::commit::{LogQuery, log_page};
 use rex_explorer_core::git::exec::{GitCommand, TIMEOUT_PROBE};
 use rex_explorer_core::git::graph::{GraphBuilder, GraphRow};
+use rex_explorer_core::git::in_progress::{InProgressKind, detect as detect_in_progress};
 use rex_explorer_core::git::refs::{RefKind, stashes};
 use rex_explorer_core::git::repo::{Head, RepoStamp, RepositoryContext, discover};
 use rex_explorer_core::git::status::{ChangeKind, status};
@@ -190,6 +191,8 @@ pub struct GitHeaderInfo {
     pub stashes: Vec<GitStashRow>,
     /// Commit selected in the workspace's Graph or Commit Detail view.
     pub selected_sha: Option<String>,
+    /// In-progress operation marker in the repository header.
+    pub in_progress: Option<InProgressKind>,
 }
 
 /// Parse the workspace state file's `selected_side` wire name.
@@ -377,6 +380,7 @@ fn header_info(
         tags: sections.tags,
         stashes: sections.stashes,
         selected_sha: None,
+        in_progress: detect_in_progress(ctx).map(|op| op.kind),
     }
 }
 
@@ -832,6 +836,7 @@ impl GitHeaderCache {
                 info.changes = changes;
                 info.changes.selected_file = selected;
                 info.changes.selected_side = selected_side;
+                info.in_progress = detect_in_progress(ctx).map(|op| op.kind);
                 if self.worktrees_active {
                     refresh_worktree_summaries(info);
                 }
@@ -1498,6 +1503,38 @@ mod tests {
             .expect("linked worktree row");
         assert!(row.summary_error, "broken worktree must not look clean");
         assert_eq!(row.dirty_count, 0);
+    }
+
+    #[test]
+    fn header_cache_reports_in_progress_operation_from_state_files() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        git_ok(&root, &["init", "-q", "-b", "main"]);
+        git_ok(&root, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        let t0 = Instant::now();
+        let mut cache = GitHeaderCache::new();
+        let GitHeader::Repository(info) = cache.refresh_at(Some(root.clone()), t0, false) else {
+            panic!("expected repository");
+        };
+        assert_eq!(info.in_progress, None);
+        std::fs::write(root.join(".git/CHERRY_PICK_HEAD"), "deadbeef\n").unwrap();
+        let GitHeader::Repository(info) =
+            cache.refresh_at(Some(root.clone()), t0 + Duration::from_secs(1), false)
+        else {
+            panic!("expected repository");
+        };
+        assert_eq!(info.in_progress, Some(InProgressKind::CherryPick));
+        std::fs::remove_file(root.join(".git/CHERRY_PICK_HEAD")).unwrap();
+        let GitHeader::Repository(info) =
+            cache.refresh_at(Some(root.clone()), t0 + Duration::from_secs(2), false)
+        else {
+            panic!("expected repository");
+        };
+        assert_eq!(info.in_progress, None);
     }
 
     #[test]

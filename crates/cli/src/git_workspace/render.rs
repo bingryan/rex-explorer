@@ -7,6 +7,7 @@
 //! through [`sanitize_terminal_line`] before any styling is added.
 
 use rex_explorer_core::git::commit::CommitDetail;
+use rex_explorer_core::git::in_progress::InProgressKind;
 use rex_explorer_core::git::refs::{GitRef, RefKind};
 use rex_explorer_core::git::repo::{Oid, RepoPath};
 use rex_explorer_core::git::status::FileChange;
@@ -39,10 +40,17 @@ pub const GRAPH_DETAIL_BLOCK: usize = GRAPH_DETAIL_ROWS + 1;
 pub const GRAPH_MAX_LANES: usize = 10;
 /// Fixed rows of the Commit Detail view.
 pub const COMMIT_ACTIONS_ROW: usize = 3;
-pub const COMMIT_SUBJECT_ROW: usize = 4;
-pub const COMMIT_META_ROW: usize = 5;
-pub const COMMIT_REFS_ROW: usize = 6;
-pub const COMMIT_CONTENT_START: usize = 7;
+pub const COMMIT_SECONDARY_ACTIONS_ROW: usize = 4;
+pub const COMMIT_SUBJECT_ROW: usize = 5;
+pub const COMMIT_META_ROW: usize = 6;
+pub const COMMIT_REFS_ROW: usize = 7;
+pub const COMMIT_CONTENT_START: usize = 8;
+/// Fixed rows of the Compare view.
+pub const BANNER_ROW: usize = 2;
+pub const COMPARE_HEADER_ROW: usize = 3;
+pub const COMPARE_ACTIONS_ROW: usize = 4;
+pub const COMPARE_ERROR_ROW: usize = 5;
+pub const COMPARE_LIST_START: usize = 6;
 /// Fixed rows of the Worktrees view.
 pub const WORKTREES_ACTIONS_ROW: usize = 3;
 pub const WORKTREES_LIST_START: usize = 4;
@@ -71,7 +79,25 @@ pub enum CommitAction {
     CopySha,
     OpenDiff,
     Parent(usize),
+    CompareHead,
+    CompareTree,
+    Revert,
+    CherryPick,
+    Checkout,
     Back,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompareAction {
+    OpenDiff,
+    Back,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BannerAction {
+    Continue,
+    Skip,
+    Abort,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -268,6 +294,103 @@ fn placeholder_content(state: &GitWorkspaceState, cols: usize, palette: Palette)
     palette.dim(&plain)
 }
 
+fn banner_content(
+    state: &GitWorkspaceState,
+    cols: usize,
+    palette: Palette,
+) -> (String, Vec<(BannerAction, usize, usize)>) {
+    let Some(kind) = state.in_progress.kind else {
+        return (String::new(), Vec::new());
+    };
+    let width = content_width(cols);
+    let pad = pad_len(cols);
+    let max_col = pad + width;
+    let mut content = String::new();
+    let mut spans = Vec::new();
+    let mut col = pad;
+    let empty = state.in_progress.empty && kind.skip_available();
+    let prefix = if empty {
+        match kind {
+            InProgressKind::CherryPick => "Cherry-pick is empty (already applied)".to_string(),
+            _ => format!("{} is empty", kind.label()),
+        }
+    } else {
+        format!("{} in progress", kind.label())
+    };
+    let budget = max_col.saturating_sub(col);
+    let fitted = truncate_plain(&prefix, budget);
+    content.push_str(&palette.notice(NoticeKind::Waiting, &fitted));
+    col += chars_len(&fitted);
+    if col >= max_col {
+        return (content, spans);
+    }
+    if let Some(hint) = kind.manual_hint() {
+        let text = format!(" · {hint}");
+        let budget = max_col.saturating_sub(col);
+        let fitted = truncate_plain(&text, budget);
+        content.push_str(&palette.meta(&fitted));
+        return (content, spans);
+    }
+    if !empty {
+        let conflict_text = match state.in_progress.conflicts {
+            Some(1) => " · 1 conflict".to_string(),
+            Some(count) => format!(" · {count} conflicts"),
+            None => " · checking conflicts…".to_string(),
+        };
+        let budget = max_col.saturating_sub(col);
+        let fitted = truncate_plain(&conflict_text, budget);
+        content.push_str(&palette.meta(&fitted));
+        col += chars_len(&fitted);
+    }
+    let continue_enabled = state.in_progress.continue_enabled();
+    let actions: &[(BannerAction, &str, bool)] = if empty {
+        &[
+            (BannerAction::Skip, "Skip", true),
+            (BannerAction::Abort, "Abort", kind.abort_available()),
+        ]
+    } else {
+        &[
+            (BannerAction::Continue, "Continue", continue_enabled),
+            (BannerAction::Abort, "Abort", kind.abort_available()),
+        ]
+    };
+    for &(action, label, enabled) in actions {
+        if col + 3 + chars_len(label) > max_col {
+            break;
+        }
+        content.push_str(&palette.dim(" · "));
+        col += 3;
+        spans.push((action, col, col + chars_len(label)));
+        if enabled {
+            content.push_str(&palette.accent(label));
+        } else {
+            content.push_str(&palette.dim(label));
+        }
+        col += chars_len(label);
+    }
+    (content, spans)
+}
+
+pub fn banner_action_at(
+    state: &GitWorkspaceState,
+    cols: usize,
+    row: usize,
+    col: usize,
+) -> Option<BannerAction> {
+    if row != BANNER_ROW || state.in_progress.kind.is_none() {
+        return None;
+    }
+    let (_, spans) = banner_content(state, cols, Palette::new(ColorDepth::None));
+    spans
+        .into_iter()
+        .find(|(action, start, end)| {
+            col >= *start
+                && col < *end
+                && (*action != BannerAction::Continue || state.in_progress.continue_enabled())
+        })
+        .map(|(action, _, _)| action)
+}
+
 fn footer_content(state: &GitWorkspaceState, cols: usize, palette: Palette) -> String {
     let width = content_width(cols);
     if let Some(notice) = &state.notice {
@@ -305,6 +428,7 @@ fn footer_content(state: &GitWorkspaceState, cols: usize, palette: Palette) -> S
     let hint = match state.view {
         ViewState::Changes { .. } => action_hints(&changes_action_list(state)),
         ViewState::FileDiff { .. } => action_hints(&file_diff_action_list(state)),
+        ViewState::Compare { .. } => "Enter diff · b back · r refresh · q close".to_string(),
         ViewState::Graph { .. } => GRAPH_FOOTER_HINT.to_string(),
         ViewState::Commit { .. } => COMMIT_FOOTER_HINT.to_string(),
         ViewState::Worktrees { .. } => worktrees_hints(&worktrees_action_list(state)),
@@ -776,6 +900,308 @@ fn changes_body(
     let max_preview = target.saturating_sub(out.len());
     if max_preview > 0 {
         let lines = changes_preview_rows(state, width, max_preview, palette);
+        for index in 0..max_preview {
+            out.push(lines.get(index).cloned().unwrap_or_default());
+        }
+    }
+    while out.len() < target {
+        out.push(String::new());
+    }
+    out.truncate(target);
+    out
+}
+
+fn compare_action_list(state: &GitWorkspaceState) -> Vec<(CompareAction, &'static str, bool)> {
+    vec![
+        (
+            CompareAction::OpenDiff,
+            "Open diff",
+            state.selected_compare_file().is_some(),
+        ),
+        (CompareAction::Back, "Back", true),
+    ]
+}
+
+fn compare_actions_layout(
+    state: &GitWorkspaceState,
+    cols: usize,
+    palette: Palette,
+) -> (String, Vec<(CompareAction, usize, usize)>) {
+    let width = content_width(cols);
+    let pad = pad_len(cols);
+    let max_col = pad + width;
+    let mut content = String::new();
+    let mut spans = Vec::new();
+    let mut col = pad;
+    let actions = compare_action_list(state);
+    let total = actions.len();
+    for (index, (action, label, enabled)) in actions.iter().enumerate() {
+        let len = chars_len(label);
+        let sep_len = if index + 1 < total { 3 } else { 0 };
+        if col + len + sep_len > max_col {
+            break;
+        }
+        spans.push((*action, col, col + len));
+        if *enabled {
+            content.push_str(&palette.accent(label));
+        } else {
+            content.push_str(&palette.dim(label));
+        }
+        col += len;
+        if index + 1 < total {
+            content.push_str(&palette.dim(" · "));
+            col += 3;
+        }
+    }
+    (content, spans)
+}
+
+pub fn compare_action_at(
+    state: &GitWorkspaceState,
+    cols: usize,
+    row: usize,
+    col: usize,
+) -> Option<CompareAction> {
+    if row != COMPARE_ACTIONS_ROW {
+        return None;
+    }
+    let (_, spans) = compare_actions_layout(state, cols, Palette::new(ColorDepth::None));
+    spans
+        .into_iter()
+        .find(|(action, start, end)| {
+            col >= *start
+                && col < *end
+                && compare_action_list(state)
+                    .iter()
+                    .any(|(candidate, _, enabled)| candidate == action && *enabled)
+        })
+        .map(|(action, _, _)| action)
+}
+
+fn compare_header_content(state: &GitWorkspaceState, cols: usize, palette: Palette) -> String {
+    let width = content_width(cols);
+    let ViewState::Compare { commit, target, .. } = &state.view else {
+        return String::new();
+    };
+    let base = short_sha(commit);
+    let range = format!("..{}", target.label());
+    let (count, additions, deletions) = state.compare_summary();
+    let files = plural_files(count);
+    let mut out = String::new();
+    let mut used = 0usize;
+    push_fitted(palette, &mut out, &mut used, width, &base, Style::Sha);
+    push_fitted(
+        palette,
+        &mut out,
+        &mut used,
+        width,
+        &range,
+        Style::Branch { head: true },
+    );
+    push_fitted(palette, &mut out, &mut used, width, "  ", Style::Meta);
+    push_fitted(palette, &mut out, &mut used, width, &files, Style::Meta);
+    push_fitted(palette, &mut out, &mut used, width, " · ", Style::Meta);
+    push_fitted(
+        palette,
+        &mut out,
+        &mut used,
+        width,
+        &format!("+{additions}"),
+        Style::Plus,
+    );
+    push_fitted(palette, &mut out, &mut used, width, " ", Style::Default);
+    push_fitted(
+        palette,
+        &mut out,
+        &mut used,
+        width,
+        &format!("−{deletions}"),
+        Style::Minus,
+    );
+    out
+}
+
+pub fn compare_list_height(rows: usize) -> usize {
+    let rows = rows.max(1);
+    let body_rows = if rows >= 2 { rows - 1 } else { rows };
+    let available = body_rows.saturating_sub(COMPARE_LIST_START);
+    if available == 0 {
+        0
+    } else if available >= 6 {
+        (available / 2).max(3)
+    } else {
+        available.saturating_sub(1).max(1).min(available)
+    }
+}
+
+fn compare_scroll(state: &GitWorkspaceState) -> usize {
+    match &state.view {
+        ViewState::Compare { scroll, .. } => *scroll,
+        _ => 0,
+    }
+}
+
+pub fn compare_row_at(state: &GitWorkspaceState, rows: usize, row: usize) -> Option<RepoPath> {
+    if row < COMPARE_LIST_START {
+        return None;
+    }
+    let height = compare_list_height(rows);
+    let offset = row - COMPARE_LIST_START;
+    if offset >= height {
+        return None;
+    }
+    let index = compare_scroll(state) + offset;
+    state
+        .compare
+        .files
+        .as_ref()?
+        .get(index)
+        .map(|change| change.path.clone())
+}
+
+fn compare_row_content(change: &FileChange, selected: bool, palette: Palette) -> String {
+    let letter = change_letter(change.kind);
+    let path = sanitize_terminal_line(&commit_change_path(change));
+    let mut out = String::new();
+    out.push_str(&palette.change(letter, &letter.to_string()));
+    out.push_str("  ");
+    if selected {
+        out.push_str(&palette.bold(&path));
+    } else {
+        out.push_str(&path);
+    }
+    if change.binary {
+        out.push_str("  ");
+        out.push_str(&palette.meta("bin"));
+    } else if let (Some(additions), Some(deletions)) = (change.additions, change.deletions) {
+        out.push_str("  ");
+        out.push_str(&palette.plus(&format!("+{additions}")));
+        out.push(' ');
+        out.push_str(&palette.minus(&format!("−{deletions}")));
+    }
+    out
+}
+
+fn compare_preview_rows(
+    state: &GitWorkspaceState,
+    width: usize,
+    max_rows: usize,
+    palette: Palette,
+) -> Vec<String> {
+    if max_rows == 0 {
+        return Vec::new();
+    }
+    if state.selected_compare_file().is_none() {
+        return vec![palette.dim(&truncate_plain("Select a file to preview its diff", width))];
+    }
+    let preview = &state.compare.preview;
+    if preview.loading {
+        return vec![palette.dim(&truncate_plain("Loading diff…", width))];
+    }
+    if let Some(error) = &preview.error {
+        let text = sanitize_terminal_line(error);
+        return vec![palette.notice(NoticeKind::Error, &truncate_plain(&text, width))];
+    }
+    match &preview.file {
+        Some(diff) => {
+            let color = palette.depth() != ColorDepth::None;
+            crate::viewer::paint_diff_rows(&diff.header_path(), &diff.lines, 0, max_rows, color)
+                .into_iter()
+                .map(|line| crate::viewer::clip_line(&line, width))
+                .collect()
+        }
+        None => vec![palette.dim(&truncate_plain("No diff to show", width))],
+    }
+}
+
+fn compare_body(
+    state: &GitWorkspaceState,
+    cols: usize,
+    rows: usize,
+    palette: Palette,
+) -> Vec<String> {
+    let rows = rows.max(1);
+    let body_rows = if rows >= 2 { rows - 1 } else { rows };
+    let target = body_rows.saturating_sub(COMPARE_HEADER_ROW);
+    if target == 0 {
+        return Vec::new();
+    }
+    let width = content_width(cols);
+    let mut out: Vec<String> = Vec::with_capacity(target);
+    out.push(compare_header_content(state, cols, palette));
+    let (actions, _) = compare_actions_layout(state, cols, palette);
+    out.push(actions);
+    let error_row = state
+        .compare
+        .error
+        .as_ref()
+        .map(|error| {
+            let text = sanitize_terminal_line(error);
+            palette.notice(
+                NoticeKind::Error,
+                &truncate_plain(&format!("error: {text}"), width),
+            )
+        })
+        .unwrap_or_default();
+    out.push(error_row);
+    let list_height = compare_list_height(rows);
+    let selected = state.selected_compare_file().map(|change| &change.path);
+    let scroll = compare_scroll(state);
+    match &state.compare.files {
+        None => {
+            let message = if state.compare.error.is_some() {
+                String::new()
+            } else {
+                palette.dim(&truncate_plain("Loading changes…", width))
+            };
+            if out.len() < target {
+                out.push(message);
+            }
+        }
+        Some(files) if files.is_empty() => {
+            if out.len() < target {
+                out.push(palette.dim(&truncate_plain("No changes", width)));
+            }
+        }
+        Some(files) => {
+            for offset in 0..list_height {
+                if out.len() >= target {
+                    break;
+                }
+                let content = files
+                    .get(scroll + offset)
+                    .map(|change| {
+                        compare_row_content(change, selected == Some(&change.path), palette)
+                    })
+                    .unwrap_or_default();
+                out.push(content);
+            }
+        }
+    }
+    if out.len() < target {
+        out.push(String::new());
+    }
+    if out.len() < target {
+        let heading = match state.selected_compare_file() {
+            Some(change) => {
+                let mut out = String::new();
+                out.push_str(&palette.meta("Diff · "));
+                out.push_str(&palette.meta(&sanitize_terminal_line(&commit_change_path(change))));
+                if let Some(diff) = &state.compare.preview.file {
+                    out.push_str(&palette.meta(" · "));
+                    out.push_str(&palette.plus(&format!("+{}", diff.additions)));
+                    out.push(' ');
+                    out.push_str(&palette.minus(&format!("−{}", diff.deletions)));
+                }
+                out
+            }
+            None => String::new(),
+        };
+        out.push(heading);
+    }
+    let max_preview = target.saturating_sub(out.len());
+    if max_preview > 0 {
+        let lines = compare_preview_rows(state, width, max_preview, palette);
         for index in 0..max_preview {
             out.push(lines.get(index).cloned().unwrap_or_default());
         }
@@ -1323,15 +1749,18 @@ fn format_date(timestamp: i64) -> String {
         .unwrap_or_default()
 }
 
+fn skips_head_chip(refs: &[&GitRef], git_ref: &GitRef) -> bool {
+    git_ref.kind == RefKind::Head
+        && refs
+            .iter()
+            .any(|other| other.kind == RefKind::LocalBranch && other.target == git_ref.target)
+}
+
 fn ref_chips(refs: &[&GitRef], head: Option<&Oid>, palette: Palette) -> (String, usize) {
     let mut styled = String::new();
     let mut len = 0usize;
     for git_ref in refs {
-        if git_ref.kind == RefKind::Head
-            && refs
-                .iter()
-                .any(|other| other.kind == RefKind::LocalBranch && other.target == git_ref.target)
-        {
+        if skips_head_chip(refs, git_ref) {
             continue;
         }
         let name = sanitize_terminal_line(&git_ref.name);
@@ -1357,6 +1786,26 @@ fn ref_chips(refs: &[&GitRef], head: Option<&Oid>, palette: Palette) -> (String,
         len += chars_len(&plain);
     }
     (styled, len)
+}
+
+/// Character spans `(start, end, ref)` of the rendered chips, relative to the
+/// start of the chip text.
+fn ref_chip_spans(refs: &[&GitRef], _head: Option<&Oid>) -> Vec<(usize, usize, GitRef)> {
+    let mut spans = Vec::new();
+    let mut len = 0usize;
+    for git_ref in refs {
+        if skips_head_chip(refs, git_ref) {
+            continue;
+        }
+        let name = sanitize_terminal_line(&git_ref.name);
+        let plain_len = 1 + 1 + chars_len(&name);
+        if len > 0 {
+            len += 1;
+        }
+        spans.push((len, len + plain_len, (*git_ref).clone()));
+        len += plain_len;
+    }
+    spans
 }
 
 fn graph_prefix(
@@ -1454,6 +1903,43 @@ fn graph_row_content(
         line.push_str(&palette.sha(&sha));
     }
     (line, selected)
+}
+
+/// Local-branch chip under `(row, col)` in the Graph list, for checkout.
+pub fn graph_ref_at(
+    state: &GitWorkspaceState,
+    cols: usize,
+    rows: usize,
+    row: usize,
+    col: usize,
+) -> Option<GitRef> {
+    if !shows_refs(cols) || row < GRAPH_LIST_START {
+        return None;
+    }
+    let height = graph_list_height(rows);
+    let offset = row - GRAPH_LIST_START;
+    if offset >= height {
+        return None;
+    }
+    let top = match &state.view {
+        ViewState::Graph { top, .. } => *top,
+        _ => 0,
+    };
+    let graph_row = state.graph.rows.get(top + offset)?;
+    let commit_index = graph_row.commit?;
+    let commit = state.graph.commits.get(commit_index)?;
+    let (_, prefix_len) = graph_prefix(state, graph_row, Palette::new(ColorDepth::None));
+    let refs = state.graph.refs_for(&commit.id);
+    let spans = ref_chip_spans(&refs, state.graph.head.as_ref());
+    let start = pad_len(cols) + prefix_len;
+    spans
+        .into_iter()
+        .find(|(span_start, span_end, git_ref)| {
+            git_ref.kind == RefKind::LocalBranch
+                && col >= start + span_start
+                && col < start + span_end
+        })
+        .map(|(_, _, git_ref)| git_ref)
 }
 
 fn graph_action_list(state: &GitWorkspaceState) -> Vec<(GraphAction, &'static str, bool)> {
@@ -1874,24 +2360,93 @@ fn commit_actions_layout(
     (content, spans)
 }
 
+fn commit_secondary_action_list(
+    state: &GitWorkspaceState,
+) -> Vec<(CommitAction, &'static str, bool)> {
+    let has_detail = state.commit.detail.is_some();
+    vec![
+        (CommitAction::CompareHead, "Compare with HEAD", has_detail),
+        (
+            CommitAction::CompareTree,
+            "Compare with working tree",
+            has_detail,
+        ),
+        (CommitAction::Revert, "Revert…", has_detail),
+        (CommitAction::CherryPick, "Cherry-pick…", has_detail),
+        (CommitAction::Checkout, "Checkout…", has_detail),
+    ]
+}
+
+fn commit_secondary_actions_layout(
+    state: &GitWorkspaceState,
+    cols: usize,
+    palette: Palette,
+) -> (String, Vec<(CommitAction, usize, usize)>) {
+    let width = content_width(cols);
+    let pad = pad_len(cols);
+    let max_col = pad + width;
+    let mut content = String::new();
+    let mut spans = Vec::new();
+    let mut col = pad;
+    let actions = commit_secondary_action_list(state);
+    let total = actions.len();
+    for (index, (action, label, enabled)) in actions.iter().enumerate() {
+        let len = chars_len(label);
+        let sep_len = if index + 1 < total { 3 } else { 0 };
+        if col + len + sep_len > max_col {
+            break;
+        }
+        spans.push((*action, col, col + len));
+        if *enabled {
+            if *action == CommitAction::CompareHead {
+                content.push_str(&palette.accent(label));
+            } else {
+                content.push_str(label);
+            }
+        } else {
+            content.push_str(&palette.dim(label));
+        }
+        col += len;
+        if index + 1 < total {
+            content.push_str(&palette.dim(" · "));
+            col += 3;
+        }
+    }
+    (content, spans)
+}
+
 pub fn commit_action_at(
     state: &GitWorkspaceState,
     cols: usize,
     row: usize,
     col: usize,
 ) -> Option<CommitAction> {
-    if row != COMMIT_ACTIONS_ROW {
+    let (spans, actions) = if row == COMMIT_ACTIONS_ROW {
+        let (_, spans) = commit_actions_layout(state, cols, Palette::new(ColorDepth::None));
+        let actions = commit_action_list(state)
+            .into_iter()
+            .map(|(action, _, enabled)| (action, enabled))
+            .collect::<Vec<_>>();
+        (spans, actions)
+    } else if row == COMMIT_SECONDARY_ACTIONS_ROW {
+        let (_, spans) =
+            commit_secondary_actions_layout(state, cols, Palette::new(ColorDepth::None));
+        let actions = commit_secondary_action_list(state)
+            .into_iter()
+            .map(|(action, _, enabled)| (action, enabled))
+            .collect::<Vec<_>>();
+        (spans, actions)
+    } else {
         return None;
-    }
-    let (_, spans) = commit_actions_layout(state, cols, Palette::new(ColorDepth::None));
+    };
     spans
         .into_iter()
         .find(|(action, start, end)| {
             col >= *start
                 && col < *end
-                && commit_action_list(state)
+                && actions
                     .iter()
-                    .any(|(candidate, _, enabled)| candidate == action && *enabled)
+                    .any(|(candidate, enabled)| candidate == action && *enabled)
         })
         .map(|(action, _, _)| action)
 }
@@ -2006,6 +2561,8 @@ fn commit_body(
     let mut out: Vec<String> = Vec::with_capacity(target);
     let (actions, _) = commit_actions_layout(state, cols, palette);
     out.push(actions);
+    let (secondary_actions, _) = commit_secondary_actions_layout(state, cols, palette);
+    out.push(secondary_actions);
     let detail = state.commit.detail.as_ref();
     let subject_line = match detail {
         Some(detail) => palette.bold(&truncate_plain(
@@ -2208,7 +2765,8 @@ pub fn render_frame_with_palette(
     }
     body.push(finish_row(&title_content(state, cols, palette), cols));
     if body.len() < body_rows {
-        body.push(finish_row("", cols));
+        let (banner, _) = banner_content(state, cols, palette);
+        body.push(finish_row(&banner, cols));
     }
     if matches!(state.view, ViewState::Changes { .. }) {
         for content in changes_body(state, cols, rows, palette) {
@@ -2222,6 +2780,16 @@ pub fn render_frame_with_palette(
         }
     } else if matches!(state.view, ViewState::FileDiff { .. }) {
         for content in file_diff_body(state, cols, rows, palette) {
+            if body.len() >= body_rows {
+                break;
+            }
+            body.push(finish_row(&content, cols));
+        }
+        while body.len() < body_rows {
+            body.push(finish_row("", cols));
+        }
+    } else if matches!(state.view, ViewState::Compare { .. }) {
+        for content in compare_body(state, cols, rows, palette) {
             if body.len() >= body_rows {
                 break;
             }
@@ -2294,8 +2862,10 @@ mod tests {
         ChangesFilter, ChangesSide, ChangesState, DiffPreview, GitWorkspaceState, Side, ViewState,
     };
     use rex_explorer_core::git::commit::{CommitDetail, CommitPage, GitCommit};
+    use rex_explorer_core::git::compare::CompareTarget;
     use rex_explorer_core::git::diff::{DiffPair, DiffSide};
     use rex_explorer_core::git::graph::{GraphCell, GraphRow};
+    use rex_explorer_core::git::in_progress::InProgressKind;
     use rex_explorer_core::git::refs::{GitRef, RefKind};
     use rex_explorer_core::git::repo::{Head, Oid, RepoPath, RepositoryContext};
     use rex_explorer_core::git::status::{ChangeKind, FileChange, GitStatus};
@@ -4000,5 +4570,351 @@ mod tests {
             CHANGES_HEADER_ROW,
             link_col
         ));
+    }
+
+    #[test]
+    fn commit_detail_secondary_actions_are_clickable_and_disabled_without_detail() {
+        let commit = graph_commit('c', &['b'], "Commit subject", 1_704_067_200);
+        let state = commit_detail_state(commit, vec![]);
+        let frame = render_frame(&state, 100, 24, false);
+        let rows = rows_of(&frame);
+        let secondary = strip_ansi(rows[COMMIT_SECONDARY_ACTIONS_ROW]);
+        for label in [
+            "Compare with HEAD",
+            "Compare with working tree",
+            "Revert…",
+            "Cherry-pick…",
+            "Checkout…",
+        ] {
+            assert!(secondary.contains(label), "missing {label}: {secondary}");
+        }
+        let column = |label: &str| secondary[..secondary.find(label).unwrap()].chars().count();
+        assert_eq!(
+            commit_action_at(
+                &state,
+                100,
+                COMMIT_SECONDARY_ACTIONS_ROW,
+                column("Compare with HEAD")
+            ),
+            Some(CommitAction::CompareHead)
+        );
+        assert_eq!(
+            commit_action_at(
+                &state,
+                100,
+                COMMIT_SECONDARY_ACTIONS_ROW,
+                column("Compare with working tree")
+            ),
+            Some(CommitAction::CompareTree)
+        );
+        assert_eq!(
+            commit_action_at(&state, 100, COMMIT_SECONDARY_ACTIONS_ROW, column("Revert…")),
+            Some(CommitAction::Revert)
+        );
+        assert_eq!(
+            commit_action_at(
+                &state,
+                100,
+                COMMIT_SECONDARY_ACTIONS_ROW,
+                column("Cherry-pick…")
+            ),
+            Some(CommitAction::CherryPick)
+        );
+        assert_eq!(
+            commit_action_at(
+                &state,
+                100,
+                COMMIT_SECONDARY_ACTIONS_ROW,
+                column("Checkout…")
+            ),
+            Some(CommitAction::Checkout)
+        );
+
+        let mut missing = state_with("main");
+        missing.view = ViewState::Commit {
+            id: graph_oid('f'),
+            selected_file: None,
+            scroll: 0,
+        };
+        let missing_frame = render_frame(&missing, 100, 20, false);
+        let missing_actions = strip_ansi(rows_of(&missing_frame)[COMMIT_SECONDARY_ACTIONS_ROW]);
+        let missing_col = missing_actions[..missing_actions.find("Revert…").unwrap()]
+            .chars()
+            .count();
+        assert_eq!(
+            commit_action_at(&missing, 100, COMMIT_SECONDARY_ACTIONS_ROW, missing_col),
+            None,
+            "disabled without commit detail"
+        );
+    }
+
+    #[test]
+    fn compare_view_renders_header_files_preview_and_hits() {
+        let mut state = changes_state();
+        state.view = ViewState::Compare {
+            commit: graph_oid('a'),
+            target: CompareTarget::Head,
+            selected: Some(RepoPath::new("src/lib.rs").unwrap()),
+            scroll: 0,
+        };
+        state.compare.files = Some(vec![
+            change(
+                "src/lib.rs",
+                None,
+                ChangeKind::Modified,
+                Some(2),
+                Some(1),
+                false,
+            ),
+            change("new.txt", None, ChangeKind::Added, Some(1), Some(0), false),
+        ]);
+        state.compare.pair = Some(DiffPair {
+            old: DiffSide::Rev(graph_oid('a')),
+            new: DiffSide::Rev(graph_oid('b')),
+        });
+        state.compare.preview = DiffPreview {
+            file: Some(FileDiff {
+                rel: "src/lib.rs".into(),
+                old_rel: None,
+                lines: vec![DiffLine {
+                    kind: DiffKind::Added,
+                    old_no: None,
+                    new_no: Some(1),
+                    text: "let added = 1;".into(),
+                }],
+                additions: 1,
+                deletions: 0,
+            }),
+            loading: false,
+            error: None,
+            side: None,
+            path: Some(RepoPath::new("src/lib.rs").unwrap()),
+        };
+        let frame = render_frame(&state, 100, 24, false);
+        let rows = rows_of(&frame);
+        let plain = strip_ansi(&rows.join("\n"));
+        assert!(plain.contains("aaaaaaa..HEAD"), "{plain}");
+        assert!(plain.contains("2 files"), "{plain}");
+        assert!(plain.contains("M  src/lib.rs  +2 −1"), "{plain}");
+        assert!(plain.contains("A  new.txt  +1 −0"), "{plain}");
+        assert!(plain.contains("Diff · src/lib.rs"), "{plain}");
+        assert!(plain.contains("let added = 1;"), "{plain}");
+        let actions = strip_ansi(rows[COMPARE_ACTIONS_ROW]);
+        let open_col = actions.find("Open diff").unwrap();
+        assert_eq!(
+            compare_action_at(&state, 100, COMPARE_ACTIONS_ROW, open_col),
+            Some(CompareAction::OpenDiff)
+        );
+        let back_col = actions.find("Back").unwrap();
+        assert_eq!(
+            compare_action_at(&state, 100, COMPARE_ACTIONS_ROW, back_col),
+            Some(CompareAction::Back)
+        );
+        let first_file_row = rows
+            .iter()
+            .position(|row| row.contains("src/lib.rs"))
+            .expect("first compare row");
+        assert_eq!(
+            compare_row_at(&state, 24, first_file_row),
+            Some(RepoPath::new("src/lib.rs").unwrap())
+        );
+        let plain_len = plain.lines().count();
+        assert_eq!(plain_len, 24);
+
+        // Working tree target names the other range and empty state is clear.
+        state.view = ViewState::Compare {
+            commit: graph_oid('a'),
+            target: CompareTarget::WorkTree,
+            selected: None,
+            scroll: 0,
+        };
+        state.compare.files = Some(vec![]);
+        let empty = strip_ansi(&rows_of(&render_frame(&state, 100, 16, false)).join("\n"));
+        assert!(empty.contains("aaaaaaa..working tree"), "{empty}");
+        assert!(empty.contains("No changes"), "{empty}");
+    }
+
+    #[test]
+    fn banner_shows_operation_conflicts_and_continue_enabled_only_without_conflicts() {
+        let mut state = changes_state();
+        assert!(
+            strip_ansi(rows_of(&render_frame(&state, 100, 12, false))[BANNER_ROW])
+                .trim()
+                .is_empty()
+        );
+        assert_eq!(banner_action_at(&state, 100, BANNER_ROW, 2), None);
+
+        state.in_progress = crate::git_workspace::state::InProgressState {
+            kind: Some(InProgressKind::CherryPick),
+            conflicts: Some(2),
+            empty: false,
+            generation: Some(1),
+            loading: false,
+        };
+        let frame = render_frame(&state, 100, 12, false);
+        let banner = strip_ansi(rows_of(&frame)[BANNER_ROW]);
+        assert!(
+            banner.contains("Cherry-pick in progress · 2 conflicts · Continue · Abort"),
+            "{banner}"
+        );
+        let abort_col = banner.find("Abort").unwrap();
+        assert_eq!(
+            banner_action_at(&state, 100, BANNER_ROW, abort_col),
+            Some(BannerAction::Abort)
+        );
+        let continue_col = banner.find("Continue").unwrap();
+        assert_eq!(
+            banner_action_at(&state, 100, BANNER_ROW, continue_col),
+            None,
+            "Continue is disabled while conflicts remain"
+        );
+
+        state.in_progress.conflicts = Some(0);
+        let frame = render_frame(&state, 100, 12, false);
+        let banner = strip_ansi(rows_of(&frame)[BANNER_ROW]);
+        assert!(
+            banner.contains("Cherry-pick in progress · 0 conflicts · Continue · Abort"),
+            "{banner}"
+        );
+        let continue_col = banner.find("Continue").unwrap();
+        assert_eq!(
+            banner_action_at(&state, 100, BANNER_ROW, continue_col),
+            Some(BannerAction::Continue),
+            "Continue is enabled once conflicts are resolved"
+        );
+        assert_eq!(
+            banner_action_at(&state, 100, BANNER_ROW, banner.find("Abort").unwrap()),
+            Some(BannerAction::Abort)
+        );
+
+        state.in_progress.conflicts = Some(1);
+        let banner = strip_ansi(rows_of(&render_frame(&state, 100, 12, false))[BANNER_ROW]);
+        assert!(banner.contains("1 conflict ·"), "{banner}");
+        assert!(!banner.contains("1 conflicts"), "{banner}");
+
+        state.in_progress.kind = None;
+        let banner = strip_ansi(rows_of(&render_frame(&state, 100, 12, false))[BANNER_ROW]);
+        assert!(banner.trim().is_empty());
+    }
+
+    #[test]
+    fn banner_manual_operations_offer_no_continue_or_abort() {
+        let mut state = changes_state();
+        for (kind, hint) in [
+            (
+                InProgressKind::Am,
+                "am in progress · finish it in the terminal",
+            ),
+            (
+                InProgressKind::Bisect,
+                "bisect in progress · finish with git bisect reset in the terminal",
+            ),
+            (
+                InProgressKind::StaleRebase,
+                "rebase (stale state) in progress · run git rebase --abort or remove the stale state in the terminal",
+            ),
+        ] {
+            state.in_progress = crate::git_workspace::state::InProgressState {
+                kind: Some(kind),
+                conflicts: Some(0),
+                empty: false,
+                generation: Some(1),
+                loading: false,
+            };
+            let frame = render_frame(&state, 120, 12, false);
+            let banner = strip_ansi(rows_of(&frame)[BANNER_ROW]);
+            assert!(banner.contains(hint), "{banner}");
+            assert!(!banner.contains("Continue"), "{banner}");
+            assert!(!banner.contains("Abort"), "{banner}");
+            assert_eq!(
+                banner_action_at(&state, 120, BANNER_ROW, 2),
+                None,
+                "no clickable actions for {kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn banner_empty_operation_offers_skip_and_abort() {
+        let mut state = changes_state();
+        for (kind, text) in [
+            (
+                InProgressKind::CherryPick,
+                "Cherry-pick is empty (already applied) · Skip · Abort",
+            ),
+            (InProgressKind::Revert, "Revert is empty · Skip · Abort"),
+        ] {
+            state.in_progress = crate::git_workspace::state::InProgressState {
+                kind: Some(kind),
+                conflicts: Some(0),
+                empty: true,
+                generation: Some(1),
+                loading: false,
+            };
+            let frame = render_frame(&state, 120, 12, false);
+            let banner = strip_ansi(rows_of(&frame)[BANNER_ROW]);
+            assert!(banner.contains(text), "{banner}");
+            assert!(!banner.contains("Continue"), "{banner}");
+            let skip_col = banner.find("Skip").unwrap();
+            assert_eq!(
+                banner_action_at(&state, 120, BANNER_ROW, skip_col),
+                Some(BannerAction::Skip)
+            );
+            let abort_col = banner.find("Abort").unwrap();
+            assert_eq!(
+                banner_action_at(&state, 120, BANNER_ROW, abort_col),
+                Some(BannerAction::Abort)
+            );
+        }
+    }
+
+    #[test]
+    fn graph_ref_chip_hit_testing_finds_local_branches_only() {
+        let id = graph_oid('a');
+        let commit = graph_commit('a', &[], "branch subject", 1_704_067_200);
+        let refs = vec![
+            GitRef {
+                name: "HEAD".into(),
+                kind: RefKind::Head,
+                target: id.clone(),
+            },
+            GitRef {
+                name: "main".into(),
+                kind: RefKind::LocalBranch,
+                target: id.clone(),
+            },
+            GitRef {
+                name: "origin/main".into(),
+                kind: RefKind::RemoteBranch,
+                target: id.clone(),
+            },
+            GitRef {
+                name: "v1.0".into(),
+                kind: RefKind::Tag,
+                target: id.clone(),
+            },
+        ];
+        let state = graph_state(vec![commit], refs, Some(id));
+        let frame = render_frame(&state, 100, 24, false);
+        let rows = rows_of(&frame);
+        let row_index = rows
+            .iter()
+            .position(|row| row.contains("branch subject"))
+            .expect("graph row");
+        let plain = strip_ansi(rows[row_index]);
+        let local_col = plain[..plain.find("main").unwrap()].chars().count();
+        let found = graph_ref_at(&state, 100, 24, row_index, local_col).expect("local chip hit");
+        assert_eq!(found.name, "main");
+        assert_eq!(found.kind, RefKind::LocalBranch);
+        let remote_col = plain[..plain.find("origin/main").unwrap()].chars().count() + 1;
+        assert!(
+            graph_ref_at(&state, 100, 24, row_index, remote_col).is_none(),
+            "remote chips are not checkout targets"
+        );
+        let tag_col = plain[..plain.find("v1.0").unwrap()].chars().count();
+        assert!(
+            graph_ref_at(&state, 100, 24, row_index, tag_col).is_none(),
+            "tag chips are not branch checkout targets"
+        );
     }
 }
