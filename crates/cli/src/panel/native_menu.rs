@@ -75,6 +75,36 @@ pub(crate) fn project_menu_job_for_target(
     })
 }
 
+/// Map a Tab3 worktree row target to its native menu job.
+pub(crate) fn worktree_menu_job_for_target(
+    target: &PanelTarget,
+    model: &PanelModel,
+) -> Option<NativeMenuJob> {
+    let PanelTarget::OpenGitWorktree { repo } = target else {
+        return None;
+    };
+    let GitHeader::Repository(info) = &model.git else {
+        return None;
+    };
+    let worktree = info
+        .worktrees
+        .iter()
+        .find(|worktree| &worktree.path == repo)?;
+    let removable = !worktree.is_main
+        && !worktree.is_current
+        && worktree.locked.is_none()
+        && worktree.prunable.is_none()
+        && !worktree.missing
+        && !worktree.summary_error
+        && worktree.dirty_count == 0;
+    Some(NativeMenuJob::Worktree {
+        repo_root: info.root.clone(),
+        path: worktree.path.clone(),
+        name: worktree.name.clone(),
+        removable,
+    })
+}
+
 /// One choice sent to the generic `explorer_pick` Lua action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PickItem {
@@ -138,7 +168,6 @@ pub(crate) enum NativeMenuJob {
         project: String,
         favorite: bool,
     },
-    #[allow(dead_code)]
     Worktree {
         repo_root: PathBuf,
         path: PathBuf,

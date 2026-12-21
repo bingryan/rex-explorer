@@ -811,7 +811,10 @@ pub(crate) fn run_panel_with_client(
                                             PanelView::Terminal => {
                                                 project_menu_job_for_target(target, &model)
                                             }
-                                            _ => None,
+                                            PanelView::Git => {
+                                                worktree_menu_job_for_target(target, &model)
+                                            }
+                                            PanelView::Files => None,
                                         });
                                         if let Some(job) = job {
                                             submit_native_menu(
@@ -875,34 +878,21 @@ pub(crate) fn run_panel_with_client(
                                         selected = None;
                                         needs_redraw = true;
                                     }
-                                } else if !help_open
-                                    && view == PanelView::Git
-                                    && let Some(PanelTarget::OpenGitWorktree { repo }) =
-                                        hit_at(&frame, click.row, click.col)
-                                    && let GitHeader::Repository(info) = &model.git
-                                    && let Some(worktree) = info
-                                        .worktrees
-                                        .iter()
-                                        .find(|worktree| &worktree.path == repo)
-                                {
-                                    let removable = !worktree.is_main
-                                        && !worktree.is_current
-                                        && worktree.locked.is_none()
-                                        && worktree.prunable.is_none()
-                                        && !worktree.missing
-                                        && !worktree.summary_error
-                                        && worktree.dirty_count == 0;
-                                    worktree_menu = Some(WorktreeMenu {
-                                        repo_root: info.root.clone(),
-                                        path: worktree.path.clone(),
-                                        name: worktree.name.clone(),
-                                        removable,
-                                        selected: 0,
-                                        anchor: click,
-                                    });
-                                    project_menu = None;
-                                    selected = None;
-                                    needs_redraw = true;
+                                } else if !help_open && view == PanelView::Git {
+                                    let job =
+                                        hit_at(&frame, click.row, click.col).and_then(|target| {
+                                            worktree_menu_job_for_target(target, &model)
+                                        });
+                                    if let Some(job) = job {
+                                        submit_native_menu(
+                                            &mut menu_dialog,
+                                            &native_menu_worker,
+                                            &mut action_notice,
+                                            job,
+                                        );
+                                        selected = None;
+                                        needs_redraw = true;
+                                    }
                                 }
                             }
                             crate::mouse::PanelInput::Wake => {

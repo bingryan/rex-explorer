@@ -2898,6 +2898,136 @@ printf '{"id":"cancel"}'
     });
 }
 
+fn run_worktree_menu(
+    registry: &Registry,
+    bin: &std::path::Path,
+    repo_root: &std::path::Path,
+    path: &std::path::Path,
+    name: &str,
+    removable: bool,
+) -> NativeMenuCompletion {
+    run_native_menu_job_with_bin(
+        registry,
+        bin.to_str().unwrap(),
+        Some("session:s"),
+        NativeMenuJob::Worktree {
+            repo_root: repo_root.to_path_buf(),
+            path: path.to_path_buf(),
+            name: name.to_string(),
+            removable,
+        },
+    )
+}
+
+#[test]
+fn worktree_menu_job_for_target_maps_row_and_removable() {
+    let mut header = panel_git_repo("repo", "main", None, true);
+    if let GitHeader::Repository(info) = &mut header {
+        info.worktrees = vec![
+            git_worktree_fixture("repo", "work", Some("main"), true, 0, 20),
+            git_worktree_fixture("feat", "work", Some("feature/x"), false, 0, 10),
+            git_worktree_fixture("dirty", "work", Some("dirty"), false, 2, 5),
+        ];
+    }
+    let model = panel_git_model(header);
+    assert_eq!(
+        worktree_menu_job_for_target(
+            &PanelTarget::OpenGitWorktree {
+                repo: std::path::PathBuf::from("/work/work/feat"),
+            },
+            &model
+        ),
+        Some(NativeMenuJob::Worktree {
+            repo_root: std::path::PathBuf::from("/work/repo"),
+            path: std::path::PathBuf::from("/work/work/feat"),
+            name: "feat".to_string(),
+            removable: true,
+        })
+    );
+    assert_eq!(
+        worktree_menu_job_for_target(
+            &PanelTarget::OpenGitWorktree {
+                repo: std::path::PathBuf::from("/work/work/dirty"),
+            },
+            &model
+        ),
+        Some(NativeMenuJob::Worktree {
+            repo_root: std::path::PathBuf::from("/work/repo"),
+            path: std::path::PathBuf::from("/work/work/dirty"),
+            name: "dirty".to_string(),
+            removable: false,
+        })
+    );
+    assert_eq!(
+        worktree_menu_job_for_target(&PanelTarget::FileBack, &model),
+        None
+    );
+}
+
+#[test]
+fn worktree_menu_open_remove_copy_and_cancel_paths() {
+    let _lock = REX_BIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let script = menu_rex_script(dir.path());
+    let _guard = RexBinGuard::set(&script);
+    let (registry, _registry_dir) = test_panel_registry();
+    let repo_root = std::path::PathBuf::from("/work/repo");
+    let path = std::path::PathBuf::from("/work/work/feat");
+
+    std::fs::write(dir.path().join("pick"), r#"{"id":"open-tab"}"#).unwrap();
+    let open = run_worktree_menu(&registry, &script, &repo_root, &path, "feat", true);
+    assert_eq!(
+        open.effect,
+        Some(NativeMenuEffect::Worktree(
+            WorktreeMenuEffect::OpenInNewTab {
+                path: path.clone(),
+                name: "feat".to_string(),
+            }
+        ))
+    );
+    assert_eq!(open.notice, None);
+
+    std::fs::write(dir.path().join("pick"), r#"{"id":"copy-path"}"#).unwrap();
+    let copy = run_worktree_menu(&registry, &script, &repo_root, &path, "feat", true);
+    assert_eq!(
+        copy.effect,
+        Some(NativeMenuEffect::Worktree(WorktreeMenuEffect::CopyPath {
+            path: path.clone(),
+        }))
+    );
+
+    // Remove routes to the workspace pane; the sidebar never writes Git state.
+    std::fs::write(dir.path().join("pick"), r#"{"id":"remove"}"#).unwrap();
+    let remove = run_worktree_menu(&registry, &script, &repo_root, &path, "feat", true);
+    assert_eq!(
+        remove.effect,
+        Some(NativeMenuEffect::Worktree(WorktreeMenuEffect::Remove {
+            repo_root: repo_root.clone(),
+            path: path.clone(),
+        }))
+    );
+
+    // Non-removable worktrees omit Remove… and ignore a remove answer.
+    let calls_path = dir.path().join("calls");
+    let _ = std::fs::remove_file(&calls_path);
+    let ignored = run_worktree_menu(&registry, &script, &repo_root, &path, "feat", false);
+    assert_eq!(ignored.effect, None);
+    let calls = std::fs::read_to_string(&calls_path).unwrap();
+    assert!(calls.contains("Open in new tab"), "{calls}");
+    assert!(!calls.contains("Remove…"), "remove omitted: {calls}");
+
+    // Picker cancel and the Cancel item change nothing.
+    std::fs::write(dir.path().join("pick"), r#"{"id":"cancel"}"#).unwrap();
+    let cancel_item = run_worktree_menu(&registry, &script, &repo_root, &path, "feat", true);
+    assert_eq!(cancel_item.effect, None);
+    assert_eq!(cancel_item.notice, None);
+
+    std::fs::write(dir.path().join("pick"), r#"{"id":null,"why":"cancelled"}"#).unwrap();
+    let cancelled = run_worktree_menu(&registry, &script, &repo_root, &path, "feat", true);
+    assert_eq!(cancelled.effect, None);
+    assert_eq!(cancelled.notice, None);
+}
+
 fn session_row(id: &str, label: &str) -> PanelSession {
     PanelSession {
         label: label.to_string(),
