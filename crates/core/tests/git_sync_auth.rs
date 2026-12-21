@@ -29,6 +29,51 @@ fn bare_remote(path: &Path) {
     git_ok(path, &["init", "-q", "--bare", "-b", "main"]);
 }
 
+fn record_ssh(dir: &Path, name: &str, log: &Path) -> std::path::PathBuf {
+    let path = dir.join(name);
+    write_script(
+        &path,
+        &format!(
+            "#!/bin/sh\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\" >> '{}'; done\nexit 1\n",
+            log.display()
+        ),
+    );
+    path
+}
+
+fn ssh_repo(tmp: &Path) -> RepositoryContext {
+    let root = tmp.join("repo");
+    init_empty_repo(&root);
+    commit_file(&root, "a.txt", "a\n", "init", 1_704_067_200);
+    git_ok(
+        &root,
+        &["remote", "add", "origin", "ssh://127.0.0.1:9/repo.git"],
+    );
+    discover(&root).unwrap()
+}
+
+fn isolate_git_config(tmp: &Path) -> (EnvGuard, EnvGuard) {
+    let empty = tmp.join("empty.gitconfig");
+    std::fs::write(&empty, "").unwrap();
+    (
+        EnvGuard::set("GIT_CONFIG_NOSYSTEM", "1"),
+        EnvGuard::set("GIT_CONFIG_GLOBAL", empty.to_str().unwrap()),
+    )
+}
+
+fn assert_batch_mode_logged(log: &Path) -> String {
+    let logged = std::fs::read_to_string(log).unwrap_or_default();
+    assert!(
+        logged.lines().any(|line| line == "-o"),
+        "ssh argv must include -o: {logged:?}"
+    );
+    assert!(
+        logged.lines().any(|line| line == "BatchMode=yes"),
+        "ssh argv must include BatchMode=yes: {logged:?}"
+    );
+    logged
+}
+
 #[test]
 fn sanitize_remote_urls_strips_userinfo_everywhere() {
     let _lock = env_lock();
@@ -278,6 +323,100 @@ fn cancel_kills_the_process_group() {
         dead,
         "cancelled child {pid} survived the process-group kill"
     );
+}
+
+#[test]
+fn ssh_command_env_override_keeps_user_args_and_adds_batch_mode() {
+    let _lock = env_lock();
+    let tmp = tempfile::tempdir().unwrap();
+    let (_nosystem, _global) = isolate_git_config(tmp.path());
+    let log = tmp.path().join("ssh.log");
+    let fake = record_ssh(tmp.path(), "fake-ssh", &log);
+    let _cmd = EnvGuard::set(
+        "GIT_SSH_COMMAND",
+        &format!("{} -i /tmp/key", fake.display()),
+    );
+    let _git_ssh = EnvGuard::set("GIT_SSH", "");
+    let ctx = ssh_repo(tmp.path());
+    let _ = fetch(&ctx, Some("origin"));
+    let logged = assert_batch_mode_logged(&log);
+    assert!(logged.contains("/tmp/key"), "user args kept: {logged:?}");
+}
+
+#[test]
+fn ssh_command_config_value_is_respected() {
+    let _lock = env_lock();
+    let tmp = tempfile::tempdir().unwrap();
+    let (_nosystem, _global) = isolate_git_config(tmp.path());
+    let _cmd = EnvGuard::set("GIT_SSH_COMMAND", "");
+    let _git_ssh = EnvGuard::set("GIT_SSH", "");
+    let log = tmp.path().join("ssh.log");
+    let fake = record_ssh(tmp.path(), "fake-ssh", &log);
+    let ctx = ssh_repo(tmp.path());
+    git_ok(
+        &ctx.root,
+        &[
+            "config",
+            "core.sshCommand",
+            &format!("{} -i /tmp/key", fake.display()),
+        ],
+    );
+    let _ = fetch(&ctx, Some("origin"));
+    let logged = assert_batch_mode_logged(&log);
+    assert!(logged.contains("/tmp/key"), "config args kept: {logged:?}");
+}
+
+#[test]
+fn ssh_command_plain_git_ssh_is_wrapped_with_batch_mode() {
+    let _lock = env_lock();
+    let tmp = tempfile::tempdir().unwrap();
+    let (_nosystem, _global) = isolate_git_config(tmp.path());
+    let bin = tmp.path().join("sshbin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = tmp.path().join("ssh.log");
+    let fake = record_ssh(&bin, "ssh", &log);
+    let _cmd = EnvGuard::set("GIT_SSH_COMMAND", "");
+    let _git_ssh = EnvGuard::set("GIT_SSH", fake.to_str().unwrap());
+    let ctx = ssh_repo(tmp.path());
+    let _ = fetch(&ctx, Some("origin"));
+    assert_batch_mode_logged(&log);
+}
+
+#[test]
+fn ssh_command_non_plain_git_ssh_is_left_alone() {
+    let _lock = env_lock();
+    let tmp = tempfile::tempdir().unwrap();
+    let (_nosystem, _global) = isolate_git_config(tmp.path());
+    let log = tmp.path().join("ssh.log");
+    let fake = record_ssh(tmp.path(), "fake-ssh-wrapper", &log);
+    let _cmd = EnvGuard::set("GIT_SSH_COMMAND", "");
+    let _git_ssh = EnvGuard::set("GIT_SSH", fake.to_str().unwrap());
+    let ctx = ssh_repo(tmp.path());
+    let _ = fetch(&ctx, Some("origin"));
+    let logged = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(logged.contains("127.0.0.1"), "GIT_SSH used: {logged:?}");
+    assert!(
+        !logged.contains("BatchMode=yes"),
+        "non-plain GIT_SSH must be left alone: {logged:?}"
+    );
+}
+
+#[test]
+fn ssh_command_default_uses_ssh_with_batch_mode() {
+    let _lock = env_lock();
+    let tmp = tempfile::tempdir().unwrap();
+    let (_nosystem, _global) = isolate_git_config(tmp.path());
+    let bin = tmp.path().join("sshbin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = tmp.path().join("ssh.log");
+    record_ssh(&bin, "ssh", &log);
+    let old_path = std::env::var("PATH").unwrap_or_default();
+    let _path = EnvGuard::set("PATH", &format!("{}:{old_path}", bin.display()));
+    let _cmd = EnvGuard::set("GIT_SSH_COMMAND", "");
+    let _git_ssh = EnvGuard::set("GIT_SSH", "");
+    let ctx = ssh_repo(tmp.path());
+    let _ = fetch(&ctx, Some("origin"));
+    assert_batch_mode_logged(&log);
 }
 
 #[test]

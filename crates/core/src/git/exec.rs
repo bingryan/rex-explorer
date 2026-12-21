@@ -190,7 +190,6 @@ impl<'a> GitCommand<'a> {
             .env("GCM_INTERACTIVE", "never")
             .env("GIT_ASKPASS", failing_askpass())
             .env("SSH_ASKPASS_REQUIRE", "never")
-            .env("GIT_SSH_COMMAND", ssh_command_with_batch_mode())
             .env("LC_ALL", "C")
             .env("GIT_PAGER", "cat")
             .env("GIT_EDITOR", "true")
@@ -202,6 +201,14 @@ impl<'a> GitCommand<'a> {
             })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        match resolve_ssh_command(self.repo) {
+            Some(ssh_command) => {
+                command.env("GIT_SSH_COMMAND", ssh_command);
+            }
+            None => {
+                command.env_remove("GIT_SSH_COMMAND");
+            }
+        }
         command.env_remove("SSH_ASKPASS");
         if self.kind == GitAccess::Read {
             command.env("GIT_OPTIONAL_LOCKS", "0");
@@ -310,17 +317,90 @@ fn failing_askpass() -> &'static str {
     }
 }
 
-/// Append `-o BatchMode=yes` to the user's `GIT_SSH_COMMAND` (or use plain
-/// `ssh` when unset) so SSH fails instead of prompting.
-fn ssh_command_with_batch_mode() -> OsString {
-    match std::env::var_os("GIT_SSH_COMMAND").filter(|value| !value.is_empty()) {
-        Some(existing) => {
-            let mut command = existing;
-            command.push(" -o BatchMode=yes");
-            command
-        }
-        None => OsString::from("ssh -o BatchMode=yes"),
+/// Whether `GIT_SSH` names plain `ssh` (no arguments, so wrapping it in
+/// `GIT_SSH_COMMAND` preserves its behavior).
+fn is_plain_ssh(program: &OsStr) -> bool {
+    let text = program.to_string_lossy();
+    if text.is_empty() || text.chars().any(|ch| ch.is_whitespace()) {
+        return false;
     }
+    Path::new(program)
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| matches!(name, "ssh" | "ssh.exe"))
+}
+
+/// Read `core.sshCommand` for `repo` with a small bounded probe. Missing
+/// repository or config returns `None`.
+fn config_ssh_command(repo: &Path) -> Option<OsString> {
+    let has_repo = repo.join(".git").exists()
+        || (repo.join("HEAD").is_file() && repo.join("objects").is_dir());
+    if !has_repo {
+        return None;
+    }
+    let mut command = Command::new(git_bin());
+    command
+        .arg("-C")
+        .arg(repo)
+        .args(["config", "--get", "core.sshCommand"])
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = command.spawn().ok()?;
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(2)),
+            Err(_) => return None,
+        }
+    };
+    if !status.success() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    child.stdout.take()?.read_to_end(&mut bytes).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let value = text.trim();
+    if value.is_empty() || value.contains('\n') {
+        return None;
+    }
+    Some(OsString::from(value))
+}
+
+/// Resolve the user's SSH command in Git's order and append
+/// `-o BatchMode=yes` so SSH fails instead of prompting:
+/// `GIT_SSH_COMMAND` → `core.sshCommand` → `GIT_SSH` → plain `ssh`.
+///
+/// `GIT_SSH` is a program with no arguments. It is wrapped as
+/// `"$GIT_SSH" -o BatchMode=yes` only when it is plain `ssh`. For any other
+/// `GIT_SSH` wrapper `None` is returned: `GIT_SSH` is left alone and
+/// `GIT_SSH_COMMAND` stays unset, so non-interactive `BatchMode` is then the
+/// wrapper's responsibility.
+fn resolve_ssh_command(repo: &Path) -> Option<OsString> {
+    if let Some(existing) = std::env::var_os("GIT_SSH_COMMAND").filter(|value| !value.is_empty()) {
+        let mut command = existing;
+        command.push(" -o BatchMode=yes");
+        return Some(command);
+    }
+    if let Some(config) = config_ssh_command(repo) {
+        let mut command = config;
+        command.push(" -o BatchMode=yes");
+        return Some(command);
+    }
+    if let Some(git_ssh) = std::env::var_os("GIT_SSH").filter(|value| !value.is_empty()) {
+        if is_plain_ssh(&git_ssh) {
+            return Some(OsString::from("\"$GIT_SSH\" -o BatchMode=yes"));
+        }
+        return None;
+    }
+    Some(OsString::from("ssh -o BatchMode=yes"))
 }
 
 /// Remove credentials from every `scheme://...` URL in text.
