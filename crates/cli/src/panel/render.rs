@@ -69,9 +69,6 @@ pub enum PanelTarget {
     File { rel: String, is_dir: bool },
     /// The `◂ back` row of a shown file: back to the tree.
     FileBack,
-    /// One selectable row of an open project context menu / confirmation
-    /// dialog. The index is the item's position in that menu.
-    MenuItem { index: usize },
     /// The `+N more` / `◂ show fewer` row of HISTORY: toggle the preview
     /// between the five-row summary and every row the feed carries.
     MoreHistory,
@@ -560,7 +557,8 @@ pub(crate) fn render_help_frame_with_logos(
         ("r", "refresh now"),
         ("Esc", "clear selection, else focus terminal"),
         ("s", "close this help"),
-        ("Right-click", "project actions menu"),
+        ("m", "menu for selected row"),
+        ("Right-click", "row actions menu"),
     ];
     for (key, description) in ROWS {
         let line = format!("  {key:<11} {description}");

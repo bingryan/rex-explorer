@@ -1601,233 +1601,6 @@ fn parent_links_survive_polls_and_explicit_links_win() {
     );
 }
 
-fn menu_test_frame() -> PanelFrame {
-    let text = (0..30)
-        .map(|row| format!("row {row:02}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    PanelFrame {
-        text,
-        hits: vec![HitRow::whole_row(
-            10,
-            PanelTarget::SelectProject {
-                name: "demo".to_string(),
-            },
-        )],
-        max_scroll: 0,
-    }
-}
-
-#[test]
-fn project_context_menu_overlays_the_frame_and_replaces_covered_hits() {
-    let menu = ProjectMenu {
-        mode: ProjectMenuMode::Actions {
-            project: "demo".to_string(),
-            favorite: false,
-            selected: 0,
-        },
-        anchor: crate::mouse::Click { row: 10, col: 5 },
-    };
-    let mut frame = menu_test_frame();
-    apply_project_menu_overlay(&mut frame, &menu, false, 40);
-    let text = &frame.text;
-    assert!(text.contains("Actions · demo"), "{text}");
-    assert!(text.contains("Open in Files View"), "{text}");
-    assert!(text.contains("Add to Favorites"), "{text}");
-    assert!(text.contains("Rename…"), "{text}");
-    assert!(text.contains("Remove Registration…"), "{text}");
-    assert!(text.contains("Cancel"), "{text}");
-    assert!(text.contains("› Open"), "first item is selected: {text}");
-    // Every menu row fits exactly in the pane width.
-    let lines: Vec<&str> = text.lines().collect();
-    for line in &lines[10..18] {
-        assert_eq!(crate::render::visible_len(line), 40, "{line:?}");
-    }
-    assert!(
-        !frame
-            .hits
-            .iter()
-            .any(|hit| matches!(hit.target, PanelTarget::SelectProject { .. })),
-        "the covered row's click target is removed"
-    );
-    let indexes: Vec<usize> = frame
-        .hits
-        .iter()
-        .filter_map(|hit| match hit.target {
-            PanelTarget::MenuItem { index } => Some(index),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(indexes, vec![0, 1, 2, 3, 4, 5]);
-}
-
-#[test]
-fn remove_confirmation_menu_warns_that_files_are_untouched() {
-    let menu = ProjectMenu {
-        mode: ProjectMenuMode::ConfirmRemove {
-            project: "demo".to_string(),
-            selected: 0,
-        },
-        anchor: crate::mouse::Click { row: 10, col: 5 },
-    };
-    let mut frame = menu_test_frame();
-    apply_project_menu_overlay(&mut frame, &menu, false, 44);
-    assert!(frame.text.contains("Remove \"demo\"?"), "{}", frame.text);
-    assert!(
-        frame.text.contains("Files on disk are NOT deleted."),
-        "{}",
-        frame.text
-    );
-    let indexes: Vec<usize> = frame
-        .hits
-        .iter()
-        .filter_map(|hit| match hit.target {
-            PanelTarget::MenuItem { index } => Some(index),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(indexes, vec![0, 1]);
-}
-
-#[test]
-fn project_menu_keys_cycle_activate_and_confirm_removal() {
-    let frame = PanelFrame {
-        text: String::new(),
-        hits: Vec::new(),
-        max_scroll: 0,
-    };
-    let mut menu = Some(ProjectMenu {
-        mode: ProjectMenuMode::Actions {
-            project: "demo".to_string(),
-            favorite: false,
-            selected: 0,
-        },
-        anchor: crate::mouse::Click { row: 10, col: 5 },
-    });
-    let mut mouse_at = None;
-    let mut redraw = false;
-    let down = handle_project_menu_input(
-        &mut menu,
-        &frame,
-        crate::mouse::PanelInput::Key(crate::mouse::Key::Down),
-        &mut mouse_at,
-        &mut redraw,
-    );
-    assert!(down.is_none());
-    assert!(redraw);
-    let open_files = handle_project_menu_input(
-        &mut menu,
-        &frame,
-        crate::mouse::PanelInput::Key(crate::mouse::Key::Enter),
-        &mut mouse_at,
-        &mut redraw,
-    );
-    assert_eq!(
-        open_files,
-        Some(ProjectMenuEffect::OpenFiles("demo".to_string()))
-    );
-    assert!(menu.is_none(), "an action closes the menu");
-
-    // Remove asks for confirmation first.
-    menu = Some(ProjectMenu {
-        mode: ProjectMenuMode::Actions {
-            project: "demo".to_string(),
-            favorite: true,
-            selected: 4,
-        },
-        anchor: crate::mouse::Click { row: 10, col: 5 },
-    });
-    let confirm = handle_project_menu_input(
-        &mut menu,
-        &frame,
-        crate::mouse::PanelInput::Key(crate::mouse::Key::Enter),
-        &mut mouse_at,
-        &mut redraw,
-    );
-    assert!(confirm.is_none());
-    assert!(matches!(
-        menu.as_ref().map(|m| &m.mode),
-        Some(ProjectMenuMode::ConfirmRemove { selected: 0, .. })
-    ));
-    handle_project_menu_input(
-        &mut menu,
-        &frame,
-        crate::mouse::PanelInput::Key(crate::mouse::Key::Down),
-        &mut mouse_at,
-        &mut redraw,
-    );
-    let remove = handle_project_menu_input(
-        &mut menu,
-        &frame,
-        crate::mouse::PanelInput::Key(crate::mouse::Key::Enter),
-        &mut mouse_at,
-        &mut redraw,
-    );
-    assert_eq!(remove, Some(ProjectMenuEffect::Remove("demo".to_string())));
-    assert!(menu.is_none());
-}
-
-#[test]
-fn project_menu_rename_edits_inline_and_returns_the_new_name() {
-    let frame = PanelFrame {
-        text: String::new(),
-        hits: Vec::new(),
-        max_scroll: 0,
-    };
-    let mut menu = Some(ProjectMenu {
-        mode: ProjectMenuMode::Actions {
-            project: "demo".to_string(),
-            favorite: false,
-            selected: 3,
-        },
-        anchor: crate::mouse::Click { row: 10, col: 5 },
-    });
-    let mut mouse_at = None;
-    let mut redraw = false;
-    assert!(
-        handle_project_menu_input(
-            &mut menu,
-            &frame,
-            crate::mouse::PanelInput::Key(crate::mouse::Key::Enter),
-            &mut mouse_at,
-            &mut redraw,
-        )
-        .is_none()
-    );
-    assert!(matches!(
-        menu.as_ref().map(|m| &m.mode),
-        Some(ProjectMenuMode::Rename { input, .. }) if input == "demo"
-    ));
-    for key in [
-        crate::mouse::Key::Char('2'),
-        crate::mouse::Key::Backspace,
-        crate::mouse::Key::Char('3'),
-    ] {
-        handle_project_menu_input(
-            &mut menu,
-            &frame,
-            crate::mouse::PanelInput::Key(key),
-            &mut mouse_at,
-            &mut redraw,
-        );
-    }
-    let effect = handle_project_menu_input(
-        &mut menu,
-        &frame,
-        crate::mouse::PanelInput::Key(crate::mouse::Key::Enter),
-        &mut mouse_at,
-        &mut redraw,
-    );
-    assert_eq!(
-        effect,
-        Some(ProjectMenuEffect::Rename {
-            project: "demo".to_string(),
-            to: "demo3".to_string(),
-        })
-    );
-    assert!(menu.is_none());
-}
-
 #[test]
 fn navigation_clicks_are_debounced_without_throttling_local_rows() {
     let base = std::time::Instant::now();
@@ -2260,64 +2033,6 @@ fn worker_jobs_dispatch_switch_focus_viewer_and_terminal_restore() {
 }
 
 #[test]
-fn project_menu_click_outside_closes_without_activating_underlying_row() {
-    let mut frame = menu_test_frame();
-    let mut menu = Some(ProjectMenu {
-        mode: ProjectMenuMode::Actions {
-            project: "demo".to_string(),
-            favorite: false,
-            selected: 0,
-        },
-        anchor: crate::mouse::Click { row: 10, col: 5 },
-    });
-    apply_project_menu_overlay(&mut frame, menu.as_ref().unwrap(), false, 40);
-    let mut mouse_at = None;
-    let mut redraw = false;
-    // Row 0 still carries no menu item; clicking it must not reach the
-    // project row selected by the anchor before the overlay.
-    let effect = handle_project_menu_input(
-        &mut menu,
-        &frame,
-        crate::mouse::PanelInput::Click(crate::mouse::Click { row: 0, col: 0 }),
-        &mut mouse_at,
-        &mut redraw,
-    );
-    assert!(effect.is_none());
-    assert!(menu.is_none());
-    assert!(redraw);
-
-    let mut menu = Some(ProjectMenu {
-        mode: ProjectMenuMode::Actions {
-            project: "demo".to_string(),
-            favorite: false,
-            selected: 0,
-        },
-        anchor: crate::mouse::Click { row: 10, col: 5 },
-    });
-    apply_project_menu_overlay(&mut frame, menu.as_ref().unwrap(), false, 40);
-    let hit = frame
-        .hits
-        .iter()
-        .find(|hit| hit.target == PanelTarget::MenuItem { index: 0 })
-        .expect("open item hit");
-    let anchor_click = crate::mouse::Click {
-        row: hit.row,
-        col: hit.cols.map(|(start, _)| start).unwrap_or(0),
-    };
-    let click_anchor = handle_project_menu_input(
-        &mut menu,
-        &frame,
-        crate::mouse::PanelInput::Click(anchor_click),
-        &mut mouse_at,
-        &mut redraw,
-    );
-    assert_eq!(
-        click_anchor,
-        Some(ProjectMenuEffect::Open("demo".to_string()))
-    );
-}
-
-#[test]
 fn action_job_navigation_classification_matches_debounced_targets() {
     let navigation = [
         ActionJob::SelectSession {
@@ -2472,6 +2187,789 @@ fn fake_rex(root: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) 
     std::fs::rename(&tmp, &script).unwrap();
     std::fs::write(&windows, r#"{"active_window_id":null,"windows":[]}"#).unwrap();
     (script, ls)
+}
+
+fn write_fake_rex_script(root: &std::path::Path, body: &str) -> std::path::PathBuf {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    let script = root.join("fake-rex");
+    let tmp = root.join("fake-rex.tmp");
+    let mut file = std::fs::File::create(&tmp).unwrap();
+    file.write_all(body.as_bytes()).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::rename(&tmp, &script).unwrap();
+    script
+}
+
+fn test_panel_registry() -> (Registry, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = rex_explorer_storage::Database::open(&dir.path().join("t.sqlite")).unwrap();
+    db.migrate().unwrap();
+    (
+        Registry::new(Box::new(
+            rex_explorer_storage::store_impl::SqliteStore::new(db),
+        )),
+        dir,
+    )
+}
+
+#[test]
+fn native_menu_worker_reports_missing_action_with_reload_hint() {
+    let _lock = REX_BIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_fake_rex_script(
+        dir.path(),
+        "#!/bin/sh\nprintf 'Error: unknown action \"explorer_pick\"\\n' >&2\nexit 2\n",
+    );
+    let _guard = RexBinGuard::set(&script);
+    let (registry, _registry_dir) = test_panel_registry();
+    let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let worker = NativeMenuWorker::spawn(
+            scope,
+            &registry,
+            Some("session:s".to_string()),
+            wake_tx.clone(),
+        );
+        assert!(worker.submit(NativeMenuJob::Project {
+            id: uuid::Uuid::nil(),
+            project: "demo".to_string(),
+            favorite: false,
+        }));
+        match wake_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(crate::mouse::PanelInput::Wake) => {}
+            other => panic!("expected wake, got {other:?}"),
+        }
+        let done = worker.try_recv().expect("completion follows wake");
+        assert_eq!(done.effect, None);
+        assert_eq!(done.notice.as_deref(), Some(RELOAD_CONFIG_NOTICE));
+    });
+}
+
+#[test]
+fn native_menu_dialog_does_not_block_the_action_worker() {
+    let _lock = REX_BIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let body = r#"#!/bin/sh
+dir=$(dirname "$0")
+printf started > "$dir/started"
+i=0
+while [ ! -f "$dir/release" ] && [ "$i" -lt 300 ]; do
+  i=$((i + 1))
+  sleep 0.02
+done
+printf '{"id":"open"}'
+"#;
+    let script = write_fake_rex_script(dir.path(), body);
+    let _guard = RexBinGuard::set(&script);
+    let (registry, _registry_dir) = test_panel_registry();
+    let fake = std::sync::Arc::new(FakeRex::new());
+    let (action_wake_tx, action_wake_rx) = std::sync::mpsc::channel();
+    let action_worker = ActionWorker::spawn(fake.clone(), action_wake_tx);
+    let (dialog_wake_tx, dialog_wake_rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let worker = NativeMenuWorker::spawn(
+            scope,
+            &registry,
+            Some("session:s".to_string()),
+            dialog_wake_tx.clone(),
+        );
+        assert!(worker.submit(NativeMenuJob::Project {
+            id: uuid::Uuid::nil(),
+            project: "demo".to_string(),
+            favorite: false,
+        }));
+        let started = dir.path().join("started");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !started.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(started.exists(), "dialog started");
+
+        // The dialog is still waiting on the user; the ActionWorker must
+        // still complete an ordinary sidebar action.
+        assert!(action_worker.submit(ActionJob::SelectSession {
+            session_id: "session:a".to_string(),
+        }));
+        let done = wait_completion(&action_worker, &action_wake_rx);
+        assert!(
+            matches!(done.result, ActionResult::Done { error: None }),
+            "action completed while dialog waits"
+        );
+        assert_eq!(
+            fake.calls(),
+            vec![
+                "switch session:a None".to_string(),
+                "focus session:a None".to_string()
+            ]
+        );
+        assert!(worker.try_recv().is_none(), "dialog still open");
+
+        std::fs::write(dir.path().join("release"), "go").unwrap();
+        match dialog_wake_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(crate::mouse::PanelInput::Wake) => {}
+            other => panic!("expected dialog wake, got {other:?}"),
+        }
+        let done = worker.try_recv().expect("dialog completion");
+        assert_eq!(
+            done.effect,
+            Some(NativeMenuEffect::Project(ProjectMenuEffect::Open(
+                "demo".to_string()
+            )))
+        );
+        assert_eq!(done.notice, None);
+    });
+}
+
+fn menu_rex_script(root: &std::path::Path) -> std::path::PathBuf {
+    let body = r#"#!/bin/sh
+dir=$(dirname "$0")
+for arg in "$@"; do
+  printf '%s\n' "$arg" >> "$dir/calls"
+done
+case " $* " in
+  *" explorer_pick "*) cat "$dir/pick" ;;
+  *" explorer_git_input "*) cat "$dir/input" ;;
+  *" explorer_git_confirm "*) cat "$dir/confirm" ;;
+  *) exit 1 ;;
+esac
+"#;
+    write_fake_rex_script(root, body)
+}
+
+/// Fake `rex` whose named dialog (e.g. `explorer_pick`) writes `started` and
+/// waits for `release` before answering, so a test can change the registry
+/// while the dialog is open.
+fn blocking_menu_rex_script(root: &std::path::Path, action: &str) -> std::path::PathBuf {
+    let body = format!(
+        r#"#!/bin/sh
+dir=$(dirname "$0")
+for arg in "$@"; do
+  printf '%s\n' "$arg" >> "$dir/calls"
+done
+case " $* " in
+  *" explorer_pick "*)
+    if [ "{action}" = "explorer_pick" ]; then printf started > "$dir/started"; while [ ! -f "$dir/release" ]; do sleep 0.02; done; fi
+    cat "$dir/pick" ;;
+  *" explorer_git_input "*)
+    if [ "{action}" = "explorer_git_input" ]; then printf started > "$dir/started"; while [ ! -f "$dir/release" ]; do sleep 0.02; done; fi
+    cat "$dir/input" ;;
+  *" explorer_git_confirm "*)
+    if [ "{action}" = "explorer_git_confirm" ]; then printf started > "$dir/started"; while [ ! -f "$dir/release" ]; do sleep 0.02; done; fi
+    cat "$dir/confirm" ;;
+  *) exit 1 ;;
+esac
+"#
+    );
+    write_fake_rex_script(root, &body)
+}
+
+fn wait_for_path(path: &std::path::Path) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !path.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(path.exists(), "timed out waiting for {}", path.display());
+}
+
+fn menu_registry_with_demo() -> (Registry, tempfile::TempDir, tempfile::TempDir) {
+    let (registry, registry_dir) = test_panel_registry();
+    let root = tempfile::tempdir().unwrap();
+    registry
+        .register(root.path(), Some("demo".to_string()))
+        .unwrap();
+    (registry, registry_dir, root)
+}
+
+fn run_project_menu(
+    registry: &Registry,
+    bin: &std::path::Path,
+    project: &str,
+    favorite: bool,
+) -> NativeMenuCompletion {
+    let id = registry
+        .list()
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.name == project)
+        .map(|entry| entry.id)
+        .unwrap_or_else(uuid::Uuid::nil);
+    run_native_menu_job_with_bin(
+        registry,
+        bin.to_str().unwrap(),
+        Some("session:s"),
+        NativeMenuJob::Project {
+            id,
+            project: project.to_string(),
+            favorite,
+        },
+    )
+}
+
+#[test]
+fn render_never_draws_a_sidebar_menu_box() {
+    let model = PanelModel {
+        sessions: None,
+        projects: vec![PanelProject {
+            name: "demo".to_string(),
+            favorite: false,
+            available: true,
+            open: None,
+            repos: Vec::new(),
+        }],
+        selected_name: Some("demo".to_string()),
+        selected: None,
+        view: PanelView::Terminal,
+        files: FileTree::default(),
+        git: GitHeader::default(),
+    };
+    let frame = render_panel_frame(&model, false, 60, &HashSet::new());
+    assert!(!frame.text.contains("Actions ·"), "{}", frame.text);
+    assert!(!frame.text.contains("Remove \"demo\"?"), "{}", frame.text);
+    assert!(!frame.text.contains("┌─"), "{}", frame.text);
+    let help = render_help_frame(false, 60, None, PanelView::Terminal);
+    assert!(help.text.contains("menu for selected row"), "{}", help.text);
+}
+
+#[test]
+fn project_menu_job_for_target_maps_project_and_repository_rows() {
+    let (registry, _registry_dir) = test_panel_registry();
+    let root = tempfile::tempdir().unwrap();
+    let demo = registry
+        .register(root.path(), Some("demo".to_string()))
+        .unwrap();
+    registry.set_favorite(demo.id, true).unwrap();
+    let model = PanelModel {
+        sessions: None,
+        projects: vec![PanelProject {
+            name: "demo".to_string(),
+            favorite: true,
+            available: true,
+            open: None,
+            repos: vec![PanelRepo {
+                name: "api".to_string(),
+                branch: None,
+                dirty: None,
+                exists: true,
+            }],
+        }],
+        selected_name: None,
+        selected: None,
+        view: PanelView::Terminal,
+        files: FileTree::default(),
+        git: GitHeader::default(),
+    };
+    for target in [
+        PanelTarget::SelectProject {
+            name: "demo".to_string(),
+        },
+        PanelTarget::ToggleProject {
+            name: "demo".to_string(),
+        },
+        PanelTarget::OpenRepo {
+            project: "demo".to_string(),
+            repo: "api".to_string(),
+        },
+    ] {
+        assert_eq!(
+            project_menu_job_for_target(&target, &model, &registry),
+            Some(NativeMenuJob::Project {
+                id: demo.id,
+                project: "demo".to_string(),
+                favorite: true,
+            })
+        );
+    }
+    assert_eq!(
+        project_menu_job_for_target(&PanelTarget::FileBack, &model, &registry),
+        None
+    );
+}
+
+#[test]
+fn project_menu_open_files_and_favorite_flows() {
+    let _lock = REX_BIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let script = menu_rex_script(dir.path());
+    let _guard = RexBinGuard::set(&script);
+    let (registry, _registry_dir, _root) = menu_registry_with_demo();
+
+    std::fs::write(dir.path().join("pick"), r#"{"id":"open"}"#).unwrap();
+    let open = run_project_menu(&registry, &script, "demo", false);
+    assert_eq!(
+        open.effect,
+        Some(NativeMenuEffect::Project(ProjectMenuEffect::Open(
+            "demo".to_string()
+        )))
+    );
+    assert_eq!(open.notice, None);
+
+    std::fs::write(dir.path().join("pick"), r#"{"id":"open-files"}"#).unwrap();
+    let files = run_project_menu(&registry, &script, "demo", false);
+    assert_eq!(
+        files.effect,
+        Some(NativeMenuEffect::Project(ProjectMenuEffect::OpenFiles(
+            "demo".to_string()
+        )))
+    );
+
+    // Favorite writes the registry on the dialog thread and returns the
+    // effect; cancelling leaves the flag untouched.
+    std::fs::write(dir.path().join("pick"), r#"{"id":"favorite"}"#).unwrap();
+    let favorite = run_project_menu(&registry, &script, "demo", false);
+    assert_eq!(
+        favorite.effect,
+        Some(NativeMenuEffect::Project(
+            ProjectMenuEffect::ToggleFavorite("demo".to_string())
+        ))
+    );
+    let projects = registry.list().unwrap();
+    assert!(projects[0].favorite, "favorite toggled on");
+    assert!(dir.path().join("calls").exists());
+    let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();
+    assert!(calls.contains("explorer_pick"), "{calls}");
+    assert!(
+        calls.contains("Add to Favorites"),
+        "favorite label reflects passed state: {calls}"
+    );
+}
+
+#[test]
+fn project_menu_rename_prefills_validates_and_cancels() {
+    let _lock = REX_BIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let script = menu_rex_script(dir.path());
+    let _guard = RexBinGuard::set(&script);
+    let (registry, _registry_dir, _root) = menu_registry_with_demo();
+
+    std::fs::write(dir.path().join("pick"), r#"{"id":"rename"}"#).unwrap();
+    std::fs::write(dir.path().join("input"), r#"{"text":"renamed"}"#).unwrap();
+    let renamed = run_project_menu(&registry, &script, "demo", false);
+    assert_eq!(
+        renamed.effect,
+        Some(NativeMenuEffect::Project(ProjectMenuEffect::Rename {
+            project: "demo".to_string(),
+            to: "renamed".to_string(),
+        }))
+    );
+    assert_eq!(registry.list().unwrap()[0].name, "renamed");
+    let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();
+    assert!(calls.contains("explorer_git_input"), "{calls}");
+    assert!(calls.contains("\"title\":\"Rename project\""), "{calls}");
+    assert!(calls.contains("\"value\":\"demo\""), "{calls}");
+
+    // Same name, blank name, and cancel all change nothing.
+    std::fs::write(dir.path().join("input"), r#"{"text":"renamed"}"#).unwrap();
+    let same = run_project_menu(&registry, &script, "renamed", false);
+    assert_eq!(same.effect, None);
+    assert_eq!(same.notice, None);
+
+    std::fs::write(dir.path().join("input"), r#"{"text":"   "}"#).unwrap();
+    let blank = run_project_menu(&registry, &script, "renamed", false);
+    assert_eq!(blank.effect, None);
+    assert_eq!(blank.notice, None);
+
+    std::fs::write(
+        dir.path().join("input"),
+        r#"{"text":null,"why":"cancelled"}"#,
+    )
+    .unwrap();
+    let cancelled = run_project_menu(&registry, &script, "renamed", false);
+    assert_eq!(cancelled.effect, None);
+    assert_eq!(cancelled.notice, None);
+    assert_eq!(registry.list().unwrap()[0].name, "renamed");
+}
+
+#[test]
+fn project_menu_remove_requires_danger_confirm_and_cancel_writes_nothing() {
+    let _lock = REX_BIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let script = menu_rex_script(dir.path());
+    let _guard = RexBinGuard::set(&script);
+    let (registry, _registry_dir, _root) = menu_registry_with_demo();
+
+    std::fs::write(dir.path().join("pick"), r#"{"id":"remove"}"#).unwrap();
+    std::fs::write(
+        dir.path().join("confirm"),
+        r#"{"confirmed":false,"why":"cancelled"}"#,
+    )
+    .unwrap();
+    let cancelled = run_project_menu(&registry, &script, "demo", false);
+    assert_eq!(cancelled.effect, None);
+    assert_eq!(cancelled.notice, None);
+    assert_eq!(
+        registry.list().unwrap().len(),
+        1,
+        "cancel keeps the project"
+    );
+
+    std::fs::write(dir.path().join("confirm"), r#"{"confirmed":true}"#).unwrap();
+    let removed = run_project_menu(&registry, &script, "demo", false);
+    assert_eq!(
+        removed.effect,
+        Some(NativeMenuEffect::Project(ProjectMenuEffect::Remove(
+            "demo".to_string()
+        )))
+    );
+    assert!(registry.list().unwrap().is_empty());
+    let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();
+    assert!(calls.contains("explorer_git_confirm"), "{calls}");
+    assert!(calls.contains("\"danger\":true"), "{calls}");
+    assert!(
+        calls.contains("Only the registration is removed; files on disk are not deleted."),
+        "{calls}"
+    );
+
+    // Cancel item and picker cancel do nothing.
+    let (registry, _registry_dir, _root2) = menu_registry_with_demo();
+    std::fs::write(dir.path().join("pick"), r#"{"id":"cancel"}"#).unwrap();
+    let cancel_item = run_project_menu(&registry, &script, "demo", false);
+    assert_eq!(cancel_item.effect, None);
+    assert_eq!(registry.list().unwrap().len(), 1);
+
+    std::fs::write(dir.path().join("pick"), r#"{"id":null,"why":"cancelled"}"#).unwrap();
+    let cancel_pick = run_project_menu(&registry, &script, "demo", false);
+    assert_eq!(cancel_pick.effect, None);
+    assert_eq!(registry.list().unwrap().len(), 1);
+}
+
+#[test]
+fn favorite_choice_is_idempotent_when_another_panel_toggles_it() {
+    let _lock = REX_BIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let script = blocking_menu_rex_script(dir.path(), "explorer_pick");
+    let _guard = RexBinGuard::set(&script);
+    let (registry, _registry_dir, _root) = menu_registry_with_demo();
+    let id = registry.list().unwrap()[0].id;
+    assert!(!registry.list().unwrap()[0].favorite);
+    std::fs::write(dir.path().join("pick"), r#"{"id":"favorite"}"#).unwrap();
+
+    let favorite = std::thread::scope(|scope| {
+        let dialog = scope.spawn(|| run_project_menu(&registry, &script, "demo", false));
+        wait_for_path(&dir.path().join("started"));
+        // Another panel toggles the flag on while the user's dialog is open.
+        registry.set_favorite(id, true).unwrap();
+        std::fs::write(dir.path().join("release"), "go").unwrap();
+        dialog.join().unwrap()
+    });
+    assert_eq!(
+        favorite.effect,
+        Some(NativeMenuEffect::Project(
+            ProjectMenuEffect::ToggleFavorite("demo".to_string())
+        ))
+    );
+    assert!(
+        registry.get(id).unwrap().favorite,
+        "the user's choice (add to favorites) is applied, not inverted"
+    );
+}
+
+#[test]
+fn rename_swap_while_dialog_open_acts_on_the_original_project() {
+    let _lock = REX_BIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let script = blocking_menu_rex_script(dir.path(), "explorer_git_input");
+    let _guard = RexBinGuard::set(&script);
+    let (registry, _registry_dir) = test_panel_registry();
+    let root_a = tempfile::tempdir().unwrap();
+    let root_b = tempfile::tempdir().unwrap();
+    let alpha = registry
+        .register(root_a.path(), Some("alpha".to_string()))
+        .unwrap();
+    let beta = registry
+        .register(root_b.path(), Some("beta".to_string()))
+        .unwrap();
+    std::fs::write(dir.path().join("pick"), r#"{"id":"rename"}"#).unwrap();
+    std::fs::write(dir.path().join("input"), r#"{"text":"gamma"}"#).unwrap();
+
+    let renamed = std::thread::scope(|scope| {
+        let dialog = scope.spawn(|| run_project_menu(&registry, &script, "alpha", false));
+        wait_for_path(&dir.path().join("started"));
+        // Another panel swaps the names while the rename dialog is open.
+        registry.rename(alpha.id, "tmp-alpha").unwrap();
+        registry.rename(beta.id, "alpha").unwrap();
+        registry.rename(alpha.id, "beta").unwrap();
+        std::fs::write(dir.path().join("release"), "go").unwrap();
+        dialog.join().unwrap()
+    });
+    assert_eq!(
+        renamed.effect,
+        Some(NativeMenuEffect::Project(ProjectMenuEffect::Rename {
+            project: "alpha".to_string(),
+            to: "gamma".to_string(),
+        }))
+    );
+    assert_eq!(
+        registry.get(alpha.id).unwrap().name,
+        "gamma",
+        "original project renamed by id despite the name swap"
+    );
+    assert_eq!(registry.get(beta.id).unwrap().name, "alpha");
+}
+
+#[test]
+fn menu_for_unregistered_project_reports_not_registered() {
+    let _lock = REX_BIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let script = blocking_menu_rex_script(dir.path(), "explorer_pick");
+    let _guard = RexBinGuard::set(&script);
+    let (registry, _registry_dir, _root) = menu_registry_with_demo();
+    let id = registry.list().unwrap()[0].id;
+    std::fs::write(dir.path().join("pick"), r#"{"id":"favorite"}"#).unwrap();
+
+    let gone = std::thread::scope(|scope| {
+        let dialog = scope.spawn(|| run_project_menu(&registry, &script, "demo", false));
+        wait_for_path(&dir.path().join("started"));
+        registry.remove(id).unwrap();
+        std::fs::write(dir.path().join("release"), "go").unwrap();
+        dialog.join().unwrap()
+    });
+    assert_eq!(gone.effect, None);
+    assert_eq!(gone.notice.as_deref(), Some("project no longer registered"));
+}
+
+#[test]
+fn panel_exit_does_not_wait_for_an_open_dialog() {
+    let _lock = REX_BIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let body = r#"#!/bin/sh
+dir=$(dirname "$0")
+printf '%s' "$$" > "$dir/pid"
+sleep 30
+"#;
+    let script = write_fake_rex_script(dir.path(), body);
+    let _guard = RexBinGuard::set(&script);
+    let (registry, _registry_dir) = test_panel_registry();
+    let (wake_tx, _wake_rx) = std::sync::mpsc::channel();
+    let started = std::time::Instant::now();
+    std::thread::scope(|scope| {
+        let worker = NativeMenuWorker::spawn(
+            scope,
+            &registry,
+            Some("session:s".to_string()),
+            wake_tx.clone(),
+        );
+        assert!(worker.submit(NativeMenuJob::Project {
+            id: uuid::Uuid::nil(),
+            project: "demo".to_string(),
+            favorite: false,
+        }));
+        wait_for_path(&dir.path().join("pid"));
+        // The panel loop has ended: dropping the worker and leaving the scope
+        // must kill the in-flight dialog instead of joining for up to 5 min.
+        drop(worker);
+    });
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "panel exit waited {:?} for an open dialog",
+        started.elapsed()
+    );
+    let pid: i32 = std::fs::read_to_string(dir.path().join("pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    loop {
+        // SAFETY: signal 0 only probes for the process group's existence.
+        let alive = unsafe { libc::kill(-pid, 0) == 0 };
+        if !alive {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "dialog child process group {pid} survived panel exit"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn second_menu_request_while_dialog_open_reports_notice() {
+    let _lock = REX_BIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let body = r#"#!/bin/sh
+dir=$(dirname "$0")
+printf x >> "$dir/started"
+i=0
+while [ ! -f "$dir/release" ] && [ "$i" -lt 300 ]; do
+  i=$((i + 1))
+  sleep 0.02
+done
+printf '{"id":"cancel"}'
+"#;
+    let script = write_fake_rex_script(dir.path(), body);
+    let _guard = RexBinGuard::set(&script);
+    let (registry, _registry_dir, _root) = menu_registry_with_demo();
+    let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let worker = NativeMenuWorker::spawn(
+            scope,
+            &registry,
+            Some("session:s".to_string()),
+            wake_tx.clone(),
+        );
+        let mut dialog = MenuDialogState::new();
+        let job = NativeMenuJob::Project {
+            id: uuid::Uuid::nil(),
+            project: "demo".to_string(),
+            favorite: false,
+        };
+        assert!(dialog.submit(&worker, job.clone()).is_ok());
+        let started = dir.path().join("started");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !started.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(started.exists());
+        assert_eq!(dialog.submit(&worker, job.clone()), Err(DIALOG_OPEN_NOTICE));
+        assert_eq!(
+            std::fs::read_to_string(&started).unwrap().len(),
+            1,
+            "second request never spawns a second dialog"
+        );
+        std::fs::write(dir.path().join("release"), "go").unwrap();
+        match wake_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(crate::mouse::PanelInput::Wake) => {}
+            other => panic!("expected wake, got {other:?}"),
+        }
+        let done = worker.try_recv().expect("completion");
+        assert_eq!(done.effect, None);
+        dialog.finish();
+        assert!(dialog.submit(&worker, job).is_ok());
+    });
+}
+
+fn run_worktree_menu(
+    registry: &Registry,
+    bin: &std::path::Path,
+    repo_root: &std::path::Path,
+    path: &std::path::Path,
+    name: &str,
+    removable: bool,
+) -> NativeMenuCompletion {
+    run_native_menu_job_with_bin(
+        registry,
+        bin.to_str().unwrap(),
+        Some("session:s"),
+        NativeMenuJob::Worktree {
+            repo_root: repo_root.to_path_buf(),
+            path: path.to_path_buf(),
+            name: name.to_string(),
+            removable,
+        },
+    )
+}
+
+#[test]
+fn worktree_menu_job_for_target_maps_row_and_removable() {
+    let mut header = panel_git_repo("repo", "main", None, true);
+    if let GitHeader::Repository(info) = &mut header {
+        info.worktrees = vec![
+            git_worktree_fixture("repo", "work", Some("main"), true, 0, 20),
+            git_worktree_fixture("feat", "work", Some("feature/x"), false, 0, 10),
+            git_worktree_fixture("dirty", "work", Some("dirty"), false, 2, 5),
+        ];
+    }
+    let model = panel_git_model(header);
+    assert_eq!(
+        worktree_menu_job_for_target(
+            &PanelTarget::OpenGitWorktree {
+                repo: std::path::PathBuf::from("/work/work/feat"),
+            },
+            &model
+        ),
+        Some(NativeMenuJob::Worktree {
+            repo_root: std::path::PathBuf::from("/work/repo"),
+            path: std::path::PathBuf::from("/work/work/feat"),
+            name: "feat".to_string(),
+            removable: true,
+        })
+    );
+    assert_eq!(
+        worktree_menu_job_for_target(
+            &PanelTarget::OpenGitWorktree {
+                repo: std::path::PathBuf::from("/work/work/dirty"),
+            },
+            &model
+        ),
+        Some(NativeMenuJob::Worktree {
+            repo_root: std::path::PathBuf::from("/work/repo"),
+            path: std::path::PathBuf::from("/work/work/dirty"),
+            name: "dirty".to_string(),
+            removable: false,
+        })
+    );
+    assert_eq!(
+        worktree_menu_job_for_target(&PanelTarget::FileBack, &model),
+        None
+    );
+}
+
+#[test]
+fn worktree_menu_open_remove_copy_and_cancel_paths() {
+    let _lock = REX_BIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let script = menu_rex_script(dir.path());
+    let _guard = RexBinGuard::set(&script);
+    let (registry, _registry_dir) = test_panel_registry();
+    let repo_root = std::path::PathBuf::from("/work/repo");
+    let path = std::path::PathBuf::from("/work/work/feat");
+
+    std::fs::write(dir.path().join("pick"), r#"{"id":"open-tab"}"#).unwrap();
+    let open = run_worktree_menu(&registry, &script, &repo_root, &path, "feat", true);
+    assert_eq!(
+        open.effect,
+        Some(NativeMenuEffect::Worktree(
+            WorktreeMenuEffect::OpenInNewTab {
+                path: path.clone(),
+                name: "feat".to_string(),
+            }
+        ))
+    );
+    assert_eq!(open.notice, None);
+
+    std::fs::write(dir.path().join("pick"), r#"{"id":"copy-path"}"#).unwrap();
+    let copy = run_worktree_menu(&registry, &script, &repo_root, &path, "feat", true);
+    assert_eq!(
+        copy.effect,
+        Some(NativeMenuEffect::Worktree(WorktreeMenuEffect::CopyPath {
+            path: path.clone(),
+        }))
+    );
+
+    // Remove routes to the workspace pane; the sidebar never writes Git state.
+    std::fs::write(dir.path().join("pick"), r#"{"id":"remove"}"#).unwrap();
+    let remove = run_worktree_menu(&registry, &script, &repo_root, &path, "feat", true);
+    assert_eq!(
+        remove.effect,
+        Some(NativeMenuEffect::Worktree(WorktreeMenuEffect::Remove {
+            repo_root: repo_root.clone(),
+            path: path.clone(),
+        }))
+    );
+
+    // Non-removable worktrees omit Remove… and ignore a remove answer.
+    let calls_path = dir.path().join("calls");
+    let _ = std::fs::remove_file(&calls_path);
+    let ignored = run_worktree_menu(&registry, &script, &repo_root, &path, "feat", false);
+    assert_eq!(ignored.effect, None);
+    let calls = std::fs::read_to_string(&calls_path).unwrap();
+    assert!(calls.contains("Open in new tab"), "{calls}");
+    assert!(!calls.contains("Remove…"), "remove omitted: {calls}");
+
+    // Picker cancel and the Cancel item change nothing.
+    std::fs::write(dir.path().join("pick"), r#"{"id":"cancel"}"#).unwrap();
+    let cancel_item = run_worktree_menu(&registry, &script, &repo_root, &path, "feat", true);
+    assert_eq!(cancel_item.effect, None);
+    assert_eq!(cancel_item.notice, None);
+
+    std::fs::write(dir.path().join("pick"), r#"{"id":null,"why":"cancelled"}"#).unwrap();
+    let cancelled = run_worktree_menu(&registry, &script, &repo_root, &path, "feat", true);
+    assert_eq!(cancelled.effect, None);
+    assert_eq!(cancelled.notice, None);
 }
 
 fn session_row(id: &str, label: &str) -> PanelSession {
@@ -5112,105 +5610,6 @@ fn tab3_worktree_summary_error_shows_question_mark() {
     assert!(
         plain.contains(" ?"),
         "unknown summary must render as a meta question mark: {plain}"
-    );
-}
-
-#[test]
-fn tab3_worktree_menu_entries_removable_rules_and_effects() {
-    let mut menu = WorktreeMenu {
-        repo_root: std::path::PathBuf::from("/work/repo"),
-        path: std::path::PathBuf::from("/work/feat"),
-        name: "feat".into(),
-        removable: true,
-        selected: 0,
-        anchor: crate::mouse::Click { row: 3, col: 1 },
-    };
-    let (lines, _) = build_worktree_menu_box(&menu, 60, false);
-    let text = lines.join("\n");
-    assert!(text.contains("Open in new tab"), "{text}");
-    assert!(text.contains("Remove…"), "{text}");
-    assert!(text.contains("Copy path"), "{text}");
-
-    let mut non_removable = menu.clone();
-    non_removable.removable = false;
-    let (lines, _) = build_worktree_menu_box(&non_removable, 60, false);
-    let text = lines.join("\n");
-    assert!(
-        !text.contains("Remove…"),
-        "main/current/dirty hides remove: {text}"
-    );
-    assert!(text.contains("Copy path"), "{text}");
-
-    let mut frame = PanelFrame {
-        text: "row\nrow\nrow\nrow\nrow\n".into(),
-        hits: Vec::new(),
-        max_scroll: 0,
-    };
-    apply_worktree_menu_overlay(&mut frame, &menu, false, 60);
-    let mut mouse_at = None;
-    let mut needs_redraw = false;
-    // Down selects Remove…, Enter returns the remove effect.
-    let effect = handle_worktree_menu_input(
-        &mut Some(menu.clone()),
-        &frame,
-        crate::mouse::PanelInput::Key(crate::mouse::Key::Down),
-        &mut mouse_at,
-        &mut needs_redraw,
-    );
-    assert!(effect.is_none());
-    let mut open = Some(menu.clone());
-    let _ = handle_worktree_menu_input(
-        &mut open,
-        &frame,
-        crate::mouse::PanelInput::Key(crate::mouse::Key::Down),
-        &mut mouse_at,
-        &mut needs_redraw,
-    );
-    let effect = handle_worktree_menu_input(
-        &mut open,
-        &frame,
-        crate::mouse::PanelInput::Key(crate::mouse::Key::Enter),
-        &mut mouse_at,
-        &mut needs_redraw,
-    );
-    assert!(
-        matches!(
-            effect,
-            Some(WorktreeMenuEffect::Remove { ref path, .. }) if path == &menu.path
-        ),
-        "remove effect: {effect:?}"
-    );
-    assert!(open.is_none(), "menu closes after activation");
-
-    // Click on Copy path returns the copy effect.
-    let mut open = Some(menu.clone());
-    let copy_click =
-        click_for_target(&frame, &PanelTarget::MenuItem { index: 2 }).expect("copy path menu hit");
-    let effect = handle_worktree_menu_input(
-        &mut open,
-        &frame,
-        crate::mouse::PanelInput::Click(copy_click),
-        &mut mouse_at,
-        &mut needs_redraw,
-    );
-    assert!(
-        matches!(effect, Some(WorktreeMenuEffect::CopyPath { ref path }) if path == &menu.path),
-        "copy effect: {effect:?}"
-    );
-
-    // Open in new tab is index 0.
-    menu.selected = 0;
-    let mut open = Some(menu);
-    let effect = handle_worktree_menu_input(
-        &mut open,
-        &frame,
-        crate::mouse::PanelInput::Key(crate::mouse::Key::Enter),
-        &mut mouse_at,
-        &mut needs_redraw,
-    );
-    assert!(
-        matches!(effect, Some(WorktreeMenuEffect::OpenInNewTab { ref name, .. }) if name == "feat"),
-        "open tab effect: {effect:?}"
     );
 }
 

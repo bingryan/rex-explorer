@@ -99,10 +99,13 @@ docs/                current documentation; historical notes under docs/archive
   (`model.rs`, `sessions.rs`), renders a frame plus hit regions (`render.rs`,
   `files.rs`), and runs the refresh loop (`run.rs`) with event-driven wakeups.
   `rex_client.rs` owns `RexClient`, `SystemRexClient`, `ActionWorker`,
-  `ActionGate`, and the action job/completion types; `menu.rs`, `input.rs`,
-  `lifecycle.rs`, and `viewer_bridge.rs` cover context menus, hit/selection
-  mapping, tab backfill, and viewer placement. Live width comes from Rex's
-  `block size` with an environment/pty fallback (`docs/right-sidebar.md`).
+  `ActionGate`, and the action job/completion types; `native_menu.rs` runs
+  native Rex picker/confirm/input dialogs on a dedicated dialog thread
+  (`menu.rs` holds their effects), `rex_do.rs` is the shared bounded `rex do`
+  dialog runner used with the Git workspace, and `input.rs`, `lifecycle.rs`,
+  and `viewer_bridge.rs` cover hit/selection mapping, tab backfill, and
+  viewer placement. Live width comes from Rex's `block size` with an
+  environment/pty fallback (`docs/right-sidebar.md`).
 - **Git workspace pane:** `crates/cli/src/git_workspace/` is the floating
   layer's interactive pane (`rex-explorer git-workspace`, hidden from help).
   It renders its own primary-screen frame with the shared Git palette

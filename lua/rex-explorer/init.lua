@@ -13,6 +13,7 @@
 --   explorer_remove     pick a project, confirm, drop its registration only
 --   explorer_rename     pick a project, type a new name
 --   explorer_favorite   pick a project, toggle its favorite flag
+--   explorer_pick       generic UI-only picker for sidebar row menus
 --   explorer_status     split a status pane for the current project
 --   explorer_layout     open the configured layout in the project's session
 -- Refresh and discover arrive in Task 1.5.
@@ -1019,6 +1020,52 @@ function M.git_input(ctx, args)
   return { text = text, why = why }
 end
 
+--- `explorer_pick`: generic UI-only picker dialog for the sidebar. The
+--- `items` argument is either a table or a JSON list of
+--- `{ id, title, icon?, destructive? }` entries. Returns `{ id, why }`;
+--- argument/availability errors return `{ id = nil, why = ... }`. Errors
+--- raised by `rex.ui.pick` itself escape (pcall breaks the yield), matching
+--- the other UI-only actions. Never runs the CLI or git.
+function M.pick(ctx, args)
+  local ok, spec = pcall(function()
+    args = args or {}
+    local raw = args.items
+    if type(raw) ~= "table" then
+      if type(rex) ~= "table" or type(rex.json) ~= "table"
+        or type(rex.json.decode) ~= "function" then
+        error("rex.json.decode is not available")
+      end
+      raw = rex.json.decode(tostring(raw or "[]"))
+    end
+    if type(raw) ~= "table" then error("invalid picker items") end
+    local items = {}
+    for _, item in ipairs(raw) do
+      if type(item) == "table" and item.id ~= nil then
+        local entry = {
+          id = tostring(item.id),
+          title = tostring(item.title or item.id),
+        }
+        if item.icon ~= nil then entry.icon = tostring(item.icon) end
+        if item.destructive == true then entry.destructive = true end
+        items[#items + 1] = entry
+      end
+    end
+    if #items == 0 then error("no choices to pick") end
+    return {
+      title = tostring(args.title or "Pick"),
+      placeholder = tostring(args.placeholder or ""),
+      items = items,
+    }
+  end)
+  if not ok then return { id = nil, why = tostring(spec) } end
+  if type(rex) ~= "table" or type(rex.ui) ~= "table"
+    or type(rex.ui.pick) ~= "function" then
+    return { id = nil, why = "rex.ui.pick is not available" }
+  end
+  local answer, why = rex.ui.pick(spec)
+  return { id = answer, why = why }
+end
+
 --- `explorer_git_pick`: UI-only picker dialog for the Git workspace (merge
 --- mainline parent selection). Argument/availability errors return
 --- `{ id = nil, why = ... }`. `options` is a JSON-encoded list of
@@ -1824,6 +1871,17 @@ function M.setup(opts)
     args = { title = "string", detail = "string?", options = "string" },
     run = function(ctx, args)
       return M.git_pick(ctx, args)
+    end,
+  })
+  rex.action({
+    name = "explorer_pick",
+    title = "Sidebar: Pick",
+    description = "Sidebar dialog: choose one option",
+    keywords = "sidebar pick dialog rex-explorer",
+    category = opts.category,
+    args = { title = "string", placeholder = "string?", items = "string" },
+    run = function(ctx, args)
+      return M.pick(ctx, args)
     end,
   })
   -- Default toggle shortcut: Cmd+Shift+E on macOS, Ctrl+Shift+E on

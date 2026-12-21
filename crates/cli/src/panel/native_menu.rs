@@ -1,0 +1,594 @@
+//! Native Rex dialog menus for the sidebar (Tab1 PROJECTS, Tab3 WORKTREES).
+//!
+//! The UI is a Rex picker/confirm/input dialog run through
+//! `rex do --json --autostart=false -s <session> <action> --args <json>` on
+//! a dedicated panel dialog thread. Dialogs can wait on the user for
+//! minutes, so they never occupy the `ActionWorker` that serializes the
+//! sidebar's other Rex actions. One dialog at a time; the panel loop guards
+//! that. Registry writes (favorite/rename/remove) happen on this thread too
+//! and the resulting effect is applied by the panel loop.
+
+use std::path::PathBuf;
+
+use rex_explorer_core::registry::Registry;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use super::*;
+
+/// Tracks the panel dialog child so a pane exit or signal kills it instead of
+/// joining the dialog thread for up to five minutes.
+static ACTIVE_DIALOG: crate::rex_do::ActiveDialog = crate::rex_do::ActiveDialog::new();
+
+/// Kill the in-flight dialog child, if any. Safe to call from a signal handler.
+pub(crate) fn kill_active_dialog() {
+    ACTIVE_DIALOG.cancel();
+}
+
+const PROJECT_GONE_NOTICE: &str = "project no longer registered";
+
+/// Footer notice shown when the running adapter does not register the
+/// dialog action yet (old config not reloaded).
+pub(crate) const RELOAD_CONFIG_NOTICE: &str =
+    "reload Rex config (`rex config reload`) to enable menus";
+/// Footer notice when a second menu request arrives while one dialog waits.
+pub(crate) const DIALOG_OPEN_NOTICE: &str = "a dialog is already open";
+
+/// One-at-a-time guard for the panel's native menu dialogs.
+pub(crate) struct MenuDialogState {
+    open: bool,
+}
+
+impl MenuDialogState {
+    pub(crate) fn new() -> Self {
+        Self { open: false }
+    }
+
+    pub(crate) fn finish(&mut self) {
+        self.open = false;
+    }
+
+    pub(crate) fn submit(
+        &mut self,
+        worker: &NativeMenuWorker,
+        job: NativeMenuJob,
+    ) -> Result<(), &'static str> {
+        if self.open {
+            return Err(DIALOG_OPEN_NOTICE);
+        }
+        if worker.submit(job) {
+            self.open = true;
+            Ok(())
+        } else {
+            Err("menu dialog unavailable")
+        }
+    }
+}
+
+/// Map a Tab1 project or repository row target to its native menu job.
+pub(crate) fn project_menu_job_for_target(
+    target: &PanelTarget,
+    model: &PanelModel,
+    registry: &Registry,
+) -> Option<NativeMenuJob> {
+    let project = match target {
+        PanelTarget::SelectProject { name } | PanelTarget::ToggleProject { name } => name,
+        PanelTarget::OpenRepo { project, .. } => project,
+        _ => return None,
+    };
+    let favorite = model
+        .projects
+        .iter()
+        .find(|entry| entry.name == *project)
+        .map(|entry| entry.favorite)
+        .unwrap_or(false);
+    let id = registered_project(registry, project)?.id;
+    Some(NativeMenuJob::Project {
+        id,
+        project: project.clone(),
+        favorite,
+    })
+}
+
+/// Map a Tab3 worktree row target to its native menu job.
+pub(crate) fn worktree_menu_job_for_target(
+    target: &PanelTarget,
+    model: &PanelModel,
+) -> Option<NativeMenuJob> {
+    let PanelTarget::OpenGitWorktree { repo } = target else {
+        return None;
+    };
+    let GitHeader::Repository(info) = &model.git else {
+        return None;
+    };
+    let worktree = info
+        .worktrees
+        .iter()
+        .find(|worktree| &worktree.path == repo)?;
+    let removable = !worktree.is_main
+        && !worktree.is_current
+        && worktree.locked.is_none()
+        && worktree.prunable.is_none()
+        && !worktree.missing
+        && !worktree.summary_error
+        && worktree.dirty_count == 0;
+    Some(NativeMenuJob::Worktree {
+        repo_root: info.root.clone(),
+        path: worktree.path.clone(),
+        name: worktree.name.clone(),
+        removable,
+    })
+}
+
+/// One choice sent to the generic `explorer_pick` Lua action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PickItem {
+    pub(crate) id: String,
+    pub(crate) title: String,
+    pub(crate) icon: Option<String>,
+    pub(crate) destructive: bool,
+}
+
+impl PickItem {
+    fn plain(id: &str, title: &str) -> Self {
+        Self {
+            id: id.to_string(),
+            title: title.to_string(),
+            icon: None,
+            destructive: false,
+        }
+    }
+
+    fn destructive(id: &str, title: &str) -> Self {
+        Self {
+            id: id.to_string(),
+            title: title.to_string(),
+            icon: None,
+            destructive: true,
+        }
+    }
+}
+
+pub(crate) fn project_menu_items(favorite: bool) -> Vec<PickItem> {
+    vec![
+        PickItem::plain("open", "Open"),
+        PickItem::plain("open-files", "Open in Files View"),
+        PickItem::plain(
+            "favorite",
+            if favorite {
+                "Remove from Favorites"
+            } else {
+                "Add to Favorites"
+            },
+        ),
+        PickItem::plain("rename", "Rename…"),
+        PickItem::destructive("remove", "Remove Registration…"),
+        PickItem::plain("cancel", "Cancel"),
+    ]
+}
+
+pub(crate) fn worktree_menu_items(removable: bool) -> Vec<PickItem> {
+    let mut items = vec![PickItem::plain("open-tab", "Open in new tab")];
+    if removable {
+        items.push(PickItem::destructive("remove", "Remove…"));
+    }
+    items.push(PickItem::plain("copy-path", "Copy path"));
+    items.push(PickItem::plain("cancel", "Cancel"));
+    items
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NativeMenuJob {
+    Project {
+        id: Uuid,
+        project: String,
+        favorite: bool,
+    },
+    Worktree {
+        repo_root: PathBuf,
+        path: PathBuf,
+        name: String,
+        removable: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NativeMenuEffect {
+    Project(ProjectMenuEffect),
+    Worktree(WorktreeMenuEffect),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NativeMenuCompletion {
+    pub(crate) effect: Option<NativeMenuEffect>,
+    pub(crate) notice: Option<String>,
+}
+
+impl NativeMenuCompletion {
+    fn empty() -> Self {
+        Self {
+            effect: None,
+            notice: None,
+        }
+    }
+
+    fn effect(effect: NativeMenuEffect) -> Self {
+        Self {
+            effect: Some(effect),
+            notice: None,
+        }
+    }
+
+    fn notice(notice: impl Into<String>) -> Self {
+        Self {
+            effect: None,
+            notice: Some(notice.into()),
+        }
+    }
+}
+
+/// How a failed dialog call should be surfaced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DialogFailure {
+    MissingAction,
+    Other,
+}
+
+fn call_result(
+    tracker: &crate::rex_do::ActiveDialog,
+    bin: &str,
+    session: &str,
+    action: &str,
+    args: &Value,
+) -> Result<Value, DialogFailure> {
+    match crate::rex_do::rex_do_json_result_with_timeout_and_tracker(
+        bin,
+        session,
+        action,
+        args,
+        crate::rex_do::DIALOG_TIMEOUT,
+        Some(tracker),
+    ) {
+        Ok(value) => Ok(value),
+        Err(error) if error.is_missing_action() => Err(DialogFailure::MissingAction),
+        Err(_) => Err(DialogFailure::Other),
+    }
+}
+
+/// Run the generic `explorer_pick` dialog. Cancel/why/timeout/bad JSON are
+/// `Ok(None)`; a missing action is called out for the reload hint.
+fn run_pick(
+    tracker: &crate::rex_do::ActiveDialog,
+    bin: &str,
+    session: &str,
+    title: &str,
+    placeholder: &str,
+    items: &[PickItem],
+) -> Result<Option<String>, DialogFailure> {
+    let entries: Vec<Value> = items
+        .iter()
+        .map(|item| {
+            let mut entry = json!({ "id": item.id, "title": item.title });
+            if let Some(icon) = &item.icon {
+                entry["icon"] = json!(icon);
+            }
+            if item.destructive {
+                entry["destructive"] = json!(true);
+            }
+            entry
+        })
+        .collect();
+    let args = json!({
+        "title": title,
+        "placeholder": placeholder,
+        "items": Value::Array(entries).to_string(),
+    });
+    let value = call_result(tracker, bin, session, "explorer_pick", &args)?;
+    if crate::rex_do::why_set(&value) {
+        return Ok(None);
+    }
+    Ok(value
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string))
+}
+
+/// Run the text input dialog. Cancel/empty/why/timeout/bad JSON are
+/// `Ok(None)`.
+fn run_input(
+    tracker: &crate::rex_do::ActiveDialog,
+    bin: &str,
+    session: &str,
+    title: &str,
+    value: &str,
+) -> Result<Option<String>, DialogFailure> {
+    let args = json!({
+        "title": title,
+        "placeholder": "",
+        "value": value,
+    });
+    let result = call_result(tracker, bin, session, "explorer_git_input", &args)?;
+    if crate::rex_do::why_set(&result) {
+        return Ok(None);
+    }
+    let Some(text) = result.get("text").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(text.to_string()))
+}
+
+/// Run the confirm dialog. Only `confirmed: true` with no `why` is true.
+fn run_confirm(
+    tracker: &crate::rex_do::ActiveDialog,
+    bin: &str,
+    session: &str,
+    title: &str,
+    detail: &str,
+    confirm: &str,
+    danger: bool,
+) -> Result<bool, DialogFailure> {
+    let args = json!({
+        "title": title,
+        "detail": detail,
+        "confirm": confirm,
+        "danger": danger,
+    });
+    let result = call_result(tracker, bin, session, "explorer_git_confirm", &args)?;
+    if crate::rex_do::why_set(&result) {
+        return Ok(false);
+    }
+    Ok(result.get("confirmed").and_then(Value::as_bool) == Some(true))
+}
+
+fn dialog_failure_completion(failure: DialogFailure) -> NativeMenuCompletion {
+    match failure {
+        DialogFailure::MissingAction => NativeMenuCompletion::notice(RELOAD_CONFIG_NOTICE),
+        DialogFailure::Other => NativeMenuCompletion::empty(),
+    }
+}
+
+fn project_menu_completion(
+    registry: &Registry,
+    tracker: &crate::rex_do::ActiveDialog,
+    bin: &str,
+    session: &str,
+    id: Uuid,
+    project: &str,
+    favorite: bool,
+) -> NativeMenuCompletion {
+    let items = project_menu_items(favorite);
+    let chosen = match run_pick(
+        tracker,
+        bin,
+        session,
+        &format!("Actions · {project}"),
+        "",
+        &items,
+    ) {
+        Ok(Some(choice)) => choice,
+        Ok(None) => return NativeMenuCompletion::empty(),
+        Err(failure) => return dialog_failure_completion(failure),
+    };
+    match chosen.as_str() {
+        "open" => NativeMenuCompletion::effect(NativeMenuEffect::Project(ProjectMenuEffect::Open(
+            project.to_string(),
+        ))),
+        "open-files" => NativeMenuCompletion::effect(NativeMenuEffect::Project(
+            ProjectMenuEffect::OpenFiles(project.to_string()),
+        )),
+        "favorite" => {
+            if project_by_id(registry, id).is_none() {
+                return NativeMenuCompletion::notice(PROJECT_GONE_NOTICE);
+            }
+            // Set the intended value captured when the menu opened, so a
+            // concurrent toggle elsewhere cannot invert the user's choice.
+            if let Err(error) = registry.set_favorite(id, !favorite) {
+                return NativeMenuCompletion::notice(error.to_string());
+            }
+            NativeMenuCompletion::effect(NativeMenuEffect::Project(
+                ProjectMenuEffect::ToggleFavorite(project.to_string()),
+            ))
+        }
+        "rename" => {
+            let text = match run_input(tracker, bin, session, "Rename project", project) {
+                Ok(Some(text)) => text,
+                Ok(None) => return NativeMenuCompletion::empty(),
+                Err(failure) => return dialog_failure_completion(failure),
+            };
+            let to = text.trim().to_string();
+            if to.is_empty() || to == project {
+                return NativeMenuCompletion::empty();
+            }
+            if project_by_id(registry, id).is_none() {
+                return NativeMenuCompletion::notice(PROJECT_GONE_NOTICE);
+            }
+            if let Err(error) = registry.rename(id, &to) {
+                return NativeMenuCompletion::notice(error.to_string());
+            }
+            NativeMenuCompletion::effect(NativeMenuEffect::Project(ProjectMenuEffect::Rename {
+                project: project.to_string(),
+                to,
+            }))
+        }
+        "remove" => {
+            let title = format!("Remove registration for {project}?");
+            let detail = "Only the registration is removed; files on disk are not deleted.";
+            let confirmed = match run_confirm(
+                tracker,
+                bin,
+                session,
+                &title,
+                detail,
+                "Remove Registration",
+                true,
+            ) {
+                Ok(confirmed) => confirmed,
+                Err(failure) => return dialog_failure_completion(failure),
+            };
+            if !confirmed {
+                return NativeMenuCompletion::empty();
+            }
+            if project_by_id(registry, id).is_none() {
+                return NativeMenuCompletion::notice(PROJECT_GONE_NOTICE);
+            }
+            if let Err(error) = registry.remove(id) {
+                return NativeMenuCompletion::notice(error.to_string());
+            }
+            NativeMenuCompletion::effect(NativeMenuEffect::Project(ProjectMenuEffect::Remove(
+                project.to_string(),
+            )))
+        }
+        _ => NativeMenuCompletion::empty(),
+    }
+}
+
+fn worktree_menu_completion(
+    tracker: &crate::rex_do::ActiveDialog,
+    bin: &str,
+    session: &str,
+    repo_root: PathBuf,
+    path: PathBuf,
+    name: String,
+    removable: bool,
+) -> NativeMenuCompletion {
+    let items = worktree_menu_items(removable);
+    let chosen = match run_pick(
+        tracker,
+        bin,
+        session,
+        &format!("Worktree · {name}"),
+        "",
+        &items,
+    ) {
+        Ok(Some(choice)) => choice,
+        Ok(None) => return NativeMenuCompletion::empty(),
+        Err(failure) => return dialog_failure_completion(failure),
+    };
+    match chosen.as_str() {
+        "open-tab" => NativeMenuCompletion::effect(NativeMenuEffect::Worktree(
+            WorktreeMenuEffect::OpenInNewTab { path, name },
+        )),
+        "remove" if removable => {
+            NativeMenuCompletion::effect(NativeMenuEffect::Worktree(WorktreeMenuEffect::Remove {
+                repo_root,
+                path,
+            }))
+        }
+        "copy-path" => {
+            NativeMenuCompletion::effect(NativeMenuEffect::Worktree(WorktreeMenuEffect::CopyPath {
+                path,
+            }))
+        }
+        _ => NativeMenuCompletion::empty(),
+    }
+}
+
+fn project_by_id(registry: &Registry, id: Uuid) -> Option<Project> {
+    registry.get(id).ok()
+}
+
+/// Run one menu job with an explicit Rex binary (test seam).
+#[cfg(test)]
+pub(crate) fn run_native_menu_job_with_bin(
+    registry: &Registry,
+    bin: &str,
+    session: Option<&str>,
+    job: NativeMenuJob,
+) -> NativeMenuCompletion {
+    let tracker = crate::rex_do::ActiveDialog::new();
+    run_native_menu_job_tracked(registry, bin, session, job, &tracker)
+}
+
+fn run_native_menu_job_tracked(
+    registry: &Registry,
+    bin: &str,
+    session: Option<&str>,
+    job: NativeMenuJob,
+    tracker: &crate::rex_do::ActiveDialog,
+) -> NativeMenuCompletion {
+    let Some(session) = session.map(str::trim).filter(|session| !session.is_empty()) else {
+        return NativeMenuCompletion::notice("menus need a Rex session id");
+    };
+    match job {
+        NativeMenuJob::Project {
+            id,
+            project,
+            favorite,
+        } => project_menu_completion(registry, tracker, bin, session, id, &project, favorite),
+        NativeMenuJob::Worktree {
+            repo_root,
+            path,
+            name,
+            removable,
+        } => worktree_menu_completion(tracker, bin, session, repo_root, path, name, removable),
+    }
+}
+
+/// Dedicated dialog thread for sidebar menus. It borrows the registry and
+/// lives for the panel loop's scope, so SQLite writes stay off the render
+/// thread while the thread is distinct from the `ActionWorker`.
+pub(crate) struct NativeMenuWorker {
+    jobs: Option<std::sync::mpsc::Sender<NativeMenuJob>>,
+    results: std::sync::mpsc::Receiver<NativeMenuCompletion>,
+}
+
+impl NativeMenuWorker {
+    pub(crate) fn spawn<'scope, 'env>(
+        scope: &'scope std::thread::Scope<'scope, 'env>,
+        registry: &'env Registry,
+        session: Option<String>,
+        wake: std::sync::mpsc::Sender<crate::mouse::PanelInput>,
+    ) -> Self
+    where
+        'env: 'scope,
+    {
+        let (job_tx, job_rx) = std::sync::mpsc::channel::<NativeMenuJob>();
+        let (result_tx, result_rx) = std::sync::mpsc::channel::<NativeMenuCompletion>();
+        ACTIVE_DIALOG.reset();
+        scope.spawn(move || {
+            while let Ok(job) = job_rx.recv() {
+                let completion = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let bin = resolve_rex_bin();
+                    run_native_menu_job_tracked(
+                        registry,
+                        &bin,
+                        session.as_deref(),
+                        job,
+                        &ACTIVE_DIALOG,
+                    )
+                }))
+                .unwrap_or_else(|_| NativeMenuCompletion::notice("menu dialog failed"));
+                if result_tx.send(completion).is_err() {
+                    break;
+                }
+                let _ = wake.send(crate::mouse::PanelInput::Wake);
+            }
+        });
+        Self {
+            jobs: Some(job_tx),
+            results: result_rx,
+        }
+    }
+
+    pub(crate) fn submit(&self, job: NativeMenuJob) -> bool {
+        self.jobs
+            .as_ref()
+            .is_some_and(|jobs| jobs.send(job).is_ok())
+    }
+
+    pub(crate) fn try_recv(&self) -> Option<NativeMenuCompletion> {
+        self.results.try_recv().ok()
+    }
+}
+
+impl Drop for NativeMenuWorker {
+    fn drop(&mut self) {
+        self.jobs.take();
+        kill_active_dialog();
+    }
+}

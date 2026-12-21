@@ -781,9 +781,11 @@ shown, never a success.
     Current first, then by most recent HEAD commit date. `+N more` /
     `◂ show less` is persisted like BRANCHES/TAGS. Clicking a row switches
     the workspace to that worktree (Changes view, repo-switch logic);
-    clicking the heading opens the workspace Worktrees view. Right-click
-    opens the panel context menu: Open in new tab, Remove… (clean,
-    non-main, non-current only), Copy path. The WORKTREES rows are gated by
+    clicking the heading opens the workspace Worktrees view. Right-click (or
+    `m` on the selected row) opens a native Rex picker centered in the Rex
+    window: Open in new tab, Remove… (clean, non-main, non-current only;
+    routed to the workspace pane's confirmation, the sidebar never writes Git
+    state), Copy path. The WORKTREES rows are gated by
     the repository stamp (with `.git/worktrees` mtime included) and the 5 s
     status probe runs at most one `git` process per worktree only while the
     section is visible and expanded.
