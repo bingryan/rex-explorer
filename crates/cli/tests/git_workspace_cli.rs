@@ -3,9 +3,10 @@ use std::os::fd::AsRawFd;
 use std::os::fd::FromRawFd;
 use std::os::unix::fs::PermissionsExt;
 
-/// Write an executable script atomically (temp, sync, chmod, rename) so a
-/// sibling test process forked mid-write cannot exec a file open for writing
-/// and hit ETXTBSY on Linux.
+/// Write an executable script atomically (temp, sync, chmod, rename). Rename
+/// keeps the inode, so a sibling test process forked mid-write that inherited
+/// the open write fd can still hit ETXTBSY on Linux; the production spawn
+/// retry covers that.
 fn write_script(path: &std::path::Path, body: &str) {
     let tmp = path.with_extension("tmp");
     let mut file = std::fs::File::create(&tmp).unwrap();

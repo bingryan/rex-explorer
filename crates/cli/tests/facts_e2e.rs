@@ -235,14 +235,10 @@ fn status_omits_extensions_when_no_plugin_contributes() {
 
 // ---------------------------------------------------------------- git plugin
 
-/// Temp layout with the real git plugin installed, plus a Git repository
-/// registered as the project root.
-/// Path of an official-plugin binary built alongside the CLI test binary.
-/// The workspace build produces them in `target/<profile>/`; `CARGO_BIN_EXE_*`
-/// is only defined for the plugin crate's own tests, so resolve by path.
-/// Copy an executable binary into a temp name and rename it into place so a
-/// sibling test process forked mid-copy cannot exec a file still being
-/// written and hit ETXTBSY on Linux.
+/// Copy an executable binary into a temp name and rename it into place. Rename
+/// keeps the inode, so a sibling test process forked mid-copy that inherited
+/// the open write fd can still hit ETXTBSY on Linux; the production spawn
+/// retry covers that.
 fn install_bin(src: &Path, dst: &Path) {
     let tmp = dst.with_extension("tmp");
     std::fs::copy(src, &tmp).unwrap();
@@ -256,6 +252,10 @@ fn install_bin(src: &Path, dst: &Path) {
     std::fs::rename(&tmp, dst).unwrap();
 }
 
+/// Path of an official-plugin binary built alongside the CLI test binary.
+/// The workspace build produces them in `target/<profile>/`; `CARGO_BIN_EXE_*`
+/// is only defined for the plugin crate's own tests, so resolve by path.
+///
 /// Older cargo runs test binaries from `target/<profile>/deps/`, newer cargo
 /// from `target/<profile>/build/<pkg>/<hash>/out/`, so walk every ancestor of
 /// the test binary (and of this crate's own `CARGO_BIN_EXE`) and return the
@@ -283,6 +283,8 @@ fn plugin_bin(name: &str) -> PathBuf {
         })
 }
 
+/// Temp layout with the real git plugin installed, plus a Git repository
+/// registered as the project root.
 struct GitFixture {
     home: tempfile::TempDir,
     bin: tempfile::TempDir,
