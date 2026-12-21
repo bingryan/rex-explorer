@@ -32,6 +32,7 @@ use serde_json::{Value, json};
 use super::socket;
 use super::state::{GitWorkspaceState, GraphSearch, ViewState, WorktreeRow, short_oid};
 use crate::lock;
+use crate::spawn::{output_with_txtbsy_retry, spawn_with_txtbsy_retry};
 
 /// User-visible error when another workspace window holds the repository lock.
 pub const LOCK_HELD_MESSAGE: &str = "another rex-explorer window is writing to this repository";
@@ -1402,59 +1403,6 @@ struct SessionTerminalCwd {
     window: String,
     block: String,
     cwds: Vec<PathBuf>,
-}
-
-/// Spawning a freshly replaced `rex` binary can transiently fail with ETXTBSY
-/// (`Text file busy`, errno 26) on Linux while the old writer still holds the
-/// file; retry with exponential backoff capped near one second so an upgrade
-/// does not fail the command.
-const TXTBSY_INITIAL_DELAY_MS: u64 = 10;
-const TXTBSY_TOTAL_DELAY_CAP: Duration = Duration::from_millis(1000);
-
-fn is_txtbsy(error: &std::io::Error) -> bool {
-    #[cfg(unix)]
-    {
-        error.raw_os_error() == Some(26)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = error;
-        false
-    }
-}
-
-/// Retry `run` while it fails with ETXTBSY, sleeping 10, 20, 40, … ms between
-/// attempts until the accumulated delay would exceed one second. Any other
-/// error, or the final ETXTBSY once the budget is spent, is returned unchanged.
-fn retry_with_txtbsy<T>(
-    mut run: impl FnMut() -> std::io::Result<T>,
-    mut sleep: impl FnMut(Duration),
-) -> std::io::Result<T> {
-    let mut total = Duration::ZERO;
-    let mut delay_ms = TXTBSY_INITIAL_DELAY_MS;
-    loop {
-        match run() {
-            Ok(value) => return Ok(value),
-            Err(error) if is_txtbsy(&error) => {
-                let delay = Duration::from_millis(delay_ms);
-                if total + delay > TXTBSY_TOTAL_DELAY_CAP {
-                    return Err(error);
-                }
-                sleep(delay);
-                total += delay;
-                delay_ms *= 2;
-            }
-            Err(error) => return Err(error),
-        }
-    }
-}
-
-fn spawn_with_txtbsy_retry(command: &mut Command) -> std::io::Result<std::process::Child> {
-    retry_with_txtbsy(|| command.spawn(), std::thread::sleep)
-}
-
-fn output_with_txtbsy_retry(command: &mut Command) -> std::io::Result<std::process::Output> {
-    retry_with_txtbsy(|| command.output(), std::thread::sleep)
 }
 
 fn rex_session_view_with_bin(bin: &str, session: &str) -> Result<Value, String> {
@@ -2916,6 +2864,7 @@ pub fn finish_dialog(
 mod tests {
     use super::*;
     use crate::git_workspace::state::{ChangesFilter, ViewState};
+    use crate::spawn::{retry_with_txtbsy, write_script};
     use rex_explorer_core::git::repo::discover;
     use rex_explorer_core::git::worktree::IgnoredExample;
     use std::process::Command;
@@ -3185,22 +3134,6 @@ mod tests {
         // The notice expires after 2.5 s.
         state.op.expire_notice(now + Duration::from_millis(2500));
         assert!(state.op.last_result.is_none());
-    }
-
-    /// Write an executable script atomically: write and sync a temp file,
-    /// chmod it, then rename into place. Rename keeps the inode, so a forked
-    /// sibling that inherited the open write fd can still hit ETXTBSY when
-    /// executing the script on Linux; the production spawn retry covers that.
-    fn write_script(path: &Path, body: &str) {
-        use std::io::Write;
-        use std::os::unix::fs::PermissionsExt;
-        let tmp = path.with_extension("tmp");
-        let mut file = std::fs::File::create(&tmp).unwrap();
-        file.write_all(body.as_bytes()).unwrap();
-        file.sync_all().unwrap();
-        drop(file);
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::rename(&tmp, path).unwrap();
     }
 
     fn fake_rex(dir: &Path, body: &str) -> PathBuf {

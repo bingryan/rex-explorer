@@ -329,7 +329,9 @@ enum Commands {
     /// Move an install.sh install to the newest GitHub release: download,
     /// verify against SHA256SUMS, unpack into a new version directory, and
     /// re-point the bin symlinks. Old versions stay for rollback. A no-op
-    /// when this already is the newest release.
+    /// when this already is the newest release. Set GITHUB_TOKEN (or
+    /// GH_TOKEN) to authenticate requests to api.github.com and avoid
+    /// the anonymous API rate limit.
     Upgrade {
         /// Internal, hidden: run the post-relink steps (adapter rewire,
         /// panel respawn) in the freshly installed binary, which the

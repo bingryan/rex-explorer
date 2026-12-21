@@ -12,16 +12,256 @@
 //! through `sha256sum` / `shasum`, the same tools the installer
 //! assumes, so the CLI gains no HTTP or TLS dependency. When GitHub's
 //! API is unavailable the answer is the one-line installer, which has
-//! its own redirect-probe fallbacks.
+//! its own redirect-probe fallbacks. Setting `GITHUB_TOKEN` (or
+//! `GH_TOKEN`) authenticates `api.github.com` requests only and raises
+//! the anonymous API rate limit; the token travels in a private config
+//! file, never on the command line.
 
 use anyhow::{Context, Result, bail};
-use std::path::Path;
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::setup;
+use crate::spawn::output_with_txtbsy_retry;
 
 const REPO: &str = "bingryan/rex-explorer";
 const API_URL: &str = "https://api.github.com/repos/bingryan/rex-explorer/releases/latest";
+
+/// The only host allowed to receive `GITHUB_TOKEN` / `GH_TOKEN`.
+const TOKEN_HOST: &str = "api.github.com";
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// A private scratch directory for auth configs and captured response metadata.
+struct TempWorkspace {
+    path: PathBuf,
+}
+
+impl TempWorkspace {
+    fn new() -> Result<Self> {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "rex-explorer-http-{}-{seq}-{nanos}",
+            std::process::id()
+        ));
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder
+            .create(&path)
+            .with_context(|| format!("cannot create {}", path.display()))?;
+        Ok(Self { path })
+    }
+
+    fn join(&self, name: &str) -> PathBuf {
+        self.path.join(name)
+    }
+}
+
+impl Drop for TempWorkspace {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Write a file readable only by its owner (0600).
+fn write_private_file(path: &Path, contents: &str) -> Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true).mode(0o600);
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("cannot create {}", path.display()))?;
+    file.write_all(contents.as_bytes())
+        .with_context(|| format!("cannot write {}", path.display()))?;
+    drop(file);
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("cannot secure {}", path.display()))?;
+    Ok(())
+}
+
+fn write_curl_config(path: &Path, token: &str) -> Result<()> {
+    // A curl config keeps the token off argv (and out of `ps`).
+    let escaped = token.replace('\\', "\\\\").replace('"', "\\\"");
+    write_private_file(
+        path,
+        &format!("header = \"Authorization: Bearer {escaped}\"\n"),
+    )
+}
+
+fn write_wget_config(path: &Path, token: &str) -> Result<()> {
+    write_private_file(path, &format!("header = Authorization: Bearer {token}\n"))
+}
+
+fn validate_token(key: &str, raw: &str) -> Result<Option<String>> {
+    let token = raw.trim();
+    if token.is_empty() {
+        return Ok(None);
+    }
+    if token.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        bail!("{key} contains whitespace or control characters");
+    }
+    Ok(Some(token.to_string()))
+}
+
+/// The optional GitHub token, preferring `GITHUB_TOKEN` over `GH_TOKEN`.
+fn configured_token() -> Result<Option<String>> {
+    for key in ["GITHUB_TOKEN", "GH_TOKEN"] {
+        match std::env::var(key) {
+            Ok(value) => {
+                if let Some(token) = validate_token(key, &value)? {
+                    return Ok(Some(token));
+                }
+            }
+            Err(std::env::VarError::NotPresent) => {}
+            Err(std::env::VarError::NotUnicode(_)) => bail!("{key} is not valid UTF-8"),
+        }
+    }
+    Ok(None)
+}
+
+fn url_scheme_and_host(url: &str) -> Option<(&str, &str)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() {
+        return None;
+    }
+    let hostport = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let host = if let Some(bracket) = hostport.strip_prefix('[') {
+        bracket.split_once(']').map(|(host, _)| host)?
+    } else {
+        hostport.split(':').next()?
+    };
+    if host.is_empty() {
+        None
+    } else {
+        Some((scheme, host))
+    }
+}
+
+fn token_allowed(url: &str) -> bool {
+    url_scheme_and_host(url).is_some_and(|(scheme, host)| {
+        scheme.eq_ignore_ascii_case("https") && host.eq_ignore_ascii_case(TOKEN_HOST)
+    })
+}
+
+fn token_for_url<'a>(url: &str, token: Option<&'a str>) -> Option<&'a str> {
+    token.filter(|_| token_allowed(url))
+}
+
+fn add_curl_auth(
+    cmd: &mut Command,
+    url: &str,
+    token: Option<&str>,
+    workspace: &TempWorkspace,
+) -> Result<()> {
+    if let Some(token) = token_for_url(url, token) {
+        let config = workspace.join("curl-auth.cfg");
+        write_curl_config(&config, token)?;
+        cmd.arg("--config").arg(&config);
+    }
+    Ok(())
+}
+
+fn tool_failure_detail(stderr: &str, status: &std::process::ExitStatus) -> String {
+    let stderr = stderr.trim();
+    if stderr.is_empty() {
+        status.to_string()
+    } else {
+        stderr.lines().collect::<Vec<_>>().join("; ")
+    }
+}
+
+fn header_value<'a>(headers: &'a str, name: &str) -> Option<&'a str> {
+    headers.lines().rev().find_map(|line| {
+        let (key, value) = line.trim().split_once(':')?;
+        key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
+    })
+}
+
+fn human_duration(seconds: i64) -> String {
+    let seconds = seconds.max(0);
+    if seconds >= 3600 {
+        format!("{} h", (seconds + 3599) / 3600)
+    } else if seconds >= 60 {
+        format!("{} min", (seconds + 59) / 60)
+    } else {
+        format!("{seconds} s")
+    }
+}
+
+/// A short reason for non-2xx GitHub responses, with rate-limit reset time
+/// when the headers carry it. Pure for tests.
+pub fn http_failure_detail(status: u16, headers: &str, now_unix: i64) -> String {
+    if status != 403 && status != 429 {
+        return String::new();
+    }
+    let remaining =
+        header_value(headers, "x-ratelimit-remaining").and_then(|value| value.parse::<u64>().ok());
+    let reset =
+        header_value(headers, "x-ratelimit-reset").and_then(|value| value.parse::<i64>().ok());
+    let rate_limited = status == 429 || remaining == Some(0) || (status == 403 && reset.is_some());
+    let mut parts = vec![if rate_limited {
+        "rate limit exceeded".to_string()
+    } else {
+        "access denied".to_string()
+    }];
+    if rate_limited && let Some(reset) = reset {
+        if reset > now_unix {
+            parts.push(format!("resets in {}", human_duration(reset - now_unix)));
+        } else {
+            parts.push("reset time has passed".to_string());
+        }
+    }
+    parts.join("; ")
+}
+
+fn api_error_message(status: u16, headers: &str, now_unix: i64) -> String {
+    let detail = http_failure_detail(status, headers, now_unix);
+    if detail.is_empty() {
+        format!("GitHub API returned {status}")
+    } else {
+        format!("GitHub API returned {status} ({detail})")
+    }
+}
+
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Pull a final HTTP status and headers out of `wget -S` stderr. Pure.
+fn parse_status_and_headers(stderr: &str) -> Option<(u16, String)> {
+    let mut status = None;
+    let mut headers = String::new();
+    for raw in stderr.lines() {
+        let line = raw.trim();
+        if let Some(rest) = line.strip_prefix("HTTP/") {
+            if let Some(code) = rest
+                .split_whitespace()
+                .nth(1)
+                .and_then(|c| c.parse::<u16>().ok())
+            {
+                status = Some(code);
+                headers.clear();
+            }
+        } else if status.is_some() && line.contains(':') {
+            headers.push_str(line);
+            headers.push('\n');
+        }
+    }
+    status.map(|s| (s, headers))
+}
 
 /// The release tag the API reports, from its JSON. Pure for tests.
 pub fn parse_latest_tag(json: &str) -> Option<String> {
@@ -57,36 +297,172 @@ fn cmd_out(cmd: &mut Command) -> Result<String> {
 
 /// Fetch a URL to stdout with the system curl or wget.
 fn fetch_text(url: &str) -> Result<String> {
-    if let Ok(text) = cmd_out(Command::new("curl").args(["-fsSL", url])) {
-        return Ok(text);
+    let token = configured_token()?;
+    fetch_text_with(url, "curl", "wget", token.as_deref())
+}
+
+fn fetch_text_with(
+    url: &str,
+    curl_bin: &str,
+    wget_bin: &str,
+    token: Option<&str>,
+) -> Result<String> {
+    let workspace = TempWorkspace::new()?;
+    let headers_path = workspace.join("headers.txt");
+    let body_path = workspace.join("body.txt");
+    let mut cmd = Command::new(curl_bin);
+    cmd.args(["-sS", "-L", "-D"])
+        .arg(&headers_path)
+        .arg("-o")
+        .arg(&body_path)
+        .arg("-w")
+        .arg("%{http_code}");
+    add_curl_auth(&mut cmd, url, token, &workspace)?;
+    cmd.arg(url);
+    match output_with_txtbsy_retry(&mut cmd) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fetch_text_with_wget(url, wget_bin, token)
+        }
+        Err(error) => Err(error).with_context(|| format!("cannot run `{curl_bin}`")),
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            if !out.status.success() {
+                bail!(
+                    "`curl` could not reach {url}: {}",
+                    tool_failure_detail(&stderr, &out.status)
+                );
+            }
+            let status: u16 = String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .parse()
+                .unwrap_or(0);
+            let headers = std::fs::read_to_string(&headers_path).unwrap_or_default();
+            if (200..=299).contains(&status) {
+                let body = std::fs::read_to_string(&body_path)
+                    .with_context(|| format!("cannot read response from {url}"))?;
+                return Ok(body.trim().to_string());
+            }
+            bail!("{}", api_error_message(status, &headers, now_unix()));
+        }
     }
-    if let Ok(text) = cmd_out(Command::new("wget").args(["-qO-", url])) {
-        return Ok(text);
+}
+
+fn fetch_text_with_wget(url: &str, wget_bin: &str, token: Option<&str>) -> Result<String> {
+    let workspace = TempWorkspace::new()?;
+    let mut cmd = Command::new(wget_bin);
+    cmd.args(["-S", "-O", "-"]);
+    if let Some(token) = token_for_url(url, token) {
+        let config = workspace.join("wgetrc");
+        write_wget_config(&config, token)?;
+        // wget resends custom headers across redirects; API calls do not
+        // redirect, so refusing redirects keeps the token on api.github.com.
+        cmd.arg("--max-redirect=0");
+        cmd.env("WGETRC", &config);
     }
-    bail!("need `curl` or `wget` to talk to GitHub")
+    cmd.arg(url);
+    match output_with_txtbsy_retry(&mut cmd) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            bail!("need `curl` or `wget` to talk to GitHub")
+        }
+        Err(error) => Err(error).with_context(|| format!("cannot run `{wget_bin}`")),
+        Ok(out) if out.status.success() => {
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        }
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            if let Some((status, headers)) = parse_status_and_headers(&stderr) {
+                bail!("{}", api_error_message(status, &headers, now_unix()));
+            }
+            bail!(
+                "`wget` could not reach {url}: {}",
+                tool_failure_detail(&stderr, &out.status)
+            );
+        }
+    }
 }
 
 /// Download a URL to a file.
 fn fetch_to(url: &str, dest: &Path) -> Result<()> {
-    let curl = Command::new("curl")
-        .args(["-fsSL", url, "-o"])
+    let token = configured_token()?;
+    fetch_to_with(url, dest, "curl", "wget", token.as_deref())
+}
+
+fn fetch_to_with(
+    url: &str,
+    dest: &Path,
+    curl_bin: &str,
+    wget_bin: &str,
+    token: Option<&str>,
+) -> Result<()> {
+    let workspace = TempWorkspace::new()?;
+    let headers_path = workspace.join("headers.txt");
+    let mut cmd = Command::new(curl_bin);
+    cmd.args(["-sS", "-L", "-D"])
+        .arg(&headers_path)
+        .arg("-o")
         .arg(dest)
-        .output();
-    if let Ok(out) = &curl
-        && out.status.success()
-    {
-        return Ok(());
+        .arg("-w")
+        .arg("%{http_code}");
+    add_curl_auth(&mut cmd, url, token, &workspace)?;
+    cmd.arg(url);
+    match output_with_txtbsy_retry(&mut cmd) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fetch_to_with_wget(url, dest, wget_bin, token)
+        }
+        Err(error) => Err(error).with_context(|| format!("cannot run `{curl_bin}`")),
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            if !out.status.success() {
+                let _ = std::fs::remove_file(dest);
+                bail!(
+                    "`curl` could not download {url}: {}",
+                    tool_failure_detail(&stderr, &out.status)
+                );
+            }
+            let status: u16 = String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .parse()
+                .unwrap_or(0);
+            if (200..=299).contains(&status) {
+                return Ok(());
+            }
+            let _ = std::fs::remove_file(dest);
+            let headers = std::fs::read_to_string(&headers_path).unwrap_or_default();
+            let detail = http_failure_detail(status, &headers, now_unix());
+            if detail.is_empty() {
+                bail!("download failed: HTTP {status} for {url}");
+            }
+            bail!("download failed: HTTP {status} ({detail}) for {url}");
+        }
     }
-    let wget = Command::new("wget")
-        .args(["-q", url, "-O"])
-        .arg(dest)
-        .output();
-    if let Ok(out) = &wget
-        && out.status.success()
-    {
-        return Ok(());
+}
+
+fn fetch_to_with_wget(url: &str, dest: &Path, wget_bin: &str, token: Option<&str>) -> Result<()> {
+    let workspace = TempWorkspace::new()?;
+    let mut cmd = Command::new(wget_bin);
+    cmd.arg("-q").arg("-O").arg(dest);
+    if let Some(token) = token_for_url(url, token) {
+        let config = workspace.join("wgetrc");
+        write_wget_config(&config, token)?;
+        cmd.arg("--max-redirect=0");
+        cmd.env("WGETRC", &config);
     }
-    bail!("cannot download {url} with either curl or wget");
+    cmd.arg(url);
+    match output_with_txtbsy_retry(&mut cmd) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            bail!("cannot download {url}: need `curl` or `wget`")
+        }
+        Err(error) => Err(error).with_context(|| format!("cannot run `{wget_bin}`")),
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) => {
+            let _ = std::fs::remove_file(dest);
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            bail!(
+                "`wget` could not download {url}: {}",
+                tool_failure_detail(&stderr, &out.status)
+            );
+        }
+    }
 }
 
 /// The sha256 of a file, via the system checksummer.
@@ -238,9 +614,7 @@ pub fn run(from_post_install: Option<&str>) -> Result<()> {
         );
     };
 
-    let json = fetch_text(API_URL).context(
-        "cannot ask GitHub for the latest release (rate limit?) — re-run the install one-liner",
-    )?;
+    let json = fetch_text(API_URL).context("cannot ask GitHub for the latest release")?;
     let Some(tag) = parse_latest_tag(&json) else {
         bail!("GitHub's release report has no tag; re-run the install one-liner");
     };
@@ -624,6 +998,7 @@ fn rewire_text(text: &str, old_dir: &str, new_dir: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::spawn::write_script;
 
     #[test]
     fn respawn_covers_only_sessions_that_have_panel_blocks() {
@@ -788,6 +1163,369 @@ mod tests {
         assert_eq!(
             rewire_text("plain config", "/root/rex-explorer/v0.2.9", "/n"),
             None
+        );
+    }
+
+    fn shell_quote(value: &str) -> String {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
+
+    fn fake_curl(
+        dir: &Path,
+        name: &str,
+        status: &str,
+        headers: &str,
+        body: &str,
+        argv_log: &Path,
+        config_capture: &Path,
+    ) -> PathBuf {
+        let script = dir.join(name);
+        let source = format!(
+            r#"#!/bin/sh
+: > {argv_log}
+for arg in "$@"; do
+  printf '%s\n' "$arg" >> {argv_log}
+done
+hdr=""
+out=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -D) shift; hdr="$1" ;;
+    -o) shift; out="$1" ;;
+    --config) shift; cp "$1" {cfg} 2>/dev/null || true ;;
+  esac
+  shift
+done
+if [ -n "$hdr" ]; then printf '%s' {headers} > "$hdr"; fi
+if [ -n "$out" ]; then printf '%s' {body} > "$out"; fi
+printf '%s' {status}
+exit 0
+"#,
+            argv_log = shell_quote(&argv_log.to_string_lossy()),
+            cfg = shell_quote(&config_capture.to_string_lossy()),
+            headers = shell_quote(headers),
+            body = shell_quote(body),
+            status = shell_quote(status),
+        );
+        write_script(&script, &source);
+        script
+    }
+
+    fn fake_wget(
+        dir: &Path,
+        name: &str,
+        body: &str,
+        argv_log: &Path,
+        called_marker: &Path,
+        wgetrc_capture: &Path,
+    ) -> PathBuf {
+        let script = dir.join(name);
+        let source = format!(
+            r#"#!/bin/sh
+: > {called}
+: > {argv_log}
+out=""
+prev=""
+for arg in "$@"; do
+  printf '%s\n' "$arg" >> {argv_log}
+  if [ "$prev" = "-O" ]; then out="$arg"; fi
+  prev="$arg"
+done
+if [ -n "$WGETRC" ]; then cp "$WGETRC" {wgetrc} 2>/dev/null || true; else printf 'none' > {wgetrc}; fi
+if [ -n "$out" ] && [ "$out" != "-" ]; then
+  printf '%s' {body} > "$out"
+else
+  printf '%s' {body}
+fi
+exit 0
+"#,
+            called = shell_quote(&called_marker.to_string_lossy()),
+            argv_log = shell_quote(&argv_log.to_string_lossy()),
+            wgetrc = shell_quote(&wgetrc_capture.to_string_lossy()),
+            body = shell_quote(body),
+        );
+        write_script(&script, &source);
+        script
+    }
+
+    #[test]
+    fn rate_limit_403_reports_status_and_reset() {
+        let tmp = tempfile::tempdir().unwrap();
+        let argv = tmp.path().join("argv.log");
+        let cfg = tmp.path().join("cfg.capture");
+        std::fs::write(&cfg, "none").unwrap();
+        let reset = now_unix() + 37 * 60;
+        let headers =
+            format!("HTTP/2 403\r\nX-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: {reset}\r\n\r\n");
+        let curl = fake_curl(tmp.path(), "curl", "403", &headers, "", &argv, &cfg);
+        let err = fetch_text_with(
+            "https://api.github.com/repos/x/y/releases/latest",
+            curl.to_str().unwrap(),
+            "wget",
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("GitHub API returned 403"), "{err}");
+        assert!(err.contains("rate limit exceeded"), "{err}");
+        assert!(err.contains("resets in 37 min"), "{err}");
+    }
+
+    #[test]
+    fn rate_limit_detail_rounds_reset_and_handles_missing_headers() {
+        let headers = "HTTP/2 403\r\nX-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: 100000\r\n";
+        assert_eq!(
+            api_error_message(403, headers, 100000 - 37 * 60),
+            "GitHub API returned 403 (rate limit exceeded; resets in 37 min)"
+        );
+        assert_eq!(
+            api_error_message(403, "HTTP/2 403\r\nX-RateLimit-Remaining: 0\r\n", 0),
+            "GitHub API returned 403 (rate limit exceeded)"
+        );
+        assert_eq!(api_error_message(404, "", 0), "GitHub API returned 404");
+    }
+
+    #[test]
+    fn missing_curl_falls_back_to_wget() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing_curl = tmp.path().join("no-curl");
+        let argv = tmp.path().join("wget-argv.log");
+        let called = tmp.path().join("called");
+        let wgetrc = tmp.path().join("wgetrc.capture");
+        let wget = fake_wget(
+            tmp.path(),
+            "wget",
+            r#"{"tag_name":"v1.2.3"}"#,
+            &argv,
+            &called,
+            &wgetrc,
+        );
+        let body = fetch_text_with(
+            "https://api.github.com/repos/x/y/releases/latest",
+            missing_curl.to_str().unwrap(),
+            wget.to_str().unwrap(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(body, r#"{"tag_name":"v1.2.3"}"#);
+        assert!(called.exists());
+    }
+
+    #[test]
+    fn failing_curl_does_not_fall_back_to_wget() {
+        let tmp = tempfile::tempdir().unwrap();
+        let argv = tmp.path().join("curl-argv.log");
+        let cfg = tmp.path().join("cfg.capture");
+        std::fs::write(&cfg, "none").unwrap();
+        let curl = fake_curl(
+            tmp.path(),
+            "curl",
+            "403",
+            "HTTP/2 403\r\nX-RateLimit-Remaining: 0\r\n",
+            "",
+            &argv,
+            &cfg,
+        );
+        let wget_argv = tmp.path().join("wget-argv.log");
+        let called = tmp.path().join("wget-called");
+        let wgetrc = tmp.path().join("wgetrc.capture");
+        let wget = fake_wget(tmp.path(), "wget", "{}", &wget_argv, &called, &wgetrc);
+        let err = fetch_text_with(
+            "https://api.github.com/repos/x/y/releases/latest",
+            curl.to_str().unwrap(),
+            wget.to_str().unwrap(),
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("GitHub API returned 403"), "{err}");
+        assert!(!called.exists(), "wget ran even though curl is installed");
+    }
+
+    #[test]
+    fn missing_curl_and_wget_reports_the_installer_hint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing_curl = tmp.path().join("no-curl");
+        let missing_wget = tmp.path().join("no-wget");
+        let err = fetch_text_with(
+            "https://api.github.com/repos/x/y/releases/latest",
+            missing_curl.to_str().unwrap(),
+            missing_wget.to_str().unwrap(),
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(err, "need `curl` or `wget` to talk to GitHub");
+    }
+
+    #[test]
+    fn token_header_travels_in_private_config_not_argv() {
+        let tmp = tempfile::tempdir().unwrap();
+        let argv = tmp.path().join("argv.log");
+        let cfg = tmp.path().join("cfg.capture");
+        std::fs::write(&cfg, "none").unwrap();
+        let curl = fake_curl(
+            tmp.path(),
+            "curl",
+            "200",
+            "",
+            r#"{"tag_name":"v9.9.9"}"#,
+            &argv,
+            &cfg,
+        );
+        let body = fetch_text_with(
+            "https://api.github.com/repos/x/y/releases/latest",
+            curl.to_str().unwrap(),
+            "wget",
+            Some("secret-token"),
+        )
+        .unwrap();
+        assert_eq!(body, r#"{"tag_name":"v9.9.9"}"#);
+        let config = std::fs::read_to_string(&cfg).unwrap();
+        assert!(
+            config.contains("Authorization: Bearer secret-token"),
+            "{config}"
+        );
+        let args = std::fs::read_to_string(&argv).unwrap();
+        assert!(
+            !args.contains("secret-token"),
+            "token leaked onto argv: {args}"
+        );
+        assert!(args.contains("--config"), "{args}");
+    }
+
+    #[test]
+    fn token_is_not_sent_to_non_github_hosts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let argv = tmp.path().join("argv.log");
+        let cfg = tmp.path().join("cfg.capture");
+        std::fs::write(&cfg, "none").unwrap();
+        let curl = fake_curl(tmp.path(), "curl", "200", "", r#"{"ok":true}"#, &argv, &cfg);
+        let body = fetch_text_with(
+            "https://example.com/data.json",
+            curl.to_str().unwrap(),
+            "wget",
+            Some("secret-token"),
+        )
+        .unwrap();
+        assert_eq!(body, r#"{"ok":true}"#);
+        assert_eq!(std::fs::read_to_string(&cfg).unwrap(), "none");
+        let args = std::fs::read_to_string(&argv).unwrap();
+        assert!(!args.contains("secret-token"), "{args}");
+        assert!(!args.contains("--config"), "{args}");
+    }
+
+    #[test]
+    fn token_hosts_are_exact_allowlisted_https_hosts() {
+        assert!(token_allowed("https://api.github.com/repos/x"));
+        assert!(!token_allowed("https://github.com/x/y/releases/download/z"));
+        assert!(!token_allowed("https://objects.githubusercontent.com/foo"));
+        assert!(!token_allowed("https://api.github.com.evil.example/x"));
+        assert!(!token_allowed("https://example.com/x"));
+        assert!(!token_allowed("http://api.github.com/x"));
+    }
+
+    #[test]
+    fn wget_token_refuses_redirects_and_uses_env_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing_curl = tmp.path().join("no-curl");
+        let argv = tmp.path().join("wget-argv.log");
+        let called = tmp.path().join("called");
+        let wgetrc = tmp.path().join("wgetrc.capture");
+        let wget = fake_wget(
+            tmp.path(),
+            "wget",
+            r#"{"tag_name":"v1.2.3"}"#,
+            &argv,
+            &called,
+            &wgetrc,
+        );
+        let body = fetch_text_with(
+            "https://api.github.com/repos/x/y/releases/latest",
+            missing_curl.to_str().unwrap(),
+            wget.to_str().unwrap(),
+            Some("secret-token"),
+        )
+        .unwrap();
+        assert_eq!(body, r#"{"tag_name":"v1.2.3"}"#);
+        let args = std::fs::read_to_string(&argv).unwrap();
+        assert!(args.contains("--max-redirect=0"), "{args}");
+        assert!(!args.contains("secret-token"), "{args}");
+        let config = std::fs::read_to_string(&wgetrc).unwrap();
+        assert!(
+            config.contains("Authorization: Bearer secret-token"),
+            "{config}"
+        );
+    }
+
+    #[test]
+    fn asset_downloads_never_receive_the_token() {
+        let tmp = tempfile::tempdir().unwrap();
+        let token = Some("secret-token");
+        let asset_url = "https://github.com/bingryan/rex-explorer/releases/download/v1/file.tar.gz";
+
+        let curl_argv = tmp.path().join("curl-argv.log");
+        let curl_cfg = tmp.path().join("curl-cfg.capture");
+        std::fs::write(&curl_cfg, "none").unwrap();
+        let curl = fake_curl(
+            tmp.path(),
+            "curl",
+            "200",
+            "",
+            "tarball-bytes",
+            &curl_argv,
+            &curl_cfg,
+        );
+        let dest = tmp.path().join("curl-asset.tar.gz");
+        fetch_to_with(asset_url, &dest, curl.to_str().unwrap(), "wget", token).unwrap();
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "tarball-bytes");
+        assert_eq!(std::fs::read_to_string(&curl_cfg).unwrap(), "none");
+        let curl_args = std::fs::read_to_string(&curl_argv).unwrap();
+        assert!(!curl_args.contains("secret-token"), "{curl_args}");
+        assert!(!curl_args.contains("--config"), "{curl_args}");
+
+        let missing_curl = tmp.path().join("no-curl");
+        let wget_argv = tmp.path().join("wget-argv.log");
+        let called = tmp.path().join("wget-called");
+        let wgetrc = tmp.path().join("wgetrc.capture");
+        let wget = fake_wget(
+            tmp.path(),
+            "wget",
+            "tarball-bytes",
+            &wget_argv,
+            &called,
+            &wgetrc,
+        );
+        let wget_dest = tmp.path().join("wget-asset.tar.gz");
+        fetch_to_with(
+            asset_url,
+            &wget_dest,
+            missing_curl.to_str().unwrap(),
+            wget.to_str().unwrap(),
+            token,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&wget_dest).unwrap(),
+            "tarball-bytes"
+        );
+        assert_eq!(std::fs::read_to_string(&wgetrc).unwrap(), "none");
+        let wget_args = std::fs::read_to_string(&wget_argv).unwrap();
+        assert!(!wget_args.contains("secret-token"), "{wget_args}");
+        assert!(!wget_args.contains("--max-redirect=0"), "{wget_args}");
+    }
+
+    #[test]
+    fn curl_config_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("auth.cfg");
+        write_curl_config(&cfg, "token").unwrap();
+        let mode = std::fs::metadata(&cfg).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(
+            std::fs::read_to_string(&cfg).unwrap(),
+            "header = \"Authorization: Bearer token\"\n"
         );
     }
 }
