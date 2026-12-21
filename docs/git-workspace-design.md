@@ -1056,3 +1056,37 @@ Implemented on top of the workspace pane.
   `http://127.0.0.1:9/x.git`, fake-ssh timeout/cancel process-group kill,
   dialog flows, footer Cancel, and Tab3 routing. No test touches the
   network.
+
+---
+
+## 20. Amend (follow-up 3)
+
+Implemented on top of the workspace pane.
+
+- **Core** (`crates/core/src/git/write.rs`): `amend_info` reads fresh HEAD
+  facts (oid, full `%B` message, detached, merge via parent count, pushed via
+  `branch -r --contains HEAD` plus an explicit upstream ancestry check).
+  `amend(ctx, message, expected_head)` re-runs every check under the caller's
+  repository lock — empty message, `refuse_in_progress`, unborn, HEAD moved
+  since the dialog opened (`HEAD changed, confirm again`), merge, and pushed —
+  then runs `commit --amend --no-reset-author -F -` with the message on stdin
+  (no staged changes required; hooks run and failures surface as errors).
+- **Workspace**: a generation-tagged `AmendStatus` read job feeds
+  `GitWorkspaceState::amend`; render checks its generation so stale facts
+  never offer amend. Changes and HEAD's Commit Detail show `Amend…` when HEAD
+  is born, not a merge, and no operation is in progress. Pushed HEAD shows
+  `Amend…` disabled and replaces the footer hint with "already pushed —
+  amending would require a force push". Detached HEAD is allowed and warns in
+  the confirm. When something is staged and amend is available, Changes'
+  `Commit…` opens a picker (`New commit` first, then
+  `Amend <short sha> <subject>`), prefilled input, and confirm; otherwise the
+  existing commit chain is unchanged. Both flows return
+  `DialogOutcome::Amend` and submit `WriteJob::Amend` with the HEAD oid
+  captured at dialog time; the success notice names old → new short SHA and
+  the reflog.
+- **Tests**: core `git_write` covers message-only amend, staged amend, author
+  kept, unborn/merge/pushed/detached info, moved/pushed-between-dialog-and-write
+  aborts, in-progress refusal, empty message and hook failure; CLI tests
+  cover the dialog chain, picker order and cancel paths, exact failure notices,
+  detached warning, and the hidden/disabled render states. No force push and
+  no new Lua action.
