@@ -2436,6 +2436,30 @@ pub(crate) fn render_git(
                     repo: info.root.clone(),
                 },
             ));
+            if let Some(kind) = info.in_progress {
+                let marker_row = lines.len();
+                let conflicts = info.changes.conflicted;
+                let text = if conflicts > 0 {
+                    format!(
+                        "  {} in progress · {conflicts} {}",
+                        kind.label(),
+                        if conflicts == 1 {
+                            "conflict"
+                        } else {
+                            "conflicts"
+                        }
+                    )
+                } else {
+                    format!("  {} in progress", kind.label())
+                };
+                lines.push(palette.notice(NoticeKind::Waiting, &cut_to(&text, width)));
+                hits.push(HitRow::whole_row(
+                    marker_row,
+                    PanelTarget::OpenGit {
+                        repo: info.root.clone(),
+                    },
+                ));
+            }
             lines.push(String::new());
 
             // CHANGES section (open by default).

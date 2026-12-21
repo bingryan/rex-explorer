@@ -45,6 +45,7 @@ pub const COMMIT_META_ROW: usize = 6;
 pub const COMMIT_REFS_ROW: usize = 7;
 pub const COMMIT_CONTENT_START: usize = 8;
 /// Fixed rows of the Compare view.
+pub const BANNER_ROW: usize = 2;
 pub const COMPARE_HEADER_ROW: usize = 3;
 pub const COMPARE_ACTIONS_ROW: usize = 4;
 pub const COMPARE_ERROR_ROW: usize = 5;
@@ -89,6 +90,12 @@ pub enum CommitAction {
 pub enum CompareAction {
     OpenDiff,
     Back,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BannerAction {
+    Continue,
+    Abort,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -283,6 +290,78 @@ fn placeholder_content(state: &GitWorkspaceState, cols: usize, palette: Palette)
     let title = state.view.title();
     let plain = truncate_plain(&format!("{title} — {target} (placeholder)"), width);
     palette.dim(&plain)
+}
+
+fn banner_content(
+    state: &GitWorkspaceState,
+    cols: usize,
+    palette: Palette,
+) -> (String, Vec<(BannerAction, usize, usize)>) {
+    let Some(kind) = state.in_progress.kind else {
+        return (String::new(), Vec::new());
+    };
+    let width = content_width(cols);
+    let pad = pad_len(cols);
+    let max_col = pad + width;
+    let mut content = String::new();
+    let mut spans = Vec::new();
+    let mut col = pad;
+    let prefix = format!("{} in progress", kind.label());
+    let budget = max_col.saturating_sub(col);
+    let fitted = truncate_plain(&prefix, budget);
+    content.push_str(&palette.notice(NoticeKind::Waiting, &fitted));
+    col += chars_len(&fitted);
+    if col >= max_col {
+        return (content, spans);
+    }
+    let conflict_text = match state.in_progress.conflicts {
+        Some(1) => " · 1 conflict".to_string(),
+        Some(count) => format!(" · {count} conflicts"),
+        None => " · checking conflicts…".to_string(),
+    };
+    let budget = max_col.saturating_sub(col);
+    let fitted = truncate_plain(&conflict_text, budget);
+    content.push_str(&palette.meta(&fitted));
+    col += chars_len(&fitted);
+    let continue_enabled = state.in_progress.continue_enabled();
+    for (action, label, enabled) in [
+        (BannerAction::Continue, "Continue", continue_enabled),
+        (BannerAction::Abort, "Abort", true),
+    ] {
+        if col + 3 + chars_len(label) > max_col {
+            break;
+        }
+        content.push_str(&palette.dim(" · "));
+        col += 3;
+        spans.push((action, col, col + chars_len(label)));
+        if enabled {
+            content.push_str(&palette.accent(label));
+        } else {
+            content.push_str(&palette.dim(label));
+        }
+        col += chars_len(label);
+    }
+    (content, spans)
+}
+
+pub fn banner_action_at(
+    state: &GitWorkspaceState,
+    cols: usize,
+    row: usize,
+    col: usize,
+) -> Option<BannerAction> {
+    if row != BANNER_ROW || state.in_progress.kind.is_none() {
+        return None;
+    }
+    let (_, spans) = banner_content(state, cols, Palette::new(ColorDepth::None));
+    spans
+        .into_iter()
+        .find(|(action, start, end)| {
+            col >= *start
+                && col < *end
+                && (*action != BannerAction::Continue || state.in_progress.continue_enabled())
+        })
+        .map(|(action, _, _)| action)
 }
 
 fn footer_content(state: &GitWorkspaceState, cols: usize, palette: Palette) -> String {
@@ -2659,7 +2738,8 @@ pub fn render_frame_with_palette(
     }
     body.push(finish_row(&title_content(state, cols, palette), cols));
     if body.len() < body_rows {
-        body.push(finish_row("", cols));
+        let (banner, _) = banner_content(state, cols, palette);
+        body.push(finish_row(&banner, cols));
     }
     if matches!(state.view, ViewState::Changes { .. }) {
         for content in changes_body(state, cols, rows, palette) {
@@ -2758,6 +2838,7 @@ mod tests {
     use rex_explorer_core::git::compare::CompareTarget;
     use rex_explorer_core::git::diff::{DiffPair, DiffSide};
     use rex_explorer_core::git::graph::{GraphCell, GraphRow};
+    use rex_explorer_core::git::in_progress::InProgressKind;
     use rex_explorer_core::git::refs::{GitRef, RefKind};
     use rex_explorer_core::git::repo::{Head, Oid, RepoPath, RepositoryContext};
     use rex_explorer_core::git::status::{ChangeKind, FileChange, GitStatus};
@@ -4624,6 +4705,68 @@ mod tests {
         let empty = strip_ansi(&rows_of(&render_frame(&state, 100, 16, false)).join("\n"));
         assert!(empty.contains("aaaaaaa..working tree"), "{empty}");
         assert!(empty.contains("No changes"), "{empty}");
+    }
+
+    #[test]
+    fn banner_shows_operation_conflicts_and_continue_enabled_only_without_conflicts() {
+        let mut state = changes_state();
+        assert!(
+            strip_ansi(rows_of(&render_frame(&state, 100, 12, false))[BANNER_ROW])
+                .trim()
+                .is_empty()
+        );
+        assert_eq!(banner_action_at(&state, 100, BANNER_ROW, 2), None);
+
+        state.in_progress = crate::git_workspace::state::InProgressState {
+            kind: Some(InProgressKind::CherryPick),
+            conflicts: Some(2),
+            generation: Some(1),
+            loading: false,
+        };
+        let frame = render_frame(&state, 100, 12, false);
+        let banner = strip_ansi(rows_of(&frame)[BANNER_ROW]);
+        assert!(
+            banner.contains("Cherry-pick in progress · 2 conflicts · Continue · Abort"),
+            "{banner}"
+        );
+        let abort_col = banner.find("Abort").unwrap();
+        assert_eq!(
+            banner_action_at(&state, 100, BANNER_ROW, abort_col),
+            Some(BannerAction::Abort)
+        );
+        let continue_col = banner.find("Continue").unwrap();
+        assert_eq!(
+            banner_action_at(&state, 100, BANNER_ROW, continue_col),
+            None,
+            "Continue is disabled while conflicts remain"
+        );
+
+        state.in_progress.conflicts = Some(0);
+        let frame = render_frame(&state, 100, 12, false);
+        let banner = strip_ansi(rows_of(&frame)[BANNER_ROW]);
+        assert!(
+            banner.contains("Cherry-pick in progress · 0 conflicts · Continue · Abort"),
+            "{banner}"
+        );
+        let continue_col = banner.find("Continue").unwrap();
+        assert_eq!(
+            banner_action_at(&state, 100, BANNER_ROW, continue_col),
+            Some(BannerAction::Continue),
+            "Continue is enabled once conflicts are resolved"
+        );
+        assert_eq!(
+            banner_action_at(&state, 100, BANNER_ROW, banner.find("Abort").unwrap()),
+            Some(BannerAction::Abort)
+        );
+
+        state.in_progress.conflicts = Some(1);
+        let banner = strip_ansi(rows_of(&render_frame(&state, 100, 12, false))[BANNER_ROW]);
+        assert!(banner.contains("1 conflict ·"), "{banner}");
+        assert!(!banner.contains("1 conflicts"), "{banner}");
+
+        state.in_progress.kind = None;
+        let banner = strip_ansi(rows_of(&render_frame(&state, 100, 12, false))[BANNER_ROW]);
+        assert!(banner.trim().is_empty());
     }
 
     #[test]

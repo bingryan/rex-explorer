@@ -15,6 +15,7 @@ use rex_explorer_core::git::commit::{CommitDetail, CommitPage, LogQuery, log_pag
 use rex_explorer_core::git::compare::{CompareTarget, compare_changes};
 use rex_explorer_core::git::diff::{DiffPair, DiffSide};
 use rex_explorer_core::git::exec::{GitCommand, TIMEOUT_PROBE};
+use rex_explorer_core::git::in_progress::{self, InProgressKind};
 use rex_explorer_core::git::refs::{GitRef, refs};
 use rex_explorer_core::git::repo::{Oid, RepoPath, RepositoryContext, discover, is_shallow};
 use rex_explorer_core::git::status::{FileChange, GitStatus, status};
@@ -151,6 +152,14 @@ pub enum WriteJob {
         repo: RepositoryContext,
         oid: Oid,
     },
+    ContinueOperation {
+        repo: RepositoryContext,
+        kind: InProgressKind,
+    },
+    AbortOperation {
+        repo: RepositoryContext,
+        kind: InProgressKind,
+    },
 }
 
 impl WriteJob {
@@ -166,7 +175,9 @@ impl WriteJob {
             | WriteJob::Revert { repo, .. }
             | WriteJob::CherryPick { repo, .. }
             | WriteJob::CheckoutBranch { repo, .. }
-            | WriteJob::CheckoutDetached { repo, .. } => &repo.root,
+            | WriteJob::CheckoutDetached { repo, .. }
+            | WriteJob::ContinueOperation { repo, .. }
+            | WriteJob::AbortOperation { repo, .. } => &repo.root,
         }
     }
 
@@ -199,6 +210,10 @@ impl WriteJob {
             WriteJob::CheckoutDetached { oid, .. } => {
                 format!("checked out {} (detached)", short_oid(oid))
             }
+            WriteJob::ContinueOperation { kind, .. } => {
+                format!("continued {}", kind.command())
+            }
+            WriteJob::AbortOperation { kind, .. } => format!("aborted {}", kind.command()),
         }
     }
 
@@ -243,6 +258,10 @@ impl WriteJob {
                     code: None,
                     stderr: format_checkout_error(error),
                 }),
+            WriteJob::ContinueOperation { repo, kind } => {
+                in_progress::continue_operation(&repo, kind)
+            }
+            WriteJob::AbortOperation { repo, kind } => in_progress::abort_operation(&repo, kind),
         };
         result.map(|()| label).map_err(|error| error.to_string())
     }
@@ -436,6 +455,10 @@ pub enum ReadJob {
         commit: Oid,
         target: CompareTarget,
     },
+    OperationStatus {
+        generation: u64,
+        repo: RepositoryContext,
+    },
 }
 
 /// Result of one background read.
@@ -477,6 +500,11 @@ pub enum ReadResult {
         commit: Oid,
         target: CompareTarget,
         result: Result<(Vec<FileChange>, DiffPair), String>,
+    },
+    OperationStatus {
+        generation: u64,
+        repo_root: PathBuf,
+        result: Result<(Option<InProgressKind>, Option<usize>), String>,
     },
 }
 
@@ -597,6 +625,21 @@ impl GitReader {
                         let repo_root = repo.root.clone();
                         let result = load_worktree_rows(&repo);
                         ReadResult::Worktrees {
+                            generation,
+                            repo_root,
+                            result,
+                        }
+                    }
+                    ReadJob::OperationStatus { generation, repo } => {
+                        let repo_root = repo.root.clone();
+                        let result = match in_progress::detect(&repo) {
+                            Some(operation) => Ok((
+                                Some(operation.kind),
+                                in_progress::conflict_count(&repo).ok(),
+                            )),
+                            None => Ok((None, None)),
+                        };
+                        ReadResult::OperationStatus {
                             generation,
                             repo_root,
                             result,
@@ -1838,6 +1881,32 @@ pub fn checkout_detached_confirmation(oid: &Oid, subject: &str) -> ConfirmReques
     }
 }
 
+/// Confirmation for continuing an in-progress operation.
+pub fn continue_confirmation(kind: InProgressKind) -> ConfirmRequest {
+    ConfirmRequest {
+        title: format!("Continue {}?", kind.label()),
+        detail: Some(format!(
+            "Completes the in-progress {} with the resolved changes.",
+            kind.command()
+        )),
+        confirm: format!("Continue {}", kind.command()),
+        danger: false,
+    }
+}
+
+/// Danger confirmation for aborting an in-progress operation.
+pub fn abort_confirmation(kind: InProgressKind) -> ConfirmRequest {
+    ConfirmRequest {
+        title: format!("Abort {}?", kind.label()),
+        detail: Some(format!(
+            "Discards the in-progress {} and restores HEAD and the working tree.",
+            kind.command()
+        )),
+        confirm: format!("Abort {}", kind.command()),
+        danger: true,
+    }
+}
+
 /// A background dialog flow (design §11.3).
 #[derive(Debug, Clone)]
 pub enum DialogJob {
@@ -1867,6 +1936,14 @@ pub enum DialogJob {
         repo: RepositoryContext,
         oid: Oid,
         subject: String,
+    },
+    ContinueOperation {
+        repo: RepositoryContext,
+        kind: InProgressKind,
+    },
+    AbortOperation {
+        repo: RepositoryContext,
+        kind: InProgressKind,
     },
     Commit {
         repo: RepositoryContext,
@@ -1911,6 +1988,14 @@ pub enum DialogOutcome {
     CheckoutDetached {
         repo: RepositoryContext,
         oid: Oid,
+    },
+    ContinueOperation {
+        repo: RepositoryContext,
+        kind: InProgressKind,
+    },
+    AbortOperation {
+        repo: RepositoryContext,
+        kind: InProgressKind,
     },
     Commit {
         repo: RepositoryContext,
@@ -2122,6 +2207,22 @@ pub fn run_dialog_job_with_bin(bin: &str, session: &str, job: DialogJob) -> Dial
                 DialogOutcome::Cancelled
             }
         }
+        DialogJob::ContinueOperation { repo, kind } => {
+            let request = continue_confirmation(kind);
+            if run_confirm_with_bin(bin, session, &request) {
+                DialogOutcome::ContinueOperation { repo, kind }
+            } else {
+                DialogOutcome::Cancelled
+            }
+        }
+        DialogJob::AbortOperation { repo, kind } => {
+            let request = abort_confirmation(kind);
+            if run_confirm_with_bin(bin, session, &request) {
+                DialogOutcome::AbortOperation { repo, kind }
+            } else {
+                DialogOutcome::Cancelled
+            }
+        }
     }
 }
 
@@ -2280,6 +2381,17 @@ pub fn finish_dialog(
         }
         DialogOutcome::CheckoutDetached { repo, oid } => {
             let _ = submit_write(state, writer, WriteJob::CheckoutDetached { repo, oid }, now);
+        }
+        DialogOutcome::ContinueOperation { repo, kind } => {
+            let _ = submit_write(
+                state,
+                writer,
+                WriteJob::ContinueOperation { repo, kind },
+                now,
+            );
+        }
+        DialogOutcome::AbortOperation { repo, kind } => {
+            let _ = submit_write(state, writer, WriteJob::AbortOperation { repo, kind }, now);
         }
         DialogOutcome::FindCommit { query } => {
             state.graph_search = Some(GraphSearch {
@@ -4252,6 +4364,119 @@ esac
         assert_eq!(
             git_stdout(&ctx.root, &["rev-parse", "--abbrev-ref", "HEAD"]).trim(),
             "HEAD"
+        );
+    }
+
+    #[test]
+    fn continue_and_abort_dialogs_confirm_and_cancel_writes_nothing() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let (_repo_tmp, ctx) = test_repo();
+        git_ok(&ctx.root, &["checkout", "-q", "-b", "feature"]);
+        std::fs::write(ctx.root.join("a.txt"), "feature\n").unwrap();
+        git_ok(&ctx.root, &["add", "a.txt"]);
+        git_ok(&ctx.root, &["commit", "-q", "-m", "feature change"]);
+        let feature = Oid::new(git_stdout(&ctx.root, &["rev-parse", "HEAD"]).trim()).unwrap();
+        git_ok(&ctx.root, &["checkout", "-q", "main"]);
+        std::fs::write(ctx.root.join("a.txt"), "main\n").unwrap();
+        git_ok(&ctx.root, &["add", "a.txt"]);
+        git_ok(&ctx.root, &["commit", "-q", "-m", "main change"]);
+
+        let continue_request = continue_confirmation(InProgressKind::CherryPick);
+        assert!(!continue_request.danger, "{continue_request:?}");
+        assert!(
+            continue_request.title.contains("Continue"),
+            "{continue_request:?}"
+        );
+        let abort_request = abort_confirmation(InProgressKind::CherryPick);
+        assert!(abort_request.danger, "abort must be a danger dialog");
+        assert!(abort_request.title.contains("Abort"), "{abort_request:?}");
+
+        let err = write::cherry_pick(&ctx, &feature, None).expect_err("cherry-pick conflict");
+        assert!(matches!(
+            err,
+            rex_explorer_core::git::GitError::Conflict { .. }
+        ));
+        assert!(in_progress::detect(&ctx).is_some());
+
+        let cancel = fake_rex(
+            tmp.path(),
+            "#!/bin/sh\nprintf '{\"confirmed\":false,\"why\":\"cancelled\"}\\n'\n",
+        );
+        let writer = GitWriter::spawn();
+        let mut state = test_state(ctx.clone());
+        for job in [
+            DialogJob::ContinueOperation {
+                repo: ctx.clone(),
+                kind: InProgressKind::CherryPick,
+            },
+            DialogJob::AbortOperation {
+                repo: ctx.clone(),
+                kind: InProgressKind::CherryPick,
+            },
+        ] {
+            let outcome = run_dialog_job_with_bin(cancel.to_str().unwrap(), "session:s", job);
+            assert!(matches!(outcome, DialogOutcome::Cancelled), "{outcome:?}");
+            finish_dialog(&mut state, outcome, &writer, Instant::now());
+            assert!(
+                writer.recv_timeout(Duration::from_millis(100)).is_err(),
+                "cancelled continue/abort must not write"
+            );
+            assert!(
+                in_progress::detect(&ctx).is_some(),
+                "cancelled dialog leaves the operation in place"
+            );
+        }
+
+        let yes = fake_rex(tmp.path(), "#!/bin/sh\nprintf '{\"confirmed\":true}\\n'\n");
+        let outcome = run_dialog_job_with_bin(
+            yes.to_str().unwrap(),
+            "session:s",
+            DialogJob::AbortOperation {
+                repo: ctx.clone(),
+                kind: InProgressKind::CherryPick,
+            },
+        );
+        assert!(
+            matches!(outcome, DialogOutcome::AbortOperation { .. }),
+            "{outcome:?}"
+        );
+        finish_dialog(&mut state, outcome, &writer, Instant::now());
+        let completion = writer.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(completion.result.is_ok(), "{completion:?}");
+        assert_eq!(completion.label, "aborted cherry-pick");
+        finish_write(&mut state, completion, Instant::now());
+        assert!(in_progress::detect(&ctx).is_none());
+        assert_eq!(git_stdout(&ctx.root, &["status", "--porcelain"]), "");
+
+        // Conflict again, resolve, and continue.
+        let _ = write::cherry_pick(&ctx, &feature, None).expect_err("conflict");
+        let head_before = git_stdout(&ctx.root, &["rev-parse", "HEAD"]);
+        std::fs::write(ctx.root.join("a.txt"), "resolved\n").unwrap();
+        write::stage(&ctx, &[RepoPath::new("a.txt").unwrap()]).unwrap();
+        let outcome = run_dialog_job_with_bin(
+            yes.to_str().unwrap(),
+            "session:s",
+            DialogJob::ContinueOperation {
+                repo: ctx.clone(),
+                kind: InProgressKind::CherryPick,
+            },
+        );
+        assert!(
+            matches!(outcome, DialogOutcome::ContinueOperation { .. }),
+            "{outcome:?}"
+        );
+        finish_dialog(&mut state, outcome, &writer, Instant::now());
+        let completion = writer.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(completion.result.is_ok(), "{completion:?}");
+        assert_eq!(completion.label, "continued cherry-pick");
+        assert!(in_progress::detect(&ctx).is_none());
+        assert_ne!(git_stdout(&ctx.root, &["rev-parse", "HEAD"]), head_before);
+        assert_eq!(
+            std::fs::read_to_string(ctx.root.join("a.txt")).unwrap(),
+            "resolved\n"
         );
     }
 

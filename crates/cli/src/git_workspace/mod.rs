@@ -1205,6 +1205,43 @@ fn perform_compare_action(state: &mut GitWorkspaceState, action: render::Compare
     }
 }
 
+fn perform_banner_action(
+    state: &mut GitWorkspaceState,
+    dialog_tx: &std::sync::mpsc::Sender<ops::DialogOutcome>,
+    session: &str,
+    action: render::BannerAction,
+    now: Instant,
+) -> bool {
+    let Some(kind) = state.in_progress.kind else {
+        return false;
+    };
+    let job = match action {
+        render::BannerAction::Continue => {
+            if !state.in_progress.continue_enabled() {
+                let message = match state.in_progress.conflicts {
+                    Some(count) if count > 0 => format!(
+                        "resolve {count} conflicted {} before continuing",
+                        if count == 1 { "file" } else { "files" }
+                    ),
+                    _ => "conflict check is not ready yet".to_string(),
+                };
+                ops::show_notice(state, false, message, now);
+                return true;
+            }
+            ops::DialogJob::ContinueOperation {
+                repo: state.repo.clone(),
+                kind,
+            }
+        }
+        render::BannerAction::Abort => ops::DialogJob::AbortOperation {
+            repo: state.repo.clone(),
+            kind,
+        },
+    };
+    let _ = ops::start_dialog(state, dialog_tx, session, job, now);
+    true
+}
+
 /// Entry point for `rex-explorer git-workspace`.
 pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()> {
     let OpenOptions {
@@ -1304,6 +1341,7 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
     let mut submitted_graph: Option<(u64, usize)> = None;
     let mut submitted_commit: Option<(u64, Oid)> = None;
     let mut submitted_compare: Option<(u64, Oid, CompareTarget)> = None;
+    let mut submitted_operation: Option<u64> = None;
     let mut submitted_worktrees: Option<u64> = None;
     let mut queued_navigates: Vec<socket::ControlMessage> = Vec::new();
     let mut last_needs_changes = false;
@@ -1451,6 +1489,16 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                 state.compare.error = None;
                 query_redraw = true;
             }
+        }
+        if state.in_progress.generation != Some(state.generation)
+            && submitted_operation != Some(state.generation)
+            && reader.submit(ops::ReadJob::OperationStatus {
+                generation: state.generation,
+                repo: state.repo.clone(),
+            })
+        {
+            submitted_operation = Some(state.generation);
+            state.in_progress.loading = true;
         }
         let needs_worktrees = match &state.view {
             ViewState::Worktrees { .. } => state.worktrees.generation != Some(state.generation),
@@ -1709,6 +1757,34 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                             query_redraw = true;
                         }
                     }
+                }
+                ops::ReadResult::OperationStatus {
+                    generation,
+                    repo_root,
+                    result,
+                } => {
+                    if submitted_operation == Some(generation) {
+                        submitted_operation = None;
+                    }
+                    if generation != state.generation || repo_root != state.repo.root {
+                        continue;
+                    }
+                    match result {
+                        Ok((kind, conflicts)) => {
+                            state.in_progress = state::InProgressState {
+                                kind,
+                                conflicts,
+                                generation: Some(generation),
+                                loading: false,
+                            };
+                        }
+                        Err(error) => {
+                            state.in_progress.loading = false;
+                            state.in_progress.generation = Some(generation);
+                            ops::show_notice(&mut state, false, error, Instant::now());
+                        }
+                    }
+                    query_redraw = true;
                 }
                 ops::ReadResult::Compare {
                     generation,
@@ -2161,6 +2237,16 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                                     }
                                 }
                             }
+                        } else if let Some(action) =
+                            render::banner_action_at(&state, cols, click.row, click.col)
+                        {
+                            redraw = perform_banner_action(
+                                &mut state,
+                                &dialog_tx,
+                                &session,
+                                action,
+                                Instant::now(),
+                            );
                         } else if matches!(state.view, ViewState::Changes { .. }) {
                             if render::changes_worktrees_link_at(&state, cols, click.row, click.col)
                             {
@@ -3514,6 +3600,32 @@ mod tests {
                 .is_some_and(|notice| notice.message.contains("cherry-pick in progress")),
             "{:?}",
             state.op.last_result
+        );
+    }
+
+    #[test]
+    fn banner_continue_is_refused_while_conflicts_remain() {
+        let mut state = test_state();
+        state.in_progress = state::InProgressState {
+            kind: Some(rex_explorer_core::git::in_progress::InProgressKind::CherryPick),
+            conflicts: Some(2),
+            generation: Some(1),
+            loading: false,
+        };
+        let (dialog_tx, _dialog_rx) = std::sync::mpsc::channel();
+        let now = Instant::now();
+        assert!(perform_banner_action(
+            &mut state,
+            &dialog_tx,
+            "session:s",
+            render::BannerAction::Continue,
+            now,
+        ));
+        assert!(!state.op.dialog_open, "disabled Continue opens no dialog");
+        let notice = state.op.last_result.as_ref().expect("refusal notice");
+        assert!(
+            notice.message.contains("resolve 2 conflicted files"),
+            "{notice:?}"
         );
     }
 

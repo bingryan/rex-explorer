@@ -8,6 +8,7 @@ use rex_explorer_core::git::commit::{CommitDetail, CommitPage, GitCommit};
 use rex_explorer_core::git::compare::CompareTarget;
 use rex_explorer_core::git::diff::{DiffPair, DiffSide};
 use rex_explorer_core::git::graph::{GraphBuilder, GraphRow};
+use rex_explorer_core::git::in_progress::InProgressKind;
 use rex_explorer_core::git::refs::GitRef;
 use rex_explorer_core::git::repo::{Head, Oid, RepoPath, RepositoryContext};
 use rex_explorer_core::git::status::{ChangeKind, FileChange, GitStatus};
@@ -330,7 +331,24 @@ pub struct FileDiffView {
     pub old_path: Option<RepoPath>,
 }
 
-/// Compare view query/preview state (commit vs HEAD or working tree).
+/// In-progress operation banner state: detected kind and conflict count.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct InProgressState {
+    pub kind: Option<InProgressKind>,
+    pub conflicts: Option<usize>,
+    pub generation: Option<u64>,
+    pub loading: bool,
+}
+
+impl InProgressState {
+    /// `Continue` is offered only when the operation is detected and no
+    /// conflicted paths remain.
+    pub fn continue_enabled(&self) -> bool {
+        self.kind.is_some() && self.conflicts == Some(0)
+    }
+}
+
+/// Compare view query/preview state (commit vs HEAD/working tree).
 #[derive(Debug, Clone, Default)]
 pub struct CompareState {
     pub files: Option<Vec<FileChange>>,
@@ -526,6 +544,8 @@ pub struct GitWorkspaceState {
     pub file_diff: FileDiffView,
     /// Compare view data (commit vs HEAD/working tree).
     pub compare: CompareState,
+    /// In-progress operation banner state.
+    pub in_progress: InProgressState,
     /// A sidebar file click waiting for status to resolve its pair.
     pub pending_file_diff: Option<PendingFileDiff>,
     /// Pending branch checkout requested from the sidebar or a ref chip.
@@ -556,6 +576,7 @@ impl GitWorkspaceState {
             commit_cache: HashMap::new(),
             file_diff: FileDiffView::default(),
             compare: CompareState::default(),
+            in_progress: InProgressState::default(),
             pending_file_diff: None,
             pending_checkout: None,
             worktrees: WorktreesState::default(),
@@ -607,6 +628,7 @@ impl GitWorkspaceState {
         self.commit = CommitViewState::default();
         self.file_diff = FileDiffView::default();
         self.compare = CompareState::default();
+        self.in_progress = InProgressState::default();
         self.pending_file_diff = None;
         self.pending_checkout = None;
         self.worktrees = WorktreesState::default();

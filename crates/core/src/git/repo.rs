@@ -326,6 +326,27 @@ pub struct RepoStamp {
     refs: Option<(SystemTime, u64)>,
     packed_refs: Option<SystemTime>,
     worktrees: Option<SystemTime>,
+    /// Presence/mtime/len of the worktree's in-progress operation state
+    /// files (`REVERT_HEAD`, `CHERRY_PICK_HEAD`, `MERGE_HEAD`, `rebase-*`).
+    operation: Vec<(&'static str, Option<(SystemTime, u64)>)>,
+}
+
+fn operation_fingerprint(git_dir: &Path) -> Vec<(&'static str, Option<(SystemTime, u64)>)> {
+    [
+        "REVERT_HEAD",
+        "CHERRY_PICK_HEAD",
+        "MERGE_HEAD",
+        "rebase-merge",
+        "rebase-apply",
+    ]
+    .into_iter()
+    .map(|name| {
+        let stamp = std::fs::metadata(git_dir.join(name))
+            .ok()
+            .and_then(|meta| meta.modified().ok().map(|time| (time, meta.len())));
+        (name, stamp)
+    })
+    .collect()
 }
 
 impl RepoStamp {
@@ -337,6 +358,7 @@ impl RepoStamp {
                 refs: None,
                 packed_refs: None,
                 worktrees: None,
+                operation: Vec::new(),
             };
         };
         let common = common_dir(&git_dir);
@@ -351,12 +373,14 @@ impl RepoStamp {
         let worktrees = std::fs::metadata(common.join("worktrees"))
             .ok()
             .and_then(|m| m.modified().ok());
+        let operation = operation_fingerprint(&git_dir);
         Self {
             index,
             head,
             refs,
             packed_refs,
             worktrees,
+            operation,
         }
     }
 }

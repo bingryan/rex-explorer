@@ -2784,7 +2784,35 @@ fn panel_git_repo(name: &str, head: &str, upstream: Option<(u32, u32)>, dirty: b
         tags: Vec::new(),
         stashes: Vec::new(),
         selected_sha: None,
+        in_progress: None,
     })
+}
+
+#[test]
+fn tab3_header_marker_shows_in_progress_operation_and_conflicts() {
+    let mut header = panel_git_repo("repo", "main", None, true);
+    if let GitHeader::Repository(info) = &mut header {
+        info.in_progress = Some(rex_explorer_core::git::in_progress::InProgressKind::CherryPick);
+        info.changes.conflicted = 2;
+        info.changes.unstaged = 2;
+        info.dirty = true;
+    }
+    let model = panel_git_model(header);
+    let frame = render_panel_frame(&model, false, 60, &HashSet::new());
+    let plain = strip_panel_ansi(&frame.text);
+    assert!(
+        plain.contains("Cherry-pick in progress · 2 conflicts"),
+        "{plain}"
+    );
+    let marker_row = frame
+        .text
+        .lines()
+        .position(|line| line.contains("Cherry-pick in progress"))
+        .expect("marker row");
+    let target = PanelTarget::OpenGit {
+        repo: std::path::PathBuf::from("/work/repo"),
+    };
+    assert_eq!(hit_at(&frame, marker_row, 0), Some(&target));
 }
 
 #[test]
