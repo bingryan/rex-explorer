@@ -70,8 +70,12 @@ fn run_write(
 
 fn refuse_in_progress(ctx: &RepositoryContext, action: &str) -> Result<(), GitError> {
     if let Some(operation) = in_progress::detect(ctx) {
+        let next = operation
+            .kind
+            .manual_hint()
+            .unwrap_or("continue or abort it first");
         return Err(failed(format!(
-            "refusing to {action}: {} in progress; continue or abort it first",
+            "refusing to {action}: {} in progress; {next}",
             operation.kind.command()
         )));
     }

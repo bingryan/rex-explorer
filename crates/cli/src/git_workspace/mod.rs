@@ -1080,13 +1080,14 @@ fn refuse_in_progress_action(state: &mut GitWorkspaceState, now: Instant) -> boo
     let Some(operation) = detect_in_progress(&state.repo) else {
         return false;
     };
+    let next = operation
+        .kind
+        .manual_hint()
+        .unwrap_or("continue or abort it first");
     ops::show_notice(
         state,
         false,
-        format!(
-            "{} in progress; continue or abort it first",
-            operation.kind.command()
-        ),
+        format!("{} in progress; {next}", operation.kind.command()),
         now,
     );
     true
@@ -3619,6 +3620,23 @@ mod tests {
             "{:?}",
             state.op.last_result
         );
+
+        std::fs::remove_file(root.join(".git/CHERRY_PICK_HEAD")).unwrap();
+        std::fs::write(root.join(".git/BISECT_LOG"), "git bisect start\n").unwrap();
+        state.op.last_result = None;
+        assert!(perform_checkout_branch(
+            &mut state,
+            &dialog_tx,
+            "session:s",
+            "feature",
+            oid('a'),
+            Some("Feature".into()),
+            now,
+        ));
+        assert!(!state.op.dialog_open, "bisect refusal opens no dialog");
+        let notice = state.op.last_result.as_ref().expect("bisect notice");
+        assert!(notice.message.contains("bisect in progress"), "{notice:?}");
+        assert!(notice.message.contains("git bisect reset"), "{notice:?}");
     }
 
     #[test]

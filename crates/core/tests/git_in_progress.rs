@@ -7,7 +7,7 @@ use rex_explorer_core::git::in_progress::{
 };
 use rex_explorer_core::git::repo::{Oid, RepoPath, RepositoryContext, discover};
 use rex_explorer_core::git::status::status;
-use rex_explorer_core::git::write::{cherry_pick, revert, stage};
+use rex_explorer_core::git::write::{checkout_branch, cherry_pick, revert, stage};
 
 fn conflicting_repo() -> (tempfile::TempDir, RepositoryContext, Oid) {
     let tmp = tempfile::tempdir().unwrap();
@@ -501,4 +501,94 @@ fn empty_revert_after_conflict_resolution_is_detected_and_skipped() {
     assert!(detect(&ctx).is_none(), "revert --skip clears REVERT_HEAD");
     assert_eq!(git_ok(&ctx.root, &["rev-parse", "HEAD"]).trim(), head);
     assert_eq!(git_ok(&ctx.root, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn detect_recognizes_rebase_head_bisect_and_sequencer_states() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    commit_file(&root, "a.txt", "a\n", "init", 1_704_067_200);
+    let ctx = discover(&root).unwrap();
+
+    std::fs::write(ctx.git_dir.join("REBASE_HEAD"), "deadbeef\n").unwrap();
+    assert_eq!(detect(&ctx).map(|op| op.kind), Some(InProgressKind::Rebase));
+    std::fs::remove_file(ctx.git_dir.join("REBASE_HEAD")).unwrap();
+
+    std::fs::write(ctx.git_dir.join("BISECT_LOG"), "git bisect start\n").unwrap();
+    assert_eq!(detect(&ctx).map(|op| op.kind), Some(InProgressKind::Bisect));
+    std::fs::remove_file(ctx.git_dir.join("BISECT_LOG")).unwrap();
+
+    let sequencer = ctx.git_dir.join("sequencer");
+    std::fs::create_dir_all(&sequencer).unwrap();
+    std::fs::write(sequencer.join("todo"), "revert deadbeef subject\n").unwrap();
+    assert_eq!(detect(&ctx).map(|op| op.kind), Some(InProgressKind::Revert));
+    std::fs::write(sequencer.join("todo"), "pick deadbeef subject\n").unwrap();
+    assert_eq!(
+        detect(&ctx).map(|op| op.kind),
+        Some(InProgressKind::CherryPick)
+    );
+    std::fs::remove_dir_all(&sequencer).unwrap();
+    assert!(detect(&ctx).is_none());
+}
+
+#[test]
+fn bisect_is_detected_and_refuses_checkout_and_manual_actions() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    commit_file(&root, "a.txt", "one\n", "one", 1_704_067_200);
+    commit_file(&root, "a.txt", "two\n", "two", 1_704_067_260);
+    git_ok(&root, &["bisect", "start"]);
+    let ctx = discover(&root).unwrap();
+    assert_eq!(detect(&ctx).map(|op| op.kind), Some(InProgressKind::Bisect));
+
+    let err = continue_operation(&ctx, InProgressKind::Bisect).expect_err("no Continue");
+    assert!(err.to_string().contains("git bisect reset"), "{err}");
+    let err = abort_operation(&ctx, InProgressKind::Bisect).expect_err("no Abort");
+    assert!(err.to_string().contains("git bisect reset"), "{err}");
+    let err = checkout_branch(&ctx, "main").expect_err("checkout refused during bisect");
+    let text = err.to_string();
+    assert!(text.contains("bisect in progress"), "{text}");
+    assert!(text.contains("git bisect reset"), "{text}");
+    assert_eq!(detect(&ctx).map(|op| op.kind), Some(InProgressKind::Bisect));
+    git_ok(&root, &["bisect", "reset"]);
+}
+
+#[test]
+fn multi_revert_sequencer_without_revert_head_is_detected() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    commit_file(&root, "a.txt", "a\n", "base", 1_704_067_200);
+    let y = commit_file(&root, "y.txt", "y\n", "add y", 1_704_067_260);
+    git_ok(&root, &["revert", "--no-edit", &y]);
+    let out = git_raw(&root, &["revert", "--no-edit", &y, &y]);
+    assert!(
+        !out.status.success(),
+        "reverting the same commit twice conflicts"
+    );
+    let ctx = discover(&root).unwrap();
+    assert!(
+        !ctx.git_dir.join("REVERT_HEAD").exists(),
+        "sequencer state without REVERT_HEAD"
+    );
+    assert_eq!(detect(&ctx).map(|op| op.kind), Some(InProgressKind::Revert));
+    assert!(
+        is_empty_operation(&ctx).unwrap(),
+        "nothing staged vs HEAD and no conflicts"
+    );
+    git_ok(&root, &["revert", "--abort"]);
 }
