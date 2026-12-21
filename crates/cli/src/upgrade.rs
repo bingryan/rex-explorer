@@ -13,9 +13,9 @@
 //! assumes, so the CLI gains no HTTP or TLS dependency. When GitHub's
 //! API is unavailable the answer is the one-line installer, which has
 //! its own redirect-probe fallbacks. Setting `GITHUB_TOKEN` (or
-//! `GH_TOKEN`) authenticates allowlisted GitHub hosts and raises the
-//! anonymous API rate limit; the token travels in a private config file,
-//! never on the command line.
+//! `GH_TOKEN`) authenticates `api.github.com` requests only and raises
+//! the anonymous API rate limit; the token travels in a private config
+//! file, never on the command line.
 
 use anyhow::{Context, Result, bail};
 use std::io::Write;
@@ -30,12 +30,8 @@ use crate::setup;
 const REPO: &str = "bingryan/rex-explorer";
 const API_URL: &str = "https://api.github.com/repos/bingryan/rex-explorer/releases/latest";
 
-/// Hosts allowed to receive `GITHUB_TOKEN` / `GH_TOKEN`.
-const TOKEN_HOSTS: [&str; 3] = [
-    "api.github.com",
-    "github.com",
-    "objects.githubusercontent.com",
-];
+/// The only host allowed to receive `GITHUB_TOKEN` / `GH_TOKEN`.
+const TOKEN_HOST: &str = "api.github.com";
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -152,10 +148,7 @@ fn url_scheme_and_host(url: &str) -> Option<(&str, &str)> {
 
 fn token_allowed(url: &str) -> bool {
     url_scheme_and_host(url).is_some_and(|(scheme, host)| {
-        scheme.eq_ignore_ascii_case("https")
-            && TOKEN_HOSTS
-                .iter()
-                .any(|allowed| host.eq_ignore_ascii_case(allowed))
+        scheme.eq_ignore_ascii_case("https") && host.eq_ignore_ascii_case(TOKEN_HOST)
     })
 }
 
@@ -360,6 +353,9 @@ fn fetch_text_with_wget(url: &str, wget_bin: &str, token: Option<&str>) -> Resul
     if let Some(token) = token_for_url(url, token) {
         let config = workspace.join("wgetrc");
         write_wget_config(&config, token)?;
+        // wget resends custom headers across redirects; API calls do not
+        // redirect, so refusing redirects keeps the token on api.github.com.
+        cmd.arg("--max-redirect=0");
         cmd.env("WGETRC", &config);
     }
     cmd.arg(url);
@@ -447,6 +443,7 @@ fn fetch_to_with_wget(url: &str, dest: &Path, wget_bin: &str, token: Option<&str
     if let Some(token) = token_for_url(url, token) {
         let config = workspace.join("wgetrc");
         write_wget_config(&config, token)?;
+        cmd.arg("--max-redirect=0");
         cmd.env("WGETRC", &config);
     }
     cmd.arg(url);
@@ -1230,20 +1227,31 @@ exit 0
         body: &str,
         argv_log: &Path,
         called_marker: &Path,
+        wgetrc_capture: &Path,
     ) -> PathBuf {
         let script = dir.join(name);
         let source = format!(
             r#"#!/bin/sh
 : > {called}
 : > {argv_log}
+out=""
+prev=""
 for arg in "$@"; do
   printf '%s\n' "$arg" >> {argv_log}
+  if [ "$prev" = "-O" ]; then out="$arg"; fi
+  prev="$arg"
 done
-printf '%s' {body}
+if [ -n "$WGETRC" ]; then cp "$WGETRC" {wgetrc} 2>/dev/null || true; else printf 'none' > {wgetrc}; fi
+if [ -n "$out" ] && [ "$out" != "-" ]; then
+  printf '%s' {body} > "$out"
+else
+  printf '%s' {body}
+fi
 exit 0
 "#,
             called = shell_quote(&called_marker.to_string_lossy()),
             argv_log = shell_quote(&argv_log.to_string_lossy()),
+            wgetrc = shell_quote(&wgetrc_capture.to_string_lossy()),
             body = shell_quote(body),
         );
         write_script(&script, &source);
@@ -1293,12 +1301,14 @@ exit 0
         let missing_curl = tmp.path().join("no-curl");
         let argv = tmp.path().join("wget-argv.log");
         let called = tmp.path().join("called");
+        let wgetrc = tmp.path().join("wgetrc.capture");
         let wget = fake_wget(
             tmp.path(),
             "wget",
             r#"{"tag_name":"v1.2.3"}"#,
             &argv,
             &called,
+            &wgetrc,
         );
         let body = fetch_text_with(
             "https://api.github.com/repos/x/y/releases/latest",
@@ -1328,7 +1338,8 @@ exit 0
         );
         let wget_argv = tmp.path().join("wget-argv.log");
         let called = tmp.path().join("wget-called");
-        let wget = fake_wget(tmp.path(), "wget", "{}", &wget_argv, &called);
+        let wgetrc = tmp.path().join("wgetrc.capture");
+        let wget = fake_wget(tmp.path(), "wget", "{}", &wget_argv, &called, &wgetrc);
         let err = fetch_text_with(
             "https://api.github.com/repos/x/y/releases/latest",
             curl.to_str().unwrap(),
@@ -1417,11 +1428,101 @@ exit 0
     #[test]
     fn token_hosts_are_exact_allowlisted_https_hosts() {
         assert!(token_allowed("https://api.github.com/repos/x"));
-        assert!(token_allowed("https://github.com/x/y/releases/download/z"));
-        assert!(token_allowed("https://objects.githubusercontent.com/foo"));
-        assert!(!token_allowed("https://github.com.evil.example/x"));
+        assert!(!token_allowed("https://github.com/x/y/releases/download/z"));
+        assert!(!token_allowed("https://objects.githubusercontent.com/foo"));
+        assert!(!token_allowed("https://api.github.com.evil.example/x"));
         assert!(!token_allowed("https://example.com/x"));
         assert!(!token_allowed("http://api.github.com/x"));
+    }
+
+    #[test]
+    fn wget_token_refuses_redirects_and_uses_env_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing_curl = tmp.path().join("no-curl");
+        let argv = tmp.path().join("wget-argv.log");
+        let called = tmp.path().join("called");
+        let wgetrc = tmp.path().join("wgetrc.capture");
+        let wget = fake_wget(
+            tmp.path(),
+            "wget",
+            r#"{"tag_name":"v1.2.3"}"#,
+            &argv,
+            &called,
+            &wgetrc,
+        );
+        let body = fetch_text_with(
+            "https://api.github.com/repos/x/y/releases/latest",
+            missing_curl.to_str().unwrap(),
+            wget.to_str().unwrap(),
+            Some("secret-token"),
+        )
+        .unwrap();
+        assert_eq!(body, r#"{"tag_name":"v1.2.3"}"#);
+        let args = std::fs::read_to_string(&argv).unwrap();
+        assert!(args.contains("--max-redirect=0"), "{args}");
+        assert!(!args.contains("secret-token"), "{args}");
+        let config = std::fs::read_to_string(&wgetrc).unwrap();
+        assert!(
+            config.contains("Authorization: Bearer secret-token"),
+            "{config}"
+        );
+    }
+
+    #[test]
+    fn asset_downloads_never_receive_the_token() {
+        let tmp = tempfile::tempdir().unwrap();
+        let token = Some("secret-token");
+        let asset_url = "https://github.com/bingryan/rex-explorer/releases/download/v1/file.tar.gz";
+
+        let curl_argv = tmp.path().join("curl-argv.log");
+        let curl_cfg = tmp.path().join("curl-cfg.capture");
+        std::fs::write(&curl_cfg, "none").unwrap();
+        let curl = fake_curl(
+            tmp.path(),
+            "curl",
+            "200",
+            "",
+            "tarball-bytes",
+            &curl_argv,
+            &curl_cfg,
+        );
+        let dest = tmp.path().join("curl-asset.tar.gz");
+        fetch_to_with(asset_url, &dest, curl.to_str().unwrap(), "wget", token).unwrap();
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "tarball-bytes");
+        assert_eq!(std::fs::read_to_string(&curl_cfg).unwrap(), "none");
+        let curl_args = std::fs::read_to_string(&curl_argv).unwrap();
+        assert!(!curl_args.contains("secret-token"), "{curl_args}");
+        assert!(!curl_args.contains("--config"), "{curl_args}");
+
+        let missing_curl = tmp.path().join("no-curl");
+        let wget_argv = tmp.path().join("wget-argv.log");
+        let called = tmp.path().join("wget-called");
+        let wgetrc = tmp.path().join("wgetrc.capture");
+        let wget = fake_wget(
+            tmp.path(),
+            "wget",
+            "tarball-bytes",
+            &wget_argv,
+            &called,
+            &wgetrc,
+        );
+        let wget_dest = tmp.path().join("wget-asset.tar.gz");
+        fetch_to_with(
+            asset_url,
+            &wget_dest,
+            missing_curl.to_str().unwrap(),
+            wget.to_str().unwrap(),
+            token,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&wget_dest).unwrap(),
+            "tarball-bytes"
+        );
+        assert_eq!(std::fs::read_to_string(&wgetrc).unwrap(), "none");
+        let wget_args = std::fs::read_to_string(&wget_argv).unwrap();
+        assert!(!wget_args.contains("secret-token"), "{wget_args}");
+        assert!(!wget_args.contains("--max-redirect=0"), "{wget_args}");
     }
 
     #[test]

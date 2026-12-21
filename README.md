@@ -48,8 +48,8 @@ version) is rewritten — and backs `init.lua` up before the first write.
 Re-running the install one-liner upgrades to the newest release — or, once installed,
 `rex-explorer upgrade` does it in place (a no-op when this already is the newest release);
 the previous version directory stays for rollback. Set `GITHUB_TOKEN` (or `GH_TOKEN`) to
-authenticate the GitHub API check and raise the anonymous rate limit; the token is passed
-only to GitHub hosts and never appears on the command line.
+authenticate the GitHub API check and raise the anonymous rate limit; the token is sent only
+to `api.github.com` and never appears on the command line.
 Override the destination with `REX_EXPLORER_BIN_DIR` and `REX_EXPLORER_DATA_DIR` if `~/.local/bin`
 is not your thing.
 
