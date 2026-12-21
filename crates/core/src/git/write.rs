@@ -11,7 +11,7 @@ use std::ffi::OsString;
 use std::path::Component;
 
 use super::error::GitError;
-use super::exec::{GitCommand, TIMEOUT_PROBE};
+use super::exec::{GitCommand, TIMEOUT_PROBE, TIMEOUT_QUERY};
 use super::in_progress;
 use super::repo::{Oid, RepoPath, RepositoryContext};
 use super::status;
@@ -258,6 +258,304 @@ pub fn discard(ctx: &RepositoryContext, paths: &[RepoPath]) -> Result<(), GitErr
     )
 }
 
+/// Fresh facts about the current HEAD used to decide whether `Amend…` can be
+/// offered. `Detached` is allowed (the UI warns), merges and published
+/// commits (reachable from a remote-tracking ref, upstream, or tagged) are
+/// not amendable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AmendInfo {
+    pub head: Oid,
+    pub message: String,
+    pub detached: bool,
+    pub merge: bool,
+    /// HEAD is published: reachable from a remote-tracking ref or upstream,
+    /// or pointed at by a local tag.
+    pub pushed: bool,
+    /// First tag pointing at HEAD, if any. Any tag makes HEAD published; tags
+    /// on a remote are not tracked locally.
+    pub tag: Option<String>,
+    /// Paths staged in the index (sorted), folded into the amended commit.
+    pub staged: Vec<RepoPath>,
+}
+
+impl AmendInfo {
+    /// Why amending this HEAD is refused because it is published (tagged or
+    /// reachable from a remote), if it is.
+    pub fn published_reason(&self) -> Option<String> {
+        if let Some(tag) = &self.tag {
+            Some(format!(
+                "HEAD is tagged ({tag}) — amending would leave the tag on the old commit"
+            ))
+        } else if self.pushed {
+            Some("already pushed — amending would require a force push".to_string())
+        } else {
+            None
+        }
+    }
+
+    /// Snapshot of the dialog-time facts that [`amend`] re-checks under the
+    /// repository lock.
+    pub fn expectation(&self) -> AmendExpectation {
+        AmendExpectation {
+            head: self.head.clone(),
+            detached: self.detached,
+            staged: self.staged.clone(),
+        }
+    }
+}
+
+/// Facts captured when the user confirmed the amend dialog; re-checked under
+/// the repository lock so a race aborts instead of silently rewriting HEAD
+/// with a different detached state or staged set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AmendExpectation {
+    pub head: Oid,
+    pub detached: bool,
+    pub staged: Vec<RepoPath>,
+}
+
+/// Resolve HEAD's commit id, or `None` on an unborn branch.
+fn resolve_head_oid(ctx: &RepositoryContext) -> Result<Option<Oid>, GitError> {
+    let (code, out, stderr) =
+        GitCommand::read(&ctx.root, ["rev-parse", "--verify", "--quiet", "HEAD"])
+            .timeout(TIMEOUT_PROBE)
+            .run_unchecked()?;
+    match code {
+        Some(0) => {
+            if out.truncated {
+                return Err(GitError::Parse {
+                    what: "head",
+                    detail: "rev-parse output truncated".to_string(),
+                });
+            }
+            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            Oid::new(&text).map(Some)
+        }
+        Some(1) | Some(128) => Ok(None),
+        _ => Err(GitError::Failed { code, stderr }),
+    }
+}
+
+fn head_is_detached(ctx: &RepositoryContext) -> Result<bool, GitError> {
+    let (code, _, stderr) = GitCommand::read(&ctx.root, ["symbolic-ref", "--quiet", "HEAD"])
+        .timeout(TIMEOUT_PROBE)
+        .run_unchecked()?;
+    match code {
+        Some(0) => Ok(false),
+        Some(1) => Ok(true),
+        _ => Err(GitError::Failed { code, stderr }),
+    }
+}
+
+fn head_message_for(ctx: &RepositoryContext, oid: &Oid) -> Result<String, GitError> {
+    let out = GitCommand::read(
+        &ctx.root,
+        [
+            "show",
+            "--no-show-signature",
+            "-s",
+            "--format=%B",
+            oid.as_str(),
+        ],
+    )
+    .timeout(TIMEOUT_QUERY)
+    .run()?;
+    if out.truncated {
+        return Err(GitError::Parse {
+            what: "head message",
+            detail: "show output truncated".to_string(),
+        });
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .trim_end_matches('\n')
+        .to_string())
+}
+
+fn head_is_merge_oid(ctx: &RepositoryContext, oid: &Oid) -> Result<bool, GitError> {
+    let out = GitCommand::read(
+        &ctx.root,
+        ["rev-list", "--parents", "-n", "1", oid.as_str()],
+    )
+    .timeout(TIMEOUT_PROBE)
+    .run()?;
+    if out.truncated {
+        return Err(GitError::Parse {
+            what: "head parents",
+            detail: "rev-list output truncated".to_string(),
+        });
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    Ok(text.split_whitespace().count() > 2)
+}
+
+/// First tag pointing at `oid` (`git tag --points-at`), if any.
+fn head_tag_at_oid(ctx: &RepositoryContext, oid: &Oid) -> Result<Option<String>, GitError> {
+    let out = GitCommand::read(&ctx.root, ["tag", "--points-at", oid.as_str()])
+        .timeout(TIMEOUT_PROBE)
+        .run()?;
+    if out.truncated {
+        return Err(GitError::Parse {
+            what: "tags",
+            detail: "tag --points-at output truncated".to_string(),
+        });
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_string))
+}
+
+/// Paths staged in the index, sorted for set comparison.
+fn staged_paths(ctx: &RepositoryContext) -> Result<Vec<RepoPath>, GitError> {
+    let mut paths: Vec<RepoPath> = status::status(ctx)?
+        .staged
+        .into_iter()
+        .map(|change| change.path)
+        .collect();
+    paths.sort();
+    Ok(paths)
+}
+
+/// Whether HEAD is published, plus its tag if any. Published means reachable
+/// from any remote-tracking branch, reachable from the configured upstream,
+/// or pointed at by a local tag (remote tags are not tracked locally).
+/// Published commits stay amendable only in a terminal (force push); the
+/// workspace never offers that.
+fn head_publish_state(
+    ctx: &RepositoryContext,
+    oid: &Oid,
+) -> Result<(bool, Option<String>), GitError> {
+    let tag = head_tag_at_oid(ctx, oid)?;
+    let out = GitCommand::read(&ctx.root, ["branch", "-r", "--contains", oid.as_str()])
+        .timeout(TIMEOUT_QUERY)
+        .run()?;
+    if out.truncated {
+        return Err(GitError::Parse {
+            what: "remote branches",
+            detail: "branch -r output truncated".to_string(),
+        });
+    }
+    if !String::from_utf8_lossy(&out.stdout).trim().is_empty() {
+        return Ok((true, tag));
+    }
+    // Check the configured upstream explicitly too: it can point outside
+    // refs/remotes (for example a local branch or a non-standard refspec).
+    let (code, upstream, stderr) = GitCommand::read(
+        &ctx.root,
+        ["rev-parse", "--verify", "--quiet", "@{upstream}"],
+    )
+    .timeout(TIMEOUT_PROBE)
+    .run_unchecked()?;
+    let upstream_pushed = match code {
+        Some(0) => {
+            if upstream.truncated {
+                return Err(GitError::Parse {
+                    what: "upstream",
+                    detail: "rev-parse output truncated".to_string(),
+                });
+            }
+            let (code, _, stderr) = GitCommand::read(
+                &ctx.root,
+                ["merge-base", "--is-ancestor", oid.as_str(), "@{upstream}"],
+            )
+            .timeout(TIMEOUT_QUERY)
+            .run_unchecked()?;
+            match code {
+                Some(0) => true,
+                Some(1) => false,
+                _ => return Err(GitError::Failed { code, stderr }),
+            }
+        }
+        Some(1) | Some(128) => false,
+        _ => return Err(GitError::Failed { code, stderr }),
+    };
+    Ok((upstream_pushed || tag.is_some(), tag))
+}
+
+/// Fresh availability facts for amending the last commit. `Ok(None)` means
+/// HEAD is unborn.
+pub fn amend_info(ctx: &RepositoryContext) -> Result<Option<AmendInfo>, GitError> {
+    let Some(head) = resolve_head_oid(ctx)? else {
+        return Ok(None);
+    };
+    let message = head_message_for(ctx, &head)?;
+    let detached = head_is_detached(ctx)?;
+    let merge = head_is_merge_oid(ctx, &head)?;
+    let (pushed, tag) = head_publish_state(ctx, &head)?;
+    let staged = staged_paths(ctx)?;
+    Ok(Some(AmendInfo {
+        head,
+        message,
+        detached,
+        merge,
+        pushed,
+        tag,
+        staged,
+    }))
+}
+
+/// Amend the last commit with `message` on stdin (`git commit --amend -F -`).
+/// No staged changes are required; if something is staged it joins the amended
+/// commit. The author is kept (`--no-reset-author`). All availability checks
+/// run again here, under the caller's repository lock: `expected.head` must
+/// still be HEAD (otherwise "HEAD changed, confirm again"), the repository
+/// must have no in-progress operation, HEAD must not be a merge or published
+/// (remote-tracking ref, upstream, or tag), the detached state and staged set
+/// must still match the dialog (otherwise "… changed, confirm again"), and the
+/// commit is created with `--cleanup=whitespace` so `commit.cleanup=strip`
+/// cannot drop `#` lines typed by the user.
+pub fn amend(
+    ctx: &RepositoryContext,
+    message: &str,
+    expected: &AmendExpectation,
+) -> Result<(), GitError> {
+    if message.trim().is_empty() {
+        return Err(failed("commit message is empty"));
+    }
+    in_progress::refuse_in_progress(ctx, "amend")?;
+    let Some(current) = resolve_head_oid(ctx)? else {
+        return Err(failed("cannot amend: HEAD has no commits yet"));
+    };
+    if current != expected.head {
+        return Err(failed("HEAD changed, confirm again"));
+    }
+    if head_is_merge_oid(ctx, &current)? {
+        return Err(failed("cannot amend a merge commit"));
+    }
+    let (pushed, tag) = head_publish_state(ctx, &current)?;
+    if let Some(tag) = tag {
+        return Err(failed(format!(
+            "HEAD is tagged ({tag}) — amending would leave the tag on the old commit"
+        )));
+    }
+    if pushed {
+        return Err(failed(
+            "already pushed — amending would require a force push",
+        ));
+    }
+    if head_is_detached(ctx)? != expected.detached {
+        return Err(failed("HEAD detached state changed, confirm again"));
+    }
+    let mut expected_staged = expected.staged.clone();
+    expected_staged.sort();
+    if staged_paths(ctx)? != expected_staged {
+        return Err(failed("staged changes changed, confirm again"));
+    }
+    run_write(
+        ctx,
+        vec![
+            OsString::from("commit"),
+            OsString::from("--amend"),
+            OsString::from("--no-reset-author"),
+            OsString::from("--cleanup=whitespace"),
+            OsString::from("-F"),
+            OsString::from("-"),
+        ],
+        Some(message.as_bytes().to_vec()),
+    )
+}
+
 /// Commit the staged index with `message` on stdin (`git commit -F -`).
 /// Empty/whitespace messages and an empty index are refused; hook and
 /// conflict failures surface as [`GitError`] with their stderr intact.
@@ -276,6 +574,7 @@ pub fn commit(ctx: &RepositoryContext, message: &str) -> Result<(), GitError> {
         ctx,
         vec![
             OsString::from("commit"),
+            OsString::from("--cleanup=whitespace"),
             OsString::from("-F"),
             OsString::from("-"),
         ],

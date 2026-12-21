@@ -108,7 +108,9 @@ docs/                current documentation; historical notes under docs/archive
   It renders its own primary-screen frame with the shared Git palette
   (truecolor when supported, ANSI-16 fallback) and `ESC[K` per
   row, owns the Changes view (grouped status, line stats, diff preview,
-  Stage/Unstage/Discard…/Commit…/Open diff actions), File Diff view (full
+  Stage/Unstage/Discard…/Commit…/Amend…/Open diff actions; Commit… first
+  picks New commit or Amend <sha> <subject> when amending is available),
+  File Diff view (full
   scroll, same work-tree actions for work-tree pairs; revision pairs are
   read-only, Back), Commit Graph view (paged `--date-order --all` history,
   lane allocator with gap columns, lane cap, refs chips, bottom detail strip,
@@ -116,10 +118,21 @@ docs/                current documentation; historical notes under docs/archive
   checkout), Commit Detail view (subject/meta/refs/body, changed files with
   first-parent merge note, diff preview, Copy SHA/Open diff/Go to parent/Back,
   plus Compare with HEAD/Compare with working tree, Revert…, Cherry-pick…,
-  Checkout…), and Compare view (revision-pair file list and diff preview for
+  Checkout…, and Amend… on HEAD), and Compare view (revision-pair file list
+  and diff preview for
   `<commit>..HEAD` or `<commit>..working tree`). Navigation uses a Back
   stack capped at 50; selection is kept by oid/selection, not row index.
-  Changes and Commit Graph header actions include Fetch, Pull, Push and
+  Amend (message-only or with staged changes) runs through the GitWriter and
+  repository lock as `commit --amend --no-reset-author -F -` with the message
+  on stdin and the author kept; the input is prefilled with HEAD's full
+  message and detached HEAD warns in the confirm. Amend is hidden for unborn
+  or merge HEADs and while an operation is in progress, shown disabled with
+  "already pushed — amending would require a force push" when HEAD is
+  reachable from a remote-tracking ref or upstream, and re-checks HEAD
+  (moving it aborts with "HEAD changed, confirm again"), merge/pushed state,
+  and in-progress state under the lock. The notice reports old → new short
+  SHA and that the old commit is in the reflog.
+   Changes and Commit Graph header actions include Fetch, Pull, Push and
   Fetch all (Tab3's `Fetch · Pull · Push` links route to the pane over the
   control socket). Pull is fast-forward only by default; a diverged branch
   opens a pick dialog for Pull with rebase / Pull with merge (the user's
@@ -168,7 +181,7 @@ docs/                current documentation; historical notes under docs/archive
   then remote, current bold with nonzero upstream
   ahead/behind), TAGS and display-only STASHES, all stamp-gated with CHANGES.
   Core Git reads and writes
-  (`stage`/`unstage`/`discard`/`commit`/`revert`/`cherry_pick`/
+  (`stage`/`unstage`/`discard`/`commit`/`amend`/`revert`/`cherry_pick`/
   `checkout_branch`/`checkout_detached`/`continue_operation`/
   `abort_operation`, `compare_changes`, `sync::{fetch, fetch_all, pull,
   push, remotes, branch_remote, preferred_pull_strategy}`, and

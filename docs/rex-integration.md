@@ -180,8 +180,9 @@ chips are not checkout targets). Commit Detail renders the subject,
 author/date/SHA, refs, body, changed files (merges diff against the first
 parent with a `changes vs first parent` note), and a read-only revision diff
 preview; its action rows offer Copy SHA, Open diff, Go to parent links, Back,
-and Compare with HEAD / Compare with working tree, Revert…, Cherry-pick… and
-Checkout… (detached). Compare views list the tracked file changes for
+and Compare with HEAD / Compare with working tree, Revert…, Cherry-pick…,
+Checkout… (detached), and Amend… when the detail is HEAD. Compare views list
+the tracked file changes for
 `<commit>..HEAD` (`Rev(commit)` vs `Rev(HEAD)`) or `<commit>..working tree`
 (`Rev(commit)` vs `WorkTree`) with a diff preview, and open any file in the
 read-only File Diff view. Revert/cherry-pick use `--no-edit`; merge commits
@@ -202,7 +203,22 @@ read-only (no stage/discard actions). Stage/Unstage run
 immediately; Discard asks `explorer_git_confirm` naming the file count and
 "Untracked files are not affected" (untracked paths are refused by core
 too); Commit asks `explorer_git_input` then `explorer_git_confirm` showing
-the subject, and only writes when both dialogs return yes. Dialog calls are
+the subject, and only writes when both dialogs return yes. Amend (message
+only or with staged changes) is offered from Changes and on HEAD's Commit
+Detail: the input is prefilled with HEAD's full message, the confirm names
+the commit and warns when HEAD is detached, and the write runs
+`commit --amend --no-reset-author -F -` through the writer and repository
+lock (author kept, hooks run, no staged changes required). When something is
+staged and amending is available, the Changes Commit chain first picks
+`New commit` (first) or `Amend <short sha> <subject>`, then the message
+input and confirm. Amend is hidden for unborn or merge HEADs and while an
+operation is in progress; when HEAD is reachable from a remote-tracking ref
+or the upstream, the link is shown disabled with "already pushed — amending
+would require a force push" in the hint line and no force push is ever
+offered. Under the lock, HEAD moved since the dialog opened aborts with
+"HEAD changed, confirm again"; a failed hook leaves HEAD unchanged. The
+success notice reports old → new short SHA and that the old commit is in the
+reflog. Dialog calls are
 bounded at 5 minutes with a process-group kill and a timed-out/failed call is
 treated as no, with `dialog_open` always cleared. Discard is offered only on
 unstaged rows and its notice re-reads status to report what git actually
