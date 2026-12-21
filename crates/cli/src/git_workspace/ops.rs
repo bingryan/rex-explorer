@@ -188,6 +188,7 @@ pub enum WriteJob {
     Push {
         repo: RepositoryContext,
         remote: Option<String>,
+        destination: Option<String>,
         set_upstream: bool,
         cancel: Option<CancelToken>,
     },
@@ -372,11 +373,18 @@ impl WriteJob {
             WriteJob::Push {
                 repo,
                 remote,
+                destination,
                 set_upstream,
                 cancel,
             } => {
                 let opts = network_options(cancel);
-                match sync::push_with(&repo, remote.as_deref(), set_upstream, &opts) {
+                match sync::push_with_destination(
+                    &repo,
+                    remote.as_deref(),
+                    destination.as_deref(),
+                    set_upstream,
+                    &opts,
+                ) {
                     Ok(result) => Ok(if result.set_upstream {
                         format!(
                             "pushed {} to {} and set upstream",
@@ -2251,6 +2259,7 @@ pub enum DialogOutcome {
     Push {
         repo: RepositoryContext,
         remote: Option<String>,
+        destination: Option<String>,
         set_upstream: bool,
     },
     Cancelled,
@@ -2532,7 +2541,10 @@ fn fetch_dialog_with_bin(bin: &str, session: &str, repo: RepositoryContext) -> D
     }
 }
 
-/// Offer "Push and set upstream", picking the remote when several exist.
+/// Offer the push destination flow. When the resolved destination differs
+/// from the local branch name, always pick between a same-named new branch
+/// and the differently named upstream. Otherwise pick the remote when needed
+/// and confirm "Push and set upstream".
 fn push_dialog_with_bin(bin: &str, session: &str, repo: RepositoryContext) -> DialogOutcome {
     let remotes = match sync::remotes(&repo) {
         Ok(remotes) => remotes,
@@ -2554,7 +2566,13 @@ fn push_dialog_with_bin(bin: &str, session: &str, repo: RepositoryContext) -> Di
             ));
         }
     };
-    let remote = if remotes.len() == 1 {
+    let default_remote = match sync::default_push_remote(&repo, &branch) {
+        Ok(remote) => remote,
+        Err(error) => return DialogOutcome::Failed(error.to_string()),
+    };
+    let remote = if let Some(remote) = default_remote {
+        remote
+    } else if remotes.len() == 1 {
         remotes[0].clone()
     } else {
         let options: Vec<(String, String)> = remotes
@@ -2575,11 +2593,44 @@ fn push_dialog_with_bin(bin: &str, session: &str, repo: RepositoryContext) -> Di
         Ok(destination) => destination,
         Err(error) => return DialogOutcome::Failed(error.to_string()),
     };
-    let detail = if destination == branch {
-        format!("Push {branch} to {remote} and set it as upstream.")
-    } else {
-        format!("Push {branch} to {destination} on {remote} and set it as upstream.")
-    };
+    if destination != branch {
+        let new_label = format!("Push {branch} to a new branch {remote}/{branch}");
+        let upstream_label = format!("Push {branch} into {remote}/{destination}");
+        let options = if sync::push_prefers_upstream(&repo) {
+            vec![
+                ("upstream".to_string(), upstream_label),
+                ("new".to_string(), new_label),
+            ]
+        } else {
+            vec![
+                ("new".to_string(), new_label),
+                ("upstream".to_string(), upstream_label),
+            ]
+        };
+        let request = PickRequest {
+            title: format!("Push {branch} to a different branch?"),
+            detail: Some(format!(
+                "Branch {branch} tracks {remote}/{destination}, which has a different name."
+            )),
+            options,
+        };
+        return match run_pick_with_bin(bin, session, &request).as_deref() {
+            Some("new") => DialogOutcome::Push {
+                repo,
+                remote: Some(remote),
+                destination: Some(branch),
+                set_upstream: true,
+            },
+            Some("upstream") => DialogOutcome::Push {
+                repo,
+                remote: Some(remote),
+                destination: Some(destination),
+                set_upstream: false,
+            },
+            _ => DialogOutcome::Cancelled,
+        };
+    }
+    let detail = format!("Push {branch} to {remote} and set it as upstream.");
     let request = ConfirmRequest {
         title: "Push and set upstream?".to_string(),
         detail: Some(detail),
@@ -2590,6 +2641,7 @@ fn push_dialog_with_bin(bin: &str, session: &str, repo: RepositoryContext) -> Di
         DialogOutcome::Push {
             repo,
             remote: Some(remote),
+            destination: None,
             set_upstream: true,
         }
     } else {
@@ -2856,6 +2908,7 @@ pub fn finish_dialog(
         DialogOutcome::Push {
             repo,
             remote,
+            destination,
             set_upstream,
         } => {
             let _ = submit_write(
@@ -2864,6 +2917,7 @@ pub fn finish_dialog(
                 WriteJob::Push {
                     repo,
                     remote,
+                    destination,
                     set_upstream,
                     cancel: None,
                 },
@@ -5233,6 +5287,7 @@ esac
             WriteJob::Push {
                 repo: ctx.clone(),
                 remote: None,
+                destination: None,
                 set_upstream: false,
                 cancel: None,
             },
@@ -5264,6 +5319,7 @@ esac
             WriteJob::Push {
                 repo: ctx.clone(),
                 remote: None,
+                destination: None,
                 set_upstream: false,
                 cancel: None,
             },
@@ -5474,7 +5530,7 @@ esac
         git_ok(&repo, &["config", "user.email", "test@example.com"]);
         git_ok(&repo, &["config", "commit.gpgsign", "false"]);
         commit_file(&repo, "a.txt", "a\n", "init");
-        git_ok(&repo, &["remote", "add", "origin", first.to_str().unwrap()]);
+        git_ok(&repo, &["remote", "add", "alpha", first.to_str().unwrap()]);
         git_ok(
             &repo,
             &["remote", "add", "upstream", second.to_str().unwrap()],
@@ -5483,10 +5539,12 @@ esac
         let mut state = test_state(ctx.clone());
         let writer = GitWriter::spawn();
         let rex_dir = tempfile::tempdir().unwrap();
-        let rex = fake_rex(
-            rex_dir.path(),
-            "#!/bin/sh\ncase \" $* \" in\n  *explorer_git_pick*) printf '{\"id\":\"upstream\"}\\n';;\n  *explorer_git_confirm*) printf '{\"confirmed\":true}\\n';;\n  *) exit 1 ;;\nesac\n",
+        let log = rex_dir.path().join("rex-args.log");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\ncase \" $* \" in\n  *explorer_git_pick*) printf '{{\"id\":\"upstream\"}}\\n';;\n  *explorer_git_confirm*) printf '{{\"confirmed\":true}}\\n';;\n  *) exit 1 ;;\nesac\n",
+            log.display()
         );
+        let rex = fake_rex(rex_dir.path(), &script);
         let outcome = run_dialog_job_with_bin(
             rex.to_str().unwrap(),
             "session:s",
@@ -5523,6 +5581,11 @@ esac
             state.repo.upstream.is_some(),
             "upstream refreshed after push"
         );
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            logged.contains("Push main to upstream and set it as upstream"),
+            "confirm dialog must name the remote: {logged}"
+        );
 
         // Cancelling the remote picker writes nothing.
         let cancel_dir = tempfile::tempdir().unwrap();
@@ -5541,22 +5604,30 @@ esac
         );
     }
 
+    fn feature_tracking_main(fixture: &SyncFixture) {
+        git_ok(&fixture.worker, &["config", "push.default", "simple"]);
+        git_ok(&fixture.worker, &["checkout", "-q", "-b", "feat"]);
+        git_ok(
+            &fixture.worker,
+            &["branch", "--set-upstream-to=origin/main", "feat"],
+        );
+        commit_file(&fixture.worker, "f.txt", "f\n", "feature");
+    }
+
     #[test]
-    fn push_dialog_names_the_upstream_destination_branch() {
+    fn push_dialog_offers_new_branch_or_upstream_and_cancel() {
+        // Choice 1: push feat to a new branch origin/feat and set upstream.
         let Some(fixture) = SyncFixture::new() else {
             return;
         };
-        git_ok(&fixture.worker, &["checkout", "-q", "-b", "feature"]);
-        git_ok(
-            &fixture.worker,
-            &["branch", "--set-upstream-to=origin/main", "feature"],
-        );
-        commit_file(&fixture.worker, "f.txt", "f\n", "feature");
+        feature_tracking_main(&fixture);
+        let main_before = git_stdout(&fixture.bare, &["rev-parse", "refs/heads/main"]);
+        let local = git_stdout(&fixture.worker, &["rev-parse", "HEAD"]);
         let ctx = discover(&fixture.worker).unwrap();
         let rex_dir = tempfile::tempdir().unwrap();
         let log = rex_dir.path().join("rex-args.log");
         let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\ncase \" $* \" in\n  *explorer_git_confirm*) printf '{{\"confirmed\":true}}\\n' ;;\n  *) exit 1 ;;\nesac\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\ncase \" $* \" in\n  *explorer_git_pick*) printf '{{\"id\":\"new\"}}\\n';;\n  *) exit 1 ;;\nesac\n",
             log.display()
         );
         let rex = fake_rex(rex_dir.path(), &script);
@@ -5565,11 +5636,151 @@ esac
             "session:s",
             DialogJob::Push { repo: ctx.clone() },
         );
-        assert!(matches!(outcome, DialogOutcome::Push { .. }), "{outcome:?}");
+        assert!(
+            matches!(
+                &outcome,
+                DialogOutcome::Push {
+                    remote: Some(remote),
+                    destination: Some(destination),
+                    set_upstream: true,
+                    ..
+                } if remote == "origin" && destination == "feat"
+            ),
+            "{outcome:?}"
+        );
         let logged = std::fs::read_to_string(&log).unwrap();
         assert!(
-            logged.contains("Push feature to main on origin"),
-            "confirm dialog must name the destination branch: {logged}"
+            logged.contains("Push feat to a new branch origin/feat"),
+            "new-branch option must be offered: {logged}"
+        );
+        assert!(
+            logged.contains("Push feat into origin/main"),
+            "upstream option must be offered: {logged}"
+        );
+        assert!(
+            logged.find("new branch origin/feat").unwrap()
+                < logged.find("into origin/main").unwrap(),
+            "new branch must be first by default: {logged}"
+        );
+        let mut state = test_state(ctx);
+        let writer = GitWriter::spawn();
+        let now = Instant::now();
+        finish_dialog(&mut state, outcome, &writer, now);
+        let completion = writer.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(completion.result.is_ok(), "{completion:?}");
+        assert_eq!(
+            git_stdout(&fixture.bare, &["rev-parse", "refs/heads/feat"]).trim(),
+            local.trim()
+        );
+        assert_eq!(
+            git_stdout(&fixture.bare, &["rev-parse", "refs/heads/main"]),
+            main_before,
+            "main must stay untouched"
+        );
+        assert_eq!(
+            git_stdout(
+                &fixture.worker,
+                &["config", "--local", "--get", "branch.feat.merge"]
+            )
+            .trim(),
+            "refs/heads/feat"
+        );
+
+        // Choice 2: push feat into the differently named upstream origin/main.
+        let Some(fixture) = SyncFixture::new() else {
+            return;
+        };
+        feature_tracking_main(&fixture);
+        let local = git_stdout(&fixture.worker, &["rev-parse", "HEAD"]);
+        let ctx = discover(&fixture.worker).unwrap();
+        let rex_dir = tempfile::tempdir().unwrap();
+        let rex = fake_rex(
+            rex_dir.path(),
+            "#!/bin/sh\ncase \" $* \" in\n  *explorer_git_pick*) printf '{\"id\":\"upstream\"}\\n';;\n  *) exit 1 ;;\nesac\n",
+        );
+        let outcome = run_dialog_job_with_bin(
+            rex.to_str().unwrap(),
+            "session:s",
+            DialogJob::Push { repo: ctx.clone() },
+        );
+        assert!(
+            matches!(
+                &outcome,
+                DialogOutcome::Push {
+                    remote: Some(remote),
+                    destination: Some(destination),
+                    set_upstream: false,
+                    ..
+                } if remote == "origin" && destination == "main"
+            ),
+            "{outcome:?}"
+        );
+        let mut state = test_state(ctx);
+        let writer = GitWriter::spawn();
+        let now = Instant::now();
+        finish_dialog(&mut state, outcome, &writer, now);
+        let completion = writer.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(completion.result.is_ok(), "{completion:?}");
+        assert_eq!(
+            git_stdout(&fixture.bare, &["rev-parse", "refs/heads/main"]).trim(),
+            local.trim()
+        );
+        assert!(
+            !fixture.bare.join("refs/heads/feat").exists(),
+            "must not create a same-named remote branch"
+        );
+
+        // Cancel: writes nothing.
+        let Some(fixture) = SyncFixture::new() else {
+            return;
+        };
+        feature_tracking_main(&fixture);
+        let main_before = git_stdout(&fixture.bare, &["rev-parse", "refs/heads/main"]);
+        let ctx = discover(&fixture.worker).unwrap();
+        let rex_dir = tempfile::tempdir().unwrap();
+        let rex = fake_rex(
+            rex_dir.path(),
+            "#!/bin/sh\nprintf '{\"id\":null,\"why\":\"cancelled\"}\\n'\n",
+        );
+        let outcome = run_dialog_job_with_bin(
+            rex.to_str().unwrap(),
+            "session:s",
+            DialogJob::Push { repo: ctx },
+        );
+        assert!(matches!(outcome, DialogOutcome::Cancelled), "{outcome:?}");
+        assert_eq!(
+            git_stdout(&fixture.bare, &["rev-parse", "refs/heads/main"]),
+            main_before
+        );
+        assert!(!fixture.bare.join("refs/heads/feat").exists());
+    }
+
+    #[test]
+    fn push_dialog_respects_push_default_upstream_order() {
+        let Some(fixture) = SyncFixture::new() else {
+            return;
+        };
+        feature_tracking_main(&fixture);
+        git_ok(&fixture.worker, &["config", "push.default", "upstream"]);
+        let ctx = discover(&fixture.worker).unwrap();
+        let rex_dir = tempfile::tempdir().unwrap();
+        let log = rex_dir.path().join("rex-args.log");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\ncase \" $* \" in\n  *explorer_git_pick*) printf '{{\"id\":null,\"why\":\"cancelled\"}}\\n';;\n  *) exit 1 ;;\nesac\n",
+            log.display()
+        );
+        let rex = fake_rex(rex_dir.path(), &script);
+        let outcome = run_dialog_job_with_bin(
+            rex.to_str().unwrap(),
+            "session:s",
+            DialogJob::Push { repo: ctx },
+        );
+        assert!(matches!(outcome, DialogOutcome::Cancelled), "{outcome:?}");
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            logged.find("into origin/main").unwrap()
+                < logged.find("new branch origin/feat").unwrap(),
+            "push.default=upstream must put the upstream choice first without skipping the picker: {logged}"
         );
     }
 

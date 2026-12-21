@@ -83,11 +83,20 @@ fn sanitize_remote_urls_strips_userinfo_everywhere() {
     );
     assert_eq!(
         sanitize_remote_urls("ssh://git@host/repo.git"),
-        "ssh://host/repo.git"
+        "ssh://***@host/repo.git"
     );
     assert_eq!(
         sanitize_remote_urls("a http://u:p@h1/x and b https://u2@h2/y"),
-        "a http://h1/x and b https://h2/y"
+        "a http://h1/x and b https://***@h2/y"
+    );
+    assert_eq!(
+        sanitize_remote_urls("https://host.com,me@evil.com/x"),
+        "https://***@evil.com/x"
+    );
+    assert_ne!(
+        sanitize_remote_urls("https://host.com,me@evil.com/x"),
+        "https://evil.com/x",
+        "the visible host part before @ must not disappear"
     );
     assert_eq!(
         sanitize_remote_urls("plain /tmp/repo and git@github.com:org/repo.git"),
@@ -164,6 +173,7 @@ exit 0
     let _ssh_askpass = EnvGuard::set("SSH_ASKPASS", "/bin/echo");
     let _ssh = EnvGuard::set("GIT_SSH_COMMAND", "/opt/custom-ssh -i /tmp/key");
     let out = GitCommand::read(tmp.path(), ["fetch", "origin"])
+        .network(true)
         .run()
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
@@ -187,6 +197,7 @@ exit 0
     {
         let _empty_ssh = EnvGuard::set("GIT_SSH_COMMAND", "");
         let out = GitCommand::read(tmp.path(), ["fetch", "origin"])
+            .network(true)
             .run()
             .unwrap();
         let text = String::from_utf8_lossy(&out.stdout);
@@ -521,4 +532,39 @@ fn fake_ssh_timeout_kills_the_process_group() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(dead, "ssh child {pid} survived the process-group kill");
+}
+
+#[test]
+fn ssh_batch_mode_precedes_user_options_for_plain_ssh() {
+    let _lock = env_lock();
+    let tmp = tempfile::tempdir().unwrap();
+    let (_nosystem, _global) = isolate_git_config(tmp.path());
+    let bin = tmp.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = tmp.path().join("ssh.log");
+    let fake = record_ssh(&bin, "ssh", &log);
+    let _cmd = EnvGuard::set(
+        "GIT_SSH_COMMAND",
+        &format!("{} -i /tmp/key", fake.display()),
+    );
+    let _git_ssh = EnvGuard::set("GIT_SSH", "");
+    let ctx = ssh_repo(tmp.path());
+    let _ = fetch(&ctx, Some("origin"));
+    let logged = std::fs::read_to_string(&log).unwrap();
+    let lines: Vec<&str> = logged.lines().collect();
+    let position = |needle: &str| {
+        lines
+            .iter()
+            .position(|line| *line == needle)
+            .unwrap_or(usize::MAX)
+    };
+    assert!(
+        position("-o") < position("-i"),
+        "BatchMode option must precede user options: {lines:?}"
+    );
+    assert!(
+        position("BatchMode=yes") < position("-i"),
+        "BatchMode=yes must be the first -o value: {lines:?}"
+    );
+    assert!(logged.contains("/tmp/key"), "user args kept: {logged:?}");
 }

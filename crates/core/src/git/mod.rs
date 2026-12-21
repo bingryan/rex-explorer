@@ -41,8 +41,9 @@ pub use repo::{
 };
 pub use status::{ChangeKind, FileChange, GitStatus};
 pub use sync::{
-    PullOutcome, PullStrategy, PushResult, SyncOptions, branch_remote, fetch, fetch_all,
-    preferred_pull_strategy, pull, push, push_destination, remotes,
+    PullOutcome, PullStrategy, PushResult, SyncOptions, branch_remote, default_push_remote, fetch,
+    fetch_all, preferred_pull_strategy, pull, push, push_destination, push_prefers_upstream,
+    push_with_destination, remotes,
 };
 pub use worktree::{
     IGNORED_DISPLAY_CAP, IGNORED_WALK_MAX_ENTRIES, IgnoredDigest, IgnoredEntries, IgnoredExample,

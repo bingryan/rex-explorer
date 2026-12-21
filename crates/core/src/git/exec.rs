@@ -5,13 +5,14 @@
 //! timeout, process-group kill on timeout, and capped stdout/stderr drained
 //! on threads so the child can never deadlock on a full pipe.
 
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use super::error::GitError;
@@ -76,6 +77,7 @@ pub struct GitCommand<'a> {
     stdin: Option<Vec<u8>>,
     kind: GitAccess,
     kill_on_cap: bool,
+    network: bool,
     cancel: Option<CancelToken>,
 }
 
@@ -90,6 +92,7 @@ impl<'a> GitCommand<'a> {
             stdin: None,
             kind: GitAccess::Read,
             kill_on_cap: false,
+            network: false,
             cancel: None,
         }
     }
@@ -157,6 +160,14 @@ impl<'a> GitCommand<'a> {
         self
     }
 
+    /// Mark the command as a network operation (`fetch`, `pull`, `push`).
+    /// Only network commands resolve the user's SSH command and enforce
+    /// non-interactive `BatchMode=yes`.
+    pub fn network(mut self, enabled: bool) -> Self {
+        self.network = enabled;
+        self
+    }
+
     /// Cancel the command cooperatively: the process group is killed and the
     /// command returns [`GitError::Cancelled`].
     pub fn cancel_token(mut self, token: CancelToken) -> Self {
@@ -201,13 +212,11 @@ impl<'a> GitCommand<'a> {
             })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        match resolve_ssh_command(self.repo) {
-            Some(ssh_command) => {
-                command.env("GIT_SSH_COMMAND", ssh_command);
-            }
-            None => {
-                command.env_remove("GIT_SSH_COMMAND");
-            }
+        command.env_remove("GIT_SSH_COMMAND");
+        if self.network
+            && let Some(ssh_command) = resolve_ssh_command(self.repo)
+        {
+            command.env("GIT_SSH_COMMAND", ssh_command);
         }
         command.env_remove("SSH_ASKPASS");
         if self.kind == GitAccess::Read {
@@ -374,7 +383,88 @@ fn config_ssh_command(repo: &Path) -> Option<OsString> {
     Some(OsString::from(value))
 }
 
-/// Resolve the user's SSH command in Git's order and append
+/// Cache of `core.sshCommand` probes keyed by repository path for the
+/// process lifetime. `GIT_SSH_COMMAND`/`GIT_SSH` stay read live because they
+/// are free to inspect and may change between calls.
+static SSH_CONFIG_CACHE: LazyLock<Mutex<HashMap<PathBuf, Option<OsString>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn cached_config_ssh_command(repo: &Path) -> Option<OsString> {
+    if let Ok(cache) = SSH_CONFIG_CACHE.lock()
+        && let Some(value) = cache.get(repo)
+    {
+        return value.clone();
+    }
+    let value = config_ssh_command(repo);
+    if let Ok(mut cache) = SSH_CONFIG_CACHE.lock() {
+        cache.insert(repo.to_path_buf(), value.clone());
+    }
+    value
+}
+
+/// Insert `-o BatchMode=yes` so it wins over the user's own options: ssh
+/// keeps the first value it sees. When the command's program parses as plain
+/// `ssh` the option is placed right after the program; for a script wrapper
+/// (whose program is not `ssh`) parsing arguments reliably is impossible, so
+/// the option is appended as before and the wrapper is responsible for not
+/// overriding it.
+fn with_batch_mode(command: OsString) -> OsString {
+    let text = command.to_string_lossy();
+    if let Some((end, program)) = command_program(&text)
+        && is_plain_ssh(OsStr::new(&program))
+    {
+        let mut out = String::with_capacity(text.len() + 19);
+        out.push_str(&text[..end]);
+        out.push_str(" -o BatchMode=yes");
+        out.push_str(&text[end..]);
+        return OsString::from(out);
+    }
+    let mut command = command;
+    command.push(" -o BatchMode=yes");
+    command
+}
+
+/// Parse the program token of a shell-style command string. Returns the byte
+/// offset just past the token and the unquoted program text.
+fn command_program(command: &str) -> Option<(usize, String)> {
+    let start = command.len() - command.trim_start().len();
+    let rest = &command[start..];
+    let first = rest.chars().next()?;
+    if first == '\'' || first == '"' {
+        let quote = first;
+        let mut program = String::new();
+        let mut escaped = false;
+        let mut end = None;
+        let body_start = start + first.len_utf8();
+        for (offset, ch) in command[body_start..].char_indices() {
+            let absolute = body_start + offset;
+            if quote == '"' && escaped {
+                program.push(ch);
+                escaped = false;
+                continue;
+            }
+            if quote == '"' && ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if ch == quote {
+                end = Some(absolute + ch.len_utf8());
+                break;
+            }
+            program.push(ch);
+        }
+        Some((end?, program))
+    } else {
+        let end = rest
+            .char_indices()
+            .find(|(_, ch)| ch.is_whitespace())
+            .map(|(offset, _)| start + offset)
+            .unwrap_or(command.len());
+        Some((end, command[start..end].to_string()))
+    }
+}
+
+/// Resolve the user's SSH command in Git's order and enforce
 /// `-o BatchMode=yes` so SSH fails instead of prompting:
 /// `GIT_SSH_COMMAND` → `core.sshCommand` → `GIT_SSH` → plain `ssh`.
 ///
@@ -385,14 +475,10 @@ fn config_ssh_command(repo: &Path) -> Option<OsString> {
 /// wrapper's responsibility.
 fn resolve_ssh_command(repo: &Path) -> Option<OsString> {
     if let Some(existing) = std::env::var_os("GIT_SSH_COMMAND").filter(|value| !value.is_empty()) {
-        let mut command = existing;
-        command.push(" -o BatchMode=yes");
-        return Some(command);
+        return Some(with_batch_mode(existing));
     }
-    if let Some(config) = config_ssh_command(repo) {
-        let mut command = config;
-        command.push(" -o BatchMode=yes");
-        return Some(command);
+    if let Some(config) = cached_config_ssh_command(repo) {
+        return Some(with_batch_mode(config));
     }
     if let Some(git_ssh) = std::env::var_os("GIT_SSH").filter(|value| !value.is_empty()) {
         if is_plain_ssh(&git_ssh) {
@@ -428,8 +514,16 @@ pub fn sanitize_remote_urls(text: &str) -> String {
             .unwrap_or(text.len());
         let authority = &text[authority_start..authority_end];
         if let Some(at) = authority.rfind('@') {
+            let userinfo = &authority[..at];
             out.push_str(&text[scheme_start..authority_start]);
-            out.push_str(&authority[at + 1..]);
+            if userinfo.contains(':') {
+                // Colon userinfo is credentials (user:password); strip it entirely.
+                out.push_str(&authority[at + 1..]);
+            } else {
+                // Colon-less userinfo could be a disguised host; keep the visible shape as ***@host.
+                out.push_str("***@");
+                out.push_str(&authority[at + 1..]);
+            }
         } else {
             out.push_str(&text[scheme_start..authority_end]);
         }

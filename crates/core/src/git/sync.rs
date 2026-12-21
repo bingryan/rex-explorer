@@ -125,29 +125,81 @@ fn run_network(
     args: Vec<String>,
     opts: &SyncOptions,
 ) -> Result<(), GitError> {
-    let mut command = GitCommand::write(&ctx.root, args).timeout(opts.timeout);
+    let mut command = GitCommand::write(&ctx.root, args)
+        .timeout(opts.timeout)
+        .network(true);
     if let Some(cancel) = opts.cancel.clone() {
         command = command.cancel_token(cancel);
     }
     command.run().map(|_| ())
 }
 
-/// The user's `pull.rebase` preference, used only to pre-select a choice in
-/// the diverged-pull picker.
-pub fn preferred_pull_strategy(ctx: &RepositoryContext) -> PullStrategy {
-    let Ok((code, out, _)) = GitCommand::read(&ctx.root, ["config", "--get", "pull.rebase"])
+/// Read one config key from any Git config scope. Probe failures are
+/// reported as `GitError::Failed`; a missing key is `None`.
+fn config_value(ctx: &RepositoryContext, key: &str) -> Result<Option<String>, GitError> {
+    let (code, out, stderr) = GitCommand::read(&ctx.root, ["config", "--get", key])
+        .timeout(TIMEOUT_PROBE)
+        .run_unchecked()?;
+    match code {
+        Some(0) => {
+            if out.truncated {
+                return Err(GitError::Parse {
+                    what: "git config",
+                    detail: format!("{key} output truncated"),
+                });
+            }
+            let value = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            Ok((!value.is_empty()).then_some(value))
+        }
+        Some(1) => Ok(None),
+        _ => Err(GitError::Failed { code, stderr }),
+    }
+}
+
+/// Read one boolean config key (`git config --bool --get`).
+fn config_bool(ctx: &RepositoryContext, key: &str) -> Option<bool> {
+    let (code, out, _) = GitCommand::read(&ctx.root, ["config", "--bool", "--get", key])
         .timeout(TIMEOUT_PROBE)
         .run_unchecked()
-    else {
+        .ok()?;
+    if code != Some(0) || out.truncated {
+        return None;
+    }
+    match String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "true" | "yes" | "on" | "1" => Some(true),
+        "false" | "no" | "off" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// Resolve `branch.<branch>.rebase` first, then `pull.rebase`.
+fn pull_rebase_value(ctx: &RepositoryContext, branch: Option<&str>) -> Option<String> {
+    if let Some(branch) = branch
+        && let Ok(Some(value)) = branch_config_value(ctx, branch, "rebase")
+    {
+        return Some(value);
+    }
+    config_value(ctx, "pull.rebase").ok().flatten()
+}
+
+/// The user's `pull.rebase` preference, used only to pre-select a choice in
+/// the diverged-pull picker. `branch.<name>.rebase` wins over `pull.rebase`.
+pub fn preferred_pull_strategy(ctx: &RepositoryContext) -> PullStrategy {
+    let branch = match &ctx.head {
+        Head::Branch(branch) | Head::Unborn(branch) => Some(branch.as_str()),
+        Head::Detached(_) => None,
+    };
+    let Some(value) = pull_rebase_value(ctx, branch) else {
         return PullStrategy::Rebase;
     };
-    if code != Some(0) || out.truncated {
-        return PullStrategy::Rebase;
-    }
-    let value = String::from_utf8_lossy(&out.stdout)
-        .trim()
-        .to_ascii_lowercase();
-    if matches!(value.as_str(), "false" | "no" | "off" | "0") {
+    if matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "false" | "no" | "off" | "0"
+    ) {
         PullStrategy::Merge
     } else {
         PullStrategy::Rebase
@@ -377,11 +429,27 @@ pub fn pull_with(
     if branch_config_value(ctx, &branch, "merge")?.is_none() {
         return Err(GitError::NoUpstream { branch });
     }
+    let pull_remote = match branch_config_value(ctx, &branch, "remote")? {
+        Some(remote) if remote == "." => None,
+        Some(remote) => Some(remote),
+        None => Some("origin".to_string()),
+    };
+    if let Some(remote) = pull_remote {
+        validate_remote(&remote)?;
+        refuse_local_branch_fetches(ctx, std::slice::from_ref(&remote))?;
+        if config_bool(ctx, "fetch.pruneTags") == Some(true)
+            || config_bool(ctx, &format!("remote.{remote}.pruneTags")) == Some(true)
+        {
+            return Err(failed(format!(
+                "refusing to pull {branch}: fetch.pruneTags or remote.{remote}.pruneTags is enabled and pull would prune local-only tags — disable pruneTags or pull in a terminal"
+            )));
+        }
+    }
     let before = head_oid(ctx);
     let args: Vec<String> = match strategy {
         PullStrategy::FastForward => vec!["pull".into(), "--no-rebase".into(), "--ff-only".into()],
         PullStrategy::Rebase => {
-            let rebase = if pull_rebase_is_merges(ctx) {
+            let rebase = if pull_rebase_is_merges(ctx, &branch) {
                 "--rebase=merges"
             } else {
                 "--rebase"
@@ -429,19 +497,11 @@ pub fn pull_with(
     }
 }
 
-/// Whether `pull.rebase=merges` is configured.
-fn pull_rebase_is_merges(ctx: &RepositoryContext) -> bool {
-    let Ok((code, out, _)) = GitCommand::read(&ctx.root, ["config", "--get", "pull.rebase"])
-        .timeout(TIMEOUT_PROBE)
-        .run_unchecked()
-    else {
-        return false;
-    };
-    code == Some(0)
-        && !out.truncated
-        && String::from_utf8_lossy(&out.stdout)
-            .trim()
-            .eq_ignore_ascii_case("merges")
+/// Whether `branch.<branch>.rebase` or `pull.rebase` selects `merges`
+/// (accepting the `m` shorthand, case-insensitive).
+fn pull_rebase_is_merges(ctx: &RepositoryContext, branch: &str) -> bool {
+    pull_rebase_value(ctx, Some(branch))
+        .is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "merges" | "m"))
 }
 
 fn is_non_fast_forward(stderr: &str) -> bool {
@@ -493,6 +553,47 @@ pub fn push_destination(
     }
 }
 
+/// Default push remote for `branch`: `branch.<branch>.remote` (unless
+/// `.`), then `remote.pushDefault`, then `origin` when it is configured.
+pub fn default_push_remote(
+    ctx: &RepositoryContext,
+    branch: &str,
+) -> Result<Option<String>, GitError> {
+    validate_branch(branch)?;
+    if let Some(remote) = branch_config_value(ctx, branch, "remote")?.filter(|remote| remote != ".")
+    {
+        return Ok(Some(remote));
+    }
+    if let Some(remote) = config_value(ctx, "remote.pushDefault")? {
+        return Ok(Some(remote));
+    }
+    let list = remotes(ctx)?;
+    Ok(list.into_iter().find(|remote| remote == "origin"))
+}
+
+/// Whether `push.default=upstream` (or `tracking`) prefers pushing to the
+/// configured upstream branch instead of a same-named new branch.
+pub fn push_prefers_upstream(ctx: &RepositoryContext) -> bool {
+    config_value(ctx, "push.default")
+        .ok()
+        .flatten()
+        .is_some_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "upstream" | "tracking"
+            )
+        })
+}
+
+fn refuse_mirror_push(ctx: &RepositoryContext, remote: &str) -> Result<(), GitError> {
+    if config_bool(ctx, &format!("remote.{remote}.mirror")) == Some(true) {
+        return Err(failed(format!(
+            "refusing to push to {remote}: remote.{remote}.mirror=true mirrors every ref and cannot be combined with a single-branch push — push from a terminal instead"
+        )));
+    }
+    Ok(())
+}
+
 /// Push the current branch. Without an upstream, returns
 /// [`GitError::NoUpstream`] unless `set_upstream` is true, in which case
 /// `push -u <remote> <branch>` is used. Never forces.
@@ -510,6 +611,19 @@ pub fn push_with(
     set_upstream: bool,
     opts: &SyncOptions,
 ) -> Result<PushResult, GitError> {
+    push_with_destination(ctx, remote, None, set_upstream, opts)
+}
+
+/// Push the current branch to an explicit destination branch (same as
+/// `refs/heads/<branch>:refs/heads/<destination>`), or resolve the
+/// destination from the upstream when `destination` is `None`.
+pub fn push_with_destination(
+    ctx: &RepositoryContext,
+    remote: Option<&str>,
+    destination: Option<&str>,
+    set_upstream: bool,
+    opts: &SyncOptions,
+) -> Result<PushResult, GitError> {
     let branch = branch_name(ctx, "push")?.to_string();
     in_progress::refuse_in_progress(ctx, "push")?;
     let configured_remote =
@@ -522,7 +636,13 @@ pub fn push_with(
         }
         None => {
             if let Some(remote) = configured_remote.clone() {
+                validate_remote(&remote)?;
                 remote
+            } else if let Some(remote) = config_value(ctx, "remote.pushDefault")? {
+                validate_remote(&remote)?;
+                remote
+            } else if let Some(origin) = list.iter().find(|remote| *remote == "origin") {
+                origin.clone()
             } else if list.len() == 1 {
                 list[0].clone()
             } else if list.len() > 1 {
@@ -537,7 +657,14 @@ pub fn push_with(
     if !set_upstream && !has_upstream {
         return Err(GitError::NoUpstream { branch });
     }
-    let destination = push_destination(ctx, &branch, &chosen_remote)?;
+    let destination = match destination {
+        Some(destination) => {
+            validate_branch(destination)?;
+            destination.to_string()
+        }
+        None => push_destination(ctx, &branch, &chosen_remote)?,
+    };
+    refuse_mirror_push(ctx, &chosen_remote)?;
     let mut args = vec!["push".to_string()];
     if set_upstream {
         args.push("-u".to_string());

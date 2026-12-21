@@ -8,8 +8,8 @@ use rex_explorer_core::git::exec::GitCommand;
 use rex_explorer_core::git::in_progress::{InProgressKind, abort_operation, detect};
 use rex_explorer_core::git::repo::discover;
 use rex_explorer_core::git::sync::{
-    PullOutcome, PullStrategy, branch_remote, fetch, fetch_all, preferred_pull_strategy, pull,
-    push, remotes,
+    PullOutcome, PullStrategy, SyncOptions, branch_remote, default_push_remote, fetch, fetch_all,
+    preferred_pull_strategy, pull, push, push_with_destination, remotes,
 };
 
 fn bare_remote(path: &Path) {
@@ -358,13 +358,13 @@ fn multiple_remotes_are_listed_and_explicit_remote_is_used() {
     let repo = tmp.path().join("repo");
     init_empty_repo(&repo);
     commit_file(&repo, "a.txt", "a\n", "init", 1_704_067_200);
-    git_ok(&repo, &["remote", "add", "origin", first.to_str().unwrap()]);
+    git_ok(&repo, &["remote", "add", "alpha", first.to_str().unwrap()]);
     git_ok(
         &repo,
         &["remote", "add", "upstream", second.to_str().unwrap()],
     );
     let ctx = discover(&repo).unwrap();
-    assert_eq!(remotes(&ctx).unwrap(), vec!["origin", "upstream"]);
+    assert_eq!(remotes(&ctx).unwrap(), vec!["alpha", "upstream"]);
     assert_eq!(branch_remote(&ctx).unwrap(), None);
     let err = push(&ctx, None, true).expect_err("must pick a remote");
     assert!(err.to_string().contains("multiple remotes"), "{err}");
@@ -396,6 +396,24 @@ fn preferred_pull_strategy_reads_config_for_preselect_only() {
     assert_eq!(preferred_pull_strategy(&ctx), PullStrategy::Rebase);
     git_ok(&fixture.worker, &["config", "pull.rebase", "false"]);
     assert_eq!(preferred_pull_strategy(&ctx), PullStrategy::Merge);
+
+    // branch.<name>.rebase wins over pull.rebase; merges and m mean rebase.
+    git_ok(&fixture.worker, &["config", "pull.rebase", "false"]);
+    git_ok(&fixture.worker, &["config", "branch.main.rebase", "merges"]);
+    assert_eq!(preferred_pull_strategy(&ctx), PullStrategy::Rebase);
+    git_ok(&fixture.worker, &["config", "branch.main.rebase", "M"]);
+    assert_eq!(preferred_pull_strategy(&ctx), PullStrategy::Rebase);
+    git_ok(&fixture.worker, &["config", "branch.main.rebase", "false"]);
+    git_ok(&fixture.worker, &["config", "pull.rebase", "true"]);
+    assert_eq!(preferred_pull_strategy(&ctx), PullStrategy::Merge);
+    git_ok(
+        &fixture.worker,
+        &["config", "--unset", "branch.main.rebase"],
+    );
+    git_ok(&fixture.worker, &["config", "pull.rebase", "m"]);
+    assert_eq!(preferred_pull_strategy(&ctx), PullStrategy::Rebase);
+    git_ok(&fixture.worker, &["config", "pull.rebase", "MERGES"]);
+    assert_eq!(preferred_pull_strategy(&ctx), PullStrategy::Rebase);
 }
 
 #[test]
@@ -570,5 +588,257 @@ fn fetch_never_prunes_local_only_tags() {
         rev_parse(&fixture.worker, "refs/tags/local-only").as_deref(),
         Some(head.as_str()),
         "fetch prune must not delete local-only tags"
+    );
+}
+
+#[test]
+fn pull_refuses_mirror_refspec_that_writes_local_branches() {
+    let Some(fixture) = SyncFixture::new() else {
+        return;
+    };
+    git_ok(&fixture.worker, &["checkout", "-q", "-b", "keep"]);
+    let local = fixture.commit_local("l.txt", "l\n", "unpushed", 1_704_067_260);
+    git_ok(&fixture.worker, &["checkout", "-q", "main"]);
+    git_ok(
+        &fixture.worker,
+        &[
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/heads/*",
+        ],
+    );
+    git_ok(&fixture.worker, &["config", "fetch.prune", "true"]);
+    let ctx = discover(&fixture.worker).unwrap();
+    let err = pull(&ctx, PullStrategy::FastForward).expect_err("pull must refuse mirror refspec");
+    let message = err.to_string();
+    assert!(
+        message.contains("this remote writes local branches"),
+        "{message}"
+    );
+    assert!(
+        message.contains("+refs/heads/*:refs/heads/*"),
+        "message must name the refspec: {message}"
+    );
+    assert_eq!(
+        rev_parse(&fixture.worker, "refs/heads/keep").as_deref(),
+        Some(local.as_str()),
+        "pull must not prune the local-only branch"
+    );
+}
+
+#[test]
+fn pull_refuses_when_prune_tags_would_delete_local_tags() {
+    let Some(fixture) = SyncFixture::new() else {
+        return;
+    };
+    let head = rev_parse(&fixture.worker, "HEAD").unwrap();
+    git_ok(&fixture.worker, &["tag", "local-only"]);
+    fixture.commit_upstream("u.txt", "u\n", "upstream commit", 1_704_067_260);
+    let ctx = discover(&fixture.worker).unwrap();
+
+    for (key, value) in [
+        ("fetch.pruneTags", "true"),
+        ("remote.origin.pruneTags", "true"),
+    ] {
+        if key == "remote.origin.pruneTags" {
+            git_ok(&fixture.worker, &["config", "--unset", "fetch.pruneTags"]);
+        }
+        git_ok(&fixture.worker, &["config", key, value]);
+        let err = pull(&ctx, PullStrategy::FastForward).expect_err("pruneTags must be refused");
+        let message = err.to_string();
+        assert!(message.contains("pruneTags"), "{message}");
+        assert!(
+            message.contains("local-only tags"),
+            "must explain the risk: {message}"
+        );
+        assert_eq!(
+            rev_parse(&fixture.worker, "refs/tags/local-only").as_deref(),
+            Some(head.as_str()),
+            "local-only tag must survive the refused pull"
+        );
+        assert_eq!(
+            rev_parse(&fixture.worker, "HEAD").as_deref(),
+            Some(head.as_str()),
+            "refused pull must not move HEAD"
+        );
+    }
+}
+
+fn add_local_merge_commit(fixture: &SyncFixture) {
+    git_ok(&fixture.worker, &["checkout", "-q", "-b", "side"]);
+    commit_file(
+        &fixture.worker,
+        "s.txt",
+        "s\n",
+        "side commit",
+        1_704_067_230,
+    );
+    git_ok(&fixture.worker, &["checkout", "-q", "main"]);
+    commit_file(
+        &fixture.worker,
+        "m.txt",
+        "m\n",
+        "main commit",
+        1_704_067_240,
+    );
+    git_ok(
+        &fixture.worker,
+        &["merge", "-q", "--no-ff", "-m", "merge side", "side"],
+    );
+}
+
+#[test]
+fn pull_rebase_honors_branch_rebase_config_and_m_shorthand() {
+    for (branch_rebase, pull_rebase) in [
+        (Some("merges"), Some("false")),
+        (None, Some("m")),
+        (Some("M"), Some("false")),
+    ] {
+        let Some(fixture) = SyncFixture::new() else {
+            return;
+        };
+        add_local_merge_commit(&fixture);
+        fixture.commit_upstream("u.txt", "u\n", "upstream commit", 1_704_067_260);
+        if let Some(value) = branch_rebase {
+            git_ok(&fixture.worker, &["config", "branch.main.rebase", value]);
+        }
+        if let Some(value) = pull_rebase {
+            git_ok(&fixture.worker, &["config", "pull.rebase", value]);
+        }
+        let ctx = discover(&fixture.worker).unwrap();
+        let outcome = pull(&ctx, PullStrategy::Rebase).unwrap();
+        assert_eq!(outcome, PullOutcome::Rebase);
+        let history = git_ok(&fixture.worker, &["rev-list", "--parents", "HEAD"]);
+        assert!(
+            history
+                .lines()
+                .any(|line| line.split_whitespace().count() == 3),
+            "branch.rebase={branch_rebase:?} pull.rebase={pull_rebase:?} must preserve the local merge commit:\n{history}"
+        );
+    }
+}
+
+#[test]
+fn push_new_branch_destination_sets_upstream() {
+    let Some(fixture) = SyncFixture::new() else {
+        return;
+    };
+    let main_before = rev_parse(&fixture.bare, "refs/heads/main");
+    git_ok(
+        &fixture.worker,
+        &["checkout", "-q", "-b", "feat", "origin/main"],
+    );
+    let local = fixture.commit_local("f.txt", "f\n", "feature commit", 1_704_067_260);
+    let ctx = discover(&fixture.worker).unwrap();
+    let result =
+        push_with_destination(&ctx, None, Some("feat"), true, &SyncOptions::default()).unwrap();
+    assert_eq!(result.remote, "origin");
+    assert_eq!(result.branch, "feat");
+    assert_eq!(result.destination, "feat");
+    assert!(result.set_upstream);
+    assert_eq!(
+        rev_parse(&fixture.bare, "refs/heads/feat").as_deref(),
+        Some(local.as_str())
+    );
+    assert_eq!(
+        rev_parse(&fixture.bare, "refs/heads/main"),
+        main_before,
+        "new branch push must leave the upstream branch untouched"
+    );
+    assert_eq!(
+        git_ok(
+            &fixture.worker,
+            &["config", "--local", "--get", "branch.feat.remote"]
+        )
+        .trim(),
+        "origin"
+    );
+    assert_eq!(
+        git_ok(
+            &fixture.worker,
+            &["config", "--local", "--get", "branch.feat.merge"]
+        )
+        .trim(),
+        "refs/heads/feat"
+    );
+}
+
+#[test]
+fn push_refuses_remote_configured_as_mirror() {
+    let Some(fixture) = SyncFixture::new() else {
+        return;
+    };
+    let remote_before = rev_parse(&fixture.bare, "refs/heads/main");
+    fixture.commit_local("w.txt", "w\n", "local commit", 1_704_067_260);
+    git_ok(&fixture.worker, &["config", "remote.origin.mirror", "true"]);
+    let ctx = discover(&fixture.worker).unwrap();
+    let err = push(&ctx, None, false).expect_err("mirror remote must be refused");
+    let message = err.to_string();
+    assert!(message.contains("refusing to push"), "{message}");
+    assert!(message.contains("mirror"), "{message}");
+    assert!(
+        !message.contains("--mirror can't be combined"),
+        "must not surface git's raw mirror/refspec error: {message}"
+    );
+    assert_eq!(
+        rev_parse(&fixture.bare, "refs/heads/main"),
+        remote_before,
+        "refused push writes nothing"
+    );
+}
+
+#[test]
+fn push_remote_prefers_upstream_then_push_default_then_origin() {
+    let tmp = tempfile::tempdir().unwrap();
+    if !git_available() {
+        return;
+    }
+    let origin_bare = tmp.path().join("origin.git");
+    let other_bare = tmp.path().join("other.git");
+    bare_remote(&origin_bare);
+    bare_remote(&other_bare);
+    let repo = tmp.path().join("repo");
+    init_empty_repo(&repo);
+    commit_file(&repo, "a.txt", "a\n", "init", 1_704_067_200);
+    git_ok(
+        &repo,
+        &["remote", "add", "origin", origin_bare.to_str().unwrap()],
+    );
+    git_ok(
+        &repo,
+        &["remote", "add", "other", other_bare.to_str().unwrap()],
+    );
+
+    git_ok(&repo, &["config", "remote.pushDefault", "other"]);
+    let ctx = discover(&repo).unwrap();
+    assert_eq!(
+        default_push_remote(&ctx, "main").unwrap().as_deref(),
+        Some("other"),
+        "remote.pushDefault beats origin"
+    );
+    push(&ctx, None, true).unwrap();
+    assert!(rev_parse(&other_bare, "refs/heads/main").is_some());
+    assert!(rev_parse(&origin_bare, "refs/heads/main").is_none());
+
+    git_ok(&repo, &["config", "--unset", "branch.main.remote"]);
+    git_ok(&repo, &["config", "--unset", "branch.main.merge"]);
+    git_ok(&repo, &["config", "branch.main.remote", "origin"]);
+    let ctx = discover(&repo).unwrap();
+    assert_eq!(
+        default_push_remote(&ctx, "main").unwrap().as_deref(),
+        Some("origin"),
+        "branch.<name>.remote beats remote.pushDefault"
+    );
+    push(&ctx, None, true).unwrap();
+    assert!(rev_parse(&origin_bare, "refs/heads/main").is_some());
+
+    git_ok(&repo, &["config", "--unset", "branch.main.remote"]);
+    git_ok(&repo, &["config", "--unset", "branch.main.merge"]);
+    git_ok(&repo, &["config", "remote.pushDefault", ""]);
+    let ctx = discover(&repo).unwrap();
+    assert_eq!(
+        default_push_remote(&ctx, "main").unwrap().as_deref(),
+        Some("origin"),
+        "origin is the final push default"
     );
 }

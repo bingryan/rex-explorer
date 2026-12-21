@@ -14,8 +14,8 @@ use anyhow::{Context, Result, bail};
 use rex_explorer_core::git::compare::CompareTarget;
 use rex_explorer_core::git::diff::DiffPair;
 use rex_explorer_core::git::in_progress::detect as detect_in_progress;
-use rex_explorer_core::git::repo::{Oid, RepoPath, RepoStamp, discover};
-use rex_explorer_core::git::sync::PullStrategy;
+use rex_explorer_core::git::repo::{Head, Oid, RepoPath, RepoStamp, discover};
+use rex_explorer_core::git::sync::{self, PullStrategy};
 
 pub mod input;
 pub mod layer;
@@ -942,13 +942,26 @@ fn perform_sync_action(
             if refuse_in_progress_action(state, now) {
                 return true;
             }
-            if state.repo.upstream.is_some() {
+            let destination_differs = match &state.repo.head {
+                Head::Branch(branch) => sync::default_push_remote(&state.repo, branch)
+                    .ok()
+                    .flatten()
+                    .and_then(|remote| {
+                        sync::push_destination(&state.repo, branch, &remote)
+                            .ok()
+                            .map(|destination| destination != *branch)
+                    })
+                    .unwrap_or(false),
+                _ => false,
+            };
+            if state.repo.upstream.is_some() && !destination_differs {
                 let _ = ops::submit_write(
                     state,
                     writer,
                     ops::WriteJob::Push {
                         repo: state.repo.clone(),
                         remote: None,
+                        destination: None,
                         set_upstream: false,
                         cancel: None,
                     },
