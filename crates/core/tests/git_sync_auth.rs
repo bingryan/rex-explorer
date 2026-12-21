@@ -96,6 +96,53 @@ fn sanitize_remote_urls_strips_userinfo_everywhere() {
 }
 
 #[test]
+fn sanitize_remote_urls_strips_tricky_userinfo_in_quotes_and_parens() {
+    let tricky = [
+        "it's-secret",
+        "p)secret",
+        "p@ss",
+        "user:pass",
+        "p%40ss",
+        "unicode-π-word",
+        ")'@:%40π",
+    ];
+    for candidate in tricky {
+        let url = format!("https://user:{candidate}@host.example/x.git/");
+        let bare_url = format!("https://user:{candidate}@host.example");
+        let cases = [
+            (
+                format!("unable to access '{url}': denied"),
+                "unable to access 'https://host.example/x.git/': denied".to_string(),
+            ),
+            (
+                format!("fatal: unable to access '{url}'"),
+                "fatal: unable to access 'https://host.example/x.git/'".to_string(),
+            ),
+            (
+                format!("({url})"),
+                "(https://host.example/x.git/)".to_string(),
+            ),
+            (
+                format!("unable to access '{bare_url}': denied"),
+                "unable to access 'https://host.example': denied".to_string(),
+            ),
+            (
+                format!("({bare_url})"),
+                "(https://host.example)".to_string(),
+            ),
+        ];
+        for (input, expected) in cases {
+            let sanitized = sanitize_remote_urls(&input);
+            assert_eq!(sanitized, expected, "input: {input:?}");
+            assert!(
+                !sanitized.contains(candidate),
+                "credential leaked from {input:?}: {sanitized:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn executor_sets_non_interactive_auth_environment() {
     let _lock = env_lock();
     let tmp = tempfile::tempdir().unwrap();

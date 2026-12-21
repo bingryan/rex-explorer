@@ -423,11 +423,7 @@ pub fn sanitize_remote_urls(text: &str) -> String {
         let authority_start = scheme_end + 3;
         let authority_end = text[authority_start..]
             .char_indices()
-            .find(|(_, ch)| {
-                ch.is_whitespace()
-                    || ch.is_control()
-                    || matches!(ch, '/' | '?' | '#' | '\'' | '"' | '<' | '>' | '`' | ')')
-            })
+            .find(|(_, ch)| ch.is_whitespace() || ch.is_control() || matches!(ch, '/' | '?' | '#'))
             .map(|(offset, _)| authority_start + offset)
             .unwrap_or(text.len());
         let authority = &text[authority_start..authority_end];
