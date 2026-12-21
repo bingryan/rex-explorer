@@ -39,7 +39,9 @@ pub use worktree::{
     ignored_walk_limit_label, list_worktrees, parse_ignored_entries, prune_worktrees,
     remove_worktree, worktree_summary,
 };
-pub use write::{commit, discard, stage, unstage};
+pub use write::{
+    checkout_branch, checkout_detached, cherry_pick, commit, discard, revert, stage, unstage,
+};
 
 /// Current branch for `root`, when it can be resolved without spawning a
 /// process: a symbolic `HEAD` (`ref: refs/heads/<name>`) or a worktree
