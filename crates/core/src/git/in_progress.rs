@@ -20,6 +20,8 @@ pub enum InProgressKind {
     CherryPick,
     Merge,
     Rebase,
+    Am,
+    Bisect,
 }
 
 impl InProgressKind {
@@ -30,6 +32,8 @@ impl InProgressKind {
             InProgressKind::CherryPick => "cherry-pick",
             InProgressKind::Merge => "merge",
             InProgressKind::Rebase => "rebase",
+            InProgressKind::Am => "am",
+            InProgressKind::Bisect => "bisect",
         }
     }
 
@@ -40,6 +44,27 @@ impl InProgressKind {
             InProgressKind::CherryPick => "Cherry-pick",
             InProgressKind::Merge => "Merge",
             InProgressKind::Rebase => "Rebase",
+            InProgressKind::Am => "am",
+            InProgressKind::Bisect => "bisect",
+        }
+    }
+
+    /// Whether this app can continue the operation in its own flow.
+    pub fn continue_available(self) -> bool {
+        !matches!(self, InProgressKind::Am | InProgressKind::Bisect)
+    }
+
+    /// Whether this app can abort the operation in its own flow.
+    pub fn abort_available(self) -> bool {
+        !matches!(self, InProgressKind::Am | InProgressKind::Bisect)
+    }
+
+    /// Banner hint for operations that must be finished in the terminal.
+    pub fn manual_hint(self) -> Option<&'static str> {
+        match self {
+            InProgressKind::Am => Some("finish it in the terminal"),
+            InProgressKind::Bisect => Some("finish with git bisect reset in the terminal"),
+            _ => None,
         }
     }
 }
@@ -55,18 +80,48 @@ pub struct InProgress {
 pub fn detect_in_git_dir(git_dir: &Path) -> Option<InProgress> {
     let has_file = |name: &str| git_dir.join(name).is_file();
     let has_dir = |name: &str| git_dir.join(name).is_dir();
-    let kind = if has_file("REVERT_HEAD") {
+    let kind = if has_dir("rebase-merge") {
+        InProgressKind::Rebase
+    } else if has_dir("rebase-apply") {
+        // `git am` sets rebase-apply/applying; a rebase-apply directory
+        // without it is the apply-backend rebase.
+        if has_file("rebase-apply/applying") {
+            InProgressKind::Am
+        } else {
+            InProgressKind::Rebase
+        }
+    } else if has_file("REBASE_HEAD") {
+        InProgressKind::Rebase
+    } else if has_file("REVERT_HEAD") {
         InProgressKind::Revert
     } else if has_file("CHERRY_PICK_HEAD") {
         InProgressKind::CherryPick
     } else if has_file("MERGE_HEAD") {
         InProgressKind::Merge
-    } else if has_dir("rebase-merge") || has_dir("rebase-apply") {
-        InProgressKind::Rebase
+    } else if has_dir("sequencer") {
+        sequencer_kind(git_dir)
+    } else if has_file("BISECT_LOG") {
+        InProgressKind::Bisect
     } else {
         return None;
     };
     Some(InProgress { kind })
+}
+
+/// Multi-commit cherry-pick/revert leaves `sequencer/` even without a
+/// `*_HEAD` file. The todo action tells the two apart.
+fn sequencer_kind(git_dir: &Path) -> InProgressKind {
+    let todo = std::fs::read_to_string(git_dir.join("sequencer/todo")).unwrap_or_default();
+    let first_action = todo
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('#'))
+        .and_then(|line| line.split_whitespace().next());
+    if first_action == Some("revert") {
+        InProgressKind::Revert
+    } else {
+        InProgressKind::CherryPick
+    }
 }
 
 /// Detect an in-progress operation for the repository context's worktree.
@@ -113,6 +168,12 @@ pub fn continue_operation(
     expected: InProgressKind,
 ) -> Result<(), GitError> {
     expect_operation(ctx, expected)?;
+    if let Some(hint) = expected.manual_hint() {
+        return Err(failed(format!(
+            "cannot continue {}; {hint}",
+            expected.command()
+        )));
+    }
     let conflicts = conflict_count(ctx)?;
     if conflicts > 0 {
         return Err(failed(format!(
@@ -136,5 +197,11 @@ pub fn continue_operation(
 /// Abort the in-progress operation and restore the pre-operation HEAD/tree.
 pub fn abort_operation(ctx: &RepositoryContext, expected: InProgressKind) -> Result<(), GitError> {
     expect_operation(ctx, expected)?;
+    if let Some(hint) = expected.manual_hint() {
+        return Err(failed(format!(
+            "cannot abort {}; {hint}",
+            expected.command()
+        )));
+    }
     run_operation(ctx, [expected.command(), "--abort"])
 }

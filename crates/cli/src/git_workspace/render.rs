@@ -314,6 +314,13 @@ fn banner_content(
     if col >= max_col {
         return (content, spans);
     }
+    if let Some(hint) = kind.manual_hint() {
+        let text = format!(" · {hint}");
+        let budget = max_col.saturating_sub(col);
+        let fitted = truncate_plain(&text, budget);
+        content.push_str(&palette.meta(&fitted));
+        return (content, spans);
+    }
     let conflict_text = match state.in_progress.conflicts {
         Some(1) => " · 1 conflict".to_string(),
         Some(count) => format!(" · {count} conflicts"),
@@ -326,7 +333,7 @@ fn banner_content(
     let continue_enabled = state.in_progress.continue_enabled();
     for (action, label, enabled) in [
         (BannerAction::Continue, "Continue", continue_enabled),
-        (BannerAction::Abort, "Abort", true),
+        (BannerAction::Abort, "Abort", kind.abort_available()),
     ] {
         if col + 3 + chars_len(label) > max_col {
             break;
@@ -4767,6 +4774,38 @@ mod tests {
         state.in_progress.kind = None;
         let banner = strip_ansi(rows_of(&render_frame(&state, 100, 12, false))[BANNER_ROW]);
         assert!(banner.trim().is_empty());
+    }
+
+    #[test]
+    fn banner_manual_operations_offer_no_continue_or_abort() {
+        let mut state = changes_state();
+        for (kind, hint) in [
+            (
+                InProgressKind::Am,
+                "am in progress · finish it in the terminal",
+            ),
+            (
+                InProgressKind::Bisect,
+                "bisect in progress · finish with git bisect reset in the terminal",
+            ),
+        ] {
+            state.in_progress = crate::git_workspace::state::InProgressState {
+                kind: Some(kind),
+                conflicts: Some(0),
+                generation: Some(1),
+                loading: false,
+            };
+            let frame = render_frame(&state, 120, 12, false);
+            let banner = strip_ansi(rows_of(&frame)[BANNER_ROW]);
+            assert!(banner.contains(hint), "{banner}");
+            assert!(!banner.contains("Continue"), "{banner}");
+            assert!(!banner.contains("Abort"), "{banner}");
+            assert_eq!(
+                banner_action_at(&state, 120, BANNER_ROW, 2),
+                None,
+                "no clickable actions for {kind:?}"
+            );
+        }
     }
 
     #[test]

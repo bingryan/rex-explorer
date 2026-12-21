@@ -327,3 +327,107 @@ fn mismatched_operation_kind_is_refused() {
     let err = abort_operation(&ctx, InProgressKind::CherryPick).expect_err("none");
     assert!(err.to_string().contains("no git operation"), "{err}");
 }
+
+#[test]
+fn rebase_r_merge_conflict_is_rebase_and_abort_restores() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    commit_file(&root, "s.txt", "base\n", "base", 1_704_067_200);
+    git_ok(&root, &["checkout", "-q", "-b", "feature"]);
+    commit_file(&root, "f1.txt", "f1\n", "c1", 1_704_067_260);
+    git_ok(&root, &["checkout", "-q", "-b", "side"]);
+    commit_file(&root, "s.txt", "side\n", "side", 1_704_067_320);
+    git_ok(&root, &["checkout", "-q", "feature"]);
+    commit_file(&root, "s.txt", "feature\n", "c2", 1_704_067_380);
+    let merged = git_raw(&root, &["merge", "side", "-m", "merge side"]);
+    assert!(!merged.status.success(), "merge must conflict");
+    std::fs::write(root.join("s.txt"), "merged\n").unwrap();
+    git_ok(&root, &["add", "s.txt"]);
+    commit_at(&root, "merge side", 1_704_067_440);
+    let feature_head = git_ok(&root, &["rev-parse", "HEAD"]).trim().to_string();
+    git_ok(&root, &["checkout", "-q", "main"]);
+    commit_file(&root, "m.txt", "main\n", "main", 1_704_067_500);
+    git_ok(&root, &["checkout", "-q", "feature"]);
+
+    let rebased = git_raw(&root, &["rebase", "-r", "main"]);
+    assert!(!rebased.status.success(), "rebase -r merge must conflict");
+    let ctx = discover(&root).unwrap();
+    assert!(
+        ctx.git_dir.join("MERGE_HEAD").exists(),
+        "stopping on a conflicting merge leaves MERGE_HEAD"
+    );
+    assert!(
+        ctx.git_dir.join("rebase-merge").is_dir(),
+        "rebase state dir exists alongside MERGE_HEAD"
+    );
+    assert_eq!(
+        detect(&ctx).map(|op| op.kind),
+        Some(InProgressKind::Rebase),
+        "rebase wins over MERGE_HEAD"
+    );
+    assert!(conflict_count(&ctx).unwrap() >= 1);
+
+    abort_operation(&ctx, InProgressKind::Rebase).unwrap();
+    assert!(detect(&ctx).is_none());
+    assert_eq!(
+        git_ok(&root, &["rev-parse", "HEAD"]).trim(),
+        feature_head,
+        "rebase abort restores the original branch tip"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("s.txt")).unwrap(),
+        "merged\n"
+    );
+    assert_eq!(git_ok(&root, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn am_in_progress_is_am_and_refuses_continue_and_abort() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    commit_file(&root, "a.txt", "base\n", "base", 1_704_067_200);
+    git_ok(&root, &["checkout", "-q", "-b", "feature"]);
+    commit_file(&root, "a.txt", "feature\n", "feature change", 1_704_067_260);
+    let patch = git_raw(&root, &["format-patch", "-1", "--stdout"]);
+    assert!(patch.status.success(), "format-patch must succeed");
+    let patch_path = tmp.path().join("change.patch");
+    std::fs::write(&patch_path, &patch.stdout).unwrap();
+    git_ok(&root, &["checkout", "-q", "main"]);
+    commit_file(&root, "a.txt", "main\n", "main change", 1_704_067_320);
+
+    let applied = git_raw(&root, &["am", patch_path.to_str().unwrap()]);
+    assert!(!applied.status.success(), "git am must conflict");
+    let ctx = discover(&root).unwrap();
+    assert!(
+        ctx.git_dir.join("rebase-apply/applying").is_file(),
+        "git am marks rebase-apply/applying"
+    );
+    assert_eq!(
+        detect(&ctx).map(|op| op.kind),
+        Some(InProgressKind::Am),
+        "git am is labeled am"
+    );
+    assert_eq!(conflict_count(&ctx).unwrap(), 0);
+
+    let err = continue_operation(&ctx, InProgressKind::Am).expect_err("no Continue for am");
+    assert!(err.to_string().contains("terminal"), "{err}");
+    let err = abort_operation(&ctx, InProgressKind::Am).expect_err("no Abort for am");
+    assert!(err.to_string().contains("terminal"), "{err}");
+    assert_eq!(
+        detect(&ctx).map(|op| op.kind),
+        Some(InProgressKind::Am),
+        "refusals leave git am intact"
+    );
+
+    git_ok(&root, &["am", "--abort"]);
+}

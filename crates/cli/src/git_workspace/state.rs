@@ -344,7 +344,7 @@ impl InProgressState {
     /// `Continue` is offered only when the operation is detected and no
     /// conflicted paths remain.
     pub fn continue_enabled(&self) -> bool {
-        self.kind.is_some() && self.conflicts == Some(0)
+        self.kind.is_some_and(|kind| kind.continue_available()) && self.conflicts == Some(0)
     }
 }
 
