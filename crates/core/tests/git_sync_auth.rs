@@ -1,0 +1,276 @@
+mod git_fixtures;
+
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use git_fixtures::*;
+use rex_explorer_core::git::exec::{GitCommand, sanitize_remote_urls};
+use rex_explorer_core::git::repo::{Head, RepositoryContext, discover};
+use rex_explorer_core::git::sync::{SyncOptions, fetch, fetch_with};
+use rex_explorer_core::git::{GIT_BIN_ENV, GitError};
+
+/// ETXTBSY-safe fake script: write a temp sibling, sync, chmod, rename.
+fn write_script(path: &Path, body: &str) {
+    let tmp = path.with_extension("tmp");
+    let mut file = std::fs::File::create(&tmp).unwrap();
+    std::io::Write::write_all(&mut file, body.as_bytes()).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::rename(&tmp, path).unwrap();
+}
+
+fn bare_remote(path: &Path) {
+    std::fs::create_dir_all(path).unwrap();
+    git_ok(path, &["init", "-q", "--bare", "-b", "main"]);
+}
+
+#[test]
+fn sanitize_remote_urls_strips_userinfo_everywhere() {
+    let _lock = env_lock();
+    assert_eq!(
+        sanitize_remote_urls("fatal: unable to access 'https://user:hunter2@host/x.git/': denied"),
+        "fatal: unable to access 'https://host/x.git/': denied"
+    );
+    assert_eq!(
+        sanitize_remote_urls("ssh://git@host/repo.git"),
+        "ssh://host/repo.git"
+    );
+    assert_eq!(
+        sanitize_remote_urls("a http://u:p@h1/x and b https://u2@h2/y"),
+        "a http://h1/x and b https://h2/y"
+    );
+    assert_eq!(
+        sanitize_remote_urls("plain /tmp/repo and git@github.com:org/repo.git"),
+        "plain /tmp/repo and git@github.com:org/repo.git"
+    );
+}
+
+#[test]
+fn executor_sets_non_interactive_auth_environment() {
+    let _lock = env_lock();
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = tmp.path().join("fake-git");
+    write_script(
+        &fake,
+        r#"#!/bin/sh
+printf 'TERM=%s\n' "$GIT_TERMINAL_PROMPT"
+printf 'GCM=%s\n' "$GCM_INTERACTIVE"
+printf 'ASKPASS=%s\n' "$GIT_ASKPASS"
+printf 'SSH_ASKPASS=%s\n' "${SSH_ASKPASS-unset}"
+printf 'SSH_REQ=%s\n' "$SSH_ASKPASS_REQUIRE"
+printf 'SSH_CMD=%s\n' "$GIT_SSH_COMMAND"
+exit 0
+"#,
+    );
+    let _bin = EnvGuard::set(GIT_BIN_ENV, fake.to_str().unwrap());
+    let _askpass = EnvGuard::set("GIT_ASKPASS", "/bin/echo");
+    let _ssh_askpass = EnvGuard::set("SSH_ASKPASS", "/bin/echo");
+    let _ssh = EnvGuard::set("GIT_SSH_COMMAND", "/opt/custom-ssh -i /tmp/key");
+    let out = GitCommand::read(tmp.path(), ["fetch", "origin"])
+        .run()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("TERM=0\n"), "{text}");
+    assert!(text.contains("GCM=never\n"), "{text}");
+    let askpass = text
+        .lines()
+        .find_map(|line| line.strip_prefix("ASKPASS="))
+        .unwrap();
+    assert!(
+        askpass.ends_with("/false") || askpass == "false",
+        "GIT_ASKPASS must be a failing helper: {askpass:?}"
+    );
+    assert!(text.contains("SSH_ASKPASS=unset\n"), "{text}");
+    assert!(text.contains("SSH_REQ=never\n"), "{text}");
+    assert!(
+        text.contains("SSH_CMD=/opt/custom-ssh -i /tmp/key -o BatchMode=yes\n"),
+        "user GIT_SSH_COMMAND must be kept and appended to: {text}"
+    );
+
+    {
+        let _empty_ssh = EnvGuard::set("GIT_SSH_COMMAND", "");
+        let out = GitCommand::read(tmp.path(), ["fetch", "origin"])
+            .run()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.contains("SSH_CMD=ssh -o BatchMode=yes\n"),
+            "default ssh command must enable BatchMode: {text}"
+        );
+    }
+}
+
+#[test]
+fn unreachable_remote_fails_fast() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    commit_file(&root, "a.txt", "a\n", "init", 1_704_067_200);
+    git_ok(
+        &root,
+        &["remote", "add", "origin", "http://127.0.0.1:9/x.git"],
+    );
+    let ctx = discover(&root).unwrap();
+    let started = Instant::now();
+    let err = fetch_with(
+        &ctx,
+        Some("origin"),
+        &SyncOptions::with_timeout(Duration::from_secs(5)),
+    )
+    .expect_err("unreachable remote must fail");
+    assert!(
+        !matches!(err, GitError::Timeout { .. }),
+        "must fail fast, not time out: {err:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "unreachable remote took {:?}",
+        started.elapsed()
+    );
+    assert!(!err.to_string().is_empty());
+}
+
+#[test]
+fn auth_failure_is_clear_and_credentials_never_surface() {
+    let _lock = env_lock();
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = RepositoryContext {
+        root: tmp.path().to_path_buf(),
+        git_dir: tmp.path().join(".git"),
+        head: Head::Branch("main".into()),
+        upstream: None,
+    };
+
+    let fake = tmp.path().join("fake-auth");
+    write_script(
+        &fake,
+        r#"#!/bin/sh
+printf "fatal: Authentication failed for 'https://user:hunter2@host/x.git/'\n" >&2
+exit 128
+"#,
+    );
+    {
+        let _bin = EnvGuard::set(GIT_BIN_ENV, fake.to_str().unwrap());
+        let err = fetch(&ctx, Some("origin")).expect_err("auth fails");
+        assert!(
+            matches!(err, GitError::AuthenticationRequired),
+            "expected AuthenticationRequired, got {err:?}"
+        );
+        let message = err.to_string();
+        assert!(
+            message.contains("authentication required"),
+            "missing clear auth message: {message}"
+        );
+        assert!(
+            message.contains("git fetch"),
+            "must point at terminal fetch: {message}"
+        );
+        assert!(!message.contains("hunter2"), "{message}");
+        assert!(!message.contains("user:"), "{message}");
+        assert!(!message.contains("https://"), "{message}");
+    }
+
+    let fake_failed = tmp.path().join("fake-failed");
+    write_script(
+        &fake_failed,
+        r#"#!/bin/sh
+printf "fatal: unable to access 'https://user:hunter2@host/x.git/': Could not resolve host: host\n" >&2
+exit 128
+"#,
+    );
+    {
+        let _bin = EnvGuard::set(GIT_BIN_ENV, fake_failed.to_str().unwrap());
+        let err = fetch(&ctx, Some("origin")).expect_err("network failure");
+        assert!(
+            matches!(err, GitError::Failed { .. }),
+            "expected Failed, got {err:?}"
+        );
+        let message = err.to_string();
+        assert!(!message.contains("hunter2"), "{message}");
+        assert!(!message.contains("user:"), "{message}");
+        assert!(
+            message.contains("https://host/x.git/"),
+            "sanitized URL should remain: {message}"
+        );
+    }
+
+    let fake_sleep = tmp.path().join("fake-sleep");
+    write_script(&fake_sleep, "#!/bin/sh\nsleep 5\n");
+    {
+        let _bin = EnvGuard::set(GIT_BIN_ENV, fake_sleep.to_str().unwrap());
+        let err = GitCommand::read(tmp.path(), ["fetch", "https://user:hunter2@host/x.git"])
+            .timeout(Duration::from_millis(200))
+            .run()
+            .expect_err("times out");
+        assert!(matches!(err, GitError::Timeout { .. }), "{err:?}");
+        let message = err.to_string();
+        assert!(!message.contains("hunter2"), "{message}");
+        assert!(message.contains("https://host/x.git"), "{message}");
+    }
+}
+
+#[test]
+fn fake_ssh_timeout_kills_the_process_group() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let bare = tmp.path().join("origin.git");
+    bare_remote(&bare);
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    commit_file(&root, "a.txt", "a\n", "init", 1_704_067_200);
+    git_ok(
+        &root,
+        &["remote", "add", "origin", "ssh://example.invalid/repo.git"],
+    );
+    let pid_file = tmp.path().join("ssh-child.pid");
+    let fake_ssh = tmp.path().join("fake-ssh");
+    write_script(
+        &fake_ssh,
+        &format!(
+            "#!/bin/sh\nsleep 30 &\necho $! > '{}'\nwait\n",
+            pid_file.display()
+        ),
+    );
+    let _ssh = EnvGuard::set("GIT_SSH_COMMAND", fake_ssh.to_str().unwrap());
+    let ctx = discover(&root).unwrap();
+    let err = fetch_with(
+        &ctx,
+        Some("origin"),
+        &SyncOptions::with_timeout(Duration::from_millis(1500)),
+    )
+    .expect_err("fake ssh must time out");
+    assert!(
+        matches!(err, GitError::Timeout { .. }),
+        "expected Timeout, got {err:?}"
+    );
+    let pid = std::fs::read_to_string(&pid_file)
+        .expect("ssh child pid recorded")
+        .trim()
+        .to_string();
+    assert!(!pid.is_empty());
+    let mut dead = false;
+    for _ in 0..200 {
+        let status = std::process::Command::new("kill")
+            .args(["-0", &pid])
+            .status()
+            .expect("kill spawns");
+        if !status.success() {
+            dead = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(dead, "ssh child {pid} survived the process-group kill");
+}

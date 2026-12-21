@@ -157,6 +157,10 @@ impl<'a> GitCommand<'a> {
             .arg(self.repo)
             .args(&self.args)
             .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GCM_INTERACTIVE", "never")
+            .env("GIT_ASKPASS", failing_askpass())
+            .env("SSH_ASKPASS_REQUIRE", "never")
+            .env("GIT_SSH_COMMAND", ssh_command_with_batch_mode())
             .env("LC_ALL", "C")
             .env("GIT_PAGER", "cat")
             .env("GIT_EDITOR", "true")
@@ -168,6 +172,7 @@ impl<'a> GitCommand<'a> {
             })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        command.env_remove("SSH_ASKPASS");
         if self.kind == GitAccess::Read {
             command.env("GIT_OPTIONAL_LOCKS", "0");
         }
@@ -248,12 +253,76 @@ impl<'a> GitCommand<'a> {
     }
 
     fn display_args(&self) -> String {
-        self.args
+        let joined = self
+            .args
             .iter()
             .map(|a| a.to_string_lossy())
             .collect::<Vec<_>>()
-            .join(" ")
+            .join(" ");
+        sanitize_remote_urls(&joined)
     }
+}
+
+/// A helper that always fails, so Git never opens a credential prompt.
+fn failing_askpass() -> &'static str {
+    if Path::new("/bin/false").exists() {
+        "/bin/false"
+    } else {
+        "false"
+    }
+}
+
+/// Append `-o BatchMode=yes` to the user's `GIT_SSH_COMMAND` (or use plain
+/// `ssh` when unset) so SSH fails instead of prompting.
+fn ssh_command_with_batch_mode() -> OsString {
+    match std::env::var_os("GIT_SSH_COMMAND").filter(|value| !value.is_empty()) {
+        Some(existing) => {
+            let mut command = existing;
+            command.push(" -o BatchMode=yes");
+            command
+        }
+        None => OsString::from("ssh -o BatchMode=yes"),
+    }
+}
+
+/// Remove credentials from every `scheme://...` URL in text.
+/// Applied before any Git stderr, error, timeout argument list, notice, or
+/// JSON output so credentials never surface.
+pub fn sanitize_remote_urls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    while let Some(relative) = text[cursor..].find("://") {
+        let scheme_end = cursor + relative;
+        let mut scheme_start = scheme_end;
+        for (offset, ch) in text[cursor..scheme_end].char_indices().rev() {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.') {
+                scheme_start = cursor + offset;
+            } else {
+                break;
+            }
+        }
+        out.push_str(&text[cursor..scheme_start]);
+        let authority_start = scheme_end + 3;
+        let authority_end = text[authority_start..]
+            .char_indices()
+            .find(|(_, ch)| {
+                ch.is_whitespace()
+                    || ch.is_control()
+                    || matches!(ch, '/' | '?' | '#' | '\'' | '"' | '<' | '>' | '`' | ')')
+            })
+            .map(|(offset, _)| authority_start + offset)
+            .unwrap_or(text.len());
+        let authority = &text[authority_start..authority_end];
+        if let Some(at) = authority.rfind('@') {
+            out.push_str(&text[scheme_start..authority_start]);
+            out.push_str(&authority[at + 1..]);
+        } else {
+            out.push_str(&text[scheme_start..authority_end]);
+        }
+        cursor = authority_end;
+    }
+    out.push_str(&text[cursor..]);
+    out
 }
 
 fn git_bin() -> String {
@@ -345,24 +414,36 @@ fn kill_group(child: &mut std::process::Child, pid: u32) {
 }
 
 fn classify(repo: &Path, code: Option<i32>, stderr: &str) -> GitError {
-    let lower = stderr.to_ascii_lowercase();
+    let sanitized = sanitize_remote_urls(stderr);
+    let lower = sanitized.to_ascii_lowercase();
     if lower.contains("not a git repository") {
         return GitError::NotARepository {
             path: repo.to_path_buf(),
         };
     }
-    if let Some(lock) = lock_path(stderr, repo) {
+    if let Some(lock) = lock_path(&sanitized, repo) {
         return GitError::LockHeld { lock };
     }
-    if stderr.contains("CONFLICT") || lower.contains("could not apply") {
-        return GitError::Conflict {
-            stderr: stderr.to_string(),
-        };
+    if is_authentication_failure(&lower) {
+        return GitError::AuthenticationRequired;
+    }
+    if sanitized.contains("CONFLICT") || lower.contains("could not apply") {
+        return GitError::Conflict { stderr: sanitized };
     }
     GitError::Failed {
         code,
-        stderr: stderr.to_string(),
+        stderr: sanitized,
     }
+}
+
+fn is_authentication_failure(lower: &str) -> bool {
+    lower.contains("authentication failed")
+        || lower.contains("could not read username")
+        || lower.contains("terminal prompts disabled")
+        || lower.contains("permission denied (publickey")
+        || lower.contains("no such identity")
+        || lower.contains("the requested url returned error: 401")
+        || lower.contains("the requested url returned error: 403")
 }
 
 fn lock_path(stderr: &str, repo: &Path) -> Option<PathBuf> {

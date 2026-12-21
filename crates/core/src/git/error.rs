@@ -26,6 +26,8 @@ pub enum GitError {
     NoUpstream { branch: String },
     #[error("push rejected — pull first to integrate remote changes: {stderr}")]
     PushRejected { stderr: String },
+    #[error("authentication required — run `git fetch` in a terminal once to cache credentials")]
+    AuthenticationRequired,
     #[error("git failed (code {code:?}): {stderr}")]
     Failed { code: Option<i32>, stderr: String },
     #[error("git parse error ({what}): {detail}")]
@@ -48,6 +50,7 @@ impl GitError {
             GitError::Diverged { .. } => "Diverged",
             GitError::NoUpstream { .. } => "NoUpstream",
             GitError::PushRejected { .. } => "PushRejected",
+            GitError::AuthenticationRequired => "AuthenticationRequired",
             GitError::Failed { .. } => "Failed",
             GitError::Parse { .. } => "Parse",
             GitError::Io(_) => "Io",
