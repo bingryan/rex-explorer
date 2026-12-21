@@ -4809,6 +4809,10 @@ mod tests {
                 InProgressKind::Bisect,
                 "bisect in progress · finish with git bisect reset in the terminal",
             ),
+            (
+                InProgressKind::StaleRebase,
+                "rebase (stale state) in progress · run git rebase --abort or remove the stale state in the terminal",
+            ),
         ] {
             state.in_progress = crate::git_workspace::state::InProgressState {
                 kind: Some(kind),

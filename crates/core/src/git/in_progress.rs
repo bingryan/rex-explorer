@@ -20,6 +20,8 @@ pub enum InProgressKind {
     CherryPick,
     Merge,
     Rebase,
+    /// A lone `REBASE_HEAD` without `rebase-merge/` or `rebase-apply/`.
+    StaleRebase,
     Am,
     Bisect,
 }
@@ -31,7 +33,7 @@ impl InProgressKind {
             InProgressKind::Revert => "revert",
             InProgressKind::CherryPick => "cherry-pick",
             InProgressKind::Merge => "merge",
-            InProgressKind::Rebase => "rebase",
+            InProgressKind::Rebase | InProgressKind::StaleRebase => "rebase",
             InProgressKind::Am => "am",
             InProgressKind::Bisect => "bisect",
         }
@@ -44,6 +46,7 @@ impl InProgressKind {
             InProgressKind::CherryPick => "Cherry-pick",
             InProgressKind::Merge => "Merge",
             InProgressKind::Rebase => "Rebase",
+            InProgressKind::StaleRebase => "rebase (stale state)",
             InProgressKind::Am => "am",
             InProgressKind::Bisect => "bisect",
         }
@@ -51,12 +54,18 @@ impl InProgressKind {
 
     /// Whether this app can continue the operation in its own flow.
     pub fn continue_available(self) -> bool {
-        !matches!(self, InProgressKind::Am | InProgressKind::Bisect)
+        !matches!(
+            self,
+            InProgressKind::Am | InProgressKind::Bisect | InProgressKind::StaleRebase
+        )
     }
 
     /// Whether this app can abort the operation in its own flow.
     pub fn abort_available(self) -> bool {
-        !matches!(self, InProgressKind::Am | InProgressKind::Bisect)
+        !matches!(
+            self,
+            InProgressKind::Am | InProgressKind::Bisect | InProgressKind::StaleRebase
+        )
     }
 
     /// Banner hint for operations that must be finished in the terminal.
@@ -64,6 +73,9 @@ impl InProgressKind {
         match self {
             InProgressKind::Am => Some("finish it in the terminal"),
             InProgressKind::Bisect => Some("finish with git bisect reset in the terminal"),
+            InProgressKind::StaleRebase => {
+                Some("run git rebase --abort or remove the stale state in the terminal")
+            }
             _ => None,
         }
     }
@@ -96,7 +108,7 @@ pub fn detect_in_git_dir(git_dir: &Path) -> Option<InProgress> {
             InProgressKind::Rebase
         }
     } else if has_file("REBASE_HEAD") {
-        InProgressKind::Rebase
+        InProgressKind::StaleRebase
     } else if has_file("REVERT_HEAD") {
         InProgressKind::Revert
     } else if has_file("CHERRY_PICK_HEAD") {
@@ -140,13 +152,20 @@ pub fn conflict_count(ctx: &RepositoryContext) -> Result<usize, GitError> {
 }
 
 /// Whether the in-progress cherry-pick/revert would commit an empty result:
-/// the state file is present, no conflicts remain, and nothing is staged
-/// relative to HEAD (for example a patch that is already applied).
+/// `CHERRY_PICK_HEAD` or `REVERT_HEAD` is present, no conflicts remain, and
+/// nothing is staged relative to HEAD (for example a patch that is already
+/// applied). A bare `sequencer/` without a `*_HEAD` file is continuable, not
+/// empty (for example after the user committed a resolved conflict in the
+/// terminal).
 pub fn is_empty_operation(ctx: &RepositoryContext) -> Result<bool, GitError> {
     let Some(operation) = detect(ctx) else {
         return Ok(false);
     };
     if !operation.kind.skip_available() || conflict_count(ctx)? > 0 {
+        return Ok(false);
+    }
+    if !ctx.git_dir.join("CHERRY_PICK_HEAD").is_file() && !ctx.git_dir.join("REVERT_HEAD").is_file()
+    {
         return Ok(false);
     }
     let (code, _, stderr) =
@@ -179,6 +198,28 @@ fn expect_operation(ctx: &RepositoryContext, expected: InProgressKind) -> Result
     Ok(())
 }
 
+/// Remaining entries in `sequencer/todo` (non-empty, non-comment lines).
+fn sequencer_entries(git_dir: &Path) -> usize {
+    std::fs::read_to_string(git_dir.join("sequencer/todo"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| {
+            let line = line.trim();
+            !line.is_empty() && !line.starts_with('#')
+        })
+        .count()
+}
+
+/// Whether a multi-commit sequencer is stopped on an entry that produces no
+/// commit: no conflicts, nothing staged, and no tracked worktree changes.
+fn empty_sequencer_entry(ctx: &RepositoryContext) -> Result<bool, GitError> {
+    if sequencer_entries(&ctx.git_dir) == 0 {
+        return Ok(false);
+    }
+    let current = status(ctx)?;
+    Ok(current.staged.is_empty() && current.unstaged.is_empty() && current.conflicted.is_empty())
+}
+
 fn run_operation(ctx: &RepositoryContext, args: [&str; 2]) -> Result<(), GitError> {
     let args: Vec<OsString> = args.iter().map(OsString::from).collect();
     GitCommand::write(&ctx.root, args).run().map(|_| ())
@@ -205,16 +246,33 @@ pub fn continue_operation(
             if conflicts == 1 { "file" } else { "files" }
         )));
     }
-    match run_operation(ctx, [expected.command(), "--continue"]) {
-        Ok(()) => Ok(()),
-        Err(GitError::Failed { code, stderr }) => {
-            if detect(ctx).is_some() && conflict_count(ctx).unwrap_or(0) > 0 {
-                Err(GitError::Conflict { stderr })
-            } else {
-                Err(GitError::Failed { code, stderr })
+    let mut empty_skips = sequencer_entries(&ctx.git_dir);
+    loop {
+        match run_operation(ctx, [expected.command(), "--continue"]) {
+            Ok(()) => return Ok(()),
+            Err(GitError::Failed { code, stderr }) => {
+                let operation = detect(ctx);
+                if operation.is_some() && conflict_count(ctx).unwrap_or(0) > 0 {
+                    return Err(GitError::Conflict { stderr });
+                }
+                // A multi-commit sequencer stops when the next entry is
+                // already applied (empty). The banner offers no Skip in that
+                // state, so skip the empty entry here and continue.
+                if empty_skips > 0
+                    && operation.is_some_and(|operation| operation.kind == expected)
+                    && empty_sequencer_entry(ctx).unwrap_or(false)
+                {
+                    empty_skips -= 1;
+                    run_operation(ctx, [expected.command(), "--skip"])?;
+                    if detect(ctx).is_none() {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                return Err(GitError::Failed { code, stderr });
             }
+            Err(error) => return Err(error),
         }
-        Err(error) => Err(error),
     }
 }
 

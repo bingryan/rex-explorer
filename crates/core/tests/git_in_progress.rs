@@ -516,7 +516,10 @@ fn detect_recognizes_rebase_head_bisect_and_sequencer_states() {
     let ctx = discover(&root).unwrap();
 
     std::fs::write(ctx.git_dir.join("REBASE_HEAD"), "deadbeef\n").unwrap();
-    assert_eq!(detect(&ctx).map(|op| op.kind), Some(InProgressKind::Rebase));
+    assert_eq!(
+        detect(&ctx).map(|op| op.kind),
+        Some(InProgressKind::StaleRebase)
+    );
     std::fs::remove_file(ctx.git_dir.join("REBASE_HEAD")).unwrap();
 
     std::fs::write(ctx.git_dir.join("BISECT_LOG"), "git bisect start\n").unwrap();
@@ -587,8 +590,197 @@ fn multi_revert_sequencer_without_revert_head_is_detected() {
     );
     assert_eq!(detect(&ctx).map(|op| op.kind), Some(InProgressKind::Revert));
     assert!(
-        is_empty_operation(&ctx).unwrap(),
-        "nothing staged vs HEAD and no conflicts"
+        !is_empty_operation(&ctx).unwrap(),
+        "sequencer-only state without REVERT_HEAD is continuable, not empty"
     );
     git_ok(&root, &["revert", "--abort"]);
+}
+
+#[test]
+fn range_cherry_pick_after_terminal_commit_stays_continuable() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    commit_file(&root, "a.txt", "base\n", "base", 1_704_067_200);
+    git_ok(&root, &["checkout", "-q", "-b", "feat"]);
+    commit_file(&root, "a.txt", "feat\n", "c1", 1_704_067_260);
+    commit_file(&root, "b.txt", "b\n", "c2", 1_704_067_320);
+    git_ok(&root, &["checkout", "-q", "main"]);
+    commit_file(&root, "a.txt", "main\n", "main change", 1_704_067_380);
+    let ctx = discover(&root).unwrap();
+
+    let out = git_raw(&root, &["cherry-pick", "main..feat"]);
+    assert!(!out.status.success(), "range cherry-pick must conflict");
+    assert_eq!(
+        detect(&ctx).map(|op| op.kind),
+        Some(InProgressKind::CherryPick)
+    );
+    resolve_conflict(&ctx, "resolved\n");
+    git_ok(&root, &["commit", "-q", "-m", "resolved c1"]);
+    assert!(ctx.git_dir.join("sequencer").is_dir());
+    assert!(
+        !ctx.git_dir.join("CHERRY_PICK_HEAD").exists(),
+        "terminal commit consumed CHERRY_PICK_HEAD"
+    );
+    assert_eq!(
+        detect(&ctx).map(|op| op.kind),
+        Some(InProgressKind::CherryPick),
+        "sequencer-only state is still detected"
+    );
+    assert!(
+        !is_empty_operation(&ctx).unwrap(),
+        "sequencer-only state offers Continue, not Skip"
+    );
+
+    continue_operation(&ctx, InProgressKind::CherryPick).unwrap();
+    assert!(detect(&ctx).is_none(), "Continue clears the sequencer");
+    assert_eq!(
+        std::fs::read_to_string(root.join("b.txt")).unwrap(),
+        "b\n",
+        "Continue applies the next commit in the range"
+    );
+}
+
+#[test]
+fn range_revert_after_terminal_commit_stays_continuable() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    commit_file(&root, "a.txt", "base\n", "base a", 1_704_067_200);
+    commit_file(&root, "b.txt", "base\n", "base b", 1_704_067_220);
+    git_ok(&root, &["checkout", "-q", "-b", "feat"]);
+    commit_file(&root, "a.txt", "feat\n", "c1", 1_704_067_260);
+    commit_file(&root, "b.txt", "feat\n", "c2", 1_704_067_320);
+    git_ok(&root, &["checkout", "-q", "main"]);
+    commit_file(&root, "a.txt", "feat\n", "main a", 1_704_067_340);
+    commit_file(&root, "b.txt", "main\n", "main b", 1_704_067_380);
+    let ctx = discover(&root).unwrap();
+
+    let out = git_raw(&root, &["revert", "--no-edit", "main..feat"]);
+    assert!(!out.status.success(), "range revert must conflict");
+    assert_eq!(detect(&ctx).map(|op| op.kind), Some(InProgressKind::Revert));
+    std::fs::write(root.join("b.txt"), "resolved\n").unwrap();
+    git_ok(&root, &["add", "b.txt"]);
+    git_ok(&root, &["commit", "-q", "-m", "resolved c2 revert"]);
+    assert!(ctx.git_dir.join("sequencer").is_dir());
+    assert!(
+        !ctx.git_dir.join("REVERT_HEAD").exists(),
+        "terminal commit consumed REVERT_HEAD"
+    );
+    assert_eq!(
+        detect(&ctx).map(|op| op.kind),
+        Some(InProgressKind::Revert),
+        "sequencer-only revert is still detected"
+    );
+    assert!(
+        !is_empty_operation(&ctx).unwrap(),
+        "sequencer-only revert offers Continue, not Skip"
+    );
+
+    continue_operation(&ctx, InProgressKind::Revert).unwrap();
+    assert!(detect(&ctx).is_none(), "Continue clears the sequencer");
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "base\n",
+        "Continue applies the next revert in the range"
+    );
+}
+
+#[test]
+fn sequencer_continue_skips_an_empty_next_entry() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+
+    // Cherry-pick: the next commit in the range is already applied.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    commit_file(&root, "a.txt", "base\n", "base", 1_704_067_200);
+    git_ok(&root, &["checkout", "-q", "-b", "feat"]);
+    commit_file(&root, "a.txt", "feat\n", "c1", 1_704_067_260);
+    commit_file(&root, "c.txt", "same\n", "c2", 1_704_067_320);
+    git_ok(&root, &["checkout", "-q", "main"]);
+    commit_file(&root, "a.txt", "main\n", "main change", 1_704_067_380);
+    commit_file(&root, "c.txt", "same\n", "already c2", 1_704_067_400);
+    let ctx = discover(&root).unwrap();
+
+    let out = git_raw(&root, &["cherry-pick", "main..feat"]);
+    assert!(!out.status.success(), "range cherry-pick must conflict");
+    resolve_conflict(&ctx, "resolved\n");
+    git_ok(&root, &["commit", "-q", "-m", "resolved c1"]);
+    assert!(!is_empty_operation(&ctx).unwrap());
+    continue_operation(&ctx, InProgressKind::CherryPick).unwrap();
+    assert!(detect(&ctx).is_none(), "empty next pick is skipped");
+
+    // Revert: the next commit in the range is already reverted.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    commit_file(&root, "a.txt", "base\n", "base a", 1_704_067_200);
+    commit_file(&root, "b.txt", "base\n", "base b", 1_704_067_220);
+    git_ok(&root, &["checkout", "-q", "-b", "feat"]);
+    commit_file(&root, "a.txt", "feat\n", "c1", 1_704_067_260);
+    commit_file(&root, "b.txt", "feat\n", "c2", 1_704_067_320);
+    git_ok(&root, &["checkout", "-q", "main"]);
+    commit_file(&root, "b.txt", "main\n", "main b", 1_704_067_380);
+    let ctx = discover(&root).unwrap();
+
+    let out = git_raw(&root, &["revert", "--no-edit", "main..feat"]);
+    assert!(!out.status.success(), "range revert must conflict");
+    std::fs::write(root.join("b.txt"), "resolved\n").unwrap();
+    git_ok(&root, &["add", "b.txt"]);
+    git_ok(&root, &["commit", "-q", "-m", "resolved c2 revert"]);
+    assert!(!is_empty_operation(&ctx).unwrap());
+    continue_operation(&ctx, InProgressKind::Revert).unwrap();
+    assert!(detect(&ctx).is_none(), "empty next revert is skipped");
+}
+
+#[test]
+fn stale_rebase_head_is_labeled_and_refuses_actions() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    commit_file(&root, "a.txt", "a\n", "init", 1_704_067_200);
+    let ctx = discover(&root).unwrap();
+    std::fs::write(ctx.git_dir.join("REBASE_HEAD"), "deadbeef\n").unwrap();
+
+    let operation = detect(&ctx).expect("stale REBASE_HEAD detected");
+    assert_eq!(operation.kind, InProgressKind::StaleRebase);
+    assert_eq!(operation.kind.label(), "rebase (stale state)");
+    assert!(!operation.kind.continue_available());
+    assert!(!operation.kind.abort_available());
+
+    let err = continue_operation(&ctx, InProgressKind::StaleRebase).expect_err("no Continue");
+    let text = err.to_string();
+    assert!(text.contains("git rebase --abort"), "{text}");
+    assert!(text.contains("stale state"), "{text}");
+    let err = abort_operation(&ctx, InProgressKind::StaleRebase).expect_err("no Abort");
+    let text = err.to_string();
+    assert!(text.contains("git rebase --abort"), "{text}");
+    assert!(text.contains("terminal"), "{text}");
+    let err = skip_operation(&ctx, InProgressKind::StaleRebase).expect_err("no Skip");
+    assert!(err.to_string().contains("cannot skip"), "{err}");
+
+    let err = checkout_branch(&ctx, "main").expect_err("checkout refused");
+    let text = err.to_string();
+    assert!(text.contains("rebase in progress"), "{text}");
+    assert!(text.contains("git rebase --abort"), "{text}");
+    assert!(
+        detect(&ctx).is_some(),
+        "refusals leave the stale state alone"
+    );
 }

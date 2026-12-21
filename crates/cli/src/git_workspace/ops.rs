@@ -1927,7 +1927,7 @@ pub fn abort_confirmation(kind: InProgressKind) -> ConfirmRequest {
             "Discards the in-progress {} and restores HEAD and the working tree.",
             kind.command()
         ),
-        InProgressKind::Am | InProgressKind::Bisect => format!(
+        InProgressKind::Am | InProgressKind::Bisect | InProgressKind::StaleRebase => format!(
             "Cannot abort {} here; {}",
             kind.command(),
             kind.manual_hint().unwrap_or("finish it in the terminal")
