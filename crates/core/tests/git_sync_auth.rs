@@ -102,6 +102,19 @@ fn sanitize_remote_urls_strips_userinfo_everywhere() {
         sanitize_remote_urls("plain /tmp/repo and git@github.com:org/repo.git"),
         "plain /tmp/repo and git@github.com:org/repo.git"
     );
+    assert_eq!(
+        sanitize_remote_urls("https://u:p/x@host"),
+        "https://host",
+        "credentials containing a slash must still be stripped"
+    );
+    assert_eq!(
+        sanitize_remote_urls("https://u:p?x@host/repo.git"),
+        "https://host/repo.git"
+    );
+    assert_eq!(
+        sanitize_remote_urls("https://u:p#x@host/repo.git"),
+        "https://host/repo.git"
+    );
 }
 
 #[test]
@@ -114,6 +127,10 @@ fn sanitize_remote_urls_strips_tricky_userinfo_in_quotes_and_parens() {
         "p%40ss",
         "unicode-π-word",
         ")'@:%40π",
+        "p/secret",
+        "p#secret",
+        "p?secret",
+        "a/b#c?d",
     ];
     for candidate in tricky {
         let url = format!("https://user:{candidate}@host.example/x.git/");
@@ -422,6 +439,65 @@ fn ssh_command_config_value_is_respected() {
     let _ = fetch(&ctx, Some("origin"));
     let logged = assert_batch_mode_logged(&log);
     assert!(logged.contains("/tmp/key"), "config args kept: {logged:?}");
+}
+
+#[test]
+fn ssh_config_probe_timeout_is_not_cached_and_falls_back_to_plain_ssh() {
+    let _lock = env_lock();
+    let tmp = tempfile::tempdir().unwrap();
+    let (_nosystem, _global) = isolate_git_config(tmp.path());
+    let _cmd = EnvGuard::set("GIT_SSH_COMMAND", "");
+    let _git_ssh = EnvGuard::set("GIT_SSH", "");
+    let marker = tmp.path().join("probed");
+    let log = tmp.path().join("git.log");
+    let fake = tmp.path().join("slow-once-git");
+    write_script(
+        &fake,
+        &format!(
+            r#"#!/bin/sh
+case " $* " in
+  *" config --get core.sshCommand "*)
+    if [ -f '{marker}' ]; then
+      printf 'configured-ssh -i /tmp/key\n'
+      exit 0
+    fi
+    touch '{marker}'
+    exec sleep 10
+    ;;
+  *)
+    printf '%s\n' "${{GIT_SSH_COMMAND-unset}}" >> '{log}'
+    exit 0
+    ;;
+esac
+"#,
+            marker = marker.display(),
+            log = log.display(),
+        ),
+    );
+    let ctx = ssh_repo(tmp.path());
+    let _bin = EnvGuard::set(GIT_BIN_ENV, fake.to_str().unwrap());
+
+    GitCommand::read(&ctx.root, ["fetch", "origin"])
+        .network(true)
+        .run()
+        .unwrap();
+    GitCommand::read(&ctx.root, ["fetch", "origin"])
+        .network(true)
+        .run()
+        .unwrap();
+
+    let logged = std::fs::read_to_string(&log).unwrap();
+    let lines: Vec<&str> = logged.lines().collect();
+    assert_eq!(
+        lines.first().copied(),
+        Some("ssh -o BatchMode=yes"),
+        "a timed-out probe must fall back to plain ssh for that command: {lines:?}"
+    );
+    assert_eq!(
+        lines.get(1).copied(),
+        Some("configured-ssh -i /tmp/key -o BatchMode=yes"),
+        "the timeout must not be cached; the next command re-probes: {lines:?}"
+    );
 }
 
 #[test]

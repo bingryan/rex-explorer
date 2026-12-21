@@ -627,6 +627,43 @@ fn pull_refuses_mirror_refspec_that_writes_local_branches() {
 }
 
 #[test]
+fn pull_only_fetches_upstream_remote_when_fetch_all_and_prune_are_set() {
+    let Some(fixture) = SyncFixture::new() else {
+        return;
+    };
+    let target = fixture.commit_upstream("u.txt", "u\n", "upstream commit", 1_704_067_260);
+    git_ok(&fixture.worker, &["checkout", "-q", "-b", "keep"]);
+    let keep = fixture.commit_local("l.txt", "l\n", "local commit", 1_704_067_320);
+    git_ok(&fixture.worker, &["checkout", "-q", "main"]);
+
+    let mirror = fixture.tmp.path().join("mirror.git");
+    bare_remote(&mirror);
+    git_ok(
+        &fixture.worker,
+        &["remote", "add", "mir", mirror.to_str().unwrap()],
+    );
+    git_ok(
+        &fixture.worker,
+        &["config", "remote.mir.fetch", "+refs/heads/*:refs/heads/*"],
+    );
+    git_ok(&fixture.worker, &["config", "fetch.prune", "true"]);
+    git_ok(&fixture.worker, &["config", "fetch.all", "true"]);
+
+    let ctx = discover(&fixture.worker).unwrap();
+    let outcome = pull(&ctx, PullStrategy::FastForward).expect("pull must succeed");
+    assert_eq!(outcome, PullOutcome::FastForward);
+    assert_eq!(
+        rev_parse(&fixture.worker, "refs/heads/keep").as_deref(),
+        Some(keep.as_str()),
+        "pull must not fetch a mirror remote that prunes local branches"
+    );
+    assert_eq!(
+        rev_parse(&fixture.worker, "HEAD").as_deref(),
+        Some(target.as_str())
+    );
+}
+
+#[test]
 fn pull_refuses_when_prune_tags_would_delete_local_tags() {
     let Some(fixture) = SyncFixture::new() else {
         return;
@@ -788,15 +825,17 @@ fn push_refuses_remote_configured_as_mirror() {
 }
 
 #[test]
-fn push_remote_prefers_upstream_then_push_default_then_origin() {
+fn push_remote_resolves_push_remote_then_push_default_then_branch_remote_then_origin() {
     let tmp = tempfile::tempdir().unwrap();
     if !git_available() {
         return;
     }
     let origin_bare = tmp.path().join("origin.git");
     let other_bare = tmp.path().join("other.git");
+    let upstream_bare = tmp.path().join("upstream.git");
     bare_remote(&origin_bare);
     bare_remote(&other_bare);
+    bare_remote(&upstream_bare);
     let repo = tmp.path().join("repo");
     init_empty_repo(&repo);
     commit_file(&repo, "a.txt", "a\n", "init", 1_704_067_200);
@@ -808,37 +847,53 @@ fn push_remote_prefers_upstream_then_push_default_then_origin() {
         &repo,
         &["remote", "add", "other", other_bare.to_str().unwrap()],
     );
-
+    git_ok(
+        &repo,
+        &["remote", "add", "upstream", upstream_bare.to_str().unwrap()],
+    );
+    git_ok(&repo, &["config", "branch.main.remote", "origin"]);
+    git_ok(&repo, &["config", "branch.main.merge", "refs/heads/main"]);
     git_ok(&repo, &["config", "remote.pushDefault", "other"]);
+    git_ok(&repo, &["config", "branch.main.pushRemote", "upstream"]);
+
+    let ctx = discover(&repo).unwrap();
+    assert_eq!(
+        default_push_remote(&ctx, "main").unwrap().as_deref(),
+        Some("upstream"),
+        "branch.<name>.pushRemote wins"
+    );
+    push(&ctx, None, false).unwrap();
+    assert!(rev_parse(&upstream_bare, "refs/heads/main").is_some());
+    assert!(rev_parse(&other_bare, "refs/heads/main").is_none());
+    assert!(rev_parse(&origin_bare, "refs/heads/main").is_none());
+
+    git_ok(&repo, &["config", "--unset", "branch.main.pushRemote"]);
     let ctx = discover(&repo).unwrap();
     assert_eq!(
         default_push_remote(&ctx, "main").unwrap().as_deref(),
         Some("other"),
-        "remote.pushDefault beats origin"
+        "remote.pushDefault beats branch.<name>.remote"
     );
-    push(&ctx, None, true).unwrap();
+    push(&ctx, None, false).unwrap();
     assert!(rev_parse(&other_bare, "refs/heads/main").is_some());
-    assert!(rev_parse(&origin_bare, "refs/heads/main").is_none());
 
-    git_ok(&repo, &["config", "--unset", "branch.main.remote"]);
-    git_ok(&repo, &["config", "--unset", "branch.main.merge"]);
-    git_ok(&repo, &["config", "branch.main.remote", "origin"]);
+    git_ok(&repo, &["config", "--unset", "remote.pushDefault"]);
+    git_ok(&repo, &["config", "branch.main.remote", "other"]);
     let ctx = discover(&repo).unwrap();
     assert_eq!(
         default_push_remote(&ctx, "main").unwrap().as_deref(),
-        Some("origin"),
-        "branch.<name>.remote beats remote.pushDefault"
+        Some("other"),
+        "branch.<name>.remote is used when no push-specific remote is set"
     );
-    push(&ctx, None, true).unwrap();
-    assert!(rev_parse(&origin_bare, "refs/heads/main").is_some());
 
     git_ok(&repo, &["config", "--unset", "branch.main.remote"]);
     git_ok(&repo, &["config", "--unset", "branch.main.merge"]);
-    git_ok(&repo, &["config", "remote.pushDefault", ""]);
     let ctx = discover(&repo).unwrap();
     assert_eq!(
         default_push_remote(&ctx, "main").unwrap().as_deref(),
         Some("origin"),
         "origin is the final push default"
     );
+    push(&ctx, None, true).unwrap();
+    assert!(rev_parse(&origin_bare, "refs/heads/main").is_some());
 }

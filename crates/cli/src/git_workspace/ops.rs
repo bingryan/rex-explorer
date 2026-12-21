@@ -5604,6 +5604,69 @@ esac
         );
     }
 
+    #[test]
+    fn push_dialog_names_branch_push_remote_in_confirm_and_notice() {
+        let Some(fixture) = SyncFixture::new() else {
+            return;
+        };
+        let backup = fixture.tmp.path().join("backup.git");
+        bare_remote(&backup);
+        git_ok(
+            &fixture.worker,
+            &["remote", "add", "backup", backup.to_str().unwrap()],
+        );
+        commit_file(&fixture.worker, "w.txt", "w\n", "local");
+        git_ok(
+            &fixture.worker,
+            &["config", "branch.main.pushRemote", "backup"],
+        );
+        let ctx = discover(&fixture.worker).unwrap();
+        let rex_dir = tempfile::tempdir().unwrap();
+        let log = rex_dir.path().join("rex-args.log");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\ncase \" $* \" in\n  *explorer_git_confirm*) printf '{{\"confirmed\":true}}\\n';;\n  *explorer_git_pick*) exit 2 ;;\n  *) exit 1 ;;\nesac\n",
+            log.display()
+        );
+        let rex = fake_rex(rex_dir.path(), &script);
+        let outcome = run_dialog_job_with_bin(
+            rex.to_str().unwrap(),
+            "session:s",
+            DialogJob::Push { repo: ctx.clone() },
+        );
+        assert!(
+            matches!(
+                &outcome,
+                DialogOutcome::Push {
+                    remote: Some(remote),
+                    set_upstream: true,
+                    ..
+                } if remote == "backup"
+            ),
+            "{outcome:?}"
+        );
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            logged.contains("Push main to backup and set it as upstream"),
+            "confirm must name the resolved pushRemote: {logged}"
+        );
+        let mut state = test_state(ctx);
+        let writer = GitWriter::spawn();
+        let now = Instant::now();
+        finish_dialog(&mut state, outcome, &writer, now);
+        let completion = writer.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(completion.result.is_ok(), "{completion:?}");
+        assert!(
+            completion.label.contains("pushed main to backup"),
+            "success notice must name the resolved pushRemote: {completion:?}"
+        );
+        assert_eq!(
+            git_stdout(&backup, &["rev-parse", "refs/heads/main"])
+                .trim()
+                .len(),
+            40
+        );
+    }
+
     fn feature_tracking_main(fixture: &SyncFixture) {
         git_ok(&fixture.worker, &["config", "push.default", "simple"]);
         git_ok(&fixture.worker, &["checkout", "-q", "-b", "feat"]);

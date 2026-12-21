@@ -7,10 +7,12 @@
 //! explicit choice. Push never forces and refuses to guess between multiple
 //! remotes.
 
+use std::process::Stdio;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use super::error::GitError;
-use super::exec::{CancelToken, GitCommand, TIMEOUT_NETWORK, TIMEOUT_PROBE};
+use super::exec::{CancelToken, GIT_BIN_ENV, GitCommand, TIMEOUT_NETWORK, TIMEOUT_PROBE};
 use super::in_progress::{self, InProgressKind};
 use super::repo::{Head, RepositoryContext};
 
@@ -118,6 +120,41 @@ fn validate_branch(branch: &str) -> Result<(), GitError> {
         return Err(failed(format!("invalid branch name: {branch:?}")));
     }
     Ok(())
+}
+
+fn validate_merge_source(source: &str) -> Result<(), GitError> {
+    if source.is_empty()
+        || source.starts_with('-')
+        || source
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(failed(format!("invalid upstream merge source: {source:?}")));
+    }
+    Ok(())
+}
+
+/// Whether the installed Git supports `pull --no-all` (added in 2.44).
+fn git_supports_pull_no_all() -> bool {
+    static SUPPORT: LazyLock<bool> = LazyLock::new(|| {
+        let bin = std::env::var(GIT_BIN_ENV)
+            .ok()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "git".to_string());
+        let Ok(output) = std::process::Command::new(bin)
+            .args(["pull", "-h"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+        else {
+            return false;
+        };
+        let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+        text.push_str(&String::from_utf8_lossy(&output.stderr));
+        text.contains("--no-all")
+    });
+    *SUPPORT
 }
 
 fn run_network(
@@ -426,38 +463,51 @@ pub fn pull_with(
 ) -> Result<PullOutcome, GitError> {
     let branch = branch_name(ctx, "pull")?.to_string();
     in_progress::refuse_in_progress(ctx, "pull")?;
-    if branch_config_value(ctx, &branch, "merge")?.is_none() {
-        return Err(GitError::NoUpstream { branch });
-    }
-    let pull_remote = match branch_config_value(ctx, &branch, "remote")? {
-        Some(remote) if remote == "." => None,
-        Some(remote) => Some(remote),
-        None => Some("origin".to_string()),
+    let merge = match branch_config_value(ctx, &branch, "merge")? {
+        Some(merge) => merge,
+        None => return Err(GitError::NoUpstream { branch }),
     };
-    if let Some(remote) = pull_remote {
-        validate_remote(&remote)?;
-        refuse_local_branch_fetches(ctx, std::slice::from_ref(&remote))?;
+    validate_merge_source(&merge)?;
+    let pull_remote = match branch_config_value(ctx, &branch, "remote")? {
+        Some(remote) => remote,
+        None => "origin".to_string(),
+    };
+    validate_remote(&pull_remote)?;
+    if pull_remote != "." {
+        refuse_local_branch_fetches(ctx, std::slice::from_ref(&pull_remote))?;
         if config_bool(ctx, "fetch.pruneTags") == Some(true)
-            || config_bool(ctx, &format!("remote.{remote}.pruneTags")) == Some(true)
+            || config_bool(ctx, &format!("remote.{pull_remote}.pruneTags")) == Some(true)
         {
             return Err(failed(format!(
-                "refusing to pull {branch}: fetch.pruneTags or remote.{remote}.pruneTags is enabled and pull would prune local-only tags — disable pruneTags or pull in a terminal"
+                "refusing to pull {branch}: fetch.pruneTags or remote.{pull_remote}.pruneTags is enabled and pull would prune local-only tags — disable pruneTags or pull in a terminal"
             )));
         }
     }
     let before = head_oid(ctx);
-    let args: Vec<String> = match strategy {
-        PullStrategy::FastForward => vec!["pull".into(), "--no-rebase".into(), "--ff-only".into()],
+    let mut args = vec!["pull".to_string()];
+    if git_supports_pull_no_all() {
+        args.push("--no-all".to_string());
+    }
+    match strategy {
+        PullStrategy::FastForward => {
+            args.push("--no-rebase".to_string());
+            args.push("--ff-only".to_string());
+        }
         PullStrategy::Rebase => {
             let rebase = if pull_rebase_is_merges(ctx, &branch) {
                 "--rebase=merges"
             } else {
                 "--rebase"
             };
-            vec!["pull".into(), rebase.into()]
+            args.push(rebase.to_string());
         }
-        PullStrategy::Merge => vec!["pull".into(), "--no-rebase".into(), "--ff".into()],
-    };
+        PullStrategy::Merge => {
+            args.push("--no-rebase".to_string());
+            args.push("--ff".to_string());
+        }
+    }
+    args.push(pull_remote);
+    args.push(merge);
     match run_network(ctx, args, opts) {
         Ok(()) => {
             if super::status::status(ctx).is_ok_and(|status| !status.conflicted.is_empty()) {
@@ -553,18 +603,24 @@ pub fn push_destination(
     }
 }
 
-/// Default push remote for `branch`: `branch.<branch>.remote` (unless
-/// `.`), then `remote.pushDefault`, then `origin` when it is configured.
+/// Default push remote for `branch` in Git's order:
+/// `branch.<branch>.pushRemote`, then `remote.pushDefault`, then
+/// `branch.<branch>.remote` (unless `.`), then `origin` when configured.
 pub fn default_push_remote(
     ctx: &RepositoryContext,
     branch: &str,
 ) -> Result<Option<String>, GitError> {
     validate_branch(branch)?;
-    if let Some(remote) = branch_config_value(ctx, branch, "remote")?.filter(|remote| remote != ".")
+    if let Some(remote) =
+        branch_config_value(ctx, branch, "pushRemote")?.filter(|remote| remote != ".")
     {
         return Ok(Some(remote));
     }
     if let Some(remote) = config_value(ctx, "remote.pushDefault")? {
+        return Ok(Some(remote));
+    }
+    if let Some(remote) = branch_config_value(ctx, branch, "remote")?.filter(|remote| remote != ".")
+    {
         return Ok(Some(remote));
     }
     let list = remotes(ctx)?;
@@ -635,14 +691,9 @@ pub fn push_with_destination(
             remote.to_string()
         }
         None => {
-            if let Some(remote) = configured_remote.clone() {
+            if let Some(remote) = default_push_remote(ctx, &branch)? {
                 validate_remote(&remote)?;
                 remote
-            } else if let Some(remote) = config_value(ctx, "remote.pushDefault")? {
-                validate_remote(&remote)?;
-                remote
-            } else if let Some(origin) = list.iter().find(|remote| *remote == "origin") {
-                origin.clone()
             } else if list.len() == 1 {
                 list[0].clone()
             } else if list.len() > 1 {

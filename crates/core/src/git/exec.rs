@@ -339,13 +339,20 @@ fn is_plain_ssh(program: &OsStr) -> bool {
         .is_some_and(|name| matches!(name, "ssh" | "ssh.exe"))
 }
 
-/// Read `core.sshCommand` for `repo` with a small bounded probe. Missing
-/// repository or config returns `None`.
-fn config_ssh_command(repo: &Path) -> Option<OsString> {
+/// A definitive `core.sshCommand` probe answer: config exit 0 with a value
+/// or exit 1 without one. Timeouts and spawn failures are not cached.
+enum SshConfigProbe {
+    Definite(Option<OsString>),
+    Unavailable,
+}
+
+/// Read `core.sshCommand` for `repo` with a bounded probe. Missing
+/// repository or config returns a definite `None`.
+fn config_ssh_command(repo: &Path) -> SshConfigProbe {
     let has_repo = repo.join(".git").exists()
         || (repo.join("HEAD").is_file() && repo.join("objects").is_dir());
     if !has_repo {
-        return None;
+        return SshConfigProbe::Definite(None);
     }
     let mut command = Command::new(git_bin());
     command
@@ -356,38 +363,62 @@ fn config_ssh_command(repo: &Path) -> Option<OsString> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let mut child = command.spawn().ok()?;
-    let deadline = Instant::now() + Duration::from_millis(500);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(_) => return SshConfigProbe::Unavailable,
+    };
+    let pid = child.id();
+    let deadline = Instant::now() + TIMEOUT_PROBE;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
+                kill_group(&mut child, pid);
                 let _ = child.wait();
-                return None;
+                return SshConfigProbe::Unavailable;
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(2)),
-            Err(_) => return None,
+            Err(_) => {
+                kill_group(&mut child, pid);
+                let _ = child.wait();
+                return SshConfigProbe::Unavailable;
+            }
         }
     };
     if !status.success() {
-        return None;
+        return if status.code() == Some(1) {
+            SshConfigProbe::Definite(None)
+        } else {
+            SshConfigProbe::Unavailable
+        };
     }
+    let Some(mut stdout) = child.stdout.take() else {
+        return SshConfigProbe::Unavailable;
+    };
     let mut bytes = Vec::new();
-    child.stdout.take()?.read_to_end(&mut bytes).ok()?;
+    if stdout.read_to_end(&mut bytes).is_err() {
+        return SshConfigProbe::Unavailable;
+    }
     let text = String::from_utf8_lossy(&bytes);
     let value = text.trim();
     if value.is_empty() || value.contains('\n') {
-        return None;
+        return SshConfigProbe::Definite(None);
     }
-    Some(OsString::from(value))
+    SshConfigProbe::Definite(Some(OsString::from(value)))
 }
 
-/// Cache of `core.sshCommand` probes keyed by repository path for the
-/// process lifetime. `GIT_SSH_COMMAND`/`GIT_SSH` stay read live because they
-/// are free to inspect and may change between calls.
+/// Cache of definite `core.sshCommand` probe answers keyed by repository
+/// path for the process lifetime. `GIT_SSH_COMMAND`/`GIT_SSH` stay read live
+/// because they are free to inspect and may change between calls.
 static SSH_CONFIG_CACHE: LazyLock<Mutex<HashMap<PathBuf, Option<OsString>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+static SSH_CONFIG_FALLBACK_NOTE: AtomicBool = AtomicBool::new(false);
 
 fn cached_config_ssh_command(repo: &Path) -> Option<OsString> {
     if let Ok(cache) = SSH_CONFIG_CACHE.lock()
@@ -395,11 +426,22 @@ fn cached_config_ssh_command(repo: &Path) -> Option<OsString> {
     {
         return value.clone();
     }
-    let value = config_ssh_command(repo);
-    if let Ok(mut cache) = SSH_CONFIG_CACHE.lock() {
-        cache.insert(repo.to_path_buf(), value.clone());
+    match config_ssh_command(repo) {
+        SshConfigProbe::Definite(value) => {
+            if let Ok(mut cache) = SSH_CONFIG_CACHE.lock() {
+                cache.insert(repo.to_path_buf(), value.clone());
+            }
+            value
+        }
+        SshConfigProbe::Unavailable => {
+            if !SSH_CONFIG_FALLBACK_NOTE.swap(true, Ordering::SeqCst) {
+                eprintln!(
+                    "rex-explorer: core.sshCommand probe timed out or failed; falling back to plain ssh for this command"
+                );
+            }
+            None
+        }
     }
-    value
 }
 
 /// Insert `-o BatchMode=yes` so it wins over the user's own options: ssh
@@ -524,10 +566,31 @@ pub fn sanitize_remote_urls(text: &str) -> String {
                 out.push_str("***@");
                 out.push_str(&authority[at + 1..]);
             }
+            cursor = authority_end;
+        } else if authority.contains(':') {
+            // The authority was cut at a path delimiter (`/ ? #`), but the
+            // userinfo may contain one too (`https://u:p/x@host`). Recover the
+            // last `@` before the next whitespace/control and strip
+            // colon-bearing userinfo so credentials cannot leak.
+            let token_end = text[authority_start..]
+                .char_indices()
+                .find(|(_, ch)| ch.is_whitespace() || ch.is_control())
+                .map(|(offset, _)| authority_start + offset)
+                .unwrap_or(text.len());
+            let token = &text[authority_start..token_end];
+            let hidden = token.rfind('@').filter(|at| token[..*at].contains(':'));
+            if let Some(at) = hidden {
+                out.push_str(&text[scheme_start..authority_start]);
+                out.push_str(&token[at + 1..]);
+                cursor = token_end;
+            } else {
+                out.push_str(&text[scheme_start..authority_end]);
+                cursor = authority_end;
+            }
         } else {
             out.push_str(&text[scheme_start..authority_end]);
+            cursor = authority_end;
         }
-        cursor = authority_end;
     }
     out.push_str(&text[cursor..]);
     out
