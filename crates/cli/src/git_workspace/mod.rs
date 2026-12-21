@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
+use rex_explorer_core::git::compare::CompareTarget;
 use rex_explorer_core::git::diff::DiffPair;
+use rex_explorer_core::git::in_progress::detect as detect_in_progress;
 use rex_explorer_core::git::repo::{Oid, RepoPath, RepoStamp, discover};
 
 pub mod input;
@@ -32,6 +34,7 @@ fn view_needs_status(state: &GitWorkspaceState) -> bool {
     match &state.view {
         ViewState::Changes { .. } => true,
         ViewState::FileDiff { pair, .. } => GitWorkspaceState::side_for_pair(pair).is_some(),
+        ViewState::Compare { target, .. } => matches!(target, CompareTarget::WorkTree),
         ViewState::Worktrees { .. } => true,
         _ => false,
     }
@@ -56,6 +59,7 @@ pub enum OpenView {
     Graph,
     Commit,
     Worktrees,
+    Checkout,
 }
 
 /// Which side of the changes a `--file` selection targets.
@@ -84,6 +88,17 @@ impl OpenWorktreeAction {
 pub struct WorktreeOpen<'a> {
     pub path: Option<&'a Path>,
     pub action: Option<OpenWorktreeAction>,
+}
+
+/// Full open options shared by `git-workspace` and `git-workspace-open`.
+#[derive(Debug, Clone, Copy)]
+pub struct OpenOptions<'a> {
+    pub view: OpenView,
+    pub sha: Option<&'a str>,
+    pub file: Option<&'a str>,
+    pub side: OpenSide,
+    pub worktree: WorktreeOpen<'a>,
+    pub branch: Option<&'a str>,
 }
 
 impl OpenSide {
@@ -148,6 +163,14 @@ fn initial_view(
             selected: worktree.map(Path::to_path_buf),
             scroll: 0,
         }),
+        OpenView::Checkout => {
+            let sha = sha.ok_or_else(|| anyhow::anyhow!("--view checkout requires --sha"))?;
+            Ok(ViewState::Commit {
+                id: Oid::new(sha)?,
+                selected_file: None,
+                scroll: 0,
+            })
+        }
     }
 }
 
@@ -170,6 +193,16 @@ fn view_for_target(target: &socket::NavigateTarget) -> ViewState {
         socket::NavigateTarget::Commit { id } => ViewState::Commit {
             id: id.clone(),
             selected_file: None,
+            scroll: 0,
+        },
+        socket::NavigateTarget::CheckoutBranch { oid: Some(id), .. } => ViewState::Commit {
+            id: id.clone(),
+            selected_file: None,
+            scroll: 0,
+        },
+        socket::NavigateTarget::CheckoutBranch { oid: None, .. } => ViewState::Changes {
+            filter: ChangesFilter::All,
+            selected: None,
             scroll: 0,
         },
         socket::NavigateTarget::Worktrees { path, .. } => ViewState::Worktrees {
@@ -219,6 +252,10 @@ fn apply_navigate(
         socket::NavigateTarget::FileDiff { file, .. } => Some(file.clone()),
         _ => None,
     };
+    let pending_checkout = match &nav.target {
+        socket::NavigateTarget::CheckoutBranch { branch, .. } => Some(branch.clone()),
+        _ => None,
+    };
     let target_view = view_for_target(&nav.target);
     if state.repo.root == nav.repo.root {
         state.navigate(target_view);
@@ -231,6 +268,7 @@ fn apply_navigate(
         state.worktrees.generation = None;
     }
     state.pending_file_diff = None;
+    state.pending_checkout = pending_checkout;
     if let Some(path) = pending {
         let generation = state.bump_generation();
         state.pending_file_diff = Some(state::PendingFileDiff { path, generation });
@@ -419,6 +457,7 @@ enum DiffOwner {
     ChangesPreview,
     FileDiff,
     CommitPreview,
+    ComparePreview,
 }
 
 fn apply_diff_result(
@@ -491,6 +530,27 @@ fn apply_diff_result(
                     state.commit.preview.error = None;
                 }
                 Err(error) => state.commit.preview.error = Some(error),
+            }
+        }
+        DiffOwner::ComparePreview => {
+            let matches_compare =
+                state
+                    .compare_diff_target()
+                    .is_some_and(|(current_pair, current_path, _)| {
+                        current_pair == *pair && current_path == *path
+                    });
+            if !matches_compare {
+                return false;
+            }
+            state.compare.preview.loading = false;
+            state.compare.preview.side = None;
+            state.compare.preview.path = Some(path.clone());
+            match result {
+                Ok(file) => {
+                    state.compare.preview.file = file;
+                    state.compare.preview.error = None;
+                }
+                Err(error) => state.compare.preview.error = Some(error),
             }
         }
     }
@@ -591,6 +651,26 @@ fn current_diff_target(state: &GitWorkspaceState) -> Option<(DiffKey, ops::ReadJ
             };
             Some((key, job))
         }
+        ViewState::Compare { .. } => {
+            let (pair, path, old_path) = state.compare_diff_target()?;
+            let key = DiffKey {
+                generation: state.generation,
+                pair: pair.clone(),
+                path: path.clone(),
+                old_path: old_path.clone(),
+                context: Some(3),
+                owner: DiffOwner::ComparePreview,
+            };
+            let job = ops::ReadJob::Diff {
+                generation: state.generation,
+                repo: state.repo.clone(),
+                pair,
+                path,
+                old_path,
+                context: Some(3),
+            };
+            Some((key, job))
+        }
         _ => None,
     }
 }
@@ -630,6 +710,13 @@ fn begin_diff_request(state: &mut GitWorkspaceState, previous: Option<&DiffKey>,
             state.commit.preview.error = None;
             state.commit.preview.file = None;
             state.commit.preview.path = None;
+        }
+        DiffOwner::ComparePreview => {
+            state.compare.preview.loading = true;
+            state.compare.preview.error = None;
+            state.compare.preview.file = None;
+            state.compare.preview.path = None;
+            state.compare.preview.side = None;
         }
     }
 }
@@ -979,19 +1066,155 @@ fn perform_commit_action(
             true
         }
         render::CommitAction::Back => state.back(),
+        render::CommitAction::CompareHead
+        | render::CommitAction::CompareTree
+        | render::CommitAction::Revert
+        | render::CommitAction::CherryPick
+        | render::CommitAction::Checkout => false,
+    }
+}
+
+/// Refuse revert/cherry-pick/checkout while another operation is in progress
+/// (state files decide), with a footer notice pointing at the banner.
+fn refuse_in_progress_action(state: &mut GitWorkspaceState, now: Instant) -> bool {
+    let Some(operation) = detect_in_progress(&state.repo) else {
+        return false;
+    };
+    ops::show_notice(
+        state,
+        false,
+        format!(
+            "{} in progress; continue or abort it first",
+            operation.kind.command()
+        ),
+        now,
+    );
+    true
+}
+
+fn perform_commit_git_action(
+    state: &mut GitWorkspaceState,
+    dialog_tx: &std::sync::mpsc::Sender<ops::DialogOutcome>,
+    session: &str,
+    action: render::CommitAction,
+    now: Instant,
+) -> bool {
+    let Some(detail) = state.commit.detail.as_ref() else {
+        return false;
+    };
+    let oid = detail.commit.id.clone();
+    let subject = detail.commit.subject.clone();
+    let parents = detail.commit.parents.clone();
+    match action {
+        render::CommitAction::CompareHead | render::CommitAction::CompareTree => {
+            let target = if action == render::CommitAction::CompareHead {
+                CompareTarget::Head
+            } else {
+                CompareTarget::WorkTree
+            };
+            state.compare = state::CompareState {
+                loading: true,
+                ..Default::default()
+            };
+            state.push_view(ViewState::Compare {
+                commit: oid,
+                target,
+                selected: None,
+                scroll: 0,
+            });
+            true
+        }
+        render::CommitAction::Revert | render::CommitAction::CherryPick => {
+            if refuse_in_progress_action(state, now) {
+                return true;
+            }
+            let job = if action == render::CommitAction::Revert {
+                ops::DialogJob::Revert {
+                    repo: state.repo.clone(),
+                    oid,
+                    subject,
+                    parents,
+                }
+            } else {
+                ops::DialogJob::CherryPick {
+                    repo: state.repo.clone(),
+                    oid,
+                    subject,
+                    parents,
+                }
+            };
+            let _ = ops::start_dialog(state, dialog_tx, session, job, now);
+            true
+        }
+        render::CommitAction::Checkout => {
+            if refuse_in_progress_action(state, now) {
+                return true;
+            }
+            let job = ops::DialogJob::CheckoutDetached {
+                repo: state.repo.clone(),
+                oid,
+                subject,
+            };
+            let _ = ops::start_dialog(state, dialog_tx, session, job, now);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn perform_checkout_branch(
+    state: &mut GitWorkspaceState,
+    dialog_tx: &std::sync::mpsc::Sender<ops::DialogOutcome>,
+    session: &str,
+    branch: &str,
+    oid: Oid,
+    subject: Option<String>,
+    now: Instant,
+) -> bool {
+    if state.repo.head == rex_explorer_core::git::repo::Head::Branch(branch.to_string()) {
+        ops::show_notice(state, false, format!("already on branch {branch}"), now);
+        return true;
+    }
+    if refuse_in_progress_action(state, now) {
+        return true;
+    }
+    let job = ops::DialogJob::CheckoutBranch {
+        repo: state.repo.clone(),
+        branch: branch.to_string(),
+        oid: Some(oid),
+        subject,
+    };
+    let _ = ops::start_dialog(state, dialog_tx, session, job, now);
+    true
+}
+
+fn perform_compare_action(state: &mut GitWorkspaceState, action: render::CompareAction) -> bool {
+    match action {
+        render::CompareAction::OpenDiff => {
+            let Some((pair, path, _)) = state.compare_diff_target() else {
+                return false;
+            };
+            state.push_view(ViewState::FileDiff {
+                pair,
+                path,
+                scroll: 0,
+            });
+            true
+        }
+        render::CompareAction::Back => state.back(),
     }
 }
 
 /// Entry point for `rex-explorer git-workspace`.
-pub fn run(
-    session: String,
-    repo: &Path,
-    view: OpenView,
-    sha: Option<&str>,
-    file: Option<&str>,
-    side: OpenSide,
-    worktree: WorktreeOpen<'_>,
-) -> Result<()> {
+pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()> {
+    let OpenOptions {
+        view,
+        sha,
+        file,
+        side,
+        worktree,
+        branch,
+    } = options;
     if session.trim().is_empty() {
         bail!("git-workspace requires --session");
     }
@@ -1004,6 +1227,13 @@ pub fn run(
     let repo_ctx = discover(repo).context("discovering the repository")?;
     let initial = initial_view(view, sha, file, side, worktree.path)?;
     let mut state = GitWorkspaceState::with_view(repo_ctx, initial);
+    if view == OpenView::Checkout {
+        let branch = branch
+            .map(str::trim)
+            .filter(|branch| !branch.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("--view checkout requires --branch"))?;
+        state.pending_checkout = Some(branch.to_string());
+    }
     let mut pending_worktree_remove: Option<PathBuf> = match (worktree.path, worktree.action) {
         (Some(path), Some(OpenWorktreeAction::Remove)) => Some(path.to_path_buf()),
         _ => None,
@@ -1073,6 +1303,7 @@ pub fn run(
     let mut loaded_diff: Option<DiffKey> = None;
     let mut submitted_graph: Option<(u64, usize)> = None;
     let mut submitted_commit: Option<(u64, Oid)> = None;
+    let mut submitted_compare: Option<(u64, Oid, CompareTarget)> = None;
     let mut submitted_worktrees: Option<u64> = None;
     let mut queued_navigates: Vec<socket::ControlMessage> = Vec::new();
     let mut last_needs_changes = false;
@@ -1200,6 +1431,25 @@ pub fn run(
                         query_redraw = true;
                     }
                 }
+            }
+        }
+        if let ViewState::Compare { commit, target, .. } = &state.view {
+            let commit = commit.clone();
+            let target = *target;
+            let key = (state.generation, commit.clone(), target);
+            if state.compare.generation != Some(state.generation)
+                && submitted_compare.as_ref() != Some(&key)
+                && reader.submit(ops::ReadJob::Compare {
+                    generation: state.generation,
+                    repo: state.repo.clone(),
+                    commit,
+                    target,
+                })
+            {
+                submitted_compare = Some(key);
+                state.compare.loading = true;
+                state.compare.error = None;
+                query_redraw = true;
             }
         }
         let needs_worktrees = match &state.view {
@@ -1460,6 +1710,46 @@ pub fn run(
                         }
                     }
                 }
+                ops::ReadResult::Compare {
+                    generation,
+                    repo_root,
+                    commit,
+                    target,
+                    result,
+                } => {
+                    if submitted_compare.as_ref() == Some(&(generation, commit.clone(), target)) {
+                        submitted_compare = None;
+                    }
+                    if generation != state.generation || repo_root != state.repo.root {
+                        continue;
+                    }
+                    let matches_view = matches!(
+                        &state.view,
+                        ViewState::Compare { commit: view_commit, target: view_target, .. }
+                            if view_commit == &commit && view_target == &target
+                    );
+                    if !matches_view {
+                        continue;
+                    }
+                    match result {
+                        Ok((files, pair)) => {
+                            state.compare.files = Some(files);
+                            state.compare.pair = Some(pair);
+                            state.compare.loading = false;
+                            state.compare.error = None;
+                            state.compare.generation = Some(generation);
+                            state.compare.preview = state::DiffPreview::default();
+                            state.resolve_compare_selection();
+                            query_redraw = true;
+                        }
+                        Err(error) => {
+                            state.compare.loading = false;
+                            state.compare.error = Some(error);
+                            state.compare.generation = Some(generation);
+                            query_redraw = true;
+                        }
+                    }
+                }
                 ops::ReadResult::Diff {
                     generation,
                     repo_root,
@@ -1493,6 +1783,37 @@ pub fn run(
                         query_redraw = true;
                     }
                 }
+            }
+        }
+        if let Some(branch) = state.pending_checkout.clone()
+            && !state.op.dialog_open
+            && !state.op.running
+        {
+            let (ready, oid, subject) = match &state.view {
+                ViewState::Commit { id, .. } => match state
+                    .commit
+                    .detail
+                    .as_ref()
+                    .filter(|detail| &detail.commit.id == id)
+                {
+                    Some(detail) => (true, Some(id.clone()), Some(detail.commit.subject.clone())),
+                    None => (false, None, None),
+                },
+                _ => (true, None, None),
+            };
+            if ready {
+                state.pending_checkout = None;
+                let now = Instant::now();
+                if !refuse_in_progress_action(&mut state, now) {
+                    let job = ops::DialogJob::CheckoutBranch {
+                        repo: state.repo.clone(),
+                        branch,
+                        oid,
+                        subject,
+                    };
+                    let _ = ops::start_dialog(&mut state, &dialog_tx, &session, job, now);
+                }
+                query_redraw = true;
             }
         }
         clear_pending_worktree_remove_outside_worktrees(&state, &mut pending_worktree_remove);
@@ -1879,11 +2200,40 @@ pub fn run(
                                 action,
                                 Instant::now(),
                             );
+                        } else if matches!(state.view, ViewState::Compare { .. }) {
+                            if let Some(action) =
+                                render::compare_action_at(&state, cols, click.row, click.col)
+                            {
+                                redraw = perform_compare_action(&mut state, action);
+                            } else if let Some(path) =
+                                render::compare_row_at(&state, rows, click.row)
+                                && let ViewState::Compare { selected, .. } = &mut state.view
+                                && selected.as_ref() != Some(&path)
+                            {
+                                *selected = Some(path);
+                                redraw = true;
+                            }
                         } else if matches!(state.view, ViewState::Graph { .. }) {
                             if let Some(action) =
                                 render::graph_action_at(&state, cols, click.row, click.col)
                             {
                                 redraw = perform_graph_action(&mut state, action, &clipboard);
+                            } else if let Some(git_ref) =
+                                render::graph_ref_at(&state, cols, rows, click.row, click.col)
+                            {
+                                let subject = state
+                                    .graph
+                                    .commit(&git_ref.target)
+                                    .map(|commit| commit.subject.clone());
+                                redraw = perform_checkout_branch(
+                                    &mut state,
+                                    &dialog_tx,
+                                    &session,
+                                    &git_ref.name,
+                                    git_ref.target.clone(),
+                                    subject,
+                                    Instant::now(),
+                                );
                             } else if let Some(oid) = render::graph_row_at(&state, rows, click.row)
                             {
                                 if let ViewState::Graph { selected, .. } = &mut state.view {
@@ -1895,7 +2245,20 @@ pub fn run(
                             if let Some(action) =
                                 render::commit_action_at(&state, cols, click.row, click.col)
                             {
-                                redraw = perform_commit_action(&mut state, action, &clipboard);
+                                redraw = match action {
+                                    render::CommitAction::CompareHead
+                                    | render::CommitAction::CompareTree
+                                    | render::CommitAction::Revert
+                                    | render::CommitAction::CherryPick
+                                    | render::CommitAction::Checkout => perform_commit_git_action(
+                                        &mut state,
+                                        &dialog_tx,
+                                        &session,
+                                        action,
+                                        Instant::now(),
+                                    ),
+                                    other => perform_commit_action(&mut state, other, &clipboard),
+                                };
                             } else if let Some(path) =
                                 render::commit_file_at(&state, cols, rows, click.row)
                                 && let ViewState::Commit { selected_file, .. } = &mut state.view
@@ -1989,6 +2352,10 @@ pub fn run(
                                 state.commit.preview = state::DiffPreview::default();
                             }
                             changed
+                        } else if matches!(state.view, ViewState::Compare { .. }) {
+                            let changed = state.move_compare_selection(delta);
+                            state.reveal_selected_compare(render::compare_list_height(rows));
+                            changed
                         } else if matches!(state.view, ViewState::Worktrees { .. }) {
                             let changed = state.move_worktree_selection(delta);
                             state.reveal_selected_worktree(render::worktrees_list_height(rows));
@@ -2012,6 +2379,8 @@ pub fn run(
                                 render::CommitAction::OpenDiff,
                                 &clipboard,
                             )
+                        } else if matches!(state.view, ViewState::Compare { .. }) {
+                            perform_compare_action(&mut state, render::CompareAction::OpenDiff)
                         } else if matches!(state.view, ViewState::Worktrees { .. }) {
                             perform_worktrees_action(
                                 &mut state,
@@ -2993,5 +3362,183 @@ mod tests {
         assert_eq!(state.repo.root, linked_ctx.root);
         assert!(matches!(state.view, ViewState::Changes { .. }));
         assert!(state.back.is_empty());
+    }
+
+    #[test]
+    fn commit_detail_window_actions_open_compare_and_back_to_commit() {
+        let mut state = test_state();
+        let mut commit = commit_with('c', "Compare me");
+        commit.id = oid('c');
+        commit.parents = vec![oid('b')];
+        state.view = ViewState::Commit {
+            id: oid('c'),
+            selected_file: None,
+            scroll: 0,
+        };
+        state.apply_commit_detail(
+            CommitDetail {
+                commit,
+                files: vec![],
+            },
+            vec![],
+            state.generation,
+        );
+        let (dialog_tx, _dialog_rx) = std::sync::mpsc::channel();
+        assert!(perform_commit_git_action(
+            &mut state,
+            &dialog_tx,
+            "session:s",
+            render::CommitAction::CompareHead,
+            Instant::now(),
+        ));
+        assert!(matches!(
+            &state.view,
+            ViewState::Compare {
+                commit,
+                target: CompareTarget::Head,
+                selected: None,
+                scroll: 0
+            } if commit == &oid('c')
+        ));
+        assert!(state.compare.loading);
+        assert!(state.compare.generation.is_none());
+
+        // Simulate the loaded compare result.
+        let rename = FileChange {
+            path: RepoPath::new("new.txt").unwrap(),
+            old_path: Some(RepoPath::new("old.txt").unwrap()),
+            kind: ChangeKind::Renamed,
+            additions: Some(2),
+            deletions: Some(1),
+            binary: false,
+        };
+        let pair = DiffPair {
+            old: DiffSide::Rev(oid('c')),
+            new: DiffSide::Rev(oid('d')),
+        };
+        state.compare.files = Some(vec![rename.clone()]);
+        state.compare.pair = Some(pair.clone());
+        state.compare.loading = false;
+        state.compare.generation = Some(state.generation);
+        state.resolve_compare_selection();
+        let (got_pair, path, old_path) = state.compare_diff_target().unwrap();
+        assert_eq!(got_pair, pair);
+        assert_eq!(path, rename.path);
+        assert_eq!(old_path, Some(RepoPath::new("old.txt").unwrap()));
+        assert_eq!(state.compare_summary(), (1, 2, 1));
+
+        let diff = current_diff_target(&state).expect("compare preview diff target");
+        assert_eq!(diff.0.owner, DiffOwner::ComparePreview);
+        assert_eq!(diff.0.pair, pair);
+        assert_eq!(diff.0.old_path, Some(RepoPath::new("old.txt").unwrap()));
+
+        assert!(perform_compare_action(
+            &mut state,
+            render::CompareAction::OpenDiff
+        ));
+        assert!(matches!(&state.view, ViewState::FileDiff { path: p, .. } if p == &rename.path));
+        assert!(state.back());
+        assert!(matches!(state.view, ViewState::Compare { .. }));
+        assert!(state.back());
+        assert!(matches!(
+            &state.view,
+            ViewState::Commit { id, .. } if id == &oid('c')
+        ));
+    }
+
+    #[test]
+    fn compare_actions_require_a_loaded_commit_detail() {
+        let mut state = test_state();
+        state.view = ViewState::Commit {
+            id: oid('c'),
+            selected_file: None,
+            scroll: 0,
+        };
+        let (dialog_tx, _dialog_rx) = std::sync::mpsc::channel();
+        assert!(!perform_commit_git_action(
+            &mut state,
+            &dialog_tx,
+            "session:s",
+            render::CommitAction::CompareTree,
+            Instant::now(),
+        ));
+        assert!(matches!(state.view, ViewState::Commit { .. }));
+    }
+
+    #[test]
+    fn action_helpers_refuse_while_an_operation_is_in_progress() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join(".git/CHERRY_PICK_HEAD"), "deadbeef\n").unwrap();
+        let repo = RepositoryContext {
+            root: root.clone(),
+            git_dir: root.join(".git"),
+            head: Head::Branch("main".into()),
+            upstream: None,
+        };
+        let mut state = GitWorkspaceState::with_view(
+            repo,
+            ViewState::Changes {
+                filter: ChangesFilter::All,
+                selected: None,
+                scroll: 0,
+            },
+        );
+        let now = Instant::now();
+        assert!(refuse_in_progress_action(&mut state, now));
+        let notice = state.op.last_result.as_ref().expect("refusal notice");
+        assert!(!notice.ok);
+        assert!(
+            notice.message.contains("cherry-pick in progress"),
+            "{notice:?}"
+        );
+
+        let (dialog_tx, _dialog_rx) = std::sync::mpsc::channel();
+        state.op.last_result = None;
+        assert!(perform_checkout_branch(
+            &mut state,
+            &dialog_tx,
+            "session:s",
+            "feature",
+            oid('a'),
+            Some("Feature".into()),
+            now,
+        ));
+        assert!(!state.op.dialog_open, "refusal must not open a dialog");
+        assert!(
+            state
+                .op
+                .last_result
+                .as_ref()
+                .is_some_and(|notice| notice.message.contains("cherry-pick in progress")),
+            "{:?}",
+            state.op.last_result
+        );
+    }
+
+    #[test]
+    fn checkout_branch_navigation_sets_pending_checkout_and_clears_on_other_targets() {
+        let mut state = test_state();
+        let mut stamp = None;
+        let nav = socket::NavigateRequest {
+            repo: state.repo.clone(),
+            target: socket::NavigateTarget::CheckoutBranch {
+                branch: "feature".into(),
+                oid: Some(oid('a')),
+            },
+        };
+        apply_navigate(&mut state, nav, &mut stamp);
+        assert_eq!(state.pending_checkout.as_deref(), Some("feature"));
+        assert!(matches!(
+            &state.view,
+            ViewState::Commit { id, .. } if id == &oid('a')
+        ));
+        let other = socket::NavigateRequest {
+            repo: state.repo.clone(),
+            target: socket::NavigateTarget::Graph { selected: None },
+        };
+        apply_navigate(&mut state, other, &mut stamp);
+        assert!(state.pending_checkout.is_none());
     }
 }

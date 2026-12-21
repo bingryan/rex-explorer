@@ -5,11 +5,12 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use rex_explorer_core::git::commit::{CommitDetail, CommitPage, GitCommit};
+use rex_explorer_core::git::compare::CompareTarget;
 use rex_explorer_core::git::diff::{DiffPair, DiffSide};
 use rex_explorer_core::git::graph::{GraphBuilder, GraphRow};
 use rex_explorer_core::git::refs::GitRef;
 use rex_explorer_core::git::repo::{Head, Oid, RepoPath, RepositoryContext};
-use rex_explorer_core::git::status::{ChangeKind, GitStatus};
+use rex_explorer_core::git::status::{ChangeKind, FileChange, GitStatus};
 
 use crate::diff::FileDiff;
 
@@ -67,6 +68,12 @@ pub enum ViewState {
         path: RepoPath,
         scroll: usize,
     },
+    Compare {
+        commit: Oid,
+        target: CompareTarget,
+        selected: Option<RepoPath>,
+        scroll: usize,
+    },
     Worktrees {
         selected: Option<PathBuf>,
         scroll: usize,
@@ -111,6 +118,7 @@ impl ViewState {
             ViewState::Graph { .. } => "Commit Graph",
             ViewState::Commit { .. } => "Commit Detail",
             ViewState::FileDiff { .. } => "File Diff",
+            ViewState::Compare { .. } => "Compare",
             ViewState::Worktrees { .. } => "Worktrees",
         }
     }
@@ -128,6 +136,9 @@ impl ViewState {
             },
             ViewState::Commit { id, .. } => id.as_str().to_string(),
             ViewState::FileDiff { path, .. } => path.display_lossy(),
+            ViewState::Compare { commit, target, .. } => {
+                format!("{}..{}", short_oid(commit), target.label())
+            }
             ViewState::Worktrees { selected, .. } => match selected {
                 Some(path) => path.display().to_string(),
                 None => "all worktrees".to_string(),
@@ -319,6 +330,17 @@ pub struct FileDiffView {
     pub old_path: Option<RepoPath>,
 }
 
+/// Compare view query/preview state (commit vs HEAD or working tree).
+#[derive(Debug, Clone, Default)]
+pub struct CompareState {
+    pub files: Option<Vec<FileChange>>,
+    pub pair: Option<DiffPair>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub generation: Option<u64>,
+    pub preview: DiffPreview,
+}
+
 /// Commit Graph query state: pages stitched incrementally with one carried
 /// [`GraphBuilder`], plus refs/HEAD for decorations.
 #[derive(Debug, Clone, Default)]
@@ -502,8 +524,12 @@ pub struct GitWorkspaceState {
     pub commit_cache: HashMap<(PathBuf, Oid), CommitDetail>,
     /// File Diff view data (B4b).
     pub file_diff: FileDiffView,
+    /// Compare view data (commit vs HEAD/working tree).
+    pub compare: CompareState,
     /// A sidebar file click waiting for status to resolve its pair.
     pub pending_file_diff: Option<PendingFileDiff>,
+    /// Pending branch checkout requested from the sidebar or a ref chip.
+    pub pending_checkout: Option<String>,
     /// Worktrees view data.
     pub worktrees: WorktreesState,
 }
@@ -529,7 +555,9 @@ impl GitWorkspaceState {
             commit: CommitViewState::default(),
             commit_cache: HashMap::new(),
             file_diff: FileDiffView::default(),
+            compare: CompareState::default(),
             pending_file_diff: None,
+            pending_checkout: None,
             worktrees: WorktreesState::default(),
         }
     }
@@ -578,7 +606,9 @@ impl GitWorkspaceState {
         self.graph_search = None;
         self.commit = CommitViewState::default();
         self.file_diff = FileDiffView::default();
+        self.compare = CompareState::default();
         self.pending_file_diff = None;
+        self.pending_checkout = None;
         self.worktrees = WorktreesState::default();
     }
 
@@ -601,6 +631,7 @@ impl GitWorkspaceState {
             ViewState::Changes { scroll, .. }
             | ViewState::Commit { scroll, .. }
             | ViewState::FileDiff { scroll, .. }
+            | ViewState::Compare { scroll, .. }
             | ViewState::Worktrees { scroll, .. } => apply(scroll, delta),
             ViewState::Graph { top, .. } => apply(top, delta),
         }
@@ -903,8 +934,123 @@ impl GitWorkspaceState {
         ))
     }
 
-    /// Look up a rename's old path for a revision pair from the commit cache.
+    /// Summary counts and line stats for the Compare view.
+    pub fn compare_summary(&self) -> (usize, u32, u32) {
+        let Some(files) = &self.compare.files else {
+            return (0, 0, 0);
+        };
+        let (mut additions, mut deletions) = (0u32, 0u32);
+        for change in files {
+            additions = additions.saturating_add(change.additions.unwrap_or(0));
+            deletions = deletions.saturating_add(change.deletions.unwrap_or(0));
+        }
+        (files.len(), additions, deletions)
+    }
+
+    pub fn selected_compare_file(&self) -> Option<&FileChange> {
+        let ViewState::Compare { selected, .. } = &self.view else {
+            return None;
+        };
+        let files = self.compare.files.as_ref()?;
+        match selected {
+            Some(path) => files.iter().find(|change| &change.path == path),
+            None => files.first(),
+        }
+    }
+
+    /// Revision pair and file for the selected Compare row.
+    pub fn compare_diff_target(&self) -> Option<(DiffPair, RepoPath, Option<RepoPath>)> {
+        let pair = self.compare.pair.clone()?;
+        let change = self.selected_compare_file()?;
+        Some((pair, change.path.clone(), change.old_path.clone()))
+    }
+
+    /// Default the Compare selection to the first file; an existing
+    /// selection survives refreshes while it still exists.
+    pub fn resolve_compare_selection(&mut self) {
+        let Some(files) = &self.compare.files else {
+            return;
+        };
+        let first = files.first().map(|change| change.path.clone());
+        if let ViewState::Compare { selected, .. } = &mut self.view {
+            let still_exists = selected
+                .as_ref()
+                .is_some_and(|path| files.iter().any(|change| &change.path == path));
+            if !still_exists {
+                *selected = first;
+            }
+        }
+    }
+
+    /// Move the Compare view file selection by `delta` rows.
+    pub fn move_compare_selection(&mut self, delta: isize) -> bool {
+        let Some(files) = &self.compare.files else {
+            return false;
+        };
+        if files.is_empty() {
+            return false;
+        }
+        let ViewState::Compare { selected, .. } = &self.view else {
+            return false;
+        };
+        let current = selected
+            .as_ref()
+            .and_then(|path| files.iter().position(|change| &change.path == path));
+        let next = match current {
+            Some(index) if delta < 0 => index.saturating_sub(delta.unsigned_abs()),
+            Some(index) if delta > 0 => (index + delta as usize).min(files.len() - 1),
+            Some(index) => index,
+            None => 0,
+        };
+        let next_path = files[next].path.clone();
+        let ViewState::Compare { selected, .. } = &mut self.view else {
+            return false;
+        };
+        if selected.as_ref() == Some(&next_path) {
+            return false;
+        }
+        *selected = Some(next_path);
+        true
+    }
+
+    /// Keep the selected Compare row inside the visible list window.
+    pub fn reveal_selected_compare(&mut self, list_height: usize) {
+        if list_height == 0 {
+            return;
+        }
+        let ViewState::Compare {
+            selected, scroll, ..
+        } = &mut self.view
+        else {
+            return;
+        };
+        let Some(path) = selected.clone() else {
+            return;
+        };
+        let Some(index) = self
+            .compare
+            .files
+            .as_ref()
+            .and_then(|files| files.iter().position(|change| change.path == path))
+        else {
+            return;
+        };
+        if index < *scroll {
+            *scroll = index;
+        } else if index >= *scroll + list_height {
+            *scroll = index + 1 - list_height;
+        }
+    }
+
+    /// Look up a rename's old path for a revision pair from the commit cache
+    /// or the loaded Compare view.
     pub fn revision_old_path(&self, pair: &DiffPair, path: &RepoPath) -> Option<RepoPath> {
+        if self.compare.pair.as_ref() == Some(pair)
+            && let Some(files) = &self.compare.files
+            && let Some(change) = files.iter().find(|change| &change.path == path)
+        {
+            return change.old_path.clone();
+        }
         let DiffSide::Rev(oid) = &pair.new else {
             return None;
         };

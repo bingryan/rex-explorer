@@ -1019,6 +1019,47 @@ function M.git_input(ctx, args)
   return { text = text, why = why }
 end
 
+--- `explorer_git_pick`: UI-only picker dialog for the Git workspace (merge
+--- mainline parent selection). Argument/availability errors return
+--- `{ id = nil, why = ... }`. `options` is a JSON-encoded list of
+--- `{ id, title }` entries. Errors raised by `rex.ui.pick` itself escape.
+function M.git_pick(ctx, args)
+  local ok, spec = pcall(function()
+    args = args or {}
+    if type(rex) ~= "table" or type(rex.json) ~= "table"
+      or type(rex.json.decode) ~= "function" then
+      error("rex.json.decode is not available")
+    end
+    local decoded = rex.json.decode(tostring(args.options or "[]"))
+    if type(decoded) ~= "table" then error("invalid picker options") end
+    local items = {}
+    for _, item in ipairs(decoded) do
+      if type(item) == "table" and item.id ~= nil then
+        local entry = {
+          id = tostring(item.id),
+          title = tostring(item.title or item.id),
+          icon = "terminal",
+        }
+        if item.subtitle ~= nil then entry.subtitle = tostring(item.subtitle) end
+        items[#items + 1] = entry
+      end
+    end
+    if #items == 0 then error("no choices to pick") end
+    return {
+      title = tostring(args.title or "Git: Pick"),
+      placeholder = tostring(args.detail or ""),
+      items = items,
+    }
+  end)
+  if not ok then return { id = nil, why = tostring(spec) } end
+  if type(rex) ~= "table" or type(rex.ui) ~= "table"
+    or type(rex.ui.pick) ~= "function" then
+    return { id = nil, why = "rex.ui.pick is not available" }
+  end
+  local answer, why = rex.ui.pick(spec)
+  return { id = answer, why = why }
+end
+
 --- `explorer_layout` (spec §4.1/§4.4): pick a project, find or make its
 --- session, and open the configured layout (shell left, status right) in a
 --- new window of it -- existing windows are left exactly as they are.
@@ -1772,6 +1813,17 @@ function M.setup(opts)
     args = { title = "string", placeholder = "string?", value = "string?" },
     run = function(ctx, args)
       return M.git_input(ctx, args)
+    end,
+  })
+  rex.action({
+    name = "explorer_git_pick",
+    title = "Git: Pick",
+    description = "Git workspace dialog: choose one option",
+    keywords = "git pick dialog mainline rex-explorer",
+    category = opts.category,
+    args = { title = "string", detail = "string?", options = "string" },
+    run = function(ctx, args)
+      return M.git_pick(ctx, args)
     end,
   })
   -- Default toggle shortcut: Cmd+Shift+E on macOS, Ctrl+Shift+E on

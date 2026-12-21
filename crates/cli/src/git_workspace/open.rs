@@ -15,7 +15,7 @@ use rex_explorer_core::git::repo::{Oid, RepoPath, discover};
 
 use super::layer::{self, WORKSPACE_LABEL};
 use super::socket;
-use super::{OpenSide, OpenView, OpenWorktreeAction, WorktreeOpen};
+use super::{OpenOptions, OpenSide, OpenView, OpenWorktreeAction, WorktreeOpen};
 
 #[derive(Debug, Serialize)]
 pub struct OpenOutput {
@@ -107,13 +107,15 @@ fn find_layer(view: &Value, label: &str) -> Option<FoundLayer> {
     None
 }
 
-fn target_json(
-    view: OpenView,
-    sha: Option<&str>,
-    file: Option<&str>,
-    side: OpenSide,
-    worktree: WorktreeOpen<'_>,
-) -> Result<(Value, Option<Oid>, Option<RepoPath>)> {
+fn target_json(options: OpenOptions<'_>) -> Result<(Value, Option<Oid>, Option<RepoPath>)> {
+    let OpenOptions {
+        view,
+        sha,
+        file,
+        side,
+        worktree,
+        branch,
+    } = options;
     let validated_sha = sha.map(Oid::new).transpose()?;
     let validated_file = file.map(RepoPath::new).transpose()?;
     let target = match view {
@@ -155,6 +157,17 @@ fn target_json(
                 if let Some(action) = worktree.action {
                     target["action"] = json!(action.as_str());
                 }
+            }
+            target
+        }
+        OpenView::Checkout => {
+            let branch = branch
+                .map(str::trim)
+                .filter(|branch| !branch.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("--view checkout requires --branch"))?;
+            let mut target = json!({ "kind": "checkout_branch", "branch": branch });
+            if let Some(sha) = &validated_sha {
+                target["sha"] = json!(sha.as_str());
             }
             target
         }
@@ -226,11 +239,35 @@ pub fn open(
     open_internal(
         session,
         repo,
-        view,
-        sha,
-        file,
-        side,
-        WorktreeOpen::default(),
+        OpenOptions {
+            view,
+            sha,
+            file,
+            side,
+            worktree: WorktreeOpen::default(),
+            branch: None,
+        },
+    )
+}
+
+/// Open or reuse the workspace and route a branch checkout to it.
+pub fn open_checkout_branch(
+    session: &str,
+    repo: &Path,
+    branch: &str,
+    sha: Option<&str>,
+) -> Result<OpenOutput> {
+    open_internal(
+        session,
+        repo,
+        OpenOptions {
+            view: OpenView::Checkout,
+            sha,
+            file: None,
+            side: OpenSide::Unstaged,
+            worktree: WorktreeOpen::default(),
+            branch: Some(branch),
+        },
     )
 }
 
@@ -240,26 +277,28 @@ pub fn open_worktree_remove(session: &str, repo: &Path, path: &Path) -> Result<O
     open_internal(
         session,
         repo,
-        OpenView::Worktrees,
-        None,
-        None,
-        OpenSide::Unstaged,
-        WorktreeOpen {
-            path: Some(path),
-            action: Some(OpenWorktreeAction::Remove),
+        OpenOptions {
+            view: OpenView::Worktrees,
+            sha: None,
+            file: None,
+            side: OpenSide::Unstaged,
+            worktree: WorktreeOpen {
+                path: Some(path),
+                action: Some(OpenWorktreeAction::Remove),
+            },
+            branch: None,
         },
     )
 }
 
-fn open_internal(
-    session: &str,
-    repo: &Path,
-    view: OpenView,
-    sha: Option<&str>,
-    file: Option<&str>,
-    side: OpenSide,
-    worktree: WorktreeOpen<'_>,
-) -> Result<OpenOutput> {
+fn open_internal(session: &str, repo: &Path, options: OpenOptions<'_>) -> Result<OpenOutput> {
+    let OpenOptions {
+        view,
+        side,
+        worktree,
+        branch,
+        ..
+    } = options;
     if session.trim().is_empty() {
         bail!("git-workspace-open requires --session");
     }
@@ -268,7 +307,7 @@ fn open_internal(
     }
     let repo_ctx = discover(repo).context("discovering the repository")?;
     let root = repo_ctx.root.display().to_string();
-    let (target, validated_sha, validated_file) = target_json(view, sha, file, side, worktree)?;
+    let (target, validated_sha, validated_file) = target_json(options)?;
     let rex = Rex::new();
 
     let view_reply = rex.call(session, "session.view", json!({ "session_id": session }))?;
@@ -330,6 +369,7 @@ fn open_internal(
             OpenView::Graph => "graph",
             OpenView::Commit => "commit",
             OpenView::Worktrees => "worktrees",
+            OpenView::Checkout => "checkout",
         }
         .to_string(),
         "--side".to_string(),
@@ -350,6 +390,10 @@ fn open_internal(
             command.push("--worktree-action".to_string());
             command.push(action.as_str().to_string());
         }
+    }
+    if let Some(branch) = branch {
+        command.push("--branch".to_string());
+        command.push(branch.to_string());
     }
     let mut options = json!({
         "shell": "none",
@@ -406,15 +450,7 @@ fn open_internal(
 }
 
 /// Run `git-workspace-open` and print the JSON document.
-pub fn run(
-    session: &str,
-    repo: &Path,
-    view: OpenView,
-    sha: Option<&str>,
-    file: Option<&str>,
-    side: OpenSide,
-    worktree: WorktreeOpen<'_>,
-) -> Result<()> {
-    let output = open_internal(session, repo, view, sha, file, side, worktree)?;
+pub fn run(session: &str, repo: &Path, options: OpenOptions<'_>) -> Result<()> {
+    let output = open_internal(session, repo, options)?;
     crate::output::print_json(&output)
 }

@@ -12,11 +12,12 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use rex_explorer_core::git::commit::{CommitDetail, CommitPage, LogQuery, log_page, show};
-use rex_explorer_core::git::diff::DiffPair;
+use rex_explorer_core::git::compare::{CompareTarget, compare_changes};
+use rex_explorer_core::git::diff::{DiffPair, DiffSide};
 use rex_explorer_core::git::exec::{GitCommand, TIMEOUT_PROBE};
 use rex_explorer_core::git::refs::{GitRef, refs};
 use rex_explorer_core::git::repo::{Oid, RepoPath, RepositoryContext, discover, is_shallow};
-use rex_explorer_core::git::status::{GitStatus, status};
+use rex_explorer_core::git::status::{FileChange, GitStatus, status};
 use rex_explorer_core::git::worktree::{
     IgnoredDigest, IgnoredEntries, NewWorktree, WorktreeSummary, add_worktree, ignored_entries,
     ignored_walk_limit_label, list_worktrees, prune_worktrees, remove_worktree, worktree_summary,
@@ -26,7 +27,7 @@ use rex_explorer_core::git::write;
 use serde_json::{Value, json};
 
 use super::socket;
-use super::state::{GitWorkspaceState, GraphSearch, ViewState, WorktreeRow};
+use super::state::{GitWorkspaceState, GraphSearch, ViewState, WorktreeRow, short_oid};
 use crate::lock;
 
 /// User-visible error when another workspace window holds the repository lock.
@@ -132,6 +133,24 @@ pub enum WriteJob {
     PruneWorktrees {
         repo: RepositoryContext,
     },
+    Revert {
+        repo: RepositoryContext,
+        oid: Oid,
+        mainline: Option<u32>,
+    },
+    CherryPick {
+        repo: RepositoryContext,
+        oid: Oid,
+        mainline: Option<u32>,
+    },
+    CheckoutBranch {
+        repo: RepositoryContext,
+        branch: String,
+    },
+    CheckoutDetached {
+        repo: RepositoryContext,
+        oid: Oid,
+    },
 }
 
 impl WriteJob {
@@ -143,7 +162,11 @@ impl WriteJob {
             | WriteJob::Commit { repo, .. }
             | WriteJob::AddWorktree { repo, .. }
             | WriteJob::RemoveWorktree { repo, .. }
-            | WriteJob::PruneWorktrees { repo } => &repo.root,
+            | WriteJob::PruneWorktrees { repo }
+            | WriteJob::Revert { repo, .. }
+            | WriteJob::CherryPick { repo, .. }
+            | WriteJob::CheckoutBranch { repo, .. }
+            | WriteJob::CheckoutDetached { repo, .. } => &repo.root,
         }
     }
 
@@ -170,6 +193,12 @@ impl WriteJob {
                 format!("removed worktree {}", worktree_name(path))
             }
             WriteJob::PruneWorktrees { .. } => "pruned stale worktrees".to_string(),
+            WriteJob::Revert { oid, .. } => format!("reverted {}", short_oid(oid)),
+            WriteJob::CherryPick { oid, .. } => format!("cherry-picked {}", short_oid(oid)),
+            WriteJob::CheckoutBranch { branch, .. } => format!("checked out {branch}"),
+            WriteJob::CheckoutDetached { oid, .. } => {
+                format!("checked out {} (detached)", short_oid(oid))
+            }
         }
     }
 
@@ -194,8 +223,52 @@ impl WriteJob {
                 expected_ignored,
             } => remove_worktree(&repo, &path, expected_ignored),
             WriteJob::PruneWorktrees { repo } => prune_worktrees(&repo),
+            WriteJob::Revert {
+                repo,
+                oid,
+                mainline,
+            } => write::revert(&repo, &oid, mainline),
+            WriteJob::CherryPick {
+                repo,
+                oid,
+                mainline,
+            } => write::cherry_pick(&repo, &oid, mainline),
+            WriteJob::CheckoutBranch { repo, branch } => write::checkout_branch(&repo, &branch)
+                .map_err(|error| rex_explorer_core::git::GitError::Failed {
+                    code: None,
+                    stderr: format_checkout_error(error),
+                }),
+            WriteJob::CheckoutDetached { repo, oid } => write::checkout_detached(&repo, &oid)
+                .map_err(|error| rex_explorer_core::git::GitError::Failed {
+                    code: None,
+                    stderr: format_checkout_error(error),
+                }),
         };
         result.map(|()| label).map_err(|error| error.to_string())
+    }
+}
+
+/// Keep git's refusal message and make the overwritten file list visible on
+/// one footer/notice line.
+fn format_checkout_error(error: rex_explorer_core::git::GitError) -> String {
+    let rex_explorer_core::git::GitError::Failed { stderr, .. } = &error else {
+        return error.to_string();
+    };
+    let message = stderr
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("checkout refused");
+    let files: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.starts_with('\t') || line.starts_with("  "))
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if files.is_empty() {
+        message.to_string()
+    } else {
+        format!("{message} · files: {}", files.join(", "))
     }
 }
 
@@ -357,6 +430,12 @@ pub enum ReadJob {
         generation: u64,
         repo: RepositoryContext,
     },
+    Compare {
+        generation: u64,
+        repo: RepositoryContext,
+        commit: Oid,
+        target: CompareTarget,
+    },
 }
 
 /// Result of one background read.
@@ -391,6 +470,13 @@ pub enum ReadResult {
         generation: u64,
         repo_root: PathBuf,
         result: Result<Vec<WorktreeRow>, String>,
+    },
+    Compare {
+        generation: u64,
+        repo_root: PathBuf,
+        commit: Oid,
+        target: CompareTarget,
+        result: Result<(Vec<FileChange>, DiffPair), String>,
     },
 }
 
@@ -513,6 +599,41 @@ impl GitReader {
                         ReadResult::Worktrees {
                             generation,
                             repo_root,
+                            result,
+                        }
+                    }
+                    ReadJob::Compare {
+                        generation,
+                        repo,
+                        commit,
+                        target,
+                    } => {
+                        let repo_root = repo.root.clone();
+                        let result = (|| -> Result<(Vec<FileChange>, DiffPair), String> {
+                            let new = match target {
+                                CompareTarget::Head => {
+                                    let head = rex_explorer_core::git::compare::head_oid(&repo)
+                                        .map_err(|error| error.to_string())?
+                                        .ok_or_else(|| "HEAD has no commits yet".to_string())?;
+                                    DiffSide::Rev(head)
+                                }
+                                CompareTarget::WorkTree => DiffSide::WorkTree,
+                            };
+                            let files = compare_changes(&repo, &commit, target)
+                                .map_err(|error| error.to_string())?;
+                            Ok((
+                                files,
+                                DiffPair {
+                                    old: DiffSide::Rev(commit.clone()),
+                                    new,
+                                },
+                            ))
+                        })();
+                        ReadResult::Compare {
+                            generation,
+                            repo_root,
+                            commit,
+                            target,
                             result,
                         }
                     }
@@ -1589,12 +1710,163 @@ pub fn run_input(session: &str, request: &InputRequest) -> Option<String> {
     run_input_with_bin(&resolve_rex_bin(), session, request)
 }
 
+/// One choice offered by the `explorer_git_pick` UI-only Lua action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PickRequest {
+    pub title: String,
+    pub detail: Option<String>,
+    /// `(id, title)` pairs; the returned id selects the entry.
+    pub options: Vec<(String, String)>,
+}
+
+/// Run a picker dialog. Only a non-empty id with no `why` proceeds.
+pub fn run_pick_with_bin(bin: &str, session: &str, request: &PickRequest) -> Option<String> {
+    let options: Vec<Value> = request
+        .options
+        .iter()
+        .map(|(id, title)| json!({ "id": id, "title": title }))
+        .collect();
+    let args = json!({
+        "title": request.title,
+        "detail": request.detail,
+        "options": Value::Array(options).to_string(),
+    });
+    let value = rex_do_json(bin, session, "explorer_git_pick", &args)?;
+    if why_set(&value) {
+        return None;
+    }
+    let id = value.get("id").and_then(Value::as_str)?;
+    if id.trim().is_empty() {
+        None
+    } else {
+        Some(id.to_string())
+    }
+}
+
+pub fn run_pick(session: &str, request: &PickRequest) -> Option<String> {
+    run_pick_with_bin(&resolve_rex_bin(), session, request)
+}
+
+fn commit_subject(repo: &RepositoryContext, oid: &Oid) -> Option<String> {
+    let out = GitCommand::read(
+        &repo.root,
+        [
+            "show",
+            "--no-show-signature",
+            "-s",
+            "--format=%s",
+            oid.as_str(),
+        ],
+    )
+    .run()
+    .ok()?;
+    if out.truncated {
+        return None;
+    }
+    let subject = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!subject.is_empty()).then_some(subject)
+}
+
+fn resolve_branch_commit(repo: &RepositoryContext, branch: &str) -> Result<(Oid, String), String> {
+    let full = format!("refs/heads/{branch}");
+    let out = GitCommand::read(&repo.root, ["rev-parse", "--verify", "--quiet", &full])
+        .run()
+        .map_err(|error| format!("branch {branch} not found: {error}"))?;
+    if out.truncated {
+        return Err(format!("branch {branch} resolution truncated"));
+    }
+    let oid =
+        Oid::new(String::from_utf8_lossy(&out.stdout).trim()).map_err(|error| error.to_string())?;
+    let subject = commit_subject(repo, &oid).unwrap_or_else(|| short_oid(&oid));
+    Ok((oid, subject))
+}
+
+fn clean_text(text: &str) -> String {
+    crate::render::sanitize_terminal_line(text)
+}
+
+/// Confirmation for reverting a commit: names the short SHA and subject.
+pub fn revert_confirmation(oid: &Oid, subject: &str) -> ConfirmRequest {
+    let short = short_oid(oid);
+    let subject = clean_text(subject);
+    ConfirmRequest {
+        title: format!("Revert commit {short}?"),
+        detail: Some(format!(
+            "{short} {subject} — creates a new commit that undoes this change."
+        )),
+        confirm: format!("Revert {short}"),
+        danger: false,
+    }
+}
+
+/// Confirmation for cherry-picking a commit: names the short SHA and subject.
+pub fn cherry_pick_confirmation(oid: &Oid, subject: &str) -> ConfirmRequest {
+    let short = short_oid(oid);
+    let subject = clean_text(subject);
+    ConfirmRequest {
+        title: format!("Cherry-pick commit {short}?"),
+        detail: Some(format!("{short} {subject} — applies this commit here.")),
+        confirm: format!("Cherry-pick {short}"),
+        danger: false,
+    }
+}
+
+/// Confirmation for switching to a branch, naming its tip commit.
+pub fn checkout_branch_confirmation(branch: &str, oid: &Oid, subject: &str) -> ConfirmRequest {
+    let branch = clean_text(branch);
+    let short = short_oid(oid);
+    let subject = clean_text(subject);
+    ConfirmRequest {
+        title: format!("Checkout branch {branch}?"),
+        detail: Some(format!("Switch to {branch} at {short} {subject}.")),
+        confirm: format!("Checkout {branch}"),
+        danger: false,
+    }
+}
+
+/// Danger confirmation for a detached checkout, explaining detached HEAD.
+pub fn checkout_detached_confirmation(oid: &Oid, subject: &str) -> ConfirmRequest {
+    let short = short_oid(oid);
+    let subject = clean_text(subject);
+    ConfirmRequest {
+        title: format!("Checkout commit {short} (detached HEAD)?"),
+        detail: Some(format!(
+            "Switch to {short} {subject}. You will no longer be on a branch (detached HEAD)."
+        )),
+        confirm: format!("Detach to {short}"),
+        danger: true,
+    }
+}
+
 /// A background dialog flow (design §11.3).
 #[derive(Debug, Clone)]
 pub enum DialogJob {
     Discard {
         repo: RepositoryContext,
         paths: Vec<RepoPath>,
+    },
+    Revert {
+        repo: RepositoryContext,
+        oid: Oid,
+        subject: String,
+        parents: Vec<Oid>,
+    },
+    CherryPick {
+        repo: RepositoryContext,
+        oid: Oid,
+        subject: String,
+        parents: Vec<Oid>,
+    },
+    CheckoutBranch {
+        repo: RepositoryContext,
+        branch: String,
+        oid: Option<Oid>,
+        subject: Option<String>,
+    },
+    CheckoutDetached {
+        repo: RepositoryContext,
+        oid: Oid,
+        subject: String,
     },
     Commit {
         repo: RepositoryContext,
@@ -1621,6 +1893,24 @@ pub enum DialogOutcome {
     Discard {
         repo: RepositoryContext,
         paths: Vec<RepoPath>,
+    },
+    Revert {
+        repo: RepositoryContext,
+        oid: Oid,
+        mainline: Option<u32>,
+    },
+    CherryPick {
+        repo: RepositoryContext,
+        oid: Oid,
+        mainline: Option<u32>,
+    },
+    CheckoutBranch {
+        repo: RepositoryContext,
+        branch: String,
+    },
+    CheckoutDetached {
+        repo: RepositoryContext,
+        oid: Oid,
     },
     Commit {
         repo: RepositoryContext,
@@ -1760,6 +2050,127 @@ pub fn run_dialog_job_with_bin(bin: &str, session: &str, job: DialogJob) -> Dial
                 DialogOutcome::Cancelled
             }
         }
+        DialogJob::Revert {
+            repo,
+            oid,
+            subject,
+            parents,
+        } => {
+            let Some(mainline) =
+                pick_mainline(bin, session, "revert", &repo, &oid, &subject, &parents)
+            else {
+                return DialogOutcome::Cancelled;
+            };
+            let request = revert_confirmation(&oid, &subject);
+            if run_confirm_with_bin(bin, session, &request) {
+                DialogOutcome::Revert {
+                    repo,
+                    oid,
+                    mainline,
+                }
+            } else {
+                DialogOutcome::Cancelled
+            }
+        }
+        DialogJob::CherryPick {
+            repo,
+            oid,
+            subject,
+            parents,
+        } => {
+            let Some(mainline) =
+                pick_mainline(bin, session, "cherry-pick", &repo, &oid, &subject, &parents)
+            else {
+                return DialogOutcome::Cancelled;
+            };
+            let request = cherry_pick_confirmation(&oid, &subject);
+            if run_confirm_with_bin(bin, session, &request) {
+                DialogOutcome::CherryPick {
+                    repo,
+                    oid,
+                    mainline,
+                }
+            } else {
+                DialogOutcome::Cancelled
+            }
+        }
+        DialogJob::CheckoutBranch {
+            repo,
+            branch,
+            oid,
+            subject,
+        } => {
+            let (oid, subject) = match (oid, subject) {
+                (Some(oid), Some(subject)) => (oid, subject),
+                _ => match resolve_branch_commit(&repo, &branch) {
+                    Ok(resolved) => resolved,
+                    Err(error) => return DialogOutcome::Failed(error),
+                },
+            };
+            let request = checkout_branch_confirmation(&branch, &oid, &subject);
+            if run_confirm_with_bin(bin, session, &request) {
+                DialogOutcome::CheckoutBranch { repo, branch }
+            } else {
+                DialogOutcome::Cancelled
+            }
+        }
+        DialogJob::CheckoutDetached { repo, oid, subject } => {
+            let request = checkout_detached_confirmation(&oid, &subject);
+            if run_confirm_with_bin(bin, session, &request) {
+                DialogOutcome::CheckoutDetached { repo, oid }
+            } else {
+                DialogOutcome::Cancelled
+            }
+        }
+    }
+}
+
+/// A merge commit needs an explicit mainline parent. Returns
+/// `Some(None)` for a single-parent commit, `Some(Some(n))` for a chosen
+/// parent, and `None` when the picker was cancelled or returned an invalid
+/// choice (callers treat that as Cancelled).
+fn pick_mainline(
+    bin: &str,
+    session: &str,
+    operation: &str,
+    repo: &RepositoryContext,
+    oid: &Oid,
+    subject: &str,
+    parents: &[Oid],
+) -> Option<Option<u32>> {
+    if parents.len() <= 1 {
+        return Some(None);
+    }
+    let short = short_oid(oid);
+    let options: Vec<(String, String)> = parents
+        .iter()
+        .enumerate()
+        .map(|(index, parent)| {
+            let parent_short = short_oid(parent);
+            let parent_subject = commit_subject(repo, parent).unwrap_or_default();
+            let title = if parent_subject.is_empty() {
+                format!("parent {} · {parent_short}", index + 1)
+            } else {
+                format!(
+                    "parent {} · {parent_short} {}",
+                    index + 1,
+                    clean_text(&parent_subject)
+                )
+            };
+            ((index + 1).to_string(), title)
+        })
+        .collect();
+    let request = PickRequest {
+        title: format!("Choose mainline parent to {operation} {short}?"),
+        detail: Some(format!("{short} {}", clean_text(subject))),
+        options,
+    };
+    let choice = run_pick_with_bin(bin, session, &request)?;
+    let number = choice.trim().parse::<u32>().ok()?;
+    if number >= 1 && (number as usize) <= parents.len() {
+        Some(Some(number))
+    } else {
+        None
     }
 }
 
@@ -1826,6 +2237,49 @@ pub fn finish_dialog(
         }
         DialogOutcome::Commit { repo, message } => {
             let _ = submit_write(state, writer, WriteJob::Commit { repo, message }, now);
+        }
+        DialogOutcome::Revert {
+            repo,
+            oid,
+            mainline,
+        } => {
+            let _ = submit_write(
+                state,
+                writer,
+                WriteJob::Revert {
+                    repo,
+                    oid,
+                    mainline,
+                },
+                now,
+            );
+        }
+        DialogOutcome::CherryPick {
+            repo,
+            oid,
+            mainline,
+        } => {
+            let _ = submit_write(
+                state,
+                writer,
+                WriteJob::CherryPick {
+                    repo,
+                    oid,
+                    mainline,
+                },
+                now,
+            );
+        }
+        DialogOutcome::CheckoutBranch { repo, branch } => {
+            let _ = submit_write(
+                state,
+                writer,
+                WriteJob::CheckoutBranch { repo, branch },
+                now,
+            );
+        }
+        DialogOutcome::CheckoutDetached { repo, oid } => {
+            let _ = submit_write(state, writer, WriteJob::CheckoutDetached { repo, oid }, now);
         }
         DialogOutcome::FindCommit { query } => {
             state.graph_search = Some(GraphSearch {
@@ -1926,6 +2380,30 @@ mod tests {
             "git {args:?} failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    fn git_stdout(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "init.defaultBranch=main",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .expect("git spawns");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
     fn test_repo() -> (tempfile::TempDir, RepositoryContext) {
@@ -3372,6 +3850,409 @@ esac
             other => panic!("expected post-confirm Failed refusal, got {other:?}"),
         }
         assert!(wt.is_dir(), "refused worktree stays intact");
+    }
+
+    #[test]
+    fn pick_dialog_only_proceeds_on_valid_id_without_why() {
+        let tmp = tempfile::tempdir().unwrap();
+        let request = PickRequest {
+            title: "Choose mainline".into(),
+            detail: Some("abc1234 subject".into()),
+            options: vec![
+                ("1".into(), "parent 1 · aaaaaaa one".into()),
+                ("2".into(), "parent 2 · bbbbbbb two".into()),
+            ],
+        };
+        let cases = [
+            (
+                r#"#!/bin/sh
+printf '{"id":"2"}\n'
+"#,
+                Some("2"),
+            ),
+            (
+                r#"#!/bin/sh
+printf '{"id":""}\n'
+"#,
+                None,
+            ),
+            (
+                r#"#!/bin/sh
+printf '{"id":null,"why":"cancelled"}\n'
+"#,
+                None,
+            ),
+            (
+                r#"#!/bin/sh
+printf '{"id":"1","why":"esc"}\n'
+"#,
+                None,
+            ),
+            (
+                r#"#!/bin/sh
+printf 'not json\n'
+"#,
+                None,
+            ),
+            (
+                r#"#!/bin/sh
+printf '{"id":"1"}\n'
+exit 2
+"#,
+                None,
+            ),
+        ];
+        for (index, (body, expected)) in cases.iter().enumerate() {
+            let bin = fake_rex(tmp.path(), body);
+            let got = run_pick_with_bin(bin.to_str().unwrap(), "session:s", &request);
+            assert_eq!(got.as_deref(), *expected, "case {index}");
+        }
+    }
+
+    #[test]
+    fn commit_action_confirmations_name_sha_and_subject() {
+        let oid = Oid::new(&"a".repeat(40)).unwrap();
+        let revert = revert_confirmation(&oid, "Fix bug");
+        assert!(revert.title.contains("aaaaaaa"), "{revert:?}");
+        assert!(revert.detail.as_deref().unwrap().contains("Fix bug"));
+        assert!(!revert.danger, "revert is not destructive");
+
+        let cherry = cherry_pick_confirmation(&oid, "Add feature");
+        assert!(cherry.title.contains("aaaaaaa"), "{cherry:?}");
+        assert!(cherry.detail.as_deref().unwrap().contains("Add feature"));
+        assert!(!cherry.danger);
+
+        let branch = checkout_branch_confirmation("feature", &oid, "Feature tip");
+        assert!(branch.title.contains("feature"), "{branch:?}");
+        assert!(branch.detail.as_deref().unwrap().contains("aaaaaaa"));
+        assert!(branch.detail.as_deref().unwrap().contains("Feature tip"));
+        assert!(!branch.danger);
+
+        let detached = checkout_detached_confirmation(&oid, "Feature tip");
+        assert!(detached.title.contains("aaaaaaa"), "{detached:?}");
+        assert!(
+            detached
+                .detail
+                .as_deref()
+                .unwrap()
+                .contains("detached HEAD")
+        );
+        assert!(detached.detail.as_deref().unwrap().contains("Feature tip"));
+        assert!(detached.danger, "detached checkout is destructive");
+    }
+
+    #[test]
+    fn merge_pick_and_confirm_cancel_paths_write_nothing() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let (_repo_tmp, ctx) = test_repo();
+        let head = Oid::new(git_stdout(&ctx.root, &["rev-parse", "HEAD"]).trim()).unwrap();
+        let parents = vec![
+            Oid::new(&"a".repeat(40)).unwrap(),
+            Oid::new(&"b".repeat(40)).unwrap(),
+        ];
+        let counter = tmp.path().join("calls");
+        let script = format!(
+            r#"#!/bin/sh
+case " $* " in
+  *" explorer_git_pick "*)
+    echo pick >> {counter:?}
+    if [ -n "$PICK_CANCEL" ]; then
+      printf '{{"id":null,"why":"cancelled"}}\n'
+    else
+      printf '{{"id":"2"}}\n'
+    fi ;;
+  *" explorer_git_confirm "*)
+    echo confirm >> {counter:?}
+    if [ -n "$CONFIRM_YES" ]; then
+      printf '{{"confirmed":true}}\n'
+    else
+      printf '{{"confirmed":false,"why":"cancelled"}}\n'
+    fi ;;
+  *) exit 1 ;;
+esac
+"#
+        );
+        let writer = GitWriter::spawn();
+        let mut state = test_state(ctx.clone());
+
+        // Picker cancelled: confirm never runs, nothing writes.
+        let cancel_pick = fake_rex(
+            tmp.path(),
+            &format!(
+                "#!/bin/sh\nPICK_CANCEL=1\n{}",
+                script.trim_start_matches("#!/bin/sh\n")
+            ),
+        );
+        let _ = std::fs::remove_file(&counter);
+        let outcome = run_dialog_job_with_bin(
+            cancel_pick.to_str().unwrap(),
+            "session:s",
+            DialogJob::Revert {
+                repo: ctx.clone(),
+                oid: head.clone(),
+                subject: "Merge feature".into(),
+                parents: parents.clone(),
+            },
+        );
+        assert!(matches!(outcome, DialogOutcome::Cancelled), "{outcome:?}");
+        assert_eq!(std::fs::read_to_string(&counter).unwrap().trim(), "pick");
+        finish_dialog(&mut state, outcome, &writer, Instant::now());
+        assert!(
+            writer.recv_timeout(Duration::from_millis(100)).is_err(),
+            "cancelled pick must not write"
+        );
+
+        // Picker chooses parent 2, confirm cancelled: outcome Cancelled.
+        let bin = fake_rex(tmp.path(), &script);
+        let _ = std::fs::remove_file(&counter);
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::CherryPick {
+                repo: ctx.clone(),
+                oid: head.clone(),
+                subject: "Merge feature".into(),
+                parents: parents.clone(),
+            },
+        );
+        assert!(matches!(outcome, DialogOutcome::Cancelled), "{outcome:?}");
+        assert_eq!(
+            std::fs::read_to_string(&counter).unwrap().trim(),
+            "pick\nconfirm"
+        );
+        finish_dialog(&mut state, outcome, &writer, Instant::now());
+        assert!(writer.recv_timeout(Duration::from_millis(100)).is_err());
+
+        // Both yes: mainline choice flows into the outcome.
+        let yes = fake_rex(
+            tmp.path(),
+            &format!(
+                "#!/bin/sh\nCONFIRM_YES=1\n{}",
+                script.trim_start_matches("#!/bin/sh\n")
+            ),
+        );
+        let outcome = run_dialog_job_with_bin(
+            yes.to_str().unwrap(),
+            "session:s",
+            DialogJob::Revert {
+                repo: ctx.clone(),
+                oid: head.clone(),
+                subject: "Merge feature".into(),
+                parents,
+            },
+        );
+        match outcome {
+            DialogOutcome::Revert { mainline, oid, .. } => {
+                assert_eq!(mainline, Some(2));
+                assert_eq!(oid, head);
+            }
+            other => panic!("expected Revert outcome, got {other:?}"),
+        }
+        assert_eq!(
+            git_stdout(&ctx.root, &["rev-parse", "HEAD"]).trim(),
+            head.as_str(),
+            "building the outcome never runs git"
+        );
+    }
+
+    #[test]
+    fn checkout_and_history_cancel_paths_write_nothing_and_confirm_switches() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let (_repo_tmp, ctx) = test_repo();
+        git_ok(&ctx.root, &["checkout", "-q", "-b", "feature"]);
+        std::fs::write(ctx.root.join("b.txt"), "b\n").unwrap();
+        git_ok(&ctx.root, &["add", "b.txt"]);
+        git_ok(&ctx.root, &["commit", "-q", "-m", "feature commit"]);
+        let feature_oid = Oid::new(git_stdout(&ctx.root, &["rev-parse", "HEAD"]).trim()).unwrap();
+        git_ok(&ctx.root, &["checkout", "-q", "main"]);
+        let main_oid = Oid::new(git_stdout(&ctx.root, &["rev-parse", "HEAD"]).trim()).unwrap();
+        let head_before = git_stdout(&ctx.root, &["rev-parse", "HEAD"]);
+
+        let log = tmp.path().join("rex.log");
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> {log:?}
+case " $* " in
+  *" explorer_git_confirm "*)
+    if [ -n "$CONFIRM_YES" ]; then
+      printf '{{"confirmed":true}}\n'
+    else
+      printf '{{"confirmed":false,"why":"cancelled"}}\n'
+    fi ;;
+  *) exit 1 ;;
+esac
+"#
+        );
+        let cancel = fake_rex(tmp.path(), &script);
+        let writer = GitWriter::spawn();
+        let mut state = test_state(ctx.clone());
+        let jobs = [
+            DialogJob::Revert {
+                repo: ctx.clone(),
+                oid: main_oid.clone(),
+                subject: "init".into(),
+                parents: vec![],
+            },
+            DialogJob::CherryPick {
+                repo: ctx.clone(),
+                oid: feature_oid.clone(),
+                subject: "feature commit".into(),
+                parents: vec![],
+            },
+            DialogJob::CheckoutBranch {
+                repo: ctx.clone(),
+                branch: "feature".into(),
+                oid: Some(feature_oid.clone()),
+                subject: Some("feature commit".into()),
+            },
+            DialogJob::CheckoutDetached {
+                repo: ctx.clone(),
+                oid: feature_oid.clone(),
+                subject: "feature commit".into(),
+            },
+        ];
+        for job in jobs {
+            let outcome = run_dialog_job_with_bin(cancel.to_str().unwrap(), "session:s", job);
+            assert!(matches!(outcome, DialogOutcome::Cancelled), "{outcome:?}");
+            finish_dialog(&mut state, outcome, &writer, Instant::now());
+            assert!(
+                writer.recv_timeout(Duration::from_millis(100)).is_err(),
+                "cancelled dialog must not submit a write"
+            );
+            assert_eq!(
+                git_stdout(&ctx.root, &["rev-parse", "HEAD"]),
+                head_before,
+                "cancelled dialog must not move HEAD"
+            );
+        }
+
+        // Confirm branch checkout resolves the branch commit and switches.
+        let yes = fake_rex(
+            tmp.path(),
+            &format!(
+                "#!/bin/sh\nCONFIRM_YES=1\n{}",
+                script.trim_start_matches("#!/bin/sh\n")
+            ),
+        );
+        let outcome = run_dialog_job_with_bin(
+            yes.to_str().unwrap(),
+            "session:s",
+            DialogJob::CheckoutBranch {
+                repo: ctx.clone(),
+                branch: "feature".into(),
+                oid: None,
+                subject: None,
+            },
+        );
+        assert!(
+            matches!(&outcome, DialogOutcome::CheckoutBranch { branch, .. } if branch == "feature"),
+            "{outcome:?}"
+        );
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(logged.contains("feature"), "{logged}");
+        assert!(logged.contains("feature commit"), "{logged}");
+        finish_dialog(&mut state, outcome, &writer, Instant::now());
+        let completion = writer
+            .recv_timeout(Duration::from_secs(5))
+            .expect("checkout write completes");
+        assert!(completion.result.is_ok(), "{completion:?}");
+        assert_eq!(completion.label, "checked out feature");
+        assert_eq!(
+            git_stdout(&ctx.root, &["symbolic-ref", "--short", "HEAD"]).trim(),
+            "feature"
+        );
+    }
+
+    #[test]
+    fn writer_commit_actions_and_checkout_refusal_lists_files() {
+        if !git_available() {
+            return;
+        }
+        let (_tmp, ctx) = test_repo();
+        git_ok(&ctx.root, &["checkout", "-q", "-b", "feature"]);
+        std::fs::write(ctx.root.join("a.txt"), "feature\n").unwrap();
+        git_ok(&ctx.root, &["add", "a.txt"]);
+        git_ok(&ctx.root, &["commit", "-q", "-m", "feature change"]);
+        let feature_commit =
+            Oid::new(git_stdout(&ctx.root, &["rev-parse", "HEAD"]).trim()).unwrap();
+        git_ok(&ctx.root, &["checkout", "-q", "main"]);
+        std::fs::write(ctx.root.join("a.txt"), "dirty\n").unwrap();
+        let writer = GitWriter::spawn();
+
+        // Dirty overwrite refusal shows git's message and the file list.
+        assert!(writer.submit(WriteJob::CheckoutBranch {
+            repo: ctx.clone(),
+            branch: "feature".into(),
+        }));
+        let completion = writer.recv_timeout(Duration::from_secs(5)).unwrap();
+        let error = completion.result.expect_err("dirty checkout refuses");
+        assert!(error.contains("would be overwritten"), "{error}");
+        assert!(error.contains("a.txt"), "{error}");
+        assert_eq!(
+            git_stdout(&ctx.root, &["symbolic-ref", "--short", "HEAD"]).trim(),
+            "main"
+        );
+        assert_eq!(
+            std::fs::read_to_string(ctx.root.join("a.txt")).unwrap(),
+            "dirty\n"
+        );
+
+        // Clean checkout succeeds with the git branch.
+        std::fs::write(ctx.root.join("a.txt"), "a\n").unwrap();
+        assert!(writer.submit(WriteJob::CheckoutBranch {
+            repo: ctx.clone(),
+            branch: "feature".into(),
+        }));
+        let completion = writer.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(completion.result.is_ok(), "{completion:?}");
+        assert_eq!(completion.label, "checked out feature");
+
+        // Revert a commit and cherry-pick it back.
+        assert!(writer.submit(WriteJob::Revert {
+            repo: ctx.clone(),
+            oid: feature_commit.clone(),
+            mainline: None,
+        }));
+        let completion = writer.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(completion.result.is_ok(), "{completion:?}");
+        assert!(completion.label.starts_with("reverted "), "{completion:?}");
+        assert!(
+            !ctx.root.join("a.txt").exists()
+                || std::fs::read_to_string(ctx.root.join("a.txt")).unwrap() == "a\n"
+        );
+        assert!(writer.submit(WriteJob::CherryPick {
+            repo: ctx.clone(),
+            oid: feature_commit.clone(),
+            mainline: None,
+        }));
+        let completion = writer.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(completion.result.is_ok(), "{completion:?}");
+        assert!(
+            completion.label.starts_with("cherry-picked "),
+            "{completion:?}"
+        );
+
+        // Detached checkout succeeds with the short SHA in the label.
+        assert!(writer.submit(WriteJob::CheckoutDetached {
+            repo: ctx.clone(),
+            oid: feature_commit.clone(),
+        }));
+        let completion = writer.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(completion.result.is_ok(), "{completion:?}");
+        assert_eq!(
+            completion.label,
+            format!("checked out {} (detached)", short_oid(&feature_commit))
+        );
+        assert_eq!(
+            git_stdout(&ctx.root, &["rev-parse", "--abbrev-ref", "HEAD"]).trim(),
+            "HEAD"
+        );
     }
 
     #[test]

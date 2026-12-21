@@ -50,6 +50,13 @@ pub(crate) trait RexClient: Send + Sync {
         session_id: Option<&str>,
         oid: &str,
     ) -> anyhow::Result<()>;
+    fn open_git_checkout_branch(
+        &self,
+        repo: &std::path::Path,
+        session_id: Option<&str>,
+        branch: &str,
+        oid: &str,
+    ) -> anyhow::Result<()>;
     fn open_git_graph(
         &self,
         repo: &std::path::Path,
@@ -151,6 +158,16 @@ impl RexClient for SystemRexClient {
         open_git_commit(repo, session_id, oid)
     }
 
+    fn open_git_checkout_branch(
+        &self,
+        repo: &std::path::Path,
+        session_id: Option<&str>,
+        branch: &str,
+        oid: &str,
+    ) -> anyhow::Result<()> {
+        open_git_checkout_branch(repo, session_id, branch, oid)
+    }
+
     fn open_git_graph(
         &self,
         repo: &std::path::Path,
@@ -236,6 +253,12 @@ pub(crate) enum ActionJob {
         session_id: Option<String>,
         oid: String,
     },
+    OpenGitCheckoutBranch {
+        repo: std::path::PathBuf,
+        session_id: Option<String>,
+        branch: String,
+        oid: String,
+    },
     OpenGitGraph {
         repo: std::path::PathBuf,
         session_id: Option<String>,
@@ -292,6 +315,7 @@ impl ActionJob {
             ActionJob::FocusOwnTerminal { .. } => "focus terminal",
             ActionJob::OpenGitWorkspace { .. } => "open git workspace",
             ActionJob::OpenGitCommit { .. } => "open git commit",
+            ActionJob::OpenGitCheckoutBranch { .. } => "checkout git branch",
             ActionJob::OpenGitGraph { .. } => "open git graph",
             ActionJob::OpenGitWorktree { .. } => "open git worktree",
             ActionJob::OpenGitWorktrees { .. } => "open git worktrees",
@@ -492,6 +516,19 @@ fn run_job(client: &dyn RexClient, job: ActionJob) -> ActionResult {
             oid,
         } => ActionResult::Done {
             error: result_error(client.open_git_commit(&repo, session_id.as_deref(), &oid)),
+        },
+        ActionJob::OpenGitCheckoutBranch {
+            repo,
+            session_id,
+            branch,
+            oid,
+        } => ActionResult::Done {
+            error: result_error(client.open_git_checkout_branch(
+                &repo,
+                session_id.as_deref(),
+                &branch,
+                &oid,
+            )),
         },
         ActionJob::OpenGitGraph { repo, session_id } => ActionResult::Done {
             error: result_error(client.open_git_graph(&repo, session_id.as_deref())),

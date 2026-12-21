@@ -792,6 +792,22 @@ pub(crate) fn open_git_commit(
     Ok(())
 }
 
+/// Route a branch checkout confirm to the Git workspace pane.
+pub(crate) fn open_git_checkout_branch(
+    repo: &std::path::Path,
+    session_id: Option<&str>,
+    branch: &str,
+    oid: &str,
+) -> anyhow::Result<()> {
+    let session = session_id
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!("opening the Git workspace needs a session: the panel's own is unknown")
+        })?;
+    crate::git_workspace::open::open_checkout_branch(session, repo, branch, Some(oid))?;
+    Ok(())
+}
+
 /// Open the Git workspace's Commit Graph view (selecting HEAD).
 pub(crate) fn open_git_graph(
     repo: &std::path::Path,

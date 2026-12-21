@@ -1012,17 +1012,17 @@ test("setup without rex.bind registers actions but skips the shortcut", function
   local M = reload()
   M.setup({})
   eq(#calls.bindings, 0, "no binding without rex.bind")
-  eq(#calls.actions, 20, "actions still registered")
+  eq(#calls.actions, 21, "actions still registered")
   eq(M.degraded, false, "not degraded by the missing binding")
 end)
 
 test("setup registers the V3 action catalog", function()
   local M, calls = load_actions()
-  eq(#calls.actions, 20, "twenty actions registered")
+  eq(#calls.actions, 21, "twenty-one actions registered")
   local names = {}
   for i, a in ipairs(calls.actions) do names[i] = a.name end
   eq(table.concat(names, ","),
-    "explorer_open,explorer_open_repo,explorer_new,explorer_add_repo,explorer_remove,explorer_rename,explorer_favorite,explorer_panel,explorer_panel_select,explorer_panel_menu,explorer_status,explorer_file_open,explorer_layout,explorer_discover,explorer_refresh,explorer_session_switch,explorer_session_new,explorer_git_open,explorer_git_confirm,explorer_git_input",
+    "explorer_open,explorer_open_repo,explorer_new,explorer_add_repo,explorer_remove,explorer_rename,explorer_favorite,explorer_panel,explorer_panel_select,explorer_panel_menu,explorer_status,explorer_file_open,explorer_layout,explorer_discover,explorer_refresh,explorer_session_switch,explorer_session_new,explorer_git_open,explorer_git_confirm,explorer_git_input,explorer_git_pick",
     "the V3 action names")
   eq(calls.actions[1].title, "Projects: Open…", "open title")
   eq(calls.actions[2].title, "Projects: Open Repository…", "open repo title")
@@ -1054,6 +1054,10 @@ test("setup registers the V3 action catalog", function()
   eq(calls.actions[20].args.title, "string", "input title arg")
   eq(calls.actions[20].args.placeholder, "string?", "input placeholder arg")
   eq(calls.actions[20].args.value, "string?", "input value arg")
+  eq(calls.actions[21].title, "Git: Pick", "git pick title")
+  eq(calls.actions[21].args.title, "string", "pick title arg")
+  eq(calls.actions[21].args.detail, "string?", "pick detail arg")
+  eq(calls.actions[21].args.options, "string", "pick options arg")
   eq(calls.actions[1].args.project_id, "string?", "open declares its optional project id")
   eq(calls.actions[2].args.project_id, "string?", "open repo declares its optional project id")
   eq(calls.actions[2].args.repo, "string?", "open repo declares its optional repository")
@@ -2889,7 +2893,7 @@ test("setup: plugin actions are registered in the palette", function()
       end
     end,
   })
-  eq(#calls.actions, 22, "twenty built-ins plus two plugin actions")
+  eq(#calls.actions, 23, "twenty-one built-ins plus two plugin actions")
 
   local by_name = {}
   for _, a in ipairs(calls.actions) do by_name[a.name] = a end
@@ -2914,13 +2918,13 @@ test("setup: a failing action listing never blocks the built-in catalog", functi
       end
     end,
   })
-  eq(#calls.actions, 20, "the built-in catalog still registers")
+  eq(#calls.actions, 21, "the built-in catalog still registers")
   check(M.plugin_actions_error ~= nil, "the reason is kept for inspection")
 end)
 
 test("setup: no plugin actions is the normal case", function()
   local M, calls = load_actions()  -- the default router answers []
-  eq(#calls.actions, 20, "only the built-in catalog")
+  eq(#calls.actions, 21, "only the built-in catalog")
   eq(M.plugin_actions_error, nil, "an empty list is not an error")
 end)
 
@@ -3564,6 +3568,54 @@ test("explorer_git_input: text, empty, cancel and error paths all return tables"
   calls.input_results = { { value = "msg" } }
   action.run(o.ctx, { title = "t" })
   eq(#calls.exec_calls, exec_before, "input never spawns git")
+end)
+
+test("explorer_git_pick: options decode, pick, cancel and error paths return tables", function()
+  local _, calls, o = load_actions()
+  local action = find_action(calls, "explorer_git_pick")
+  check(action ~= nil, "pick action registered")
+  local options = '[{"id":"1","title":"parent 1"},{"id":"2","title":"parent 2"}]'
+  calls.json_results = {
+    [options] = {
+      { id = "1", title = "parent 1" },
+      { id = "2", title = "parent 2", subtitle = "sub" },
+    },
+  }
+  calls.pick_results = { { value = "2" } }
+  local res = action.run(o.ctx, { title = "Choose mainline", detail = "d", options = options })
+  eq(type(res), "table", "pick is a table")
+  eq(res.id, "2", "chosen id returned")
+  eq(calls.ui_picks[1].title, "Choose mainline", "title passed")
+  eq(calls.ui_picks[1].placeholder, "d", "detail passed")
+  eq(#calls.ui_picks[1].items, 2, "two items")
+  eq(calls.ui_picks[1].items[1].id, "1", "item id")
+  eq(calls.ui_picks[1].items[2].title, "parent 2", "item title")
+  eq(calls.ui_picks[1].items[2].subtitle, "sub", "item subtitle")
+
+  calls.pick_results = { { cancelled = true } }
+  local cancelled = action.run(o.ctx, { title = "t", options = options })
+  eq(cancelled.id, nil, "cancel has no id")
+  eq(cancelled.why, "cancelled", "why preserved")
+
+  local bad = action.run(o.ctx, { title = "t", options = "not-json" })
+  eq(type(bad), "table", "bad options is a table")
+  eq(bad.id, nil, "bad options has no id")
+  check(tostring(bad.why) ~= nil, "bad options carries why")
+
+  local original_pick = rex.ui.pick
+  rex.ui.pick = nil
+  local broken = action.run(o.ctx, { title = "t", options = options })
+  rex.ui.pick = original_pick
+  eq(type(broken), "table", "missing pick still returns a table")
+  eq(broken.id, nil, "missing pick is no choice")
+
+  local original = rex.ui.pick
+  rex.ui.pick = function() error("pick exploded", 0) end
+  local escaped_ok, escaped_err = pcall(action.run, o.ctx, { title = "t", options = options })
+  rex.ui.pick = original
+  eq(escaped_ok, false, "UI error escapes the action")
+  check(tostring(escaped_err):find("pick exploded", 1, true) ~= nil, "error text preserved")
+  eq(#calls.exec_calls, 0, "pick never spawns git")
 end)
 
 _G.rex = nil
