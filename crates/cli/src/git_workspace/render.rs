@@ -1971,9 +1971,10 @@ enum BranchCommitLine<'a> {
 
 fn branch_compare_commit_lines(data: &BranchCompare) -> Vec<BranchCommitLine<'_>> {
     let mut lines = Vec::new();
+    let target_label = sanitize_terminal_line(&data.target_label);
     lines.push(BranchCommitLine::Heading(format!(
         "Only in {} · {}",
-        data.target_label,
+        target_label,
         data.target_only.len()
     )));
     if data.target_only.is_empty() {
@@ -1982,9 +1983,10 @@ fn branch_compare_commit_lines(data: &BranchCompare) -> Vec<BranchCommitLine<'_>
     for commit in &data.target_only {
         lines.push(BranchCommitLine::Commit(commit));
     }
+    let base_label = sanitize_terminal_line(&data.base_label);
     lines.push(BranchCommitLine::Heading(format!(
         "Only in {} · {}",
-        data.base_label,
+        base_label,
         data.base_only.len()
     )));
     if data.base_only.is_empty() {
@@ -8110,6 +8112,41 @@ mod branch_compare_view_tests {
             branch_compare_commit_row_at(&state, rows, BRANCH_COMPARE_LIST_START + 1),
             Some(oid('d'))
         );
+    }
+
+    #[test]
+    fn branch_compare_only_in_labels_are_sanitized() {
+        let mut state = state_with(CompareTab::Commits, false);
+        let data = state.branch_compare.data.as_mut().unwrap();
+        data.base_label = "main@{\x1b[31m}".into();
+        data.target_label = "feature\x1b[31mred".into();
+        let labels: Vec<String> = branch_compare_commit_lines(data)
+            .into_iter()
+            .filter_map(|line| match line {
+                BranchCommitLine::Heading(label) => Some(label),
+                BranchCommitLine::Commit(_) => None,
+            })
+            .collect();
+        assert!(
+            labels
+                .iter()
+                .any(|label| label == "Only in feature[31mred · 2"),
+            "target heading must be sanitized before truncation: {labels:?}"
+        );
+        assert!(
+            labels
+                .iter()
+                .any(|label| label == "Only in main@{[31m} · 1"),
+            "base heading must be sanitized before truncation: {labels:?}"
+        );
+        assert!(
+            labels.iter().all(|label| !label.contains('\x1b')),
+            "raw escape leaked into heading labels: {labels:?}"
+        );
+        let frame = render_frame(&state, 120, 22, false);
+        let text = plain(&frame);
+        assert!(text.contains("Only in feature[31mred"), "{text}");
+        assert!(text.contains("Only in main@{[31m}"), "{text}");
     }
 
     #[test]
