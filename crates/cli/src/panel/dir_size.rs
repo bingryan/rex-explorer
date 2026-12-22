@@ -129,7 +129,7 @@ impl DirSizeCache {
     }
 
     pub fn peek(&self, path: &Path) -> Option<DirSize> {
-        self.entries.get(path).map(|entry| entry.size)
+        self.index.get(path).map(|index| self.slots[*index].size)
     }
 
     /// Whether `path` has a value younger than [`DIR_SIZE_TTL`]. An expired
@@ -798,15 +798,11 @@ impl DirSizeWorker {
                         state.in_flight = None;
                         continue;
                     }
-                    if result_tx
-                        .send(DirSizeResult {
-                            generation,
-                            root,
-                            walked: dir,
-                            walk,
-                        })
-                        .is_err()
-                    {
+                    let now = Instant::now();
+                    state
+                        .cache
+                        .insert_walk(&dir, &walk, &state.visible, &state.expanded, now);
+                    if !state.send_snapshot(generation, &root) {
                         return;
                     }
                     continue;
@@ -1145,7 +1141,7 @@ mod tests {
         let canonical = std::fs::canonicalize(dir.path()).unwrap();
         worker.set_root(1, Some(canonical.clone()));
         worker.set_root(2, None);
-        worker.request(1, canonical.clone(), canonical.clone());
+        worker.observe(1, canonical.clone(), vec![canonical.clone()], Vec::new());
         std::thread::sleep(Duration::from_millis(50));
         stop.store(true, Ordering::Relaxed);
         assert_eq!(worker.walks_started(), 0, "old-root request was dropped");
@@ -1259,7 +1255,7 @@ mod tests {
         let worker = DirSizeWorker::spawn(wake, Arc::clone(&stop));
         let canonical = std::fs::canonicalize(dir.path()).unwrap();
         worker.set_root(1, Some(canonical.clone()));
-        worker.request(1, canonical.clone(), canonical.clone());
+        worker.observe(1, canonical.clone(), vec![canonical.clone()], Vec::new());
         let result = loop {
             if let Some(result) = worker.try_recv()
                 && result.sizes.contains_key(&canonical)

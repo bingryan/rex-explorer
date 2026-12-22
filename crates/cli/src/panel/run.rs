@@ -664,6 +664,8 @@ pub(crate) fn run_panel_with_client(
                                 dir_size_generation = dir_size_generation.wrapping_add(1);
                                 dir_size_root = Some(canonical.clone());
                                 dir_size_raw_root = Some(root.clone());
+                                dir_size_sizes =
+                                    std::sync::Arc::new(std::collections::HashMap::new());
                                 dir_size_worker.set_root(dir_size_generation, Some(canonical));
                             }
                             if files_size == FilesSize::All
