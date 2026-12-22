@@ -3541,6 +3541,7 @@ mod tests {
         );
 
         state.changes.preview = DiffPreview {
+            patch: None,
             file: Some(FileDiff {
                 rel: "b.rs".into(),
                 old_rel: None,
@@ -4001,6 +4002,7 @@ mod tests {
         )];
         let mut state = commit_detail_state(commit, files);
         state.commit.preview = DiffPreview {
+            patch: None,
             file: Some(FileDiff {
                 rel: "src/lib.rs".into(),
                 old_rel: None,
@@ -4888,6 +4890,7 @@ mod tests {
             new: DiffSide::Rev(graph_oid('b')),
         });
         state.compare.preview = DiffPreview {
+            patch: None,
             file: Some(FileDiff {
                 rel: "src/lib.rs".into(),
                 old_rel: None,

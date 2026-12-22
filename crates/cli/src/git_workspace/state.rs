@@ -14,7 +14,7 @@ use rex_explorer_core::git::repo::{Head, Oid, RepoPath, RepositoryContext};
 use rex_explorer_core::git::status::{ChangeKind, FileChange, GitStatus};
 use rex_explorer_core::git::write::AmendInfo;
 
-use crate::diff::FileDiff;
+use crate::diff::{FileDiff, PatchView};
 
 use super::ops::OperationState;
 
@@ -304,6 +304,7 @@ pub enum ChangesDisplayRow {
 #[derive(Debug, Clone, Default)]
 pub struct DiffPreview {
     pub file: Option<FileDiff>,
+    pub patch: Option<PatchView>,
     pub loading: bool,
     pub error: Option<String>,
     pub side: Option<ChangesSide>,
@@ -325,6 +326,7 @@ pub struct CommitViewState {
 #[derive(Debug, Clone, Default)]
 pub struct FileDiffView {
     pub file: Option<FileDiff>,
+    pub patch: Option<PatchView>,
     pub loading: bool,
     pub error: Option<String>,
     pub pair: Option<DiffPair>,

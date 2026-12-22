@@ -6,6 +6,7 @@
 //! The legacy [`file_diff`] entry point keeps Tab2's working-tree-vs-HEAD
 //! behavior unchanged.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -15,6 +16,9 @@ use rex_explorer_core::git::GitError;
 pub use rex_explorer_core::git::diff::{DiffPair, DiffSide};
 use rex_explorer_core::git::diff::{load_side, load_side_with_timeout};
 use rex_explorer_core::git::exec::GitCommand;
+use rex_explorer_core::git::patch::{
+    LineRef, LoadedPatch, ParsedDiff, PatchSource, WholeFileReason, load_patch,
+};
 use rex_explorer_core::git::repo::{Oid, RepoPath};
 
 /// Wall-clock cap for one text diff; `similar` falls back to an approximate
@@ -67,6 +71,302 @@ impl FileDiff {
             None => self.rel.clone(),
         }
     }
+}
+
+/// One row of a parsed work-tree patch, parallel to [`FileDiff::lines`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PatchRow {
+    Hunk { index: usize },
+    Changed { hunk: usize, line: usize },
+    Other,
+}
+
+/// Parsed git patch data attached to a work-tree diff view, plus the pane's
+/// line selection state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PatchView {
+    pub source: PatchSource,
+    pub hash: String,
+    pub whole_file: Option<WholeFileReason>,
+    pub parsed: ParsedDiff,
+    pub rows: Vec<PatchRow>,
+    pub changed: Vec<LineRef>,
+    pub selected: BTreeSet<LineRef>,
+    pub cursor: Option<LineRef>,
+    pub anchor: Option<LineRef>,
+    pub keep_hunk: Option<usize>,
+}
+
+impl PatchView {
+    fn new(
+        source: PatchSource,
+        hash: String,
+        whole_file: Option<WholeFileReason>,
+        parsed: ParsedDiff,
+        rows: Vec<PatchRow>,
+        changed: Vec<LineRef>,
+    ) -> Self {
+        Self {
+            source,
+            hash,
+            whole_file,
+            parsed,
+            rows,
+            changed,
+            selected: BTreeSet::new(),
+            cursor: None,
+            anchor: None,
+            keep_hunk: None,
+        }
+    }
+
+    pub fn placeholder(source: PatchSource, reason: WholeFileReason) -> Self {
+        Self::new(
+            source,
+            String::new(),
+            Some(reason),
+            ParsedDiff::default(),
+            Vec::new(),
+            Vec::new(),
+        )
+    }
+
+    pub fn has_hunks(&self) -> bool {
+        self.whole_file.is_none() && !self.changed.is_empty()
+    }
+
+    pub fn hunk_changed_lines(&self, hunk: usize) -> Vec<LineRef> {
+        self.changed
+            .iter()
+            .copied()
+            .filter(|line| line.hunk == hunk)
+            .collect()
+    }
+
+    pub fn hunk_of_cursor(&self) -> Option<usize> {
+        self.cursor.map(|line| line.hunk)
+    }
+
+    pub fn set_cursor_hunk(&mut self, hunk: usize) {
+        let Some(max_hunk) = self.parsed.hunks.len().checked_sub(1) else {
+            self.cursor = None;
+            return;
+        };
+        for candidate in (0..=hunk.min(max_hunk)).rev() {
+            if let Some(line) = self
+                .changed
+                .iter()
+                .copied()
+                .find(|line| line.hunk == candidate)
+            {
+                self.cursor = Some(line);
+                return;
+            }
+        }
+        self.cursor = self.changed.first().copied();
+    }
+
+    pub fn default_cursor(&mut self) {
+        if self.cursor.is_none() {
+            self.cursor = self.changed.first().copied();
+        }
+    }
+
+    pub fn line_text(&self, line: LineRef) -> Option<(char, String)> {
+        let hunk = self.parsed.hunks.get(line.hunk)?;
+        let entry = hunk.lines.get(line.line)?;
+        Some((entry.origin, entry.text_lossy()))
+    }
+}
+
+/// Result of loading one diff for the workspace preview or File Diff view.
+#[derive(Debug, Clone, Default)]
+pub struct DiffLoad {
+    pub file: Option<FileDiff>,
+    pub patch: Option<PatchView>,
+}
+
+fn sanitize_diff_bytes(bytes: &[u8]) -> String {
+    sanitize_line(&String::from_utf8_lossy(bytes))
+}
+
+fn build_patch_diff(
+    source: PatchSource,
+    loaded: LoadedPatch,
+    rel: &str,
+    old_rel: Option<String>,
+) -> (Option<FileDiff>, PatchView) {
+    let hash = loaded.hash;
+    let mut parsed = loaded.parsed;
+    if old_rel.is_some() {
+        parsed.whole_file = Some(WholeFileReason::RenameOrCopy);
+    }
+    let whole_file = parsed.whole_file;
+    if let Some(reason) = whole_file {
+        let file = summary_diff(rel.to_string(), old_rel, reason.message());
+        let patch = PatchView::new(source, hash, Some(reason), parsed, Vec::new(), Vec::new());
+        return (Some(file), patch);
+    }
+    let mut lines = Vec::new();
+    let mut rows = Vec::new();
+    let mut changed = Vec::new();
+    let mut additions = 0usize;
+    let mut deletions = 0usize;
+    for (hunk_index, hunk) in parsed.hunks.iter().enumerate() {
+        lines.push(DiffLine {
+            kind: DiffKind::HunkHeader,
+            old_no: None,
+            new_no: None,
+            text: sanitize_line(&hunk.header),
+        });
+        rows.push(PatchRow::Hunk { index: hunk_index });
+        let mut old_no = hunk.old_start as usize;
+        let mut new_no = hunk.new_start as usize;
+        for (line_index, line) in hunk.lines.iter().enumerate() {
+            let text = sanitize_diff_bytes(&line.content);
+            let (diff_line, row) = match line.origin {
+                '+' => {
+                    additions += 1;
+                    changed.push(LineRef {
+                        hunk: hunk_index,
+                        line: line_index,
+                    });
+                    let number = new_no;
+                    new_no += 1;
+                    (
+                        DiffLine {
+                            kind: DiffKind::Added,
+                            old_no: None,
+                            new_no: Some(number),
+                            text,
+                        },
+                        PatchRow::Changed {
+                            hunk: hunk_index,
+                            line: line_index,
+                        },
+                    )
+                }
+                '-' => {
+                    deletions += 1;
+                    changed.push(LineRef {
+                        hunk: hunk_index,
+                        line: line_index,
+                    });
+                    let number = old_no;
+                    old_no += 1;
+                    (
+                        DiffLine {
+                            kind: DiffKind::Removed,
+                            old_no: Some(number),
+                            new_no: None,
+                            text,
+                        },
+                        PatchRow::Changed {
+                            hunk: hunk_index,
+                            line: line_index,
+                        },
+                    )
+                }
+                ' ' => {
+                    let old = old_no;
+                    old_no += 1;
+                    let new = new_no;
+                    new_no += 1;
+                    (
+                        DiffLine {
+                            kind: DiffKind::Context,
+                            old_no: Some(old),
+                            new_no: Some(new),
+                            text,
+                        },
+                        PatchRow::Other,
+                    )
+                }
+                _ => (
+                    DiffLine {
+                        kind: DiffKind::Context,
+                        old_no: None,
+                        new_no: None,
+                        text,
+                    },
+                    PatchRow::Other,
+                ),
+            };
+            lines.push(diff_line);
+            rows.push(row);
+            if line.no_newline {
+                lines.push(DiffLine {
+                    kind: DiffKind::Context,
+                    old_no: None,
+                    new_no: None,
+                    text: "\\ No newline at end of file".to_string(),
+                });
+                rows.push(PatchRow::Other);
+            }
+        }
+    }
+    if lines.is_empty() {
+        let patch = PatchView::new(source, hash, None, parsed, rows, changed);
+        return (None, patch);
+    }
+    let file = FileDiff {
+        rel: rel.to_string(),
+        old_rel,
+        lines,
+        additions,
+        deletions,
+    };
+    let patch = PatchView::new(source, hash, None, parsed, rows, changed);
+    (Some(file), patch)
+}
+
+/// Load a tracked work-tree diff from git and build both the display rows and
+/// the parsed patch data used by hunk/line actions.
+pub fn load_patch_diff(
+    root: &Path,
+    source: PatchSource,
+    path: &RepoPath,
+    old_path: Option<&RepoPath>,
+) -> Result<DiffLoad, GitError> {
+    let loaded = load_patch(root, source, path)?;
+    let old_rel = old_path
+        .filter(|old| *old != path)
+        .map(|old| old.display_lossy());
+    let (file, patch) = build_patch_diff(source, loaded, &path.display_lossy(), old_rel);
+    Ok(DiffLoad {
+        file,
+        patch: Some(patch),
+    })
+}
+
+/// Load a non-git-patch work-tree pair (untracked or conflicted) through the
+/// similar-based renderer and attach a whole-file-only reason placeholder.
+pub fn load_placeholder_diff(
+    root: &Path,
+    pair: &DiffPair,
+    path: &RepoPath,
+    old_path: Option<&RepoPath>,
+    context: Option<usize>,
+    source: PatchSource,
+    reason: WholeFileReason,
+) -> Result<DiffLoad, GitError> {
+    let file = diff_pair(root, pair, path, old_path, context)?;
+    Ok(DiffLoad {
+        file,
+        patch: Some(PatchView::placeholder(source, reason)),
+    })
+}
+
+/// Load a read-only revision pair (no patch actions).
+pub fn load_revision_diff(
+    root: &Path,
+    pair: &DiffPair,
+    path: &RepoPath,
+    old_path: Option<&RepoPath>,
+    context: Option<usize>,
+) -> Result<DiffLoad, GitError> {
+    let file = diff_pair(root, pair, path, old_path, context)?;
+    Ok(DiffLoad { file, patch: None })
 }
 
 fn looks_binary(bytes: &[u8]) -> bool {
@@ -628,5 +928,178 @@ mod tests {
         assert_eq!(diff.rel, "new.txt");
         assert_eq!(diff.header_path(), "old.txt → new.txt");
         assert_eq!((diff.additions, diff.deletions), (1, 0));
+    }
+
+    #[test]
+    fn load_patch_diff_renders_git_hunks_for_work_tree_pairs() {
+        if !git_ok() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        run_git(root, &["init"]);
+        run_git(root, &["config", "core.autocrlf", "false"]);
+        let base: String = (1..=30).map(|n| format!("line {n}\n")).collect();
+        std::fs::write(root.join("f.txt"), &base).unwrap();
+        run_git(root, &["add", "."]);
+        run_git(root, &["commit", "-m", "init"]);
+        let changed: String = (1..=30)
+            .map(|n| match n {
+                2 => "line 2 changed\n".to_string(),
+                15 => "line 15 changed\n".to_string(),
+                28 => "line 28 changed\n".to_string(),
+                _ => format!("line {n}\n"),
+            })
+            .collect();
+        std::fs::write(root.join("f.txt"), &changed).unwrap();
+        let path = RepoPath::new("f.txt").unwrap();
+        let loaded =
+            load_patch_diff(root, PatchSource::Unstaged, &path, None).expect("work-tree diff");
+        let file = loaded.file.expect("file diff");
+        assert_eq!(file.rel, "f.txt");
+        assert_eq!(file.old_rel, None);
+        assert_eq!((file.additions, file.deletions), (3, 3));
+        let headers: Vec<&str> = file
+            .lines
+            .iter()
+            .filter(|line| line.kind == DiffKind::HunkHeader)
+            .map(|line| line.text.as_str())
+            .collect();
+        assert_eq!(headers.len(), 3, "three hunks from git diff");
+        let raw = std::process::Command::new("git")
+            .current_dir(root)
+            .args(["diff", "--no-color", "--no-ext-diff", "-U3", "--", "f.txt"])
+            .output()
+            .unwrap();
+        let raw_text = String::from_utf8_lossy(&raw.stdout);
+        let git_headers: Vec<&str> = raw_text
+            .lines()
+            .filter(|line| line.starts_with("@@ "))
+            .collect();
+        assert_eq!(headers, git_headers, "exact git hunk headers");
+        assert_eq!(file.lines[0].kind, DiffKind::HunkHeader);
+        assert_eq!(file.lines[1].kind, DiffKind::Context);
+        assert_eq!(file.lines[1].new_no, Some(1));
+
+        let patch = loaded.patch.expect("patch data");
+        assert_eq!(patch.source, PatchSource::Unstaged);
+        assert!(!patch.hash.is_empty());
+        assert!(patch.has_hunks());
+        assert_eq!(patch.rows.len(), file.lines.len());
+        assert_eq!(patch.changed.len(), 6);
+        let hunk_rows = patch
+            .rows
+            .iter()
+            .filter(|row| matches!(row, PatchRow::Hunk { .. }))
+            .count();
+        assert_eq!(hunk_rows, 3);
+        let changed_rows = patch
+            .rows
+            .iter()
+            .filter(|row| matches!(row, PatchRow::Changed { .. }))
+            .count();
+        assert_eq!(changed_rows, 6);
+        for line in &patch.changed {
+            let (origin, text) = patch.line_text(*line).expect("changed line text");
+            assert!(matches!(origin, '+' | '-'), "{origin}");
+            if origin == '+' {
+                assert!(text.contains("changed"), "{text}");
+            } else {
+                assert!(text.starts_with("line "), "{text}");
+            }
+        }
+
+        // Staged side renders from `git diff --cached` and keeps its own
+        // patch source.
+        run_git(root, &["add", "f.txt"]);
+        let staged = load_patch_diff(root, PatchSource::Staged, &path, None).expect("staged diff");
+        let staged_file = staged.file.expect("staged file diff");
+        assert_eq!((staged_file.additions, staged_file.deletions), (3, 3));
+        let staged_patch = staged.patch.expect("staged patch");
+        assert_eq!(staged_patch.source, PatchSource::Staged);
+        assert!(staged_patch.has_hunks());
+        assert_eq!(
+            staged_file
+                .lines
+                .iter()
+                .filter(|line| line.kind == DiffKind::HunkHeader)
+                .count(),
+            3,
+            "staged diff keeps the same three hunks"
+        );
+    }
+
+    #[test]
+    fn load_patch_diff_reports_whole_file_reasons_and_placeholders() {
+        if !git_ok() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        run_git(root, &["init"]);
+        std::fs::write(root.join("bin.dat"), b"a\0b").unwrap();
+        run_git(root, &["add", "."]);
+        run_git(root, &["commit", "-m", "init"]);
+        std::fs::write(root.join("bin.dat"), b"a\0c").unwrap();
+        let bin_path = RepoPath::new("bin.dat").unwrap();
+        let binary = load_patch_diff(root, PatchSource::Unstaged, &bin_path, None).unwrap();
+        let file = binary.file.expect("binary summary");
+        assert_eq!(file.lines.len(), 1);
+        assert_eq!(file.lines[0].kind, DiffKind::Summary);
+        assert_eq!(file.lines[0].text, "binary file — stage the whole file");
+        let patch = binary.patch.expect("binary patch placeholder");
+        assert_eq!(patch.whole_file, Some(WholeFileReason::Binary));
+        assert!(!patch.has_hunks());
+
+        // Untracked and conflicted pairs keep the similar renderer and carry
+        // a whole-file reason placeholder.
+        std::fs::write(root.join("u.txt"), "untracked\n").unwrap();
+        let u_path = RepoPath::new("u.txt").unwrap();
+        let pair = DiffPair {
+            old: DiffSide::Empty,
+            new: DiffSide::WorkTree,
+        };
+        let untracked = load_placeholder_diff(
+            root,
+            &pair,
+            &u_path,
+            None,
+            Some(3),
+            PatchSource::Unstaged,
+            WholeFileReason::Untracked,
+        )
+        .unwrap();
+        assert!(untracked.file.is_some());
+        let patch = untracked.patch.unwrap();
+        assert_eq!(patch.whole_file, Some(WholeFileReason::Untracked));
+        assert!(!patch.has_hunks());
+
+        // Mode-only change.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(root.join("script.sh"), "#!/bin/sh\n").unwrap();
+            run_git(root, &["add", "script.sh"]);
+            run_git(root, &["commit", "-m", "script"]);
+            let mode = std::fs::metadata(root.join("script.sh"))
+                .unwrap()
+                .permissions()
+                .mode();
+            std::fs::set_permissions(
+                root.join("script.sh"),
+                std::fs::Permissions::from_mode(mode | 0o111),
+            )
+            .unwrap();
+            let mode_path = RepoPath::new("script.sh").unwrap();
+            let mode_diff = load_patch_diff(root, PatchSource::Unstaged, &mode_path, None).unwrap();
+            assert_eq!(
+                mode_diff.patch.unwrap().whole_file,
+                Some(WholeFileReason::ModeOnly)
+            );
+            assert_eq!(
+                mode_diff.file.unwrap().lines[0].text,
+                "mode change only — stage the whole file"
+            );
+        }
     }
 }

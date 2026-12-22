@@ -473,6 +473,29 @@ enum DiffOwner {
     ComparePreview,
 }
 
+fn merge_patch_state(
+    next: Option<crate::diff::PatchView>,
+    previous: Option<crate::diff::PatchView>,
+) -> Option<crate::diff::PatchView> {
+    let mut next = next?;
+    if let Some(prev) = previous {
+        let keep_hunk = prev.keep_hunk.or(prev.cursor.map(|line| line.hunk));
+        next.selected.clear();
+        next.anchor = None;
+        next.keep_hunk = None;
+        next.cursor = None;
+        next.default_cursor();
+        if let Some(hunk) = keep_hunk
+            && next.has_hunks()
+        {
+            next.set_cursor_hunk(hunk);
+        }
+    } else {
+        next.default_cursor();
+    }
+    Some(next)
+}
+
 fn apply_diff_result(
     state: &mut GitWorkspaceState,
     generation: u64,
@@ -480,7 +503,7 @@ fn apply_diff_result(
     pair: &DiffPair,
     path: &RepoPath,
     owner: DiffOwner,
-    result: Result<Option<crate::diff::FileDiff>, String>,
+    result: Result<crate::diff::DiffLoad, String>,
 ) -> bool {
     if generation != state.generation || repo_root != state.repo.root {
         return false;
@@ -499,8 +522,10 @@ fn apply_diff_result(
             state.file_diff.pair = Some(pair.clone());
             state.file_diff.path = Some(path.clone());
             match result {
-                Ok(file) => {
-                    state.file_diff.file = file;
+                Ok(load) => {
+                    let previous = state.file_diff.patch.take();
+                    state.file_diff.file = load.file;
+                    state.file_diff.patch = merge_patch_state(load.patch, previous);
                     state.file_diff.error = None;
                 }
                 Err(error) => state.file_diff.error = Some(error),
@@ -517,8 +542,9 @@ fn apply_diff_result(
             state.changes.preview.side = GitWorkspaceState::side_for_pair(pair);
             state.changes.preview.path = Some(path.clone());
             match result {
-                Ok(file) => {
-                    state.changes.preview.file = file;
+                Ok(load) => {
+                    state.changes.preview.file = load.file;
+                    state.changes.preview.patch = load.patch;
                     state.changes.preview.error = None;
                 }
                 Err(error) => state.changes.preview.error = Some(error),
@@ -538,8 +564,8 @@ fn apply_diff_result(
             state.commit.preview.side = None;
             state.commit.preview.path = Some(path.clone());
             match result {
-                Ok(file) => {
-                    state.commit.preview.file = file;
+                Ok(load) => {
+                    state.commit.preview.file = load.file;
                     state.commit.preview.error = None;
                 }
                 Err(error) => state.commit.preview.error = Some(error),
@@ -559,8 +585,8 @@ fn apply_diff_result(
             state.compare.preview.side = None;
             state.compare.preview.path = Some(path.clone());
             match result {
-                Ok(file) => {
-                    state.compare.preview.file = file;
+                Ok(load) => {
+                    state.compare.preview.file = load.file;
                     state.compare.preview.error = None;
                 }
                 Err(error) => state.compare.preview.error = Some(error),
@@ -576,6 +602,7 @@ struct DiffKey {
     pair: DiffPair,
     path: RepoPath,
     old_path: Option<RepoPath>,
+    side: Option<state::ChangesSide>,
     context: Option<usize>,
     owner: DiffOwner,
 }
@@ -594,11 +621,13 @@ fn current_diff_target(state: &GitWorkspaceState) -> Option<(DiffKey, ops::ReadJ
         ViewState::Changes { .. } => {
             let row = state.selected_change()?;
             let pair = state.pair_for(row.side);
+            let side = Some(row.side);
             let key = DiffKey {
                 generation: state.generation,
                 pair: pair.clone(),
                 path: row.path.clone(),
                 old_path: row.old_path.clone(),
+                side,
                 context: Some(3),
                 owner: DiffOwner::ChangesPreview,
             };
@@ -608,6 +637,7 @@ fn current_diff_target(state: &GitWorkspaceState) -> Option<(DiffKey, ops::ReadJ
                 pair,
                 path: row.path,
                 old_path: row.old_path,
+                side,
                 context: Some(3),
             };
             Some((key, job))
@@ -626,11 +656,13 @@ fn current_diff_target(state: &GitWorkspaceState) -> Option<(DiffKey, ops::ReadJ
                         .and_then(|change| change.old_path.clone())
                 })
                 .or_else(|| state.revision_old_path(pair, path));
+            let side = state.file_diff_target().map(|(side, _)| side);
             let key = DiffKey {
                 generation: state.generation,
                 pair: pair.clone(),
                 path: path.clone(),
                 old_path: old_path.clone(),
+                side,
                 context: Some(3),
                 owner: DiffOwner::FileDiff,
             };
@@ -640,6 +672,7 @@ fn current_diff_target(state: &GitWorkspaceState) -> Option<(DiffKey, ops::ReadJ
                 pair: pair.clone(),
                 path: path.clone(),
                 old_path,
+                side,
                 context: Some(3),
             };
             Some((key, job))
@@ -651,6 +684,7 @@ fn current_diff_target(state: &GitWorkspaceState) -> Option<(DiffKey, ops::ReadJ
                 pair: pair.clone(),
                 path: path.clone(),
                 old_path: old_path.clone(),
+                side: None,
                 context: Some(3),
                 owner: DiffOwner::CommitPreview,
             };
@@ -660,6 +694,7 @@ fn current_diff_target(state: &GitWorkspaceState) -> Option<(DiffKey, ops::ReadJ
                 pair,
                 path,
                 old_path,
+                side: None,
                 context: Some(3),
             };
             Some((key, job))
@@ -671,6 +706,7 @@ fn current_diff_target(state: &GitWorkspaceState) -> Option<(DiffKey, ops::ReadJ
                 pair: pair.clone(),
                 path: path.clone(),
                 old_path: old_path.clone(),
+                side: None,
                 context: Some(3),
                 owner: DiffOwner::ComparePreview,
             };
@@ -680,6 +716,7 @@ fn current_diff_target(state: &GitWorkspaceState) -> Option<(DiffKey, ops::ReadJ
                 pair,
                 path,
                 old_path,
+                side: None,
                 context: Some(3),
             };
             Some((key, job))
@@ -696,6 +733,7 @@ fn diff_target_changed(previous: Option<&DiffKey>, key: &DiffKey) -> bool {
             && old.pair == key.pair
             && old.path == key.path
             && old.old_path == key.old_path
+            && old.side == key.side
     })
 }
 
@@ -706,6 +744,7 @@ fn begin_diff_request(state: &mut GitWorkspaceState, previous: Option<&DiffKey>,
         DiffOwner::FileDiff => {
             if diff_target_changed(previous, key) {
                 state.file_diff.file = None;
+                state.file_diff.patch = None;
                 state.file_diff.pair = None;
                 state.file_diff.path = None;
                 state.file_diff.old_path = None;
@@ -717,6 +756,7 @@ fn begin_diff_request(state: &mut GitWorkspaceState, previous: Option<&DiffKey>,
             state.changes.preview.loading = true;
             state.changes.preview.error = None;
             state.changes.preview.file = None;
+            state.changes.preview.patch = None;
         }
         DiffOwner::CommitPreview => {
             state.commit.preview.loading = true;
@@ -2013,6 +2053,7 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                     pair,
                     path,
                     old_path,
+                    side,
                     result,
                 } => {
                     if submitted_diff.as_ref().is_some_and(|key| {
@@ -2020,6 +2061,7 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                             && key.pair == pair
                             && key.path == path
                             && key.old_path == old_path
+                            && key.side == side
                     }) {
                         submitted_diff = None;
                     }
@@ -2030,6 +2072,7 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                         || key.pair != pair
                         || key.path != path
                         || key.old_path != old_path
+                        || key.side != side
                     {
                         continue; // stale result dropped
                     }
@@ -3237,6 +3280,7 @@ mod tests {
             pair: pair.clone(),
             path: RepoPath::new("a.rs").unwrap(),
             old_path: None,
+            side: None,
             context: Some(3),
             owner: DiffOwner::FileDiff,
         };
@@ -3245,6 +3289,7 @@ mod tests {
             pair: pair.clone(),
             path: RepoPath::new("b.rs").unwrap(),
             old_path: None,
+            side: None,
             context: Some(3),
             owner: DiffOwner::FileDiff,
         };
@@ -3269,6 +3314,7 @@ mod tests {
             pair: pair.clone(),
             path: RepoPath::new("b.rs").unwrap(),
             old_path: None,
+            side: None,
             context: Some(3),
             owner: DiffOwner::FileDiff,
         };
@@ -3450,7 +3496,10 @@ mod tests {
                 &pair,
                 &path,
                 DiffOwner::ChangesPreview,
-                Ok(Some(diff.clone()))
+                Ok(crate::diff::DiffLoad {
+                    file: Some(diff.clone()),
+                    patch: None,
+                })
             ),
             "stale generation dropped"
         );
@@ -3466,7 +3515,10 @@ mod tests {
                 &wrong_pair,
                 &path,
                 DiffOwner::ChangesPreview,
-                Ok(Some(diff.clone()))
+                Ok(crate::diff::DiffLoad {
+                    file: Some(diff.clone()),
+                    patch: None,
+                })
             ),
             "pair that does not match the selection is dropped"
         );
@@ -3477,7 +3529,10 @@ mod tests {
             &pair,
             &path,
             DiffOwner::ChangesPreview,
-            Ok(Some(diff))
+            Ok(crate::diff::DiffLoad {
+                file: Some(diff),
+                patch: None,
+            })
         ));
         assert!(state.changes.preview.file.is_some());
     }

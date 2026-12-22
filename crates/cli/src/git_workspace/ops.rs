@@ -17,6 +17,7 @@ use rex_explorer_core::git::compare::{CompareTarget, compare_changes};
 use rex_explorer_core::git::diff::{DiffPair, DiffSide};
 use rex_explorer_core::git::exec::{CancelToken, GitCommand, TIMEOUT_PROBE};
 use rex_explorer_core::git::in_progress::{self, InProgressKind};
+use rex_explorer_core::git::patch::{PatchSource, WholeFileReason};
 use rex_explorer_core::git::refs::{GitRef, refs};
 use rex_explorer_core::git::repo::{Head, Oid, RepoPath, RepositoryContext, discover, is_shallow};
 use rex_explorer_core::git::status::{FileChange, GitStatus, status};
@@ -30,7 +31,9 @@ use rex_explorer_core::git::write;
 use serde_json::{Value, json};
 
 use super::socket;
-use super::state::{GitWorkspaceState, GraphSearch, ViewState, WorktreeRow, short_oid};
+use super::state::{
+    ChangesSide, GitWorkspaceState, GraphSearch, ViewState, WorktreeRow, short_oid,
+};
 use crate::lock;
 use crate::rex_do::{kill_dialog_child, read_pipe, rex_do_json, why_set};
 use crate::spawn::{output_with_txtbsy_retry, spawn_with_txtbsy_retry};
@@ -675,6 +678,7 @@ pub enum ReadJob {
         pair: DiffPair,
         path: RepoPath,
         old_path: Option<RepoPath>,
+        side: Option<ChangesSide>,
         context: Option<usize>,
     },
     GraphPage {
@@ -722,7 +726,8 @@ pub enum ReadResult {
         pair: DiffPair,
         path: RepoPath,
         old_path: Option<RepoPath>,
-        result: Result<Option<crate::diff::FileDiff>, String>,
+        side: Option<ChangesSide>,
+        result: Result<crate::diff::DiffLoad, String>,
     },
     GraphPage {
         generation: u64,
@@ -830,6 +835,43 @@ fn load_worktree_rows(repo: &RepositoryContext) -> Result<Vec<WorktreeRow>, Stri
         });
     }
     Ok(rows)
+}
+
+fn load_diff(
+    root: &Path,
+    side: Option<ChangesSide>,
+    pair: &DiffPair,
+    path: &RepoPath,
+    old_path: Option<&RepoPath>,
+    context: Option<usize>,
+) -> Result<crate::diff::DiffLoad, GitError> {
+    match side {
+        Some(ChangesSide::Staged) => {
+            crate::diff::load_patch_diff(root, PatchSource::Staged, path, old_path)
+        }
+        Some(ChangesSide::Unstaged) => {
+            crate::diff::load_patch_diff(root, PatchSource::Unstaged, path, old_path)
+        }
+        Some(ChangesSide::Untracked) => crate::diff::load_placeholder_diff(
+            root,
+            pair,
+            path,
+            old_path,
+            context,
+            PatchSource::Unstaged,
+            WholeFileReason::Untracked,
+        ),
+        Some(ChangesSide::Conflicted) => crate::diff::load_placeholder_diff(
+            root,
+            pair,
+            path,
+            old_path,
+            context,
+            PatchSource::Unstaged,
+            WholeFileReason::Conflicted,
+        ),
+        None => crate::diff::load_revision_diff(root, pair, path, old_path, context),
+    }
 }
 
 /// One background reader thread per pane; reads never run on the render
@@ -973,22 +1015,19 @@ impl GitReader {
                         pair,
                         path,
                         old_path,
+                        side,
                         context,
                     } => {
-                        let result = crate::diff::diff_pair(
-                            &repo.root,
-                            &pair,
-                            &path,
-                            old_path.as_ref(),
-                            context,
-                        )
-                        .map_err(|error| error.to_string());
+                        let result =
+                            load_diff(&repo.root, side, &pair, &path, old_path.as_ref(), context)
+                                .map_err(|error| error.to_string());
                         ReadResult::Diff {
                             generation,
                             repo_root: repo.root,
                             pair,
                             path,
                             old_path,
+                            side,
                             result,
                         }
                     }
