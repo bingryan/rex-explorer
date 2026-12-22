@@ -996,3 +996,49 @@ fn load_patch_forces_standard_prefixes() {
         assert_eq!(index_content(&root, "f.txt"), "a\nB\nc\n");
     }
 }
+
+#[test]
+fn blank_context_lines_parse_and_stage_with_suppress_blank_empty() {
+    let _iso = isolate();
+    if !require_git() {
+        return;
+    }
+    let raw = b"diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -1,3 +1,3 @@\n a\n\n-b\n+B\n c\n";
+    let parsed = parse_diff(raw).unwrap();
+    assert_eq!(parsed.hunks[0].lines.len(), 5);
+    assert!(
+        parsed.hunks[0]
+            .lines
+            .iter()
+            .any(|line| line.origin == ' ' && line.content.is_empty())
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_repo(&root);
+    git_ok(&root, &["config", "diff.suppressBlankEmpty", "true"]);
+    commit_file(
+        &root,
+        "f.txt",
+        "a\n\nb\nc\nd\ne\nf\n",
+        "init",
+        1_704_067_200,
+    );
+    let work = "a\n\nB\nc\nd\ne\nf\n";
+    std::fs::write(root.join("f.txt"), work).unwrap();
+    let ctx = discover(&root).unwrap();
+
+    let patch = load_patch(&root, PatchSource::Unstaged, &path("f.txt")).unwrap();
+    assert_eq!(patch.parsed.hunks.len(), 1);
+    assert!(
+        patch.parsed.hunks[0]
+            .lines
+            .iter()
+            .any(|line| line.origin == ' ' && line.content.is_empty()),
+        "{:?}",
+        patch.parsed.hunks[0]
+    );
+    let selected = changed_lines_for_hunk(&patch.parsed, 0);
+    apply_selection(&ctx, &path("f.txt"), PatchOp::Stage, &selected, &patch.hash).unwrap();
+    assert_eq!(index_content(&root, "f.txt"), work);
+}

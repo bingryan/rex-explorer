@@ -302,14 +302,17 @@ pub fn parse_diff(raw: &[u8]) -> Result<ParsedDiff, GitError> {
                 index += 1;
                 continue;
             }
-            let Some(&origin) = body.first() else {
-                index += 1;
-                continue;
+            let (origin, content) = if body.is_empty() {
+                // A blank context line when `diff.suppressBlankEmpty` strips
+                // its leading space.
+                (b' ', Vec::new())
+            } else {
+                let origin = body[0];
+                if !matches!(origin, b' ' | b'+' | b'-') {
+                    break;
+                }
+                (origin, body[1..].to_vec())
             };
-            if !matches!(origin, b' ' | b'+' | b'-') {
-                break;
-            }
-            let content = body[1..].to_vec();
             if content.starts_with(b"Subproject commit ") {
                 submodule = true;
             }
@@ -363,6 +366,8 @@ pub fn load_patch(
     path: &RepoPath,
 ) -> Result<LoadedPatch, GitError> {
     let mut args: Vec<OsString> = vec![
+        OsString::from("-c"),
+        OsString::from("diff.suppressBlankEmpty=false"),
         OsString::from("-c"),
         OsString::from("diff.noprefix=false"),
         OsString::from("-c"),
