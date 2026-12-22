@@ -73,6 +73,11 @@ pub(crate) trait RexClient: Send + Sync {
         repo: &std::path::Path,
         session_id: Option<&str>,
     ) -> anyhow::Result<()>;
+    fn open_git_new_worktree(
+        &self,
+        repo: &std::path::Path,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<()>;
     fn open_git_worktree_remove(
         &self,
         repo: &std::path::Path,
@@ -199,6 +204,14 @@ impl RexClient for SystemRexClient {
         open_git_worktrees(repo, session_id)
     }
 
+    fn open_git_new_worktree(
+        &self,
+        repo: &std::path::Path,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<()> {
+        open_git_new_worktree(repo, session_id)
+    }
+
     fn open_git_worktree_remove(
         &self,
         repo: &std::path::Path,
@@ -291,6 +304,10 @@ pub(crate) enum ActionJob {
         repo: std::path::PathBuf,
         session_id: Option<String>,
     },
+    OpenGitNewWorktree {
+        repo: std::path::PathBuf,
+        session_id: Option<String>,
+    },
     OpenWorktreeTab {
         path: std::path::PathBuf,
         name: String,
@@ -340,6 +357,7 @@ impl ActionJob {
             ActionJob::OpenGitSync { .. } => "sync git",
             ActionJob::OpenGitWorktree { .. } => "open git worktree",
             ActionJob::OpenGitWorktrees { .. } => "open git worktrees",
+            ActionJob::OpenGitNewWorktree { .. } => "new git worktree",
             ActionJob::OpenWorktreeTab { .. } => "open worktree tab",
             ActionJob::OpenGitWorktreeRemove { .. } => "open worktree remove",
             ActionJob::CopyPath { .. } => "copy path",
@@ -571,6 +589,9 @@ fn run_job(client: &dyn RexClient, job: ActionJob) -> ActionResult {
         },
         ActionJob::OpenGitWorktrees { repo, session_id } => ActionResult::Done {
             error: result_error(client.open_git_worktrees(&repo, session_id.as_deref())),
+        },
+        ActionJob::OpenGitNewWorktree { repo, session_id } => ActionResult::Done {
+            error: result_error(client.open_git_new_worktree(&repo, session_id.as_deref())),
         },
         ActionJob::OpenWorktreeTab {
             path,

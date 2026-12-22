@@ -11,7 +11,7 @@ use std::ffi::OsString;
 use std::path::Component;
 
 use super::error::GitError;
-use super::exec::{GitCommand, TIMEOUT_PROBE, TIMEOUT_QUERY};
+use super::exec::{GitCommand, GitOutput, TIMEOUT_PROBE, TIMEOUT_QUERY};
 use super::in_progress;
 use super::repo::{Oid, RepoPath, RepositoryContext};
 use super::status;
@@ -20,6 +20,99 @@ fn failed(message: impl Into<String>) -> GitError {
     GitError::Failed {
         code: None,
         stderr: message.into(),
+    }
+}
+
+/// Git's empty tree object id (SHA-1 repositories, the only object ids the
+/// domain model accepts).
+const EMPTY_TREE_OID: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+fn parse_oid_output(what: &'static str, out: &GitOutput) -> Result<Oid, GitError> {
+    if out.truncated {
+        return Err(GitError::Parse {
+            what,
+            detail: format!("{what} output truncated"),
+        });
+    }
+    Oid::new(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Fingerprint of the staged index entries (`git ls-files -s -z`), read-only
+/// (no index lock, no index rewrite). Comparing this under the lock catches
+/// staged-content edits that leave the path list unchanged.
+fn staged_fingerprint(ctx: &RepositoryContext) -> Result<String, GitError> {
+    let out = GitCommand::read(&ctx.root, ["ls-files", "-s", "-z"])
+        .timeout(TIMEOUT_QUERY)
+        .run()?;
+    if out.truncated {
+        return Err(GitError::Parse {
+            what: "staged fingerprint",
+            detail: "ls-files output truncated".to_string(),
+        });
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in &out.stdout {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    Ok(format!("{hash:016x}"))
+}
+
+/// Whether the index matches HEAD (`git diff --cached --quiet HEAD`),
+/// read-only. `Ok(true)` means nothing is staged relative to HEAD.
+fn staged_matches_head(ctx: &RepositoryContext) -> Result<bool, GitError> {
+    let (code, _, stderr) = GitCommand::read(&ctx.root, ["diff", "--cached", "--quiet", "HEAD"])
+        .timeout(TIMEOUT_QUERY)
+        .run_unchecked()?;
+    match code {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(GitError::Failed { code, stderr }),
+    }
+}
+
+fn commit_tree_oid(ctx: &RepositoryContext, oid: &Oid) -> Result<Oid, GitError> {
+    let expression = format!("{oid}^{{tree}}");
+    let out = GitCommand::read(&ctx.root, ["rev-parse", "--verify", &expression])
+        .timeout(TIMEOUT_PROBE)
+        .run()?;
+    parse_oid_output("commit tree", &out)
+}
+
+fn commit_parents(ctx: &RepositoryContext, oid: &Oid) -> Result<Vec<Oid>, GitError> {
+    let out = GitCommand::read(
+        &ctx.root,
+        ["rev-list", "--parents", "-n", "1", oid.as_str()],
+    )
+    .timeout(TIMEOUT_PROBE)
+    .run()?;
+    if out.truncated {
+        return Err(GitError::Parse {
+            what: "head parents",
+            detail: "rev-list output truncated".to_string(),
+        });
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut tokens = text.split_whitespace();
+    if tokens.next().is_none() {
+        return Err(GitError::Parse {
+            what: "head parents",
+            detail: "empty rev-list output".to_string(),
+        });
+    }
+    let mut parents = Vec::new();
+    for token in tokens {
+        parents.push(Oid::new(token)?);
+    }
+    Ok(parents)
+}
+
+/// Whether a commit is an empty commit: its tree matches its parent's tree,
+/// or, for a root commit, the empty tree.
+fn commit_is_empty(ctx: &RepositoryContext, oid: &Oid, tree: &Oid) -> Result<bool, GitError> {
+    match commit_parents(ctx, oid)?.first() {
+        Some(parent) => Ok(commit_tree_oid(ctx, parent)? == *tree),
+        None => Ok(tree.as_str() == EMPTY_TREE_OID),
     }
 }
 
@@ -276,6 +369,8 @@ pub struct AmendInfo {
     pub tag: Option<String>,
     /// Paths staged in the index (sorted), folded into the amended commit.
     pub staged: Vec<RepoPath>,
+    /// Fingerprint of the staged index entries (`git ls-files -s -z`).
+    pub staged_fingerprint: String,
 }
 
 impl AmendInfo {
@@ -299,19 +394,20 @@ impl AmendInfo {
         AmendExpectation {
             head: self.head.clone(),
             detached: self.detached,
-            staged: self.staged.clone(),
+            staged_fingerprint: self.staged_fingerprint.clone(),
         }
     }
 }
 
 /// Facts captured when the user confirmed the amend dialog; re-checked under
 /// the repository lock so a race aborts instead of silently rewriting HEAD
-/// with a different detached state or staged set.
+/// with a different detached state or staged tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AmendExpectation {
     pub head: Oid,
     pub detached: bool,
-    pub staged: Vec<RepoPath>,
+    /// Staged index fingerprint (`git ls-files -s -z`) at dialog time.
+    pub staged_fingerprint: String,
 }
 
 /// Resolve HEAD's commit id, or `None` on an unborn branch.
@@ -372,20 +468,7 @@ fn head_message_for(ctx: &RepositoryContext, oid: &Oid) -> Result<String, GitErr
 }
 
 fn head_is_merge_oid(ctx: &RepositoryContext, oid: &Oid) -> Result<bool, GitError> {
-    let out = GitCommand::read(
-        &ctx.root,
-        ["rev-list", "--parents", "-n", "1", oid.as_str()],
-    )
-    .timeout(TIMEOUT_PROBE)
-    .run()?;
-    if out.truncated {
-        return Err(GitError::Parse {
-            what: "head parents",
-            detail: "rev-list output truncated".to_string(),
-        });
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    Ok(text.split_whitespace().count() > 2)
+    Ok(commit_parents(ctx, oid)?.len() > 1)
 }
 
 /// First tag pointing at `oid` (`git tag --points-at`), if any.
@@ -484,6 +567,7 @@ pub fn amend_info(ctx: &RepositoryContext) -> Result<Option<AmendInfo>, GitError
     let merge = head_is_merge_oid(ctx, &head)?;
     let (pushed, tag) = head_publish_state(ctx, &head)?;
     let staged = staged_paths(ctx)?;
+    let staged_fingerprint = staged_fingerprint(ctx)?;
     Ok(Some(AmendInfo {
         head,
         message,
@@ -492,6 +576,7 @@ pub fn amend_info(ctx: &RepositoryContext) -> Result<Option<AmendInfo>, GitError
         pushed,
         tag,
         staged,
+        staged_fingerprint,
     }))
 }
 
@@ -501,10 +586,13 @@ pub fn amend_info(ctx: &RepositoryContext) -> Result<Option<AmendInfo>, GitError
 /// run again here, under the caller's repository lock: `expected.head` must
 /// still be HEAD (otherwise "HEAD changed, confirm again"), the repository
 /// must have no in-progress operation, HEAD must not be a merge or published
-/// (remote-tracking ref, upstream, or tag), the detached state and staged set
-/// must still match the dialog (otherwise "… changed, confirm again"), and the
+/// (remote-tracking ref, upstream, or tag), the detached state and staged
+/// index fingerprint must still match the dialog (otherwise "… changed,
+/// confirm again"), and the
 /// commit is created with `--cleanup=whitespace` so `commit.cleanup=strip`
-/// cannot drop `#` lines typed by the user.
+/// cannot drop `#` lines typed by the user. A message-only amend of an empty
+/// HEAD commit (tree matching the parent or the empty tree) passes
+/// `--allow-empty`; no other amend does.
 pub fn amend(
     ctx: &RepositoryContext,
     message: &str,
@@ -537,23 +625,24 @@ pub fn amend(
     if head_is_detached(ctx)? != expected.detached {
         return Err(failed("HEAD detached state changed, confirm again"));
     }
-    let mut expected_staged = expected.staged.clone();
-    expected_staged.sort();
-    if staged_paths(ctx)? != expected_staged {
+    let current_fingerprint = staged_fingerprint(ctx)?;
+    if current_fingerprint != expected.staged_fingerprint {
         return Err(failed("staged changes changed, confirm again"));
     }
-    run_write(
-        ctx,
-        vec![
-            OsString::from("commit"),
-            OsString::from("--amend"),
-            OsString::from("--no-reset-author"),
-            OsString::from("--cleanup=whitespace"),
-            OsString::from("-F"),
-            OsString::from("-"),
-        ],
-        Some(message.as_bytes().to_vec()),
-    )
+    let head_tree = commit_tree_oid(ctx, &current)?;
+    let allow_empty = staged_matches_head(ctx)? && commit_is_empty(ctx, &current, &head_tree)?;
+    let mut args = vec![
+        OsString::from("commit"),
+        OsString::from("--amend"),
+        OsString::from("--no-reset-author"),
+        OsString::from("--cleanup=whitespace"),
+    ];
+    if allow_empty {
+        args.push(OsString::from("--allow-empty"));
+    }
+    args.push(OsString::from("-F"));
+    args.push(OsString::from("-"));
+    run_write(ctx, args, Some(message.as_bytes().to_vec()))
 }
 
 /// Commit the staged index with `message` on stdin (`git commit -F -`).

@@ -917,8 +917,10 @@ function M.open_file(ctx, args, opts)
 end
 
 --- `explorer_git_open`: open or reuse the floating Git workspace layer for
---- the focused terminal's repository. `args.view` optionally chooses
---- changes/graph/commit. Returns { ok, layer_id, block_id, created, repo,
+--- the focused terminal's repository. `args.view` optionally chooses the
+--- initial view (for example changes/graph/commit/file-diff) and optional
+--- `args.sha`, `args.file`, `args.side` pass its view arguments to the CLI,
+--- which validates them. Returns { ok, layer_id, block_id, created, repo,
 --- session_id, view } or { ok = false, error }. Never raises.
 function M.open_git(ctx, args, opts)
   ctx, args, opts = ctx or {}, args or {}, opts or {}
@@ -936,8 +938,18 @@ function M.open_git(ctx, args, opts)
     "--session", tostring(ctx.session_id),
     "--repo", repo,
     "--view", view,
-    "--format", "json",
   }
+  local function optional_arg(flag, value)
+    if value ~= nil and tostring(value) ~= "" then
+      argv[#argv + 1] = flag
+      argv[#argv + 1] = tostring(value)
+    end
+  end
+  optional_arg("--sha", args.sha)
+  optional_arg("--file", args.file)
+  optional_arg("--side", args.side)
+  argv[#argv + 1] = "--format"
+  argv[#argv + 1] = "json"
   local opened, err = cli.run(argv, run_opts(opts))
   if opened == nil then return cli.fail(err) end
   if type(opened) ~= "table" or type(opened.layer_id) ~= "string"
@@ -1828,7 +1840,7 @@ function M.setup(opts)
     description = "Open or reuse the floating Git workspace for the focused terminal's repository",
     keywords = "git workspace diff graph rex-explorer",
     category = opts.category,
-    args = { view = "string?" },
+    args = { view = "string?", sha = "string?", file = "string?", side = "string?" },
     run = function(ctx, args)
       local ok, result = pcall(M.open_git, ctx, args, opts)
       if not ok then return cli.fail(tostring(result)) end

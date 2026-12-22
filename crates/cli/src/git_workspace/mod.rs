@@ -74,12 +74,14 @@ pub enum OpenSide {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum OpenWorktreeAction {
     Remove,
+    New,
 }
 
 impl OpenWorktreeAction {
     pub fn as_str(self) -> &'static str {
         match self {
             OpenWorktreeAction::Remove => "remove",
+            OpenWorktreeAction::New => "new",
         }
     }
 }
@@ -89,6 +91,24 @@ impl OpenWorktreeAction {
 pub struct WorktreeOpen<'a> {
     pub path: Option<&'a Path>,
     pub action: Option<OpenWorktreeAction>,
+}
+
+/// Validate the worktree selection/action combination shared by the pane and
+/// the open command.
+pub(crate) fn validate_worktree_options(view: OpenView, worktree: WorktreeOpen<'_>) -> Result<()> {
+    if worktree.action.is_some() && view != OpenView::Worktrees {
+        bail!("--worktree-action requires --view worktrees");
+    }
+    match worktree.action {
+        Some(OpenWorktreeAction::Remove) if worktree.path.is_none() => {
+            bail!("--worktree-action remove requires --worktree");
+        }
+        Some(OpenWorktreeAction::New) if worktree.path.is_some() => {
+            bail!("--worktree-action new does not take --worktree");
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Full open options shared by `git-workspace` and `git-workspace-open`.
@@ -242,11 +262,17 @@ fn should_queue_navigate(
     dialog_open && nav.repo.root != current_root
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PendingWorktreeAction {
+    Remove(PathBuf),
+    New,
+}
+
 fn apply_navigate(
     state: &mut GitWorkspaceState,
     nav: socket::NavigateRequest,
     last_stamp: &mut Option<RepoStamp>,
-) -> Option<PathBuf> {
+) -> Option<PendingWorktreeAction> {
     if matches!(nav.target, socket::NavigateTarget::Sync { .. }) {
         if state.repo.root != nav.repo.root {
             state.switch_repo(nav.repo);
@@ -254,11 +280,15 @@ fn apply_navigate(
         }
         return None;
     }
-    let pending_remove = match &nav.target {
+    let pending_worktree = match &nav.target {
         socket::NavigateTarget::Worktrees {
             path: Some(path),
             action: Some(socket::WorktreeTargetAction::Remove),
-        } => Some(path.clone()),
+        } => Some(PendingWorktreeAction::Remove(path.clone())),
+        socket::NavigateTarget::Worktrees {
+            path: None,
+            action: Some(socket::WorktreeTargetAction::New),
+        } => Some(PendingWorktreeAction::New),
         _ => None,
     };
     let pending = match &nav.target {
@@ -302,28 +332,28 @@ fn apply_navigate(
             state.commit.loading = true;
         }
     }
-    pending_remove
+    pending_worktree
 }
 
-/// Apply a navigation request and update the pending worktree-remove action.
-/// Only a Worktrees navigate with the Remove action sets it; any other
+/// Apply a navigation request and update the pending worktree action. Only a
+/// Worktrees navigate with the Remove or New action sets it; any other
 /// navigation clears it so navigating away and back never confirms.
-fn apply_navigate_with_pending_remove(
+fn apply_navigate_with_pending_worktree(
     state: &mut GitWorkspaceState,
     nav: socket::NavigateRequest,
     last_stamp: &mut Option<RepoStamp>,
-    pending_worktree_remove: &mut Option<PathBuf>,
+    pending_worktree: &mut Option<PendingWorktreeAction>,
 ) {
-    *pending_worktree_remove = apply_navigate(state, nav, last_stamp);
+    *pending_worktree = apply_navigate(state, nav, last_stamp);
 }
 
-/// Clear a pending worktree remove once the pane leaves the Worktrees view.
-fn clear_pending_worktree_remove_outside_worktrees(
+/// Clear a pending worktree action once the pane leaves the Worktrees view.
+fn clear_pending_worktree_outside_worktrees(
     state: &GitWorkspaceState,
-    pending_worktree_remove: &mut Option<PathBuf>,
+    pending_worktree: &mut Option<PendingWorktreeAction>,
 ) {
     if !matches!(state.view, ViewState::Worktrees { .. }) {
-        *pending_worktree_remove = None;
+        *pending_worktree = None;
     }
 }
 
@@ -1405,9 +1435,7 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         bail!("git-workspace requires a tty");
     }
-    if worktree.action.is_some() && view != OpenView::Worktrees {
-        bail!("--worktree-action requires --view worktrees");
-    }
+    validate_worktree_options(view, worktree)?;
     let repo_ctx = discover(repo).context("discovering the repository")?;
     let initial = initial_view(view, sha, file, side, worktree.path)?;
     let mut state = GitWorkspaceState::with_view(repo_ctx, initial);
@@ -1418,8 +1446,12 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
             .ok_or_else(|| anyhow::anyhow!("--view checkout requires --branch"))?;
         state.pending_checkout = Some(branch.to_string());
     }
-    let mut pending_worktree_remove: Option<PathBuf> = match (worktree.path, worktree.action) {
-        (Some(path), Some(OpenWorktreeAction::Remove)) => Some(path.to_path_buf()),
+    let mut pending_worktree: Option<PendingWorktreeAction> = match (worktree.path, worktree.action)
+    {
+        (Some(path), Some(OpenWorktreeAction::Remove)) => {
+            Some(PendingWorktreeAction::Remove(path.to_path_buf()))
+        }
+        (None, Some(OpenWorktreeAction::New)) => Some(PendingWorktreeAction::New),
         _ => None,
     };
     if view == OpenView::FileDiff
@@ -1888,7 +1920,9 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                             state.worktrees.loading = false;
                             state.worktrees.error = Some(error);
                             state.worktrees.generation = Some(generation);
-                            pending_worktree_remove = None;
+                            if matches!(pending_worktree, Some(PendingWorktreeAction::Remove(_))) {
+                                pending_worktree = None;
+                            }
                             query_redraw = true;
                         }
                     }
@@ -2057,61 +2091,75 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
             }
             query_redraw = true;
         }
-        clear_pending_worktree_remove_outside_worktrees(&state, &mut pending_worktree_remove);
-        if let Some(path) = pending_worktree_remove.clone()
-            && !state.op.dialog_open
+        clear_pending_worktree_outside_worktrees(&state, &mut pending_worktree);
+        if !state.op.dialog_open
             && !state.op.running
             && matches!(state.view, ViewState::Worktrees { .. })
-            && state.worktrees.generation == Some(state.generation)
         {
-            if let Some(row) = state
-                .worktrees
-                .rows
-                .iter()
-                .find(|row| row.path == path)
-                .cloned()
-            {
-                pending_worktree_remove = None;
-                if let ViewState::Worktrees { selected, .. } = &mut state.view {
-                    *selected = Some(row.path.clone());
-                }
-                let now = Instant::now();
-                if row.is_current || same_repo_path(&row.path, &state.repo.root) {
-                    ops::show_notice(
-                        &mut state,
-                        false,
-                        format!(
-                            "refusing to remove the current worktree: {}",
-                            row.path.display()
-                        ),
-                        now,
-                    );
-                } else if !render::worktree_removable(&row) {
-                    ops::show_notice(
-                        &mut state,
-                        false,
-                        format!("worktree cannot be removed: {}", row.path.display()),
-                        now,
-                    );
-                } else {
-                    let job = ops::DialogJob::RemoveWorktree {
+            match pending_worktree.clone() {
+                Some(PendingWorktreeAction::New) => {
+                    pending_worktree = None;
+                    let job = ops::DialogJob::NewWorktree {
                         repo: state.repo.clone(),
-                        path: row.path.clone(),
-                        name: row.name.clone(),
-                        branch: row.branch.clone(),
                     };
-                    let _ = ops::start_dialog(&mut state, &dialog_tx, &session, job, now);
+                    let _ =
+                        ops::start_dialog(&mut state, &dialog_tx, &session, job, Instant::now());
+                    query_redraw = true;
                 }
-                query_redraw = true;
-            } else if state.worktrees.error.is_none() {
-                pending_worktree_remove = None;
-                ops::show_notice(
-                    &mut state,
-                    false,
-                    format!("worktree not found: {}", path.display()),
-                    Instant::now(),
-                );
-                query_redraw = true;
+                Some(PendingWorktreeAction::Remove(path))
+                    if state.worktrees.generation == Some(state.generation) =>
+                {
+                    if let Some(row) = state
+                        .worktrees
+                        .rows
+                        .iter()
+                        .find(|row| row.path == path)
+                        .cloned()
+                    {
+                        pending_worktree = None;
+                        if let ViewState::Worktrees { selected, .. } = &mut state.view {
+                            *selected = Some(row.path.clone());
+                        }
+                        let now = Instant::now();
+                        if row.is_current || same_repo_path(&row.path, &state.repo.root) {
+                            ops::show_notice(
+                                &mut state,
+                                false,
+                                format!(
+                                    "refusing to remove the current worktree: {}",
+                                    row.path.display()
+                                ),
+                                now,
+                            );
+                        } else if !render::worktree_removable(&row) {
+                            ops::show_notice(
+                                &mut state,
+                                false,
+                                format!("worktree cannot be removed: {}", row.path.display()),
+                                now,
+                            );
+                        } else {
+                            let job = ops::DialogJob::RemoveWorktree {
+                                repo: state.repo.clone(),
+                                path: row.path.clone(),
+                                name: row.name.clone(),
+                                branch: row.branch.clone(),
+                            };
+                            let _ = ops::start_dialog(&mut state, &dialog_tx, &session, job, now);
+                        }
+                        query_redraw = true;
+                    } else if state.worktrees.error.is_none() {
+                        pending_worktree = None;
+                        ops::show_notice(
+                            &mut state,
+                            false,
+                            format!("worktree not found: {}", path.display()),
+                            Instant::now(),
+                        );
+                        query_redraw = true;
+                    }
+                }
+                _ => {}
             }
         }
         if query_redraw {
@@ -2300,11 +2348,11 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                         socket::NavigateTarget::Sync { action } => Some(*action),
                         _ => None,
                     };
-                    apply_navigate_with_pending_remove(
+                    apply_navigate_with_pending_worktree(
                         &mut state,
                         nav,
                         &mut last_stamp,
-                        &mut pending_worktree_remove,
+                        &mut pending_worktree,
                     );
                     if let Some(action) = sync_action {
                         perform_sync_action(
@@ -3502,7 +3550,7 @@ mod tests {
 
         let mut stamp = None;
         let pending = apply_navigate(&mut state, nav, &mut stamp);
-        assert_eq!(pending, Some(target.clone()));
+        assert_eq!(pending, Some(PendingWorktreeAction::Remove(target.clone())));
         assert_eq!(
             state.view,
             ViewState::Worktrees {
@@ -3513,7 +3561,7 @@ mod tests {
     }
 
     #[test]
-    fn navigating_away_and_back_clears_pending_worktree_remove() {
+    fn navigating_away_and_back_clears_pending_worktree_action() {
         let mut state = test_state();
         let target = PathBuf::from("/tmp/myrepo-feat");
         let mut stamp = None;
@@ -3525,13 +3573,13 @@ mod tests {
                 action: Some(socket::WorktreeTargetAction::Remove),
             },
         };
-        apply_navigate_with_pending_remove(
+        apply_navigate_with_pending_worktree(
             &mut state,
             remove_nav.clone(),
             &mut stamp,
             &mut pending,
         );
-        assert_eq!(pending, Some(target.clone()));
+        assert_eq!(pending, Some(PendingWorktreeAction::Remove(target.clone())));
 
         let away = socket::NavigateRequest {
             repo: state.repo.clone(),
@@ -3540,7 +3588,7 @@ mod tests {
                 side: Side::Unstaged,
             },
         };
-        apply_navigate_with_pending_remove(&mut state, away, &mut stamp, &mut pending);
+        apply_navigate_with_pending_worktree(&mut state, away, &mut stamp, &mut pending);
         let back = socket::NavigateRequest {
             repo: state.repo.clone(),
             target: socket::NavigateTarget::Worktrees {
@@ -3548,22 +3596,39 @@ mod tests {
                 action: None,
             },
         };
-        apply_navigate_with_pending_remove(&mut state, back, &mut stamp, &mut pending);
+        apply_navigate_with_pending_worktree(&mut state, back, &mut stamp, &mut pending);
         assert_eq!(
             pending, None,
             "navigating away and back must not leave a stray remove confirmation"
         );
 
         // Leaving the Worktrees view through a UI action clears it too.
-        apply_navigate_with_pending_remove(&mut state, remove_nav, &mut stamp, &mut pending);
-        assert_eq!(pending, Some(target));
+        apply_navigate_with_pending_worktree(&mut state, remove_nav, &mut stamp, &mut pending);
+        assert_eq!(pending, Some(PendingWorktreeAction::Remove(target)));
         state.navigate(ViewState::Changes {
             filter: ChangesFilter::All,
             selected: None,
             scroll: 0,
         });
-        clear_pending_worktree_remove_outside_worktrees(&state, &mut pending);
+        clear_pending_worktree_outside_worktrees(&state, &mut pending);
         assert_eq!(pending, None, "leaving the Worktrees view clears it");
+
+        let new_nav = socket::NavigateRequest {
+            repo: state.repo.clone(),
+            target: socket::NavigateTarget::Worktrees {
+                path: None,
+                action: Some(socket::WorktreeTargetAction::New),
+            },
+        };
+        apply_navigate_with_pending_worktree(&mut state, new_nav, &mut stamp, &mut pending);
+        assert_eq!(pending, Some(PendingWorktreeAction::New));
+        state.navigate(ViewState::Changes {
+            filter: ChangesFilter::All,
+            selected: None,
+            scroll: 0,
+        });
+        clear_pending_worktree_outside_worktrees(&state, &mut pending);
+        assert_eq!(pending, None, "leaving clears a pending New worktree");
     }
 
     #[test]

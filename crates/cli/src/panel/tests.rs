@@ -1821,6 +1821,18 @@ impl RexClient for FakeRex {
         Ok(())
     }
 
+    fn open_git_new_worktree(
+        &self,
+        repo: &std::path::Path,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<()> {
+        self.log(format!(
+            "open-git-new-worktree {} {session_id:?}",
+            repo.display()
+        ));
+        Ok(())
+    }
+
     fn open_git_worktree_remove(
         &self,
         repo: &std::path::Path,
@@ -4735,6 +4747,23 @@ fn git_header_click_job_runs_through_the_action_worker() {
         "worktree remove call: {:?}",
         fake.calls()
     );
+    assert!(gate.submit(
+        &worker,
+        ActionJob::OpenGitNewWorktree {
+            repo: std::path::PathBuf::from("/work/sandx"),
+            session_id: Some("session:s".to_string()),
+        }
+    ));
+    let done = wait_completion(&worker, &wake_rx);
+    assert!(!done.navigation);
+    gate.complete(&done, std::time::Instant::now());
+    assert!(
+        fake.calls()
+            .iter()
+            .any(|call| call == "open-git-new-worktree /work/sandx Some(\"session:s\")"),
+        "new worktree call: {:?}",
+        fake.calls()
+    );
 }
 
 #[test]
@@ -5455,7 +5484,7 @@ fn git_worktree_fixture(
 }
 
 #[test]
-fn tab3_worktrees_hidden_with_single_main_worktree() {
+fn tab3_worktrees_always_shown_folded_for_single_main_worktree() {
     let mut header = panel_git_repo("repo", "main", None, false);
     if let GitHeader::Repository(info) = &mut header {
         info.worktrees = vec![git_worktree_fixture(
@@ -5468,12 +5497,38 @@ fn tab3_worktrees_hidden_with_single_main_worktree() {
         )];
     }
     let model = panel_git_model(header);
-    let frame = render_panel_frame(&model, false, 60, &HashSet::new());
+    let folded_frame = render_panel_frame(&model, false, 60, &HashSet::new());
+    let folded = strip_panel_ansi(&folded_frame.text);
+    tab3_assert_heading(&folded_frame, "WORKTREES", 1, 60);
     assert!(
-        !frame.text.contains("WORKTREES"),
-        "single worktree hides the section: {}",
-        frame.text
+        !folded.contains("● repo"),
+        "single worktree starts folded: {folded}"
     );
+    assert!(
+        !folded.contains("+ New worktree…"),
+        "folded hides the new-worktree row: {folded}"
+    );
+    let fold_target = PanelTarget::FoldGit {
+        section: "worktrees".into(),
+    };
+    assert!(
+        click_for_target(&folded_frame, &fold_target).is_some(),
+        "WORKTREES heading folds the section"
+    );
+
+    let collapsed: HashSet<String> = ["git:worktrees:open".to_string()].into();
+    let expanded_frame = render_panel_frame(&model, false, 60, &collapsed);
+    let expanded = strip_panel_ansi(&expanded_frame.text);
+    tab3_assert_heading(&expanded_frame, "WORKTREES", 1, 60);
+    assert!(expanded.contains("● repo"), "expanded row: {expanded}");
+    assert!(
+        expanded.contains("+ New worktree…"),
+        "expanded adds the new-worktree row: {expanded}"
+    );
+    for width in [24usize, 34, 48] {
+        let narrow = render_panel_frame(&model, false, width, &collapsed);
+        tab3_assert_fits_and_hits(&narrow, width);
+    }
 }
 
 #[test]
@@ -5573,12 +5628,22 @@ fn tab3_worktrees_rows_markers_preview_more_and_widths() {
         repo: std::path::PathBuf::from("/work/work/feat"),
     };
     assert!(click_for_target(&frame, &row_target).is_some(), "row hit");
-    let heading_target = PanelTarget::OpenGitWorktrees {
-        repo: std::path::PathBuf::from("/work/repo"),
+    let heading_target = PanelTarget::FoldGit {
+        section: "worktrees".into(),
     };
     assert!(
         click_for_target(&frame, &heading_target).is_some(),
-        "heading hit"
+        "heading folds the section"
+    );
+    assert!(
+        click_for_target(
+            &frame,
+            &PanelTarget::OpenGitNewWorktree {
+                repo: std::path::PathBuf::from("/work/repo"),
+            }
+        )
+        .is_some(),
+        "new-worktree row hit"
     );
     let more_target = PanelTarget::MoreGit {
         section: "worktrees".into(),
@@ -5590,6 +5655,98 @@ fn tab3_worktrees_rows_markers_preview_more_and_widths() {
         let narrow = render_panel_frame(&model, false, width, &HashSet::new());
         tab3_assert_fits_and_hits(&narrow, width);
     }
+}
+
+#[test]
+fn tab3_worktrees_probe_only_while_expanded() {
+    let mut single = panel_git_repo("repo", "main", None, false);
+    if let GitHeader::Repository(info) = &mut single {
+        info.worktrees = vec![git_worktree_fixture(
+            "repo",
+            "work",
+            Some("main"),
+            true,
+            0,
+            10,
+        )];
+    }
+    assert!(
+        !worktrees_active(&single, &HashSet::new()),
+        "single-main section starts folded, so summaries stay skipped"
+    );
+    let expanded: HashSet<String> = ["git:worktrees:open".to_string()].into();
+    assert!(
+        worktrees_active(&single, &expanded),
+        "expanded single-main section probes summaries"
+    );
+
+    let mut multi = panel_git_repo("repo", "main", None, false);
+    if let GitHeader::Repository(info) = &mut multi {
+        info.worktrees = vec![
+            git_worktree_fixture("repo", "work", Some("main"), true, 0, 20),
+            git_worktree_fixture("feat", "work", Some("feature/x"), false, 0, 10),
+        ];
+    }
+    assert!(
+        worktrees_active(&multi, &HashSet::new()),
+        "multi-worktree section starts expanded"
+    );
+    let folded: HashSet<String> = ["git:worktrees:folded".to_string()].into();
+    assert!(
+        !worktrees_active(&multi, &folded),
+        "folded multi-worktree section skips summaries"
+    );
+}
+
+#[test]
+fn tab3_worktrees_fold_choice_survives_new_worktree_and_repo_switch() {
+    let single = vec![git_worktree_fixture(
+        "repo",
+        "work",
+        Some("main"),
+        true,
+        0,
+        10,
+    )];
+    let multi = vec![
+        git_worktree_fixture("repo", "work", Some("main"), true, 0, 20),
+        git_worktree_fixture("feat", "work", Some("feature/x"), false, 0, 10),
+    ];
+
+    // Defaults with no stored choice: single-main folded, multi open.
+    let collapsed = HashSet::new();
+    assert!(worktrees_folded(&single, &collapsed));
+    assert!(!worktrees_folded(&multi, &collapsed));
+
+    // Unfold in a one-worktree repo, then create the first linked worktree:
+    // the explicit open choice keeps the section open.
+    let mut collapsed = HashSet::new();
+    toggle_worktrees_folded(&single, &mut collapsed);
+    assert!(!worktrees_folded(&single, &collapsed), "user unfolded");
+    assert!(
+        !worktrees_folded(&multi, &collapsed),
+        "stays open after creating the first linked worktree"
+    );
+
+    // Switching repos keeps the explicit choice instead of re-deriving it
+    // from the new repo's worktree count.
+    let other_repo = vec![
+        git_worktree_fixture("other", "work", Some("main"), true, 0, 30),
+        git_worktree_fixture("linked", "work", Some("feat"), false, 0, 20),
+    ];
+    assert!(
+        !worktrees_folded(&other_repo, &collapsed),
+        "open choice carries to the other repo"
+    );
+
+    // A repo where the user folded stays folded when switching away and back.
+    let mut folded = HashSet::new();
+    toggle_worktrees_folded(&multi, &mut folded);
+    assert!(worktrees_folded(&multi, &folded));
+    assert!(worktrees_folded(&single, &folded));
+    toggle_worktrees_folded(&multi, &mut folded);
+    assert!(!worktrees_folded(&multi, &folded));
+    assert!(!worktrees_folded(&other_repo, &folded));
 }
 
 #[test]

@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rex_explorer_core::git::commit::{LogQuery, log_page};
 use rex_explorer_core::git::exec::{GitCommand, TIMEOUT_PROBE};
@@ -412,16 +412,61 @@ fn worktree_head_time(path: &Path, oid: Option<&str>) -> i64 {
         .unwrap_or(0)
 }
 
-/// Worktrees visible in Tab3: the main worktree alone (and no prunable
-/// entries) is hidden so ordinary repos show no extra section.
-pub(crate) fn worktrees_visible(worktrees: &[GitWorktreeRow]) -> bool {
-    worktrees.len() > 1 || worktrees.iter().any(|worktree| worktree.prunable.is_some())
+/// Whether the WORKTREES list has only the main worktree (and no prunable
+/// entries). The section stays visible, but starts folded in this common
+/// case so the first `+ New worktree…` entry is still reachable.
+pub(crate) fn worktrees_single_main(worktrees: &[GitWorktreeRow]) -> bool {
+    worktrees.len() <= 1 && !worktrees.iter().any(|worktree| worktree.prunable.is_some())
+}
+
+const WORKTREES_OPEN: &str = "git:worktrees:open";
+const WORKTREES_FOLDED: &str = "git:worktrees:folded";
+
+/// Whether Tab3's WORKTREES section is folded. User toggles store an explicit
+/// `git:worktrees:open` or `git:worktrees:folded` key; with no stored choice,
+/// single-main repositories start folded and repositories with multiple or
+/// prunable worktrees start expanded.
+pub(crate) fn worktrees_folded(worktrees: &[GitWorktreeRow], collapsed: &HashSet<String>) -> bool {
+    if collapsed.contains(WORKTREES_OPEN) {
+        false
+    } else if collapsed.contains(WORKTREES_FOLDED) {
+        true
+    } else {
+        worktrees_single_main(worktrees)
+    }
+}
+
+/// Record the user's explicit WORKTREES fold toggle: opening stores
+/// `git:worktrees:open`, folding stores `git:worktrees:folded`.
+pub(crate) fn toggle_worktrees_folded(
+    worktrees: &[GitWorktreeRow],
+    collapsed: &mut HashSet<String>,
+) {
+    let folded = worktrees_folded(worktrees, collapsed);
+    collapsed.remove(WORKTREES_OPEN);
+    collapsed.remove(WORKTREES_FOLDED);
+    collapsed.insert(
+        if folded {
+            WORKTREES_OPEN
+        } else {
+            WORKTREES_FOLDED
+        }
+        .to_string(),
+    );
+}
+
+/// Whether the panel should probe per-worktree summaries: Tab3 is showing a
+/// repository and the WORKTREES section is expanded.
+pub(crate) fn worktrees_active(header: &GitHeader, collapsed: &HashSet<String>) -> bool {
+    match header {
+        GitHeader::Repository(info) => !worktrees_folded(&info.worktrees, collapsed),
+        GitHeader::NotRepository => false,
+    }
 }
 
 fn load_worktrees(ctx: &RepositoryContext, summaries: bool) -> Vec<GitWorktreeRow> {
     let list = list_worktrees(ctx).unwrap_or_default();
-    let visible = list.len() > 1 || list.iter().any(|worktree| worktree.prunable.is_some());
-    let probe = summaries && visible;
+    let probe = summaries;
     let mut rows = Vec::with_capacity(list.len());
     for worktree in list {
         let name = worktree
@@ -484,9 +529,6 @@ fn load_worktrees(ctx: &RepositoryContext, summaries: bool) -> Vec<GitWorktreeRo
 /// probe. The current worktree reuses the already-loaded changes summary so
 /// the probe stays at most one extra git process per other worktree.
 fn refresh_worktree_summaries(info: &mut GitHeaderInfo) {
-    if !worktrees_visible(&info.worktrees) {
-        return;
-    }
     let current_dirty = info.changes.total() as u64;
     let current_upstream = info.upstream;
     for worktree in &mut info.worktrees {

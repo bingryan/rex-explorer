@@ -16,7 +16,9 @@ use rex_explorer_core::git::repo::{Oid, RepoPath, discover};
 use super::layer::{self, WORKSPACE_LABEL};
 use super::render::SyncAction;
 use super::socket;
-use super::{OpenOptions, OpenSide, OpenView, OpenWorktreeAction, WorktreeOpen};
+use super::{
+    OpenOptions, OpenSide, OpenView, OpenWorktreeAction, WorktreeOpen, validate_worktree_options,
+};
 
 #[derive(Debug, Serialize)]
 pub struct OpenOutput {
@@ -155,9 +157,9 @@ fn target_json(options: OpenOptions<'_>) -> Result<(Value, Option<Oid>, Option<R
                     bail!("worktree path must be absolute: {}", path.display());
                 }
                 target["path"] = json!(path.display().to_string());
-                if let Some(action) = worktree.action {
-                    target["action"] = json!(action.as_str());
-                }
+            }
+            if let Some(action) = worktree.action {
+                target["action"] = json!(action.as_str());
             }
             target
         }
@@ -313,6 +315,26 @@ pub fn open_worktree_remove(session: &str, repo: &Path, path: &Path) -> Result<O
     )
 }
 
+/// Open the workspace Worktrees view and start its New-worktree dialog chain.
+pub fn open_new_worktree(session: &str, repo: &Path) -> Result<OpenOutput> {
+    open_internal(
+        session,
+        repo,
+        OpenOptions {
+            view: OpenView::Worktrees,
+            sha: None,
+            file: None,
+            side: OpenSide::Unstaged,
+            worktree: WorktreeOpen {
+                path: None,
+                action: Some(OpenWorktreeAction::New),
+            },
+            branch: None,
+        },
+        None,
+    )
+}
+
 fn open_internal(
     session: &str,
     repo: &Path,
@@ -329,9 +351,7 @@ fn open_internal(
     if session.trim().is_empty() {
         bail!("git-workspace-open requires --session");
     }
-    if worktree.action.is_some() && view != OpenView::Worktrees {
-        bail!("--worktree-action requires --view worktrees");
-    }
+    validate_worktree_options(view, worktree)?;
     let repo_ctx = discover(repo).context("discovering the repository")?;
     let root = repo_ctx.root.display().to_string();
     let (mut target, validated_sha, validated_file) = target_json(options)?;
