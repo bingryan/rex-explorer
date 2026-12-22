@@ -21,6 +21,8 @@ require("rex-explorer").setup({
   panel_tabs = true,        -- ensure every tab in a session has a sidebar
   panel_ratio = 0.28,       -- sidebar share of the window width
   panel_refresh = 5,        -- redraw interval in seconds
+  files_size = "all",       -- "all" (default), "files" or "off"
+  files_dim_ignored = true, -- dim git-ignored entries (default true)
   -- panel_key = "cmd+shift+e",        -- default on macOS; ctrl+shift+e elsewhere
   -- panel_menu_key = "alt+m",  -- opt-in quick menu; no default (never claims Rex's palette key)
   -- layout = ...,                  -- optional custom Rex layout builder

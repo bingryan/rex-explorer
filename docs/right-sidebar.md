@@ -759,7 +759,38 @@ filled/reversed hover box).
   rest). The icon and the `@` (symlink) / `*` (executable) suffixes are
   decoration only: `rel` and the row's click target never include them, and
   truncation budgets one cell for the glyph, one for the space, the indent
-  and any suffix so a row cannot wrap. The view's header is the
+  and any suffix so a row cannot wrap. File rows show their size from the
+  metadata the tree walk already stats (a symlink to a file shows its
+  target's size; a broken link shows none), right-aligned in a dim column of
+  at most six cells plus one separating space (`812`, `4.2K`, `1.3M`, `2.0G`;
+  1024-based, one decimal under 10). The column appears only when the pane is
+  at least 30 columns wide; names keep priority, rows never wrap, and every
+  row is clipped to the pane width. Directory rows show a recursive total
+  computed in the background: one worker thread walks with the `ignore`
+  crate's parallel walker, counting hidden files and applying no gitignore
+  rules (the same total `du` reports), using allocated blocks (`st_blocks *
+  512` on Unix) and counting hard links once. One walk fills every
+  subdirectory it visits, so expanding a child is a cache hit; walks are
+  capped at 100,000 entries and 2 s, render `≥1.2G` when capped and keep a
+  partial total when an entry is unreadable, and cancel queued/in-flight work
+  when the terminal re-roots the tree. The cache is keyed by canonical
+  directory path, lives in the panel process across ticks, view switches,
+  folds, scrolling and re-roots, holds at most 4,096 entries (LRU), and uses
+  a 60 s stale-while-revalidate TTL: an expired value keeps rendering while a
+  refresh is queued, and only never-computed directories show `…`. The manual
+  refresh (`r` / the toolbar refresh) invalidates entries under the current
+  root and requeues the visible directories. Git-ignored entries are dimmed
+  (name, icon, `@`/`*` suffix and size) using the palette's meta/dim style
+  (ANSI-16 SGR 2, truecolor palette meta RGB, no color with `--color never`).
+  The matcher set per repository root combines every `.gitignore` on the path
+  from the repository root to each listed directory (deeper files override
+  shallower ones, `!` negations work), `.git/info/exclude`, and the global
+  `core.excludesFile` (read once via `git config --get core.excludesFile`,
+  default `$XDG_CONFIG_HOME/git/ignore`); matchers rebuild on the background
+  thread only when a tracked file's mtime changes. An ignored directory makes
+  all its shown descendants ignored, and paths outside a git repository are
+  never ignored. Dimming is a color-only cue (no marker glyph): terminals
+  without color show no distinction. The view's header is the
   home-contracted root path (`~/VScode/...`) with no icon;
   a path wider than the pane keeps its `~/` head and its file-name tail
   behind a middle ellipsis so nothing wraps. A shown file's header carries
@@ -844,6 +875,13 @@ filled/reversed hover box).
   (with a line saying it continues), tabs become four spaces, and a NUL in
   the first 8 KiB means "binary file" rather than control bytes sprayed
   into the pane.
+- **Size and ignore options.** `files_size = "all" | "files" | "off"`
+  (default `"all"`) controls the size column: `"files"` shows file sizes only
+  and hides directory sizes with no directory walks, and `"off"` hides the
+  column and starts no walks. `files_dim_ignored = true | false` (default
+  `true`); `false` skips gitignore matcher building entirely. Both are
+  passed by `setup` through the panel/layout command line and the
+  `--ensure-tabs` backfill.
 - **The view is memory-only**, like the fold set: a panel restarted comes
   back on the terminal view with every folder closed. Clicking either view
   icon drops a shown file, so the folder icon again shows the tree (a
@@ -969,6 +1007,9 @@ creates one on demand, so it is a default, not a lock), `panel_side`
 panel's share of the window width, default 0.28), `panel_refresh` (seconds
 between redraws, default 5), `panel_tabs` (default `false`; `true` makes the
 panel fill in every other tab of its session — see **One panel per tab**),
+`files_size` (`"all"` by default, `"files"` for file sizes only, `"off"` for
+no size column), `files_dim_ignored` (`true` by default; `false` leaves
+git-ignored rows undimmed and skips matcher building),
 `panel_key` (the toggle shortcut: default platform-native — `cmd+shift+e` on
 macOS, `ctrl+shift+e` on Linux — VS Code's Focus on Explorer view chord;
 `false` or `""` disables it, any other
