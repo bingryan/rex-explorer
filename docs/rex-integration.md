@@ -35,12 +35,27 @@ right). `false` or `""` disables a default binding. After changing the config,
 run `rex config reload`; use `rex-explorer doctor` to check actions, running
 panels, binary presence, and the backfill lock.
 
+Installing the adapter through Rex's plugin manager under
+`~/.local/share/rex/plugins/<owner>/<repo>/` (for example
+`~/.local/share/rex/plugins/bingryan/rex-explorer/`) is a supported layout:
+point `package.path` at that checkout's `lua/` directory. The adapter has no
+fixed install path — the CLI comes from `command` or `PATH` — so nothing else
+assumes `~/.local/share/rex-explorer/<version>/lua`.
+
 ## Lua action adapter
 
 Source: `lua/rex-explorer/` (`init.lua`, `cli.lua`, `items.lua`, `sessions.lua`,
 `panel.lua`, `layout.lua`). `setup` reads installed plugin actions once at load
 time via `rex-explorer plugin actions --format json` and registers an
-`explorer_plugin_<id>` action for each.
+`explorer_plugin_<id>` action for each. Load-time CLI calls run through plain
+`rex.exec` (never `rex.exec.session`, which needs an action/session context on
+newer Rex). Inside actions the session exec is preferred; only the no-context
+failures ("there is no session to run the command in" and "cannot make API
+calls") fall back to `rex.exec`, so other failures never run a remote
+command locally. If no exec is usable at load (for example `rex config
+check`), plugin discovery is skipped silently and the reason stays in
+`M.plugin_actions_error`; the listing is retried once from the first
+`explorer_*` action instead of warning on reload.
 
 ### Verified Rex APIs
 
