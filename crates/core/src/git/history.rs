@@ -1,8 +1,11 @@
 //! File history with rename/copy following (`git log --follow`).
 
 use std::ffi::OsString;
+use std::path::PathBuf;
+use std::sync::{LazyLock, Mutex};
 
 use super::commit::{GitCommit, LOG_FIELDS, LOG_FORMAT, parse_record};
+use super::compare::head_oid;
 use super::diff::{DiffPair, DiffSide};
 use super::error::GitError;
 use super::exec::GitCommand;
@@ -130,13 +133,13 @@ fn parse_history_output(raw: &[u8]) -> Result<Vec<FileHistoryEntry>, GitError> {
     Ok(entries)
 }
 
-fn history_segment(
+fn history_walk(
     ctx: &RepositoryContext,
     path: &RepoPath,
-    from_parent: Option<&Oid>,
+    start: &Oid,
     fetch: usize,
 ) -> Result<Vec<FileHistoryEntry>, GitError> {
-    let mut args: Vec<OsString> = vec![
+    let args: Vec<OsString> = vec![
         OsString::from("log"),
         OsString::from("--no-show-signature"),
         OsString::from("--follow"),
@@ -147,12 +150,10 @@ fn history_segment(
         OsString::from(LOG_FORMAT),
         OsString::from("-n"),
         OsString::from(fetch.to_string()),
+        OsString::from(start.as_str()),
+        OsString::from("--"),
+        path.as_path().as_os_str().to_os_string(),
     ];
-    if let Some(parent) = from_parent {
-        args.push(OsString::from(parent.as_str()));
-    }
-    args.push(OsString::from("--"));
-    args.push(path.as_path().as_os_str().to_os_string());
     let out = GitCommand::read(&ctx.root, args).run()?;
     if out.truncated {
         return Err(parse_error("log output truncated"));
@@ -160,54 +161,99 @@ fn history_segment(
     parse_history_output(&out.stdout)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HistoryCacheKey {
+    repo: PathBuf,
+    start: Oid,
+    path: RepoPath,
+    generation: u64,
+}
+
+struct CachedHistoryWalk {
+    key: HistoryCacheKey,
+    entries: Vec<FileHistoryEntry>,
+    /// The walk returned fewer entries than requested, so it reached the end
+    /// of the file's history and can serve any later page without git.
+    complete: bool,
+}
+
+static HISTORY_CACHE: LazyLock<Mutex<Option<CachedHistoryWalk>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+fn page_from_walk(entries: &[FileHistoryEntry], page_start: usize) -> FileHistoryPage {
+    let remaining = entries.len().saturating_sub(page_start);
+    let has_more = remaining > FILE_HISTORY_PAGE_SIZE;
+    let page_entries = if page_start < entries.len() {
+        let end = entries
+            .len()
+            .min(page_start.saturating_add(FILE_HISTORY_PAGE_SIZE));
+        entries[page_start..end].to_vec()
+    } else {
+        Vec::new()
+    };
+    FileHistoryPage {
+        entries: page_entries,
+        has_more,
+    }
+}
+
 /// One page (0-based) of the history of `path`, following renames/copies.
 ///
 /// `--follow` rewrites the pathspec while walking history, so `--skip` cannot
 /// page it: skipped commits are never diffed and a rename crossing a page
-/// boundary loses its path switch. Pages after the first are therefore built
-/// by continuing from the last entry of the previous page (`<last>^` with the
-/// path that entry had before its change).
+/// boundary loses its path switch. Each page instead runs the same walk from
+/// the same start with `-n (page + 1) * 200 + 1` and drops the first
+/// `page * 200` entries, keeping merge branches and rename paths intact.
 pub fn file_history(
     ctx: &RepositoryContext,
     path: &RepoPath,
     page: usize,
 ) -> Result<FileHistoryPage, GitError> {
-    let fetch = FILE_HISTORY_PAGE_SIZE.saturating_add(1);
-    let mut current_path = path.clone();
-    let mut from_parent: Option<Oid> = None;
-    for current_page in 0..=page {
-        let mut entries = history_segment(ctx, &current_path, from_parent.as_ref(), fetch)?;
-        let has_more = entries.len() > FILE_HISTORY_PAGE_SIZE;
-        entries.truncate(FILE_HISTORY_PAGE_SIZE);
-        if current_page == page {
-            return Ok(FileHistoryPage { entries, has_more });
+    file_history_with_generation(ctx, path, page, 0)
+}
+
+/// Like [`file_history`], with a caller generation in the walk cache key so a
+/// repository refresh never serves a walk from an older state.
+pub fn file_history_with_generation(
+    ctx: &RepositoryContext,
+    path: &RepoPath,
+    page: usize,
+    generation: u64,
+) -> Result<FileHistoryPage, GitError> {
+    let Some(start) = head_oid(ctx)? else {
+        return Ok(FileHistoryPage {
+            entries: Vec::new(),
+            has_more: false,
+        });
+    };
+    let page_start = page.saturating_mul(FILE_HISTORY_PAGE_SIZE);
+    let fetch = page_start
+        .saturating_add(FILE_HISTORY_PAGE_SIZE)
+        .saturating_add(1);
+    let key = HistoryCacheKey {
+        repo: ctx.root.clone(),
+        start,
+        path: path.clone(),
+        generation,
+    };
+    {
+        let guard = HISTORY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(walk) = guard.as_ref().filter(|walk| walk.key == key)
+            && (walk.complete || walk.entries.len() >= fetch)
+        {
+            return Ok(page_from_walk(&walk.entries, page_start));
         }
-        if !has_more {
-            return Ok(FileHistoryPage {
-                entries: Vec::new(),
-                has_more: false,
-            });
-        }
-        let Some(last) = entries.last() else {
-            return Ok(FileHistoryPage {
-                entries: Vec::new(),
-                has_more: false,
-            });
-        };
-        let Some(parent) = last.commit.parents.first().cloned() else {
-            return Ok(FileHistoryPage {
-                entries: Vec::new(),
-                has_more: false,
-            });
-        };
-        current_path = if matches!(last.kind, ChangeKind::Renamed | ChangeKind::Copied) {
-            last.old_path.clone().unwrap_or_else(|| last.path.clone())
-        } else {
-            last.path.clone()
-        };
-        from_parent = Some(parent);
     }
-    unreachable!("the page loop returns on the requested page")
+    let entries = history_walk(ctx, path, &key.start, fetch)?;
+    let complete = entries.len() < fetch;
+    let page = page_from_walk(&entries, page_start);
+    let mut guard = HISTORY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(CachedHistoryWalk {
+        key,
+        entries,
+        complete,
+    });
+    Ok(page)
 }
 
 #[cfg(test)]

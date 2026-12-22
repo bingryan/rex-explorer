@@ -20,7 +20,7 @@ use rex_explorer_core::git::compare::{
 };
 use rex_explorer_core::git::diff::{DiffPair, DiffSide, LoadedBlob, load_side};
 use rex_explorer_core::git::exec::{CancelToken, GitCommand, TIMEOUT_PROBE};
-use rex_explorer_core::git::history::{FileHistoryPage, file_history};
+use rex_explorer_core::git::history::{FileHistoryPage, file_history_with_generation};
 use rex_explorer_core::git::in_progress::{self, InProgressKind};
 use rex_explorer_core::git::patch::{
     LineRef, PatchOp, PatchSource, WholeFileReason, apply_mode_change, apply_selection,
@@ -1098,7 +1098,8 @@ fn run_read_job(job: ReadJob) -> ReadResult {
             page,
         } => {
             let repo_root = repo.root.clone();
-            let result = file_history(&repo, &path, page).map_err(|error| error.to_string());
+            let result = file_history_with_generation(&repo, &path, page, generation)
+                .map_err(|error| error.to_string());
             ReadResult::FileHistory {
                 generation,
                 repo_root,

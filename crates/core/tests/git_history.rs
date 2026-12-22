@@ -16,6 +16,85 @@ fn require_git() -> bool {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn fast_import_commit(
+    stream: &mut String,
+    branch: &str,
+    mark: u32,
+    time: i64,
+    message: &str,
+    from: Option<u32>,
+    merge: Option<u32>,
+    file: &str,
+    content: &str,
+) {
+    stream.push_str(&format!("commit refs/heads/{branch}\n"));
+    stream.push_str(&format!("mark :{mark}\n"));
+    stream.push_str(&format!(
+        "author Test Author <test@example.com> {time} +0000\n"
+    ));
+    stream.push_str(&format!(
+        "committer Test Author <test@example.com> {time} +0000\n"
+    ));
+    stream.push_str(&format!("data {}\n{message}", message.len()));
+    if let Some(from) = from {
+        stream.push_str(&format!("from :{from}\n"));
+    }
+    if let Some(merge) = merge {
+        stream.push_str(&format!("merge :{merge}\n"));
+    }
+    stream.push_str(&format!("M 100644 inline {file}\n"));
+    stream.push_str(&format!("data {}\n{content}", content.len()));
+}
+
+fn run_fast_import(root: &std::path::Path, stream: &str) {
+    let mut child = std::process::Command::new("git")
+        .current_dir(root)
+        .args([
+            "-c",
+            "user.name=Test Author",
+            "-c",
+            "user.email=test@example.com",
+            "fast-import",
+            "--quiet",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("git fast-import spawns");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stream.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "fast-import failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn plain_history_ids(root: &std::path::Path, path: &str) -> Vec<String> {
+    git_ok(
+        root,
+        &[
+            "log",
+            "--follow",
+            "--diff-merges=first-parent",
+            "--no-patch",
+            "--format=%H",
+            "--",
+            path,
+        ],
+    )
+    .lines()
+    .map(str::to_string)
+    .collect()
+}
+
 fn history(
     root: &std::path::Path,
     path: &str,
@@ -401,4 +480,230 @@ fn paths_with_spaces_and_unicode_are_literal() {
     assert_eq!(entries[0].1, path);
     assert_eq!(entries[1].0, first);
     assert_eq!(entries[1].1, path);
+}
+
+#[test]
+fn paging_across_merges_keeps_all_branches_in_order() {
+    if !require_git() {
+        return;
+    }
+    let _lock = env_lock();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+
+    // base + 150 interleaved main/side edits + merge + 60 newer commits = 362.
+    let mut stream = String::new();
+    let mut time = 1_704_067_200i64;
+    fast_import_commit(
+        &mut stream,
+        "main",
+        1,
+        time,
+        "base\n",
+        None,
+        None,
+        "f.txt",
+        "base\n",
+    );
+    time += 60;
+    let mut next_mark = 2u32;
+    let mut main_tip = 1u32;
+    let mut side_tip = 1u32;
+    for index in 0..150 {
+        let main_mark = next_mark;
+        next_mark += 1;
+        let content = format!("main {index}\n");
+        fast_import_commit(
+            &mut stream,
+            "main",
+            main_mark,
+            time,
+            &format!("main {index}\n"),
+            Some(main_tip),
+            None,
+            "f.txt",
+            &content,
+        );
+        main_tip = main_mark;
+        time += 60;
+
+        let side_mark = next_mark;
+        next_mark += 1;
+        let content = format!("side {index}\n");
+        fast_import_commit(
+            &mut stream,
+            "side",
+            side_mark,
+            time,
+            &format!("side {index}\n"),
+            Some(side_tip),
+            None,
+            "f.txt",
+            &content,
+        );
+        side_tip = side_mark;
+        time += 60;
+    }
+    let merge_mark = next_mark;
+    next_mark += 1;
+    fast_import_commit(
+        &mut stream,
+        "main",
+        merge_mark,
+        time,
+        "merge\n",
+        Some(main_tip),
+        Some(side_tip),
+        "f.txt",
+        "merged\n",
+    );
+    main_tip = merge_mark;
+    time += 60;
+    for index in 0..60 {
+        let mark = next_mark;
+        next_mark += 1;
+        let content = format!("after {index}\n");
+        fast_import_commit(
+            &mut stream,
+            "main",
+            mark,
+            time,
+            &format!("after {index}\n"),
+            Some(main_tip),
+            None,
+            "f.txt",
+            &content,
+        );
+        main_tip = mark;
+        time += 60;
+    }
+    run_fast_import(&root, &stream);
+    git_ok(&root, &["checkout", "-q", "-f", "main"]);
+
+    let ctx = discover(&root).unwrap();
+    let path = RepoPath::new("f.txt").unwrap();
+    let mut ids = Vec::new();
+    let mut page_sizes = Vec::new();
+    let mut page = 0;
+    loop {
+        let result = file_history(&ctx, &path, page).unwrap();
+        page_sizes.push(result.entries.len());
+        for entry in &result.entries {
+            assert_eq!(entry.path, path);
+            ids.push(entry.commit.id.as_str().to_string());
+        }
+        if !result.has_more {
+            break;
+        }
+        page += 1;
+    }
+
+    assert_eq!(ids.len(), 362);
+    assert_eq!(page_sizes, vec![FILE_HISTORY_PAGE_SIZE, 162]);
+    assert_eq!(ids, plain_history_ids(&root, "f.txt"));
+    let mut seen = std::collections::HashSet::new();
+    for id in &ids {
+        assert!(seen.insert(id.clone()), "duplicate commit {id}");
+    }
+}
+
+#[test]
+fn merge_at_page_boundary_pages_both_parents() {
+    if !require_git() {
+        return;
+    }
+    let _lock = env_lock();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+
+    // 199 commits after the merge place the merge at index 199 (the last
+    // entry of page 0); the next page must still include the side branch.
+    let mut stream = String::new();
+    let mut time = 1_704_067_200i64;
+    fast_import_commit(
+        &mut stream,
+        "main",
+        1,
+        time,
+        "base\n",
+        None,
+        None,
+        "f.txt",
+        "base\n",
+    );
+    time += 60;
+    fast_import_commit(
+        &mut stream,
+        "side",
+        2,
+        time,
+        "side\n",
+        Some(1),
+        None,
+        "f.txt",
+        "side\n",
+    );
+    time += 60;
+    fast_import_commit(
+        &mut stream,
+        "main",
+        3,
+        time,
+        "merge\n",
+        Some(1),
+        Some(2),
+        "f.txt",
+        "merged\n",
+    );
+    let mut main_tip = 3u32;
+    time += 60;
+    for index in 0..199u32 {
+        let mark = 4 + index;
+        let content = format!("after {index}\n");
+        fast_import_commit(
+            &mut stream,
+            "main",
+            mark,
+            time,
+            &format!("after {index}\n"),
+            Some(main_tip),
+            None,
+            "f.txt",
+            &content,
+        );
+        main_tip = mark;
+        time += 60;
+    }
+    run_fast_import(&root, &stream);
+    git_ok(&root, &["checkout", "-q", "-f", "main"]);
+
+    let ctx = discover(&root).unwrap();
+    let path = RepoPath::new("f.txt").unwrap();
+    let page0 = file_history(&ctx, &path, 0).unwrap();
+    assert_eq!(page0.entries.len(), FILE_HISTORY_PAGE_SIZE);
+    assert!(page0.has_more);
+    assert_eq!(page0.entries.last().unwrap().commit.subject, "merge");
+    let page1 = file_history(&ctx, &path, 1).unwrap();
+    assert_eq!(page1.entries.len(), 2);
+    assert!(!page1.has_more);
+    let subjects: Vec<&str> = page1
+        .entries
+        .iter()
+        .map(|entry| entry.commit.subject.as_str())
+        .collect();
+    assert_eq!(subjects, vec!["side", "base"]);
+
+    let mut ids: Vec<String> = page0
+        .entries
+        .iter()
+        .chain(page1.entries.iter())
+        .map(|entry| entry.commit.id.as_str().to_string())
+        .collect();
+    assert_eq!(ids.len(), 202);
+    assert_eq!(ids, plain_history_ids(&root, "f.txt"));
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), 202);
 }
