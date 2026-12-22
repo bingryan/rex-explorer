@@ -25,6 +25,7 @@ pub mod in_progress;
 pub mod patch;
 pub mod refs;
 pub mod repo;
+pub mod stash;
 pub mod status;
 pub mod sync;
 pub mod worktree;
@@ -61,6 +62,11 @@ pub use patch::{
 pub use refs::{GitRef, GitStash, RefKind};
 pub use repo::{
     Head, Oid, RepoPath, RepoStamp, RepositoryContext, Upstream, decorations, discover,
+};
+pub use stash::{
+    StashApplyOutcome, StashCreateKind, StashDetail, StashPart, StashPopOutcome, StashRef,
+    apply_stash, branch_from_stash, create_stash, drop_stash, pop_stash, stash_detail,
+    stash_staged_supported,
 };
 pub use status::{ChangeKind, FileChange, GitStatus, unquote_c_path};
 pub use sync::{

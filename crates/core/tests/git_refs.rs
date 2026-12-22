@@ -146,6 +146,10 @@ fn stashes_lists_entries() {
     let stashes = stashes(&ctx).expect("stashes");
     assert_eq!(stashes.len(), 1, "{stashes:?}");
     assert_eq!(stashes[0].name, "stash@{0}");
+    assert_eq!(
+        stashes[0].sha.as_str(),
+        git_ok(&demo.root, &["rev-parse", "stash@{0}"]).trim()
+    );
     assert!(
         stashes[0].subject.contains("wip one"),
         "subject: {}",

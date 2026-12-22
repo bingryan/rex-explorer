@@ -79,6 +79,7 @@ pub struct GitCommand<'a> {
     kill_on_cap: bool,
     network: bool,
     cancel: Option<CancelToken>,
+    env_remove: Vec<OsString>,
 }
 
 impl<'a> GitCommand<'a> {
@@ -94,6 +95,7 @@ impl<'a> GitCommand<'a> {
             kill_on_cap: false,
             network: false,
             cancel: None,
+            env_remove: Vec::new(),
         }
     }
 
@@ -175,6 +177,15 @@ impl<'a> GitCommand<'a> {
         self
     }
 
+    /// Remove one environment variable from the child process. The executor
+    /// sets `GIT_LITERAL_PATHSPECS=1` for direct path arguments; commands
+    /// whose own internals rely on pathspec magic (for example `git stash
+    /// push -u`, which runs `git clean ... :/`) must opt out.
+    pub fn env_remove(mut self, name: impl AsRef<OsStr>) -> Self {
+        self.env_remove.push(name.as_ref().to_os_string());
+        self
+    }
+
     /// Run the command and return its capped stdout.
     pub fn run(self) -> Result<GitOutput, GitError> {
         let repo = self.repo;
@@ -220,6 +231,9 @@ impl<'a> GitCommand<'a> {
             command.env("GIT_SSH_COMMAND", ssh_command);
         }
         command.env_remove("SSH_ASKPASS");
+        for name in &self.env_remove {
+            command.env_remove(name);
+        }
         if self.kind == GitAccess::Read {
             command.env("GIT_OPTIONAL_LOCKS", "0");
         }
