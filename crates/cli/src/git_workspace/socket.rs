@@ -190,6 +190,7 @@ fn peer_uid(_stream: &UnixStream) -> std::io::Result<u32> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorktreeTargetAction {
     Remove,
+    New,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -359,14 +360,25 @@ pub fn parse_request(line: &str) -> Result<ControlRequest, String> {
                         Some(Value::String(action)) if action == "remove" => {
                             Some(WorktreeTargetAction::Remove)
                         }
+                        Some(Value::String(action)) if action == "new" => {
+                            Some(WorktreeTargetAction::New)
+                        }
                         Some(Value::String(action)) => {
                             return Err(format!("unknown worktrees action: {action}"));
                         }
                         Some(Value::Null) | None => None,
                         Some(_) => return Err("target.action must be a string".to_string()),
                     };
-                    if action.is_some() && path.is_none() {
-                        return Err("worktrees action requires target.path".to_string());
+                    match action {
+                        Some(WorktreeTargetAction::Remove) if path.is_none() => {
+                            return Err("worktrees remove action requires target.path".to_string());
+                        }
+                        Some(WorktreeTargetAction::New) if path.is_some() => {
+                            return Err(
+                                "worktrees new action does not take target.path".to_string()
+                            );
+                        }
+                        _ => {}
                     }
                     NavigateTarget::Worktrees { path, action }
                 }
@@ -985,6 +997,21 @@ mod tests {
             ),
             other => panic!("expected navigate, got {other:?}"),
         }
+
+        let new_worktree = parse_request(&format!(
+            r#"{{"v":1,"op":"navigate","repo_root":{root_str:?},"target":{{"kind":"worktrees","action":"new"}}}}"#
+        ))
+        .unwrap();
+        match new_worktree {
+            ControlRequest::Navigate(nav) => assert_eq!(
+                nav.target,
+                NavigateTarget::Worktrees {
+                    path: None,
+                    action: Some(WorktreeTargetAction::New),
+                }
+            ),
+            other => panic!("expected navigate, got {other:?}"),
+        }
     }
 
     #[test]
@@ -1059,6 +1086,15 @@ mod tests {
         assert!(
             action_without_path.contains("requires target.path"),
             "{action_without_path}"
+        );
+
+        let new_with_path = parse_request(&format!(
+            r#"{{"v":1,"op":"navigate","repo_root":{root_str:?},"target":{{"kind":"worktrees","path":"/tmp/wt","action":"new"}}}}"#
+        ))
+        .expect_err("new action with path");
+        assert!(
+            new_with_path.contains("does not take target.path"),
+            "{new_with_path}"
         );
     }
 

@@ -17,14 +17,17 @@ Three entry points open or reuse the same floating layer:
 - **Palette**: `explorer_git_open` ("Git: Open Workspace") opens the floating
   workspace for the focused terminal's repository (any path inside the work
   tree). The optional `args.view` chooses the initial view (default
-  `changes`; for example `graph` or `worktrees`; views that need a specific
-  file, commit, or branch are opened from the sidebar or
-  `git-workspace-open`).
+  `changes`; for example `graph` or `worktrees`), and optional `args.sha`,
+  `args.file`, and `args.side` supply the commit/file/side arguments for
+  views such as `commit` and `file-diff` (the CLI validates the oid, path,
+  and side). Views needing a branch (`checkout`) are opened with
+  `git-workspace-open`.
 - **Sidebar `Tab3`**: the Repository name/branch rows, the CHANGES `+N more`
   row, file rows (directly on that file's File Diff), commit rows (Commit
   Detail), the COMMITS tail row (Commit Graph), branch/tag rows (Commit
-  Detail), the WORKTREES heading (Worktrees view), the `Fetch · Pull · Push`
-  links, and the in-progress marker all route through the same open path.
+  Detail), the WORKTREES `+ New worktree…` row (Worktrees view with its
+  New-worktree dialog chain), the `Fetch · Pull · Push` links, and the
+  in-progress marker all route through the same open path.
 - **CLI**: `rex-explorer git-workspace-open --session <id> --repo <path>`
   (see [CLI](#cli) below).
 
@@ -62,13 +65,16 @@ status re-probes on a 5 s timer and on focus return.
 | `CHANGES` | Group counts plus up to 10 files (`kind path +a −d`); the workspace's selected file is bold | Heading folds/unfolds; a file row opens its File Diff with its side; `+N more` opens the workspace Changes view |
 | `COMMITS` | First 20 commits of HEAD as a compact graph (4-lane cap), 5-row preview | Commit row opens Commit Detail; the dim tail row (`+N more in graph ›`, or `open graph ›` when 5 or fewer; shortened on narrow panes) opens Commit Graph |
 | `BRANCHES` | Local then remote branches, 2-row preview; current bold with `●`; upstream `↑a ↓b` when nonzero | Non-current local branch row routes a checkout confirmation to the workspace; current/remote rows open that tip's Commit Detail |
-| `WORKTREES` | 3-row preview, only when there is more than one worktree or a prunable entry | Row switches the workspace to that worktree (Changes view); heading opens Worktrees view; right-click or `m` opens the native menu: Open in new tab (`rex window new` in the same session), Remove… (clean, non-main, non-current only; routed to the workspace confirmation), Copy path |
+| `WORKTREES` | Always shown; 3-row preview (folded by default when the repository has only the main worktree, expanded by default otherwise); expanded content ends with a dim `+ New worktree…` row | Heading folds/unfolds; a row switches the workspace to that worktree (Changes view); `+ New worktree…` opens the workspace Worktrees view and starts its New-worktree dialog chain; right-click or `m` opens the native menu: Open in new tab (`rex window new` in the same session), Remove… (clean, non-main, non-current only; routed to the workspace confirmation), Copy path |
 | `TAGS` | 2-row preview `name short-sha` | Opens Commit Detail |
 | `STASHES` | Folded by default, `stash@{n} message time` | Display-only |
 
 `+N more` / `◂ show less` rows expand and collapse the BRANCHES, TAGS, and
-WORKTREES previews; fold state is in memory. Mouse wheel and
-PageUp/PageDown scroll the Tab3 sections; the toolbar stays fixed.
+WORKTREES previews; fold state is in memory. WORKTREES starts folded only
+when the repository has the main worktree alone (and no prunable entry), so
+the first `+ New worktree…` row is one click away; its summary probes run
+only while the section is expanded. Mouse wheel and PageUp/PageDown scroll
+the Tab3 sections; the toolbar stays fixed.
 
 ## Workspace views
 
@@ -85,8 +91,7 @@ selected row/side are offered.
 
 Actions: **Stage**, **Unstage**, **Discard…**, **Commit…**, **Amend…**,
 **Open diff**, and (in File Diff) **Back**. The Changes header also carries
-`Fetch · Pull · Push · Fetch all` and, when the repository has more than one
-worktree, a `Worktrees` link.
+`Fetch · Pull · Push · Fetch all` and a `Worktrees` link.
 
 - Stage and Unstage act on the selected file immediately (no dialog).
 - Discard is offered only for unstaged rows; it confirms the file count,
@@ -348,13 +353,14 @@ Open or reuse the floating workspace layer (always prints JSON with
 `layer_id`, `block_id`, `created`):
 
 ```sh
-rex-explorer git-workspace-open --session <id> --repo <path> [--view changes|file-diff|graph|commit|worktrees|checkout] [--sha <oid>] [--file <path>] [--side staged|unstaged] [--worktree <path>] [--worktree-action remove] [--branch <name>]
+rex-explorer git-workspace-open --session <id> --repo <path> [--view changes|file-diff|graph|commit|worktrees|checkout] [--sha <oid>] [--file <path>] [--side staged|unstaged] [--worktree <path>] [--worktree-action remove|new] [--branch <name>]
 ```
 
 `--view file-diff` requires `--file`; `--view commit` requires `--sha`;
 `--view checkout` requires `--branch` and routes a branch-checkout
-confirmation; `--worktree-action remove` requires `--view worktrees`. There
-is no CLI write surface for Git.
+confirmation; `--worktree-action` requires `--view worktrees`, with
+`remove` requiring `--worktree` (an absolute path) and `new` taking no
+`--worktree`. There is no CLI write surface for Git.
 
 ## Agent-facing UI actions
 
@@ -388,11 +394,9 @@ as a Lua error and the Rust caller treats the failed call as "no".
   check and the amend is amended (it stays in the reflog).
 - **Legacy/unsafe remote configurations are refused** (see the list under
   [Sync and authentication](#sync-and-authentication)); use a terminal.
-- **Single-worktree repositories hide worktree chrome**: Tab3's `WORKTREES`
-  section is hidden unless there is more than one worktree or a prunable
-  entry; the Changes header's `Worktrees` link appears only when there is
-  more than one worktree. `git-workspace-open --view worktrees` still opens
-  the Worktrees view.
+- **Single-worktree repositories start with `WORKTREES` folded**: the
+  section and the Changes header `Worktrees` link stay available so the
+  first worktree can be created from `+ New worktree…`.
 - **Worktree removal** refuses dirty, untracked, locked, prunable, missing,
   main, current worktrees and worktrees containing a session terminal's cwd;
   it never forces. It snapshots ignored entries for the confirmation and

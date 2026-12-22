@@ -551,9 +551,7 @@ fn plural_files(count: usize) -> String {
 
 fn changes_header_links(state: &GitWorkspaceState) -> Vec<(ChangesHeaderLink, &'static str, bool)> {
     let mut links = Vec::new();
-    if state.worktrees.rows.len() > 1 {
-        links.push((ChangesHeaderLink::Worktrees, "Worktrees", true));
-    }
+    links.push((ChangesHeaderLink::Worktrees, "Worktrees", true));
     for action in [
         SyncAction::Fetch,
         SyncAction::Pull,
@@ -640,7 +638,7 @@ pub fn changes_worktrees_link_at(
     row: usize,
     col: usize,
 ) -> bool {
-    if row != CHANGES_HEADER_ROW || state.worktrees.rows.len() <= 1 {
+    if row != CHANGES_HEADER_ROW {
         return false;
     }
     let (_, spans) = changes_header_layout(state, cols, Palette::new(ColorDepth::None));
@@ -5038,8 +5036,7 @@ mod tests {
             None
         );
 
-        // The Changes header shows a Worktrees link when there is more than
-        // one worktree.
+        // The Changes header always shows a Worktrees link.
         state.view = ViewState::Changes {
             filter: ChangesFilter::All,
             selected: None,
@@ -5072,12 +5069,10 @@ mod tests {
             0
         ));
         state.worktrees.rows.truncate(1);
-        assert!(!changes_worktrees_link_at(
-            &state,
-            100,
-            CHANGES_HEADER_ROW,
-            link_col
-        ));
+        assert!(
+            changes_worktrees_link_at(&state, 100, CHANGES_HEADER_ROW, link_col),
+            "single-worktree repository keeps the Worktrees link"
+        );
     }
 
     #[test]
@@ -5527,6 +5522,7 @@ mod tests {
             pushed,
             tag: None,
             staged: vec![],
+            staged_fingerprint: "b".repeat(40),
         }
     }
 

@@ -543,7 +543,8 @@ pub(crate) fn run_panel_with_client(
                     }
                     {
                         let mut guard = git_shared.lock().unwrap_or_else(|e| e.into_inner());
-                        let active = view == PanelView::Git && !collapsed.contains("git:worktrees");
+                        let active =
+                            view == PanelView::Git && worktrees_active(&guard.header, &collapsed);
                         if guard.worktrees_active != active {
                             guard.worktrees_active = active;
                             drop(guard);
@@ -1069,9 +1070,21 @@ pub(crate) fn run_panel_with_client(
                                 }
                             }
                             Some(PanelTarget::FoldGit { section }) => {
-                                let key = format!("git:{section}");
-                                if !collapsed.remove(&key) {
-                                    collapsed.insert(key);
+                                if section == "worktrees" {
+                                    match &model.git {
+                                        GitHeader::Repository(info) => {
+                                            toggle_worktrees_folded(
+                                                &info.worktrees,
+                                                &mut collapsed,
+                                            );
+                                        }
+                                        GitHeader::NotRepository => {}
+                                    }
+                                } else {
+                                    let key = format!("git:{section}");
+                                    if !collapsed.remove(&key) {
+                                        collapsed.insert(key);
+                                    }
                                 }
                             }
                             Some(PanelTarget::MoreGit { section }) => {
@@ -1312,6 +1325,15 @@ pub(crate) fn run_panel_with_client(
                                 let _ = action_gate.submit(
                                     &action_worker,
                                     ActionJob::OpenGitWorktrees {
+                                        repo: repo.clone(),
+                                        session_id: session_id.map(str::to_string),
+                                    },
+                                );
+                            }
+                            Some(PanelTarget::OpenGitNewWorktree { repo }) => {
+                                let _ = action_gate.submit(
+                                    &action_worker,
+                                    ActionJob::OpenGitNewWorktree {
                                         repo: repo.clone(),
                                         session_id: session_id.map(str::to_string),
                                     },

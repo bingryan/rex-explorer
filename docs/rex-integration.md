@@ -80,7 +80,7 @@ evidence and adapt instead of guessing.
 | `explorer_panel_menu` | picker | Toggle sidebar or move it left/right |
 | `explorer_session_switch` | picker / arg | Switch to a live session (optional `args.session_id`) |
 | `explorer_session_new` | input | Create a new named session and foreground it |
-| `explorer_git_open` | none | Open or reuse the floating Git workspace for the focused terminal's repository (optional `args.view`) |
+| `explorer_git_open` | none | Open or reuse the floating Git workspace for the focused terminal's repository (optional `args.view`, `args.sha`, `args.file`, `args.side`) |
 | `explorer_git_confirm` | confirm dialog | UI-only: `rex.ui.pick` confirm/cancel for the workspace pane; danger dialogs list Cancel first; argument errors return `{ confirmed, why }`; a `rex.ui.pick` error escapes as a Lua error (Rex has no action error hook, so the Rust caller treats the failed call as no) |
 | `explorer_git_input` | input dialog | UI-only: `rex.ui.input` text input for the workspace pane; argument errors return `{ text, why }`; a `rex.ui.input` error escapes and is treated as no |
 | `explorer_git_pick` | picker dialog | UI-only: `rex.ui.pick` single choice for the workspace pane (merge mainline parent selection); `options` is a JSON list of `{ id, title }`; returns `{ id, why }`; errors return `{ id = nil, why }`, UI errors escape and are treated as no |
@@ -128,8 +128,9 @@ lifecycle details.
 
 ### Git workspace pane
 
-`explorer_git_open` shells out to
-`rex-explorer git-workspace-open --session <id> --repo <cwd> --view <changes|file-diff|graph|commit|worktrees|checkout> [--sha <oid>] [--file <path>] [--side staged|unstaged] [--worktree <path>] [--worktree-action remove] [--branch <name>] --format json`,
+`explorer_git_open` forwards `args.view`, `args.sha`, `args.file`, and
+`args.side` to
+`rex-explorer git-workspace-open --session <id> --repo <cwd> --view <changes|file-diff|graph|commit|worktrees|checkout> [--sha <oid>] [--file <path>] [--side staged|unstaged] [--worktree <path>] [--worktree-action remove|new] [--branch <name>] --format json`,
 which finds the active window's floating layer labelled `rex-explorer git`
 whose block id is recorded in a workspace state file for that window (a
 label-only match never reuses a user block): minimized layers are restored

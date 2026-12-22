@@ -3,7 +3,7 @@ mod git_fixtures;
 use git_fixtures::*;
 use rex_explorer_core::git::GIT_BIN_ENV;
 use rex_explorer_core::git::GitError;
-use rex_explorer_core::git::repo::{Oid, RepoPath, RepositoryContext, discover};
+use rex_explorer_core::git::repo::{Oid, RepoPath, RepoStamp, RepositoryContext, discover};
 use rex_explorer_core::git::status::status;
 use rex_explorer_core::git::write::{
     AmendExpectation, amend, amend_info, checkout_branch, checkout_detached, cherry_pick, commit,
@@ -14,7 +14,7 @@ fn expectation(head: Oid) -> AmendExpectation {
     AmendExpectation {
         head,
         detached: false,
-        staged: Vec::new(),
+        staged_fingerprint: "not-a-real-fingerprint".to_string(),
     }
 }
 
@@ -737,6 +737,62 @@ fn index_lock_maps_to_lock_held() {
 }
 
 #[test]
+fn amend_info_is_read_only_for_index_mtime_and_repo_stamp() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_with_commit(&root);
+    let ctx = discover(&root).unwrap();
+    std::fs::write(root.join("b.txt"), "b\n").unwrap();
+    stage(&ctx, &[path("b.txt")]).unwrap();
+    let index = root.join(".git/index");
+    let past = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    std::fs::File::options()
+        .write(true)
+        .open(&index)
+        .unwrap()
+        .set_modified(past)
+        .unwrap();
+    let mtime_before = std::fs::metadata(&index).unwrap().modified().unwrap();
+    let stamp_before = RepoStamp::compute(&root);
+    let info = amend_info(&ctx).unwrap().expect("born HEAD");
+    assert_eq!(info.staged, vec![path("b.txt")]);
+    assert_eq!(
+        std::fs::metadata(&index).unwrap().modified().unwrap(),
+        mtime_before,
+        "amend_info must not rewrite .git/index"
+    );
+    assert_eq!(
+        RepoStamp::compute(&root),
+        stamp_before,
+        "amend_info must not change the RepoStamp"
+    );
+}
+
+#[test]
+fn amend_info_ignores_a_held_index_lock() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_with_commit(&root);
+    let ctx = discover(&root).unwrap();
+    std::fs::write(root.join("b.txt"), "b\n").unwrap();
+    stage(&ctx, &[path("b.txt")]).unwrap();
+    let lock = root.join(".git/index.lock");
+    std::fs::write(&lock, "locked").unwrap();
+    let info = amend_info(&ctx).expect("amend_info must not need index.lock");
+    let info = info.expect("HEAD is amendable while the lock is held");
+    assert_eq!(info.staged, vec![path("b.txt")]);
+    let _ = std::fs::remove_file(lock);
+}
+
+#[test]
 fn amend_message_only_keeps_author_and_updates_the_commit() {
     let _lock = env_lock();
     if !git_available() {
@@ -798,6 +854,177 @@ fn amend_with_staged_changes_includes_them() {
         "",
         "index is clean after amend"
     );
+}
+
+#[test]
+fn amend_aborts_when_staged_content_changes_without_path_change() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_with_commit(&root);
+    let ctx = discover(&root).unwrap();
+    std::fs::write(root.join("a.txt"), "one\n").unwrap();
+    stage(&ctx, &[path("a.txt")]).unwrap();
+    let expected = amend_info(&ctx).unwrap().unwrap().expectation();
+    let before = git_ok(&root, &["rev-parse", "HEAD"]);
+
+    // Same path, different staged hunks: the dialog-time tree oid no longer
+    // matches even though the staged path list is unchanged.
+    std::fs::write(root.join("a.txt"), "two\n").unwrap();
+    stage(&ctx, &[path("a.txt")]).unwrap();
+    let err = amend(&ctx, "stale staged content", &expected).expect_err("hunks changed");
+    assert!(
+        err.to_string()
+            .contains("staged changes changed, confirm again"),
+        "{err}"
+    );
+    assert_eq!(
+        git_ok(&root, &["rev-parse", "HEAD"]),
+        before,
+        "HEAD unchanged"
+    );
+}
+
+#[test]
+fn amend_message_only_on_empty_head_commits_succeeds() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    // Root commit with an empty tree.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root-empty");
+    init_empty_repo(&root);
+    git_ok(
+        &root,
+        &["commit", "--allow-empty", "-q", "-m", "empty root"],
+    );
+    let ctx = discover(&root).unwrap();
+    let info = amend_info(&ctx).unwrap().expect("born HEAD");
+    amend(&ctx, "empty root amended", &info.expectation()).unwrap();
+    assert_eq!(
+        git_ok(&root, &["log", "-1", "--format=%s"]).trim(),
+        "empty root amended"
+    );
+    assert_eq!(git_ok(&root, &["rev-list", "--count", "HEAD"]).trim(), "1");
+
+    // Non-root commit whose tree equals its parent's tree.
+    let root = tmp.path().join("child-empty");
+    init_with_commit(&root);
+    git_ok(
+        &root,
+        &["commit", "--allow-empty", "-q", "-m", "empty child"],
+    );
+    let ctx = discover(&root).unwrap();
+    let info = amend_info(&ctx).unwrap().expect("born HEAD");
+    amend(&ctx, "empty child amended", &info.expectation()).unwrap();
+    assert_eq!(
+        git_ok(&root, &["log", "-1", "--format=%s"]).trim(),
+        "empty child amended"
+    );
+    assert_eq!(
+        git_ok(&root, &["rev-parse", "HEAD^{tree}", "HEAD^^{tree}"])
+            .split_whitespace()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        1,
+        "still an empty commit"
+    );
+
+    // An empty HEAD with staged changes is not a message-only amend.
+    let root = tmp.path().join("root-empty-staged");
+    init_empty_repo(&root);
+    git_ok(
+        &root,
+        &["commit", "--allow-empty", "-q", "-m", "empty root"],
+    );
+    let ctx = discover(&root).unwrap();
+    std::fs::write(root.join("b.txt"), "b\n").unwrap();
+    stage(&ctx, &[path("b.txt")]).unwrap();
+    let info = amend_info(&ctx).unwrap().expect("born HEAD");
+    amend(&ctx, "with staged file", &info.expectation()).unwrap();
+    let files = git_ok(&root, &["show", "--name-only", "--format=", "HEAD"]);
+    assert!(files.contains("b.txt"), "{files}");
+}
+
+#[cfg(unix)]
+#[test]
+fn amend_passes_allow_empty_only_for_message_only_empty_head_commits() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+
+    // Root empty commit, message-only.
+    let root_empty = tmp.path().join("root-empty");
+    init_empty_repo(&root_empty);
+    git_ok(
+        &root_empty,
+        &["commit", "--allow-empty", "-q", "-m", "root empty"],
+    );
+    let ctx_root_empty = discover(&root_empty).unwrap();
+
+    // Child empty commit, message-only.
+    let child_empty = tmp.path().join("child-empty");
+    init_with_commit(&child_empty);
+    git_ok(
+        &child_empty,
+        &["commit", "--allow-empty", "-q", "-m", "child empty"],
+    );
+    let ctx_child_empty = discover(&child_empty).unwrap();
+
+    // Empty HEAD with staged changes is not message-only.
+    let staged = tmp.path().join("staged");
+    init_empty_repo(&staged);
+    git_ok(&staged, &["commit", "--allow-empty", "-q", "-m", "empty"]);
+    let ctx_staged = discover(&staged).unwrap();
+    std::fs::write(staged.join("b.txt"), "b\n").unwrap();
+    stage(&ctx_staged, &[path("b.txt")]).unwrap();
+
+    // Normal non-empty commit, message-only.
+    let normal = tmp.path().join("normal");
+    init_with_commit(&normal);
+    let ctx_normal = discover(&normal).unwrap();
+
+    // Install the fake git only after discovery so the wrapper never sits in
+    // front of the tight probe timeouts during repository setup.
+    let real_git = real_git_path();
+    let log = tmp.path().join("amend.args");
+    let fake = tmp.path().join("fake-git");
+    std::fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\ncase \" $* \" in\n  *\" commit \"*) printf '%s\\n' \"$*\" >> {log:?} ;;\nesac\nexec '{real_git}' \"$@\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _env = EnvGuard::set(GIT_BIN_ENV, fake.to_str().unwrap());
+
+    let amend_args = |ctx: &RepositoryContext, message: &str| -> String {
+        let _ = std::fs::remove_file(&log);
+        let info = amend_info(ctx).unwrap().unwrap();
+        amend(ctx, message, &info.expectation()).unwrap();
+        std::fs::read_to_string(&log).unwrap_or_default()
+    };
+
+    let args = amend_args(&ctx_root_empty, "root amended");
+    assert!(args.contains("--allow-empty"), "{args}");
+
+    let args = amend_args(&ctx_child_empty, "child amended");
+    assert!(args.contains("--allow-empty"), "{args}");
+
+    let args = amend_args(&ctx_staged, "with staged file");
+    assert!(!args.contains("--allow-empty"), "{args}");
+
+    let args = amend_args(&ctx_normal, "normal amended");
+    assert!(!args.contains("--allow-empty"), "{args}");
 }
 
 #[test]

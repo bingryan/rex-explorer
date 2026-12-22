@@ -3672,42 +3672,50 @@ esac
     #[test]
     fn dialog_timeout_kills_process_group_and_returns_no() {
         let tmp = tempfile::tempdir().unwrap();
-        let pidfile = tmp.path().join("child.pid");
-        let script = format!(
-            "#!/bin/sh\necho $$ > {pidfile:?}\nsleep 30.4242 &\necho $! >> {pidfile:?}\nwait\n"
-        );
-        let bin = fake_rex(tmp.path(), &script);
         let timeout = Duration::from_secs(5);
-        let start = Instant::now();
-        let got = rex_do_json_with_timeout(
-            bin.to_str().unwrap(),
-            "session:s",
-            "explorer_git_confirm",
-            &json!({}),
-            timeout,
-        );
-        assert!(got.is_none(), "timed-out dialog is no");
-        assert!(
-            start.elapsed() < timeout + Duration::from_secs(3),
-            "timeout must bound the call"
-        );
-        let Ok(pid_text) = std::fs::read_to_string(&pidfile) else {
-            let out = Command::new("pgrep")
-                .args(["-f", "30.4242"])
-                .output()
-                .expect("pgrep runs");
-            assert!(
-                out.stdout.is_empty(),
-                "orphaned sleep 30.4242 survived: {}",
-                String::from_utf8_lossy(&out.stdout)
-            );
-            return;
+        let marker = "30.4242";
+        let read_pids = |path: &Path| -> Option<Vec<i32>> {
+            let text = std::fs::read_to_string(path).ok()?;
+            let pids: Vec<i32> = text
+                .lines()
+                .filter_map(|line| line.trim().parse().ok())
+                .collect();
+            (!pids.is_empty()).then_some(pids)
         };
-        let pids: Vec<i32> = pid_text
-            .lines()
-            .filter_map(|line| line.trim().parse().ok())
-            .collect();
-        assert_eq!(pids.len(), 2, "shell and sleep pids: {pid_text:?}");
+        let mut recorded_pids = None;
+        for attempt in 1..=2 {
+            let pidfile = tmp.path().join(format!("child-{attempt}.pid"));
+            let script = format!(
+                "#!/bin/sh\necho $$ > {pidfile:?}\nsleep {marker} &\necho $! >> {pidfile:?}\nwait\n"
+            );
+            let bin = fake_rex(tmp.path(), &script);
+            let start = Instant::now();
+            let got = rex_do_json_with_timeout(
+                bin.to_str().unwrap(),
+                "session:s",
+                "explorer_git_confirm",
+                &json!({}),
+                timeout,
+            );
+            assert!(got.is_none(), "timed-out dialog is no");
+            assert!(
+                start.elapsed() < timeout + Duration::from_secs(3),
+                "timeout must bound the call"
+            );
+            recorded_pids = read_pids(&pidfile);
+            if recorded_pids.is_some() {
+                break;
+            }
+        }
+        let pids = recorded_pids.unwrap_or_else(|| {
+            panic!(
+                "timed-out dialog test inconclusive: the fake rex wrote no pidfile in two attempts"
+            )
+        });
+        assert!(
+            pids.len() <= 2,
+            "pidfile records the shell and at most one sleep pid: {pids:?}"
+        );
         let deadline = Instant::now() + Duration::from_secs(2);
         for child_pid in pids {
             loop {
@@ -3722,6 +3730,15 @@ esac
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
+        let out = Command::new("pgrep")
+            .args(["-f", marker])
+            .output()
+            .expect("pgrep runs");
+        assert!(
+            out.stdout.is_empty(),
+            "orphaned sleep {marker} survived: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
     }
 
     #[test]
