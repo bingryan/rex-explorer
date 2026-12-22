@@ -1,0 +1,253 @@
+mod git_fixtures;
+
+use git_fixtures::*;
+use rex_explorer_core::git::diff::{DiffSide, load_side};
+use rex_explorer_core::git::history::{FILE_HISTORY_PAGE_SIZE, file_history};
+use rex_explorer_core::git::repo::{RepoPath, discover};
+use rex_explorer_core::git::status::ChangeKind;
+
+fn require_git() -> bool {
+    if git_available() {
+        true
+    } else {
+        eprintln!("skipping: git binary not available");
+        false
+    }
+}
+
+fn history(
+    root: &std::path::Path,
+    path: &str,
+    page: usize,
+) -> Vec<(String, String, Option<String>, ChangeKind)> {
+    let ctx = discover(root).unwrap();
+    let repo_path = RepoPath::new(path).unwrap();
+    file_history(&ctx, &repo_path, page)
+        .unwrap()
+        .entries
+        .into_iter()
+        .map(|entry| {
+            (
+                entry.commit.id.as_str().to_string(),
+                entry.path.display_lossy(),
+                entry.old_path.map(|p| p.display_lossy()),
+                entry.kind,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn rename_chain_is_followed_and_each_step_uses_its_path() {
+    if !require_git() {
+        return;
+    }
+    let _lock = env_lock();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    let a = commit_file(&root, "a.txt", "one\n", "add a", 1_704_067_200);
+    git_ok(&root, &["mv", "a.txt", "b.txt"]);
+    let b = commit_at(&root, "rename a to b", 1_704_067_260);
+    git_ok(&root, &["mv", "b.txt", "c.txt"]);
+    let c = commit_at(&root, "rename b to c", 1_704_067_320);
+
+    let ctx = discover(&root).unwrap();
+    let entries = file_history(&ctx, &RepoPath::new("c.txt").unwrap(), 0)
+        .unwrap()
+        .entries;
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0].commit.id.as_str(), c);
+    assert_eq!(entries[0].path, RepoPath::new("c.txt").unwrap());
+    assert_eq!(entries[0].old_path, Some(RepoPath::new("b.txt").unwrap()));
+    assert_eq!(entries[0].kind, ChangeKind::Renamed);
+    assert_eq!(entries[1].commit.id.as_str(), b);
+    assert_eq!(entries[1].path, RepoPath::new("b.txt").unwrap());
+    assert_eq!(entries[1].old_path, Some(RepoPath::new("a.txt").unwrap()));
+    assert_eq!(entries[1].kind, ChangeKind::Renamed);
+    assert_eq!(entries[2].commit.id.as_str(), a);
+    assert_eq!(entries[2].path, RepoPath::new("a.txt").unwrap());
+    assert_eq!(entries[2].kind, ChangeKind::Added);
+
+    // Every step's diff pair loads the right blob on both sides.
+    for entry in &entries {
+        let pair = entry.diff_pair();
+        let new_side = load_side(&root, &pair.new, &entry.path).unwrap();
+        assert_eq!(new_side.bytes, b"one\n", "commit {}", entry.commit.id);
+        let old_path = entry.old_path.as_ref().unwrap_or(&entry.path);
+        match &pair.old {
+            DiffSide::Rev(parent) => {
+                let old = load_side(&root, &DiffSide::Rev(parent.clone()), old_path).unwrap();
+                assert_eq!(old.bytes, b"one\n");
+            }
+            DiffSide::Empty => {}
+            other => panic!("unexpected old side {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn copy_is_reported_and_followed_to_its_source() {
+    if !require_git() {
+        return;
+    }
+    let _lock = env_lock();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    let base = commit_file(&root, "x.txt", "x\n", "add x", 1_704_067_200);
+    std::fs::write(root.join("y.txt"), "x\n").unwrap();
+    git_ok(&root, &["add", "--", "y.txt"]);
+    let copy = commit_at(&root, "copy x to y", 1_704_067_260);
+    let modified = commit_file(&root, "y.txt", "y2\n", "modify y", 1_704_067_320);
+
+    let entries = history(&root, "y.txt", 0);
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0].0, modified);
+    assert_eq!(entries[0].3, ChangeKind::Modified);
+    assert_eq!(entries[1].0, copy);
+    assert_eq!(entries[1].3, ChangeKind::Copied);
+    assert_eq!(entries[1].2.as_deref(), Some("x.txt"));
+    assert_eq!(entries[2].0, base);
+    assert_eq!(entries[2].1, "x.txt");
+}
+
+#[test]
+fn deleted_then_readded_file_history_continues_past_the_delete() {
+    if !require_git() {
+        return;
+    }
+    let _lock = env_lock();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    let first = commit_file(&root, "f.txt", "one\n", "add f", 1_704_067_200);
+    let second = commit_file(&root, "f.txt", "two\n", "modify f", 1_704_067_260);
+    git_ok(&root, &["rm", "-q", "f.txt"]);
+    let deleted = commit_at(&root, "delete f", 1_704_067_320);
+    let readded = commit_file(&root, "f.txt", "three\n", "readd f", 1_704_067_380);
+
+    let entries = history(&root, "f.txt", 0);
+    let ids: Vec<&str> = entries.iter().map(|e| e.0.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            readded.as_str(),
+            deleted.as_str(),
+            second.as_str(),
+            first.as_str()
+        ]
+    );
+    assert_eq!(entries[0].3, ChangeKind::Added);
+    assert_eq!(entries[1].3, ChangeKind::Deleted);
+    assert_eq!(entries[2].3, ChangeKind::Modified);
+    assert_eq!(entries[3].3, ChangeKind::Added);
+}
+
+#[test]
+fn merge_commit_resolution_uses_first_parent_for_its_diff() {
+    if !require_git() {
+        return;
+    }
+    let _lock = env_lock();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    commit_file(&root, "f.txt", "base\n", "base", 1_704_067_200);
+    git_ok(&root, &["checkout", "-q", "-b", "feat"]);
+    let feat = commit_file(&root, "f.txt", "feature\n", "feat change", 1_704_067_260);
+    git_ok(&root, &["checkout", "-q", "main"]);
+    let main = commit_file(&root, "f.txt", "main\n", "main change", 1_704_067_320);
+    let out = git_raw(&root, &["merge", "--no-ff", "feat", "-m", "merge feat"]);
+    assert!(!out.status.success(), "merge must conflict");
+    std::fs::write(root.join("f.txt"), "resolved\n").unwrap();
+    git_ok(&root, &["add", "--", "f.txt"]);
+    let merge = commit_at(&root, "merge feat", 1_704_067_380);
+
+    let ctx = discover(&root).unwrap();
+    let entries = file_history(&ctx, &RepoPath::new("f.txt").unwrap(), 0)
+        .unwrap()
+        .entries;
+    let merge_entry = entries
+        .iter()
+        .find(|entry| entry.commit.id.as_str() == merge)
+        .expect("merge commit present");
+    assert_eq!(merge_entry.kind, ChangeKind::Modified);
+    assert_eq!(merge_entry.commit.parents[0].as_str(), main);
+    let pair = merge_entry.diff_pair();
+    assert_eq!(
+        pair.old,
+        DiffSide::Rev(merge_entry.commit.parents[0].clone())
+    );
+    assert_eq!(pair.new, DiffSide::Rev(merge_entry.commit.id.clone()));
+    assert_eq!(
+        load_side(&root, &pair.old, &merge_entry.path)
+            .unwrap()
+            .bytes,
+        b"main\n"
+    );
+    assert_eq!(
+        load_side(&root, &pair.new, &merge_entry.path)
+            .unwrap()
+            .bytes,
+        b"resolved\n"
+    );
+    assert!(entries.iter().any(|entry| entry.commit.id.as_str() == feat));
+}
+
+#[test]
+fn history_pages_at_two_hundred_entries() {
+    if !require_git() {
+        return;
+    }
+    let _lock = env_lock();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    let total = FILE_HISTORY_PAGE_SIZE + 5;
+    let mut ids = Vec::with_capacity(total);
+    let mut time = 1_704_067_200i64;
+    for index in 0..total {
+        let content = format!("line {index}\n");
+        std::fs::write(root.join("f.txt"), content).unwrap();
+        git_ok(&root, &["add", "--", "f.txt"]);
+        ids.push(commit_at(&root, &format!("commit {index}"), time));
+        time += 60;
+    }
+    let ctx = discover(&root).unwrap();
+    let path = RepoPath::new("f.txt").unwrap();
+    let page0 = file_history(&ctx, &path, 0).unwrap();
+    assert_eq!(page0.entries.len(), FILE_HISTORY_PAGE_SIZE);
+    assert!(page0.has_more);
+    let page1 = file_history(&ctx, &path, 1).unwrap();
+    assert_eq!(page1.entries.len(), 5);
+    assert!(!page1.has_more);
+    // Newest first, contiguous, no overlap.
+    assert_eq!(page0.entries[0].commit.id.as_str(), ids[total - 1]);
+    assert_eq!(
+        page0.entries[FILE_HISTORY_PAGE_SIZE - 1].commit.id.as_str(),
+        ids[5]
+    );
+    assert_eq!(page1.entries[0].commit.id.as_str(), ids[4]);
+    assert_eq!(page1.entries[4].commit.id.as_str(), ids[0]);
+}
+
+#[test]
+fn paths_with_spaces_and_unicode_are_literal() {
+    if !require_git() {
+        return;
+    }
+    let _lock = env_lock();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    let path = "dir with space/文件 name.txt";
+    let first = commit_file(&root, path, "one\n", "add spaced", 1_704_067_200);
+    let second = commit_file(&root, path, "two\n", "edit spaced", 1_704_067_260);
+    let entries = history(&root, path, 0);
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].0, second);
+    assert_eq!(entries[0].1, path);
+    assert_eq!(entries[1].0, first);
+    assert_eq!(entries[1].1, path);
+}

@@ -8,8 +8,8 @@ use super::status::{
     ChangeKind, FileChange, Numstat, apply_stats, parse_numstat, repo_path_from_bytes,
 };
 
-const LOG_FORMAT: &str = "--format=%H%x00%P%x00%an%x00%ae%x00%at%x00%D%x00%s";
-const LOG_FIELDS: usize = 7;
+pub(crate) const LOG_FORMAT: &str = "--format=%H%x00%P%x00%an%x00%ae%x00%at%x00%D%x00%s";
+pub(crate) const LOG_FIELDS: usize = 7;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitCommit {
@@ -60,7 +60,7 @@ fn parse_error(what: &'static str, detail: impl Into<String>) -> GitError {
     }
 }
 
-fn parse_record(fields: &[&[u8]]) -> Result<GitCommit, GitError> {
+pub(crate) fn parse_record(fields: &[&[u8]]) -> Result<GitCommit, GitError> {
     if fields.len() != LOG_FIELDS {
         return Err(parse_error(
             "log",

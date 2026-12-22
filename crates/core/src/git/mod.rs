@@ -18,6 +18,7 @@ pub mod diff;
 pub mod error;
 pub mod exec;
 pub mod graph;
+pub mod history;
 pub mod in_progress;
 pub mod patch;
 pub mod refs;
@@ -33,6 +34,7 @@ pub use diff::{DiffPair, DiffSide, LoadedBlob, MAX_DIFF_BYTES, load_side, load_s
 pub use error::GitError;
 pub use exec::{CancelToken, GIT_BIN_ENV, GitAccess, GitCommand, GitOutput, sanitize_remote_urls};
 pub use graph::{GraphBuilder, GraphCell, GraphRow, graph_rows};
+pub use history::{FILE_HISTORY_PAGE_SIZE, FileHistoryEntry, FileHistoryPage, file_history};
 pub use in_progress::{
     InProgress, InProgressKind, abort_operation, conflict_count, continue_operation, detect,
 };
