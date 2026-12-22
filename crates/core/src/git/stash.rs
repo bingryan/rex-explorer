@@ -775,7 +775,7 @@ fn apply_verified(
     if restore_index {
         args.push(OsString::from("--index"));
     }
-    args.push(OsString::from(expected.name()));
+    args.push(OsString::from(expected.sha.as_str()));
     if let Err(error) = stash_write(ctx, args).run() {
         let after = status(ctx)?;
         if after.conflicted.is_empty() {

@@ -552,6 +552,47 @@ fn apply_restores_clean_and_index_and_reports_conflicts() {
     assert_eq!(rev_parse(&root, "stash@{0}").as_deref(), Some(sha.as_str()));
 }
 
+#[cfg(unix)]
+#[test]
+fn apply_uses_the_expected_sha_when_the_index_shifts_before_applying() {
+    if !git_available() {
+        return;
+    }
+    let _isolated = isolated();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    commit_file(&root, "a.txt", "base\n", "init", 1_704_067_200);
+    commit_file(&root, "b.txt", "b\n", "second", 1_704_067_260);
+    let ctx = discover(&root).unwrap();
+    std::fs::write(root.join("a.txt"), "expected\n").unwrap();
+    let sha = create_stash(&ctx, StashCreateKind::Tracked, "expected").unwrap();
+    let expected = stash_detail(&ctx, 0).unwrap().reference();
+
+    // Dirty an unrelated path so the wrapper's racing push has something to
+    // stash right before `stash apply` runs.
+    std::fs::write(root.join("b.txt"), "race\n").unwrap();
+    let fake = git_wrapper_pushing_before_stash_command(tmp.path(), "apply", "race");
+    let outcome = {
+        let _env = EnvGuard::set(GIT_BIN_ENV, fake.to_str().unwrap());
+        apply_stash(&ctx, &expected, false).unwrap()
+    };
+    assert_eq!(outcome, StashApplyOutcome::Applied);
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "expected\n",
+        "the confirmed stash must be applied, not the shifted stash@{{0}}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("b.txt")).unwrap(),
+        "b\n",
+        "the racing stash must not be applied"
+    );
+    let shas = stash_shas(&root);
+    assert_eq!(shas.len(), 2, "both stashes stay after apply: {shas:?}");
+    assert!(shas.contains(&sha.as_str().to_string()));
+}
+
 #[test]
 fn apply_and_pop_refuse_when_conflicts_already_exist() {
     if !git_available() {
