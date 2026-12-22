@@ -215,8 +215,9 @@ Actions: **Apply**, **Pop**, **Drop…**, **Branch…**, **Open diff**, **Back**
 - **Pop** confirms, applies, and drops the stash only when the apply is
   clean. A conflicting pop keeps the stash and says so in the red notice.
 - **Drop…** is a danger confirmation (Cancel first) naming the message,
-  file count, and stash commit SHA, with `recover with git stash apply
-  <sha> until git garbage-collects it`. The entry is verified from one
+  file count, and stash commit SHA, with `git stash store -m "<message>"
+  <sha>` to restore the entry and `git stash apply <sha>` to apply the
+  changes until git garbage-collects it. The entry is verified from one
   `stash list` snapshot under the lock immediately before dropping; if the
   list shifted since confirmation the drop is refused with `confirm again`.
   The dropped SHA is read from git's output (and the before/after
@@ -416,7 +417,7 @@ close.
 | Rebase current onto | Non-interactive `rebase <upstream>`; danger confirmation when it would rewrite pushed commits | `GIT_SEQUENCE_EDITOR=true`, never `-i`; re-checks pushed state under the lock; never pushes; conflicts use the banner; autostash conflict reported like Pull |
 | Create stash | Picker (tracked / including untracked / staged only, version-gated) + optional message → `stash push [-u\|--staged] -m <msg>` | Never `-a`; refuses nothing to stash and in-progress operations; `--staged` hidden below git 2.35 |
 | Apply / Pop stash | Apply picker (`--index` choice) or Pop confirm → `stash apply [--index] <sha>`; pop drops only on a clean apply | Verified `(index, sha)` before writing; applies by SHA so a shifted index cannot apply the wrong stash; refused in-progress, while conflicts already exist, and when dirty paths collide with stash paths; partial writes reported before refusing; conflicts report unmerged paths in a red notice and keep the stash |
-| Drop stash | Danger confirmation (Cancel first) names message, file count, and stash SHA with `git stash apply <sha>` recovery → `stash drop stash@{n}` | Verified from one `stash list` snapshot before; dropped SHA checked against the confirmed one; a wrong drop is restored with `git stash store` and reported (`nothing was lost, confirm again`) |
+| Drop stash | Danger confirmation (Cancel first) names message, file count, and stash SHA with `git stash store -m "<message>" <sha>` and `git stash apply <sha>` recovery → `stash drop stash@{n}` | Verified from one `stash list` snapshot before; dropped SHA checked against the confirmed one; a wrong drop is restored with `git stash store` and reported (`nothing was lost, confirm again`) |
 | Branch from stash | Name input validated like branch create, then confirmation → `switch -c <name> <stash^1>`, `stash apply --index <sha>`, verified drop | `check-ref-format --branch` and existing local names refused; verified `(index, sha)`; refused in-progress; conflicts keep the stash and report |
 | Continue / Skip / Abort | Continue asks confirmation (only with no conflicts); Skip runs for an empty cherry-pick/revert; Abort is a danger confirmation | `GIT_EDITOR=true` keeps revert/cherry-pick from opening an editor |
 | New / Remove / Prune worktree | Dialog chains described above | Removal validates clean/non-main/non-current/unlocked and terminal usage; never `--force`; ignored-entry snapshot checked at write time |

@@ -3102,16 +3102,16 @@ pub fn stash_pop_confirmation(detail: &StashDetail) -> ConfirmRequest {
 }
 
 /// Danger confirmation for dropping a stash. Names the message, file count,
-/// and stash commit SHA, with the recovery command.
+/// and stash commit SHA, with recovery commands for both the entry and its
+/// changes.
 pub fn stash_drop_confirmation(detail: &StashDetail) -> ConfirmRequest {
     let message = clean_text(&detail.message);
     let files = plural(detail.file_count(), "file");
+    let sha = detail.sha.as_str();
     ConfirmRequest {
         title: format!("Drop stash@{{{}}}?", detail.index),
         detail: Some(format!(
-            "{message}\n{files} · commit {}\nDropping removes the stash entry. Recover with `git stash apply {}` until git garbage-collects it.",
-            detail.sha.as_str(),
-            detail.sha.as_str()
+            "{message}\n{files} · commit {sha}\nDropping removes the stash entry. Restore the entry with `git stash store -m \"{message}\" {sha}`, or apply the changes with `git stash apply {sha}`, until git garbage-collects it."
         )),
         confirm: "Drop stash".to_string(),
         danger: true,
@@ -9204,6 +9204,13 @@ esac
         assert!(drop_detail.contains(expected.sha.as_str()), "{drop_detail}");
         assert!(
             drop_detail.contains(&format!("git stash apply {}", expected.sha.as_str())),
+            "{drop_detail}"
+        );
+        assert!(
+            drop_detail.contains(&format!(
+                "git stash store -m \"wip one\" {}",
+                expected.sha.as_str()
+            )),
             "{drop_detail}"
         );
         assert!(
