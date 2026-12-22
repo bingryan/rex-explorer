@@ -366,6 +366,7 @@ pub fn load_patch(
         OsString::from("diff"),
         OsString::from("--no-color"),
         OsString::from("--no-ext-diff"),
+        OsString::from("--no-textconv"),
         OsString::from("-U3"),
     ];
     if source == PatchSource::Staged {

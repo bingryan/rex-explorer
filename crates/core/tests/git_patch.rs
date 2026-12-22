@@ -921,3 +921,45 @@ fn git_p_stdin(root: &Path, args: &[&str], input: &str) -> std::process::Output 
         .unwrap();
     child.wait_with_output().unwrap()
 }
+
+#[test]
+fn load_patch_ignores_textconv() {
+    let _iso = isolate();
+    if !require_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_repo(&root);
+    git_ok(
+        &root,
+        &["config", "diff.up.textconv", "sed s/alpha/ALPHA/g"],
+    );
+    commit_file(
+        &root,
+        ".gitattributes",
+        "*.txt diff=up\n",
+        "attrs",
+        1_704_067_200,
+    );
+    commit_file(&root, "f.txt", "alpha\n", "init", 1_704_067_260);
+    std::fs::write(root.join("f.txt"), "beta\n").unwrap();
+    let ctx = discover(&root).unwrap();
+
+    let patch = load_patch(&root, PatchSource::Unstaged, &path("f.txt")).unwrap();
+    let texts = patch.parsed.hunks[0]
+        .lines
+        .iter()
+        .map(|line| line.text_lossy())
+        .collect::<Vec<_>>();
+    assert!(texts.iter().any(|text| text == "alpha"), "{texts:?}");
+    assert!(texts.iter().any(|text| text == "beta"), "{texts:?}");
+    assert!(
+        texts.iter().all(|text| !text.contains("ALPHA")),
+        "{texts:?}"
+    );
+
+    let selected = changed_lines_for_hunk(&patch.parsed, 0);
+    apply_selection(&ctx, &path("f.txt"), PatchOp::Stage, &selected, &patch.hash).unwrap();
+    assert_eq!(index_content(&root, "f.txt"), "beta\n");
+}
