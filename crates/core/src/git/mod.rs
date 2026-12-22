@@ -33,7 +33,8 @@ pub mod write;
 pub use blame::{BLAME_TIMEOUT, Blame, BlameLine, BlamePrevious, blame, blame_with_timeout};
 pub use branch::{
     BranchSource, DeleteBranchExpectation, DeleteBranchInfo, create_branch, delete_branch,
-    delete_branch_info, rename_branch, validate_branch_name, validate_new_branch_name,
+    delete_branch_info, remote_branches, rename_branch, set_upstream, unset_upstream, upstream_of,
+    validate_branch_name, validate_new_branch_name,
 };
 pub use commit::{CommitDetail, CommitPage, GitCommit, LogQuery, log_page, show};
 pub use compare::{

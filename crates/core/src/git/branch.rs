@@ -237,6 +237,69 @@ pub struct DeleteBranchExpectation {
     pub merged: bool,
 }
 
+/// Remote-tracking branches for upstream pickers, sorted by name.
+pub fn remote_branches(ctx: &RepositoryContext) -> Result<Vec<String>, GitError> {
+    let mut names: Vec<String> = super::refs::refs(ctx)?
+        .into_iter()
+        .filter(|git_ref| git_ref.kind == super::refs::RefKind::RemoteBranch)
+        .map(|git_ref| git_ref.name)
+        .collect();
+    names.sort();
+    names.dedup();
+    Ok(names)
+}
+
+/// The full upstream ref configured for a local branch, if any.
+pub fn upstream_of(ctx: &RepositoryContext, branch: &str) -> Result<Option<String>, GitError> {
+    if !local_branch_exists(ctx, branch)? {
+        return Err(failed(format!("branch {branch} not found")));
+    }
+    branch_upstream_ref(ctx, branch)
+}
+
+/// Set a local branch's upstream to an existing remote-tracking branch
+/// (`git branch --set-upstream-to=<remote>/<branch> <branch>`).
+pub fn set_upstream(ctx: &RepositoryContext, branch: &str, upstream: &str) -> Result<(), GitError> {
+    if !local_branch_exists(ctx, branch)? {
+        return Err(failed(format!("branch {branch} not found")));
+    }
+    validate_branch_name(ctx, upstream)?;
+    if !remote_branch_exists(ctx, upstream)? {
+        return Err(failed(format!("remote branch {upstream} not found")));
+    }
+    GitCommand::write(
+        &ctx.root,
+        [
+            OsString::from("branch"),
+            OsString::from(format!("--set-upstream-to={upstream}")),
+            OsString::from(branch),
+        ],
+    )
+    .run()?;
+    Ok(())
+}
+
+/// Remove a local branch's upstream configuration
+/// (`git branch --unset-upstream <branch>`).
+pub fn unset_upstream(ctx: &RepositoryContext, branch: &str) -> Result<(), GitError> {
+    if !local_branch_exists(ctx, branch)? {
+        return Err(failed(format!("branch {branch} not found")));
+    }
+    if branch_upstream_ref(ctx, branch)?.is_none() {
+        return Err(failed(format!("branch {branch} has no upstream")));
+    }
+    GitCommand::write(
+        &ctx.root,
+        [
+            OsString::from("branch"),
+            OsString::from("--unset-upstream"),
+            OsString::from(branch),
+        ],
+    )
+    .run()?;
+    Ok(())
+}
+
 fn branch_upstream_ref(ctx: &RepositoryContext, branch: &str) -> Result<Option<String>, GitError> {
     let full = format!("refs/heads/{branch}");
     let out = GitCommand::read(

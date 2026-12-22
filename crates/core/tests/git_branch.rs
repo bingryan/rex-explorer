@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 
 use git_fixtures::*;
 use rex_explorer_core::git::branch::{
-    BranchSource, create_branch, delete_branch, delete_branch_info, rename_branch,
-    validate_new_branch_name,
+    BranchSource, create_branch, delete_branch, delete_branch_info, remote_branches, rename_branch,
+    set_upstream, unset_upstream, upstream_of, validate_new_branch_name,
 };
 use rex_explorer_core::git::repo::discover;
 
@@ -374,4 +374,91 @@ fn unmerged_delete_lists_unreachable_commits_and_rechecks_tip() {
     assert_eq!(fresh.unreachable_count, 3);
     delete_branch(&ctx, "feature", &fresh.expectation()).unwrap();
     assert!(rev_parse(&root, "refs/heads/feature").is_none());
+}
+
+#[test]
+fn set_and_unset_upstream_uses_remote_branches_only() {
+    if !git_available() {
+        return;
+    }
+    let _isolated = isolated();
+    let tmp = tempfile::tempdir().unwrap();
+    let bare = tmp.path().join("origin.git");
+    bare_remote(&bare);
+    let worker = repo_with_commit(tmp.path(), "worker");
+    git_ok(
+        &worker,
+        &["remote", "add", "origin", bare.to_str().unwrap()],
+    );
+    git_ok(&worker, &["push", "-q", "-u", "origin", "main"]);
+    git_ok(&worker, &["checkout", "-q", "-b", "feature"]);
+    commit_file(&worker, "f.txt", "f\n", "feature", 1_704_067_260);
+    git_ok(&worker, &["push", "-q", "origin", "feature"]);
+    git_ok(&worker, &["checkout", "-q", "main"]);
+    git_ok(&worker, &["fetch", "-q", "origin"]);
+    let ctx = discover(&worker).unwrap();
+
+    assert_eq!(
+        remote_branches(&ctx).unwrap(),
+        vec!["origin/feature".to_string(), "origin/main".to_string()]
+    );
+    assert_eq!(upstream_of(&ctx, "feature").unwrap(), None);
+
+    // Non-current local branch, tracking a differently named remote branch.
+    set_upstream(&ctx, "feature", "origin/main").unwrap();
+    assert_eq!(
+        upstream_of(&ctx, "feature").unwrap().as_deref(),
+        Some("refs/remotes/origin/main")
+    );
+    assert_eq!(
+        git_ok(
+            &worker,
+            &["config", "--local", "--get", "branch.feature.remote"]
+        )
+        .trim(),
+        "origin"
+    );
+    assert_eq!(
+        git_ok(
+            &worker,
+            &["config", "--local", "--get", "branch.feature.merge"]
+        )
+        .trim(),
+        "refs/heads/main"
+    );
+
+    // The current branch can be changed too.
+    set_upstream(&ctx, "main", "origin/feature").unwrap();
+    assert_eq!(
+        upstream_of(&ctx, "main").unwrap().as_deref(),
+        Some("refs/remotes/origin/feature")
+    );
+
+    unset_upstream(&ctx, "feature").unwrap();
+    assert_eq!(upstream_of(&ctx, "feature").unwrap(), None);
+    assert_eq!(
+        git_raw(
+            &worker,
+            &["config", "--local", "--get", "branch.feature.remote"]
+        )
+        .status
+        .code(),
+        Some(1)
+    );
+    let again = unset_upstream(&ctx, "feature").unwrap_err();
+    assert!(again.to_string().contains("no upstream"), "{again}");
+
+    // Local branches, missing refs, and missing branches are refused.
+    let local_only = set_upstream(&ctx, "feature", "main").unwrap_err();
+    assert!(local_only.to_string().contains("not found"), "{local_only}");
+    let remote_missing = set_upstream(&ctx, "feature", "origin/missing").unwrap_err();
+    assert!(
+        remote_missing.to_string().contains("not found"),
+        "{remote_missing}"
+    );
+    let branch_missing = set_upstream(&ctx, "missing", "origin/main").unwrap_err();
+    assert!(
+        branch_missing.to_string().contains("not found"),
+        "{branch_missing}"
+    );
 }
