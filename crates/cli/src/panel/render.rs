@@ -2998,7 +2998,13 @@ pub(crate) fn render_files(
         let suffix_cells = suffix.chars().count();
         let fixed = ICON_CELLS + 1 + suffix_cells;
         let indent_cols = ((row.depth + 1) * 2).min(rule_width.saturating_sub(fixed));
-        let room = rule_width.saturating_sub(indent_cols + fixed + size_column);
+        let room_with_size = rule_width.saturating_sub(indent_cols + fixed + size_column);
+        let show_row_size = show_size && room_with_size >= 4;
+        let room = if show_row_size {
+            room_with_size
+        } else {
+            rule_width.saturating_sub(indent_cols + fixed)
+        };
         let label = cut_to(base, room);
         let label_cells = crate::render::visible_len(&label);
         let indent = " ".repeat(indent_cols);
@@ -3024,7 +3030,7 @@ pub(crate) fn render_files(
             paint(color, "33", suffix)
         };
         let mut text = format!("{indent}{icon_text}{label_text}{suffix_text}");
-        if show_size {
+        if show_row_size {
             let size_text = if row.is_dir {
                 if tree.files_size == FilesSize::Files {
                     String::new()
