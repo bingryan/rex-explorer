@@ -396,20 +396,45 @@ pub fn load_patch(
     })
 }
 
-fn will_emit_new_after(lines: &[HunkLine], index: usize, selected: &[bool]) -> bool {
-    for (offset, line) in lines.iter().enumerate().skip(index + 1) {
-        match line.origin {
-            ' ' => return true,
-            '+' if selected[offset] => return true,
-            '-' if !selected[offset] => return true,
-            _ => {}
-        }
-    }
-    false
+/// Direction a built patch is applied in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PatchDirection {
+    Forward,
+    Reverse,
 }
 
-fn push_content_line(out: &mut Vec<u8>, origin: u8, content: &[u8], no_newline: bool) {
-    out.push(origin);
+struct BuiltHunk {
+    old_start: u32,
+    new_start: u32,
+    old_lines: Vec<Vec<u8>>,
+    new_lines: Vec<Vec<u8>>,
+}
+
+struct BuiltPatch {
+    bytes: Vec<u8>,
+    hunks: Vec<BuiltHunk>,
+    max_context: usize,
+}
+
+#[derive(Debug, Clone)]
+struct PatchBodyLine {
+    origin: char,
+    content: Vec<u8>,
+    old_newline: Option<bool>,
+    new_newline: Option<bool>,
+}
+
+fn side_line_bytes(content: &[u8], newline: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(content.len() + usize::from(newline));
+    out.extend_from_slice(content);
+    if newline {
+        out.push(b'\n');
+    }
+    out
+}
+
+fn push_content_line(out: &mut Vec<u8>, origin: char, content: &[u8], no_newline: bool) {
+    out.push(origin as u8);
     out.extend_from_slice(content);
     out.push(b'\n');
     if no_newline {
@@ -417,12 +442,123 @@ fn push_content_line(out: &mut Vec<u8>, origin: u8, content: &[u8], no_newline: 
     }
 }
 
-/// Build a minimal unified patch selecting the given lines from `parsed`.
-///
-/// Unselected `+` lines are dropped and unselected `-` lines become context
-/// (the `git add -p` edit rule). Headers are recounted and hunk starts are
-/// adjusted for omitted earlier changes.
-pub fn build_patch(parsed: &ParsedDiff, selected: &[LineRef]) -> Result<Vec<u8>, GitError> {
+fn adjusted_start(
+    source_start: u32,
+    source_count: u32,
+    target_count: u32,
+    delta_before: i64,
+) -> Result<u32, GitError> {
+    let value = if source_count == 0 {
+        i64::from(source_start) + delta_before + 1
+    } else if target_count == 0 {
+        i64::from(source_start) + delta_before - 1
+    } else {
+        i64::from(source_start) + delta_before
+    };
+    u32::try_from(value.max(0)).map_err(|_| parse_error("adjusted hunk start out of range"))
+}
+
+fn build_hunk_body(hunk: &Hunk, chosen: &[bool], direction: PatchDirection) -> Vec<PatchBodyLine> {
+    let mut body = Vec::new();
+    for (line_index, line) in hunk.lines.iter().enumerate() {
+        let selected = chosen[line_index];
+        let newline = !line.no_newline;
+        match line.origin {
+            ' ' => body.push(PatchBodyLine {
+                origin: ' ',
+                content: line.content.clone(),
+                old_newline: Some(newline),
+                new_newline: Some(newline),
+            }),
+            '+' => match (direction, selected) {
+                (_, true) => body.push(PatchBodyLine {
+                    origin: '+',
+                    content: line.content.clone(),
+                    old_newline: None,
+                    new_newline: Some(newline),
+                }),
+                (PatchDirection::Forward, false) => {}
+                (PatchDirection::Reverse, false) => body.push(PatchBodyLine {
+                    origin: ' ',
+                    content: line.content.clone(),
+                    old_newline: Some(newline),
+                    new_newline: Some(newline),
+                }),
+            },
+            '-' => match (direction, selected) {
+                (_, true) => body.push(PatchBodyLine {
+                    origin: '-',
+                    content: line.content.clone(),
+                    old_newline: Some(newline),
+                    new_newline: None,
+                }),
+                (PatchDirection::Forward, false) => body.push(PatchBodyLine {
+                    origin: ' ',
+                    content: line.content.clone(),
+                    old_newline: Some(newline),
+                    new_newline: Some(newline),
+                }),
+                (PatchDirection::Reverse, false) => {}
+            },
+            _ => {}
+        }
+    }
+    let last_old = body.iter().rposition(|line| line.old_newline.is_some());
+    let last_new = body.iter().rposition(|line| line.new_newline.is_some());
+    for (index, line) in body.iter_mut().enumerate() {
+        if line.old_newline.is_some() && Some(index) != last_old {
+            line.old_newline = Some(true);
+        }
+        if line.new_newline.is_some() && Some(index) != last_new {
+            line.new_newline = Some(true);
+        }
+    }
+    let mut out = Vec::new();
+    for line in body {
+        match (line.old_newline, line.new_newline) {
+            (Some(old), Some(new)) if old == new => out.push(PatchBodyLine {
+                origin: ' ',
+                content: line.content,
+                old_newline: Some(old),
+                new_newline: Some(new),
+            }),
+            (Some(old), Some(new)) => {
+                out.push(PatchBodyLine {
+                    origin: '-',
+                    content: line.content.clone(),
+                    old_newline: Some(old),
+                    new_newline: None,
+                });
+                out.push(PatchBodyLine {
+                    origin: '+',
+                    content: line.content,
+                    old_newline: None,
+                    new_newline: Some(new),
+                });
+            }
+            (Some(old), None) => out.push(PatchBodyLine {
+                origin: '-',
+                content: line.content,
+                old_newline: Some(old),
+                new_newline: None,
+            }),
+            (None, Some(new)) => out.push(PatchBodyLine {
+                origin: '+',
+                content: line.content,
+                old_newline: None,
+                new_newline: Some(new),
+            }),
+            (None, None) => {}
+        }
+    }
+    out
+}
+
+fn build_patch_internal(
+    parsed: &ParsedDiff,
+    selected: &[LineRef],
+    direction: PatchDirection,
+) -> Result<BuiltPatch, GitError> {
     if let Some(reason) = parsed.whole_file {
         return Err(failed(reason.message()));
     }
@@ -450,78 +586,105 @@ pub fn build_patch(parsed: &ParsedDiff, selected: &[LineRef]) -> Result<Vec<u8>,
     if !out.ends_with(b"\n") {
         out.push(b'\n');
     }
-    let mut emitted_hunks = 0usize;
+    let mut built_hunks = Vec::new();
     let mut delta_before: i64 = 0;
+    let mut max_context = 0usize;
     for (hunk_index, hunk) in parsed.hunks.iter().enumerate() {
         if !chosen[hunk_index].iter().any(|chosen| *chosen) {
             continue;
         }
-        let mut body: Vec<u8> = Vec::new();
-        let mut old_count: u32 = 0;
-        let mut new_count: u32 = 0;
-        let mut change_seen = false;
-        for (line_index, line) in hunk.lines.iter().enumerate() {
-            let is_selected = chosen[hunk_index][line_index];
+        let body = build_hunk_body(hunk, &chosen[hunk_index], direction);
+        if !body.iter().any(|line| matches!(line.origin, '+' | '-')) {
+            continue;
+        }
+        let mut old_lines = Vec::new();
+        let mut new_lines = Vec::new();
+        let mut context_count = 0usize;
+        let mut body_bytes = Vec::new();
+        for line in &body {
+            let no_newline = match line.origin {
+                ' ' => line.old_newline == Some(false),
+                '-' => line.old_newline == Some(false),
+                '+' => line.new_newline == Some(false),
+                _ => false,
+            };
+            push_content_line(&mut body_bytes, line.origin, &line.content, no_newline);
             match line.origin {
                 ' ' => {
-                    push_content_line(&mut body, b' ', &line.content, line.no_newline);
-                    old_count += 1;
-                    new_count += 1;
+                    old_lines.push(side_line_bytes(
+                        &line.content,
+                        line.old_newline.unwrap_or(true),
+                    ));
+                    new_lines.push(side_line_bytes(
+                        &line.content,
+                        line.new_newline.unwrap_or(true),
+                    ));
+                    context_count += 1;
                 }
-                '+' => {
-                    if is_selected {
-                        push_content_line(&mut body, b'+', &line.content, line.no_newline);
-                        new_count += 1;
-                        change_seen = true;
-                    }
-                }
-                '-' => {
-                    if is_selected {
-                        push_content_line(&mut body, b'-', &line.content, line.no_newline);
-                        old_count += 1;
-                        change_seen = true;
-                    } else if line.no_newline
-                        && will_emit_new_after(&hunk.lines, line_index, &chosen[hunk_index])
-                    {
-                        // The line stays in the new file, but a following new
-                        // line means it must gain a newline there.
-                        push_content_line(&mut body, b'-', &line.content, true);
-                        push_content_line(&mut body, b'+', &line.content, false);
-                        old_count += 1;
-                        new_count += 1;
-                        change_seen = true;
-                    } else {
-                        push_content_line(&mut body, b' ', &line.content, line.no_newline);
-                        old_count += 1;
-                        new_count += 1;
-                    }
-                }
+                '-' => old_lines.push(side_line_bytes(
+                    &line.content,
+                    line.old_newline.unwrap_or(true),
+                )),
+                '+' => new_lines.push(side_line_bytes(
+                    &line.content,
+                    line.new_newline.unwrap_or(true),
+                )),
                 _ => {}
             }
         }
-        if !change_seen {
-            continue;
-        }
-        let old_start = hunk.old_start;
-        let new_start: i64 = if old_count == 0 {
-            i64::from(old_start) + delta_before + 1
-        } else if new_count == 0 {
-            i64::from(old_start) + delta_before - 1
-        } else {
-            i64::from(old_start) + delta_before
+        let old_count = u32::try_from(old_lines.len())
+            .map_err(|_| parse_error("hunk line count out of range"))?;
+        let new_count = u32::try_from(new_lines.len())
+            .map_err(|_| parse_error("hunk line count out of range"))?;
+        let (old_start, new_start) = match direction {
+            PatchDirection::Forward => {
+                let old_start = hunk.old_start;
+                let new_start = adjusted_start(old_start, old_count, new_count, delta_before)?;
+                delta_before += i64::from(new_count) - i64::from(old_count);
+                (old_start, new_start)
+            }
+            PatchDirection::Reverse => {
+                let new_start = hunk.new_start;
+                let old_start = adjusted_start(new_start, new_count, old_count, delta_before)?;
+                delta_before += i64::from(old_count) - i64::from(new_count);
+                (old_start, new_start)
+            }
         };
-        let new_start = u32::try_from(new_start.max(0))
-            .map_err(|_| parse_error("adjusted hunk start out of range"))?;
         let header = format!("@@ -{old_start},{old_count} +{new_start},{new_count} @@\n");
         out.extend_from_slice(header.as_bytes());
-        out.extend_from_slice(&body);
-        emitted_hunks += 1;
-        delta_before += i64::from(new_count) - i64::from(old_count);
+        out.extend_from_slice(&body_bytes);
+        max_context = max_context.max(context_count);
+        built_hunks.push(BuiltHunk {
+            old_start,
+            new_start,
+            old_lines,
+            new_lines,
+        });
     }
-    if emitted_hunks == 0 {
+    if built_hunks.is_empty() {
         return Err(failed("no lines selected"));
     }
-    Ok(out)
+    Ok(BuiltPatch {
+        bytes: out,
+        hunks: built_hunks,
+        max_context,
+    })
+}
+
+/// Build a minimal unified patch selecting the given lines from `parsed`.
+///
+/// Forward patches (stage) use the `git add -p` edit rule: unselected `+`
+/// lines are dropped and unselected `-` lines become context. Reverse patches
+/// (unstage/discard, applied with `--reverse`) use the opposite rule:
+/// unselected `+` lines become context and unselected `-` lines are dropped.
+/// Headers are recounted and hunk starts are adjusted for omitted earlier
+/// changes.
+pub fn build_patch(
+    parsed: &ParsedDiff,
+    selected: &[LineRef],
+    direction: PatchDirection,
+) -> Result<Vec<u8>, GitError> {
+    Ok(build_patch_internal(parsed, selected, direction)?.bytes)
 }
 
 fn validate_path(ctx: &RepositoryContext, path: &RepoPath) -> Result<OsString, GitError> {
@@ -547,11 +710,204 @@ fn validate_path(ctx: &RepositoryContext, path: &RepoPath) -> Result<OsString, G
     Ok(relative.as_os_str().to_os_string())
 }
 
+#[derive(Debug, Clone)]
+struct IndexEntry {
+    mode: String,
+    oid: String,
+}
+
+enum Preimage {
+    Index {
+        entry: Option<IndexEntry>,
+        bytes: Vec<u8>,
+    },
+    Worktree {
+        existed: bool,
+        bytes: Vec<u8>,
+    },
+}
+
+impl Preimage {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Preimage::Index { bytes, .. } | Preimage::Worktree { bytes, .. } => bytes,
+        }
+    }
+}
+
+fn read_blob(root: &Path, oid: &str) -> Result<Vec<u8>, GitError> {
+    let out = GitCommand::new(root)
+        .args(["cat-file", "blob", oid])
+        .run()?;
+    if out.truncated {
+        return Err(failed("file too large for hunk actions"));
+    }
+    Ok(out.stdout)
+}
+
+fn read_index_state(
+    root: &Path,
+    path: &RepoPath,
+) -> Result<(Option<IndexEntry>, Vec<u8>), GitError> {
+    let out = GitCommand::new(root)
+        .args(["ls-files", "--stage", "-z", "--"])
+        .arg(path.as_path())
+        .run()?;
+    let mut entry = None;
+    for record in out.stdout.split(|byte| *byte == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        let Some(tab) = record.iter().position(|byte| *byte == b'\t') else {
+            continue;
+        };
+        let meta = String::from_utf8_lossy(&record[..tab]);
+        let mut fields = meta.split_whitespace();
+        let (Some(mode), Some(oid), Some(stage)) = (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if stage == "0" {
+            entry = Some(IndexEntry {
+                mode: mode.to_string(),
+                oid: oid.to_string(),
+            });
+            break;
+        }
+    }
+    let content = match &entry {
+        Some(entry) => read_blob(root, &entry.oid)?,
+        None => Vec::new(),
+    };
+    Ok((entry, content))
+}
+
+fn read_worktree_state(root: &Path, path: &RepoPath) -> Result<(bool, Vec<u8>), GitError> {
+    let full = root.join(path.as_path());
+    match std::fs::symlink_metadata(&full) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok((false, Vec::new())),
+        Err(err) => Err(err.into()),
+        Ok(meta) if meta.is_file() => Ok((true, std::fs::read(&full)?)),
+        Ok(_) => Err(failed("only regular files support hunk actions")),
+    }
+}
+
+fn current_worktree_bytes(root: &Path, path: &RepoPath) -> Result<Vec<u8>, GitError> {
+    let full = root.join(path.as_path());
+    match std::fs::symlink_metadata(&full) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => Err(err.into()),
+        Ok(meta) if meta.is_file() => Ok(std::fs::read(&full)?),
+        Ok(_) => Ok(Vec::new()),
+    }
+}
+
+fn split_content_lines(bytes: &[u8]) -> Vec<Vec<u8>> {
+    let mut lines = Vec::new();
+    let mut start = 0usize;
+    for (index, byte) in bytes.iter().enumerate() {
+        if *byte == b'\n' {
+            lines.push(bytes[start..=index].to_vec());
+            start = index + 1;
+        }
+    }
+    if start < bytes.len() {
+        lines.push(bytes[start..].to_vec());
+    }
+    lines
+}
+
+fn normalize_crlf(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'\r' && index + 1 < bytes.len() && bytes[index + 1] == b'\n' {
+            index += 1;
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    out
+}
+
+fn apply_built_preview(
+    built: &BuiltPatch,
+    preimage: &[u8],
+    direction: PatchDirection,
+) -> Option<Vec<u8>> {
+    let mut lines = split_content_lines(preimage);
+    let mut delta: i64 = 0;
+    for hunk in &built.hunks {
+        let (start, source_lines, target_lines) = match direction {
+            PatchDirection::Forward => (&hunk.old_start, &hunk.old_lines, &hunk.new_lines),
+            PatchDirection::Reverse => (&hunk.new_start, &hunk.new_lines, &hunk.old_lines),
+        };
+        let source_count = source_lines.len() as i64;
+        let index = if source_count == 0 {
+            i64::from(*start) + delta
+        } else {
+            i64::from(*start) - 1 + delta
+        };
+        if index < 0 {
+            return None;
+        }
+        let index = index as usize;
+        let end = index.checked_add(source_lines.len())?;
+        if end > lines.len() || lines[index..end] != source_lines[..] {
+            return None;
+        }
+        lines.splice(index..end, target_lines.iter().cloned());
+        delta += target_lines.len() as i64 - source_lines.len() as i64;
+    }
+    Some(lines.into_iter().flatten().collect())
+}
+
+fn restore_index(root: &Path, path: &RepoPath, entry: Option<&IndexEntry>) -> Result<(), GitError> {
+    let path_arg = path.as_path().as_os_str().to_os_string();
+    let args: Vec<OsString> = match entry {
+        Some(entry) => vec![
+            OsString::from("update-index"),
+            OsString::from("--cacheinfo"),
+            OsString::from(&entry.mode),
+            OsString::from(&entry.oid),
+            path_arg,
+        ],
+        None => vec![
+            OsString::from("update-index"),
+            OsString::from("--force-remove"),
+            OsString::from("--"),
+            path_arg,
+        ],
+    };
+    GitCommand::write(root, args).run().map(|_| ())
+}
+
+fn restore_worktree(
+    root: &Path,
+    path: &RepoPath,
+    existed: bool,
+    bytes: &[u8],
+) -> Result<(), GitError> {
+    let full = root.join(path.as_path());
+    if existed {
+        std::fs::write(&full, bytes)?;
+    } else {
+        match std::fs::remove_file(&full) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(())
+}
+
 /// Apply a hunk/line selection under the caller's repository lock.
 ///
 /// Re-runs the diff, aborts when its hash differs from `expected_hash`, builds
-/// the minimal patch, runs `git apply --check` first, and only then applies
-/// it. Patch bytes go to stdin; no temporary file touches the repository.
+/// the minimal patch, runs `git apply --check` first, applies it, and verifies
+/// the resulting blob against the in-memory expectation from the selection.
+/// On mismatch the saved pre-image is restored. Patch bytes go to stdin; no
+/// temporary file touches the repository.
 pub fn apply_selection(
     ctx: &RepositoryContext,
     path: &RepoPath,
@@ -598,7 +954,22 @@ pub fn apply_selection(
     if let Some(reason) = current.parsed.whole_file {
         return Err(failed(reason.message()));
     }
-    let patch = build_patch(&current.parsed, selected)?;
+    let direction = match op {
+        PatchOp::Stage => PatchDirection::Forward,
+        PatchOp::Unstage | PatchOp::Discard => PatchDirection::Reverse,
+    };
+    let built = build_patch_internal(&current.parsed, selected, direction)?;
+    let preimage = match op {
+        PatchOp::Stage | PatchOp::Unstage => {
+            let (entry, bytes) = read_index_state(&ctx.root, path)?;
+            Preimage::Index { entry, bytes }
+        }
+        PatchOp::Discard => {
+            let (existed, bytes) = read_worktree_state(&ctx.root, path)?;
+            Preimage::Worktree { existed, bytes }
+        }
+    };
+    let patch = built.bytes.clone();
     let mut base: Vec<OsString> = vec![OsString::from("apply")];
     match op {
         PatchOp::Stage => base.push(OsString::from("--cached")),
@@ -610,6 +981,8 @@ pub fn apply_selection(
     }
     base.push(OsString::from("--recount"));
     base.push(OsString::from("--no-unidiff-zero"));
+    base.push(OsString::from("-C"));
+    base.push(OsString::from(built.max_context.to_string()));
     let mut check_args = base.clone();
     check_args.push(OsString::from("--check"));
     check_args.push(OsString::from("-"));
@@ -620,6 +993,44 @@ pub fn apply_selection(
     apply_args.push(OsString::from("-"));
     GitCommand::write(&ctx.root, apply_args)
         .stdin(patch)
-        .run()
-        .map(|_| ())
+        .run()?;
+
+    let expected = match op {
+        PatchOp::Stage | PatchOp::Unstage => {
+            apply_built_preview(&built, preimage.bytes(), direction)
+        }
+        PatchOp::Discard => apply_built_preview(&built, preimage.bytes(), direction)
+            .or_else(|| apply_built_preview(&built, &normalize_crlf(preimage.bytes()), direction)),
+    };
+    let verified = match op {
+        PatchOp::Stage | PatchOp::Unstage => {
+            let (_, actual) = read_index_state(&ctx.root, path)?;
+            expected.as_deref() == Some(actual.as_slice())
+        }
+        PatchOp::Discard => {
+            let actual = current_worktree_bytes(&ctx.root, path)?;
+            match expected.as_deref() {
+                Some(exp) if actual == exp => true,
+                Some(exp) => {
+                    let normalized_worktree =
+                        preimage.bytes().windows(2).any(|window| window == b"\r\n")
+                            && !exp.contains(&b'\r');
+                    normalized_worktree && normalize_crlf(&actual) == normalize_crlf(exp)
+                }
+                None => false,
+            }
+        }
+    };
+    if !verified {
+        match &preimage {
+            Preimage::Index { entry, .. } => restore_index(&ctx.root, path, entry.as_ref())?,
+            Preimage::Worktree { existed, bytes } => {
+                restore_worktree(&ctx.root, path, *existed, bytes)?
+            }
+        }
+        return Err(failed(
+            "git apply produced unexpected content; restored the previous state",
+        ));
+    }
+    Ok(())
 }

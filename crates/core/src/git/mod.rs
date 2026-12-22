@@ -37,8 +37,8 @@ pub use in_progress::{
     InProgress, InProgressKind, abort_operation, conflict_count, continue_operation, detect,
 };
 pub use patch::{
-    Hunk, HunkLine, LineRef, LoadedPatch, ParsedDiff, PatchOp, PatchSource, WholeFileReason,
-    apply_selection, build_patch, diff_hash, load_patch, parse_diff,
+    Hunk, HunkLine, LineRef, LoadedPatch, ParsedDiff, PatchDirection, PatchOp, PatchSource,
+    WholeFileReason, apply_selection, build_patch, diff_hash, load_patch, parse_diff,
 };
 pub use refs::{GitRef, GitStash, RefKind};
 pub use repo::{

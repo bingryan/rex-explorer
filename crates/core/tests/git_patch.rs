@@ -3,8 +3,8 @@ mod git_fixtures;
 use git_fixtures::*;
 use rex_explorer_core::git::GIT_BIN_ENV;
 use rex_explorer_core::git::patch::{
-    LineRef, PatchOp, PatchSource, STALE_MESSAGE, WholeFileReason, apply_selection, build_patch,
-    load_patch, parse_diff,
+    LineRef, PatchDirection, PatchOp, PatchSource, STALE_MESSAGE, WholeFileReason, apply_selection,
+    build_patch, load_patch, parse_diff,
 };
 use rex_explorer_core::git::repo::{RepoPath, discover};
 use rex_explorer_core::git::status::{ChangeKind, status};
@@ -224,7 +224,7 @@ fn select_two_of_five_mixed_lines_stages_exact_index() {
         line_ref(&patch.parsed, 0, '-', "x"),
         line_ref(&patch.parsed, 0, '+', "Z"),
     ];
-    let patch_bytes = build_patch(&patch.parsed, &selected).unwrap();
+    let patch_bytes = build_patch(&patch.parsed, &selected, PatchDirection::Forward).unwrap();
     let patch_text = String::from_utf8_lossy(&patch_bytes);
     assert!(patch_text.contains("@@ -1,6 +1,6 @@"), "{patch_text}");
     assert!(
@@ -456,7 +456,12 @@ fn whole_file_reasons_for_binary_mode_rename_submodule_and_large() {
     std::fs::write(root.join("bin.dat"), b"a\0c\n").unwrap();
     let binary = load_patch(&root, PatchSource::Unstaged, &path("bin.dat")).unwrap();
     assert_eq!(binary.parsed.whole_file, Some(WholeFileReason::Binary));
-    let err = build_patch(&binary.parsed, &[LineRef { hunk: 0, line: 0 }]).unwrap_err();
+    let err = build_patch(
+        &binary.parsed,
+        &[LineRef { hunk: 0, line: 0 }],
+        PatchDirection::Forward,
+    )
+    .unwrap_err();
     assert!(err.to_string().contains("binary file"), "{err}");
 
     // Mode-only (unix permissions).
@@ -570,4 +575,349 @@ fn untracked_and_conflicted_paths_refuse_hunk_actions() {
     )
     .expect_err("conflicted path must be refused");
     assert!(err.to_string().contains("conflicted"), "{err}");
+}
+
+fn repo_with_file(
+    base: &str,
+    work: &str,
+) -> (
+    tempfile::TempDir,
+    std::path::PathBuf,
+    rex_explorer_core::git::repo::RepositoryContext,
+) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_repo(&root);
+    commit_file(&root, "f.txt", base, "init", 1_704_067_200);
+    std::fs::write(root.join("f.txt"), work).unwrap();
+    let ctx = discover(&root).unwrap();
+    (tmp, root, ctx)
+}
+
+#[cfg(unix)]
+fn git_p_edit(root: &Path, args: &[&str], edit_body: &str, input: &str) -> std::process::Output {
+    use std::io::Write;
+    use std::process::Stdio;
+    let helper = tempfile::tempdir().unwrap();
+    let body_path = helper.path().join("hunk.txt");
+    std::fs::write(&body_path, edit_body).unwrap();
+    let script = helper.path().join("editor.sh");
+    write_script(
+        &script,
+        &format!("#!/bin/sh\ncp '{}' \"$1\"\n", body_path.display()),
+    );
+    let mut child = Command::new("git")
+        .current_dir(root)
+        .args(args)
+        .env("GIT_EDITOR", &script)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("git spawns");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: stdout {} stderr {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out
+}
+
+type EditCase<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a str);
+
+#[test]
+fn partial_stage_matches_git_add_p_for_plus_minus_and_mixed() {
+    let _iso = isolate();
+    if !require_git() {
+        return;
+    }
+    let base = "a\nx\ny\nz\nw\nend\n";
+    let work = "a\nX\ny\nZ\nw\nNEW\nend\n";
+    let cases: [EditCase; 3] = [
+        (
+            "plus",
+            &[("+", "Z")],
+            "@@ -1,6 +1,7 @@\n a\n x\n y\n z\n+Z\n w\n end\n",
+        ),
+        (
+            "minus",
+            &[("-", "z")],
+            "@@ -1,6 +1,5 @@\n a\n x\n y\n-z\n w\n end\n",
+        ),
+        (
+            "mixed",
+            &[("-", "x"), ("+", "Z")],
+            "@@ -1,6 +1,6 @@\n a\n-x\n y\n z\n+Z\n w\n end\n",
+        ),
+    ];
+    for (label, specs, edit) in cases {
+        let (git_tmp, git_root, _) = repo_with_file(base, work);
+        git_p_edit(&git_root, &["add", "-p", "--", "f.txt"], edit, "e\n");
+        let expected_index = index_content(&git_root, "f.txt");
+        drop(git_tmp);
+
+        let (our_tmp, root, ctx) = repo_with_file(base, work);
+        let patch = load_patch(&root, PatchSource::Unstaged, &path("f.txt")).unwrap();
+        let selected = specs
+            .iter()
+            .map(|(origin, text)| line_ref(&patch.parsed, 0, origin.chars().next().unwrap(), text))
+            .collect::<Vec<_>>();
+        apply_selection(&ctx, &path("f.txt"), PatchOp::Stage, &selected, &patch.hash).unwrap();
+        assert_eq!(
+            index_content(&root, "f.txt"),
+            expected_index,
+            "stage {label}"
+        );
+        drop(our_tmp);
+    }
+}
+
+#[test]
+fn partial_unstage_matches_git_reset_p_for_plus_minus_and_mixed() {
+    let _iso = isolate();
+    if !require_git() {
+        return;
+    }
+    let base = "a\nx\ny\nz\nw\nend\n";
+    let work = "a\nX\ny\nZ\nw\nNEW\nend\n";
+    let cases: [EditCase; 3] = [
+        (
+            "plus",
+            &[("+", "Z")],
+            "@@ -1,6 +1,7 @@\n a\n X\n y\n+Z\n w\n NEW\n end\n",
+        ),
+        (
+            "minus",
+            &[("-", "z")],
+            "@@ -1,6 +1,7 @@\n a\n X\n y\n-z\n Z\n w\n NEW\n end\n",
+        ),
+        (
+            "mixed",
+            &[("-", "x"), ("+", "Z")],
+            "@@ -1,6 +1,7 @@\n a\n-x\n X\n y\n+Z\n w\n NEW\n end\n",
+        ),
+    ];
+    for (label, specs, edit) in cases {
+        let (git_tmp, git_root, _) = repo_with_file(base, work);
+        git_ok(&git_root, &["add", "--", "f.txt"]);
+        git_p_edit(&git_root, &["reset", "-p"], edit, "e\n");
+        let expected_index = index_content(&git_root, "f.txt");
+        drop(git_tmp);
+
+        let (our_tmp, root, ctx) = repo_with_file(base, work);
+        git_ok(&root, &["add", "--", "f.txt"]);
+        let patch = load_patch(&root, PatchSource::Staged, &path("f.txt")).unwrap();
+        let selected = specs
+            .iter()
+            .map(|(origin, text)| line_ref(&patch.parsed, 0, origin.chars().next().unwrap(), text))
+            .collect::<Vec<_>>();
+        apply_selection(
+            &ctx,
+            &path("f.txt"),
+            PatchOp::Unstage,
+            &selected,
+            &patch.hash,
+        )
+        .unwrap();
+        assert_eq!(
+            index_content(&root, "f.txt"),
+            expected_index,
+            "unstage {label}"
+        );
+        drop(our_tmp);
+    }
+}
+
+#[test]
+fn partial_discard_matches_git_restore_p_for_plus_minus_and_mixed() {
+    let _iso = isolate();
+    if !require_git() {
+        return;
+    }
+    let base = "a\nx\ny\nz\nw\nend\n";
+    let work = "a\nX\ny\nZ\nw\nNEW\nend\n";
+    let cases: [EditCase; 3] = [
+        (
+            "plus",
+            &[("+", "Z")],
+            "@@ -1,6 +1,7 @@\n a\n X\n y\n+Z\n w\n NEW\n end\n",
+        ),
+        (
+            "minus",
+            &[("-", "z")],
+            "@@ -1,6 +1,7 @@\n a\n X\n y\n-z\n Z\n w\n NEW\n end\n",
+        ),
+        (
+            "mixed",
+            &[("-", "x"), ("+", "Z")],
+            "@@ -1,6 +1,7 @@\n a\n-x\n X\n y\n+Z\n w\n NEW\n end\n",
+        ),
+    ];
+    for (label, specs, edit) in cases {
+        let (git_tmp, git_root, _) = repo_with_file(base, work);
+        git_p_edit(
+            &git_root,
+            &["restore", "-p", "--worktree", "--", "f.txt"],
+            edit,
+            "e\n",
+        );
+        let expected_work = std::fs::read_to_string(git_root.join("f.txt")).unwrap();
+        drop(git_tmp);
+
+        let (our_tmp, root, ctx) = repo_with_file(base, work);
+        let patch = load_patch(&root, PatchSource::Unstaged, &path("f.txt")).unwrap();
+        let selected = specs
+            .iter()
+            .map(|(origin, text)| line_ref(&patch.parsed, 0, origin.chars().next().unwrap(), text))
+            .collect::<Vec<_>>();
+        apply_selection(
+            &ctx,
+            &path("f.txt"),
+            PatchOp::Discard,
+            &selected,
+            &patch.hash,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("f.txt")).unwrap(),
+            expected_work,
+            "discard {label}"
+        );
+        drop(our_tmp);
+    }
+}
+
+#[test]
+fn discard_eof_addition_keeps_unselected_newline_change() {
+    let _iso = isolate();
+    if !require_git() {
+        return;
+    }
+    let base = "a\nb";
+    let work = "a\nb\nc\n";
+    let edit = "@@ -1,2 +1,3 @@\n a\n b\n+c\n";
+
+    let (git_tmp, git_root, _) = repo_with_file(base, work);
+    git_p_edit(
+        &git_root,
+        &["restore", "-p", "--worktree", "--", "f.txt"],
+        edit,
+        "e\n",
+    );
+    let expected = std::fs::read_to_string(git_root.join("f.txt")).unwrap();
+    assert_eq!(
+        expected, "a\nb\n",
+        "git keeps the unselected newline change"
+    );
+    drop(git_tmp);
+
+    let (our_tmp, root, ctx) = repo_with_file(base, work);
+    let patch = load_patch(&root, PatchSource::Unstaged, &path("f.txt")).unwrap();
+    let selected = vec![line_ref(&patch.parsed, 0, '+', "c")];
+    apply_selection(
+        &ctx,
+        &path("f.txt"),
+        PatchOp::Discard,
+        &selected,
+        &patch.hash,
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("f.txt")).unwrap(),
+        expected,
+        "EOF discard leaves a b with newline"
+    );
+    drop(our_tmp);
+}
+
+#[test]
+fn discard_plus_in_second_similar_block_uses_reverse_rule() {
+    let _iso = isolate();
+    if !require_git() {
+        return;
+    }
+    let base_lines = [
+        "top1", "top2", "top3", "h1", "h2", "h3", "A", "Z", "X", "C", "D", "E", "F", "gap1",
+        "gap2", "h1", "h2", "h3", "A", "Z", "C", "D", "E", "F",
+    ];
+    let base = format!("{}\n", base_lines.join("\n"));
+    let mut work_lines: Vec<String> = (0..10).map(|i| format!("new{i}")).collect();
+    work_lines.extend(base_lines[3..].iter().map(|line| line.to_string()));
+    let second_z = work_lines
+        .iter()
+        .rposition(|line| line == "Z")
+        .expect("second block Z");
+    work_lines.insert(second_z + 1, "X".to_string());
+    let work = format!("{}\n", work_lines.join("\n"));
+
+    let (git_tmp, git_root, _) = repo_with_file(&base, &work);
+    let restore = git_p_stdin(
+        &git_root,
+        &["restore", "-p", "--worktree", "--", "f.txt"],
+        "n\ny\n",
+    );
+    assert!(restore.status.success(), "{restore:?}");
+    let expected = std::fs::read_to_string(git_root.join("f.txt")).unwrap();
+    assert_eq!(
+        expected.matches("\nX\n").count(),
+        1,
+        "expected keeps the first block X only"
+    );
+    drop(git_tmp);
+
+    let (our_tmp, root, ctx) = repo_with_file(&base, &work);
+    let patch = load_patch(&root, PatchSource::Unstaged, &path("f.txt")).unwrap();
+    let second = patch
+        .parsed
+        .hunks
+        .iter()
+        .position(|hunk| {
+            hunk.lines
+                .iter()
+                .any(|line| line.origin == '+' && line.text_lossy() == "X")
+        })
+        .expect("second hunk adds X");
+    let selected = vec![line_ref(&patch.parsed, second, '+', "X")];
+    apply_selection(
+        &ctx,
+        &path("f.txt"),
+        PatchOp::Discard,
+        &selected,
+        &patch.hash,
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("f.txt")).unwrap(),
+        expected,
+        "discard removes only the new X in block 2"
+    );
+    drop(our_tmp);
+}
+
+fn git_p_stdin(root: &Path, args: &[&str], input: &str) -> std::process::Output {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = Command::new("git")
+        .current_dir(root)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("git spawns");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
 }
