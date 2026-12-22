@@ -953,6 +953,78 @@ mod tests {
     }
 
     #[test]
+    fn a_big_walk_does_not_evict_the_visible_directory() {
+        let mut cache = DirSizeCache::new();
+        let now = Instant::now();
+        let root = PathBuf::from("/repo");
+        let size = DirSize {
+            total: 1,
+            entries: 1,
+            capped: false,
+            partial: false,
+        };
+        let visible: HashSet<PathBuf> = [root.clone()].into();
+        cache.set_pinned(&visible);
+        let mut walk = DirSizeWalk::default();
+        walk.sizes.insert(root.clone(), size);
+        for index in 0..10_000 {
+            walk.sizes.insert(root.join(format!("c{index}")), size);
+        }
+        cache.insert_walk(&root, &walk, &visible, &HashSet::new(), now);
+        for _ in 0..5 {
+            assert!(
+                cache.peek(&root).is_some(),
+                "visible walked directory was evicted by its own walk"
+            );
+            assert!(
+                plan_requests(&cache, now, std::slice::from_ref(&root)).is_empty(),
+                "the visible directory stays fresh: one walk across ticks"
+            );
+        }
+    }
+
+    #[test]
+    fn walk_filter_keeps_visible_children_and_drops_unexpanded_descendants() {
+        let mut cache = DirSizeCache::new();
+        let now = Instant::now();
+        let root = PathBuf::from("/repo");
+        let size = DirSize {
+            total: 1,
+            entries: 1,
+            capped: false,
+            partial: false,
+        };
+        let mut walk = DirSizeWalk::default();
+        walk.sizes.insert(root.clone(), size);
+        let mut visible = HashSet::new();
+        visible.insert(root.clone());
+        for child in 0..10 {
+            let child_path = root.join(format!("child{child}"));
+            walk.sizes.insert(child_path.clone(), size);
+            visible.insert(child_path.clone());
+            for grandchild in 0..1_000 {
+                walk.sizes
+                    .insert(child_path.join(format!("g{grandchild}")), size);
+            }
+        }
+        let expanded: HashSet<PathBuf> = [root.clone()].into();
+        cache.set_pinned(&visible);
+        cache.insert_walk(&root, &walk, &visible, &expanded, now);
+        for path in &visible {
+            assert!(
+                cache.peek(path).is_some(),
+                "visible entry {} was evicted by one walk",
+                path.display()
+            );
+        }
+        assert_eq!(
+            cache.len(),
+            11,
+            "only the root and its immediate children are cached"
+        );
+    }
+
+    #[test]
     fn worker_walks_once_and_reports_results() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("sub")).unwrap();
