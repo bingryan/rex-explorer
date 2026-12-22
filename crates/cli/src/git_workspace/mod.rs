@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 
 use rex_explorer_core::git::compare::{COMPARE_PAGE_SIZE, CompareTarget};
-use rex_explorer_core::git::diff::DiffPair;
+use rex_explorer_core::git::diff::{DiffPair, DiffSide};
 use rex_explorer_core::git::in_progress::detect as detect_in_progress;
 use rex_explorer_core::git::patch::{LineRef, PatchOp, PatchSource};
 use rex_explorer_core::git::repo::{Head, Oid, RepoPath, RepoStamp, discover};
@@ -1070,6 +1070,17 @@ fn perform_action(
             };
             open_file_history(state, path)
         }
+        render::ChangesAction::Blame => {
+            let ViewState::FileDiff { pair, path, .. } = &state.view else {
+                return false;
+            };
+            let path = path.clone();
+            let rev = match &pair.new {
+                DiffSide::Rev(oid) => Some(oid.clone()),
+                _ => None,
+            };
+            open_blame(state, path, rev)
+        }
         render::ChangesAction::Back => state.back(),
         render::ChangesAction::Commit => {
             if !in_changes {
@@ -1673,6 +1684,19 @@ fn perform_commit_action(
             };
             open_file_history(state, path)
         }
+        render::CommitAction::Blame => {
+            let Some(detail) = state.commit.detail.as_ref() else {
+                return false;
+            };
+            let Some(path) = state
+                .selected_commit_file()
+                .map(|change| change.path.clone())
+            else {
+                return false;
+            };
+            let rev = Some(detail.commit.id.clone());
+            open_blame(state, path, rev)
+        }
         render::CommitAction::Parent(index) => {
             let Some(parent) = state
                 .commit
@@ -1825,6 +1849,117 @@ fn perform_checkout_branch(
     true
 }
 
+/// Push the Blame view for `path` at `rev` (or the working tree).
+fn open_blame(state: &mut GitWorkspaceState, path: RepoPath, rev: Option<Oid>) -> bool {
+    let cache_key = (state.repo.root.clone(), rev.clone(), path.clone());
+    let cached = state
+        .blame_cache
+        .get(&cache_key)
+        .and_then(|(cached_generation, data)| {
+            (rev.is_some() || *cached_generation == state.generation).then(|| data.clone())
+        });
+    state.blame = match cached {
+        Some(data) => state::BlameState {
+            path: Some(path.clone()),
+            rev: rev.clone(),
+            data: Some(data),
+            loading: false,
+            error: None,
+            generation: Some(state.generation),
+        },
+        None => state::BlameState {
+            path: Some(path.clone()),
+            rev: rev.clone(),
+            loading: true,
+            ..Default::default()
+        },
+    };
+    state.push_view(ViewState::Blame {
+        path,
+        rev,
+        selected_line: None,
+        scroll: 0,
+    });
+    if state.blame.data.is_some() {
+        state.resolve_blame_selection();
+    }
+    true
+}
+
+fn perform_blame_action(state: &mut GitWorkspaceState, action: render::BlameAction) -> bool {
+    match action {
+        render::BlameAction::OpenDiff => {
+            let Some(line) = state.selected_blame_line().cloned() else {
+                return false;
+            };
+            if line.uncommitted {
+                let old = line
+                    .previous
+                    .as_ref()
+                    .map(|previous| DiffSide::Rev(previous.commit.clone()))
+                    .unwrap_or(DiffSide::Empty);
+                state.push_view(ViewState::FileDiff {
+                    pair: DiffPair {
+                        old,
+                        new: DiffSide::WorkTree,
+                    },
+                    path: line.path,
+                    scroll: 0,
+                });
+            } else {
+                let old = line
+                    .previous
+                    .as_ref()
+                    .map(|previous| DiffSide::Rev(previous.commit.clone()))
+                    .unwrap_or(DiffSide::Empty);
+                state.push_view(ViewState::FileDiff {
+                    pair: DiffPair {
+                        old,
+                        new: DiffSide::Rev(line.commit),
+                    },
+                    path: line.path,
+                    scroll: 0,
+                });
+            }
+            true
+        }
+        render::BlameAction::BlameParent => {
+            let Some(previous) = state
+                .selected_blame_line()
+                .and_then(|line| line.previous.clone())
+            else {
+                return false;
+            };
+            open_blame(state, previous.path, Some(previous.commit))
+        }
+        render::BlameAction::OpenCommit => {
+            let Some(oid) = state
+                .selected_blame_line()
+                .filter(|line| !line.uncommitted)
+                .map(|line| line.commit.clone())
+            else {
+                return false;
+            };
+            if state
+                .commit
+                .detail
+                .as_ref()
+                .is_none_or(|detail| detail.commit.id != oid)
+            {
+                state.commit = state::CommitViewState::default();
+                state.commit.loading = true;
+            }
+            state.push_view(ViewState::Commit {
+                id: oid,
+                selected_file: None,
+                scroll: 0,
+            });
+            true
+        }
+        render::BlameAction::Back => state.back(),
+    }
+}
+
 /// Push the File History view for `path`, resetting its query when the path
 /// or repository generation changed.
 fn open_file_history(state: &mut GitWorkspaceState, path: RepoPath) -> bool {
@@ -1881,6 +2016,12 @@ fn perform_history_action(state: &mut GitWorkspaceState, action: render::History
                 scroll: 0,
             });
             true
+        }
+        render::HistoryAction::Blame => {
+            let Some(entry) = state.selected_history_entry().cloned() else {
+                return false;
+            };
+            open_blame(state, entry.path, Some(entry.commit.id))
         }
         render::HistoryAction::Back => state.back(),
     }
@@ -2200,6 +2341,7 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
     let mut submitted_history: Option<(u64, RepoPath, usize)> = None;
     let mut submitted_blob: Option<(u64, Oid, RepoPath)> = None;
     let mut submitted_branch_compare: Option<(u64, String, String, usize)> = None;
+    let mut submitted_blame: Option<(u64, Option<Oid>, RepoPath)> = None;
     let mut queued_navigates: Vec<socket::ControlMessage> = Vec::new();
     let mut last_needs_changes = false;
     let mut view_read_in_flight = false;
@@ -2524,6 +2666,57 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                             query_redraw = true;
                         }
                     }
+                }
+            }
+        }
+        if let ViewState::Blame { path, rev, .. } = &state.view {
+            let path = path.clone();
+            let rev = rev.clone();
+            let key_mismatch = state.blame.path.as_ref() != Some(&path) || state.blame.rev != rev;
+            let stale_worktree = rev.is_none() && state.blame.generation != Some(state.generation);
+            if key_mismatch || stale_worktree {
+                let cache_key = (state.repo.root.clone(), rev.clone(), path.clone());
+                let cached =
+                    state
+                        .blame_cache
+                        .get(&cache_key)
+                        .and_then(|(cached_generation, data)| {
+                            (rev.is_some() || *cached_generation == state.generation)
+                                .then(|| data.clone())
+                        });
+                if let Some(data) = cached {
+                    state.blame = state::BlameState {
+                        path: Some(path.clone()),
+                        rev: rev.clone(),
+                        data: Some(data),
+                        loading: false,
+                        error: None,
+                        generation: Some(state.generation),
+                    };
+                    state.resolve_blame_selection();
+                    let (rows, _) = crate::viewer::terminal_size().unwrap_or((24, 80));
+                    state.reveal_selected_blame(render::blame_list_height(rows));
+                } else {
+                    state.blame = state::BlameState {
+                        path: Some(path.clone()),
+                        rev: rev.clone(),
+                        loading: true,
+                        ..Default::default()
+                    };
+                }
+                query_redraw = true;
+            }
+            if state.blame.loading {
+                let key = (state.generation, rev.clone(), path.clone());
+                if submitted_blame.as_ref() != Some(&key)
+                    && reader.submit(ops::ReadJob::Blame {
+                        generation: state.generation,
+                        repo: state.repo.clone(),
+                        path: path.clone(),
+                        rev: rev.clone(),
+                    })
+                {
+                    submitted_blame = Some(key);
                 }
             }
         }
@@ -2897,6 +3090,53 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                             query_redraw = true;
                         }
                     }
+                }
+                ops::ReadResult::Blame {
+                    generation,
+                    repo_root,
+                    path,
+                    rev,
+                    result,
+                } => {
+                    if submitted_blame
+                        .as_ref()
+                        .is_some_and(|(g, r, p)| *g == generation && r == &rev && p == &path)
+                    {
+                        submitted_blame = None;
+                    }
+                    if generation != state.generation || repo_root != state.repo.root {
+                        continue;
+                    }
+                    if !matches!(&state.view, ViewState::Blame { path: view_path, rev: view_rev, .. }
+                        if view_path == &path && view_rev == &rev)
+                    {
+                        continue;
+                    }
+                    match result {
+                        Ok(data) => {
+                            state.blame_cache.insert(
+                                (state.repo.root.clone(), rev.clone(), path.clone()),
+                                (generation, data.clone()),
+                            );
+                            state.blame = state::BlameState {
+                                path: Some(path),
+                                rev,
+                                data: Some(data),
+                                loading: false,
+                                error: None,
+                                generation: Some(generation),
+                            };
+                            state.resolve_blame_selection();
+                            let (rows, _) = crate::viewer::terminal_size().unwrap_or((24, 80));
+                            state.reveal_selected_blame(render::blame_list_height(rows));
+                        }
+                        Err(error) => {
+                            state.blame.loading = false;
+                            state.blame.generation = Some(generation);
+                            state.blame.error = Some(error);
+                        }
+                    }
+                    query_redraw = true;
                 }
                 ops::ReadResult::BranchCompare {
                     generation,
@@ -3809,6 +4049,37 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                                     redraw = true;
                                 }
                             }
+                        } else if matches!(state.view, ViewState::Blame { .. }) {
+                            if let Some(action) =
+                                render::blame_action_at(&state, cols, click.row, click.col)
+                            {
+                                redraw = perform_blame_action(&mut state, action);
+                            } else if let Some(oid) =
+                                render::blame_gutter_at(&state, cols, rows, click.row, click.col)
+                            {
+                                if state
+                                    .commit
+                                    .detail
+                                    .as_ref()
+                                    .is_none_or(|detail| detail.commit.id != oid)
+                                {
+                                    state.commit = state::CommitViewState::default();
+                                    state.commit.loading = true;
+                                }
+                                state.push_view(ViewState::Commit {
+                                    id: oid,
+                                    selected_file: None,
+                                    scroll: 0,
+                                });
+                                redraw = true;
+                            } else if let Some(line) =
+                                render::blame_row_line(&state, rows, click.row)
+                                && let ViewState::Blame { selected_line, .. } = &mut state.view
+                                && *selected_line != Some(line)
+                            {
+                                *selected_line = Some(line);
+                                redraw = true;
+                            }
                         } else if matches!(state.view, ViewState::Blob { .. })
                             && render::blob_back_at(cols, click.row, click.col)
                         {
@@ -3896,6 +4167,10 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                             let changed = state.move_worktree_selection(delta);
                             state.reveal_selected_worktree(render::worktrees_list_height(rows));
                             changed
+                        } else if matches!(state.view, ViewState::Blame { .. }) {
+                            let changed = state.move_blame_selection(delta);
+                            state.reveal_selected_blame(render::blame_list_height(rows));
+                            changed
                         } else if matches!(state.view, ViewState::BranchCompare { .. }) {
                             let tab = match &state.view {
                                 ViewState::BranchCompare { tab, .. } => *tab,
@@ -3976,6 +4251,8 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                             perform_branch_compare_action(&mut state, action)
                         } else if matches!(state.view, ViewState::History { .. }) {
                             perform_history_action(&mut state, render::HistoryAction::OpenCommit)
+                        } else if matches!(state.view, ViewState::Blame { .. }) {
+                            perform_blame_action(&mut state, render::BlameAction::OpenDiff)
                         } else if matches!(state.view, ViewState::Blob { .. }) {
                             false
                         } else {
@@ -4085,7 +4362,9 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                         }
                     }
                     input::Intent::Prune => {
-                        if matches!(state.view, ViewState::Worktrees { .. }) {
+                        if matches!(state.view, ViewState::Blame { .. }) {
+                            perform_blame_action(&mut state, render::BlameAction::BlameParent)
+                        } else if matches!(state.view, ViewState::Worktrees { .. }) {
                             perform_worktrees_action(
                                 &mut state,
                                 &writer,
@@ -5748,5 +6027,178 @@ mod branch_compare_mod_tests {
                 if base == "feature" && target == "HEAD"
         ));
         assert!(state.branch_compare.loading);
+    }
+}
+
+#[cfg(test)]
+mod blame_mod_tests {
+    use super::*;
+    use rex_explorer_core::git::blame::{Blame, BlameLine, BlamePrevious};
+    use rex_explorer_core::git::repo::RepositoryContext;
+    use std::path::PathBuf;
+
+    fn repo() -> RepositoryContext {
+        RepositoryContext {
+            root: PathBuf::from("/tmp/myrepo"),
+            git_dir: PathBuf::from("/tmp/myrepo/.git"),
+            head: Head::Branch("main".into()),
+            upstream: None,
+        }
+    }
+
+    fn oid(c: char) -> Oid {
+        Oid::new(&c.to_string().repeat(40)).unwrap()
+    }
+
+    fn state_with_blame() -> GitWorkspaceState {
+        let previous = BlamePrevious {
+            commit: oid('b'),
+            path: RepoPath::new("old.rs").unwrap(),
+        };
+        let mut state = GitWorkspaceState::with_view(
+            repo(),
+            ViewState::Blame {
+                path: RepoPath::new("a.rs").unwrap(),
+                rev: Some(oid('c')),
+                selected_line: Some(1),
+                scroll: 0,
+            },
+        );
+        state.blame = state::BlameState {
+            path: Some(RepoPath::new("a.rs").unwrap()),
+            rev: Some(oid('c')),
+            data: Some(Blame {
+                path: RepoPath::new("a.rs").unwrap(),
+                rev: Some(oid('c')),
+                lines: vec![
+                    BlameLine {
+                        commit: oid('c'),
+                        original_line: 1,
+                        final_line: 1,
+                        author: "Ada".into(),
+                        author_time: 0,
+                        summary: "s".into(),
+                        path: RepoPath::new("a.rs").unwrap(),
+                        previous: Some(previous),
+                        uncommitted: false,
+                        content: "line".into(),
+                    },
+                    BlameLine {
+                        commit: oid('0'),
+                        original_line: 2,
+                        final_line: 2,
+                        author: "Not Committed Yet".into(),
+                        author_time: 0,
+                        summary: "s".into(),
+                        path: RepoPath::new("a.rs").unwrap(),
+                        previous: None,
+                        uncommitted: true,
+                        content: "new".into(),
+                    },
+                ],
+            }),
+            loading: false,
+            error: None,
+            generation: Some(0),
+        };
+        state
+    }
+
+    #[test]
+    fn blame_actions_push_diff_parent_blame_and_commit() {
+        let mut state = state_with_blame();
+        assert!(perform_blame_action(
+            &mut state,
+            render::BlameAction::OpenDiff
+        ));
+        assert!(matches!(
+            &state.view,
+            ViewState::FileDiff { pair, path, .. }
+                if pair.old == DiffSide::Rev(oid('b'))
+                    && pair.new == DiffSide::Rev(oid('c'))
+                    && path == &RepoPath::new("a.rs").unwrap()
+        ));
+        assert!(state.back());
+        assert!(perform_blame_action(
+            &mut state,
+            render::BlameAction::OpenCommit
+        ));
+        assert!(matches!(&state.view, ViewState::Commit { id, .. } if id == &oid('c')));
+        assert!(state.back());
+        assert!(perform_blame_action(
+            &mut state,
+            render::BlameAction::BlameParent
+        ));
+        assert!(matches!(
+            &state.view,
+            ViewState::Blame { path, rev: Some(rev), .. }
+                if path == &RepoPath::new("old.rs").unwrap() && rev == &oid('b')
+        ));
+        assert!(state.blame.loading);
+    }
+
+    #[test]
+    fn uncommitted_blame_line_opens_worktree_diff() {
+        let mut state = state_with_blame();
+        if let ViewState::Blame { selected_line, .. } = &mut state.view {
+            *selected_line = Some(2);
+        }
+        assert!(perform_blame_action(
+            &mut state,
+            render::BlameAction::OpenDiff
+        ));
+        assert!(matches!(
+            &state.view,
+            ViewState::FileDiff { pair, .. }
+                if pair.old == DiffSide::Empty && pair.new == DiffSide::WorkTree
+        ));
+        assert!(!perform_blame_action(
+            &mut state,
+            render::BlameAction::OpenCommit
+        ));
+    }
+
+    #[test]
+    fn navigation_back_across_history_blame_and_compare_restores_each_view() {
+        let mut state = GitWorkspaceState::with_view(
+            repo(),
+            ViewState::Changes {
+                filter: ChangesFilter::All,
+                selected: None,
+                scroll: 0,
+            },
+        );
+        state.push_view(ViewState::History {
+            path: RepoPath::new("a.rs").unwrap(),
+            selected: None,
+            scroll: 2,
+        });
+        state.push_view(ViewState::Blame {
+            path: RepoPath::new("a.rs").unwrap(),
+            rev: None,
+            selected_line: Some(2),
+            scroll: 1,
+        });
+        state.push_view(ViewState::BranchCompare {
+            base: "main".into(),
+            target: "feature".into(),
+            tab: state::CompareTab::Direct,
+            selected_file: None,
+            selected_commit: None,
+            scroll: 3,
+        });
+        assert!(state.back());
+        assert!(matches!(
+            &state.view,
+            ViewState::Blame {
+                selected_line: Some(2),
+                scroll: 1,
+                ..
+            }
+        ));
+        assert!(state.back());
+        assert!(matches!(&state.view, ViewState::History { scroll: 2, .. }));
+        assert!(state.back());
+        assert!(matches!(&state.view, ViewState::Changes { .. }));
     }
 }

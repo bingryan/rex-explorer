@@ -12,6 +12,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use rex_explorer_core::git::GitError;
+use rex_explorer_core::git::blame::{Blame, blame};
 use rex_explorer_core::git::commit::{CommitDetail, CommitPage, LogQuery, log_page, show};
 use rex_explorer_core::git::compare::{
     BranchCompare, BranchCompareQuery, CompareTarget, compare_changes, compare_with,
@@ -775,6 +776,12 @@ pub enum ReadJob {
         page: usize,
         limit: usize,
     },
+    Blame {
+        generation: u64,
+        repo: RepositoryContext,
+        path: RepoPath,
+        rev: Option<Oid>,
+    },
 }
 
 /// Result of one background read.
@@ -849,6 +856,13 @@ pub enum ReadResult {
         target: String,
         page: usize,
         result: Result<BranchCompare, String>,
+    },
+    Blame {
+        generation: u64,
+        repo_root: PathBuf,
+        path: RepoPath,
+        rev: Option<Oid>,
+        result: Result<Blame, String>,
     },
 }
 
@@ -1051,6 +1065,23 @@ impl GitReader {
                             repo_root,
                             rev,
                             path,
+                            result,
+                        }
+                    }
+                    ReadJob::Blame {
+                        generation,
+                        repo,
+                        path,
+                        rev,
+                    } => {
+                        let repo_root = repo.root.clone();
+                        let result =
+                            blame(&repo, &path, rev.as_ref()).map_err(|error| error.to_string());
+                        ReadResult::Blame {
+                            generation,
+                            repo_root,
+                            path,
+                            rev,
                             result,
                         }
                     }

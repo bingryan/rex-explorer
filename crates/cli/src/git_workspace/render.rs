@@ -6,6 +6,7 @@
 //! blank row between regions, every row ends with `ESC[K`. Dynamic text passes
 //! through [`sanitize_terminal_line`] before any styling is added.
 
+use rex_explorer_core::git::blame::BlameLine;
 use rex_explorer_core::git::commit::{CommitDetail, GitCommit};
 use rex_explorer_core::git::compare::BranchCompare;
 use rex_explorer_core::git::in_progress::InProgressKind;
@@ -77,6 +78,11 @@ pub const BRANCH_COMPARE_TABS_ROW: usize = 4;
 pub const BRANCH_COMPARE_ACTIONS_ROW: usize = 5;
 pub const BRANCH_COMPARE_ERROR_ROW: usize = 6;
 pub const BRANCH_COMPARE_LIST_START: usize = 7;
+/// Fixed rows of the Blame view.
+pub const BLAME_HEADER_ROW: usize = 3;
+pub const BLAME_ACTIONS_ROW: usize = 4;
+pub const BLAME_ERROR_ROW: usize = 5;
+pub const BLAME_LIST_START: usize = 6;
 const BRANCH_GLYPH: &str = "\u{e725}";
 const TAG_GLYPH: &str = "\u{f02b}";
 const MERGE_GLYPH: &str = "\u{f419}";
@@ -93,6 +99,7 @@ pub enum ChangesAction {
     Amend,
     OpenDiff,
     History,
+    Blame,
     Back,
 }
 
@@ -108,6 +115,7 @@ pub enum CommitAction {
     CopySha,
     OpenDiff,
     History,
+    Blame,
     Amend,
     Parent(usize),
     CompareHead,
@@ -128,12 +136,21 @@ pub enum CompareAction {
 pub enum HistoryAction {
     OpenCommit,
     ViewFile,
+    Blame,
     Back,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BranchCompareAction {
     OpenDiff,
+    OpenCommit,
+    Back,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlameAction {
+    OpenDiff,
+    BlameParent,
     OpenCommit,
     Back,
 }
@@ -565,6 +582,9 @@ fn footer_content(state: &GitWorkspaceState, cols: usize, palette: Palette) -> S
             }
             _ => "Enter diff · click tabs · b back · r refresh · q close".to_string(),
         },
+        ViewState::Blame { .. } => {
+            "Enter diff · p parent blame · b back · r refresh · q close".to_string()
+        }
     };
     palette.dim(&truncate_plain(&hint, width))
 }
@@ -579,6 +599,7 @@ fn action_hints(actions: &[(ChangesAction, String, bool)]) -> String {
                     action,
                     ChangesAction::Amend
                         | ChangesAction::History
+                        | ChangesAction::Blame
                         | ChangesAction::StageMode
                         | ChangesAction::UnstageMode
                         | ChangesAction::DiscardMode
@@ -594,7 +615,7 @@ fn action_hints(actions: &[(ChangesAction, String, bool)]) -> String {
             | ChangesAction::Amend => "",
             ChangesAction::Commit => "c commit",
             ChangesAction::OpenDiff => "Enter diff",
-            ChangesAction::History => "",
+            ChangesAction::History | ChangesAction::Blame => "",
             ChangesAction::Back => "b back",
         })
         .collect();
@@ -781,7 +802,9 @@ pub fn changes_action_enabled(state: &GitWorkspaceState, action: ChangesAction) 
             .is_some_and(|status| !status.staged.is_empty()),
         ChangesAction::Amend => state.amend_enabled(),
         ChangesAction::OpenDiff => selected.is_some(),
-        ChangesAction::History => matches!(state.view, ViewState::FileDiff { .. }),
+        ChangesAction::History | ChangesAction::Blame => {
+            matches!(state.view, ViewState::FileDiff { .. })
+        }
         ChangesAction::Back => matches!(state.view, ViewState::FileDiff { .. }),
     }
 }
@@ -2573,6 +2596,7 @@ fn file_diff_action_list(state: &GitWorkspaceState) -> Vec<(ChangesAction, Strin
     }
     push_mode_actions(&mut list, state);
     list.push((ChangesAction::History, "History".to_string(), true));
+    list.push((ChangesAction::Blame, "Blame".to_string(), true));
     list.push((ChangesAction::Back, "Back".to_string(), true));
     list
 }
@@ -2600,7 +2624,10 @@ fn file_diff_actions_layout(
         if *enabled {
             if matches!(
                 action,
-                ChangesAction::Stage | ChangesAction::Back | ChangesAction::History
+                ChangesAction::Stage
+                    | ChangesAction::Back
+                    | ChangesAction::History
+                    | ChangesAction::Blame
             ) {
                 content.push_str(&palette.accent(label));
             } else {
@@ -3555,6 +3582,11 @@ fn commit_action_list(state: &GitWorkspaceState) -> Vec<(CommitAction, String, b
         "History".to_string(),
         has_detail && state.selected_commit_file().is_some(),
     ));
+    list.push((
+        CommitAction::Blame,
+        "Blame".to_string(),
+        has_detail && state.selected_commit_file().is_some(),
+    ));
     if let Some(detail) = &state.commit.detail {
         for (index, parent) in detail.commit.parents.iter().enumerate() {
             list.push((
@@ -3591,7 +3623,10 @@ fn commit_actions_layout(
         if *enabled {
             if matches!(
                 action,
-                CommitAction::OpenDiff | CommitAction::Back | CommitAction::History
+                CommitAction::OpenDiff
+                    | CommitAction::Back
+                    | CommitAction::History
+                    | CommitAction::Blame
             ) {
                 content.push_str(&palette.accent(label));
             } else {
@@ -3993,8 +4028,9 @@ fn history_action_list(state: &GitWorkspaceState) -> Vec<(HistoryAction, &'stati
     let has = state.selected_history_entry().is_some();
     vec![
         (HistoryAction::OpenCommit, "Open commit", has),
-        (HistoryAction::ViewFile, "View file at this revision", has),
         (HistoryAction::Back, "Back", true),
+        (HistoryAction::ViewFile, "View file at this revision", has),
+        (HistoryAction::Blame, "Blame at this revision", has),
     ]
 }
 
@@ -4019,7 +4055,10 @@ fn history_actions_layout(
         }
         spans.push((*action, col, col + len));
         if *enabled {
-            if matches!(action, HistoryAction::OpenCommit | HistoryAction::Back) {
+            if matches!(
+                action,
+                HistoryAction::OpenCommit | HistoryAction::Blame | HistoryAction::Back
+            ) {
                 content.push_str(&palette.accent(label));
             } else {
                 content.push_str(label);
@@ -4441,6 +4480,332 @@ fn blob_body(state: &GitWorkspaceState, cols: usize, rows: usize, palette: Palet
     out
 }
 
+fn blame_action_list(state: &GitWorkspaceState) -> Vec<(BlameAction, &'static str, bool)> {
+    let line = state.selected_blame_line();
+    let has_line = line.is_some();
+    let committed = line.is_some_and(|line| !line.uncommitted);
+    let has_previous = line.is_some_and(|line| line.previous.is_some());
+    vec![
+        (BlameAction::OpenDiff, "Open diff", has_line),
+        (BlameAction::BlameParent, "Blame parent", has_previous),
+        (BlameAction::OpenCommit, "Open commit", committed),
+        (BlameAction::Back, "Back", true),
+    ]
+}
+
+fn blame_actions_layout(
+    state: &GitWorkspaceState,
+    cols: usize,
+    palette: Palette,
+) -> (String, Vec<(BlameAction, usize, usize)>) {
+    let width = content_width(cols);
+    let pad = pad_len(cols);
+    let max_col = pad + width;
+    let mut content = String::new();
+    let mut spans = Vec::new();
+    let mut col = pad;
+    let actions = blame_action_list(state);
+    let total = actions.len();
+    for (index, (action, label, enabled)) in actions.iter().enumerate() {
+        let len = chars_len(label);
+        let sep_len = if index + 1 < total { 3 } else { 0 };
+        if col + len + sep_len > max_col {
+            break;
+        }
+        spans.push((*action, col, col + len));
+        if *enabled {
+            if matches!(action, BlameAction::OpenDiff | BlameAction::Back) {
+                content.push_str(&palette.accent(label));
+            } else {
+                content.push_str(label);
+            }
+        } else {
+            content.push_str(&palette.dim(label));
+        }
+        col += len;
+        if index + 1 < total {
+            content.push_str(&palette.dim(" · "));
+            col += 3;
+        }
+    }
+    (content, spans)
+}
+
+pub fn blame_action_at(
+    state: &GitWorkspaceState,
+    cols: usize,
+    row: usize,
+    col: usize,
+) -> Option<BlameAction> {
+    if row != BLAME_ACTIONS_ROW {
+        return None;
+    }
+    let (_, spans) = blame_actions_layout(state, cols, Palette::new(ColorDepth::None));
+    spans
+        .into_iter()
+        .find(|(action, start, end)| {
+            col >= *start
+                && col < *end
+                && blame_action_list(state)
+                    .iter()
+                    .any(|(candidate, _, enabled)| candidate == action && *enabled)
+        })
+        .map(|(action, _, _)| action)
+}
+
+fn blame_header_content(state: &GitWorkspaceState, cols: usize, palette: Palette) -> String {
+    let width = content_width(cols);
+    let ViewState::Blame { path, rev, .. } = &state.view else {
+        return String::new();
+    };
+    let path_text = sanitize_terminal_line(&path.display_lossy());
+    let mut out = String::new();
+    let mut used = 0usize;
+    push_fitted(palette, &mut out, &mut used, width, &path_text, Style::Bold);
+    match rev {
+        Some(rev) => {
+            push_fitted(palette, &mut out, &mut used, width, "  @ ", Style::Meta);
+            push_fitted(
+                palette,
+                &mut out,
+                &mut used,
+                width,
+                &short_sha(rev),
+                Style::Sha,
+            );
+        }
+        None => {
+            push_fitted(
+                palette,
+                &mut out,
+                &mut used,
+                width,
+                "  (working tree)",
+                Style::Meta,
+            );
+        }
+    }
+    if let Some(blame) = &state.blame.data {
+        push_fitted(palette, &mut out, &mut used, width, "  ", Style::Meta);
+        let count = blame.lines.len();
+        let label = if count == 1 {
+            "1 line".to_string()
+        } else {
+            format!("{count} lines")
+        };
+        push_fitted(palette, &mut out, &mut used, width, &label, Style::Meta);
+    }
+    out
+}
+
+pub fn blame_list_height(rows: usize) -> usize {
+    let rows = rows.max(1);
+    let body_rows = if rows >= 2 { rows - 1 } else { rows };
+    body_rows.saturating_sub(BLAME_LIST_START)
+}
+
+fn blame_scroll(state: &GitWorkspaceState) -> usize {
+    match &state.view {
+        ViewState::Blame { scroll, .. } => *scroll,
+        _ => 0,
+    }
+}
+
+fn blame_gutter_width(state: &GitWorkspaceState, cols: usize) -> usize {
+    if shows_metadata_column(cols) {
+        7 + 1 + 10 + 1 + 4 + 3
+    } else if shows_refs(cols) {
+        let uncommitted = state
+            .blame
+            .data
+            .as_ref()
+            .is_some_and(|blame| blame.lines.iter().any(|line| line.uncommitted));
+        if uncommitted { 13 + 3 } else { 7 + 3 }
+    } else {
+        0
+    }
+}
+
+fn blame_gutter_text(
+    state: &GitWorkspaceState,
+    line: &BlameLine,
+    previous_commit: Option<&Oid>,
+    cols: usize,
+    palette: Palette,
+) -> String {
+    let width = blame_gutter_width(state, cols);
+    if width == 0 {
+        return String::new();
+    }
+    let sep_len = 3;
+    let body_width = width - sep_len;
+    if previous_commit == Some(&line.commit) {
+        return format!("{}{}", " ".repeat(body_width), palette.dim(" │ "));
+    }
+    if line.uncommitted {
+        let text = truncate_plain("Not committed", body_width);
+        let pad = body_width.saturating_sub(chars_len(&text));
+        return format!(
+            "{}{}{}",
+            " ".repeat(pad),
+            palette.meta(&text),
+            palette.dim(" │ ")
+        );
+    }
+    let sha = short_sha(&line.commit);
+    if shows_metadata_column(cols) {
+        let author = truncate_plain(&sanitize_terminal_line(&line.author), 10);
+        let age = rel_time(chrono::Utc::now().timestamp(), line.author_time);
+        let age = truncate_plain(&age, 4);
+        format!(
+            "{}{} {}{} {}{}",
+            palette.sha(&format!("{sha:>7}")),
+            " ",
+            palette.author(&line.author, &format!("{author:<10}")),
+            " ",
+            palette.meta(&format!("{age:>4}")),
+            palette.dim(" │ "),
+        )
+    } else {
+        let pad = body_width.saturating_sub(chars_len(&sha));
+        format!(
+            "{}{}{}",
+            " ".repeat(pad),
+            palette.sha(&sha),
+            palette.dim(" │ ")
+        )
+    }
+}
+
+pub fn blame_row_line(state: &GitWorkspaceState, rows: usize, row: usize) -> Option<u32> {
+    if row < BLAME_LIST_START {
+        return None;
+    }
+    let height = blame_list_height(rows);
+    let offset = row - BLAME_LIST_START;
+    if offset >= height {
+        return None;
+    }
+    let index = blame_scroll(state) + offset;
+    state
+        .blame
+        .data
+        .as_ref()?
+        .lines
+        .get(index)
+        .map(|line| line.final_line)
+}
+
+/// Commit under the attribution gutter at `(row, col)`, when the line is
+/// committed (uncommitted lines have no commit to open).
+pub fn blame_gutter_at(
+    state: &GitWorkspaceState,
+    cols: usize,
+    rows: usize,
+    row: usize,
+    col: usize,
+) -> Option<Oid> {
+    let gutter = blame_gutter_width(state, cols);
+    if gutter == 0 {
+        return None;
+    }
+    let content_col = col.checked_sub(pad_len(cols))?;
+    if content_col >= gutter {
+        return None;
+    }
+    if row < BLAME_LIST_START {
+        return None;
+    }
+    let height = blame_list_height(rows);
+    let offset = row - BLAME_LIST_START;
+    if offset >= height {
+        return None;
+    }
+    let index = blame_scroll(state) + offset;
+    let line = state.blame.data.as_ref()?.lines.get(index)?;
+    (!line.uncommitted).then(|| line.commit.clone())
+}
+
+fn blame_body(
+    state: &GitWorkspaceState,
+    cols: usize,
+    rows: usize,
+    palette: Palette,
+) -> Vec<String> {
+    let rows = rows.max(1);
+    let body_rows = if rows >= 2 { rows - 1 } else { rows };
+    let target = body_rows.saturating_sub(BLAME_HEADER_ROW);
+    if target == 0 {
+        return Vec::new();
+    }
+    let width = content_width(cols);
+    let mut out: Vec<String> = Vec::with_capacity(target);
+    out.push(blame_header_content(state, cols, palette));
+    let (actions, _) = blame_actions_layout(state, cols, palette);
+    out.push(actions);
+    let error_row = state
+        .blame
+        .error
+        .as_ref()
+        .map(|error| {
+            let text = sanitize_terminal_line(error);
+            palette.notice(
+                NoticeKind::Error,
+                &truncate_plain(&format!("error: {text}"), width),
+            )
+        })
+        .unwrap_or_default();
+    out.push(error_row);
+    let max_lines = target.saturating_sub(out.len());
+    if max_lines > 0 {
+        if state.blame.loading && state.blame.data.is_none() {
+            out.push(palette.dim(&truncate_plain("Loading blame…", width)));
+        } else if state.blame.error.is_some() && state.blame.data.is_none() {
+            // The error row above already names it.
+        } else if let Some(blame) = &state.blame.data {
+            let scroll = blame_scroll(state);
+            let selected = state.selected_blame_line().map(|line| line.final_line);
+            let rel = match &state.view {
+                ViewState::Blame { path, .. } => path.display_lossy(),
+                _ => String::new(),
+            };
+            let contents: Vec<String> = blame
+                .lines
+                .iter()
+                .map(|line| sanitize_terminal_line(&line.content))
+                .collect();
+            let color = palette.depth() != ColorDepth::None;
+            let painted = crate::viewer::highlight_lines(&rel, &contents, scroll, max_lines, color);
+            let gutter_width = blame_gutter_width(state, cols);
+            let code_width = width.saturating_sub(gutter_width + 2);
+            for (offset, code) in painted.into_iter().enumerate() {
+                let index = scroll + offset;
+                let Some(line) = blame.lines.get(index) else {
+                    break;
+                };
+                let previous_commit = index
+                    .checked_sub(1)
+                    .and_then(|prev| blame.lines.get(prev))
+                    .map(|prev| &prev.commit);
+                let gutter = blame_gutter_text(state, line, previous_commit, cols, palette);
+                let is_selected = selected == Some(line.final_line);
+                let marker = if is_selected {
+                    palette.accent("› ")
+                } else {
+                    "  ".to_string()
+                };
+                let code = crate::viewer::clip_line(&code, code_width);
+                out.push(format!("{gutter}{marker}{code}"));
+            }
+        }
+    }
+    while out.len() < target {
+        out.push(String::new());
+    }
+    out.truncate(target);
+    out
+}
+
 /// Render one full frame at `cols` x `rows`. The frame starts with a clear +
 /// home cursor, then one row per line ending in `ESC[K`.
 pub fn render_frame(state: &GitWorkspaceState, cols: usize, rows: usize, color: bool) -> String {
@@ -4515,6 +4880,16 @@ pub fn render_frame_with_palette(
         }
     } else if matches!(state.view, ViewState::Commit { .. }) {
         for content in commit_body(state, cols, rows, palette) {
+            if body.len() >= body_rows {
+                break;
+            }
+            body.push(finish_row(&content, cols));
+        }
+        while body.len() < body_rows {
+            body.push(finish_row("", cols));
+        }
+    } else if matches!(state.view, ViewState::Blame { .. }) {
+        for content in blame_body(state, cols, rows, palette) {
             if body.len() >= body_rows {
                 break;
             }
@@ -5665,12 +6040,14 @@ mod tests {
         let plain = strip_ansi(&rows.join("\n"));
         assert!(plain.contains("commit no longer reachable"), "{plain}");
         let actions = strip_ansi(rows[COMMIT_ACTIONS_ROW]);
-        let back_col = actions.find("Back").unwrap();
+        let char_col = |needle: &str| actions[..actions.find(needle).unwrap()].chars().count();
+        let back_col = char_col("Back");
         assert_eq!(
             commit_action_at(&missing, 100, COMMIT_ACTIONS_ROW, back_col),
-            Some(CommitAction::Back)
+            Some(CommitAction::Back),
+            "actions={actions:?} back_col={back_col}"
         );
-        let diff_col = actions.find("Open diff").unwrap();
+        let diff_col = char_col("Open diff");
         assert_eq!(
             commit_action_at(&missing, 100, COMMIT_ACTIONS_ROW, diff_col),
             None,
@@ -7746,5 +8123,253 @@ mod branch_compare_view_tests {
         );
         assert!(text.contains("feature.txt"), "{text}");
         assert!(text.contains("main.txt"), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod blame_view_tests {
+    use super::*;
+    use crate::git_workspace::state::{BlameState, ChangesState};
+    use rex_explorer_core::git::blame::{Blame, BlameLine, BlamePrevious};
+    use rex_explorer_core::git::diff::{DiffPair, DiffSide};
+    use rex_explorer_core::git::repo::RepositoryContext;
+    use std::path::PathBuf;
+
+    fn oid(c: char) -> Oid {
+        Oid::new(&c.to_string().repeat(40)).unwrap()
+    }
+
+    fn line(
+        commit: char,
+        final_line: u32,
+        author: &str,
+        content: &str,
+        previous: Option<BlamePrevious>,
+        uncommitted: bool,
+    ) -> BlameLine {
+        BlameLine {
+            commit: oid(commit),
+            original_line: final_line,
+            final_line,
+            author: author.to_string(),
+            author_time: 1_704_067_200,
+            summary: "summary".into(),
+            path: RepoPath::new("src/lib.rs").unwrap(),
+            previous,
+            uncommitted,
+            content: content.to_string(),
+        }
+    }
+
+    fn blame_state() -> GitWorkspaceState {
+        let repo = RepositoryContext {
+            root: PathBuf::from("/tmp/myrepo"),
+            git_dir: PathBuf::from("/tmp/myrepo/.git"),
+            head: Head::Branch("main".into()),
+            upstream: None,
+        };
+        let previous = BlamePrevious {
+            commit: oid('b'),
+            path: RepoPath::new("src/lib.rs").unwrap(),
+        };
+        let data = Blame {
+            path: RepoPath::new("src/lib.rs").unwrap(),
+            rev: None,
+            lines: vec![
+                line('a', 1, "Ada", "fn one() {}", None, false),
+                line('a', 2, "Ada", "fn two() {}", None, false),
+                line(
+                    'b',
+                    3,
+                    "Grace",
+                    "fn three() {}",
+                    Some(previous.clone()),
+                    false,
+                ),
+                line(
+                    '0',
+                    4,
+                    "Not Committed Yet",
+                    "let x = 1;",
+                    Some(previous),
+                    true,
+                ),
+            ],
+        };
+        let mut state = GitWorkspaceState::with_view(
+            repo,
+            ViewState::Blame {
+                path: RepoPath::new("src/lib.rs").unwrap(),
+                rev: None,
+                selected_line: Some(3),
+                scroll: 0,
+            },
+        );
+        state.blame = BlameState {
+            path: Some(RepoPath::new("src/lib.rs").unwrap()),
+            rev: None,
+            data: Some(data),
+            loading: false,
+            error: None,
+            generation: Some(1),
+        };
+        state
+    }
+
+    fn plain(frame: &str) -> String {
+        let mut out = String::new();
+        let mut chars = frame.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\x1b' && chars.peek() == Some(&'[') {
+                chars.next();
+                for next in chars.by_ref() {
+                    if next.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+                continue;
+            }
+            out.push(ch);
+        }
+        out
+    }
+
+    #[test]
+    fn blame_view_renders_attribution_gutter_runs_and_width_tiers() {
+        let state = blame_state();
+        for cols in [60usize, 100, 160] {
+            let frame = render_frame(&state, cols, 16, false);
+            for row in frame.strip_prefix(CLEAR).unwrap_or(&frame).split("\r\n") {
+                assert!(row.ends_with("\x1b[K"), "row missing ESC[K: {row:?}");
+            }
+            let text = plain(&frame);
+            assert!(text.contains("Blame"), "{cols}: {text}");
+            assert!(text.contains("src/lib.rs"), "{cols}: {text}");
+            assert!(text.contains("(working tree)"), "{cols}: {text}");
+            assert!(text.contains("4 lines"), "{cols}: {text}");
+            assert!(text.contains("Open diff"), "{cols}: {text}");
+            assert!(text.contains("Blame parent"), "{cols}: {text}");
+            assert!(text.contains("Open commit"), "{cols}: {text}");
+            assert!(text.contains("Back"), "{cols}: {text}");
+            assert!(text.contains("fn one() {}"), "{cols}: {text}");
+            assert!(text.contains("fn three() {}"), "{cols}: {text}");
+            assert!(text.contains("Not committed"), "{cols}: {text}");
+            assert_eq!(text.matches("aaaaaaa").count(), 1, "{cols}: {text}");
+            assert_eq!(text.matches("bbbbbbb").count(), 1, "{cols}: {text}");
+        }
+        let wide = plain(&render_frame(&state, 160, 16, false));
+        assert!(wide.contains("Ada"), "{wide}");
+        assert!(wide.contains("Grace"), "{wide}");
+        assert_eq!(wide.matches("Ada").count(), 1, "{wide}");
+        let medium = plain(&render_frame(&state, 100, 16, false));
+        assert!(medium.contains("Ada"), "{medium}");
+        assert!(medium.contains("Grace"), "{medium}");
+        let narrow = plain(&render_frame(&state, 60, 16, false));
+        assert!(!narrow.contains("Ada"), "narrow drops author/age: {narrow}");
+        assert!(
+            !narrow.contains("Grace"),
+            "narrow drops author/age: {narrow}"
+        );
+        assert!(
+            narrow.contains("bbbbbbb"),
+            "narrow keeps short sha: {narrow}"
+        );
+    }
+
+    #[test]
+    fn blame_gutter_and_actions_are_hit_testable() {
+        let state = blame_state();
+        let cols = 100;
+        let rows = 16;
+        let frame = render_frame(&state, cols, rows, false);
+        let lines: Vec<&str> = frame
+            .strip_prefix(CLEAR)
+            .unwrap_or(&frame)
+            .split("\r\n")
+            .collect();
+        assert_eq!(blame_row_line(&state, rows, BLAME_LIST_START), Some(1));
+        assert_eq!(blame_row_line(&state, rows, BLAME_LIST_START + 3), Some(4));
+        assert_eq!(
+            blame_gutter_at(&state, cols, rows, BLAME_LIST_START, 3),
+            Some(oid('a'))
+        );
+        assert_eq!(
+            blame_gutter_at(&state, cols, rows, BLAME_LIST_START + 2, 3),
+            Some(oid('b'))
+        );
+        assert_eq!(
+            blame_gutter_at(&state, cols, rows, BLAME_LIST_START + 3, 3),
+            None,
+            "uncommitted line has no commit"
+        );
+        assert_eq!(
+            blame_gutter_at(&state, cols, rows, BLAME_LIST_START, 60),
+            None,
+            "code area is not the gutter"
+        );
+        let actions = plain(lines[BLAME_ACTIONS_ROW]);
+        let open_col = actions.find("Open diff").unwrap();
+        assert_eq!(
+            blame_action_at(&state, cols, BLAME_ACTIONS_ROW, open_col),
+            Some(BlameAction::OpenDiff)
+        );
+        let parent_col = actions.find("Blame parent").unwrap();
+        assert_eq!(
+            blame_action_at(&state, cols, BLAME_ACTIONS_ROW, parent_col),
+            Some(BlameAction::BlameParent)
+        );
+        let commit_col = actions.find("Open commit").unwrap();
+        assert_eq!(
+            blame_action_at(&state, cols, BLAME_ACTIONS_ROW, commit_col),
+            Some(BlameAction::OpenCommit)
+        );
+        let back_col = actions.find("Back").unwrap();
+        assert_eq!(
+            blame_action_at(&state, cols, BLAME_ACTIONS_ROW, back_col),
+            Some(BlameAction::Back)
+        );
+    }
+
+    #[test]
+    fn file_diff_commit_and_history_views_offer_blame_links() {
+        let repo = RepositoryContext {
+            root: PathBuf::from("/tmp/myrepo"),
+            git_dir: PathBuf::from("/tmp/myrepo/.git"),
+            head: Head::Branch("main".into()),
+            upstream: None,
+        };
+        let mut state = GitWorkspaceState::with_view(
+            repo,
+            ViewState::FileDiff {
+                pair: DiffPair {
+                    old: DiffSide::Rev(oid('a')),
+                    new: DiffSide::Rev(oid('b')),
+                },
+                path: RepoPath::new("src/lib.rs").unwrap(),
+                scroll: 0,
+            },
+        );
+        state.changes = ChangesState::default();
+        let actions = file_diff_action_list(&state);
+        assert!(
+            actions.iter().any(|(action, label, enabled)| {
+                *action == ChangesAction::Blame && label == "Blame" && *enabled
+            }),
+            "{actions:?}"
+        );
+        let history = history_action_list(&state);
+        assert!(
+            history
+                .iter()
+                .any(|(action, _, _)| *action == HistoryAction::Blame),
+            "{history:?}"
+        );
+        let commit = commit_action_list(&state);
+        assert!(
+            commit
+                .iter()
+                .any(|(action, label, _)| *action == CommitAction::Blame && label == "Blame"),
+            "{commit:?}"
+        );
     }
 }

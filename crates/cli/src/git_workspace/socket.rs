@@ -682,6 +682,12 @@ pub fn state_json(state: &GitWorkspaceState) -> Value {
             Some(format!("{base} ← {target}")),
             None,
         ),
+        ViewState::Blame { path, rev, .. } => (
+            "blame",
+            rev.as_ref().map(|oid| oid.as_str().to_string()),
+            Some(path.display_lossy()),
+            None,
+        ),
     };
     json!({
         "repo_root": state.repo.root.display().to_string(),

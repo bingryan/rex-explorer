@@ -41,6 +41,8 @@ pub struct BlameLine {
     pub previous: Option<BlamePrevious>,
     /// Working-tree line not committed yet (`0000...` commit).
     pub uncommitted: bool,
+    /// The source line text (without the leading tab).
+    pub content: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,7 +169,11 @@ fn parse_porcelain(raw: &[u8], requested: &RepoPath) -> Result<Vec<BlameLine>, G
                 .cloned()
                 .ok_or_else(|| parse_error("continuation line without commit header"))?
         };
+        let mut content = String::new();
         if i < lines.len() && lines[i].starts_with(b"\t") {
+            let raw = &lines[i][1..];
+            let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+            content = String::from_utf8_lossy(raw).into_owned();
             i += 1;
         }
         out.push(BlameLine {
@@ -180,6 +186,7 @@ fn parse_porcelain(raw: &[u8], requested: &RepoPath) -> Result<Vec<BlameLine>, G
             summary: meta.summary,
             path: meta.path,
             previous: meta.previous,
+            content,
         });
     }
     Ok(out)
@@ -312,6 +319,7 @@ mod tests {
         assert_eq!(lines[0].author, "Alice");
         assert_eq!(lines[0].original_line, 1);
         assert_eq!(lines[0].final_line, 1);
+        assert_eq!(lines[0].content, "one");
         assert!(lines[0].previous.is_none());
         assert!(!lines[0].uncommitted);
         assert_eq!(lines[1].original_line, 2);
@@ -341,6 +349,7 @@ mod tests {
         let lines = parse_porcelain(raw.as_bytes(), &path).unwrap();
         assert_eq!(lines.len(), 1);
         assert!(lines[0].uncommitted);
+        assert_eq!(lines[0].content, "new line");
         assert!(lines[0].previous.is_some());
     }
 }

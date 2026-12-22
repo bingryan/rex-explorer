@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
+use rex_explorer_core::git::blame::{Blame, BlameLine};
 use rex_explorer_core::git::commit::{CommitDetail, CommitPage, GitCommit};
 use rex_explorer_core::git::compare::{BranchCompare, CompareTarget};
 use rex_explorer_core::git::diff::{DiffPair, DiffSide, LoadedBlob};
@@ -99,6 +100,12 @@ pub enum ViewState {
         selected_commit: Option<Oid>,
         scroll: usize,
     },
+    Blame {
+        path: RepoPath,
+        rev: Option<Oid>,
+        selected_line: Option<u32>,
+        scroll: usize,
+    },
 }
 
 /// Which tab of the Branch Compare view is showing.
@@ -163,6 +170,7 @@ impl ViewState {
             ViewState::History { .. } => "File History",
             ViewState::Blob { .. } => "File",
             ViewState::BranchCompare { .. } => "Branch Compare",
+            ViewState::Blame { .. } => "Blame",
         }
     }
 
@@ -191,6 +199,10 @@ impl ViewState {
                 format!("{} @ {}", path.display_lossy(), short_oid(rev))
             }
             ViewState::BranchCompare { base, target, .. } => format!("{base} ← {target}"),
+            ViewState::Blame { path, rev, .. } => match rev {
+                Some(rev) => format!("{} @ {}", path.display_lossy(), short_oid(rev)),
+                None => format!("{} (working tree)", path.display_lossy()),
+            },
         }
     }
 }
@@ -423,6 +435,17 @@ pub struct BlobState {
     pub data: Option<LoadedBlob>,
     pub loading: bool,
     pub error: Option<String>,
+}
+
+/// Blame view query state.
+#[derive(Debug, Clone, Default)]
+pub struct BlameState {
+    pub path: Option<RepoPath>,
+    pub rev: Option<Oid>,
+    pub data: Option<Blame>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub generation: Option<u64>,
 }
 
 /// Branch Compare view query/preview state.
@@ -660,6 +683,11 @@ pub struct GitWorkspaceState {
     pub blob_cache: HashMap<(PathBuf, Oid, RepoPath), LoadedBlob>,
     /// Branch Compare view data.
     pub branch_compare: BranchCompareState,
+    /// Blame view data.
+    pub blame: BlameState,
+    /// Blame cache keyed by `(repo_root, rev, path)` with the generation it
+    /// was loaded under (immutable revisions are reused across generations).
+    pub blame_cache: HashMap<(PathBuf, Option<Oid>, RepoPath), (u64, Blame)>,
 }
 
 impl GitWorkspaceState {
@@ -693,6 +721,8 @@ impl GitWorkspaceState {
             blob: BlobState::default(),
             blob_cache: HashMap::new(),
             branch_compare: BranchCompareState::default(),
+            blame: BlameState::default(),
+            blame_cache: HashMap::new(),
         }
     }
 
@@ -749,6 +779,7 @@ impl GitWorkspaceState {
         self.history = HistoryState::default();
         self.blob = BlobState::default();
         self.branch_compare = BranchCompareState::default();
+        self.blame = BlameState::default();
     }
 
     pub fn bump_generation(&mut self) -> u64 {
@@ -816,7 +847,8 @@ impl GitWorkspaceState {
             | ViewState::Worktrees { scroll, .. }
             | ViewState::History { scroll, .. }
             | ViewState::Blob { scroll, .. }
-            | ViewState::BranchCompare { scroll, .. } => apply(scroll, delta),
+            | ViewState::BranchCompare { scroll, .. }
+            | ViewState::Blame { scroll, .. } => apply(scroll, delta),
             ViewState::Graph { top, .. } => apply(top, delta),
         }
     }
@@ -1501,6 +1533,109 @@ impl GitWorkspaceState {
         }
     }
 
+    /// Selected blame line (falls back to the first line).
+    pub fn selected_blame_line(&self) -> Option<&BlameLine> {
+        let ViewState::Blame { selected_line, .. } = &self.view else {
+            return None;
+        };
+        let lines = &self.blame.data.as_ref()?.lines;
+        if let Some(number) = selected_line
+            && let Some(line) = lines.iter().find(|line| line.final_line == *number)
+        {
+            return Some(line);
+        }
+        lines.first()
+    }
+
+    /// Default the blame selection to the first line; keep an existing
+    /// selection while that line still exists.
+    pub fn resolve_blame_selection(&mut self) {
+        let Some(first) = self
+            .blame
+            .data
+            .as_ref()
+            .and_then(|blame| blame.lines.first())
+            .map(|line| line.final_line)
+        else {
+            return;
+        };
+        let still_exists = match &self.view {
+            ViewState::Blame {
+                selected_line: Some(number),
+                ..
+            } => self
+                .blame
+                .data
+                .as_ref()
+                .is_some_and(|blame| blame.lines.iter().any(|line| line.final_line == *number)),
+            _ => false,
+        };
+        if !still_exists && let ViewState::Blame { selected_line, .. } = &mut self.view {
+            *selected_line = Some(first);
+        }
+    }
+
+    /// Move the blame line selection by `delta` lines.
+    pub fn move_blame_selection(&mut self, delta: isize) -> bool {
+        let Some(lines) = self.blame.data.as_ref().map(|blame| &blame.lines) else {
+            return false;
+        };
+        if lines.is_empty() {
+            return false;
+        }
+        let ViewState::Blame { selected_line, .. } = &self.view else {
+            return false;
+        };
+        let current = selected_line
+            .as_ref()
+            .and_then(|number| lines.iter().position(|line| line.final_line == *number));
+        let next = match current {
+            Some(index) if delta < 0 => index.saturating_sub(delta.unsigned_abs()),
+            Some(index) if delta > 0 => (index + delta as usize).min(lines.len() - 1),
+            Some(index) => index,
+            None => 0,
+        };
+        let number = lines[next].final_line;
+        let ViewState::Blame { selected_line, .. } = &mut self.view else {
+            return false;
+        };
+        if *selected_line == Some(number) {
+            return false;
+        }
+        *selected_line = Some(number);
+        true
+    }
+
+    /// Keep the selected blame line inside the visible window.
+    pub fn reveal_selected_blame(&mut self, height: usize) {
+        if height == 0 {
+            return;
+        }
+        let ViewState::Blame {
+            selected_line: Some(number),
+            ..
+        } = &self.view
+        else {
+            return;
+        };
+        let Some(index) = self.blame.data.as_ref().and_then(|blame| {
+            blame
+                .lines
+                .iter()
+                .position(|line| line.final_line == *number)
+        }) else {
+            return;
+        };
+        let ViewState::Blame { scroll, .. } = &mut self.view else {
+            return;
+        };
+        if index < *scroll {
+            *scroll = index;
+        } else if index >= *scroll + height {
+            *scroll = index + 1 - height;
+        }
+    }
+
     /// Summary counts and line stats for the Compare view.
     pub fn compare_summary(&self) -> (usize, u32, u32) {
         let Some(files) = &self.compare.files else {
@@ -1638,6 +1773,23 @@ impl GitWorkspaceState {
                 && let Some(change) = files.iter().find(|change| &change.path == path)
             {
                 return change.old_path.clone();
+            }
+        }
+        if let Some(blame) = &self.blame.data
+            && let DiffSide::Rev(new_oid) = &pair.new
+        {
+            let old_oid = match &pair.old {
+                DiffSide::Rev(oid) => Some(oid),
+                _ => None,
+            };
+            if let Some(line) = blame.lines.iter().find(|line| {
+                &line.commit == new_oid
+                    && &line.path == path
+                    && line.previous.as_ref().is_some_and(|previous| {
+                        Some(&previous.commit) == old_oid && previous.path != line.path
+                    })
+            }) {
+                return line.previous.as_ref().map(|previous| previous.path.clone());
             }
         }
         let DiffSide::Rev(oid) = &pair.new else {
@@ -2728,5 +2880,83 @@ mod branch_compare_state_tests {
             state.selected_branch_compare_commit().map(|c| c.id.clone()),
             Some(oid('e'))
         );
+    }
+}
+
+#[cfg(test)]
+mod blame_state_tests {
+    use super::*;
+    use rex_explorer_core::git::blame::{Blame, BlameLine};
+
+    fn repo() -> RepositoryContext {
+        RepositoryContext {
+            root: PathBuf::from("/tmp/myrepo"),
+            git_dir: PathBuf::from("/tmp/myrepo/.git"),
+            head: Head::Branch("main".into()),
+            upstream: None,
+        }
+    }
+
+    fn oid(c: char) -> Oid {
+        Oid::new(&c.to_string().repeat(40)).unwrap()
+    }
+
+    fn data() -> Blame {
+        Blame {
+            path: RepoPath::new("a.rs").unwrap(),
+            rev: None,
+            lines: (1..=3)
+                .map(|line| BlameLine {
+                    commit: oid('a'),
+                    original_line: line,
+                    final_line: line,
+                    author: "Ada".into(),
+                    author_time: 0,
+                    summary: "s".into(),
+                    path: RepoPath::new("a.rs").unwrap(),
+                    previous: None,
+                    uncommitted: false,
+                    content: format!("line {line}"),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn blame_selection_moves_and_back_restores_scroll() {
+        let mut state = GitWorkspaceState::with_view(
+            repo(),
+            ViewState::Blame {
+                path: RepoPath::new("a.rs").unwrap(),
+                rev: None,
+                selected_line: None,
+                scroll: 2,
+            },
+        );
+        state.blame.data = Some(data());
+        state.resolve_blame_selection();
+        assert_eq!(
+            state.selected_blame_line().map(|line| line.final_line),
+            Some(1)
+        );
+        assert!(state.move_blame_selection(2));
+        assert_eq!(
+            state.selected_blame_line().map(|line| line.final_line),
+            Some(3)
+        );
+        state.push_view(ViewState::Commit {
+            id: oid('a'),
+            selected_file: None,
+            scroll: 0,
+        });
+        assert!(state.back());
+        assert!(matches!(
+            &state.view,
+            ViewState::Blame {
+                selected_line: Some(3),
+                scroll: 2,
+                ..
+            }
+        ));
     }
 }
