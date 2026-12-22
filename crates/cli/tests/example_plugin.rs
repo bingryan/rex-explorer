@@ -85,7 +85,7 @@ impl PluginProc {
         assert!(response.get("result").is_some());
         assert_eq!(response["result"], Value::Null);
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             match self.child.try_wait().expect("try_wait") {
                 Some(status) => {

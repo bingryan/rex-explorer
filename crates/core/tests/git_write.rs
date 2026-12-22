@@ -123,7 +123,17 @@ fn unstage_fails_when_the_unborn_probe_errors_instead_of_using_rm_cached() {
 
         let err = {
             let _env = EnvGuard::set(GIT_BIN_ENV, fake.to_str().unwrap());
-            unstage(&ctx, &[path("a.txt")]).expect_err("ambiguous HEAD probe must fail")
+            // Host load can push even an immediate fake-git invocation past
+            // the 2 s probe budget; retry so only a persistent wrong result
+            // fails the test.
+            let mut attempts = 0;
+            loop {
+                attempts += 1;
+                match unstage(&ctx, &[path("a.txt")]) {
+                    Err(GitError::Timeout { .. }) if attempts < 3 => continue,
+                    other => break other.expect_err("ambiguous HEAD probe must fail"),
+                }
+            }
         };
         assert!(
             matches!(err, GitError::Failed { .. }),

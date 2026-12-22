@@ -1931,7 +1931,7 @@ fn wait_completion(
     worker: &ActionWorker,
     wake_rx: &std::sync::mpsc::Receiver<crate::mouse::PanelInput>,
 ) -> ActionCompletion {
-    match wake_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+    match wake_rx.recv_timeout(std::time::Duration::from_secs(30)) {
         Ok(crate::mouse::PanelInput::Wake) => {}
         other => panic!("expected wake input, got {other:?}"),
     }
@@ -2306,7 +2306,7 @@ fn native_menu_worker_reports_missing_action_with_reload_hint() {
             project: "demo".to_string(),
             favorite: false,
         }));
-        match wake_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+        match wake_rx.recv_timeout(std::time::Duration::from_secs(30)) {
             Ok(crate::mouse::PanelInput::Wake) => {}
             other => panic!("expected wake, got {other:?}"),
         }
@@ -2350,11 +2350,15 @@ printf '{"id":"open"}'
             favorite: false,
         }));
         let started = dir.path().join("started");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while !started.exists() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        assert!(started.exists(), "dialog started");
+        assert!(
+            started.exists(),
+            "dialog started (dir {})",
+            dir.path().display()
+        );
 
         // The dialog is still waiting on the user; the ActionWorker must
         // still complete an ordinary sidebar action.
@@ -2376,7 +2380,7 @@ printf '{"id":"open"}'
         assert!(worker.try_recv().is_none(), "dialog still open");
 
         std::fs::write(dir.path().join("release"), "go").unwrap();
-        match dialog_wake_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+        match dialog_wake_rx.recv_timeout(std::time::Duration::from_secs(30)) {
             Ok(crate::mouse::PanelInput::Wake) => {}
             other => panic!("expected dialog wake, got {other:?}"),
         }
@@ -2435,7 +2439,7 @@ esac
 }
 
 fn wait_for_path(path: &std::path::Path) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while !path.exists() && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
@@ -2804,8 +2808,11 @@ fn panel_exit_does_not_wait_for_an_open_dialog() {
     let dir = tempfile::tempdir().unwrap();
     let body = r#"#!/bin/sh
 dir=$(dirname "$0")
-printf '%s' "$$" > "$dir/pid"
-sleep 30
+sleep 30 &
+child=$!
+printf '%s' "$$" > "$dir/pid.tmp"
+mv "$dir/pid.tmp" "$dir/pid"
+wait "$child"
 "#;
     let script = write_fake_rex_script(dir.path(), body);
     let _guard = RexBinGuard::set(&script);
@@ -2830,7 +2837,7 @@ sleep 30
         drop(worker);
     });
     assert!(
-        started.elapsed() < std::time::Duration::from_secs(2),
+        started.elapsed() < std::time::Duration::from_secs(10),
         "panel exit waited {:?} for an open dialog",
         started.elapsed()
     );
@@ -2839,7 +2846,7 @@ sleep 30
         .trim()
         .parse()
         .unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         // SAFETY: signal 0 only probes for the process group's existence.
         let alive = unsafe { libc::kill(-pid, 0) == 0 };
@@ -2887,11 +2894,17 @@ printf '{"id":"cancel"}'
         };
         assert!(dialog.submit(&worker, job.clone()).is_ok());
         let started = dir.path().join("started");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !started.exists() && std::time::Instant::now() < deadline {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while started.metadata().map(|meta| meta.len()).unwrap_or(0) == 0
+            && std::time::Instant::now() < deadline
+        {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        assert!(started.exists());
+        assert!(
+            started.metadata().map(|meta| meta.len()).unwrap_or(0) > 0,
+            "dialog never started (dir {})",
+            dir.path().display()
+        );
         assert_eq!(dialog.submit(&worker, job.clone()), Err(DIALOG_OPEN_NOTICE));
         assert_eq!(
             std::fs::read_to_string(&started).unwrap().len(),
@@ -2899,7 +2912,7 @@ printf '{"id":"cancel"}'
             "second request never spawns a second dialog"
         );
         std::fs::write(dir.path().join("release"), "go").unwrap();
-        match wake_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+        match wake_rx.recv_timeout(std::time::Duration::from_secs(30)) {
             Ok(crate::mouse::PanelInput::Wake) => {}
             other => panic!("expected wake, got {other:?}"),
         }

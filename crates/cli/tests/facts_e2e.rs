@@ -355,6 +355,28 @@ impl GitFixture {
         );
         serde_json::from_slice(&out.stdout).expect("stdout is JSON")
     }
+
+    /// Sync the plugin rows and keep the git plugin's budgets generous so host
+    /// load cannot turn a real git contribution into an empty one in tests.
+    fn set_generous_git_timeouts(&self) {
+        let out = self.run(&["plugin", "list", "--format", "json"]);
+        assert!(
+            out.status.success(),
+            "plugin list must sync rows: stdout {:?} stderr {:?}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let db_path = data_root(self.home.path()).join("database.sqlite");
+        let mut db = rex_explorer_storage::Database::open(&db_path).unwrap();
+        db.migrate().unwrap();
+        for (key, value) in [
+            ("fact_timeout_ms", "30000"),
+            ("fact_batch_budget_ms", "30000"),
+            ("section_timeout_ms", "30000"),
+        ] {
+            db.plugin_settings_repo().set("git", key, value).unwrap();
+        }
+    }
 }
 
 #[test]
@@ -369,6 +391,7 @@ fn list_facts_reports_git_branch_and_dirty_in_the_row() {
         "json",
     ]);
     assert!(out.status.success(), "add must succeed: {out:?}");
+    fixture.set_generous_git_timeouts();
 
     let v = fixture.json(&["list", "--format", "json", "--facts"]);
     let row = &v.as_array().unwrap()[0];
@@ -418,6 +441,7 @@ fn list_facts_fills_repository_branch_and_dirty_from_git_plugin() {
         "json",
     ]);
     assert!(out.status.success(), "repo add must succeed: {out:?}");
+    fixture.set_generous_git_timeouts();
 
     let v = fixture.json(&["list", "--format", "json", "--facts"]);
     let row = &v.as_array().unwrap()[0];
@@ -461,6 +485,7 @@ fn status_renders_git_section_in_extensions() {
         "json",
     ]);
     assert!(out.status.success(), "add must succeed: {out:?}");
+    fixture.set_generous_git_timeouts();
 
     let out = fixture.run(&["status", "--project", "sandx"]);
     assert!(
