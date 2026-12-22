@@ -50,6 +50,36 @@ fn real_git_path() -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
+fn stash_subjects(dir: &Path) -> Vec<String> {
+    git_ok(dir, &["stash", "list", "--format=%gs"])
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+#[cfg(unix)]
+fn git_wrapper_pushing_before_stash_command(
+    dir: &Path,
+    subcommand: &str,
+    message: &str,
+) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let real_git = real_git_path();
+    let fake = dir.join(format!("fake-git-{subcommand}"));
+    std::fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\nrepo=''\nprev=''\nis_target=0\nsaw_stash=0\nfor a in \"$@\"; do\n  if [ \"$prev\" = \"-C\" ]; then repo=\"$a\"; fi\n  if [ \"$a\" = \"stash\" ]; then saw_stash=1; fi\n  if [ \"$saw_stash\" = 1 ] && [ \"$a\" = '{subcommand}' ]; then is_target=1; fi\n  prev=\"$a\"\ndone\nif [ \"$is_target\" = 1 ]; then\n  '{real_git}' -C \"$repo\" stash push -q -m '{message}' >/dev/null 2>&1\nfi\nexec '{real_git}' \"$@\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    fake
+}
+
 #[test]
 fn create_stash_tracked_untracked_staged_only_and_nothing() {
     if !git_available() {
@@ -517,7 +547,100 @@ fn drop_refuses_when_indices_shift_and_drops_only_the_verified_entry() {
 
 #[cfg(unix)]
 #[test]
-fn drop_reports_a_stash_list_mismatch_after_the_command() {
+fn drop_restores_the_stash_a_race_dropped_and_reports_nothing_lost() {
+    if !git_available() {
+        return;
+    }
+    let _isolated = isolated();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    commit_file(&root, "a.txt", "base\n", "init", 1_704_067_200);
+    let ctx = discover(&root).unwrap();
+    std::fs::write(root.join("a.txt"), "one\n").unwrap();
+    let sha = create_stash(&ctx, StashCreateKind::Tracked, "one").unwrap();
+    let expected = stash_detail(&ctx, 0).unwrap().reference();
+
+    // A racing terminal stash arrives after the snapshot and before the drop:
+    // stash@{0} now points at the racing stash, so drop removes the wrong
+    // entry. The drop restores it and reports the race.
+    std::fs::write(root.join("a.txt"), "race\n").unwrap();
+    let fake = git_wrapper_pushing_before_stash_command(tmp.path(), "drop", "race");
+    let err = {
+        let _env = EnvGuard::set(GIT_BIN_ENV, fake.to_str().unwrap());
+        drop_stash(&ctx, &expected).expect_err("wrong-stash drop must be reported")
+    };
+    assert!(
+        err.to_string()
+            .contains("a new stash arrived while dropping; nothing was lost, confirm again"),
+        "{err}"
+    );
+    let shas = stash_shas(&root);
+    assert_eq!(shas.len(), 2, "both stashes must survive: {shas:?}");
+    assert!(
+        shas.contains(&sha.as_str().to_string()),
+        "the confirmed stash was not dropped: {shas:?}"
+    );
+    assert!(
+        stash_subjects(&root)
+            .iter()
+            .any(|subject| subject.contains("race")),
+        "the racing stash must be restored with its subject: {:?}",
+        stash_subjects(&root)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn drop_restores_the_shifted_neighbour_when_the_index_moves() {
+    if !git_available() {
+        return;
+    }
+    let _isolated = isolated();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    commit_file(&root, "a.txt", "base\n", "init", 1_704_067_200);
+    let ctx = discover(&root).unwrap();
+    std::fs::write(root.join("a.txt"), "one\n").unwrap();
+    let sha_one = create_stash(&ctx, StashCreateKind::Tracked, "one").unwrap();
+    std::fs::write(root.join("a.txt"), "two\n").unwrap();
+    let sha_two = create_stash(&ctx, StashCreateKind::Tracked, "two").unwrap();
+    let expected = stash_detail(&ctx, 1).unwrap().reference();
+
+    // The confirmed entry is stash@{1} (one). A racing push shifts the index
+    // so the drop removes the neighbour (two); it must be restored too.
+    std::fs::write(root.join("a.txt"), "race\n").unwrap();
+    let fake = git_wrapper_pushing_before_stash_command(tmp.path(), "drop", "race");
+    let err = {
+        let _env = EnvGuard::set(GIT_BIN_ENV, fake.to_str().unwrap());
+        drop_stash(&ctx, &expected).expect_err("wrong-stash drop must be reported")
+    };
+    assert!(
+        err.to_string()
+            .contains("a new stash arrived while dropping; nothing was lost, confirm again"),
+        "{err}"
+    );
+    let shas = stash_shas(&root);
+    assert_eq!(shas.len(), 3, "all stashes must survive: {shas:?}");
+    for sha in [&sha_one, &sha_two] {
+        assert!(
+            shas.contains(&sha.as_str().to_string()),
+            "stash {sha} missing: {shas:?}"
+        );
+    }
+    assert!(
+        stash_subjects(&root)
+            .iter()
+            .any(|subject| subject.contains("race")),
+        "racing stash missing: {:?}",
+        stash_subjects(&root)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn drop_reports_the_store_command_when_restore_fails() {
     use std::os::unix::fs::PermissionsExt;
 
     if !git_available() {
@@ -533,28 +656,37 @@ fn drop_reports_a_stash_list_mismatch_after_the_command() {
     let sha = create_stash(&ctx, StashCreateKind::Tracked, "one").unwrap();
     let expected = stash_detail(&ctx, 0).unwrap().reference();
 
-    // A racing terminal stash between the verified index check and the drop
-    // shifts the index; the post-drop check notices the mismatch.
     std::fs::write(root.join("a.txt"), "race\n").unwrap();
     let real_git = real_git_path();
-    let fake = tmp.path().join("fake-git");
+    let fake = tmp.path().join("fake-git-store-fails");
     std::fs::write(
         &fake,
         format!(
-            "#!/bin/sh\nrepo=''\nprev=''\nis_drop=0\nsaw_stash=0\nfor a in \"$@\"; do\n  if [ \"$prev\" = \"-C\" ]; then repo=\"$a\"; fi\n  if [ \"$a\" = \"stash\" ]; then saw_stash=1; fi\n  if [ \"$saw_stash\" = 1 ] && [ \"$a\" = \"drop\" ]; then is_drop=1; fi\n  prev=\"$a\"\ndone\nif [ \"$is_drop\" = 1 ]; then\n  '{real_git}' -C \"$repo\" stash push -q -m race >/dev/null 2>&1\nfi\nexec '{real_git}' \"$@\"\n"
+            "#!/bin/sh\nrepo=''\nprev=''\nis_drop=0\nis_store=0\nsaw_stash=0\nfor a in \"$@\"; do\n  if [ \"$prev\" = \"-C\" ]; then repo=\"$a\"; fi\n  if [ \"$a\" = \"stash\" ]; then saw_stash=1; fi\n  if [ \"$saw_stash\" = 1 ] && [ \"$a\" = \"drop\" ]; then is_drop=1; fi\n  if [ \"$saw_stash\" = 1 ] && [ \"$a\" = \"store\" ]; then is_store=1; fi\n  prev=\"$a\"\ndone\nif [ \"$is_store\" = 1 ]; then exit 1; fi\nif [ \"$is_drop\" = 1 ]; then\n  '{real_git}' -C \"$repo\" stash push -q -m race >/dev/null 2>&1\nfi\nexec '{real_git}' \"$@\"\n"
         ),
     )
     .unwrap();
     std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
     let err = {
         let _env = EnvGuard::set(GIT_BIN_ENV, fake.to_str().unwrap());
-        drop_stash(&ctx, &expected).expect_err("post-drop mismatch must be reported")
+        drop_stash(&ctx, &expected).expect_err("failed restore must be reported")
     };
-    assert!(err.to_string().contains("still in the stash list"), "{err}");
+    let message = err.to_string();
     assert!(
-        stash_shas(&root).contains(&sha.as_str().to_string()),
-        "the confirmed stash was not dropped"
+        message.contains("git stash store -m \"On main: race\" "),
+        "{message}"
     );
+    let sha_part = message
+        .split("git stash store -m \"On main: race\" ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .unwrap_or("");
+    assert_eq!(sha_part.len(), 40, "full dropped SHA expected: {message}");
+    assert!(
+        sha_part.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "{message}"
+    );
+    assert_eq!(stash_shas(&root), vec![sha.as_str().to_string()]);
 }
 
 #[test]

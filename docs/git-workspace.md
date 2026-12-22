@@ -211,10 +211,12 @@ Actions: **Apply**, **Pop**, **Drop…**, **Branch…**, **Open diff**, **Back**
   clean. A conflicting pop keeps the stash and says so in the red notice.
 - **Drop…** is a danger confirmation (Cancel first) naming the message,
   file count, and stash commit SHA, with `recover with git stash apply
-  <sha> until git garbage-collects it`. The entry is re-verified by
-  `(stash@{n}, sha)` under the lock before dropping; if the list shifted
-  since confirmation the drop is refused with `confirm again`, and a
-  post-drop mismatch is reported.
+  <sha> until git garbage-collects it`. The entry is verified from one
+  `stash list` snapshot under the lock immediately before dropping; if the
+  list shifted since confirmation the drop is refused with `confirm again`.
+  The dropped SHA is read from git's output (and the before/after
+  difference); if a racing stash made the drop remove a different entry, it
+  is restored with `git stash store` and the notice says nothing was lost.
 - **Branch…** asks for a branch name (validated like branch creation),
   confirms, and runs `git stash branch <name> stash@{n}`; git drops the
   stash on success.
@@ -408,7 +410,7 @@ close.
 | Rebase current onto | Non-interactive `rebase <upstream>`; danger confirmation when it would rewrite pushed commits | `GIT_SEQUENCE_EDITOR=true`, never `-i`; re-checks pushed state under the lock; never pushes; conflicts use the banner; autostash conflict reported like Pull |
 | Create stash | Picker (tracked / including untracked / staged only, version-gated) + optional message → `stash push [-u\|--staged] -m <msg>` | Never `-a`; refuses nothing to stash and in-progress operations; `--staged` hidden below git 2.35 |
 | Apply / Pop stash | Apply picker (`--index` choice) or Pop confirm → `stash apply [--index] stash@{n}`; pop drops only on a clean apply | Verified `(index, sha)` before writing; refused in-progress; conflicts report unmerged paths in a red notice and keep the stash |
-| Drop stash | Danger confirmation (Cancel first) names message, file count, and stash SHA with `git stash apply <sha>` recovery → `stash drop stash@{n}` | Verified `(index, sha)` before and expected stash list after; mismatch refuses (`confirm again`) or reports the post-drop mismatch |
+| Drop stash | Danger confirmation (Cancel first) names message, file count, and stash SHA with `git stash apply <sha>` recovery → `stash drop stash@{n}` | Verified from one `stash list` snapshot before; dropped SHA checked against the confirmed one; a wrong drop is restored with `git stash store` and reported (`nothing was lost, confirm again`) |
 | Branch from stash | Name input validated like branch create, then confirmation → `stash branch <name> stash@{n}` | `check-ref-format --branch` and existing local names refused; verified `(index, sha)`; refused in-progress; git drops the stash on success |
 | Continue / Skip / Abort | Continue asks confirmation (only with no conflicts); Skip runs for an empty cherry-pick/revert; Abort is a danger confirmation | `GIT_EDITOR=true` keeps revert/cherry-pick from opening an editor |
 | New / Remove / Prune worktree | Dialog chains described above | Removal validates clean/non-main/non-current/unlocked and terminal usage; never `--force`; ignored-entry snapshot checked at write time |
@@ -582,6 +584,7 @@ as a Lua error and the Rust caller treats the failed call as "no".
 - **Stash conflicts have no in-progress state file**: an apply/pop
   conflict shows a red notice and the Changes Conflicted group instead of
   the Continue/Abort banner, and the stash is kept. Git has no
-  compare-and-swap for `stash drop`; the verified index is dropped
-  immediately after the check and the stash list is compared right after,
-  reporting a mismatch if a terminal changed the list in that window.
+  compare-and-swap for `stash drop`; the index is verified from one
+  `stash list` snapshot immediately before dropping and the dropped SHA is
+  checked against the confirmed one, restoring a wrongly dropped entry with
+  `git stash store` so a concurrent stash is never lost.

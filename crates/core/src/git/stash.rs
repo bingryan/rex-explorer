@@ -4,9 +4,10 @@
 //! re-resolves `stash@{n}` under the caller's repository lock and refuses when
 //! the index no longer points at the confirmed commit, because creating or
 //! dropping any stash shifts every later index. Git has no compare-and-swap
-//! for `stash drop`; the verified index is dropped immediately after the
-//! check and the resulting stash list is compared against the expected list
-//! right after, reporting a mismatch instead of pretending success.
+//! for `stash drop`: one `stash list` snapshot is taken immediately before the
+//! drop, the dropped SHA is read from git's output (or the before/after
+//! difference), and a wrong drop is restored with `git stash store` so nothing
+//! is lost.
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -226,11 +227,24 @@ pub fn stash_sha_at(ctx: &RepositoryContext, index: usize) -> Result<Option<Oid>
     }
 }
 
-/// All stash commit ids in reflog order (`stash@{0}` first).
-fn stash_list_shas(ctx: &RepositoryContext) -> Result<Vec<Oid>, GitError> {
+/// One entry from a `stash list` snapshot: commit id, reflog selector, and
+/// reflog subject.
+struct StashListEntry {
+    sha: Oid,
+    name: String,
+    subject: String,
+}
+
+/// One `stash list` snapshot in reflog order (`stash@{0}` first).
+fn stash_list_entries(ctx: &RepositoryContext) -> Result<Vec<StashListEntry>, GitError> {
     let out = GitCommand::read(
         &ctx.root,
-        ["stash", "list", "--no-show-signature", "--format=%H"],
+        [
+            "stash",
+            "list",
+            "--no-show-signature",
+            "--format=%H%x00%gd%x00%gs",
+        ],
     )
     .timeout(TIMEOUT_QUERY)
     .run()?;
@@ -240,15 +254,26 @@ fn stash_list_shas(ctx: &RepositoryContext) -> Result<Vec<Oid>, GitError> {
             detail: "stash list output truncated".to_string(),
         });
     }
-    let mut shas = Vec::new();
+    let mut entries = Vec::new();
     for line in String::from_utf8_lossy(&out.stdout).lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+        if line.is_empty() {
             continue;
         }
-        shas.push(Oid::new(trimmed)?);
+        let mut fields = line.splitn(3, '\0');
+        let sha = Oid::new(fields.next().unwrap_or(""))?;
+        let name = fields.next().unwrap_or("").to_string();
+        let subject = fields.next().unwrap_or("").to_string();
+        entries.push(StashListEntry { sha, name, subject });
     }
-    Ok(shas)
+    Ok(entries)
+}
+
+/// All stash commit ids in reflog order (`stash@{0}` first).
+fn stash_list_shas(ctx: &RepositoryContext) -> Result<Vec<Oid>, GitError> {
+    Ok(stash_list_entries(ctx)?
+        .into_iter()
+        .map(|entry| entry.sha)
+        .collect())
 }
 
 fn stash_present(ctx: &RepositoryContext, sha: &Oid) -> Result<bool, GitError> {
@@ -272,6 +297,117 @@ fn verify_stash_ref(ctx: &RepositoryContext, expected: &StashRef) -> Result<(), 
         None => Err(failed(format!(
             "stash@{{{}}} no longer exists (expected {short}) — confirm again",
             expected.index
+        ))),
+    }
+}
+
+/// Verify the confirmed `(index, sha)` against one stash list snapshot.
+fn verify_in_snapshot(entries: &[StashListEntry], expected: &StashRef) -> Result<(), GitError> {
+    let short = short_oid(&expected.sha);
+    match entries.get(expected.index) {
+        Some(entry) if entry.sha == expected.sha && entry.name == expected.name() => Ok(()),
+        Some(entry) => Err(failed(format!(
+            "stash@{{{}}} now points at {}, not {short} — confirm again",
+            expected.index,
+            short_oid(&entry.sha)
+        ))),
+        None => Err(failed(format!(
+            "stash@{{{}}} no longer exists (expected {short}) — confirm again",
+            expected.index
+        ))),
+    }
+}
+
+/// Parse the dropped commit from `git stash drop` output
+/// (`Dropped stash@{n} (<sha>)`, or `Dropped refs/stash@{n} (<sha>)`).
+fn parse_dropped_sha(stdout: &str) -> Option<Oid> {
+    for line in stdout.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix("Dropped ") else {
+            continue;
+        };
+        let Some(open) = rest.rfind('(') else {
+            continue;
+        };
+        let Some(close) = rest.rfind(')') else {
+            continue;
+        };
+        if close <= open + 1 {
+            continue;
+        }
+        if let Ok(oid) = Oid::new(&rest[open + 1..close]) {
+            return Some(oid);
+        }
+    }
+    None
+}
+
+/// Subject of a stash commit, used when the dropped entry was not in the
+/// pre-drop snapshot (for example a stash pushed concurrently).
+fn stash_commit_subject(ctx: &RepositoryContext, sha: &Oid) -> Result<String, GitError> {
+    let out = GitCommand::read(
+        &ctx.root,
+        [
+            "show",
+            "--no-show-signature",
+            "-s",
+            "--format=%s",
+            sha.as_str(),
+        ],
+    )
+    .timeout(TIMEOUT_QUERY)
+    .run()?;
+    if out.truncated {
+        return Err(GitError::Parse {
+            what: "stash subject",
+            detail: "subject output truncated".to_string(),
+        });
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_string())
+}
+
+/// Restore a wrongly dropped stash with `git stash store`, then report the
+/// race. If the restore itself fails, report the full SHA and exact command.
+fn restore_wrongly_dropped_stash(
+    ctx: &RepositoryContext,
+    before: &[StashListEntry],
+    dropped: &Oid,
+    expected: &StashRef,
+) -> Result<(), GitError> {
+    let subject = before
+        .iter()
+        .find(|entry| &entry.sha == dropped)
+        .map(|entry| entry.subject.clone())
+        .or_else(|| stash_commit_subject(ctx, dropped).ok())
+        .filter(|subject| !subject.is_empty())
+        .unwrap_or_else(|| "stash".to_string());
+    let args: Vec<OsString> = vec![
+        OsString::from("stash"),
+        OsString::from("store"),
+        OsString::from("-m"),
+        OsString::from(subject.as_str()),
+        OsString::from(dropped.as_str()),
+    ];
+    let store_command = format!(
+        "git stash store -m \"{}\" {}",
+        subject.replace('"', "\\\""),
+        dropped.as_str()
+    );
+    match stash_write(ctx, args).run() {
+        Ok(_) => Err(failed(format!(
+            "a new stash arrived while dropping; nothing was lost, confirm again (dropped {} instead of {})",
+            short_oid(dropped),
+            short_oid(&expected.sha)
+        ))),
+        Err(_) => Err(failed(format!(
+            "dropped stash {} instead of {} — restore it with: {store_command}",
+            dropped.as_str(),
+            expected.sha.as_str()
         ))),
     }
 }
@@ -527,31 +663,39 @@ pub fn apply_stash(
 }
 
 /// Verify and drop one stash entry. Git has no compare-and-swap for stash
-/// drop, so the index is verified immediately before the drop and the stash
-/// list is compared against the expected list immediately after.
+/// drop: one snapshot verifies `stash@{n}` immediately before the drop, the
+/// dropped SHA is read from git's output (or the before/after difference),
+/// and a wrong drop is restored with `git stash store` so nothing is lost.
 fn drop_verified(ctx: &RepositoryContext, expected: &StashRef) -> Result<(), GitError> {
-    verify_stash_ref(ctx, expected)?;
-    let before = stash_list_shas(ctx)?;
+    let before = stash_list_entries(ctx)?;
+    verify_in_snapshot(&before, expected)?;
     let args: Vec<OsString> = vec![
         OsString::from("stash"),
         OsString::from("drop"),
         OsString::from(expected.name()),
     ];
-    stash_write(ctx, args).run()?;
-    let after = stash_list_shas(ctx)?;
-    let mut expected_after = before;
-    expected_after.retain(|sha| sha != &expected.sha);
-    if after != expected_after {
-        let short = short_oid(&expected.sha);
-        return Err(failed(if after.contains(&expected.sha) {
-            format!(
-                "stash list changed during drop: {short} is still in the stash list — confirm again"
-            )
-        } else {
-            "stash list changed during drop — confirm again".to_string()
-        }));
+    let output = stash_write(ctx, args).run()?;
+    let after = stash_list_entries(ctx)?;
+    let dropped = parse_dropped_sha(&String::from_utf8_lossy(&output.stdout)).or_else(|| {
+        before
+            .iter()
+            .find(|entry| !after.iter().any(|current| current.sha == entry.sha))
+            .map(|entry| entry.sha.clone())
+    });
+    match dropped {
+        Some(sha) if sha == expected.sha => Ok(()),
+        Some(sha) => restore_wrongly_dropped_stash(ctx, &before, &sha, expected),
+        None => {
+            if after.iter().any(|entry| entry.sha == expected.sha) {
+                Err(failed(format!(
+                    "stash list changed during drop: {} is still in the stash list — confirm again",
+                    short_oid(&expected.sha)
+                )))
+            } else {
+                Ok(())
+            }
+        }
     }
-    Ok(())
 }
 
 /// Pop a stash: apply it, then drop it only when the apply was clean. A
