@@ -100,7 +100,7 @@ pub(crate) fn parse_record(fields: &[&[u8]]) -> Result<GitCommit, GitError> {
 
 /// Parse NUL-terminated log/show records. Every record has exactly
 /// [`LOG_FIELDS`] NUL-separated fields; anything else is a parse error.
-fn parse_log_output(raw: &[u8]) -> Result<Vec<GitCommit>, GitError> {
+pub(crate) fn parse_log_output(raw: &[u8]) -> Result<Vec<GitCommit>, GitError> {
     let mut fields: Vec<&[u8]> = raw.split(|b| *b == 0).collect();
     if fields.last().is_some_and(|field| field.is_empty()) {
         fields.pop();

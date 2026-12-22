@@ -29,7 +29,10 @@ pub mod worktree;
 pub mod write;
 
 pub use commit::{CommitDetail, CommitPage, GitCommit, LogQuery, log_page, show};
-pub use compare::{CompareTarget, compare_changes, head_oid};
+pub use compare::{
+    BranchCompare, BranchCompareQuery, COMPARE_PAGE_SIZE, CompareTarget, compare, compare_changes,
+    compare_with, head_oid, resolve_compare_ref,
+};
 pub use diff::{DiffPair, DiffSide, LoadedBlob, MAX_DIFF_BYTES, load_side, load_side_with_timeout};
 pub use error::GitError;
 pub use exec::{CancelToken, GIT_BIN_ENV, GitAccess, GitCommand, GitOutput, sanitize_remote_urls};
