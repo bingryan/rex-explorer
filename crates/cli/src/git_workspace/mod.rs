@@ -48,6 +48,17 @@ fn status_refresh_due(visible: bool, needs_status: bool, elapsed: Duration) -> b
     visible && needs_status && elapsed >= STATUS_REFRESH_INTERVAL
 }
 
+fn list_near_end(
+    size: Option<(usize, usize)>,
+    height_for_rows: impl FnOnce(usize) -> usize,
+    scroll: usize,
+    total: usize,
+) -> bool {
+    let (rows, _) = size.unwrap_or((24, 80));
+    let list_height = height_for_rows(rows);
+    total > 0 && scroll + list_height + 40 >= total
+}
+
 /// One shared predicate for floating layers (design §5.1): only
 /// `kind == "floating"` layers can hold the workspace pane. Used by the
 /// pane, the open path, and the sidebar's layer walk.
@@ -2746,14 +2757,16 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                 && !state.history.loading_more
                 && state.history.error.is_none()
             {
-                let (_, rows) = crate::viewer::terminal_size().unwrap_or((24, 80));
-                let list_height = render::history_list_height(rows);
                 let scroll = match &state.view {
                     ViewState::History { scroll, .. } => *scroll,
                     _ => 0,
                 };
-                let near_end = !state.history.entries.is_empty()
-                    && scroll + list_height + 40 >= state.history.entries.len();
+                let near_end = list_near_end(
+                    crate::viewer::terminal_size(),
+                    render::history_list_height,
+                    scroll,
+                    state.history.entries.len(),
+                );
                 if near_end {
                     let page = state.history.page;
                     let key = (state.generation, path.clone(), page);
@@ -2861,8 +2874,6 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                     .as_ref()
                     .is_some_and(|data| data.target_only_has_more || data.base_only_has_more);
                 if has_more {
-                    let (_, rows) = crate::viewer::terminal_size().unwrap_or((24, 80));
-                    let list_height = render::branch_compare_list_height(rows);
                     let scroll = match &state.view {
                         ViewState::BranchCompare { scroll, .. } => *scroll,
                         _ => 0,
@@ -2873,7 +2884,12 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                         .as_ref()
                         .map(|data| data.target_only.len() + data.base_only.len() + 2)
                         .unwrap_or(0);
-                    let near_end = scroll + list_height + 40 >= total;
+                    let near_end = list_near_end(
+                        crate::viewer::terminal_size(),
+                        render::branch_compare_list_height,
+                        scroll,
+                        total,
+                    );
                     if near_end {
                         let page = state.branch_compare.page;
                         let key = (state.generation, base.clone(), target.clone(), page);
@@ -2951,14 +2967,17 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                 && !state.graph.loading_more
                 && state.graph.error.is_none()
             {
-                let (_, rows) = crate::viewer::terminal_size().unwrap_or((24, 80));
-                let list_height = render::graph_list_height(rows);
                 let top = match &state.view {
                     ViewState::Graph { top, .. } => *top,
                     _ => 0,
                 };
                 let total = state.graph.rows.len();
-                let near_end = total > 0 && top + list_height + 40 >= total;
+                let near_end = list_near_end(
+                    crate::viewer::terminal_size(),
+                    render::graph_list_height,
+                    top,
+                    total,
+                );
                 if (search_pending && state.graph.commits.len() < 2000) || near_end {
                     Some(state.graph.commits.len())
                 } else {
@@ -3100,7 +3119,7 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                                     .is_some_and(|search| search.cursor.is_none());
                                 let now = Instant::now();
                                 if advance_graph_search(&mut state, initial, now) {
-                                    let (_, rows) =
+                                    let (rows, _) =
                                         crate::viewer::terminal_size().unwrap_or((24, 80));
                                     state.reveal_selected_graph(render::graph_list_height(rows));
                                 }
@@ -3655,7 +3674,7 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                     .as_ref()
                     .is_some_and(|search| search.cursor.is_none());
                 if advance_graph_search(&mut state, initial, now) {
-                    let (_, rows) = crate::viewer::terminal_size().unwrap_or((24, 80));
+                    let (rows, _) = crate::viewer::terminal_size().unwrap_or((24, 80));
                     state.reveal_selected_graph(render::graph_list_height(rows));
                 }
             }
@@ -4378,7 +4397,7 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                             let now = Instant::now();
                             let changed = advance_graph_search(&mut state, initial, now);
                             if changed {
-                                let (_, rows) = crate::viewer::terminal_size().unwrap_or((24, 80));
+                                let (rows, _) = crate::viewer::terminal_size().unwrap_or((24, 80));
                                 state.reveal_selected_graph(render::graph_list_height(rows));
                             }
                             true
@@ -4602,6 +4621,38 @@ mod tests {
             untracked: vec![],
             conflicted: vec![],
         }
+    }
+
+    #[test]
+    fn paging_uses_terminal_rows_not_columns() {
+        // Narrow and tall: rows = 80, columns = 20.
+        let size = Some((80, 20));
+        assert!(
+            list_near_end(size, render::history_list_height, 0, 70),
+            "history paging must use the 80 terminal rows"
+        );
+        assert!(!list_near_end(size, render::history_list_height, 0, 120));
+        assert!(
+            list_near_end(size, render::branch_compare_list_height, 0, 70),
+            "branch compare paging must use the 80 terminal rows"
+        );
+        assert!(!list_near_end(
+            size,
+            render::branch_compare_list_height,
+            0,
+            120
+        ));
+        let graph_near = 40 + render::graph_list_height(80);
+        assert!(
+            list_near_end(size, render::graph_list_height, 0, graph_near),
+            "graph paging must use the 80 terminal rows"
+        );
+        assert!(!list_near_end(
+            size,
+            render::graph_list_height,
+            0,
+            graph_near + 60
+        ));
     }
 
     #[test]
