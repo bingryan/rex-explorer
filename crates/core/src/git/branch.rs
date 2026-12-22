@@ -195,6 +195,7 @@ pub fn rename_branch(ctx: &RepositoryContext, old: &str, new: &str) -> Result<()
         [
             OsString::from("branch"),
             OsString::from("-m"),
+            OsString::from("--"),
             OsString::from(old),
             OsString::from(new),
         ],
@@ -272,6 +273,7 @@ pub fn set_upstream(ctx: &RepositoryContext, branch: &str, upstream: &str) -> Re
         [
             OsString::from("branch"),
             OsString::from(format!("--set-upstream-to={upstream}")),
+            OsString::from("--"),
             OsString::from(branch),
         ],
     )
@@ -293,6 +295,7 @@ pub fn unset_upstream(ctx: &RepositoryContext, branch: &str) -> Result<(), GitEr
         [
             OsString::from("branch"),
             OsString::from("--unset-upstream"),
+            OsString::from("--"),
             OsString::from(branch),
         ],
     )

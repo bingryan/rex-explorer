@@ -282,6 +282,42 @@ fn rename_branch_moves_current_upstream_and_refuses_collisions() {
 }
 
 #[test]
+fn rename_delete_and_upstream_accept_dash_prefixed_branch_names() {
+    if !git_available() {
+        return;
+    }
+    let _isolated = isolated();
+    let tmp = tempfile::tempdir().unwrap();
+    let bare = tmp.path().join("origin.git");
+    bare_remote(&bare);
+    let root = repo_with_commit(tmp.path(), "worker");
+    git_ok(&root, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    git_ok(&root, &["push", "-q", "-u", "origin", "main"]);
+    git_ok(&root, &["fetch", "-q", "origin"]);
+    let head = rev_parse(&root, "HEAD").unwrap();
+    git_ok(&root, &["update-ref", "refs/heads/-M", &head]);
+    let ctx = discover(&root).unwrap();
+
+    rename_branch(&ctx, "-M", "renamed-dash").unwrap();
+    assert!(rev_parse(&root, "refs/heads/-M").is_none());
+    assert!(rev_parse(&root, "refs/heads/renamed-dash").is_some());
+
+    // A dash-prefixed branch can set and unset an upstream, then be deleted.
+    git_ok(&root, &["update-ref", "refs/heads/-M", &head]);
+    set_upstream(&ctx, "-M", "origin/main").unwrap();
+    assert_eq!(
+        upstream_of(&ctx, "-M").unwrap().as_deref(),
+        Some("refs/remotes/origin/main")
+    );
+    unset_upstream(&ctx, "-M").unwrap();
+    assert_eq!(upstream_of(&ctx, "-M").unwrap(), None);
+
+    let info = delete_branch_info(&ctx, "-M").unwrap();
+    delete_branch(&ctx, "-M", &info.expectation()).unwrap();
+    assert!(rev_parse(&root, "refs/heads/-M").is_none());
+}
+
+#[test]
 fn delete_branch_refuses_current_and_checked_out_worktree_branch() {
     if !git_available() {
         return;
