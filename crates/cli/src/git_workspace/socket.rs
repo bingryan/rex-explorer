@@ -654,9 +654,15 @@ fn serve_connection(
                     }
                     let reply = match parse_request(&line) {
                         Ok(request) => {
+                            let navigate = matches!(request, ControlRequest::Navigate(_));
                             let (tx, rx) = mpsc::channel();
                             if sink.send(ControlMessage { request, reply: tx }).is_err() {
                                 Err("workspace pane is not running".to_string())
+                            } else if navigate {
+                                // The pane may be busy loading a view; the
+                                // navigate is queued in the channel and applied
+                                // when the loop gets to it.
+                                Ok(())
                             } else {
                                 match rx.recv_timeout(Duration::from_secs(2)) {
                                     Ok(result) => result,
@@ -1267,12 +1273,16 @@ mod tests {
             r#"{{"v":1,"op":"navigate","repo_root":{root_str:?},"target":{{"kind":"graph"}}}}"#
         );
         writeln!(stream, "{valid}").unwrap();
-        let message = rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert!(matches!(message.request, ControlRequest::Navigate(_)));
-        message.reply.send(Ok(())).unwrap();
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
-        assert_eq!(line.trim(), r#"{"ok":true}"#);
+        assert_eq!(
+            line.trim(),
+            r#"{"ok":true}"#,
+            "navigate replies immediately while the request is queued"
+        );
+        let message = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(message.request, ControlRequest::Navigate(_)));
+        let _ = message.reply.send(Ok(()));
 
         writeln!(stream, r#"{{"v":9,"op":"refresh"}}"#).unwrap();
         line.clear();

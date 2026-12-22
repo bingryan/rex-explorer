@@ -305,6 +305,10 @@ Sidebar options:
 - `panel_tabs = true` — backfill tabs that have no sidebar.
 - `panel_ratio` — sidebar share of the window, default `0.28`.
 - `panel_refresh` — redraw interval in seconds, default `5`.
+- `files_size = "all" | "files" | "off"` — Files view sizes: files and
+  directories (default), files only (no directory walks), or no size column.
+- `files_dim_ignored = true | false` — dim git-ignored Files view rows
+  (default `true`; `false` skips matcher building).
 - `panel_key` — override or disable (`false` / `""`) the toggle binding.
 - `panel_menu_key` — opt in to a sidebar quick-menu binding (no default; `false` / `""` stay
   unbound).

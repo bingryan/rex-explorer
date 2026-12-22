@@ -2827,6 +2827,45 @@ test("explorer_open: a table answer with neither text nor ids is a cancel", func
   eq(res, nil, "an empty prompt result is a clean nil, not a crash")
 end)
 
+test("panel: files_size and files_dim_ignored reach the panel command", function()
+  local panel = load_panel()
+  local files = panel.command({ command = "/x/rex-explorer", files_size = "files" }, "session:1")
+  check(files[5]:find("'--files%-size' 'files'", 1) ~= nil, "files mode is passed")
+  local off = panel.command({ command = "/x/rex-explorer", files_size = "off", files_dim_ignored = false })
+  check(off[5]:find("'--files%-size' 'off'", 1) ~= nil, "off mode is passed")
+  check(off[5]:find("'--files%-dim%-ignored' 'false'", 1) ~= nil, "dim off is passed")
+  local defaults = panel.command({ command = "/x/rex-explorer", files_size = "all", files_dim_ignored = true })
+  eq(defaults[5], "'/x/rex-explorer' 'panel' '--refresh' '5'", "defaults add no flags")
+  local layout = require("rex-explorer.layout")
+  local words = layout.panel_command(5, {
+    command = "/x/rex-explorer",
+    files_size = "off",
+    files_dim_ignored = false,
+  })
+  eq(table.concat(words, " "),
+    "/x/rex-explorer panel --refresh 5 --files-size off --files-dim-ignored false",
+    "the default layout passes both options")
+end)
+
+test("setup passes files options to the panel it creates", function()
+  local M, calls, o = load_actions({
+    opts = { command = "/x/rex-explorer", files_size = "off", files_dim_ignored = false },
+  })
+  local action
+  for _, spec in ipairs(calls.actions) do
+    if spec.name == "explorer_panel" then action = spec end
+  end
+  check(action ~= nil, "explorer_panel is registered")
+  local res = action.run(o.ctx, {})
+  check(res ~= nil, "the panel action ran")
+  local created = calls.new_splits[1]
+  check(created ~= nil, "a panel was created")
+  local command = table.concat(created.layout.block.options.command, " ")
+  check(command:find("'--files%-size' 'off'", 1) ~= nil, "files_size passed: " .. command)
+  check(command:find("'--files%-dim%-ignored' 'false'", 1) ~= nil,
+    "files_dim_ignored passed: " .. command)
+end)
+
 test("panel: the command carries the session id for the selection file", function()
   local panel = load_panel()
   local argv = panel.command({ command = "/x/rex-explorer" }, "session:1")

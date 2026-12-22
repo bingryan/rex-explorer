@@ -32,6 +32,18 @@ local function panel_side(opts)
   return "right"
 end
 
+--- Which sizes the Files view shows: "all" (default), "files" or "off".
+local function files_size(opts)
+  local mode = opts and opts.files_size
+  if mode == "files" or mode == "off" then return mode end
+  return "all"
+end
+
+--- Whether git-ignored rows are dimmed (default true).
+local function files_dim_ignored(opts)
+  return not (opts ~= nil and opts.files_dim_ignored == false)
+end
+
 -- The share of the current pane's space the status pane takes (spec §4.3
 -- says 30%). session.new_split's ratio is the fraction the *before* side gets,
 -- and the status pane goes after, so the call passes 1 - this.
@@ -195,6 +207,14 @@ function M.panel_command(refresh, opts)
   if panel_side(opts) == "left" then
     words[#words + 1] = "--side"
     words[#words + 1] = "left"
+  end
+  if files_size(opts) ~= "all" then
+    words[#words + 1] = "--files-size"
+    words[#words + 1] = files_size(opts)
+  end
+  if not files_dim_ignored(opts) then
+    words[#words + 1] = "--files-dim-ignored"
+    words[#words + 1] = "false"
   end
   return words
 end

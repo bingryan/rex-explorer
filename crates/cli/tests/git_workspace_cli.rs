@@ -288,11 +288,15 @@ fn wait_until(timeout: Duration, mut check: impl FnMut() -> bool) -> bool {
     check()
 }
 
-fn send_control(stream: &mut UnixStream, request: &serde_json::Value) -> serde_json::Value {
+fn send_control(socket: &Path, request: &serde_json::Value) -> serde_json::Value {
+    let mut stream = UnixStream::connect(socket).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
     writeln!(stream, "{request}").unwrap();
     stream.flush().unwrap();
     let mut line = String::new();
-    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut reader = BufReader::new(stream);
     reader.read_line(&mut line).unwrap();
     serde_json::from_str(&line).expect("control reply JSON")
 }
@@ -379,10 +383,6 @@ fn tab3_file_diff_navigation_waits_for_a_fresh_status() {
         String::from_utf8_lossy(&output.lock().unwrap())
     );
     let socket = socket_in(&dir).unwrap();
-    let mut stream = UnixStream::connect(&socket).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
 
     // Work-tree edit after the pane cached its status.
     std::fs::write(repo.join("f1"), "one\ntwo\n").unwrap();
@@ -390,7 +390,7 @@ fn tab3_file_diff_navigation_waits_for_a_fresh_status() {
         .trim()
         .to_string();
     let reply = send_control(
-        &mut stream,
+        &socket,
         &serde_json::json!({
             "v": 1,
             "op": "navigate",
@@ -410,7 +410,7 @@ fn tab3_file_diff_navigation_waits_for_a_fresh_status() {
     );
 
     let reply = send_control(
-        &mut stream,
+        &socket,
         &serde_json::json!({
             "v": 1,
             "op": "navigate",

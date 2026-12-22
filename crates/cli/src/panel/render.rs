@@ -731,6 +731,7 @@ pub(crate) fn render_panel_frame_with_logos_and_status(
         render_files(
             model,
             color,
+            palette,
             rule_width,
             &mut lines,
             &mut hits,
@@ -2908,9 +2909,11 @@ fn panel_rel_time(now: i64, timestamp: i64) -> String {
 /// content. While a file is shown the tree is not drawn — the pane is ~40
 /// columns, and splitting it between a list and a file would leave neither
 /// readable; the file's own header names the folder to go back to.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_files(
     model: &PanelModel,
     color: bool,
+    palette: Palette,
     rule_width: usize,
     header: &mut Vec<String>,
     header_hits: &mut Vec<HitRow>,
@@ -2963,6 +2966,12 @@ pub(crate) fn render_files(
         content.push(paint(color, "2", "  (empty directory)"));
         return;
     }
+    // The size column needs room for a 6-cell value plus its separator; below
+    // 30 columns the names keep the whole row instead.
+    const SIZE_MIN_WIDTH: usize = 30;
+    const SIZE_FIELD_CELLS: usize = 6;
+    let show_size = tree.files_size != FilesSize::Off && rule_width >= SIZE_MIN_WIDTH;
+    let size_column = if show_size { SIZE_FIELD_CELLS + 1 } else { 0 };
     for row in &tree.rows {
         let base = row.rel.rsplit('/').next().unwrap_or(&row.rel);
         let icon = crate::icons::icon_for(base, row.is_dir, row.open);
@@ -2989,21 +2998,64 @@ pub(crate) fn render_files(
         let suffix_cells = suffix.chars().count();
         let fixed = ICON_CELLS + 1 + suffix_cells;
         let indent_cols = ((row.depth + 1) * 2).min(rule_width.saturating_sub(fixed));
-        let room = rule_width.saturating_sub(indent_cols + fixed);
+        let room_with_size = rule_width.saturating_sub(indent_cols + fixed + size_column);
+        let show_row_size = show_size && room_with_size >= 4;
+        let room = if show_row_size {
+            room_with_size
+        } else {
+            rule_width.saturating_sub(indent_cols + fixed)
+        };
         let label = cut_to(base, room);
+        let label_cells = crate::render::visible_len(&label);
         let indent = " ".repeat(indent_cols);
-        let icon_text = format!("{} ", paint_rgb(color, icon.rgb, icon.glyph));
-        let label_text = if row.is_dir {
+        let ignored = row.ignored && tree.dim_ignored;
+        let icon_glyph = if ignored {
+            palette.meta(icon.glyph)
+        } else {
+            paint_rgb(color, icon.rgb, icon.glyph)
+        };
+        let icon_text = format!("{icon_glyph} ");
+        let label_text = if ignored {
+            palette.meta(&label)
+        } else if row.is_dir {
             paint(color, "36", &label)
         } else {
             label
         };
         let suffix_text = if suffix.is_empty() {
             String::new()
+        } else if ignored {
+            palette.meta(suffix)
         } else {
             paint(color, "33", suffix)
         };
-        let text = format!("{indent}{icon_text}{label_text}{suffix_text}");
+        let mut text = format!("{indent}{icon_text}{label_text}{suffix_text}");
+        if show_row_size {
+            let size_text = if row.is_dir {
+                if tree.files_size == FilesSize::Files {
+                    String::new()
+                } else {
+                    match row.dir_size {
+                        Some(size) if size.capped => format!("≥{}", format_size(size.total)),
+                        Some(size) => format_size(size.total),
+                        None => "…".to_string(),
+                    }
+                }
+            } else {
+                row.size.map(format_size).unwrap_or_default()
+            };
+            if !size_text.is_empty() {
+                let used = indent_cols + fixed + label_cells;
+                let size_cells = crate::render::visible_len(&size_text);
+                let pad = rule_width.saturating_sub(used + size_cells);
+                text.push_str(&" ".repeat(pad));
+                if ignored {
+                    text.push_str(&palette.meta(&size_text));
+                } else {
+                    text.push_str(&paint(color, "2", &size_text));
+                }
+            }
+        }
         content_hits.push(HitRow::whole_row(
             content.len(),
             PanelTarget::File {
