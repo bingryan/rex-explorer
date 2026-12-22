@@ -105,6 +105,9 @@ pub enum PanelTarget {
     OpenGitWorktree { repo: std::path::PathBuf },
     /// Clicking the Tab3 WORKTREES heading opens the workspace Worktrees view.
     OpenGitWorktrees { repo: std::path::PathBuf },
+    /// Clicking the dim `+ New worktree…` row opens the workspace Worktrees
+    /// view and starts its New-worktree dialog chain.
+    OpenGitNewWorktree { repo: std::path::PathBuf },
     /// A quiet Fetch / Pull / Push link in Tab3's REPOSITORY header; routed
     /// to the workspace pane, never executed by the sidebar.
     OpenGitSync {
@@ -2737,8 +2740,19 @@ pub(crate) fn render_git(
                         hover_content_row,
                     );
                 }
-                lines.push(String::new());
+                render_git_tail_row(
+                    palette,
+                    width,
+                    lines,
+                    hits,
+                    "+ New worktree…",
+                    PanelTarget::OpenGitNewWorktree {
+                        repo: info.root.clone(),
+                    },
+                    hover_content_row,
+                );
             }
+            lines.push(String::new());
 
             let tags_folded = collapsed.contains("git:tags");
             let tags_expanded = collapsed.contains("git:tags:all");

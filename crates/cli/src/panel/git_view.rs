@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rex_explorer_core::git::commit::{LogQuery, log_page};
 use rex_explorer_core::git::exec::{GitCommand, TIMEOUT_PROBE};
@@ -412,16 +412,16 @@ fn worktree_head_time(path: &Path, oid: Option<&str>) -> i64 {
         .unwrap_or(0)
 }
 
-/// Worktrees visible in Tab3: the main worktree alone (and no prunable
-/// entries) is hidden so ordinary repos show no extra section.
-pub(crate) fn worktrees_visible(worktrees: &[GitWorktreeRow]) -> bool {
-    worktrees.len() > 1 || worktrees.iter().any(|worktree| worktree.prunable.is_some())
+/// Whether the WORKTREES list has only the main worktree (and no prunable
+/// entries). The section stays visible, but starts folded in this common
+/// case so the first `+ New worktree…` entry is still reachable.
+pub(crate) fn worktrees_single_main(worktrees: &[GitWorktreeRow]) -> bool {
+    worktrees.len() <= 1 && !worktrees.iter().any(|worktree| worktree.prunable.is_some())
 }
 
 fn load_worktrees(ctx: &RepositoryContext, summaries: bool) -> Vec<GitWorktreeRow> {
     let list = list_worktrees(ctx).unwrap_or_default();
-    let visible = list.len() > 1 || list.iter().any(|worktree| worktree.prunable.is_some());
-    let probe = summaries && visible;
+    let probe = summaries;
     let mut rows = Vec::with_capacity(list.len());
     for worktree in list {
         let name = worktree
@@ -484,9 +484,6 @@ fn load_worktrees(ctx: &RepositoryContext, summaries: bool) -> Vec<GitWorktreeRo
 /// probe. The current worktree reuses the already-loaded changes summary so
 /// the probe stays at most one extra git process per other worktree.
 fn refresh_worktree_summaries(info: &mut GitHeaderInfo) {
-    if !worktrees_visible(&info.worktrees) {
-        return;
-    }
     let current_dirty = info.changes.total() as u64;
     let current_upstream = info.upstream;
     for worktree in &mut info.worktrees {

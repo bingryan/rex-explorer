@@ -554,6 +554,63 @@ fn git_workspace_open_reuses_layer_for_worktree_remove() {
 }
 
 #[test]
+fn git_workspace_open_reuses_layer_for_worktree_new() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !git_available() {
+        return;
+    }
+    let block_id = format!("block:git-open-wt-new-{}", unique_suffix());
+    let fx = fixture(&block_id, None, None);
+    socket::write_owner_state_in(&fx.runtime, &block_id, "window:w1", &fx.repo).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<ControlMessage>();
+    let server =
+        socket::ControlServer::bind_at(socket::socket_path_in(&fx.runtime, &block_id), tx).unwrap();
+
+    let child = command(
+        &fx,
+        &[
+            "git-workspace-open",
+            "--session",
+            "session:test",
+            "--repo",
+            fx.repo.to_str().unwrap(),
+            "--view",
+            "worktrees",
+            "--worktree-action",
+            "new",
+            "--format",
+            "json",
+        ],
+    )
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+    let message = rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("navigate request reached the socket");
+    match message.request {
+        ControlRequest::Navigate(nav) => assert_eq!(
+            nav.target,
+            NavigateTarget::Worktrees {
+                path: None,
+                action: Some(rex_explorer_cli::git_workspace::socket::WorktreeTargetAction::New),
+            }
+        ),
+        other => panic!("expected navigate, got {other:?}"),
+    }
+    message.reply.send(Ok(())).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    drop(server);
+    let _ = std::fs::remove_file(socket::state_path_in(&fx.runtime, &block_id));
+}
+
+#[test]
 fn git_workspace_open_creates_a_new_layer_when_missing() {
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if !git_available() {

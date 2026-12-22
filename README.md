@@ -166,14 +166,15 @@ everything else is configured through the CLI and Rex pickers at runtime.
   and `Fetch · Pull · Push` links), then collapsible `CHANGES` (group counts and up to 10 files with
   `+a −d` stats), `COMMITS` (first 20 commits as a compact 4-lane graph with a 5-row preview and a
   tail row into the graph), `BRANCHES` (local then remote with upstream arrows; local rows route a
-  checkout confirmation), `WORKTREES` (when there is more than one worktree or a prunable entry;
-  right-click or `m` for a native menu), `TAGS`, and display-only `STASHES`. Click-through opens
+  checkout confirmation), `WORKTREES` (always shown; folded by default for a single main
+  worktree, expanded with a `+ New worktree…` row otherwise; right-click or `m` for a native
+  menu), `TAGS`, and display-only `STASHES`. Click-through opens
   the floating Git workspace on the matching view; the sections scroll with the wheel.
 - **Git workspace** (floating layer, one per Rex window): opened from the palette, Tab3, the sidebar
   `Fetch · Pull · Push` links, or `git-workspace-open`.
   - **Changes** — grouped Staged / Unstaged / Untracked / Conflicted rows, selected-file diff
-    preview, inline `Fetch · Pull · Push · Fetch all` links, and a `Worktrees` link when the
-    repository has more than one. Stage and unstage run immediately; discard, commit, amend and
+    preview, inline `Fetch · Pull · Push · Fetch all` links, and a `Worktrees` link. Stage and
+    unstage run immediately; discard, commit, amend and
     worktree operations use native Rex dialogs.
   - **File Diff, Commit Graph, Commit Detail, Compare** — full scrollable File Diff (work-tree
     pairs offer the Changes actions; revision pairs are read-only); paged Commit Graph with real
