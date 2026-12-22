@@ -1264,3 +1264,63 @@ results are dropped, and each view's selection and scroll live in
   restores selection and scroll. Tests cover renders at 60/100/160, hit
   testing, Back restoration across all three views, socket parsing, and the
   sidebar branch menu.
+
+## 23. Branch management (follow-up 5)
+
+Implemented on top of the workspace pane and Tab3 branch rows.
+
+- **Core** (`crates/core/src/git/branch.rs`): `BranchSource`
+  (`Head`, `Commit`, `LocalBranch`, `RemoteBranch`) and `create_branch`
+  (validated with `check-ref-format --branch`, existing names refused,
+  remote sources created with `--track`; `checkout` reuses
+  `write::checkout_branch`). `rename_branch` uses `branch -m` (never `-M`)
+  and refuses existing targets. `delete_branch_info` refuses the current
+  branch and any branch checked out in a worktree (naming its path),
+  computes whether the tip is merged into its upstream or HEAD, and for
+  unmerged branches lists the unreachable-from-any-ref commit count and up
+  to three subjects. `delete_branch` re-checks the merged state and tip
+  under the caller's lock (`confirm again` on change), uses `-d` for merged
+  branches (with a safe `-D` fallback when a stale upstream makes git's
+  `-d` refuse a HEAD-merged branch) and `-D` only for the confirmed unmerged
+  path. `set_upstream` / `unset_upstream` / `remote_branches` /
+  `upstream_of` cover `branch --set-upstream-to` and
+  `branch --unset-upstream` against existing remote-tracking branches.
+  `merge_branch` runs `merge --no-edit` with `FastForwardIfPossible`,
+  `NoFastForward` (`--no-ff`), or `FastForwardOnly` (`--ff-only`), refuses
+  in-progress operations, and maps conflicts to `GitError::Conflict`.
+  `rebase_plan` / `rebase_onto` run plain `git rebase <upstream>` with
+  `GIT_SEQUENCE_EDITOR=true` (executor env, never `-i`), leave
+  `rebase.rebaseMerges`, `rebase.updateRefs`, and `rebase.autoStash` to
+  git, count commits reachable from remote-tracking refs in the rewrite
+  range, refuse pushed rewrites unless confirmed, and report post-rebase
+  autostash conflicts (`RebaseOutcome::AutostashConflicts`).
+- **Workspace**: `BranchAction` navigate targets (`create`, `rename`,
+  `delete`, `set_upstream`, `merge`, `rebase`) route sidebar menu choices
+  to pane dialogs (`DialogJob::{CreateBranch, RenameBranch, DeleteBranch,
+  SetUpstream, MergeBranch, RebaseBranch}`) and `WriteJob` variants through
+  `GitWriter` and the common-git-dir lock. Delete confirmations are normal
+  for merged branches and danger for unmerged ones (tip, unreachable
+  commits, reflog recovery). Rebase shows a danger confirmation when
+  pushed commits would be rewritten (force push needed; the tool will not
+  push). Merge/rebase conflicts land in the existing Continue/Abort
+  banner; rebase autostash conflicts use the red notice style of Pull.
+  Entry points: Tab3 BRANCHES row menu, Commit Graph / Commit Detail
+  `New branch here…`, and the Changes header `Set upstream…` for the
+  current branch when it has no upstream.
+- **Sidebar**: Tab3 branch rows carry an explicit context-menu target
+  (`PanelTarget::BranchMenu`) for current/remote rows whose left click
+  remains Commit Detail; right-click and `m` open the extended item set
+  (non-current local: Compare with current…, New branch from here…,
+  Rename…, Delete…, Set upstream…, Merge into current…, Rebase current
+  onto…; current local: New branch from here…, Rename…, Set upstream…;
+  remote: New branch from here…). Choices only route through
+  `open_branch_action` to the workspace pane; the sidebar never writes.
+- **Tests**: core `git_branch` uses isolated global git config and real
+  fixtures/bare remotes for create sources, validation, `--track`, rename
+  config movement, delete refusals/merged/unmerged/moved tip, upstream
+  set/unset, merge ff/no-ff/ff-only/conflicts/dirty/hooks/in-progress,
+  rebase clean/conflict-abort/pushed warning, autostash conflicts,
+  `rebase.rebaseMerges`, detached/in-progress. CLI tests cover dialog
+  chains, cancel paths write nothing, writer notices, header/action hit
+  targets, socket parsing, Tab3 menu items/effects, panel routing, and the
+  open path navigation target.

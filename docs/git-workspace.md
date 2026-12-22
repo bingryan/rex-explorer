@@ -64,7 +64,7 @@ status re-probes on a 5 s timer and on focus return.
 | `REPOSITORY` | Repository name, branch (detached short SHA or `unborn <branch>`), nonzero `↑ahead ↓behind`, dirty count, in-progress marker, and a quiet `Fetch · Pull · Push` row | Name/branch/in-progress rows open the workspace Changes view; sync links route Fetch/Pull/Push to the pane over the control socket |
 | `CHANGES` | Group counts plus up to 10 files (`kind path +a −d`); the workspace's selected file is bold | Heading folds/unfolds; a file row opens its File Diff with its side; `+N more` opens the workspace Changes view |
 | `COMMITS` | First 20 commits of HEAD as a compact graph (4-lane cap), 5-row preview | Commit row opens Commit Detail; the dim tail row (`+N more in graph ›`, or `open graph ›` when 5 or fewer; shortened on narrow panes) opens Commit Graph |
-| `BRANCHES` | Local then remote branches, 2-row preview; current bold with `●`; upstream `↑a ↓b` when nonzero | Non-current local branch row routes a checkout confirmation to the workspace; current/remote rows open that tip's Commit Detail; right-click or `m` on a non-current local branch opens the branch menu (`Compare with current…`) |
+| `BRANCHES` | Local then remote branches, 2-row preview; current bold with `●`; upstream `↑a ↓b` when nonzero | Non-current local branch row routes a checkout confirmation to the workspace; current/remote rows open that tip's Commit Detail; right-click or `m` opens the branch menu (non-current local: Compare with current…, New branch from here…, Rename…, Delete…, Set upstream…, Merge into current…, Rebase current onto…; current local: New branch from here…, Rename…, Set upstream…; remote: New branch from here…). Menu choices only route to the workspace pane |
 | `WORKTREES` | Always shown; 3-row preview (folded by default when the repository has only the main worktree, expanded by default otherwise); expanded content ends with a dim `+ New worktree…` row | Heading folds/unfolds; a row switches the workspace to that worktree (Changes view); `+ New worktree…` opens the workspace Worktrees view and starts its New-worktree dialog chain; right-click or `m` opens the native menu: Open in new tab (`rex window new` in the same session), Remove… (clean, non-main, non-current only; routed to the workspace confirmation), Copy path |
 | `TAGS` | 2-row preview `name short-sha` | Opens Commit Detail |
 | `STASHES` | Folded by default, `stash@{n} message time` | Display-only |
@@ -91,7 +91,8 @@ selected row/side are offered.
 
 Actions: **Stage**, **Unstage**, **Discard…**, **Commit…**, **Amend…**,
 **Open diff**, and (in File Diff) **History**, **Blame**, **Back**. The Changes header also carries
-`Fetch · Pull · Push · Fetch all` and a `Worktrees` link.
+`Fetch · Pull · Push · Fetch all`, a `Worktrees` link, and `Set upstream…`
+when the current branch has no upstream.
 
 - Stage and Unstage act on the selected file immediately (no dialog).
 - Discard is offered only for unstaged rows; it confirms the file count,
@@ -167,8 +168,8 @@ The footer reports `loading more…`, `end of history`, or `shallow history`.
 | Click a local branch chip | Route a branch-checkout confirmation to the pane |
 | Click a remote/tag chip | Not a checkout target |
 
-The header carries `Open details · Copy SHA · Fetch · Pull · Push · Fetch
-all` as width allows.
+The header carries `Open details · Compare… · Copy SHA · New branch here… ·
+Fetch · Pull · Push · Fetch all` as width allows.
 
 ### Commit Detail
 
@@ -179,7 +180,7 @@ parent` note), and a read-only diff preview of the selected file.
 Actions:
 
 - `Copy SHA`, `Open diff`, `Go to parent <short-sha>` (one per parent),
-  `Back`.
+  `Back`, `New branch here…`.
 - `Amend…` when this is HEAD and amend is offered; disabled with the reason
   in the hint line when HEAD is pushed or tagged.
 - Secondary actions: `Compare with HEAD` (`<commit>..HEAD`), `Compare with
@@ -238,6 +239,51 @@ Actions: **Open diff**, **Blame parent**, **Open commit**, **Back**. Entry
 points: `Blame` in the File Diff header, `Blame at this revision` in File
 History, and `Blame` in Commit Detail.
 
+### Branch actions
+
+Branch-management writes run in the workspace pane through `GitWriter` and
+the per-repository lock; the sidebar menus only route an action to the pane.
+
+- **New branch**: name input, validated with `git check-ref-format --branch`
+  and refused when the local name already exists; then a picker offers
+  `Create` or `Create and check out` (the latter reuses the safe `git switch`
+  checkout). Sources are a branch (`New branch from here…`), a remote branch
+  (created with `--track`, setting the upstream), or a commit (`New branch
+  here…` in Commit Graph / Commit Detail).
+- **Rename**: name input prefilled with the current name (`git branch -m`,
+  never `-M`); the new name must be valid and not already exist. Renaming
+  the current branch is allowed; git moves upstream configuration with it.
+- **Delete**: refused for the current branch and for any branch checked out
+  in a worktree (the dialog names the worktree). A branch merged into its
+  upstream or HEAD asks for a normal confirmation. An unmerged branch shows a
+  danger confirmation (Cancel first) listing the tip SHA, the count and up to
+  three subjects of commits that become unreachable from any ref, and noting
+  that they will be unreachable and can be recovered with
+  `git branch <name> <tip>` until git garbage-collects them. Under the lock
+  the merged state and tip are re-checked; every delete is a compare-and-swap
+  (`git update-ref -d refs/heads/<branch> <expected tip>`) so a moved tip
+  aborts with `confirm again`, then the branch config section is removed.
+  Remote branch deletion is not offered.
+- **Set / unset upstream**: picker of remote-tracking branches
+  (`git branch --set-upstream-to=<remote>/<branch> <branch>`), with
+  `Unset upstream` when the branch already tracks one
+  (`git branch --unset-upstream <branch>`). Available from the Tab3 branch
+  menu and, when the current branch has none, from the Changes header.
+- **Merge into current**: picker offering `Merge (fast-forward if possible)`,
+  `Merge commit (--no-ff)`, and `Fast-forward only (--ff-only)`
+  (`git merge --no-edit …`). Refused during an in-progress operation; a
+  dirty tree is refused by git with its overwritten-file list shown. Hooks
+  run. Conflicts land in the in-progress banner (Continue / Abort).
+- **Rebase current onto**: non-interactive `git rebase <upstream>`
+  (`GIT_SEQUENCE_EDITOR=true`, never `-i`); the user's `rebase.rebaseMerges`,
+  `rebase.updateRefs`, and `rebase.autoStash` configuration applies as-is.
+  When the rebase would rewrite commits already reachable from a
+  remote-tracking ref, a danger confirmation explains that a force push
+  would be needed and that rex-explorer will not push for you. Conflicts
+  land in the in-progress banner; an autostash conflict after a completed
+  rebase is reported like Pull's autostash notice. Refused during an
+  in-progress operation.
+
 ### Worktrees
 
 Lists every worktree (current marked, branch or detached short SHA, path,
@@ -271,8 +317,8 @@ banner above the view:
 - `am`, `bisect`, and stale rebase state show a terminal hint instead of
   Continue/Abort.
 
-Revert, cherry-pick, checkout, amend, and sync refuse to start while any
-operation is in progress.
+Revert, cherry-pick, checkout, amend, merge, rebase, and sync refuse to
+start while any operation is in progress.
 
 ## Keys and mouse
 
@@ -319,6 +365,11 @@ close.
 | Amend | Message input prefilled with HEAD's full message → confirmation naming the commit, staged files, and detached warning | `commit --amend --no-reset-author --cleanup=whitespace -F -`; hidden for unborn/merge/in-progress; disabled when pushed/tagged; re-checks HEAD, staged set, detached state, publish state and in-progress under the lock |
 | Revert / Cherry-pick | Confirmation naming subject and short SHA; a merge commit first asks for the mainline parent (`explorer_git_pick`) | `--no-edit`; refused while another operation is in progress or a dialog is open |
 | Checkout branch / detached | Confirmation naming the branch/branch tip or commit; detached checkout is a danger confirmation | Never forces or discards changes; git's refusal message and overwritten-file list are shown; refused while an operation is in progress |
+| Create / Rename branch | Name input + `Create` / `Create and check out` picker, or rename input | `check-ref-format --branch`; existing local names refused; remote-branch creation uses `--track`; rename uses `branch -m`, never `-M` |
+| Delete branch | Merged: normal confirmation → `branch -d`; unmerged: danger confirmation naming unreachable commits and tip → `branch -D` | Current branch and branches checked out in any worktree refused; merged state and tip re-checked under the lock (`confirm again` on change); remote deletion out of scope |
+| Set / Unset upstream | Picker of remote branches; `Unset upstream` when one is configured | Sets/unsets `branch.<name>.remote`/`merge` via `branch --set-upstream-to` / `--unset-upstream` |
+| Merge into current | Strategy picker (`ff if possible` / `--no-ff` / `--ff-only`) | `merge --no-edit`; refused during in-progress operations; dirty-tree refusal shown with git's file list; conflicts use the banner; hooks run |
+| Rebase current onto | Non-interactive `rebase <upstream>`; danger confirmation when it would rewrite pushed commits | `GIT_SEQUENCE_EDITOR=true`, never `-i`; re-checks pushed state under the lock; never pushes; conflicts use the banner; autostash conflict reported like Pull |
 | Continue / Skip / Abort | Continue asks confirmation (only with no conflicts); Skip runs for an empty cherry-pick/revert; Abort is a danger confirmation | `GIT_EDITOR=true` keeps revert/cherry-pick from opening an editor |
 | New / Remove / Prune worktree | Dialog chains described above | Removal validates clean/non-main/non-current/unlocked and terminal usage; never `--force`; ignored-entry snapshot checked at write time |
 | Fetch / Pull / Push | See [Sync and authentication](#sync-and-authentication) | Never forces; non-interactive; credentials stripped |
@@ -333,8 +384,10 @@ one is open shows a footer notice. Dialog calls time out after 5 minutes
 answer is treated as "no".
 
 No Git command constructed by the workspace passes `--force`,
-`--force-with-lease`, or a `+refspec`; rebase is only ever `--rebase` or
-`--rebase=merges`; delete paths are guarded and `git clean` is never called.
+`--force-with-lease`, or a `+refspec`; pull rebase uses only `--rebase` or
+`--rebase=merges`; standalone rebase is never `-i`; delete paths are guarded,
+`-D` is only used for a confirmed unmerged branch, and `git clean` is never
+called.
 
 ## Sync and authentication
 
@@ -442,6 +495,9 @@ as a Lua error and the Rust caller treats the failed call as "no".
   locally, so any local tag prevents amending. Amending re-checks under the
   lock, but a commit created in a terminal in the millisecond between that
   check and the amend is amended (it stays in the reflog).
+- **Branch deletion accepts local branches only**; deleting remote branches
+  is out of scope. The rebase "pushed commits" warning also reads local
+  remote-tracking refs, so Fetch first when unsure.
 - **Legacy/unsafe remote configurations are refused** (see the list under
   [Sync and authentication](#sync-and-authentication)); use a terminal.
 - **Single-worktree repositories start with `WORKTREES` folded**: the
@@ -461,6 +517,9 @@ as a Lua error and the Rust caller treats the failed call as "no".
   64 KiB) are shown next to the actions instead of hunk links.
 - **No forward navigation**: Back restores selection and scroll from a
   stack capped at 50; there is no Back-forward pair.
+- **Branch pickers are local unless stated**: Merge into current and Rebase
+  current onto use a branch row chosen in Tab3; New branch from here on a
+  remote branch creates a tracking local branch.
 - **New worktree creates a new branch** through the UI flow (branch → path
   → confirm); existing-branch/detached worktree creation is not offered in
   the workspace.

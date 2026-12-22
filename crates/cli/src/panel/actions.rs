@@ -824,6 +824,21 @@ pub(crate) fn open_git_compare_branches(
     Ok(())
 }
 
+/// Route a branch-management action to the Git workspace pane.
+pub(crate) fn open_git_branch_action(
+    repo: &std::path::Path,
+    session_id: Option<&str>,
+    action: crate::git_workspace::branch_action::BranchAction,
+) -> anyhow::Result<()> {
+    let session = session_id
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!("branch actions need a Rex session: the panel's own is unknown")
+        })?;
+    crate::git_workspace::open::open_branch_action(session, repo, action)?;
+    Ok(())
+}
+
 /// Open the Git workspace's Commit Graph view (selecting HEAD).
 pub(crate) fn open_git_graph(
     repo: &std::path::Path,

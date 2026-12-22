@@ -120,29 +120,47 @@ pub(crate) fn worktree_menu_job_for_target(
     })
 }
 
-/// Map a Tab3 non-current local branch row to its native menu job.
+/// Map a Tab3 branch row to its native menu job.
 pub(crate) fn branch_menu_job_for_target(
     target: &PanelTarget,
     model: &PanelModel,
 ) -> Option<NativeMenuJob> {
-    let PanelTarget::OpenGitCheckoutBranch { branch, .. } = target else {
-        return None;
-    };
     let GitHeader::Repository(info) = &model.git else {
         return None;
     };
-    info.branches
-        .iter()
-        .find(|row| &row.name == branch && !row.remote && !row.current)?;
-    let target = match info.head_kind {
-        super::git_view::GitHeadKind::Branch => info.head.clone(),
-        _ => "HEAD".to_string(),
-    };
-    Some(NativeMenuJob::Branch {
-        repo_root: info.root.clone(),
-        branch: branch.clone(),
-        target,
-    })
+    match target {
+        PanelTarget::OpenGitCheckoutBranch { branch, .. } => {
+            info.branches
+                .iter()
+                .find(|row| &row.name == branch && !row.remote && !row.current)?;
+            let target = match info.head_kind {
+                super::git_view::GitHeadKind::Branch => info.head.clone(),
+                _ => "HEAD".to_string(),
+            };
+            Some(NativeMenuJob::Branch {
+                repo_root: info.root.clone(),
+                branch: branch.clone(),
+                target,
+            })
+        }
+        PanelTarget::BranchMenu {
+            branch,
+            remote,
+            current,
+            ..
+        } => {
+            info.branches.iter().find(|row| {
+                &row.name == branch && row.remote == *remote && row.current == *current
+            })?;
+            Some(NativeMenuJob::BranchRow {
+                repo_root: info.root.clone(),
+                branch: branch.clone(),
+                remote: *remote,
+                current: *current,
+            })
+        }
+        _ => None,
+    }
 }
 
 /// One choice sent to the generic `explorer_pick` Lua action.
@@ -195,8 +213,32 @@ pub(crate) fn project_menu_items(favorite: bool) -> Vec<PickItem> {
 pub(crate) fn branch_menu_items() -> Vec<PickItem> {
     vec![
         PickItem::plain("compare", "Compare with current…"),
+        PickItem::plain("new", "New branch from here…"),
+        PickItem::plain("rename", "Rename…"),
+        PickItem::destructive("delete", "Delete…"),
+        PickItem::plain("set-upstream", "Set upstream…"),
+        PickItem::plain("merge", "Merge into current…"),
+        PickItem::plain("rebase", "Rebase current onto…"),
         PickItem::plain("cancel", "Cancel"),
     ]
+}
+
+pub(crate) fn branch_row_menu_items(remote: bool, current: bool) -> Vec<PickItem> {
+    if remote {
+        return vec![
+            PickItem::plain("new", "New branch from here…"),
+            PickItem::plain("cancel", "Cancel"),
+        ];
+    }
+    if current {
+        return vec![
+            PickItem::plain("new", "New branch from here…"),
+            PickItem::plain("rename", "Rename…"),
+            PickItem::plain("set-upstream", "Set upstream…"),
+            PickItem::plain("cancel", "Cancel"),
+        ];
+    }
+    branch_menu_items()
 }
 
 pub(crate) fn worktree_menu_items(removable: bool) -> Vec<PickItem> {
@@ -227,6 +269,12 @@ pub(crate) enum NativeMenuJob {
         branch: String,
         target: String,
     },
+    BranchRow {
+        repo_root: PathBuf,
+        branch: String,
+        remote: bool,
+        current: bool,
+    },
 }
 
 /// What a native branch menu choice asks the panel loop to do.
@@ -236,6 +284,31 @@ pub(crate) enum BranchMenuEffect {
         repo_root: PathBuf,
         base: String,
         target: String,
+    },
+    CreateBranch {
+        repo_root: PathBuf,
+        branch: String,
+        remote: bool,
+    },
+    RenameBranch {
+        repo_root: PathBuf,
+        branch: String,
+    },
+    DeleteBranch {
+        repo_root: PathBuf,
+        branch: String,
+    },
+    SetUpstream {
+        repo_root: PathBuf,
+        branch: String,
+    },
+    MergeIntoCurrent {
+        repo_root: PathBuf,
+        branch: String,
+    },
+    RebaseOnto {
+        repo_root: PathBuf,
+        onto: String,
     },
 }
 
@@ -565,6 +638,86 @@ fn branch_menu_completion(
                 target,
             },
         )),
+        "new" => {
+            NativeMenuCompletion::effect(NativeMenuEffect::Branch(BranchMenuEffect::CreateBranch {
+                repo_root,
+                branch,
+                remote: false,
+            }))
+        }
+        "rename" => {
+            NativeMenuCompletion::effect(NativeMenuEffect::Branch(BranchMenuEffect::RenameBranch {
+                repo_root,
+                branch,
+            }))
+        }
+        "delete" => {
+            NativeMenuCompletion::effect(NativeMenuEffect::Branch(BranchMenuEffect::DeleteBranch {
+                repo_root,
+                branch,
+            }))
+        }
+        "set-upstream" => {
+            NativeMenuCompletion::effect(NativeMenuEffect::Branch(BranchMenuEffect::SetUpstream {
+                repo_root,
+                branch,
+            }))
+        }
+        "merge" => NativeMenuCompletion::effect(NativeMenuEffect::Branch(
+            BranchMenuEffect::MergeIntoCurrent { repo_root, branch },
+        )),
+        "rebase" => {
+            NativeMenuCompletion::effect(NativeMenuEffect::Branch(BranchMenuEffect::RebaseOnto {
+                repo_root,
+                onto: branch,
+            }))
+        }
+        _ => NativeMenuCompletion::empty(),
+    }
+}
+
+fn branch_row_menu_completion(
+    tracker: &crate::rex_do::ActiveDialog,
+    bin: &str,
+    session: &str,
+    repo_root: PathBuf,
+    branch: String,
+    remote: bool,
+    current: bool,
+) -> NativeMenuCompletion {
+    let items = branch_row_menu_items(remote, current);
+    let chosen = match run_pick(
+        tracker,
+        bin,
+        session,
+        &format!("Branch · {branch}"),
+        "",
+        &items,
+    ) {
+        Ok(Some(choice)) => choice,
+        Ok(None) => return NativeMenuCompletion::empty(),
+        Err(failure) => return dialog_failure_completion(failure),
+    };
+    match chosen.as_str() {
+        "new" => {
+            NativeMenuCompletion::effect(NativeMenuEffect::Branch(BranchMenuEffect::CreateBranch {
+                repo_root,
+                branch,
+                remote,
+            }))
+        }
+        "rename" if !remote => {
+            NativeMenuCompletion::effect(NativeMenuEffect::Branch(BranchMenuEffect::RenameBranch {
+                repo_root,
+                branch,
+            }))
+        }
+        "set-upstream" if !remote => {
+            NativeMenuCompletion::effect(NativeMenuEffect::Branch(BranchMenuEffect::SetUpstream {
+                repo_root,
+                branch,
+            }))
+        }
         _ => NativeMenuCompletion::empty(),
     }
 }
@@ -612,6 +765,12 @@ fn run_native_menu_job_tracked(
             branch,
             target,
         } => branch_menu_completion(tracker, bin, session, repo_root, branch, target),
+        NativeMenuJob::BranchRow {
+            repo_root,
+            branch,
+            remote,
+            current,
+        } => branch_row_menu_completion(tracker, bin, session, repo_root, branch, remote, current),
     }
 }
 

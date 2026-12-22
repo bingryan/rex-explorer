@@ -13,6 +13,9 @@ use std::time::{Duration, Instant};
 
 use rex_explorer_core::git::GitError;
 use rex_explorer_core::git::blame::{BLAME_TIMEOUT, Blame, blame_with_timeout};
+use rex_explorer_core::git::branch::{
+    self, BranchSource, DeleteBranchExpectation, MergeStrategy, RebaseOutcome,
+};
 use rex_explorer_core::git::commit::{CommitDetail, CommitPage, LogQuery, log_page, show};
 use rex_explorer_core::git::compare::{
     BranchCompare, BranchComparePage, BranchCompareQuery, CompareTarget, compare_changes,
@@ -62,6 +65,8 @@ pub const CANCELLING_NOTICE: &str = "cancelling…";
 pub const NOTICE_TTL: Duration = Duration::from_millis(2500);
 /// Red notice after a pull whose autostash application conflicted.
 pub const AUTOSTASH_CONFLICT_NOTICE: &str = "pulled, but your stashed changes conflict — resolve the files in Changes; your changes are also saved in the stash list";
+/// Red notice after a rebase whose autostash application conflicted.
+pub const REBASE_AUTOSTASH_CONFLICT_NOTICE: &str = "rebased, but your stashed changes conflict — resolve the files in Changes; your changes are also saved in the stash list";
 /// Maximum wait for one terminal process query during worktree removal.
 const PROCESS_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -221,6 +226,41 @@ pub enum WriteJob {
         set_upstream: bool,
         cancel: Option<CancelToken>,
     },
+    CreateBranch {
+        repo: RepositoryContext,
+        name: String,
+        source: BranchSource,
+        checkout: bool,
+    },
+    RenameBranch {
+        repo: RepositoryContext,
+        old: String,
+        new: String,
+    },
+    DeleteBranch {
+        repo: RepositoryContext,
+        branch: String,
+        expected: DeleteBranchExpectation,
+    },
+    SetUpstream {
+        repo: RepositoryContext,
+        branch: String,
+        upstream: String,
+    },
+    UnsetUpstream {
+        repo: RepositoryContext,
+        branch: String,
+    },
+    Merge {
+        repo: RepositoryContext,
+        branch: String,
+        strategy: MergeStrategy,
+    },
+    Rebase {
+        repo: RepositoryContext,
+        onto: String,
+        confirm_pushed_rewrite: bool,
+    },
 }
 
 /// Follow-up the pane should start after a completed write.
@@ -269,7 +309,14 @@ impl WriteJob {
             | WriteJob::SkipOperation { repo, .. }
             | WriteJob::Fetch { repo, .. }
             | WriteJob::Pull { repo, .. }
-            | WriteJob::Push { repo, .. } => &repo.root,
+            | WriteJob::Push { repo, .. }
+            | WriteJob::CreateBranch { repo, .. }
+            | WriteJob::RenameBranch { repo, .. }
+            | WriteJob::DeleteBranch { repo, .. }
+            | WriteJob::SetUpstream { repo, .. }
+            | WriteJob::UnsetUpstream { repo, .. }
+            | WriteJob::Merge { repo, .. }
+            | WriteJob::Rebase { repo, .. } => &repo.root,
         }
     }
 
@@ -357,6 +404,27 @@ impl WriteJob {
                 format!("pulled ({})", strategy.label())
             }
             WriteJob::Push { .. } => "pushed".to_string(),
+            WriteJob::CreateBranch { name, checkout, .. } => {
+                if *checkout {
+                    format!("created and checked out {name}")
+                } else {
+                    format!("created branch {name}")
+                }
+            }
+            WriteJob::RenameBranch { old, new, .. } => {
+                format!("renamed {old} to {new}")
+            }
+            WriteJob::DeleteBranch { branch, .. } => {
+                format!("deleted branch {branch}")
+            }
+            WriteJob::SetUpstream {
+                branch, upstream, ..
+            } => format!("set upstream for {branch} to {upstream}"),
+            WriteJob::UnsetUpstream { branch, .. } => {
+                format!("unset upstream for {branch}")
+            }
+            WriteJob::Merge { branch, .. } => format!("merged {branch}"),
+            WriteJob::Rebase { onto, .. } => format!("rebased onto {onto}"),
         }
     }
 
@@ -435,6 +503,55 @@ impl WriteJob {
                     Err(error) => Err(WriteError::Message(format_checkout_error(error))),
                 }
             }
+            WriteJob::CreateBranch {
+                repo,
+                name,
+                source,
+                checkout,
+            } => branch::create_branch(&repo, &name, &source, checkout)
+                .map(|()| label.clone())
+                .map_err(|error| WriteError::Message(format_plain_error(error))),
+            WriteJob::RenameBranch { repo, old, new } => branch::rename_branch(&repo, &old, &new)
+                .map(|()| label.clone())
+                .map_err(|error| WriteError::Message(format_plain_error(error))),
+            WriteJob::DeleteBranch {
+                repo,
+                branch: target,
+                expected,
+            } => branch::delete_branch(&repo, &target, &expected)
+                .map(|()| label.clone())
+                .map_err(|error| WriteError::Message(format_plain_error(error))),
+            WriteJob::SetUpstream {
+                repo,
+                branch: target,
+                upstream,
+            } => branch::set_upstream(&repo, &target, &upstream)
+                .map(|()| label.clone())
+                .map_err(|error| WriteError::Message(format_plain_error(error))),
+            WriteJob::UnsetUpstream {
+                repo,
+                branch: target,
+            } => branch::unset_upstream(&repo, &target)
+                .map(|()| label.clone())
+                .map_err(|error| WriteError::Message(format_plain_error(error))),
+            WriteJob::Merge {
+                repo,
+                branch: target,
+                strategy,
+            } => branch::merge_branch(&repo, &target, strategy)
+                .map(|()| label.clone())
+                .map_err(|error| WriteError::Message(format_branch_operation_error(error))),
+            WriteJob::Rebase {
+                repo,
+                onto,
+                confirm_pushed_rewrite,
+            } => match branch::rebase_onto(&repo, &onto, confirm_pushed_rewrite) {
+                Ok(RebaseOutcome::AutostashConflicts) => Err(WriteError::Message(
+                    REBASE_AUTOSTASH_CONFLICT_NOTICE.to_string(),
+                )),
+                Ok(RebaseOutcome::Rebased) => Ok(label.clone()),
+                Err(error) => Err(WriteError::Message(format_branch_operation_error(error))),
+            },
             WriteJob::Push {
                 repo,
                 remote,
@@ -519,7 +636,14 @@ impl WriteJob {
                 | WriteJob::Amend { .. }
                 | WriteJob::Fetch { .. }
                 | WriteJob::Pull { .. }
-                | WriteJob::Push { .. } => unreachable!("handled above"),
+                | WriteJob::Push { .. }
+                | WriteJob::CreateBranch { .. }
+                | WriteJob::RenameBranch { .. }
+                | WriteJob::DeleteBranch { .. }
+                | WriteJob::SetUpstream { .. }
+                | WriteJob::UnsetUpstream { .. }
+                | WriteJob::Merge { .. }
+                | WriteJob::Rebase { .. } => unreachable!("handled above"),
             }),
         }
     }
@@ -527,6 +651,24 @@ impl WriteJob {
 
 /// Amend failures carry user-facing messages directly; other git errors keep
 /// the executor's detailed display.
+fn format_plain_error(error: GitError) -> String {
+    match error {
+        GitError::Failed {
+            code: None, stderr, ..
+        } => stderr,
+        other => other.to_string(),
+    }
+}
+
+fn format_branch_operation_error(error: GitError) -> String {
+    match error {
+        GitError::Conflict { .. } => {
+            "conflict — resolve the files in Changes, then Continue or Abort".to_string()
+        }
+        other => format_checkout_error(other),
+    }
+}
+
 fn format_amend_error(error: GitError) -> String {
     match error {
         GitError::Failed {
@@ -2521,6 +2663,155 @@ pub fn abort_confirmation(kind: InProgressKind) -> ConfirmRequest {
     }
 }
 
+/// Branch-name input for creating a branch from `source`.
+pub fn create_branch_input_request(source: &BranchSource) -> InputRequest {
+    let title = match source {
+        BranchSource::Head => "New branch".to_string(),
+        BranchSource::Commit(oid) => format!("New branch at {}", short_oid(oid)),
+        BranchSource::LocalBranch(branch) => {
+            format!("New branch from {}", clean_text(branch))
+        }
+        BranchSource::RemoteBranch(branch) => {
+            format!("New branch from {}", clean_text(branch))
+        }
+    };
+    InputRequest {
+        title,
+        placeholder: Some("feature/name".to_string()),
+        value: None,
+    }
+}
+
+/// Picker offered after naming a new branch.
+pub fn create_branch_options_request(name: &str, source: &BranchSource) -> PickRequest {
+    PickRequest {
+        title: format!("Create branch {}?", clean_text(name)),
+        detail: Some(format!("Start point: {}", clean_text(&source.label()))),
+        options: vec![
+            ("create".to_string(), "Create".to_string()),
+            ("checkout".to_string(), "Create and check out".to_string()),
+        ],
+    }
+}
+
+/// Input for renaming a branch, prefilled with the current name.
+pub fn rename_branch_input_request(branch: &str) -> InputRequest {
+    InputRequest {
+        title: format!("Rename branch {}", clean_text(branch)),
+        placeholder: Some("New branch name".to_string()),
+        value: Some(branch.to_string()),
+    }
+}
+
+/// Confirmation for deleting a branch. Merged branches get a normal
+/// confirmation; unmerged branches get a danger confirmation naming the
+/// commits that become unreachable from any ref and how to recover them.
+pub fn delete_branch_confirmation(info: &branch::DeleteBranchInfo) -> ConfirmRequest {
+    let branch = clean_text(&info.branch);
+    if info.merged {
+        return ConfirmRequest {
+            title: format!("Delete branch {branch}?"),
+            detail: Some(format!(
+                "Branch {branch} is fully merged at {}. Delete it?",
+                short_oid(&info.tip)
+            )),
+            confirm: "Delete branch".to_string(),
+            danger: false,
+        };
+    }
+    let commits = plural(info.unreachable_count, "commit");
+    let mut detail = format!(
+        "Branch {branch} is not merged into HEAD or its upstream.\nDeleting it makes {commits} unreachable from any ref:"
+    );
+    for subject in &info.unreachable_subjects {
+        detail.push_str(&format!("\n  {}", clean_text(subject)));
+    }
+    if info.unreachable_count > info.unreachable_subjects.len() {
+        detail.push_str("\n  …");
+    }
+    detail.push_str(&format!(
+        "\nTip {}\nThese commits will be unreachable. Recover with `git branch <name> <tip>` until git garbage-collects them.",
+        info.tip.as_str()
+    ));
+    ConfirmRequest {
+        title: format!("Delete unmerged branch {branch}?"),
+        detail: Some(detail),
+        confirm: "Delete branch".to_string(),
+        danger: true,
+    }
+}
+
+/// Picker of remote branches for setting a local branch's upstream. When an
+/// upstream is configured, `Unset upstream` is offered as well.
+pub fn set_upstream_request(branch: &str, remotes: &[String], has_upstream: bool) -> PickRequest {
+    let mut options: Vec<(String, String)> = remotes
+        .iter()
+        .map(|remote| (remote.clone(), remote.clone()))
+        .collect();
+    if has_upstream {
+        options.push(("__unset__".to_string(), "Unset upstream".to_string()));
+    }
+    PickRequest {
+        title: format!("Set upstream for {}", clean_text(branch)),
+        detail: Some("Choose a remote branch to track".to_string()),
+        options,
+    }
+}
+
+/// Picker for how to merge a branch into the current branch.
+pub fn merge_strategy_request(current: &str, branch: &str) -> PickRequest {
+    PickRequest {
+        title: format!("Merge {} into {}?", clean_text(branch), clean_text(current)),
+        detail: Some("Choose how to merge".to_string()),
+        options: vec![
+            (
+                "ff".to_string(),
+                MergeStrategy::FastForwardIfPossible.label().to_string(),
+            ),
+            (
+                "no-ff".to_string(),
+                MergeStrategy::NoFastForward.label().to_string(),
+            ),
+            (
+                "ff-only".to_string(),
+                MergeStrategy::FastForwardOnly.label().to_string(),
+            ),
+        ],
+    }
+}
+
+/// Normal rebase confirmation.
+pub fn rebase_confirmation(plan: &branch::RebasePlan) -> ConfirmRequest {
+    let branch = clean_text(&plan.branch);
+    let onto = clean_text(&plan.onto);
+    ConfirmRequest {
+        title: format!("Rebase {branch} onto {onto}?"),
+        detail: Some(format!(
+            "Rewrites {} onto {onto}.",
+            plural(plan.rewrite_count, "commit"),
+        )),
+        confirm: format!("Rebase onto {onto}"),
+        danger: false,
+    }
+}
+
+/// Danger confirmation when the rebase would rewrite commits already on a
+/// remote; the workspace never pushes for the user.
+pub fn rebase_pushed_confirmation(plan: &branch::RebasePlan) -> ConfirmRequest {
+    ConfirmRequest {
+        title: "Rebase would rewrite pushed commits?".to_string(),
+        detail: Some(format!(
+            "Rebasing {} onto {} rewrites {} ({} already on a remote). A force push would be needed to update the remote; rex-explorer will not push for you.",
+            clean_text(&plan.branch),
+            clean_text(&plan.onto),
+            plural(plan.rewrite_count, "commit"),
+            plural(plan.pushed_commits, "commit")
+        )),
+        confirm: "Rebase anyway".to_string(),
+        danger: true,
+    }
+}
+
 /// A background dialog flow (design §11.3).
 #[derive(Debug, Clone)]
 pub enum DialogJob {
@@ -2603,6 +2894,30 @@ pub enum DialogJob {
     },
     Push {
         repo: RepositoryContext,
+    },
+    CreateBranch {
+        repo: RepositoryContext,
+        source: BranchSource,
+    },
+    RenameBranch {
+        repo: RepositoryContext,
+        branch: String,
+    },
+    DeleteBranch {
+        repo: RepositoryContext,
+        branch: String,
+    },
+    SetUpstream {
+        repo: RepositoryContext,
+        branch: String,
+    },
+    MergeBranch {
+        repo: RepositoryContext,
+        branch: String,
+    },
+    RebaseBranch {
+        repo: RepositoryContext,
+        onto: String,
     },
 }
 
@@ -2692,8 +3007,254 @@ pub enum DialogOutcome {
         destination: Option<String>,
         set_upstream: bool,
     },
+    CreateBranch {
+        repo: RepositoryContext,
+        name: String,
+        source: BranchSource,
+        checkout: bool,
+    },
+    RenameBranch {
+        repo: RepositoryContext,
+        old: String,
+        new: String,
+    },
+    DeleteBranch {
+        repo: RepositoryContext,
+        branch: String,
+        expected: DeleteBranchExpectation,
+    },
+    SetUpstream {
+        repo: RepositoryContext,
+        branch: String,
+        upstream: String,
+    },
+    UnsetUpstream {
+        repo: RepositoryContext,
+        branch: String,
+    },
+    Merge {
+        repo: RepositoryContext,
+        branch: String,
+        strategy: MergeStrategy,
+    },
+    Rebase {
+        repo: RepositoryContext,
+        onto: String,
+        confirm_pushed_rewrite: bool,
+    },
     Cancelled,
     Failed(String),
+}
+
+fn create_branch_dialog_with_bin(
+    bin: &str,
+    session: &str,
+    repo: RepositoryContext,
+    source: BranchSource,
+) -> DialogOutcome {
+    let Some(raw) = run_input_with_bin(bin, session, &create_branch_input_request(&source)) else {
+        return DialogOutcome::Cancelled;
+    };
+    let name = raw.trim().to_string();
+    if name.is_empty() {
+        return DialogOutcome::Cancelled;
+    }
+    if let Err(error) = branch::validate_new_branch_name(&repo, &name) {
+        return DialogOutcome::Failed(format_plain_error(error));
+    }
+    let Some(choice) =
+        run_pick_with_bin(bin, session, &create_branch_options_request(&name, &source))
+    else {
+        return DialogOutcome::Cancelled;
+    };
+    match choice.as_str() {
+        "create" => DialogOutcome::CreateBranch {
+            repo,
+            name,
+            source,
+            checkout: false,
+        },
+        "checkout" => DialogOutcome::CreateBranch {
+            repo,
+            name,
+            source,
+            checkout: true,
+        },
+        _ => DialogOutcome::Cancelled,
+    }
+}
+
+fn rename_branch_dialog_with_bin(
+    bin: &str,
+    session: &str,
+    repo: RepositoryContext,
+    old: String,
+) -> DialogOutcome {
+    let Some(raw) = run_input_with_bin(bin, session, &rename_branch_input_request(&old)) else {
+        return DialogOutcome::Cancelled;
+    };
+    let new = raw.trim().to_string();
+    if new.is_empty() {
+        return DialogOutcome::Cancelled;
+    }
+    if let Err(error) = branch::validate_new_branch_name(&repo, &new) {
+        return DialogOutcome::Failed(format_plain_error(error));
+    }
+    DialogOutcome::RenameBranch { repo, old, new }
+}
+
+fn delete_branch_dialog_with_bin(
+    bin: &str,
+    session: &str,
+    repo: RepositoryContext,
+    branch_name: String,
+) -> DialogOutcome {
+    let info = match branch::delete_branch_info(&repo, &branch_name) {
+        Ok(info) => info,
+        Err(error) => return DialogOutcome::Failed(format_plain_error(error)),
+    };
+    let request = delete_branch_confirmation(&info);
+    if run_confirm_with_bin(bin, session, &request) {
+        DialogOutcome::DeleteBranch {
+            repo,
+            branch: branch_name,
+            expected: info.expectation(),
+        }
+    } else {
+        DialogOutcome::Cancelled
+    }
+}
+
+fn set_upstream_dialog_with_bin(
+    bin: &str,
+    session: &str,
+    repo: RepositoryContext,
+    branch_name: String,
+) -> DialogOutcome {
+    let remotes = match branch::remote_branches(&repo) {
+        Ok(remotes) => remotes,
+        Err(error) => return DialogOutcome::Failed(format_plain_error(error)),
+    };
+    let current = match branch::upstream_of(&repo, &branch_name) {
+        Ok(upstream) => upstream,
+        Err(error) => return DialogOutcome::Failed(format_plain_error(error)),
+    };
+    if remotes.is_empty() && current.is_none() {
+        return DialogOutcome::Failed("no remote branches — fetch first".to_string());
+    }
+    let request = set_upstream_request(&branch_name, &remotes, current.is_some());
+    let Some(choice) = run_pick_with_bin(bin, session, &request) else {
+        return DialogOutcome::Cancelled;
+    };
+    if choice == "__unset__" && current.is_some() {
+        DialogOutcome::UnsetUpstream {
+            repo,
+            branch: branch_name,
+        }
+    } else if remotes.contains(&choice) {
+        DialogOutcome::SetUpstream {
+            repo,
+            branch: branch_name,
+            upstream: choice,
+        }
+    } else {
+        DialogOutcome::Cancelled
+    }
+}
+
+fn merge_branch_dialog_with_bin(
+    bin: &str,
+    session: &str,
+    repo: RepositoryContext,
+    branch_name: String,
+) -> DialogOutcome {
+    if let Err(error) = in_progress::refuse_in_progress(&repo, "merge") {
+        return DialogOutcome::Failed(format_plain_error(error));
+    }
+    let current = match &repo.head {
+        Head::Branch(branch) => branch.clone(),
+        Head::Detached(_) => {
+            return DialogOutcome::Failed(
+                "cannot merge: detached HEAD — check out a branch first".to_string(),
+            );
+        }
+        Head::Unborn(branch) => {
+            return DialogOutcome::Failed(format!(
+                "cannot merge: branch {branch} has no commits yet"
+            ));
+        }
+    };
+    let Some(choice) = run_pick_with_bin(
+        bin,
+        session,
+        &merge_strategy_request(&current, &branch_name),
+    ) else {
+        return DialogOutcome::Cancelled;
+    };
+    let strategy = match choice.as_str() {
+        "ff" => MergeStrategy::FastForwardIfPossible,
+        "no-ff" => MergeStrategy::NoFastForward,
+        "ff-only" => MergeStrategy::FastForwardOnly,
+        _ => return DialogOutcome::Cancelled,
+    };
+    DialogOutcome::Merge {
+        repo,
+        branch: branch_name,
+        strategy,
+    }
+}
+
+fn rebase_branch_dialog_with_bin(
+    bin: &str,
+    session: &str,
+    repo: RepositoryContext,
+    onto: String,
+) -> DialogOutcome {
+    let plan = match branch::rebase_plan(&repo, &onto) {
+        Ok(plan) => plan,
+        Err(error) => return DialogOutcome::Failed(format_plain_error(error)),
+    };
+    let rewrites_pushed = plan.rewrites_pushed;
+    let request = if rewrites_pushed {
+        rebase_pushed_confirmation(&plan)
+    } else {
+        rebase_confirmation(&plan)
+    };
+    if !run_confirm_with_bin(bin, session, &request) {
+        return DialogOutcome::Cancelled;
+    }
+    DialogOutcome::Rebase {
+        repo,
+        onto,
+        confirm_pushed_rewrite: rewrites_pushed,
+    }
+}
+
+/// Turn a sidebar-routed branch action into its pane dialog job.
+pub fn dialog_job_for_branch_action(
+    repo: RepositoryContext,
+    action: super::branch_action::BranchAction,
+) -> DialogJob {
+    match action {
+        super::branch_action::BranchAction::Create { source } => {
+            DialogJob::CreateBranch { repo, source }
+        }
+        super::branch_action::BranchAction::Rename { branch } => {
+            DialogJob::RenameBranch { repo, branch }
+        }
+        super::branch_action::BranchAction::Delete { branch } => {
+            DialogJob::DeleteBranch { repo, branch }
+        }
+        super::branch_action::BranchAction::SetUpstream { branch } => {
+            DialogJob::SetUpstream { repo, branch }
+        }
+        super::branch_action::BranchAction::Merge { branch } => {
+            DialogJob::MergeBranch { repo, branch }
+        }
+        super::branch_action::BranchAction::Rebase { onto } => {
+            DialogJob::RebaseBranch { repo, onto }
+        }
+    }
 }
 
 /// Execute one dialog flow with an explicit rex binary (test seam).
@@ -3023,6 +3584,24 @@ pub fn run_dialog_job_with_bin(bin: &str, session: &str, job: DialogJob) -> Dial
             }
         }
         DialogJob::Push { repo } => push_dialog_with_bin(bin, session, repo),
+        DialogJob::CreateBranch { repo, source } => {
+            create_branch_dialog_with_bin(bin, session, repo, source)
+        }
+        DialogJob::RenameBranch { repo, branch } => {
+            rename_branch_dialog_with_bin(bin, session, repo, branch)
+        }
+        DialogJob::DeleteBranch { repo, branch } => {
+            delete_branch_dialog_with_bin(bin, session, repo, branch)
+        }
+        DialogJob::SetUpstream { repo, branch } => {
+            set_upstream_dialog_with_bin(bin, session, repo, branch)
+        }
+        DialogJob::MergeBranch { repo, branch } => {
+            merge_branch_dialog_with_bin(bin, session, repo, branch)
+        }
+        DialogJob::RebaseBranch { repo, onto } => {
+            rebase_branch_dialog_with_bin(bin, session, repo, onto)
+        }
     }
 }
 
@@ -3513,6 +4092,99 @@ pub fn finish_dialog(
                     destination,
                     set_upstream,
                     cancel: None,
+                },
+                now,
+            );
+        }
+        DialogOutcome::CreateBranch {
+            repo,
+            name,
+            source,
+            checkout,
+        } => {
+            let _ = submit_write(
+                state,
+                writer,
+                WriteJob::CreateBranch {
+                    repo,
+                    name,
+                    source,
+                    checkout,
+                },
+                now,
+            );
+        }
+        DialogOutcome::RenameBranch { repo, old, new } => {
+            let _ = submit_write(
+                state,
+                writer,
+                WriteJob::RenameBranch { repo, old, new },
+                now,
+            );
+        }
+        DialogOutcome::DeleteBranch {
+            repo,
+            branch,
+            expected,
+        } => {
+            let _ = submit_write(
+                state,
+                writer,
+                WriteJob::DeleteBranch {
+                    repo,
+                    branch,
+                    expected,
+                },
+                now,
+            );
+        }
+        DialogOutcome::SetUpstream {
+            repo,
+            branch,
+            upstream,
+        } => {
+            let _ = submit_write(
+                state,
+                writer,
+                WriteJob::SetUpstream {
+                    repo,
+                    branch,
+                    upstream,
+                },
+                now,
+            );
+        }
+        DialogOutcome::UnsetUpstream { repo, branch } => {
+            let _ = submit_write(state, writer, WriteJob::UnsetUpstream { repo, branch }, now);
+        }
+        DialogOutcome::Merge {
+            repo,
+            branch,
+            strategy,
+        } => {
+            let _ = submit_write(
+                state,
+                writer,
+                WriteJob::Merge {
+                    repo,
+                    branch,
+                    strategy,
+                },
+                now,
+            );
+        }
+        DialogOutcome::Rebase {
+            repo,
+            onto,
+            confirm_pushed_rewrite,
+        } => {
+            let _ = submit_write(
+                state,
+                writer,
+                WriteJob::Rebase {
+                    repo,
+                    onto,
+                    confirm_pushed_rewrite,
                 },
                 now,
             );
@@ -7203,5 +7875,510 @@ esac
             "a\n"
         );
         assert_eq!(completion.label, "discarded 2 line(s)", "{completion:?}");
+    }
+
+    #[test]
+    fn branch_create_rename_delete_dialog_flows_and_cancel_paths() {
+        if !git_available() {
+            return;
+        }
+        let (_tmp, ctx) = test_repo();
+        let writer = GitWriter::spawn();
+        let rex_dir = tempfile::tempdir().unwrap();
+        let log = rex_dir.path().join("args.log");
+        let make_script = |input: &str, pick: Option<&str>, confirm: bool| -> PathBuf {
+            let pick_case = match pick {
+                Some(id) => format!("  *explorer_git_pick*) printf '{{\"id\":\"{id}\"}}\\n';;\n"),
+                None => String::new(),
+            };
+            let input_json = if input == "__cancel__" {
+                r#"{"text":null,"why":"cancelled"}"#.to_string()
+            } else {
+                format!(r#"{{"text":"{input}"}}"#)
+            };
+            let confirm_json = if confirm {
+                r#"{"confirmed":true}"#
+            } else {
+                r#"{"confirmed":false,"why":"cancelled"}"#
+            };
+            let body = format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\ncase \" $* \" in\n  *explorer_git_input*) printf '{}\\n';;\n{}(  *explorer_git_confirm*) printf '{}\\n';;\n  *) exit 1 ;;\nesac\n",
+                log.display(),
+                input_json.replace('\'', "'\\''"),
+                pick_case,
+                confirm_json.replace('\'', "'\\''"),
+            );
+            fake_rex(rex_dir.path(), &body)
+        };
+
+        // Cancel input and invalid/existing names write nothing.
+        let bin = make_script("__cancel__", Some("create"), true);
+        let cancelled = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::CreateBranch {
+                repo: ctx.clone(),
+                source: BranchSource::Head,
+            },
+        );
+        assert!(matches!(cancelled, DialogOutcome::Cancelled));
+        let bin = make_script("main", Some("create"), true);
+        let existing = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::CreateBranch {
+                repo: ctx.clone(),
+                source: BranchSource::Head,
+            },
+        );
+        assert!(
+            matches!(&existing, DialogOutcome::Failed(message) if message.contains("already exists")),
+            "{existing:?}"
+        );
+
+        // Create without checkout.
+        let bin = make_script("feature", Some("create"), true);
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::CreateBranch {
+                repo: ctx.clone(),
+                source: BranchSource::Head,
+            },
+        );
+        assert!(
+            matches!(
+                outcome,
+                DialogOutcome::CreateBranch {
+                    checkout: false,
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+        let mut state = test_state(ctx.clone());
+        finish_dialog(&mut state, outcome, &writer, Instant::now());
+        let completion = writer.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(completion.result.is_ok(), "{completion:?}");
+        assert_eq!(completion.label, "created branch feature");
+        finish_write(&mut state, completion, Instant::now());
+        assert!(
+            git_stdout(&ctx.root, &["rev-parse", "--verify", "refs/heads/feature"])
+                .trim()
+                .len()
+                == 40
+        );
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(logged.contains("New branch"), "{logged}");
+        assert!(logged.contains("Create and check out"), "{logged}");
+
+        // Create and check out uses the safe switch path.
+        let bin = make_script("feature2", Some("checkout"), true);
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::CreateBranch {
+                repo: ctx.clone(),
+                source: BranchSource::Head,
+            },
+        );
+        assert!(
+            matches!(outcome, DialogOutcome::CreateBranch { checkout: true, .. }),
+            "{outcome:?}"
+        );
+        finish_dialog(&mut state, outcome, &writer, Instant::now());
+        let completion = writer.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(completion.result.is_ok(), "{completion:?}");
+        finish_write(&mut state, completion, Instant::now());
+        assert_eq!(
+            git_stdout(&ctx.root, &["symbolic-ref", "--short", "HEAD"]).trim(),
+            "feature2"
+        );
+        git_ok(&ctx.root, &["checkout", "-q", "main"]);
+
+        // Rename and cancel paths.
+        let bin = make_script("renamed", None, true);
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::RenameBranch {
+                repo: ctx.clone(),
+                branch: "feature".to_string(),
+            },
+        );
+        assert!(matches!(outcome, DialogOutcome::RenameBranch { .. }));
+        finish_dialog(&mut state, outcome, &writer, Instant::now());
+        let completion = writer.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(completion.label, "renamed feature to renamed");
+        finish_write(&mut state, completion, Instant::now());
+        assert!(
+            git_stdout(&ctx.root, &["branch", "--list", "feature"])
+                .trim()
+                .is_empty()
+        );
+        let bin = make_script("main", None, true);
+        let collision = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::RenameBranch {
+                repo: ctx.clone(),
+                branch: "renamed".to_string(),
+            },
+        );
+        assert!(
+            matches!(&collision, DialogOutcome::Failed(message) if message.contains("already exists")),
+            "{collision:?}"
+        );
+
+        // Merged branch: normal confirmation; cancel writes nothing.
+        let bin = make_script("", None, false);
+        let cancel_delete = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::DeleteBranch {
+                repo: ctx.clone(),
+                branch: "feature2".to_string(),
+            },
+        );
+        assert!(matches!(cancel_delete, DialogOutcome::Cancelled));
+        assert!(
+            git_stdout(&ctx.root, &["rev-parse", "--verify", "refs/heads/feature2"])
+                .trim()
+                .len()
+                == 40
+        );
+        let bin = make_script("", None, true);
+        let delete = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::DeleteBranch {
+                repo: ctx.clone(),
+                branch: "feature2".to_string(),
+            },
+        );
+        assert!(matches!(delete, DialogOutcome::DeleteBranch { .. }));
+        finish_dialog(&mut state, delete, &writer, Instant::now());
+        let completion = writer.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(completion.result.is_ok(), "{completion:?}");
+        assert_eq!(completion.label, "deleted branch feature2");
+        finish_write(&mut state, completion, Instant::now());
+
+        // Unmerged branch: danger confirm names the commits, tip, and reflog.
+        git_ok(&ctx.root, &["checkout", "-q", "-b", "risky"]);
+        commit_file(&ctx.root, "r.txt", "r\n", "risky work");
+        git_ok(&ctx.root, &["checkout", "-q", "main"]);
+        let ctx = discover(&ctx.root).unwrap();
+        let bin = make_script("", None, false);
+        let cancel = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::DeleteBranch {
+                repo: ctx.clone(),
+                branch: "risky".to_string(),
+            },
+        );
+        assert!(matches!(cancel, DialogOutcome::Cancelled));
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(logged.contains("Delete unmerged branch risky?"), "{logged}");
+        assert!(logged.contains("risky work"), "{logged}");
+        assert!(
+            logged.contains(
+                "These commits will be unreachable. Recover with `git branch <name> <tip>` until git garbage-collects them."
+            ),
+            "{logged}"
+        );
+        assert!(!logged.contains("reflog expiry period"), "{logged}");
+        assert!(logged.contains("\"danger\":true"), "{logged}");
+        let tip = git_stdout(&ctx.root, &["rev-parse", "refs/heads/risky"])
+            .trim()
+            .to_string();
+        assert!(logged.contains(&tip), "danger detail names tip: {logged}");
+        let bin = make_script("", None, true);
+        let delete = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::DeleteBranch {
+                repo: ctx.clone(),
+                branch: "risky".to_string(),
+            },
+        );
+        assert!(matches!(delete, DialogOutcome::DeleteBranch { .. }));
+        finish_dialog(&mut state, delete, &writer, Instant::now());
+        let completion = writer.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(completion.result.is_ok(), "{completion:?}");
+        finish_write(&mut state, completion, Instant::now());
+        assert!(
+            git_stdout(&ctx.root, &["branch", "--list", "risky"])
+                .trim()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn set_upstream_dialog_picks_remote_and_offers_unset() {
+        let Some(fixture) = SyncFixture::new() else {
+            return;
+        };
+        git_ok(&fixture.worker, &["branch", "feat"]);
+        let ctx = discover(&fixture.worker).unwrap();
+        let writer = GitWriter::spawn();
+        let mut state = test_state(ctx.clone());
+        let rex_dir = tempfile::tempdir().unwrap();
+        let log = rex_dir.path().join("args.log");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\ncase \" $* \" in\n  *explorer_git_pick*) printf '{{\"id\":\"origin/main\"}}\\n';;\n  *) exit 1 ;;\nesac\n",
+            log.display()
+        );
+        let bin = fake_rex(rex_dir.path(), &script);
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::SetUpstream {
+                repo: ctx.clone(),
+                branch: "feat".to_string(),
+            },
+        );
+        assert!(matches!(outcome, DialogOutcome::SetUpstream { .. }));
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(logged.contains("origin/main"), "{logged}");
+        assert!(!logged.contains("Unset upstream"), "{logged}");
+        finish_dialog(&mut state, outcome, &writer, Instant::now());
+        let completion = writer.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(completion.result.is_ok(), "{completion:?}");
+        finish_write(&mut state, completion, Instant::now());
+        assert_eq!(
+            git_stdout(
+                &fixture.worker,
+                &["config", "--local", "--get", "branch.feat.remote"]
+            )
+            .trim(),
+            "origin"
+        );
+
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\ncase \" $* \" in\n  *explorer_git_pick*) printf '{{\"id\":\"__unset__\"}}\\n';;\n  *) exit 1 ;;\nesac\n",
+            log.display()
+        );
+        let bin = fake_rex(rex_dir.path(), &script);
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::SetUpstream {
+                repo: ctx.clone(),
+                branch: "feat".to_string(),
+            },
+        );
+        assert!(matches!(outcome, DialogOutcome::UnsetUpstream { .. }));
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(logged.contains("Unset upstream"), "{logged}");
+        finish_dialog(&mut state, outcome, &writer, Instant::now());
+        let completion = writer.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(completion.result.is_ok(), "{completion:?}");
+        finish_write(&mut state, completion, Instant::now());
+        assert!(
+            git_stdout(&fixture.worker, &["config", "--local", "--list"])
+                .lines()
+                .all(|line| !line.starts_with("branch.feat.remote="))
+        );
+
+        // Cancel the picker: writes nothing.
+        let bin = fake_rex(
+            rex_dir.path(),
+            "#!/bin/sh\nprintf '{\"id\":null,\"why\":\"cancelled\"}\\n'\n",
+        );
+        let cancel = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::SetUpstream {
+                repo: ctx.clone(),
+                branch: "feat".to_string(),
+            },
+        );
+        assert!(matches!(cancel, DialogOutcome::Cancelled));
+    }
+
+    #[test]
+    fn merge_and_rebase_dialogs_confirm_and_route_to_writer() {
+        let Some(fixture) = SyncFixture::new() else {
+            return;
+        };
+        // A merge pick: cancel writes nothing; ff actually merges.
+        git_ok(&fixture.worker, &["checkout", "-q", "-b", "feature"]);
+        commit_file(&fixture.worker, "f.txt", "f\n", "feature");
+        let feature_tip = git_stdout(&fixture.worker, &["rev-parse", "HEAD"])
+            .trim()
+            .to_string();
+        git_ok(&fixture.worker, &["checkout", "-q", "main"]);
+        let ctx = discover(&fixture.worker).unwrap();
+        let writer = GitWriter::spawn();
+        let mut state = test_state(ctx.clone());
+        let rex_dir = tempfile::tempdir().unwrap();
+        let log = rex_dir.path().join("args.log");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\ncase \" $* \" in\n  *explorer_git_pick*) printf '{{\"id\":\"ff\"}}\\n';;\n  *) exit 1 ;;\nesac\n",
+            log.display()
+        );
+        let bin = fake_rex(rex_dir.path(), &script);
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::MergeBranch {
+                repo: ctx.clone(),
+                branch: "feature".to_string(),
+            },
+        );
+        assert!(
+            matches!(outcome, DialogOutcome::Merge { .. }),
+            "{outcome:?}"
+        );
+        let logged = std::fs::read_to_string(&log).unwrap();
+        for label in [
+            "Merge (fast-forward if possible)",
+            "Merge commit (--no-ff)",
+            "Fast-forward only (--ff-only)",
+        ] {
+            assert!(logged.contains(label), "missing {label}: {logged}");
+        }
+        finish_dialog(&mut state, outcome, &writer, Instant::now());
+        let completion = writer.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(completion.result.is_ok(), "{completion:?}");
+        assert_eq!(completion.label, "merged feature");
+        finish_write(&mut state, completion, Instant::now());
+        assert_eq!(
+            git_stdout(&fixture.worker, &["rev-parse", "HEAD"]).trim(),
+            feature_tip
+        );
+
+        // Dirty worktree refusal keeps git's file list in the notice.
+        git_ok(&fixture.worker, &["checkout", "-q", "-b", "dirtybranch"]);
+        commit_file(&fixture.worker, "a.txt", "branch change\n", "branch change");
+        git_ok(&fixture.worker, &["checkout", "-q", "main"]);
+        std::fs::write(fixture.worker.join("a.txt"), "dirty local\n").unwrap();
+        let ctx = discover(&fixture.worker).unwrap();
+        submit_write(
+            &mut state,
+            &writer,
+            WriteJob::Merge {
+                repo: ctx,
+                branch: "dirtybranch".to_string(),
+                strategy: MergeStrategy::FastForwardIfPossible,
+            },
+            Instant::now(),
+        )
+        .unwrap();
+        let completion = writer.recv_timeout(Duration::from_secs(10)).unwrap();
+        let error = completion.result.as_ref().expect_err("dirty merge refused");
+        assert!(
+            error.contains("a.txt"),
+            "must show git's file list: {error}"
+        );
+        finish_write(&mut state, completion, Instant::now());
+        git_ok(&fixture.worker, &["checkout", "--", "a.txt"]);
+
+        // Rebase pushed warning: cancel writes nothing; confirm passes.
+        let Some(rebase_fixture) = SyncFixture::new() else {
+            return;
+        };
+        git_ok(&rebase_fixture.worker, &["checkout", "-q", "-b", "feature"]);
+        commit_file(&rebase_fixture.worker, "f.txt", "f\n", "feature");
+        git_ok(
+            &rebase_fixture.worker,
+            &["push", "-q", "-u", "origin", "feature"],
+        );
+        let original = git_stdout(&rebase_fixture.worker, &["rev-parse", "HEAD"])
+            .trim()
+            .to_string();
+        git_ok(&rebase_fixture.worker, &["checkout", "-q", "main"]);
+        rebase_fixture.commit_upstream("u.txt", "u\n", "upstream");
+        git_ok(&rebase_fixture.worker, &["fetch", "-q", "origin"]);
+        git_ok(
+            &rebase_fixture.worker,
+            &["merge", "-q", "--ff-only", "origin/main"],
+        );
+        git_ok(&rebase_fixture.worker, &["checkout", "-q", "feature"]);
+        let ctx = discover(&rebase_fixture.worker).unwrap();
+        // Use an explicit confirm file next to the script.
+        let rex_dir2 = tempfile::tempdir().unwrap();
+        let confirm = rex_dir2.path().join("confirm");
+        let log2 = rex_dir2.path().join("args.log");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\ncase \" $* \" in\n  *explorer_git_confirm*) cat '{}';;\n  *) exit 1 ;;\nesac\n",
+            log2.display(),
+            confirm.display()
+        );
+        let bin = fake_rex(rex_dir2.path(), &script);
+        std::fs::write(&confirm, r#"{"confirmed":false,"why":"cancel"}"#).unwrap();
+        let cancel = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::RebaseBranch {
+                repo: ctx.clone(),
+                onto: "main".to_string(),
+            },
+        );
+        assert!(matches!(cancel, DialogOutcome::Cancelled));
+        assert_eq!(
+            git_stdout(&rebase_fixture.worker, &["rev-parse", "HEAD"]).trim(),
+            original
+        );
+        let logged = std::fs::read_to_string(&log2).unwrap();
+        assert!(logged.contains("force push"), "{logged}");
+        assert!(logged.contains("will not push"), "{logged}");
+        assert!(logged.contains("\"danger\":true"), "{logged}");
+
+        std::fs::write(&confirm, r#"{"confirmed":true}"#).unwrap();
+        let rebase = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::RebaseBranch {
+                repo: ctx.clone(),
+                onto: "main".to_string(),
+            },
+        );
+        assert!(
+            matches!(
+                rebase,
+                DialogOutcome::Rebase {
+                    confirm_pushed_rewrite: true,
+                    ..
+                }
+            ),
+            "{rebase:?}"
+        );
+        let mut state = test_state(ctx);
+        finish_dialog(&mut state, rebase, &writer, Instant::now());
+        let completion = writer.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(completion.result.is_ok(), "{completion:?}");
+        finish_write(&mut state, completion, Instant::now());
+        assert_ne!(
+            git_stdout(&rebase_fixture.worker, &["rev-parse", "HEAD"]).trim(),
+            original
+        );
+
+        // Autostash conflict maps to the same red notice style as pull.
+        let (_tmp, ctx) = test_repo();
+        git_ok(&ctx.root, &["branch", "upstream"]);
+        git_ok(&ctx.root, &["checkout", "-q", "upstream"]);
+        commit_file(&ctx.root, "a.txt", "upstream\n", "upstream");
+        git_ok(&ctx.root, &["checkout", "-q", "main"]);
+        std::fs::write(ctx.root.join("a.txt"), "local\n").unwrap();
+        git_ok(&ctx.root, &["config", "rebase.autoStash", "true"]);
+        let ctx = discover(&ctx.root).unwrap();
+        submit_write(
+            &mut state,
+            &writer,
+            WriteJob::Rebase {
+                repo: ctx,
+                onto: "upstream".to_string(),
+                confirm_pushed_rewrite: false,
+            },
+            Instant::now(),
+        )
+        .unwrap();
+        let completion = writer.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(
+            completion.result,
+            Err(REBASE_AUTOSTASH_CONFLICT_NOTICE.to_string())
+        );
     }
 }

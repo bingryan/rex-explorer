@@ -727,6 +727,8 @@ pub struct GitWorkspaceState {
     pub pending_file_diff: Option<PendingFileDiff>,
     /// Pending branch checkout requested from the sidebar or a ref chip.
     pub pending_checkout: Option<String>,
+    /// Pending branch-management action routed from the sidebar or a link.
+    pub pending_branch_action: Option<super::branch_action::BranchAction>,
     /// Worktrees view data.
     pub worktrees: WorktreesState,
     /// File History view data.
@@ -771,6 +773,7 @@ impl GitWorkspaceState {
             amend: AmendState::default(),
             pending_file_diff: None,
             pending_checkout: None,
+            pending_branch_action: None,
             worktrees: WorktreesState::default(),
             history: HistoryState::default(),
             blob: BlobState::default(),
@@ -830,6 +833,7 @@ impl GitWorkspaceState {
         self.amend = AmendState::default();
         self.pending_file_diff = None;
         self.pending_checkout = None;
+        self.pending_branch_action = None;
         self.worktrees = WorktreesState::default();
         self.history = HistoryState::default();
         self.blob = BlobState::default();

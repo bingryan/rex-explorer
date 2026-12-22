@@ -783,18 +783,23 @@ pub(crate) fn run_panel_with_client(
                                         needs_redraw = true;
                                     }
                                     crate::mouse::Key::Char('m') => {
-                                        let job = selected.as_ref().and_then(|target| match view {
-                                            PanelView::Terminal => project_menu_job_for_target(
-                                                target, &model, registry,
-                                            ),
-                                            PanelView::Git => {
-                                                worktree_menu_job_for_target(target, &model)
-                                                    .or_else(|| {
-                                                        branch_menu_job_for_target(target, &model)
-                                                    })
-                                            }
-                                            PanelView::Files => None,
-                                        });
+                                        let job = selected
+                                            .as_ref()
+                                            .and_then(|target| menu_target_for(&frame, target))
+                                            .and_then(|target| match view {
+                                                PanelView::Terminal => project_menu_job_for_target(
+                                                    target, &model, registry,
+                                                ),
+                                                PanelView::Git => {
+                                                    worktree_menu_job_for_target(target, &model)
+                                                        .or_else(|| {
+                                                            branch_menu_job_for_target(
+                                                                target, &model,
+                                                            )
+                                                        })
+                                                }
+                                                PanelView::Files => None,
+                                            });
                                         if let Some(job) = job {
                                             submit_native_menu(
                                                 &mut menu_dialog,
@@ -858,8 +863,8 @@ pub(crate) fn run_panel_with_client(
                                         needs_redraw = true;
                                     }
                                 } else if !help_open && view == PanelView::Git {
-                                    let job =
-                                        hit_at(&frame, click.row, click.col).and_then(|target| {
+                                    let job = menu_target_at(&frame, click.row, click.col)
+                                        .and_then(|target| {
                                             worktree_menu_job_for_target(target, &model).or_else(
                                                 || branch_menu_job_for_target(target, &model),
                                             )
@@ -955,6 +960,51 @@ pub(crate) fn run_panel_with_client(
                                         session_id: session_id.map(str::to_string),
                                         base,
                                         target,
+                                    },
+                                );
+                            }
+                            effect => {
+                                use crate::git_workspace::branch_action::BranchAction;
+                                let (repo, action) = match effect {
+                                    BranchMenuEffect::CompareWithCurrent { .. } => unreachable!(),
+                                    BranchMenuEffect::CreateBranch {
+                                        repo_root,
+                                        branch,
+                                        remote,
+                                    } => {
+                                        let source = if remote {
+                                            rex_explorer_core::git::branch::BranchSource::RemoteBranch(
+                                                branch,
+                                            )
+                                        } else {
+                                            rex_explorer_core::git::branch::BranchSource::LocalBranch(
+                                                branch,
+                                            )
+                                        };
+                                        (repo_root, BranchAction::Create { source })
+                                    }
+                                    BranchMenuEffect::RenameBranch { repo_root, branch } => {
+                                        (repo_root, BranchAction::Rename { branch })
+                                    }
+                                    BranchMenuEffect::DeleteBranch { repo_root, branch } => {
+                                        (repo_root, BranchAction::Delete { branch })
+                                    }
+                                    BranchMenuEffect::SetUpstream { repo_root, branch } => {
+                                        (repo_root, BranchAction::SetUpstream { branch })
+                                    }
+                                    BranchMenuEffect::MergeIntoCurrent { repo_root, branch } => {
+                                        (repo_root, BranchAction::Merge { branch })
+                                    }
+                                    BranchMenuEffect::RebaseOnto { repo_root, onto } => {
+                                        (repo_root, BranchAction::Rebase { onto })
+                                    }
+                                };
+                                let _ = action_gate.submit(
+                                    &action_worker,
+                                    ActionJob::OpenGitBranchAction {
+                                        repo,
+                                        session_id: session_id.map(str::to_string),
+                                        action,
                                     },
                                 );
                             }
@@ -1302,6 +1352,16 @@ pub(crate) fn run_panel_with_client(
                                 );
                             }
                             Some(PanelTarget::OpenGitCommit { repo, oid }) => {
+                                let _ = action_gate.submit(
+                                    &action_worker,
+                                    ActionJob::OpenGitCommit {
+                                        repo: repo.clone(),
+                                        session_id: session_id.map(str::to_string),
+                                        oid: oid.clone(),
+                                    },
+                                );
+                            }
+                            Some(PanelTarget::BranchMenu { repo, oid, .. }) => {
                                 let _ = action_gate.submit(
                                     &action_worker,
                                     ActionJob::OpenGitCommit {
