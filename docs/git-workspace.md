@@ -255,13 +255,15 @@ the per-repository lock; the sidebar menus only route an action to the pane.
   the current branch is allowed; git moves upstream configuration with it.
 - **Delete**: refused for the current branch and for any branch checked out
   in a worktree (the dialog names the worktree). A branch merged into its
-  upstream or HEAD asks for a normal confirmation and uses `git branch -d`.
-  An unmerged branch shows a danger confirmation (Cancel first) listing the
-  tip SHA, the count and up to three subjects of commits that become
-  unreachable from any ref, and noting that they stay recoverable from the
-  reflog for the reflog expiry period; confirming uses `-D`. Under the lock
-  the merged state and tip are re-checked and a moved tip aborts with
-  `confirm again`. Remote branch deletion is not offered.
+  upstream or HEAD asks for a normal confirmation. An unmerged branch shows a
+  danger confirmation (Cancel first) listing the tip SHA, the count and up to
+  three subjects of commits that become unreachable from any ref, and noting
+  that they will be unreachable and can be recovered with
+  `git branch <name> <tip>` until git garbage-collects them. Under the lock
+  the merged state and tip are re-checked; every delete is a compare-and-swap
+  (`git update-ref -d refs/heads/<branch> <expected tip>`) so a moved tip
+  aborts with `confirm again`, then the branch config section is removed.
+  Remote branch deletion is not offered.
 - **Set / unset upstream**: picker of remote-tracking branches
   (`git branch --set-upstream-to=<remote>/<branch> <branch>`), with
   `Unset upstream` when the branch already tracks one

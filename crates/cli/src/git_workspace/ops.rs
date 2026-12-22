@@ -2705,7 +2705,7 @@ pub fn rename_branch_input_request(branch: &str) -> InputRequest {
 
 /// Confirmation for deleting a branch. Merged branches get a normal
 /// confirmation; unmerged branches get a danger confirmation naming the
-/// commits that become unreachable from any ref and the reflog recovery.
+/// commits that become unreachable from any ref and how to recover them.
 pub fn delete_branch_confirmation(info: &branch::DeleteBranchInfo) -> ConfirmRequest {
     let branch = clean_text(&info.branch);
     if info.merged {
@@ -2730,7 +2730,7 @@ pub fn delete_branch_confirmation(info: &branch::DeleteBranchInfo) -> ConfirmReq
         detail.push_str("\n  …");
     }
     detail.push_str(&format!(
-        "\nTip {} — the commits stay recoverable from the reflog for the reflog expiry period.",
+        "\nTip {}\nThese commits will be unreachable. Recover with `git branch <name> <tip>` until git garbage-collects them.",
         info.tip.as_str()
     ));
     ConfirmRequest {
@@ -8081,7 +8081,13 @@ esac
         let logged = std::fs::read_to_string(&log).unwrap();
         assert!(logged.contains("Delete unmerged branch risky?"), "{logged}");
         assert!(logged.contains("risky work"), "{logged}");
-        assert!(logged.contains("reflog expiry period"), "{logged}");
+        assert!(
+            logged.contains(
+                "These commits will be unreachable. Recover with `git branch <name> <tip>` until git garbage-collects them."
+            ),
+            "{logged}"
+        );
+        assert!(!logged.contains("reflog expiry period"), "{logged}");
         assert!(logged.contains("\"danger\":true"), "{logged}");
         let tip = git_stdout(&ctx.root, &["rev-parse", "refs/heads/risky"])
             .trim()
