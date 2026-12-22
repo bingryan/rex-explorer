@@ -12,6 +12,7 @@
 
 use std::path::Path;
 
+pub mod blame;
 pub mod commit;
 pub mod compare;
 pub mod diff;
@@ -28,6 +29,7 @@ pub mod sync;
 pub mod worktree;
 pub mod write;
 
+pub use blame::{BLAME_TIMEOUT, Blame, BlameLine, BlamePrevious, blame, blame_with_timeout};
 pub use commit::{CommitDetail, CommitPage, GitCommit, LogQuery, log_page, show};
 pub use compare::{
     BranchCompare, BranchCompareQuery, COMPARE_PAGE_SIZE, CompareTarget, compare, compare_changes,
