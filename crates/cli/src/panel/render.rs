@@ -2970,7 +2970,7 @@ pub(crate) fn render_files(
     // 30 columns the names keep the whole row instead.
     const SIZE_MIN_WIDTH: usize = 30;
     const SIZE_FIELD_CELLS: usize = 6;
-    let show_size = rule_width >= SIZE_MIN_WIDTH;
+    let show_size = tree.files_size != FilesSize::Off && rule_width >= SIZE_MIN_WIDTH;
     let size_column = if show_size { SIZE_FIELD_CELLS + 1 } else { 0 };
     for row in &tree.rows {
         let base = row.rel.rsplit('/').next().unwrap_or(&row.rel);
@@ -3002,13 +3002,14 @@ pub(crate) fn render_files(
         let label = cut_to(base, room);
         let label_cells = crate::render::visible_len(&label);
         let indent = " ".repeat(indent_cols);
-        let icon_glyph = if row.ignored {
+        let ignored = row.ignored && tree.dim_ignored;
+        let icon_glyph = if ignored {
             palette.meta(icon.glyph)
         } else {
             paint_rgb(color, icon.rgb, icon.glyph)
         };
         let icon_text = format!("{icon_glyph} ");
-        let label_text = if row.ignored {
+        let label_text = if ignored {
             palette.meta(&label)
         } else if row.is_dir {
             paint(color, "36", &label)
@@ -3017,7 +3018,7 @@ pub(crate) fn render_files(
         };
         let suffix_text = if suffix.is_empty() {
             String::new()
-        } else if row.ignored {
+        } else if ignored {
             palette.meta(suffix)
         } else {
             paint(color, "33", suffix)
@@ -3025,10 +3026,14 @@ pub(crate) fn render_files(
         let mut text = format!("{indent}{icon_text}{label_text}{suffix_text}");
         if show_size {
             let size_text = if row.is_dir {
-                match row.dir_size {
-                    Some(size) if size.capped => format!("≥{}", format_size(size.total)),
-                    Some(size) => format_size(size.total),
-                    None => "…".to_string(),
+                if tree.files_size == FilesSize::Files {
+                    String::new()
+                } else {
+                    match row.dir_size {
+                        Some(size) if size.capped => format!("≥{}", format_size(size.total)),
+                        Some(size) => format_size(size.total),
+                        None => "…".to_string(),
+                    }
                 }
             } else {
                 row.size.map(format_size).unwrap_or_default()
@@ -3038,7 +3043,7 @@ pub(crate) fn render_files(
                 let size_cells = crate::render::visible_len(&size_text);
                 let pad = rule_width.saturating_sub(used + size_cells);
                 text.push_str(&" ".repeat(pad));
-                if row.ignored {
+                if ignored {
                     text.push_str(&palette.meta(&size_text));
                 } else {
                     text.push_str(&paint(color, "2", &size_text));

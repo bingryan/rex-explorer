@@ -1184,6 +1184,86 @@ fn file_sizes_render_right_aligned_and_hide_below_thirty_columns() {
 }
 
 #[test]
+fn files_size_modes_control_the_column_and_directory_sizes() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("data.bin"), vec![0u8; 4300]).unwrap();
+    std::fs::create_dir(dir.path().join("folder")).unwrap();
+    let mut model = files_model(dir.path().to_path_buf(), &[], None);
+    let folder = model
+        .files
+        .rows
+        .iter_mut()
+        .find(|row| row.rel == "folder")
+        .expect("folder row");
+    folder.dir_size = Some(panel::DirSize {
+        total: 2048,
+        entries: 1,
+        capped: false,
+        partial: false,
+    });
+
+    model.files.files_size = panel::FilesSize::Files;
+    let files_only = panel::render_panel_frame(&model, false, 48, &Default::default());
+    let file_row = files_only
+        .text
+        .lines()
+        .find(|line| line.contains("data.bin"))
+        .expect("file row");
+    assert!(file_row.ends_with("4.2K"), "file size stays: {file_row:?}");
+    let folder_row = files_only
+        .text
+        .lines()
+        .find(|line| line.contains("folder"))
+        .expect("folder row");
+    assert!(
+        !folder_row.contains("2.0K") && !folder_row.ends_with('…'),
+        "directory sizes are hidden in files mode: {folder_row:?}"
+    );
+
+    model.files.files_size = panel::FilesSize::Off;
+    let off = panel::render_panel_frame(&model, false, 48, &Default::default());
+    assert!(
+        !off.text.contains("4.2K"),
+        "no size column when off: {}",
+        off.text
+    );
+    assert!(
+        !off.text.contains("2.0K"),
+        "no directory sizes when off: {}",
+        off.text
+    );
+    for line in off.text.lines() {
+        assert!(
+            rex_explorer_cli::render::visible_len(line) <= 48,
+            "row fits the pane: {line:?}"
+        );
+    }
+}
+
+#[test]
+fn files_dim_ignored_false_leaves_ignored_rows_undimmed() {
+    let dir = tree_root();
+    let mut model = files_model(dir.path().to_path_buf(), &[], None);
+    model.files.dim_ignored = false;
+    for row in &mut model.files.rows {
+        if row.rel == "zeta.txt" {
+            row.ignored = true;
+        }
+    }
+    let ansi = panel::render_panel_frame(&model, true, 48, &Default::default());
+    let row = ansi
+        .text
+        .lines()
+        .find(|line| line.contains("zeta.txt"))
+        .expect("row");
+    assert!(
+        !row.contains("\u{1b}[2mzeta.txt\u{1b}[0m"),
+        "ignored row is not dimmed when the option is off: {row:?}"
+    );
+    assert!(row.contains("zeta.txt"), "{row:?}");
+}
+
+#[test]
 fn ignored_rows_render_dim_in_ansi_and_truecolor_and_plain_without_color() {
     use rex_explorer_cli::git_palette::{ColorDepth, Palette};
     let dir = tree_root();
@@ -3038,6 +3118,7 @@ fn workspace_tab1_ignores_file_tree_and_tab2_keeps_it_exclusive() {
         expanded: std::collections::HashSet::new(),
         shown: None,
         error: None,
+        ..Default::default()
     };
     let tab1 = panel::render_panel(&model, false, 56);
     assert!(

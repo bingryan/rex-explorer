@@ -18,6 +18,26 @@ pub(crate) fn repo_rows(
     Ok(rows)
 }
 
+/// Which sizes the Files view renders (`files_size` config): all files and
+/// directories, files only (no directory walks), or no size column at all.
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FilesSize {
+    #[default]
+    All,
+    Files,
+    Off,
+}
+
+impl FilesSize {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FilesSize::All => "all",
+            FilesSize::Files => "files",
+            FilesSize::Off => "off",
+        }
+    }
+}
+
 /// How deep the tree descends before it stops. A panel is ~40 columns wide,
 /// so a deep tree is unreadable long before it is slow; the cap also bounds
 /// a symlink loop that `read_dir` would otherwise follow forever.
