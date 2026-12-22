@@ -6,7 +6,8 @@
 //! blank row between regions, every row ends with `ESC[K`. Dynamic text passes
 //! through [`sanitize_terminal_line`] before any styling is added.
 
-use rex_explorer_core::git::commit::CommitDetail;
+use rex_explorer_core::git::commit::{CommitDetail, GitCommit};
+use rex_explorer_core::git::compare::BranchCompare;
 use rex_explorer_core::git::in_progress::InProgressKind;
 use rex_explorer_core::git::patch::{LineRef, PatchSource, WholeFileReason};
 use rex_explorer_core::git::refs::{GitRef, RefKind};
@@ -19,7 +20,8 @@ use crate::render::sanitize_terminal_line;
 use crate::viewer::DiffRowMark;
 
 use super::state::{
-    ChangeRow, ChangesDisplayRow, ChangesSide, GitWorkspaceState, Side, ViewState, WorktreeRow,
+    ChangeRow, ChangesDisplayRow, ChangesSide, CompareTab, GitWorkspaceState, Side, ViewState,
+    WorktreeRow,
 };
 
 pub const ICON: char = '\u{e702}';
@@ -69,6 +71,12 @@ pub const BLOB_HEADER_ROW: usize = 3;
 pub const BLOB_ACTIONS_ROW: usize = 4;
 pub const BLOB_ERROR_ROW: usize = 5;
 pub const BLOB_LIST_START: usize = 6;
+/// Fixed rows of the Branch Compare view.
+pub const BRANCH_COMPARE_HEADER_ROW: usize = 3;
+pub const BRANCH_COMPARE_TABS_ROW: usize = 4;
+pub const BRANCH_COMPARE_ACTIONS_ROW: usize = 5;
+pub const BRANCH_COMPARE_ERROR_ROW: usize = 6;
+pub const BRANCH_COMPARE_LIST_START: usize = 7;
 const BRANCH_GLYPH: &str = "\u{e725}";
 const TAG_GLYPH: &str = "\u{f02b}";
 const MERGE_GLYPH: &str = "\u{f419}";
@@ -91,6 +99,7 @@ pub enum ChangesAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GraphAction {
     OpenDetails,
+    Compare,
     CopySha,
 }
 
@@ -119,6 +128,13 @@ pub enum CompareAction {
 pub enum HistoryAction {
     OpenCommit,
     ViewFile,
+    Back,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BranchCompareAction {
+    OpenDiff,
+    OpenCommit,
     Back,
 }
 
@@ -543,6 +559,12 @@ fn footer_content(state: &GitWorkspaceState, cols: usize, palette: Palette) -> S
         ViewState::Worktrees { .. } => worktrees_hints(&worktrees_action_list(state)),
         ViewState::History { .. } => HISTORY_FOOTER_HINT.to_string(),
         ViewState::Blob { .. } => "b back · ↑/↓ scroll · r refresh · q close".to_string(),
+        ViewState::BranchCompare { tab, .. } => match tab {
+            CompareTab::Commits => {
+                "Enter commit · click tabs · b back · r refresh · q close".to_string()
+            }
+            _ => "Enter diff · click tabs · b back · r refresh · q close".to_string(),
+        },
     };
     palette.dim(&truncate_plain(&hint, width))
 }
@@ -1662,6 +1684,564 @@ fn compare_body(
     out
 }
 
+fn branch_compare_header_layout(
+    state: &GitWorkspaceState,
+    cols: usize,
+    palette: Palette,
+) -> (String, Option<(usize, usize)>) {
+    let width = content_width(cols);
+    let pad = pad_len(cols);
+    let ViewState::BranchCompare { base, target, .. } = &state.view else {
+        return (String::new(), None);
+    };
+    let base_text = sanitize_terminal_line(base);
+    let target_text = sanitize_terminal_line(target);
+    let mut out = String::new();
+    let mut used = 0usize;
+    push_fitted(
+        palette,
+        &mut out,
+        &mut used,
+        width,
+        &base_text,
+        Style::Branch { head: false },
+    );
+    push_fitted(palette, &mut out, &mut used, width, " ← ", Style::Meta);
+    push_fitted(
+        palette,
+        &mut out,
+        &mut used,
+        width,
+        &target_text,
+        Style::Branch { head: true },
+    );
+    let mut swap_span = None;
+    if let Some(data) = &state.branch_compare.data {
+        let counts = format!("  ↑{} ↓{}", data.ahead, data.behind);
+        if used + chars_len(&counts) <= width {
+            push_fitted(palette, &mut out, &mut used, width, &counts, Style::Meta);
+        }
+    }
+    if used + 2 + 4 <= width {
+        out.push_str(&palette.dim("  "));
+        used += 2;
+        swap_span = Some((pad + used, pad + used + 4));
+        out.push_str(&palette.accent("swap"));
+    }
+    (out, swap_span)
+}
+
+fn branch_compare_header_content(
+    state: &GitWorkspaceState,
+    cols: usize,
+    palette: Palette,
+) -> String {
+    branch_compare_header_layout(state, cols, palette).0
+}
+
+/// Whether the header `swap` link occupies `(row, col)`.
+pub fn branch_compare_swap_at(
+    state: &GitWorkspaceState,
+    cols: usize,
+    row: usize,
+    col: usize,
+) -> bool {
+    if row != BRANCH_COMPARE_HEADER_ROW {
+        return false;
+    }
+    let (_, span) = branch_compare_header_layout(state, cols, Palette::new(ColorDepth::None));
+    span.is_some_and(|(start, end)| col >= start && col < end)
+}
+
+fn branch_compare_tabs_layout(
+    cols: usize,
+    active: CompareTab,
+    palette: Palette,
+) -> (String, Vec<(CompareTab, usize, usize)>) {
+    let width = content_width(cols);
+    let pad = pad_len(cols);
+    let max_col = pad + width;
+    let mut content = String::new();
+    let mut spans = Vec::new();
+    let mut col = pad;
+    let tabs = [
+        CompareTab::MergeBase,
+        CompareTab::Direct,
+        CompareTab::Commits,
+    ];
+    for (index, tab) in tabs.iter().enumerate() {
+        let label = tab.label();
+        let len = chars_len(label);
+        let sep_len = if index + 1 < tabs.len() { 3 } else { 0 };
+        if col + len + sep_len > max_col {
+            break;
+        }
+        spans.push((*tab, col, col + len));
+        if *tab == active {
+            content.push_str(&palette.accent(label));
+        } else {
+            content.push_str(&palette.dim(label));
+        }
+        col += len;
+        if index + 1 < tabs.len() {
+            content.push_str(&palette.dim(" · "));
+            col += 3;
+        }
+    }
+    (content, spans)
+}
+
+pub fn branch_compare_tab_at(
+    state: &GitWorkspaceState,
+    cols: usize,
+    row: usize,
+    col: usize,
+) -> Option<CompareTab> {
+    if row != BRANCH_COMPARE_TABS_ROW {
+        return None;
+    }
+    let ViewState::BranchCompare { tab, .. } = &state.view else {
+        return None;
+    };
+    let (_, spans) = branch_compare_tabs_layout(cols, *tab, Palette::new(ColorDepth::None));
+    spans
+        .into_iter()
+        .find(|(_, start, end)| col >= *start && col < *end)
+        .map(|(tab, _, _)| tab)
+}
+
+fn branch_compare_action_list(
+    state: &GitWorkspaceState,
+) -> Vec<(BranchCompareAction, &'static str, bool)> {
+    let ViewState::BranchCompare { tab, .. } = &state.view else {
+        return Vec::new();
+    };
+    match tab {
+        CompareTab::Commits => vec![
+            (
+                BranchCompareAction::OpenCommit,
+                "Open commit",
+                state.selected_branch_compare_commit().is_some(),
+            ),
+            (BranchCompareAction::Back, "Back", true),
+        ],
+        _ => vec![
+            (
+                BranchCompareAction::OpenDiff,
+                "Open diff",
+                state.selected_branch_compare_file().is_some(),
+            ),
+            (BranchCompareAction::Back, "Back", true),
+        ],
+    }
+}
+
+fn branch_compare_actions_layout(
+    state: &GitWorkspaceState,
+    cols: usize,
+    palette: Palette,
+) -> (String, Vec<(BranchCompareAction, usize, usize)>) {
+    let width = content_width(cols);
+    let pad = pad_len(cols);
+    let max_col = pad + width;
+    let mut content = String::new();
+    let mut spans = Vec::new();
+    let mut col = pad;
+    let actions = branch_compare_action_list(state);
+    let total = actions.len();
+    for (index, (action, label, enabled)) in actions.iter().enumerate() {
+        let len = chars_len(label);
+        let sep_len = if index + 1 < total { 3 } else { 0 };
+        if col + len + sep_len > max_col {
+            break;
+        }
+        spans.push((*action, col, col + len));
+        if *enabled {
+            if matches!(
+                action,
+                BranchCompareAction::OpenDiff
+                    | BranchCompareAction::OpenCommit
+                    | BranchCompareAction::Back
+            ) {
+                content.push_str(&palette.accent(label));
+            } else {
+                content.push_str(label);
+            }
+        } else {
+            content.push_str(&palette.dim(label));
+        }
+        col += len;
+        if index + 1 < total {
+            content.push_str(&palette.dim(" · "));
+            col += 3;
+        }
+    }
+    (content, spans)
+}
+
+pub fn branch_compare_action_at(
+    state: &GitWorkspaceState,
+    cols: usize,
+    row: usize,
+    col: usize,
+) -> Option<BranchCompareAction> {
+    if row != BRANCH_COMPARE_ACTIONS_ROW {
+        return None;
+    }
+    let (_, spans) = branch_compare_actions_layout(state, cols, Palette::new(ColorDepth::None));
+    spans
+        .into_iter()
+        .find(|(action, start, end)| {
+            col >= *start
+                && col < *end
+                && branch_compare_action_list(state)
+                    .iter()
+                    .any(|(candidate, _, enabled)| candidate == action && *enabled)
+        })
+        .map(|(action, _, _)| action)
+}
+
+pub fn branch_compare_list_height(rows: usize) -> usize {
+    let rows = rows.max(1);
+    let body_rows = if rows >= 2 { rows - 1 } else { rows };
+    let available = body_rows.saturating_sub(BRANCH_COMPARE_LIST_START);
+    if available == 0 {
+        0
+    } else if available >= 6 {
+        (available / 2).max(3)
+    } else {
+        available.saturating_sub(1).max(1).min(available)
+    }
+}
+
+fn branch_compare_scroll(state: &GitWorkspaceState) -> usize {
+    match &state.view {
+        ViewState::BranchCompare { scroll, .. } => *scroll,
+        _ => 0,
+    }
+}
+
+pub fn branch_compare_file_row_at(
+    state: &GitWorkspaceState,
+    rows: usize,
+    row: usize,
+) -> Option<RepoPath> {
+    if row < BRANCH_COMPARE_LIST_START {
+        return None;
+    }
+    let height = branch_compare_list_height(rows);
+    let offset = row - BRANCH_COMPARE_LIST_START;
+    if offset >= height {
+        return None;
+    }
+    let index = branch_compare_scroll(state) + offset;
+    state
+        .branch_compare_files()?
+        .get(index)
+        .map(|change| change.path.clone())
+}
+
+enum BranchCommitLine<'a> {
+    Heading(String),
+    Commit(&'a GitCommit),
+}
+
+fn branch_compare_commit_lines(data: &BranchCompare) -> Vec<BranchCommitLine<'_>> {
+    let mut lines = Vec::new();
+    lines.push(BranchCommitLine::Heading(format!(
+        "Only in {} · {}",
+        data.target_label,
+        data.target_only.len()
+    )));
+    if data.target_only.is_empty() {
+        lines.push(BranchCommitLine::Heading("  no commits".to_string()));
+    }
+    for commit in &data.target_only {
+        lines.push(BranchCommitLine::Commit(commit));
+    }
+    lines.push(BranchCommitLine::Heading(format!(
+        "Only in {} · {}",
+        data.base_label,
+        data.base_only.len()
+    )));
+    if data.base_only.is_empty() {
+        lines.push(BranchCommitLine::Heading("  no commits".to_string()));
+    }
+    for commit in &data.base_only {
+        lines.push(BranchCommitLine::Commit(commit));
+    }
+    lines
+}
+
+pub fn branch_compare_commit_row_at(
+    state: &GitWorkspaceState,
+    rows: usize,
+    row: usize,
+) -> Option<Oid> {
+    if row < BRANCH_COMPARE_LIST_START {
+        return None;
+    }
+    let height = branch_compare_list_height(rows);
+    let offset = row - BRANCH_COMPARE_LIST_START;
+    if offset >= height {
+        return None;
+    }
+    let data = state.branch_compare.data.as_ref()?;
+    let index = branch_compare_scroll(state) + offset;
+    match branch_compare_commit_lines(data).get(index)? {
+        BranchCommitLine::Commit(commit) => Some(commit.id.clone()),
+        BranchCommitLine::Heading(_) => None,
+    }
+}
+
+fn branch_compare_commit_row_content(
+    commit: &GitCommit,
+    selected: bool,
+    cols: usize,
+    palette: Palette,
+) -> String {
+    let width = content_width(cols);
+    let subject = sanitize_terminal_line(&commit.subject);
+    let author = sanitize_terminal_line(&commit.author_name);
+    let rel = rel_time(chrono::Utc::now().timestamp(), commit.author_time);
+    let sha = short_sha(&commit.id);
+    let mut suffix = String::new();
+    if shows_metadata_column(cols) {
+        suffix.push_str("  ");
+        suffix.push_str(&author);
+        suffix.push_str("  ");
+        suffix.push_str(&rel);
+    }
+    if shows_refs(cols) {
+        suffix.push_str("  ");
+        suffix.push_str(&sha);
+    }
+    let subject_budget = width.saturating_sub(2 + chars_len(&suffix)).max(1);
+    let subject = truncate_plain(&subject, subject_budget);
+    let mut out = String::new();
+    let mut used = 0usize;
+    push_fitted(palette, &mut out, &mut used, width, "● ", Style::Lane(0));
+    if selected {
+        out.push_str(&palette.bold(&subject));
+    } else if commit.parents.len() > 1 {
+        out.push_str(&palette.dim(&subject));
+    } else {
+        out.push_str(&subject);
+    }
+    used += chars_len(&subject);
+    if used + chars_len(&suffix) <= width {
+        if shows_metadata_column(cols) {
+            push_fitted(palette, &mut out, &mut used, width, "  ", Style::Meta);
+            push_fitted(
+                palette,
+                &mut out,
+                &mut used,
+                width,
+                &author,
+                Style::Author(&author),
+            );
+            push_fitted(palette, &mut out, &mut used, width, "  ", Style::Meta);
+            push_fitted(palette, &mut out, &mut used, width, &rel, Style::Meta);
+        }
+        if shows_refs(cols) {
+            push_fitted(palette, &mut out, &mut used, width, "  ", Style::Meta);
+            push_fitted(palette, &mut out, &mut used, width, &sha, Style::Sha);
+        }
+    }
+    out
+}
+
+fn branch_compare_preview_rows(
+    state: &GitWorkspaceState,
+    width: usize,
+    max_rows: usize,
+    palette: Palette,
+) -> Vec<String> {
+    if max_rows == 0 {
+        return Vec::new();
+    }
+    if state.selected_branch_compare_file().is_none() {
+        return vec![palette.dim(&truncate_plain("Select a file to preview its diff", width))];
+    }
+    let preview = &state.branch_compare.preview;
+    if preview.loading {
+        return vec![palette.dim(&truncate_plain("Loading diff…", width))];
+    }
+    if let Some(error) = &preview.error {
+        let text = sanitize_terminal_line(error);
+        return vec![palette.notice(NoticeKind::Error, &truncate_plain(&text, width))];
+    }
+    match &preview.file {
+        Some(diff) => {
+            let color = palette.depth() != ColorDepth::None;
+            crate::viewer::paint_diff_rows(&diff.header_path(), &diff.lines, 0, max_rows, color)
+                .into_iter()
+                .map(|line| crate::viewer::clip_line(&line, width))
+                .collect()
+        }
+        None => vec![palette.dim(&truncate_plain("No diff to show", width))],
+    }
+}
+
+fn branch_compare_body(
+    state: &GitWorkspaceState,
+    cols: usize,
+    rows: usize,
+    palette: Palette,
+) -> Vec<String> {
+    let rows = rows.max(1);
+    let body_rows = if rows >= 2 { rows - 1 } else { rows };
+    let target = body_rows.saturating_sub(BRANCH_COMPARE_HEADER_ROW);
+    if target == 0 {
+        return Vec::new();
+    }
+    let width = content_width(cols);
+    let mut out: Vec<String> = Vec::with_capacity(target);
+    out.push(branch_compare_header_content(state, cols, palette));
+    let ViewState::BranchCompare { tab, .. } = &state.view else {
+        return out;
+    };
+    let tab = *tab;
+    let (tabs, _) = branch_compare_tabs_layout(cols, tab, palette);
+    out.push(tabs);
+    let (actions, _) = branch_compare_actions_layout(state, cols, palette);
+    out.push(actions);
+    let error_row = if let Some(error) = &state.branch_compare.error {
+        let text = sanitize_terminal_line(error);
+        palette.notice(
+            NoticeKind::Error,
+            &truncate_plain(&format!("error: {text}"), width),
+        )
+    } else if state
+        .branch_compare
+        .data
+        .as_ref()
+        .is_some_and(|data| data.merge_base.is_none())
+    {
+        palette.meta(&truncate_plain(
+            "no merge base — showing direct diff only",
+            width,
+        ))
+    } else {
+        String::new()
+    };
+    out.push(error_row);
+    let data = state.branch_compare.data.as_ref();
+    let loading = state.branch_compare.loading;
+    if data.is_none() {
+        let message = if loading {
+            palette.dim(&truncate_plain("Loading comparison…", width))
+        } else {
+            String::new()
+        };
+        if out.len() < target {
+            out.push(message);
+        }
+    } else if let Some(data) = data {
+        let list_height = branch_compare_list_height(rows);
+        let scroll = branch_compare_scroll(state);
+        match tab {
+            CompareTab::Commits => {
+                let lines = branch_compare_commit_lines(data);
+                let selected = state
+                    .selected_branch_compare_commit()
+                    .map(|commit| commit.id.clone());
+                for offset in 0..list_height {
+                    if out.len() >= target {
+                        break;
+                    }
+                    let content = match lines.get(scroll + offset) {
+                        Some(BranchCommitLine::Heading(label)) => {
+                            palette.meta(&truncate_plain(label, width))
+                        }
+                        Some(BranchCommitLine::Commit(commit)) => {
+                            let is_selected = selected.as_ref() == Some(&commit.id);
+                            branch_compare_commit_row_content(commit, is_selected, cols, palette)
+                        }
+                        None => String::new(),
+                    };
+                    out.push(content);
+                }
+                if state.branch_compare.loading_more && out.len() < target {
+                    out.push(palette.dim(&truncate_plain("loading more…", width)));
+                }
+            }
+            CompareTab::MergeBase | CompareTab::Direct => {
+                let files: &[FileChange] = match tab {
+                    CompareTab::MergeBase => data.merge_base_changes.as_deref().unwrap_or(&[]),
+                    _ => data.direct_changes.as_slice(),
+                };
+                let selected = state
+                    .selected_branch_compare_file()
+                    .map(|change| &change.path);
+                if tab == CompareTab::MergeBase && data.merge_base.is_none() {
+                    if out.len() < target {
+                        out.push(palette.dim(&truncate_plain(
+                            "No merge base between these branches",
+                            width,
+                        )));
+                    }
+                } else if files.is_empty() {
+                    if out.len() < target {
+                        out.push(palette.dim(&truncate_plain("No changes", width)));
+                    }
+                } else {
+                    for offset in 0..list_height {
+                        if out.len() >= target {
+                            break;
+                        }
+                        let content = files
+                            .get(scroll + offset)
+                            .map(|change| {
+                                compare_row_content(change, selected == Some(&change.path), palette)
+                            })
+                            .unwrap_or_default();
+                        out.push(content);
+                    }
+                }
+                if state.branch_compare.loading_more && out.len() < target {
+                    out.push(palette.dim(&truncate_plain("loading more…", width)));
+                }
+                if out.len() < target {
+                    out.push(String::new());
+                }
+                if out.len() < target {
+                    let heading = match state.selected_branch_compare_file() {
+                        Some(change) => {
+                            let mut heading = String::new();
+                            heading.push_str(&palette.meta("Diff · "));
+                            heading.push_str(
+                                &palette.meta(&sanitize_terminal_line(&commit_change_path(change))),
+                            );
+                            if let Some(diff) = &state.branch_compare.preview.file {
+                                heading.push_str(&palette.meta(" · "));
+                                heading.push_str(&palette.plus(&format!("+{}", diff.additions)));
+                                heading.push(' ');
+                                heading.push_str(&palette.minus(&format!("−{}", diff.deletions)));
+                            }
+                            heading
+                        }
+                        None => String::new(),
+                    };
+                    out.push(heading);
+                }
+                let max_preview = target.saturating_sub(out.len());
+                if max_preview > 0 {
+                    let lines = branch_compare_preview_rows(state, width, max_preview, palette);
+                    for index in 0..max_preview {
+                        out.push(lines.get(index).cloned().unwrap_or_default());
+                    }
+                }
+            }
+        }
+    }
+    while out.len() < target {
+        out.push(String::new());
+    }
+    out.truncate(target);
+    out
+}
+
 /// Whether a worktree row can be removed: clean, unlocked, non-main,
 /// non-current, and present on disk.
 pub fn worktree_removable(row: &WorktreeRow) -> bool {
@@ -2479,13 +3059,13 @@ fn graph_row_content(
     (line, selected)
 }
 
-/// Local-branch chip under `(row, col)` in the Graph list, for checkout.
-pub fn graph_ref_at(
+fn graph_ref_chip_at(
     state: &GitWorkspaceState,
     cols: usize,
     rows: usize,
     row: usize,
     col: usize,
+    local_only: bool,
 ) -> Option<GitRef> {
     if !shows_refs(cols) || row < GRAPH_LIST_START {
         return None;
@@ -2509,17 +3089,40 @@ pub fn graph_ref_at(
     spans
         .into_iter()
         .find(|(span_start, span_end, git_ref)| {
-            git_ref.kind == RefKind::LocalBranch
+            (!local_only || git_ref.kind == RefKind::LocalBranch)
                 && col >= start + span_start
                 && col < start + span_end
         })
         .map(|(_, _, git_ref)| git_ref)
 }
 
+/// Local-branch chip under `(row, col)` in the Graph list, for checkout.
+pub fn graph_ref_at(
+    state: &GitWorkspaceState,
+    cols: usize,
+    rows: usize,
+    row: usize,
+    col: usize,
+) -> Option<GitRef> {
+    graph_ref_chip_at(state, cols, rows, row, col, true)
+}
+
+/// Any ref chip (local/remote/tag/HEAD) under `(row, col)` in the Graph.
+pub fn graph_any_ref_at(
+    state: &GitWorkspaceState,
+    cols: usize,
+    rows: usize,
+    row: usize,
+    col: usize,
+) -> Option<GitRef> {
+    graph_ref_chip_at(state, cols, rows, row, col, false)
+}
+
 fn graph_action_list(state: &GitWorkspaceState) -> Vec<(GraphAction, &'static str, bool)> {
     let enabled = state.selected_graph_commit().is_some();
     vec![
         (GraphAction::OpenDetails, "Open details", enabled),
+        (GraphAction::Compare, "Compare…", enabled),
         (GraphAction::CopySha, "Copy SHA", enabled),
     ]
 }
@@ -2559,7 +3162,7 @@ fn graph_header_layout(
         }
         spans.push((*action, col, col + len));
         if *enabled {
-            if *action == GraphAction::OpenDetails {
+            if matches!(action, GraphAction::OpenDetails | GraphAction::Compare) {
                 content.push_str(&palette.accent(label));
             } else {
                 content.push_str(label);
@@ -3920,6 +4523,16 @@ pub fn render_frame_with_palette(
         while body.len() < body_rows {
             body.push(finish_row("", cols));
         }
+    } else if matches!(state.view, ViewState::BranchCompare { .. }) {
+        for content in branch_compare_body(state, cols, rows, palette) {
+            if body.len() >= body_rows {
+                break;
+            }
+            body.push(finish_row(&content, cols));
+        }
+        while body.len() < body_rows {
+            body.push(finish_row("", cols));
+        }
     } else if matches!(state.view, ViewState::History { .. }) {
         for content in history_body(state, cols, rows, palette) {
             if body.len() >= body_rows {
@@ -4769,7 +5382,7 @@ mod tests {
         let rows = rows_of(&frame);
         let graph_row = rows
             .iter()
-            .find(|row| row.contains('…'))
+            .find(|row| row.contains('│'))
             .expect("ellipsis row");
         assert_eq!(graph_row.matches('│').count(), 10, "{graph_row:?}");
         assert!(graph_row.contains('…'), "{graph_row:?}");
@@ -6901,5 +7514,237 @@ mod history_view_tests {
             false,
         ));
         assert!(binary.contains("binary file — not shown"), "{binary}");
+    }
+}
+
+#[cfg(test)]
+mod branch_compare_view_tests {
+    use super::*;
+    use crate::diff::{DiffKind, DiffLine};
+    use crate::git_workspace::state::{BranchCompareState, DiffPreview};
+    use rex_explorer_core::git::commit::GitCommit;
+    use rex_explorer_core::git::compare::BranchCompare;
+    use rex_explorer_core::git::repo::RepositoryContext;
+    use rex_explorer_core::git::status::ChangeKind;
+    use std::path::PathBuf;
+
+    fn oid(c: char) -> Oid {
+        Oid::new(&c.to_string().repeat(40)).unwrap()
+    }
+
+    fn commit(c: char, subject: &str) -> GitCommit {
+        GitCommit {
+            id: oid(c),
+            parents: vec![],
+            author_name: "Ada Lovelace".into(),
+            author_email: None,
+            author_time: 1_704_067_200,
+            subject: subject.into(),
+            body: None,
+        }
+    }
+
+    fn change(path: &str, kind: ChangeKind, additions: u32, deletions: u32) -> FileChange {
+        FileChange {
+            path: RepoPath::new(path).unwrap(),
+            old_path: None,
+            kind,
+            additions: Some(additions),
+            deletions: Some(deletions),
+            binary: false,
+        }
+    }
+
+    fn compare_data(no_merge_base: bool) -> BranchCompare {
+        BranchCompare {
+            base: oid('a'),
+            target: oid('b'),
+            base_label: "main".into(),
+            target_label: "feature".into(),
+            ahead: 2,
+            behind: 1,
+            merge_base: if no_merge_base { None } else { Some(oid('c')) },
+            merge_base_changes: if no_merge_base {
+                None
+            } else {
+                Some(vec![change("main.txt", ChangeKind::Added, 1, 0)])
+            },
+            direct_changes: vec![
+                change("feature.txt", ChangeKind::Deleted, 0, 2),
+                change("main.txt", ChangeKind::Added, 1, 0),
+            ],
+            target_only: vec![commit('d', "feature work"), commit('e', "feature two")],
+            base_only: vec![commit('f', "main work")],
+            target_only_has_more: false,
+            base_only_has_more: false,
+        }
+    }
+
+    fn state_with(tab: CompareTab, no_merge_base: bool) -> GitWorkspaceState {
+        let repo = RepositoryContext {
+            root: PathBuf::from("/tmp/myrepo"),
+            git_dir: PathBuf::from("/tmp/myrepo/.git"),
+            head: Head::Branch("main".into()),
+            upstream: None,
+        };
+        let mut state = GitWorkspaceState::with_view(
+            repo,
+            ViewState::BranchCompare {
+                base: "main".into(),
+                target: "feature".into(),
+                tab,
+                selected_file: Some(RepoPath::new("main.txt").unwrap()),
+                selected_commit: Some(oid('d')),
+                scroll: 0,
+            },
+        );
+        state.branch_compare = BranchCompareState {
+            base: Some("main".into()),
+            target: Some("feature".into()),
+            page: 1,
+            data: Some(compare_data(no_merge_base)),
+            loading: false,
+            loading_more: false,
+            error: None,
+            generation: Some(1),
+            preview: DiffPreview::default(),
+        };
+        state
+    }
+
+    fn plain(frame: &str) -> String {
+        let mut out = String::new();
+        let mut chars = frame.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\x1b' && chars.peek() == Some(&'[') {
+                chars.next();
+                for next in chars.by_ref() {
+                    if next.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+                continue;
+            }
+            out.push(ch);
+        }
+        out
+    }
+
+    #[test]
+    fn branch_compare_renders_header_tabs_files_preview_and_width_tiers() {
+        let mut state = state_with(CompareTab::MergeBase, false);
+        state.branch_compare.preview.file = Some(FileDiff {
+            rel: "main.txt".into(),
+            old_rel: None,
+            lines: vec![DiffLine {
+                kind: DiffKind::Added,
+                old_no: None,
+                new_no: Some(1),
+                text: "main line".into(),
+            }],
+            additions: 1,
+            deletions: 0,
+        });
+        for cols in [60usize, 100, 160] {
+            let frame = render_frame(&state, cols, 22, false);
+            for row in frame.strip_prefix(CLEAR).unwrap_or(&frame).split("\r\n") {
+                assert!(row.ends_with("\x1b[K"), "row missing ESC[K: {row:?}");
+            }
+            let text = plain(&frame);
+            assert!(text.contains("Branch Compare"), "{cols}: {text}");
+            assert!(text.contains("main ← feature"), "{cols}: {text}");
+            assert!(text.contains("swap"), "{cols}: {text}");
+            assert!(text.contains("↑2 ↓1"), "{cols}: {text}");
+            assert!(text.contains("Changes (merge base)"), "{cols}: {text}");
+            assert!(text.contains("Changes (direct)"), "{cols}: {text}");
+            assert!(text.contains("Commits"), "{cols}: {text}");
+            assert!(text.contains("Open diff"), "{cols}: {text}");
+            assert!(text.contains("Back"), "{cols}: {text}");
+            assert!(text.contains("main.txt"), "{cols}: {text}");
+            assert!(text.contains("main line"), "{cols}: {text}");
+        }
+        let narrow = plain(&render_frame(&state, 60, 22, false));
+        assert!(
+            !narrow.contains("myrepo"),
+            "narrow hides metadata: {narrow}"
+        );
+    }
+
+    #[test]
+    fn branch_compare_hit_tests_swap_tabs_actions_and_rows() {
+        let state = state_with(CompareTab::MergeBase, false);
+        let cols = 100;
+        let rows = 22;
+        let frame = render_frame(&state, cols, rows, false);
+        let lines: Vec<&str> = frame
+            .strip_prefix(CLEAR)
+            .unwrap_or(&frame)
+            .split("\r\n")
+            .collect();
+        let header = plain(lines[BRANCH_COMPARE_HEADER_ROW]);
+        let swap_col = header[..header.find("swap").unwrap()].chars().count();
+        assert!(branch_compare_swap_at(
+            &state,
+            cols,
+            BRANCH_COMPARE_HEADER_ROW,
+            swap_col
+        ));
+        let tabs = plain(lines[BRANCH_COMPARE_TABS_ROW]);
+        let direct_col = tabs.find("Changes (direct)").unwrap();
+        assert_eq!(
+            branch_compare_tab_at(&state, cols, BRANCH_COMPARE_TABS_ROW, direct_col),
+            Some(CompareTab::Direct)
+        );
+        let actions = plain(lines[BRANCH_COMPARE_ACTIONS_ROW]);
+        let open_col = actions.find("Open diff").unwrap();
+        assert_eq!(
+            branch_compare_action_at(&state, cols, BRANCH_COMPARE_ACTIONS_ROW, open_col),
+            Some(BranchCompareAction::OpenDiff)
+        );
+        let back_col = actions.find("Back").unwrap();
+        assert_eq!(
+            branch_compare_action_at(&state, cols, BRANCH_COMPARE_ACTIONS_ROW, back_col),
+            Some(BranchCompareAction::Back)
+        );
+        assert_eq!(
+            branch_compare_file_row_at(&state, rows, BRANCH_COMPARE_LIST_START),
+            Some(RepoPath::new("main.txt").unwrap())
+        );
+    }
+
+    #[test]
+    fn branch_compare_commits_tab_lists_both_sides_and_hits_commits() {
+        let state = state_with(CompareTab::Commits, false);
+        let cols = 100;
+        let rows = 22;
+        let frame = render_frame(&state, cols, rows, false);
+        let text = plain(&frame);
+        assert!(text.contains("Only in feature · 2"), "{text}");
+        assert!(text.contains("feature work"), "{text}");
+        assert!(text.contains("Only in main · 1"), "{text}");
+        assert!(text.contains("main work"), "{text}");
+        assert!(text.contains("Open commit"), "{text}");
+        assert_eq!(
+            branch_compare_commit_row_at(&state, rows, BRANCH_COMPARE_LIST_START),
+            None,
+            "heading row is not a commit"
+        );
+        assert_eq!(
+            branch_compare_commit_row_at(&state, rows, BRANCH_COMPARE_LIST_START + 1),
+            Some(oid('d'))
+        );
+    }
+
+    #[test]
+    fn branch_compare_without_merge_base_says_so_and_shows_direct() {
+        let mut state = state_with(CompareTab::Direct, true);
+        state.branch_compare.preview.file = None;
+        let text = plain(&render_frame(&state, 100, 22, false));
+        assert!(
+            text.contains("no merge base — showing direct diff only"),
+            "{text}"
+        );
+        assert!(text.contains("feature.txt"), "{text}");
+        assert!(text.contains("main.txt"), "{text}");
     }
 }

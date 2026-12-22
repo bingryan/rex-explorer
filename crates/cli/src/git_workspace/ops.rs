@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 
 use rex_explorer_core::git::GitError;
 use rex_explorer_core::git::commit::{CommitDetail, CommitPage, LogQuery, log_page, show};
-use rex_explorer_core::git::compare::{CompareTarget, compare_changes};
+use rex_explorer_core::git::compare::{
+    BranchCompare, BranchCompareQuery, CompareTarget, compare_changes, compare_with,
+};
 use rex_explorer_core::git::diff::{DiffPair, DiffSide, LoadedBlob, load_side};
 use rex_explorer_core::git::exec::{CancelToken, GitCommand, TIMEOUT_PROBE};
 use rex_explorer_core::git::history::{FileHistoryPage, file_history};
@@ -765,6 +767,14 @@ pub enum ReadJob {
         rev: Oid,
         path: RepoPath,
     },
+    BranchCompare {
+        generation: u64,
+        repo: RepositoryContext,
+        base: String,
+        target: String,
+        page: usize,
+        limit: usize,
+    },
 }
 
 /// Result of one background read.
@@ -831,6 +841,14 @@ pub enum ReadResult {
         rev: Oid,
         path: RepoPath,
         result: Result<LoadedBlob, String>,
+    },
+    BranchCompare {
+        generation: u64,
+        repo_root: PathBuf,
+        base: String,
+        target: String,
+        page: usize,
+        result: Result<BranchCompare, String>,
     },
 }
 
@@ -1033,6 +1051,34 @@ impl GitReader {
                             repo_root,
                             rev,
                             path,
+                            result,
+                        }
+                    }
+                    ReadJob::BranchCompare {
+                        generation,
+                        repo,
+                        base,
+                        target,
+                        page,
+                        limit,
+                    } => {
+                        let repo_root = repo.root.clone();
+                        let result = compare_with(
+                            &repo,
+                            BranchCompareQuery {
+                                base: &base,
+                                target: &target,
+                                page,
+                                limit,
+                            },
+                        )
+                        .map_err(|error| error.to_string());
+                        ReadResult::BranchCompare {
+                            generation,
+                            repo_root,
+                            base,
+                            target,
+                            page,
                             result,
                         }
                     }
@@ -2439,6 +2485,9 @@ pub enum DialogJob {
         repo: RepositoryContext,
     },
     FindCommit,
+    CompareBranches {
+        repo: RepositoryContext,
+    },
     NewWorktree {
         repo: RepositoryContext,
     },
@@ -2521,6 +2570,9 @@ pub enum DialogOutcome {
     FindCommit {
         query: String,
     },
+    CompareBranches {
+        branch: String,
+    },
     AddWorktree {
         repo: RepositoryContext,
         path: PathBuf,
@@ -2600,6 +2652,29 @@ pub fn run_dialog_job_with_bin(bin: &str, session: &str, job: DialogJob) -> Dial
         DialogJob::FindCommit => {
             match run_input_with_bin(bin, session, &find_commit_input_request()) {
                 Some(query) => DialogOutcome::FindCommit { query },
+                None => DialogOutcome::Cancelled,
+            }
+        }
+        DialogJob::CompareBranches { repo } => {
+            let mut options: Vec<(String, String)> = refs(&repo)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|git_ref| {
+                    git_ref.kind == rex_explorer_core::git::refs::RefKind::LocalBranch
+                })
+                .map(|git_ref| (git_ref.name.clone(), git_ref.name))
+                .collect();
+            if options.is_empty() {
+                return DialogOutcome::Cancelled;
+            }
+            options.sort_by(|left, right| left.1.cmp(&right.1));
+            let request = PickRequest {
+                title: "Compare branch".to_string(),
+                detail: Some("Choose a branch to compare with HEAD".to_string()),
+                options,
+            };
+            match run_pick_with_bin(bin, session, &request) {
+                Some(branch) => DialogOutcome::CompareBranches { branch },
                 None => DialogOutcome::Cancelled,
             }
         }
@@ -3240,6 +3315,22 @@ pub fn finish_dialog(
                 pending: false,
                 cursor: None,
                 needs_resolve: true,
+            });
+        }
+        DialogOutcome::CompareBranches { branch } => {
+            state.branch_compare = super::state::BranchCompareState {
+                base: Some(branch.clone()),
+                target: Some("HEAD".to_string()),
+                loading: true,
+                ..Default::default()
+            };
+            state.push_view(ViewState::BranchCompare {
+                base: branch,
+                target: "HEAD".to_string(),
+                tab: super::state::CompareTab::MergeBase,
+                selected_file: None,
+                selected_commit: None,
+                scroll: 0,
             });
         }
         DialogOutcome::AddWorktree { repo, path, mode } => {

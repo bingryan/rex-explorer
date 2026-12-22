@@ -28,6 +28,7 @@ pub enum Intent {
     ScrollDown,
     Click(Click),
     ShiftClick(Click),
+    RightClick(Click),
     Drag(Click),
     Release,
     Hover(Click),
@@ -40,7 +41,7 @@ pub fn map_input(input: PanelInput) -> Intent {
     match input {
         PanelInput::Click(click) => Intent::Click(click),
         PanelInput::ShiftClick(click) => Intent::ShiftClick(click),
-        PanelInput::RightClick(_) => Intent::None,
+        PanelInput::RightClick(click) => Intent::RightClick(click),
         PanelInput::Hover(click) => Intent::Hover(click),
         PanelInput::Drag(click) => Intent::Drag(click),
         PanelInput::Release => Intent::Release,
@@ -122,6 +123,10 @@ mod tests {
         assert_eq!(
             map_input(PanelInput::ShiftClick(Click { row: 2, col: 3 })),
             Intent::ShiftClick(Click { row: 2, col: 3 })
+        );
+        assert_eq!(
+            map_input(PanelInput::RightClick(Click { row: 2, col: 3 })),
+            Intent::RightClick(Click { row: 2, col: 3 })
         );
         assert_eq!(
             map_input(PanelInput::Drag(Click { row: 1, col: 4 })),

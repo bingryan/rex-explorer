@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
-use rex_explorer_core::git::compare::CompareTarget;
+use rex_explorer_core::git::compare::{COMPARE_PAGE_SIZE, CompareTarget};
 use rex_explorer_core::git::diff::DiffPair;
 use rex_explorer_core::git::in_progress::detect as detect_in_progress;
 use rex_explorer_core::git::patch::{LineRef, PatchOp, PatchSource};
@@ -234,6 +234,14 @@ fn view_for_target(target: &socket::NavigateTarget) -> ViewState {
         socket::NavigateTarget::Sync { .. } => ViewState::Changes {
             filter: ChangesFilter::All,
             selected: None,
+            scroll: 0,
+        },
+        socket::NavigateTarget::BranchCompare { base, target } => ViewState::BranchCompare {
+            base: base.clone(),
+            target: target.clone(),
+            tab: state::CompareTab::MergeBase,
+            selected_file: None,
+            selected_commit: None,
             scroll: 0,
         },
     }
@@ -503,6 +511,7 @@ enum DiffOwner {
     CommitPreview,
     ComparePreview,
     HistoryPreview,
+    BranchComparePreview,
 }
 
 fn merge_patch_state(
@@ -643,6 +652,24 @@ fn apply_diff_result(
                     state.history.preview.error = None;
                 }
                 Err(error) => state.history.preview.error = Some(error),
+            }
+        }
+        DiffOwner::BranchComparePreview => {
+            let matches_compare = state.branch_compare_diff_target().is_some_and(
+                |(current_pair, current_path, _)| current_pair == *pair && current_path == *path,
+            );
+            if !matches_compare {
+                return false;
+            }
+            state.branch_compare.preview.loading = false;
+            state.branch_compare.preview.side = None;
+            state.branch_compare.preview.path = Some(path.clone());
+            match result {
+                Ok(load) => {
+                    state.branch_compare.preview.file = load.file;
+                    state.branch_compare.preview.error = None;
+                }
+                Err(error) => state.branch_compare.preview.error = Some(error),
             }
         }
     }
@@ -796,6 +823,28 @@ fn current_diff_target(state: &GitWorkspaceState) -> Option<(DiffKey, ops::ReadJ
             };
             Some((key, job))
         }
+        ViewState::BranchCompare { .. } => {
+            let (pair, path, old_path) = state.branch_compare_diff_target()?;
+            let key = DiffKey {
+                generation: state.generation,
+                pair: pair.clone(),
+                path: path.clone(),
+                old_path: old_path.clone(),
+                side: None,
+                context: Some(3),
+                owner: DiffOwner::BranchComparePreview,
+            };
+            let job = ops::ReadJob::Diff {
+                generation: state.generation,
+                repo: state.repo.clone(),
+                pair,
+                path,
+                old_path,
+                side: None,
+                context: Some(3),
+            };
+            Some((key, job))
+        }
         _ => None,
     }
 }
@@ -852,6 +901,13 @@ fn begin_diff_request(state: &mut GitWorkspaceState, previous: Option<&DiffKey>,
             state.history.preview.file = None;
             state.history.preview.path = None;
             state.history.preview.side = None;
+        }
+        DiffOwner::BranchComparePreview => {
+            state.branch_compare.preview.loading = true;
+            state.branch_compare.preview.error = None;
+            state.branch_compare.preview.file = None;
+            state.branch_compare.preview.path = None;
+            state.branch_compare.preview.side = None;
         }
     }
 }
@@ -1453,6 +1509,7 @@ fn perform_graph_action(
             });
             true
         }
+        render::GraphAction::Compare => false,
         render::GraphAction::CopySha => {
             let Some(oid) = state
                 .selected_graph_commit()
@@ -1829,6 +1886,143 @@ fn perform_history_action(state: &mut GitWorkspaceState, action: render::History
     }
 }
 
+/// Push the Branch Compare view for `base` vs `target`, resetting its query
+/// when either ref or the repository generation changed.
+fn open_branch_compare(state: &mut GitWorkspaceState, base: String, target: String) -> bool {
+    let base = base.trim().to_string();
+    let target = target.trim().to_string();
+    if base.is_empty() || target.is_empty() {
+        return false;
+    }
+    let needs_query = state.branch_compare.base.as_deref() != Some(base.as_str())
+        || state.branch_compare.target.as_deref() != Some(target.as_str())
+        || state.branch_compare.generation != Some(state.generation);
+    if needs_query {
+        state.branch_compare = state::BranchCompareState {
+            base: Some(base.clone()),
+            target: Some(target.clone()),
+            loading: true,
+            ..Default::default()
+        };
+    }
+    let tab = if state
+        .branch_compare
+        .data
+        .as_ref()
+        .is_some_and(|data| data.merge_base.is_none())
+    {
+        state::CompareTab::Direct
+    } else {
+        state::CompareTab::MergeBase
+    };
+    state.push_view(ViewState::BranchCompare {
+        base,
+        target,
+        tab,
+        selected_file: None,
+        selected_commit: None,
+        scroll: 0,
+    });
+    if state.branch_compare.generation == Some(state.generation) {
+        state.resolve_branch_compare_selection();
+    }
+    true
+}
+
+fn swap_branch_compare(state: &mut GitWorkspaceState) -> bool {
+    let ViewState::BranchCompare {
+        base, target, tab, ..
+    } = &state.view
+    else {
+        return false;
+    };
+    let (base, target, tab) = (base.clone(), target.clone(), *tab);
+    state.branch_compare = state::BranchCompareState {
+        base: Some(target.clone()),
+        target: Some(base.clone()),
+        loading: true,
+        ..Default::default()
+    };
+    state.view = ViewState::BranchCompare {
+        base: target,
+        target: base,
+        tab,
+        selected_file: None,
+        selected_commit: None,
+        scroll: 0,
+    };
+    true
+}
+
+fn set_branch_compare_tab(state: &mut GitWorkspaceState, next: state::CompareTab) -> bool {
+    let ViewState::BranchCompare {
+        tab,
+        selected_file,
+        selected_commit,
+        scroll,
+        ..
+    } = &mut state.view
+    else {
+        return false;
+    };
+    if *tab == next {
+        return false;
+    }
+    *tab = next;
+    *scroll = 0;
+    if next == state::CompareTab::Commits {
+        *selected_file = None;
+    } else {
+        *selected_commit = None;
+    }
+    state.branch_compare.preview = state::DiffPreview::default();
+    state.resolve_branch_compare_selection();
+    true
+}
+
+fn perform_branch_compare_action(
+    state: &mut GitWorkspaceState,
+    action: render::BranchCompareAction,
+) -> bool {
+    match action {
+        render::BranchCompareAction::OpenDiff => {
+            let Some((pair, path, _)) = state.branch_compare_diff_target() else {
+                return false;
+            };
+            state.push_view(ViewState::FileDiff {
+                pair,
+                path,
+                scroll: 0,
+            });
+            true
+        }
+        render::BranchCompareAction::OpenCommit => {
+            let Some(oid) = state
+                .selected_branch_compare_commit()
+                .map(|commit| commit.id.clone())
+            else {
+                return false;
+            };
+            if state
+                .commit
+                .detail
+                .as_ref()
+                .is_none_or(|detail| detail.commit.id != oid)
+            {
+                state.commit = state::CommitViewState::default();
+                state.commit.loading = true;
+            }
+            state.push_view(ViewState::Commit {
+                id: oid,
+                selected_file: None,
+                scroll: 0,
+            });
+            true
+        }
+        render::BranchCompareAction::Back => state.back(),
+    }
+}
+
 fn perform_compare_action(state: &mut GitWorkspaceState, action: render::CompareAction) -> bool {
     match action {
         render::CompareAction::OpenDiff => {
@@ -2005,6 +2199,7 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
     let mut submitted_worktrees: Option<u64> = None;
     let mut submitted_history: Option<(u64, RepoPath, usize)> = None;
     let mut submitted_blob: Option<(u64, Oid, RepoPath)> = None;
+    let mut submitted_branch_compare: Option<(u64, String, String, usize)> = None;
     let mut queued_navigates: Vec<socket::ControlMessage> = Vec::new();
     let mut last_needs_changes = false;
     let mut view_read_in_flight = false;
@@ -2250,6 +2445,85 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                     })
                 {
                     submitted_blob = Some(key);
+                }
+            }
+        }
+        if let ViewState::BranchCompare {
+            base, target, tab, ..
+        } = &state.view
+        {
+            let base = base.clone();
+            let target = target.clone();
+            let tab = *tab;
+            let needs_reset = state.branch_compare.base.as_deref() != Some(base.as_str())
+                || state.branch_compare.target.as_deref() != Some(target.as_str())
+                || state.branch_compare.generation != Some(state.generation);
+            if needs_reset && !state.branch_compare.loading {
+                state.branch_compare = state::BranchCompareState {
+                    base: Some(base.clone()),
+                    target: Some(target.clone()),
+                    loading: true,
+                    ..Default::default()
+                };
+                query_redraw = true;
+            }
+            if state.branch_compare.loading {
+                let key = (state.generation, base.clone(), target.clone(), 0);
+                if submitted_branch_compare.as_ref() != Some(&key)
+                    && reader.submit(ops::ReadJob::BranchCompare {
+                        generation: state.generation,
+                        repo: state.repo.clone(),
+                        base: base.clone(),
+                        target: target.clone(),
+                        page: 0,
+                        limit: COMPARE_PAGE_SIZE,
+                    })
+                {
+                    submitted_branch_compare = Some(key);
+                    query_redraw = true;
+                }
+            } else if tab == state::CompareTab::Commits
+                && state.branch_compare.generation == Some(state.generation)
+                && state.branch_compare.error.is_none()
+                && !state.branch_compare.loading_more
+            {
+                let has_more = state
+                    .branch_compare
+                    .data
+                    .as_ref()
+                    .is_some_and(|data| data.target_only_has_more || data.base_only_has_more);
+                if has_more {
+                    let (_, rows) = crate::viewer::terminal_size().unwrap_or((24, 80));
+                    let list_height = render::branch_compare_list_height(rows);
+                    let scroll = match &state.view {
+                        ViewState::BranchCompare { scroll, .. } => *scroll,
+                        _ => 0,
+                    };
+                    let total = state
+                        .branch_compare
+                        .data
+                        .as_ref()
+                        .map(|data| data.target_only.len() + data.base_only.len() + 2)
+                        .unwrap_or(0);
+                    let near_end = scroll + list_height + 40 >= total;
+                    if near_end {
+                        let page = state.branch_compare.page;
+                        let key = (state.generation, base.clone(), target.clone(), page);
+                        if submitted_branch_compare.as_ref() != Some(&key)
+                            && reader.submit(ops::ReadJob::BranchCompare {
+                                generation: state.generation,
+                                repo: state.repo.clone(),
+                                base: base.clone(),
+                                target: target.clone(),
+                                page,
+                                limit: COMPARE_PAGE_SIZE,
+                            })
+                        {
+                            submitted_branch_compare = Some(key);
+                            state.branch_compare.loading_more = true;
+                            query_redraw = true;
+                        }
+                    }
                 }
             }
         }
@@ -2620,6 +2894,100 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                             state.compare.loading = false;
                             state.compare.error = Some(error);
                             state.compare.generation = Some(generation);
+                            query_redraw = true;
+                        }
+                    }
+                }
+                ops::ReadResult::BranchCompare {
+                    generation,
+                    repo_root,
+                    base,
+                    target,
+                    page,
+                    result,
+                } => {
+                    if submitted_branch_compare
+                        .as_ref()
+                        .is_some_and(|(g, b, t, p)| {
+                            *g == generation && b == &base && t == &target && *p == page
+                        })
+                    {
+                        submitted_branch_compare = None;
+                    }
+                    if generation != state.generation || repo_root != state.repo.root {
+                        continue;
+                    }
+                    if !matches!(&state.view, ViewState::BranchCompare { base: view_base, target: view_target, .. }
+                        if view_base == &base && view_target == &target)
+                    {
+                        continue;
+                    }
+                    match result {
+                        Ok(data) => {
+                            if page == 0 {
+                                let no_merge_base = data.merge_base.is_none();
+                                state.branch_compare.data = Some(data);
+                                state.branch_compare.generation = Some(generation);
+                                state.branch_compare.loading = false;
+                                state.branch_compare.loading_more = false;
+                                state.branch_compare.error = None;
+                                state.branch_compare.page = 1;
+                                state.branch_compare.preview = state::DiffPreview::default();
+                                if no_merge_base
+                                    && let ViewState::BranchCompare { tab, .. } = &mut state.view
+                                    && *tab == state::CompareTab::MergeBase
+                                {
+                                    *tab = state::CompareTab::Direct;
+                                }
+                                state.resolve_branch_compare_selection();
+                                let (rows, _) = crate::viewer::terminal_size().unwrap_or((24, 80));
+                                let height = render::branch_compare_list_height(rows);
+                                if matches!(
+                                    &state.view,
+                                    ViewState::BranchCompare {
+                                        tab: state::CompareTab::Commits,
+                                        ..
+                                    }
+                                ) {
+                                    state.reveal_selected_branch_compare_commit(height);
+                                } else {
+                                    state.reveal_selected_branch_compare_file(height);
+                                }
+                            } else if let Some(existing) = &mut state.branch_compare.data {
+                                for commit in data.target_only {
+                                    if !existing
+                                        .target_only
+                                        .iter()
+                                        .any(|candidate| candidate.id == commit.id)
+                                    {
+                                        existing.target_only.push(commit);
+                                    }
+                                }
+                                for commit in data.base_only {
+                                    if !existing
+                                        .base_only
+                                        .iter()
+                                        .any(|candidate| candidate.id == commit.id)
+                                    {
+                                        existing.base_only.push(commit);
+                                    }
+                                }
+                                existing.target_only_has_more = data.target_only_has_more;
+                                existing.base_only_has_more = data.base_only_has_more;
+                                state.branch_compare.page = page + 1;
+                                state.branch_compare.loading_more = false;
+                                state.branch_compare.error = None;
+                            }
+                            query_redraw = true;
+                        }
+                        Err(error) => {
+                            if page == 0 {
+                                state.branch_compare.loading = false;
+                                state.branch_compare.generation = Some(generation);
+                            } else {
+                                state.branch_compare.loading_more = false;
+                            }
+                            state.branch_compare.error = Some(error);
                             query_redraw = true;
                         }
                     }
@@ -3292,7 +3660,19 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                             } else if let Some(action) =
                                 render::graph_action_at(&state, cols, click.row, click.col)
                             {
-                                redraw = perform_graph_action(&mut state, action, &clipboard);
+                                redraw = if action == render::GraphAction::Compare {
+                                    let repo = state.repo.clone();
+                                    let _ = ops::start_dialog(
+                                        &mut state,
+                                        &dialog_tx,
+                                        &session,
+                                        ops::DialogJob::CompareBranches { repo },
+                                        Instant::now(),
+                                    );
+                                    true
+                                } else {
+                                    perform_graph_action(&mut state, action, &clipboard)
+                                };
                             } else if let Some(git_ref) =
                                 render::graph_ref_at(&state, cols, rows, click.row, click.col)
                             {
@@ -3357,6 +3737,53 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                             {
                                 *selected = Some(path);
                                 redraw = true;
+                            }
+                        } else if matches!(state.view, ViewState::BranchCompare { .. }) {
+                            let tab = match &state.view {
+                                ViewState::BranchCompare { tab, .. } => *tab,
+                                _ => state::CompareTab::MergeBase,
+                            };
+                            if render::branch_compare_swap_at(&state, cols, click.row, click.col) {
+                                redraw = swap_branch_compare(&mut state);
+                            } else if let Some(next_tab) =
+                                render::branch_compare_tab_at(&state, cols, click.row, click.col)
+                            {
+                                redraw = set_branch_compare_tab(&mut state, next_tab);
+                            } else if let Some(action) =
+                                render::branch_compare_action_at(&state, cols, click.row, click.col)
+                            {
+                                redraw = perform_branch_compare_action(&mut state, action);
+                            } else if tab == state::CompareTab::Commits {
+                                if let Some(oid) =
+                                    render::branch_compare_commit_row_at(&state, rows, click.row)
+                                    && let ViewState::BranchCompare {
+                                        selected_commit, ..
+                                    } = &mut state.view
+                                    && selected_commit.as_ref() != Some(&oid)
+                                {
+                                    *selected_commit = Some(oid);
+                                    redraw = true;
+                                }
+                            } else if let Some(path) =
+                                render::branch_compare_file_row_at(&state, rows, click.row)
+                            {
+                                let changed =
+                                    if let ViewState::BranchCompare { selected_file, .. } =
+                                        &mut state.view
+                                    {
+                                        if selected_file.as_ref() != Some(&path) {
+                                            *selected_file = Some(path);
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    } else {
+                                        false
+                                    };
+                                if changed {
+                                    state.branch_compare.preview = state::DiffPreview::default();
+                                    redraw = true;
+                                }
                             }
                         } else if matches!(state.view, ViewState::History { .. }) {
                             if let Some(action) =
@@ -3433,6 +3860,17 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                         }
                     }
                     input::Intent::Back => state.back(),
+                    input::Intent::RightClick(click) => {
+                        let (rows, cols) = crate::viewer::terminal_size().unwrap_or((24, 80));
+                        if matches!(state.view, ViewState::Graph { .. })
+                            && let Some(git_ref) =
+                                render::graph_any_ref_at(&state, cols, rows, click.row, click.col)
+                        {
+                            open_branch_compare(&mut state, git_ref.name, "HEAD".to_string())
+                        } else {
+                            false
+                        }
+                    }
                     input::Intent::SelectUp | input::Intent::SelectDown => {
                         let delta = if matches!(intent, input::Intent::SelectUp) {
                             -1
@@ -3458,6 +3896,24 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                             let changed = state.move_worktree_selection(delta);
                             state.reveal_selected_worktree(render::worktrees_list_height(rows));
                             changed
+                        } else if matches!(state.view, ViewState::BranchCompare { .. }) {
+                            let tab = match &state.view {
+                                ViewState::BranchCompare { tab, .. } => *tab,
+                                _ => state::CompareTab::MergeBase,
+                            };
+                            if tab == state::CompareTab::Commits {
+                                let changed = state.move_branch_compare_commit_selection(delta);
+                                state.reveal_selected_branch_compare_commit(
+                                    render::branch_compare_list_height(rows),
+                                );
+                                changed
+                            } else {
+                                let changed = state.move_branch_compare_file_selection(delta);
+                                state.reveal_selected_branch_compare_file(
+                                    render::branch_compare_list_height(rows),
+                                );
+                                changed
+                            }
                         } else if matches!(state.view, ViewState::History { .. }) {
                             let changed = state.move_history_selection(delta);
                             state.reveal_selected_history(render::history_list_height(rows));
@@ -3509,6 +3965,15 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                                 render::WorktreesAction::Switch,
                                 Instant::now(),
                             )
+                        } else if matches!(state.view, ViewState::BranchCompare { .. }) {
+                            let action = match &state.view {
+                                ViewState::BranchCompare {
+                                    tab: state::CompareTab::Commits,
+                                    ..
+                                } => render::BranchCompareAction::OpenCommit,
+                                _ => render::BranchCompareAction::OpenDiff,
+                            };
+                            perform_branch_compare_action(&mut state, action)
                         } else if matches!(state.view, ViewState::History { .. }) {
                             perform_history_action(&mut state, render::HistoryAction::OpenCommit)
                         } else if matches!(state.view, ViewState::Blob { .. }) {
@@ -5151,5 +5616,137 @@ mod tests {
                 & 0o111,
             0
         );
+    }
+}
+
+#[cfg(test)]
+mod branch_compare_mod_tests {
+    use super::*;
+    use rex_explorer_core::git::compare::BranchCompare;
+    use rex_explorer_core::git::repo::RepositoryContext;
+    use rex_explorer_core::git::status::{ChangeKind, FileChange};
+    use std::path::PathBuf;
+
+    fn repo() -> RepositoryContext {
+        RepositoryContext {
+            root: PathBuf::from("/tmp/myrepo"),
+            git_dir: PathBuf::from("/tmp/myrepo/.git"),
+            head: Head::Branch("main".into()),
+            upstream: None,
+        }
+    }
+
+    fn oid(c: char) -> Oid {
+        Oid::new(&c.to_string().repeat(40)).unwrap()
+    }
+
+    fn state() -> GitWorkspaceState {
+        GitWorkspaceState::with_view(
+            repo(),
+            ViewState::Changes {
+                filter: ChangesFilter::All,
+                selected: None,
+                scroll: 0,
+            },
+        )
+    }
+
+    #[test]
+    fn open_swap_tab_and_actions_push_and_back_restores() {
+        let mut state = state();
+        assert!(open_branch_compare(
+            &mut state,
+            "main".into(),
+            "feature".into()
+        ));
+        assert!(matches!(
+            &state.view,
+            ViewState::BranchCompare { base, target, tab: state::CompareTab::MergeBase, .. }
+                if base == "main" && target == "feature"
+        ));
+        assert!(state.branch_compare.loading);
+        assert!(state.branch_compare.base.as_deref() == Some("main"));
+
+        assert!(swap_branch_compare(&mut state));
+        assert!(matches!(
+            &state.view,
+            ViewState::BranchCompare { base, target, .. }
+                if base == "feature" && target == "main"
+        ));
+
+        state.branch_compare = state::BranchCompareState {
+            base: Some("feature".into()),
+            target: Some("main".into()),
+            data: Some(BranchCompare {
+                base: oid('a'),
+                target: oid('b'),
+                base_label: "feature".into(),
+                target_label: "main".into(),
+                ahead: 1,
+                behind: 0,
+                merge_base: Some(oid('c')),
+                merge_base_changes: Some(vec![FileChange {
+                    path: RepoPath::new("main.txt").unwrap(),
+                    old_path: None,
+                    kind: ChangeKind::Added,
+                    additions: Some(1),
+                    deletions: Some(0),
+                    binary: false,
+                }]),
+                direct_changes: vec![],
+                target_only: vec![],
+                base_only: vec![],
+                target_only_has_more: false,
+                base_only_has_more: false,
+            }),
+            generation: Some(state.generation),
+            page: 1,
+            ..Default::default()
+        };
+        state.resolve_branch_compare_selection();
+        assert!(set_branch_compare_tab(
+            &mut state,
+            state::CompareTab::Direct
+        ));
+        assert!(matches!(
+            &state.view,
+            ViewState::BranchCompare {
+                tab: state::CompareTab::Direct,
+                ..
+            }
+        ));
+        assert!(set_branch_compare_tab(
+            &mut state,
+            state::CompareTab::MergeBase
+        ));
+        assert!(perform_branch_compare_action(
+            &mut state,
+            render::BranchCompareAction::OpenDiff
+        ));
+        assert!(matches!(&state.view, ViewState::FileDiff { .. }));
+        assert!(state.back());
+        assert!(matches!(&state.view, ViewState::BranchCompare { .. }));
+        assert!(state.back());
+        assert!(matches!(&state.view, ViewState::Changes { .. }));
+    }
+
+    #[test]
+    fn compare_branches_dialog_outcome_pushes_view() {
+        let mut state = state();
+        let writer = ops::GitWriter::spawn();
+        ops::finish_dialog(
+            &mut state,
+            ops::DialogOutcome::CompareBranches {
+                branch: "feature".into(),
+            },
+            &writer,
+            Instant::now(),
+        );
+        assert!(matches!(
+            &state.view,
+            ViewState::BranchCompare { base, target, .. }
+                if base == "feature" && target == "HEAD"
+        ));
+        assert!(state.branch_compare.loading);
     }
 }

@@ -251,6 +251,7 @@ pub fn open(
             branch: None,
         },
         None,
+        None,
     )
 }
 
@@ -269,6 +270,7 @@ pub fn open_sync(session: &str, repo: &Path, action: SyncAction) -> Result<OpenO
             branch: None,
         },
         Some(action),
+        None,
     )
 }
 
@@ -291,6 +293,7 @@ pub fn open_checkout_branch(
             branch: Some(branch),
         },
         None,
+        None,
     )
 }
 
@@ -312,6 +315,7 @@ pub fn open_worktree_remove(session: &str, repo: &Path, path: &Path) -> Result<O
             branch: None,
         },
         None,
+        None,
     )
 }
 
@@ -332,6 +336,40 @@ pub fn open_new_worktree(session: &str, repo: &Path) -> Result<OpenOutput> {
             branch: None,
         },
         None,
+        None,
+    )
+}
+
+/// Open or reuse the workspace on the Branch Compare view for `base` vs
+/// `target` (the sidebar branch row menu).
+pub fn open_branch_compare(
+    session: &str,
+    repo: &Path,
+    base: &str,
+    target: &str,
+) -> Result<OpenOutput> {
+    let base = base.trim();
+    let target = target.trim();
+    if base.is_empty() || target.is_empty() {
+        bail!("branch comparison requires two refs");
+    }
+    open_internal(
+        session,
+        repo,
+        OpenOptions {
+            view: OpenView::Changes,
+            sha: None,
+            file: None,
+            side: OpenSide::Unstaged,
+            worktree: WorktreeOpen::default(),
+            branch: None,
+        },
+        None,
+        Some(json!({
+            "kind": "branch_compare",
+            "base": base,
+            "target": target,
+        })),
     )
 }
 
@@ -340,6 +378,7 @@ fn open_internal(
     repo: &Path,
     options: OpenOptions<'_>,
     sync: Option<SyncAction>,
+    override_target: Option<Value>,
 ) -> Result<OpenOutput> {
     let OpenOptions {
         view,
@@ -357,6 +396,10 @@ fn open_internal(
     let (mut target, validated_sha, validated_file) = target_json(options)?;
     if let Some(action) = sync {
         target = json!({ "kind": "sync", "action": action.wire_name() });
+    }
+    let has_override = override_target.is_some();
+    if let Some(override_target) = override_target {
+        target = override_target;
     }
     let rex = Rex::new();
 
@@ -492,7 +535,7 @@ fn open_internal(
     if let Err(error) = socket::write_owner_state(&block_id, window_id, &repo_ctx.root) {
         eprintln!("git-workspace-open: cannot record workspace owner state: {error}");
     }
-    if sync.is_some() {
+    if sync.is_some() || has_override {
         let request = json!({
             "v": 1,
             "op": "navigate",
@@ -510,6 +553,6 @@ fn open_internal(
 
 /// Run `git-workspace-open` and print the JSON document.
 pub fn run(session: &str, repo: &Path, options: OpenOptions<'_>) -> Result<()> {
-    let output = open_internal(session, repo, options, None)?;
+    let output = open_internal(session, repo, options, None, None)?;
     crate::output::print_json(&output)
 }
