@@ -300,6 +300,183 @@ pub fn unset_upstream(ctx: &RepositoryContext, branch: &str) -> Result<(), GitEr
     Ok(())
 }
 
+/// Strategy for merging a branch into the current branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeStrategy {
+    /// `git merge --no-edit <branch>` (fast-forward when possible).
+    FastForwardIfPossible,
+    /// `git merge --no-edit --no-ff <branch>`.
+    NoFastForward,
+    /// `git merge --no-edit --ff-only <branch>`.
+    FastForwardOnly,
+}
+
+impl MergeStrategy {
+    pub fn label(self) -> &'static str {
+        match self {
+            MergeStrategy::FastForwardIfPossible => "Merge (fast-forward if possible)",
+            MergeStrategy::NoFastForward => "Merge commit (--no-ff)",
+            MergeStrategy::FastForwardOnly => "Fast-forward only (--ff-only)",
+        }
+    }
+}
+
+/// Merge `branch` into the current branch (`git merge --no-edit`).
+/// Refused while another operation is in progress. A dirty work tree is left
+/// to git to refuse (its stderr carries the overwritten file list); conflicts
+/// leave the merge in progress and map to [`GitError::Conflict`].
+pub fn merge_branch(
+    ctx: &RepositoryContext,
+    branch: &str,
+    strategy: MergeStrategy,
+) -> Result<(), GitError> {
+    validate_branch_name(ctx, branch)?;
+    if !local_branch_exists(ctx, branch)? {
+        return Err(failed(format!("branch {branch} not found")));
+    }
+    if current_head_branch(ctx)?.as_deref() == Some(branch) {
+        return Err(failed(format!("cannot merge branch {branch} into itself")));
+    }
+    in_progress::refuse_in_progress(ctx, "merge")?;
+    let mut args: Vec<OsString> = vec![OsString::from("merge"), OsString::from("--no-edit")];
+    match strategy {
+        MergeStrategy::FastForwardIfPossible => {}
+        MergeStrategy::NoFastForward => args.push(OsString::from("--no-ff")),
+        MergeStrategy::FastForwardOnly => args.push(OsString::from("--ff-only")),
+    }
+    args.push(OsString::from(branch));
+    match GitCommand::write(&ctx.root, args).run() {
+        Ok(_) => Ok(()),
+        Err(GitError::Failed { code, stderr }) => {
+            if in_progress::detect(ctx)
+                .is_some_and(|operation| operation.kind == in_progress::InProgressKind::Merge)
+            {
+                Err(GitError::Conflict { stderr })
+            } else {
+                Err(GitError::Failed { code, stderr })
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Why a rebase would rewrite published history, plus the commits it would
+/// rewrite.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RebasePlan {
+    pub branch: String,
+    pub onto: String,
+    /// Commits reachable from HEAD but not from `onto` (`onto..HEAD`).
+    pub rewrite_count: usize,
+    /// Those commits that are reachable from a remote-tracking ref.
+    pub pushed_commits: usize,
+    /// True when rewriting requires a force push to update a remote.
+    pub rewrites_pushed: bool,
+}
+
+/// Outcome of a successful rebase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RebaseOutcome {
+    Rebased,
+    /// The rebase completed, but applying its autostash left unmerged paths.
+    AutostashConflicts,
+}
+
+/// Plan a non-interactive rebase of the current branch onto `onto`. Refuses
+/// detached/unborn HEAD, a missing or identical target branch, and any
+/// operation already in progress.
+pub fn rebase_plan(ctx: &RepositoryContext, onto: &str) -> Result<RebasePlan, GitError> {
+    let branch = current_head_branch(ctx)?
+        .ok_or_else(|| failed("cannot rebase: detached HEAD — check out a branch first"))?;
+    if resolve_commit_optional(ctx, "HEAD")?.is_none() {
+        return Err(failed(format!(
+            "cannot rebase: branch {branch} has no commits yet"
+        )));
+    }
+    validate_branch_name(ctx, onto)?;
+    if !local_branch_exists(ctx, onto)? {
+        return Err(failed(format!("branch {onto} not found")));
+    }
+    if branch == onto {
+        return Err(failed(format!("cannot rebase branch {branch} onto itself")));
+    }
+    in_progress::refuse_in_progress(ctx, "rebase")?;
+    let range = format!("refs/heads/{onto}..HEAD");
+    let rewrite_count = rev_list_count(ctx, &[range.as_str()])?;
+    let pushed_commits = if rewrite_count == 0 {
+        0
+    } else {
+        let unpushed = rev_list_count(ctx, &[range.as_str(), "--not", "--remotes"])?;
+        rewrite_count.saturating_sub(unpushed)
+    };
+    Ok(RebasePlan {
+        branch,
+        onto: onto.to_string(),
+        rewrite_count,
+        pushed_commits,
+        rewrites_pushed: pushed_commits > 0,
+    })
+}
+
+fn rev_list_count(ctx: &RepositoryContext, args: &[&str]) -> Result<usize, GitError> {
+    let mut full: Vec<&str> = vec!["rev-list", "--count"];
+    full.extend_from_slice(args);
+    let out = GitCommand::read(ctx.root.as_path(), full)
+        .timeout(TIMEOUT_QUERY)
+        .run()?;
+    if out.truncated {
+        return Err(GitError::Parse {
+            what: "rev-list count",
+            detail: "rev-list --count output truncated".to_string(),
+        });
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.trim().parse::<usize>().map_err(|_| GitError::Parse {
+        what: "rev-list count",
+        detail: format!("invalid rev-list count: {text:?}"),
+    })
+}
+
+/// Rebase the current branch onto `onto` non-interactively (`git rebase
+/// <upstream>`; `GIT_SEQUENCE_EDITOR=true`, never `-i`). The user's
+/// `rebase.rebaseMerges`, `rebase.updateRefs`, and `rebase.autoStash` config
+/// applies unchanged. When the rebase would rewrite commits already reachable
+/// from a remote-tracking ref, it refuses unless `confirm_pushed_rewrite` is
+/// true (the UI shows a danger confirmation; this tool never pushes).
+pub fn rebase_onto(
+    ctx: &RepositoryContext,
+    onto: &str,
+    confirm_pushed_rewrite: bool,
+) -> Result<RebaseOutcome, GitError> {
+    let plan = rebase_plan(ctx, onto)?;
+    if plan.rewrites_pushed && !confirm_pushed_rewrite {
+        return Err(failed(format!(
+            "refusing to rebase {} onto {}: {} pushed commit(s) would be rewritten and a force push would be needed",
+            plan.branch, plan.onto, plan.pushed_commits
+        )));
+    }
+    match GitCommand::write(&ctx.root, [OsString::from("rebase"), OsString::from(onto)]).run() {
+        Ok(_) => {
+            let conflicted = !super::status::status(ctx)?.conflicted.is_empty();
+            if conflicted {
+                Ok(RebaseOutcome::AutostashConflicts)
+            } else {
+                Ok(RebaseOutcome::Rebased)
+            }
+        }
+        Err(GitError::Failed { code, stderr }) => {
+            if in_progress::detect(ctx)
+                .is_some_and(|operation| operation.kind == in_progress::InProgressKind::Rebase)
+            {
+                Err(GitError::Conflict { stderr })
+            } else {
+                Err(GitError::Failed { code, stderr })
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn branch_upstream_ref(ctx: &RepositoryContext, branch: &str) -> Result<Option<String>, GitError> {
     let full = format!("refs/heads/{branch}");
     let out = GitCommand::read(

@@ -4,10 +4,13 @@ use std::path::{Path, PathBuf};
 
 use git_fixtures::*;
 use rex_explorer_core::git::branch::{
-    BranchSource, create_branch, delete_branch, delete_branch_info, remote_branches, rename_branch,
-    set_upstream, unset_upstream, upstream_of, validate_new_branch_name,
+    BranchSource, MergeStrategy, RebaseOutcome, create_branch, delete_branch, delete_branch_info,
+    merge_branch, rebase_onto, rebase_plan, remote_branches, rename_branch, set_upstream,
+    unset_upstream, upstream_of, validate_new_branch_name,
 };
+use rex_explorer_core::git::in_progress::{InProgressKind, abort_operation, detect};
 use rex_explorer_core::git::repo::discover;
+use rex_explorer_core::git::status::status;
 
 struct Isolated {
     _lock: std::sync::MutexGuard<'static, ()>,
@@ -461,4 +464,410 @@ fn set_and_unset_upstream_uses_remote_branches_only() {
         branch_missing.to_string().contains("not found"),
         "{branch_missing}"
     );
+}
+
+#[test]
+fn merge_fast_forward_and_no_ff_modes_create_expected_history() {
+    if !git_available() {
+        return;
+    }
+    let _isolated = isolated();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = repo_with_commit(tmp.path(), "repo");
+    let base = rev_parse(&root, "HEAD").unwrap();
+    git_ok(&root, &["checkout", "-q", "-b", "feature"]);
+    let feature = commit_file(&root, "f.txt", "f\n", "feature", 1_704_067_260);
+    git_ok(&root, &["checkout", "-q", "main"]);
+    let ctx = discover(&root).unwrap();
+
+    merge_branch(&ctx, "feature", MergeStrategy::FastForwardIfPossible).unwrap();
+    assert_eq!(rev_parse(&root, "HEAD").as_deref(), Some(feature.as_str()));
+    assert_eq!(
+        git_ok(&root, &["rev-list", "--parents", "-n", "1", "HEAD"])
+            .split_whitespace()
+            .count(),
+        2,
+        "fast-forward must not create a merge commit"
+    );
+    assert_eq!(rev_parse(&root, "HEAD~1").as_deref(), Some(base.as_str()));
+    assert!(root.join("f.txt").is_file());
+
+    // --no-ff creates a merge commit with two parents even when fast-forward
+    // is possible.
+    git_ok(&root, &["checkout", "-q", "-b", "side"]);
+    let side = commit_file(&root, "s.txt", "s\n", "side", 1_704_067_320);
+    git_ok(&root, &["checkout", "-q", "main"]);
+    let main_tip = commit_file(&root, "m.txt", "m\n", "main", 1_704_067_380);
+    let ctx = discover(&root).unwrap();
+    merge_branch(&ctx, "side", MergeStrategy::NoFastForward).unwrap();
+    let merge_commit = rev_parse(&root, "HEAD").unwrap();
+    assert_ne!(merge_commit, main_tip);
+    let parents = git_ok(&root, &["rev-list", "--parents", "-n", "1", "HEAD"]);
+    let parents: Vec<&str> = parents.split_whitespace().collect();
+    assert_eq!(
+        parents.len(),
+        3,
+        "merge commit has two parents: {parents:?}"
+    );
+    assert!(parents.contains(&main_tip.as_str()));
+    assert!(parents.contains(&side.as_str()));
+    assert!(root.join("s.txt").is_file());
+    assert!(root.join("m.txt").is_file());
+}
+
+#[test]
+fn merge_ff_only_refuses_diverged_branch_without_merge_state() {
+    if !git_available() {
+        return;
+    }
+    let _isolated = isolated();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = repo_with_commit(tmp.path(), "repo");
+    git_ok(&root, &["checkout", "-q", "-b", "feature"]);
+    commit_file(&root, "f.txt", "f\n", "feature", 1_704_067_260);
+    git_ok(&root, &["checkout", "-q", "main"]);
+    let main_tip = commit_file(&root, "m.txt", "m\n", "main", 1_704_067_320);
+    let ctx = discover(&root).unwrap();
+
+    let err = merge_branch(&ctx, "feature", MergeStrategy::FastForwardOnly).unwrap_err();
+    assert!(
+        matches!(err, rex_explorer_core::git::GitError::Failed { .. }),
+        "{err:?}"
+    );
+    assert!(
+        detect(&ctx).is_none(),
+        "ff-only refusal must not start a merge"
+    );
+    assert_eq!(rev_parse(&root, "HEAD").as_deref(), Some(main_tip.as_str()));
+    assert!(!root.join("f.txt").exists());
+}
+
+#[test]
+fn merge_conflict_lands_in_banner_and_abort_restores_head() {
+    if !git_available() {
+        return;
+    }
+    let _isolated = isolated();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = repo_with_commit(tmp.path(), "repo");
+    git_ok(&root, &["checkout", "-q", "-b", "feature"]);
+    commit_file(&root, "a.txt", "feature\n", "feature change", 1_704_067_260);
+    git_ok(&root, &["checkout", "-q", "main"]);
+    let main_tip = commit_file(&root, "a.txt", "main\n", "main change", 1_704_067_320);
+    let ctx = discover(&root).unwrap();
+
+    let err = merge_branch(&ctx, "feature", MergeStrategy::FastForwardIfPossible).unwrap_err();
+    assert!(
+        matches!(err, rex_explorer_core::git::GitError::Conflict { .. }),
+        "{err:?}"
+    );
+    let operation = detect(&ctx).expect("merge in progress");
+    assert_eq!(operation.kind, InProgressKind::Merge);
+    assert!(!status(&ctx).unwrap().conflicted.is_empty());
+
+    abort_operation(&ctx, InProgressKind::Merge).unwrap();
+    assert!(detect(&ctx).is_none());
+    assert_eq!(rev_parse(&root, "HEAD").as_deref(), Some(main_tip.as_str()));
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "main\n"
+    );
+}
+
+#[test]
+fn merge_dirty_tree_is_refused_by_git_with_file_list_and_hooks_run() {
+    if !git_available() {
+        return;
+    }
+    let _isolated = isolated();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = repo_with_commit(tmp.path(), "repo");
+    git_ok(&root, &["checkout", "-q", "-b", "feature"]);
+    commit_file(&root, "a.txt", "feature\n", "feature change", 1_704_067_260);
+    git_ok(&root, &["checkout", "-q", "main"]);
+    std::fs::write(root.join("a.txt"), "dirty local\n").unwrap();
+    let ctx = discover(&root).unwrap();
+
+    let err = merge_branch(&ctx, "feature", MergeStrategy::FastForwardIfPossible).unwrap_err();
+    let message = err.to_string();
+    assert!(
+        message.contains("a.txt"),
+        "git's dirty-tree refusal must list the file: {message}"
+    );
+    assert!(detect(&ctx).is_none());
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "dirty local\n"
+    );
+
+    // Clean the work tree and verify merge hooks run.
+    git_ok(&root, &["checkout", "--", "a.txt"]);
+    let hook = root.join(".git/hooks/pre-merge-commit");
+    std::fs::write(&hook, "#!/bin/sh\ntouch \"$PWD/hook-ran\"\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    git_ok(&root, &["checkout", "-q", "-b", "hooktest"]);
+    commit_file(&root, "h.txt", "h\n", "hook branch", 1_704_067_320);
+    git_ok(&root, &["checkout", "-q", "main"]);
+    commit_file(&root, "m2.txt", "m2\n", "main 2", 1_704_067_380);
+    let ctx = discover(&root).unwrap();
+    merge_branch(&ctx, "hooktest", MergeStrategy::NoFastForward).unwrap();
+    assert!(root.join("hook-ran").exists(), "merge hook must run");
+}
+
+#[test]
+fn merge_refuses_while_operation_in_progress() {
+    if !git_available() {
+        return;
+    }
+    let _isolated = isolated();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = repo_with_commit(tmp.path(), "repo");
+    git_ok(&root, &["branch", "feature"]);
+    let head = rev_parse(&root, "HEAD").unwrap();
+    std::fs::write(root.join(".git/MERGE_HEAD"), format!("{head}\n")).unwrap();
+    let ctx = discover(&root).unwrap();
+    let err = merge_branch(&ctx, "feature", MergeStrategy::FastForwardIfPossible).unwrap_err();
+    assert!(err.to_string().contains("refusing to merge"), "{err}");
+}
+
+#[test]
+fn rebase_clean_replays_commits_linearly() {
+    if !git_available() {
+        return;
+    }
+    let _isolated = isolated();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = repo_with_commit(tmp.path(), "repo");
+    git_ok(&root, &["checkout", "-q", "-b", "feature"]);
+    commit_file(&root, "f1.txt", "f1\n", "feature one", 1_704_067_260);
+    let old_tip = commit_file(&root, "f2.txt", "f2\n", "feature two", 1_704_067_320);
+    git_ok(&root, &["checkout", "-q", "main"]);
+    let main_tip = commit_file(&root, "m.txt", "m\n", "main work", 1_704_067_380);
+    git_ok(&root, &["checkout", "-q", "feature"]);
+    let ctx = discover(&root).unwrap();
+
+    let plan = rebase_plan(&ctx, "main").unwrap();
+    assert_eq!(plan.branch, "feature");
+    assert_eq!(plan.onto, "main");
+    assert_eq!(plan.rewrite_count, 2);
+    assert!(!plan.rewrites_pushed);
+
+    assert_eq!(
+        rebase_onto(&ctx, "main", false).unwrap(),
+        RebaseOutcome::Rebased
+    );
+    let new_tip = rev_parse(&root, "HEAD").unwrap();
+    assert_ne!(new_tip, old_tip);
+    let history = git_ok(&root, &["rev-list", "--parents", "HEAD"]);
+    for line in history.lines() {
+        assert!(
+            line.split_whitespace().count() <= 2,
+            "linear history: {line}"
+        );
+    }
+    assert!(
+        history.contains(&main_tip)
+            || history
+                .lines()
+                .any(|line| line.starts_with(&format!("{new_tip} {main_tip}")))
+    );
+    let subjects = git_ok(&root, &["log", "-3", "--format=%s"]);
+    assert_eq!(
+        subjects.lines().collect::<Vec<_>>(),
+        vec!["feature two", "feature one", "main work"]
+    );
+    assert!(detect(&ctx).is_none());
+    assert!(root.join("f1.txt").is_file());
+    assert!(root.join("f2.txt").is_file());
+    assert!(root.join("m.txt").is_file());
+}
+
+#[test]
+fn rebase_conflict_then_abort_restores_the_branch() {
+    if !git_available() {
+        return;
+    }
+    let _isolated = isolated();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = repo_with_commit(tmp.path(), "repo");
+    git_ok(&root, &["checkout", "-q", "-b", "feature"]);
+    commit_file(&root, "a.txt", "feature\n", "feature change", 1_704_067_260);
+    git_ok(&root, &["checkout", "-q", "main"]);
+    commit_file(&root, "a.txt", "main\n", "main change", 1_704_067_320);
+    git_ok(&root, &["checkout", "-q", "feature"]);
+    let original_head = rev_parse(&root, "HEAD").unwrap();
+    let ctx = discover(&root).unwrap();
+
+    let err = rebase_onto(&ctx, "main", false).unwrap_err();
+    assert!(
+        matches!(err, rex_explorer_core::git::GitError::Conflict { .. }),
+        "{err:?}"
+    );
+    let operation = detect(&ctx).expect("rebase in progress");
+    assert_eq!(operation.kind, InProgressKind::Rebase);
+    abort_operation(&ctx, InProgressKind::Rebase).unwrap();
+    assert!(detect(&ctx).is_none());
+    assert_eq!(rev_parse(&root, "HEAD"), Some(original_head));
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "feature\n"
+    );
+}
+
+#[test]
+fn rebase_pushed_commits_require_confirmation_and_never_push() {
+    if !git_available() {
+        return;
+    }
+    let _isolated = isolated();
+    let tmp = tempfile::tempdir().unwrap();
+    let bare = tmp.path().join("origin.git");
+    bare_remote(&bare);
+    let worker = repo_with_commit(tmp.path(), "worker");
+    git_ok(
+        &worker,
+        &["remote", "add", "origin", bare.to_str().unwrap()],
+    );
+    git_ok(&worker, &["push", "-q", "-u", "origin", "main"]);
+    git_ok(&worker, &["checkout", "-q", "-b", "feature"]);
+    commit_file(&worker, "f.txt", "f\n", "feature", 1_704_067_260);
+    let pushed_tip = commit_file(&worker, "f2.txt", "f2\n", "feature two", 1_704_067_320);
+    git_ok(&worker, &["push", "-q", "-u", "origin", "feature"]);
+    git_ok(&worker, &["checkout", "-q", "main"]);
+    commit_file(&worker, "m.txt", "m\n", "main work", 1_704_067_380);
+    git_ok(&worker, &["checkout", "-q", "feature"]);
+    let ctx = discover(&worker).unwrap();
+
+    let plan = rebase_plan(&ctx, "main").unwrap();
+    assert!(plan.rewrites_pushed, "{plan:?}");
+    assert_eq!(plan.rewrite_count, 2);
+    assert_eq!(plan.pushed_commits, 2);
+
+    let err = rebase_onto(&ctx, "main", false).unwrap_err();
+    let message = err.to_string();
+    assert!(
+        message.contains("force push") && message.contains("pushed"),
+        "{message}"
+    );
+    assert_eq!(
+        rev_parse(&worker, "HEAD").as_deref(),
+        Some(pushed_tip.as_str())
+    );
+
+    assert_eq!(
+        rebase_onto(&ctx, "main", true).unwrap(),
+        RebaseOutcome::Rebased
+    );
+    assert_ne!(
+        rev_parse(&worker, "HEAD").as_deref(),
+        Some(pushed_tip.as_str())
+    );
+    assert!(worker.join("f2.txt").is_file());
+    assert!(worker.join("m.txt").is_file());
+    assert_eq!(
+        rev_parse(&bare, "refs/heads/feature").as_deref(),
+        Some(pushed_tip.as_str()),
+        "the workspace must not push the rewritten branch"
+    );
+}
+
+#[test]
+fn rebase_autostash_conflict_is_reported_like_pull() {
+    if !git_available() {
+        return;
+    }
+    let _isolated = isolated();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = repo_with_commit(tmp.path(), "repo");
+    git_ok(&root, &["branch", "upstream"]);
+    git_ok(&root, &["checkout", "-q", "upstream"]);
+    commit_file(
+        &root,
+        "a.txt",
+        "upstream\n",
+        "upstream change",
+        1_704_067_260,
+    );
+    git_ok(&root, &["checkout", "-q", "main"]);
+    std::fs::write(root.join("a.txt"), "local edit\n").unwrap();
+    git_ok(&root, &["config", "rebase.autoStash", "true"]);
+    let ctx = discover(&root).unwrap();
+
+    assert_eq!(
+        rebase_onto(&ctx, "upstream", false).unwrap(),
+        RebaseOutcome::AutostashConflicts
+    );
+    assert!(detect(&ctx).is_none(), "the rebase itself finished");
+    assert!(
+        !status(&ctx).unwrap().conflicted.is_empty(),
+        "autostash conflict paths are visible"
+    );
+    assert_eq!(
+        rev_parse(&root, "HEAD"),
+        rev_parse(&root, "refs/heads/upstream")
+    );
+}
+
+#[test]
+fn rebase_honors_rebase_merges_config() {
+    if !git_available() {
+        return;
+    }
+    let _isolated = isolated();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = repo_with_commit(tmp.path(), "repo");
+    git_ok(&root, &["checkout", "-q", "-b", "side"]);
+    commit_file(&root, "s.txt", "s\n", "side commit", 1_704_067_230);
+    git_ok(&root, &["checkout", "-q", "main"]);
+    commit_file(&root, "m.txt", "m\n", "main commit", 1_704_067_240);
+    git_ok(&root, &["checkout", "-q", "side"]);
+    git_ok(
+        &root,
+        &["merge", "-q", "--no-ff", "-m", "merge main", "main"],
+    );
+    git_ok(&root, &["checkout", "-q", "main"]);
+    commit_file(&root, "m2.txt", "m2\n", "main 2", 1_704_067_300);
+    git_ok(&root, &["checkout", "-q", "side"]);
+    git_ok(&root, &["config", "rebase.rebaseMerges", "true"]);
+    let ctx = discover(&root).unwrap();
+
+    assert_eq!(
+        rebase_onto(&ctx, "main", false).unwrap(),
+        RebaseOutcome::Rebased
+    );
+    let history = git_ok(&root, &["rev-list", "--parents", "HEAD"]);
+    assert!(
+        history
+            .lines()
+            .any(|line| line.split_whitespace().count() == 3),
+        "rebase.rebaseMerges must keep the merge commit:\n{history}"
+    );
+    assert!(root.join("s.txt").is_file());
+    assert!(root.join("m2.txt").is_file());
+}
+
+#[test]
+fn rebase_refuses_detached_and_in_progress() {
+    if !git_available() {
+        return;
+    }
+    let _isolated = isolated();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = repo_with_commit(tmp.path(), "repo");
+    git_ok(&root, &["branch", "target"]);
+    let head = rev_parse(&root, "HEAD").unwrap();
+    std::fs::write(root.join(".git/MERGE_HEAD"), format!("{head}\n")).unwrap();
+    let ctx = discover(&root).unwrap();
+    let err = rebase_plan(&ctx, "target").unwrap_err();
+    assert!(err.to_string().contains("refusing to rebase"), "{err}");
+
+    std::fs::remove_file(root.join(".git/MERGE_HEAD")).unwrap();
+    git_ok(&root, &["checkout", "-q", "--detach", "HEAD"]);
+    let ctx = discover(&root).unwrap();
+    let err = rebase_plan(&ctx, "target").unwrap_err();
+    assert!(err.to_string().contains("detached HEAD"), "{err}");
 }
