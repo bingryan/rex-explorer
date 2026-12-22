@@ -1285,6 +1285,17 @@ pub fn discard_lines_confirmation(
 ) -> ConfirmRequest {
     const MAX_DETAIL_LINES: usize = 12;
     let mut lines = Vec::new();
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    for line_ref in selection.iter() {
+        if let Some((origin, _)) = patch.line_text(*line_ref) {
+            match origin {
+                '+' => added += 1,
+                '-' => removed += 1,
+                _ => {}
+            }
+        }
+    }
     for line_ref in selection.iter().take(MAX_DETAIL_LINES) {
         if let Some((origin, text)) = patch.line_text(*line_ref) {
             let line = crate::render::sanitize_terminal_line(&format!("{origin}{text}"));
@@ -1292,8 +1303,15 @@ pub fn discard_lines_confirmation(
         }
     }
     let total = selection.len();
-    let mut detail =
-        String::from("This cannot be undone. These changed lines will be lost from the work tree:");
+    let mut detail = String::from("This cannot be undone. ");
+    match (added > 0, removed > 0) {
+        (true, true) => detail.push_str(
+            "Selected + lines will be removed from the file; selected - lines will be restored:",
+        ),
+        (true, false) => detail.push_str("Selected + lines will be removed from the file:"),
+        (false, true) => detail.push_str("Selected - lines will be restored:"),
+        (false, false) => detail.push_str("These changed lines will be lost from the work tree:"),
+    }
     if !lines.is_empty() {
         detail.push('\n');
         detail.push_str(&lines.join("\n"));
@@ -6799,6 +6817,14 @@ esac
         let detail = request.detail.clone().unwrap();
         assert!(detail.contains("-a"), "{detail}");
         assert!(detail.contains("+changed"), "{detail}");
+        assert!(
+            detail.contains("removed from the file"),
+            "names selected + lines: {detail}"
+        );
+        assert!(
+            detail.contains("restored"),
+            "names selected - lines: {detail}"
+        );
 
         let bin = fake_rex(
             tmp.path(),
