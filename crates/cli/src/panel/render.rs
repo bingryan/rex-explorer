@@ -2963,6 +2963,12 @@ pub(crate) fn render_files(
         content.push(paint(color, "2", "  (empty directory)"));
         return;
     }
+    // The size column needs room for a 6-cell value plus its separator; below
+    // 30 columns the names keep the whole row instead.
+    const SIZE_MIN_WIDTH: usize = 30;
+    const SIZE_FIELD_CELLS: usize = 6;
+    let show_size = rule_width >= SIZE_MIN_WIDTH;
+    let size_column = if show_size { SIZE_FIELD_CELLS + 1 } else { 0 };
     for row in &tree.rows {
         let base = row.rel.rsplit('/').next().unwrap_or(&row.rel);
         let icon = crate::icons::icon_for(base, row.is_dir, row.open);

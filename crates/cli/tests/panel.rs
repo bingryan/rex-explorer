@@ -1114,6 +1114,123 @@ fn the_tree_lists_directories_first_then_files_alphabetically() {
 
 #[cfg(unix)]
 #[test]
+fn file_rows_carry_sizes_from_metadata() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("small.txt"), "0123456789").unwrap();
+    std::fs::write(root.join("target.bin"), vec![0u8; 2048]).unwrap();
+    symlink("target.bin", root.join("link.bin")).unwrap();
+    symlink("missing", root.join("broken")).unwrap();
+    std::fs::create_dir(root.join("folder")).unwrap();
+
+    let tree = panel::build_file_tree(root.to_path_buf(), &Default::default());
+    let row = |rel: &str| {
+        tree.rows
+            .iter()
+            .find(|row| row.rel == rel)
+            .unwrap_or_else(|| panic!("missing row {rel}"))
+    };
+    assert_eq!(row("small.txt").size, Some(10));
+    assert_eq!(row("target.bin").size, Some(2048));
+    assert_eq!(row("link.bin").size, Some(2048), "symlink to a file");
+    assert_eq!(row("broken").size, None, "broken link has no target size");
+    assert_eq!(row("folder").size, None, "directories use the size cache");
+}
+
+#[test]
+fn file_sizes_render_right_aligned_and_hide_below_thirty_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("data.bin"), vec![0u8; 4300]).unwrap();
+    std::fs::create_dir(dir.path().join("folder")).unwrap();
+    let model = files_model(dir.path().to_path_buf(), &[], None);
+
+    let wide = panel::render_panel_frame(&model, false, 48, &Default::default());
+    let row = wide
+        .text
+        .lines()
+        .find(|line| line.contains("data.bin"))
+        .expect("file row");
+    assert!(row.ends_with(" 4.2K"), "right-aligned size: {row:?}");
+    assert!(
+        rex_explorer_cli::render::visible_len(row) <= 48,
+        "row fits the pane: {row:?}"
+    );
+
+    let dir_row = wide
+        .text
+        .lines()
+        .find(|line| line.contains("folder"))
+        .expect("directory row");
+    assert!(dir_row.ends_with('…'), "directory placeholder: {dir_row:?}");
+    assert_eq!(
+        rex_explorer_cli::render::visible_len(dir_row),
+        48,
+        "size sits at the pane's right edge: {dir_row:?}"
+    );
+
+    let narrow = panel::render_panel_frame(&model, false, 24, &Default::default());
+    assert!(
+        !narrow.text.contains("4.2K"),
+        "size column hidden below 30 columns: {}",
+        narrow.text
+    );
+    for line in narrow.text.lines() {
+        assert!(
+            rex_explorer_cli::render::visible_len(line) <= 24,
+            "row wider than the pane: {line:?}"
+        );
+    }
+}
+
+#[test]
+fn directory_sizes_render_values_and_capped_lower_bounds() {
+    let dir = tree_root();
+    let mut model = files_model(dir.path().to_path_buf(), &[], None);
+    let src = model
+        .files
+        .rows
+        .iter_mut()
+        .find(|row| row.rel == "src")
+        .expect("src row");
+    src.dir_size = Some(panel::DirSize {
+        total: 4300,
+        entries: 3,
+        capped: false,
+        partial: false,
+    });
+    let frame = panel::render_panel_frame(&model, false, 48, &Default::default());
+    let row = frame
+        .text
+        .lines()
+        .find(|line| line.contains("src"))
+        .expect("src row");
+    assert!(row.ends_with("4.2K"), "directory size: {row:?}");
+    assert!(rex_explorer_cli::render::visible_len(row) <= 48);
+
+    let src = model
+        .files
+        .rows
+        .iter_mut()
+        .find(|row| row.rel == "src")
+        .expect("src row");
+    src.dir_size = Some(panel::DirSize {
+        total: 2 * 1024 * 1024 * 1024,
+        entries: 100_000,
+        capped: true,
+        partial: false,
+    });
+    let frame = panel::render_panel_frame(&model, false, 48, &Default::default());
+    let row = frame
+        .text
+        .lines()
+        .find(|line| line.contains("src"))
+        .expect("src row");
+    assert!(row.ends_with("≥2.0G"), "capped size: {row:?}");
+    assert!(rex_explorer_cli::render::visible_len(row) <= 48);
+}
+
+#[test]
 fn an_expanded_directory_splices_its_children_in() {
     let dir = tree_root();
     let expanded: std::collections::HashSet<String> = ["src".to_string()].into_iter().collect();

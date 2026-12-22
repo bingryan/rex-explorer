@@ -632,6 +632,39 @@ pub(crate) fn run_panel_with_client(
                                 ..Default::default()
                             },
                         };
+                        if let Some(root) = model.files.root.clone() {
+                            if dir_size_raw_root.as_ref() != Some(&root) {
+                                let canonical =
+                                    std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+                                dir_size_generation = dir_size_generation.wrapping_add(1);
+                                dir_size_root = Some(canonical.clone());
+                                dir_size_raw_root = Some(root.clone());
+                                dir_size_worker.set_root(dir_size_generation, Some(canonical));
+                            }
+                            if let Some(canonical_root) = dir_size_root.clone() {
+                                let now = std::time::Instant::now();
+                                let mut keys = Vec::with_capacity(model.files.rows.len());
+                                for row in &mut model.files.rows {
+                                    if !row.is_dir {
+                                        continue;
+                                    }
+                                    let key = super::dir_size::dir_key(&canonical_root, row);
+                                    row.dir_size = dir_size_cache.get(&key);
+                                    keys.push(key);
+                                }
+                                for dir in plan_requests(&dir_size_cache, now, &keys) {
+                                    dir_size_worker.request(
+                                        dir_size_generation,
+                                        canonical_root.clone(),
+                                        dir,
+                                    );
+                                }
+                            }
+                        } else if dir_size_raw_root.take().is_some() {
+                            dir_size_generation = dir_size_generation.wrapping_add(1);
+                            dir_size_root = None;
+                            dir_size_worker.set_root(dir_size_generation, None);
+                        }
                         if reset_files_scroll_on_reroot(
                             &mut scroll,
                             &mut files_root,
