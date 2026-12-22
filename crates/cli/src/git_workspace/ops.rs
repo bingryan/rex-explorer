@@ -18,7 +18,7 @@ use rex_explorer_core::git::diff::{DiffPair, DiffSide};
 use rex_explorer_core::git::exec::{CancelToken, GitCommand, TIMEOUT_PROBE};
 use rex_explorer_core::git::in_progress::{self, InProgressKind};
 use rex_explorer_core::git::patch::{
-    LineRef, PatchOp, PatchSource, WholeFileReason, apply_selection,
+    LineRef, PatchOp, PatchSource, WholeFileReason, apply_mode_change, apply_selection,
 };
 use rex_explorer_core::git::refs::{GitRef, refs};
 use rex_explorer_core::git::repo::{Head, Oid, RepoPath, RepositoryContext, discover, is_shallow};
@@ -140,6 +140,12 @@ pub enum WriteJob {
         selection: Vec<LineRef>,
         expected_hash: String,
     },
+    Mode {
+        repo: RepositoryContext,
+        path: RepoPath,
+        op: PatchOp,
+        expected_hash: String,
+    },
     Commit {
         repo: RepositoryContext,
         message: String,
@@ -243,6 +249,7 @@ impl WriteJob {
             | WriteJob::Unstage { repo, .. }
             | WriteJob::Discard { repo, .. }
             | WriteJob::Patch { repo, .. }
+            | WriteJob::Mode { repo, .. }
             | WriteJob::Commit { repo, .. }
             | WriteJob::Amend { repo, .. }
             | WriteJob::AddWorktree { repo, .. }
@@ -307,6 +314,11 @@ impl WriteJob {
                 PatchOp::Stage => format!("staged {} line(s)", selection.len()),
                 PatchOp::Unstage => format!("unstaged {} line(s)", selection.len()),
                 PatchOp::Discard => format!("discarded {} line(s)", selection.len()),
+            },
+            WriteJob::Mode { op, .. } => match op {
+                PatchOp::Stage => "staged mode change".to_string(),
+                PatchOp::Unstage => "unstaged mode change".to_string(),
+                PatchOp::Discard => "discarded mode change".to_string(),
             },
             WriteJob::Commit { .. } => "committed".to_string(),
             WriteJob::Amend { expected, .. } => {
@@ -457,6 +469,12 @@ impl WriteJob {
                     selection,
                     expected_hash,
                 } => apply_selection(&repo, &path, op, &selection, &expected_hash),
+                WriteJob::Mode {
+                    repo,
+                    path,
+                    op,
+                    expected_hash,
+                } => apply_mode_change(&repo, &path, op, &expected_hash),
                 WriteJob::Commit { repo, message } => write::commit(&repo, &message),
                 WriteJob::AddWorktree { repo, path, mode } => add_worktree(&repo, &path, mode),
                 WriteJob::RemoveWorktree {
@@ -1325,6 +1343,21 @@ pub fn discard_lines_confirmation(
         title: format!("Discard {count} in {path_text}?"),
         detail: Some(detail),
         confirm: format!("Discard {count}"),
+        danger: true,
+    }
+}
+
+/// Danger confirmation for discarding a mode change (the work-tree
+/// executable bit is reset to the index mode).
+pub fn discard_mode_confirmation(path: &RepoPath) -> ConfirmRequest {
+    let path_text = crate::render::sanitize_terminal_line(&path.display_lossy());
+    ConfirmRequest {
+        title: format!("Discard mode change in {path_text}?"),
+        detail: Some(
+            "This cannot be undone. The file's executable bit will be reset to the index mode."
+                .to_string(),
+        ),
+        confirm: "Discard mode change".to_string(),
         danger: true,
     }
 }
@@ -2303,6 +2336,12 @@ pub enum DialogJob {
         expected_hash: String,
         request: ConfirmRequest,
     },
+    DiscardMode {
+        repo: RepositoryContext,
+        path: RepoPath,
+        expected_hash: String,
+        request: ConfirmRequest,
+    },
     Revert {
         repo: RepositoryContext,
         oid: Oid,
@@ -2376,6 +2415,11 @@ pub enum DialogOutcome {
         repo: RepositoryContext,
         path: RepoPath,
         selection: Vec<LineRef>,
+        expected_hash: String,
+    },
+    DiscardMode {
+        repo: RepositoryContext,
+        path: RepoPath,
         expected_hash: String,
     },
     Revert {
@@ -2470,6 +2514,22 @@ pub fn run_dialog_job_with_bin(bin: &str, session: &str, job: DialogJob) -> Dial
                     repo,
                     path,
                     selection,
+                    expected_hash,
+                }
+            } else {
+                DialogOutcome::Cancelled
+            }
+        }
+        DialogJob::DiscardMode {
+            repo,
+            path,
+            expected_hash,
+            request,
+        } => {
+            if run_confirm_with_bin(bin, session, &request) {
+                DialogOutcome::DiscardMode {
+                    repo,
+                    path,
                     expected_hash,
                 }
             } else {
@@ -3018,6 +3078,23 @@ pub fn finish_dialog(
                     path,
                     op: PatchOp::Discard,
                     selection,
+                    expected_hash,
+                },
+                now,
+            );
+        }
+        DialogOutcome::DiscardMode {
+            repo,
+            path,
+            expected_hash,
+        } => {
+            let _ = submit_write(
+                state,
+                writer,
+                WriteJob::Mode {
+                    repo,
+                    path,
+                    op: PatchOp::Discard,
                     expected_hash,
                 },
                 now,

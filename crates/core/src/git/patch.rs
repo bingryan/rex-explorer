@@ -104,6 +104,24 @@ pub struct Hunk {
     pub lines: Vec<HunkLine>,
 }
 
+/// A mode change carried by a diff header (`old mode` / `new mode`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModeChange {
+    pub old_mode: String,
+    pub new_mode: String,
+}
+
+impl ModeChange {
+    /// Mode without the `100` regular-file prefix, for labels.
+    pub fn old_short(&self) -> &str {
+        self.old_mode.strip_prefix("100").unwrap_or(&self.old_mode)
+    }
+
+    pub fn new_short(&self) -> &str {
+        self.new_mode.strip_prefix("100").unwrap_or(&self.new_mode)
+    }
+}
+
 /// Parsed output of one `git diff` for a single path.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ParsedDiff {
@@ -111,6 +129,8 @@ pub struct ParsedDiff {
     pub header: Vec<u8>,
     pub hunks: Vec<Hunk>,
     pub whole_file: Option<WholeFileReason>,
+    /// `old mode` / `new mode` lines from the header, if any.
+    pub mode_change: Option<Box<ModeChange>>,
 }
 
 /// Result of loading a work-tree diff for display and patch actions.
@@ -267,6 +287,19 @@ pub fn parse_diff(raw: &[u8]) -> Result<ParsedDiff, GitError> {
     if combined {
         flags.conflicted = true;
     }
+    let mut old_mode: Option<String> = None;
+    let mut new_mode: Option<String> = None;
+    for line in &header_lines {
+        if let Some(rest) = line.strip_prefix(b"old mode ") {
+            old_mode = Some(String::from_utf8_lossy(rest).trim().to_string());
+        } else if let Some(rest) = line.strip_prefix(b"new mode ") {
+            new_mode = Some(String::from_utf8_lossy(rest).trim().to_string());
+        }
+    }
+    let mode_change = match (old_mode, new_mode) {
+        (Some(old_mode), Some(new_mode)) => Some(Box::new(ModeChange { old_mode, new_mode })),
+        _ => None,
+    };
     let mut hunks: Vec<Hunk> = Vec::new();
     let mut submodule = flags.submodule;
     while index < lines.len() {
@@ -355,6 +388,7 @@ pub fn parse_diff(raw: &[u8]) -> Result<ParsedDiff, GitError> {
         header,
         hunks,
         whole_file,
+        mode_change,
     })
 }
 
@@ -566,6 +600,20 @@ fn build_hunk_body(hunk: &Hunk, chosen: &[bool], direction: PatchDirection) -> V
     out
 }
 
+/// Drop `old mode` / `new mode` lines so a hunk patch never applies the mode
+/// change alongside the selected text (matching `git add -p`'s split).
+fn header_without_mode_lines(header: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(header.len());
+    for line in split_lines(header) {
+        if line.starts_with(b"old mode ") || line.starts_with(b"new mode ") {
+            continue;
+        }
+        out.extend_from_slice(line);
+        out.push(b'\n');
+    }
+    out
+}
+
 fn build_patch_internal(
     parsed: &ParsedDiff,
     selected: &[LineRef],
@@ -594,7 +642,7 @@ fn build_patch_internal(
         }
         chosen[line_ref.hunk][line_ref.line] = true;
     }
-    let mut out = parsed.header.clone();
+    let mut out = header_without_mode_lines(&parsed.header);
     if !out.ends_with(b"\n") {
         out.push(b'\n');
     }
@@ -736,6 +784,7 @@ enum Preimage {
     Worktree {
         existed: bool,
         bytes: Vec<u8>,
+        permissions: Option<std::fs::Permissions>,
     },
 }
 
@@ -745,6 +794,60 @@ impl Preimage {
             Preimage::Index { bytes, .. } | Preimage::Worktree { bytes, .. } => bytes,
         }
     }
+}
+
+fn mode_is_executable(mode: &str) -> bool {
+    mode == "100755"
+}
+
+#[cfg(unix)]
+fn permissions_executable(permissions: &std::fs::Permissions) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    permissions.mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn permissions_executable(_permissions: &std::fs::Permissions) -> bool {
+    false
+}
+
+fn worktree_executable(root: &Path, path: &RepoPath) -> Result<Option<bool>, GitError> {
+    let full = root.join(path.as_path());
+    match std::fs::symlink_metadata(&full) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.into()),
+        Ok(meta) if meta.is_file() => Ok(Some(permissions_executable(&meta.permissions()))),
+        Ok(_) => Ok(Some(false)),
+    }
+}
+
+#[cfg(unix)]
+fn set_worktree_executable(root: &Path, path: &RepoPath, executable: bool) -> Result<(), GitError> {
+    use std::os::unix::fs::PermissionsExt;
+    let full = root.join(path.as_path());
+    let metadata = std::fs::symlink_metadata(&full)?;
+    if !metadata.is_file() {
+        return Err(failed("only regular files support mode changes"));
+    }
+    let mut permissions = metadata.permissions();
+    let mode = permissions.mode() & 0o7777;
+    let updated = if executable {
+        mode | ((mode & 0o444) >> 2)
+    } else {
+        mode & !0o111
+    };
+    permissions.set_mode(updated);
+    std::fs::set_permissions(&full, permissions)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn set_worktree_executable(
+    _root: &Path,
+    _path: &RepoPath,
+    _executable: bool,
+) -> Result<(), GitError> {
+    Err(failed("mode changes are not supported on this platform"))
 }
 
 fn read_blob(root: &Path, oid: &str) -> Result<Vec<u8>, GitError> {
@@ -794,12 +897,18 @@ fn read_index_state(
     Ok((entry, content))
 }
 
-fn read_worktree_state(root: &Path, path: &RepoPath) -> Result<(bool, Vec<u8>), GitError> {
+fn read_worktree_state(
+    root: &Path,
+    path: &RepoPath,
+) -> Result<(bool, Vec<u8>, Option<std::fs::Permissions>), GitError> {
     let full = root.join(path.as_path());
     match std::fs::symlink_metadata(&full) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok((false, Vec::new())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok((false, Vec::new(), None)),
         Err(err) => Err(err.into()),
-        Ok(meta) if meta.is_file() => Ok((true, std::fs::read(&full)?)),
+        Ok(meta) if meta.is_file() => {
+            let permissions = Some(meta.permissions());
+            Ok((true, std::fs::read(&full)?, permissions))
+        }
         Ok(_) => Err(failed("only regular files support hunk actions")),
     }
 }
@@ -899,16 +1008,49 @@ fn restore_worktree(
     path: &RepoPath,
     existed: bool,
     bytes: &[u8],
+    permissions: Option<&std::fs::Permissions>,
 ) -> Result<(), GitError> {
     let full = root.join(path.as_path());
     if existed {
         std::fs::write(&full, bytes)?;
+        if let Some(permissions) = permissions {
+            std::fs::set_permissions(&full, permissions.clone())?;
+        }
     } else {
         match std::fs::remove_file(&full) {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(err.into()),
         }
+    }
+    Ok(())
+}
+
+fn check_status_for_action(
+    ctx: &RepositoryContext,
+    path: &RepoPath,
+    op: PatchOp,
+) -> Result<(), GitError> {
+    let current_status = status::status(ctx)?;
+    if current_status.conflicted.iter().any(|item| item == path) {
+        return Err(failed(WholeFileReason::Conflicted.message()));
+    }
+    if op != PatchOp::Unstage && current_status.untracked.iter().any(|item| item == path) {
+        return Err(failed(WholeFileReason::Untracked.message()));
+    }
+    if current_status
+        .staged
+        .iter()
+        .chain(current_status.unstaged.iter())
+        .any(|change| {
+            change.path == *path
+                && matches!(
+                    change.kind,
+                    super::status::ChangeKind::Renamed | super::status::ChangeKind::Copied
+                )
+        })
+    {
+        return Err(failed(WholeFileReason::RenameOrCopy.message()));
     }
     Ok(())
 }
@@ -931,27 +1073,7 @@ pub fn apply_selection(
     if selected.is_empty() {
         return Err(failed("no lines selected"));
     }
-    let current_status = status::status(ctx)?;
-    if current_status.conflicted.iter().any(|item| item == path) {
-        return Err(failed(WholeFileReason::Conflicted.message()));
-    }
-    if op != PatchOp::Unstage && current_status.untracked.iter().any(|item| item == path) {
-        return Err(failed(WholeFileReason::Untracked.message()));
-    }
-    if current_status
-        .staged
-        .iter()
-        .chain(current_status.unstaged.iter())
-        .any(|change| {
-            change.path == *path
-                && matches!(
-                    change.kind,
-                    super::status::ChangeKind::Renamed | super::status::ChangeKind::Copied
-                )
-        })
-    {
-        return Err(failed(WholeFileReason::RenameOrCopy.message()));
-    }
+    check_status_for_action(ctx, path, op)?;
     let source = match op {
         PatchOp::Stage | PatchOp::Discard => PatchSource::Unstaged,
         PatchOp::Unstage => PatchSource::Staged,
@@ -977,8 +1099,12 @@ pub fn apply_selection(
             Preimage::Index { entry, bytes }
         }
         PatchOp::Discard => {
-            let (existed, bytes) = read_worktree_state(&ctx.root, path)?;
-            Preimage::Worktree { existed, bytes }
+            let (existed, bytes, permissions) = read_worktree_state(&ctx.root, path)?;
+            Preimage::Worktree {
+                existed,
+                bytes,
+                permissions,
+            }
         }
     };
     let patch = built.bytes.clone();
@@ -993,6 +1119,7 @@ pub fn apply_selection(
     }
     base.push(OsString::from("--recount"));
     base.push(OsString::from("--no-unidiff-zero"));
+    base.push(OsString::from("--whitespace=nowarn"));
     base.push(OsString::from("-C"));
     base.push(OsString::from(built.max_context.to_string()));
     let mut check_args = base.clone();
@@ -1016,12 +1143,18 @@ pub fn apply_selection(
     };
     let verified = match op {
         PatchOp::Stage | PatchOp::Unstage => {
-            let (_, actual) = read_index_state(&ctx.root, path)?;
-            expected.as_deref() == Some(actual.as_slice())
+            let (entry, actual) = read_index_state(&ctx.root, path)?;
+            let content_ok = expected.as_deref() == Some(actual.as_slice());
+            let expected_mode = match &preimage {
+                Preimage::Index { entry, .. } => entry.as_ref().map(|entry| entry.mode.as_str()),
+                Preimage::Worktree { .. } => None,
+            };
+            let actual_mode = entry.as_ref().map(|entry| entry.mode.as_str());
+            content_ok && expected_mode == actual_mode
         }
         PatchOp::Discard => {
             let actual = current_worktree_bytes(&ctx.root, path)?;
-            match expected.as_deref() {
+            let content_ok = match expected.as_deref() {
                 Some(exp) if actual == exp => true,
                 Some(exp) => {
                     let normalized_worktree =
@@ -1030,19 +1163,131 @@ pub fn apply_selection(
                     normalized_worktree && normalize_crlf(&actual) == normalize_crlf(exp)
                 }
                 None => false,
-            }
+            };
+            let expected_executable = match &preimage {
+                Preimage::Worktree {
+                    existed: true,
+                    permissions: Some(permissions),
+                    ..
+                } => Some(permissions_executable(permissions)),
+                _ => None,
+            };
+            let actual_executable = worktree_executable(&ctx.root, path)?;
+            content_ok && actual_executable == expected_executable
         }
     };
     if !verified {
         match &preimage {
             Preimage::Index { entry, .. } => restore_index(&ctx.root, path, entry.as_ref())?,
-            Preimage::Worktree { existed, bytes } => {
-                restore_worktree(&ctx.root, path, *existed, bytes)?
-            }
+            Preimage::Worktree {
+                existed,
+                bytes,
+                permissions,
+            } => restore_worktree(&ctx.root, path, *existed, bytes, permissions.as_ref())?,
         }
         return Err(failed(
             "git apply produced unexpected content; restored the previous state",
         ));
     }
     Ok(())
+}
+
+/// Apply only the mode part of a diff, leaving text and blob content alone.
+///
+/// Stage/unstage run `git update-index --chmod=±x`; discard sets the
+/// work-tree executable bit from the index entry mode. The index mode and the
+/// work-tree executable bit are verified after the change, and the saved
+/// pre-image (content, mode, permissions) is restored on mismatch.
+pub fn apply_mode_change(
+    ctx: &RepositoryContext,
+    path: &RepoPath,
+    op: PatchOp,
+    expected_hash: &str,
+) -> Result<(), GitError> {
+    let _ = validate_path(ctx, path)?;
+    check_status_for_action(ctx, path, op)?;
+    let source = match op {
+        PatchOp::Stage | PatchOp::Discard => PatchSource::Unstaged,
+        PatchOp::Unstage => PatchSource::Staged,
+    };
+    let current = load_patch(&ctx.root, source, path)?;
+    if current.truncated {
+        return Err(failed(WholeFileReason::Large.message()));
+    }
+    if current.hash != expected_hash {
+        return Err(failed(STALE_MESSAGE));
+    }
+    if let Some(reason) = current.parsed.whole_file
+        && reason != WholeFileReason::ModeOnly
+    {
+        return Err(failed(reason.message()));
+    }
+    let Some(mode_change) = current.parsed.mode_change else {
+        return Err(failed("no mode change to apply"));
+    };
+    match op {
+        PatchOp::Stage | PatchOp::Unstage => {
+            let (entry, bytes) = read_index_state(&ctx.root, path)?;
+            let Some(entry) = entry else {
+                return Err(failed("no index entry for mode change"));
+            };
+            let target_mode = match op {
+                PatchOp::Stage => mode_change.new_mode.clone(),
+                PatchOp::Unstage => mode_change.old_mode.clone(),
+                _ => unreachable!("handled by outer match"),
+            };
+            let chmod = if mode_is_executable(&target_mode) {
+                "--chmod=+x"
+            } else {
+                "--chmod=-x"
+            };
+            // `--cacheinfo` pins the existing blob so `--chmod` only changes
+            // the mode; a bare path would also update the content from the
+            // work tree.
+            GitCommand::write(
+                &ctx.root,
+                [
+                    OsString::from("update-index"),
+                    OsString::from(chmod),
+                    OsString::from("--cacheinfo"),
+                    OsString::from(&target_mode),
+                    OsString::from(&entry.oid),
+                    path.as_path().as_os_str().to_os_string(),
+                ],
+            )
+            .run()?;
+            let (after_entry, after_bytes) = read_index_state(&ctx.root, path)?;
+            let content_ok = after_bytes == bytes;
+            let mode_ok = after_entry
+                .as_ref()
+                .is_some_and(|entry| entry.mode == target_mode);
+            if !(content_ok && mode_ok) {
+                restore_index(&ctx.root, path, Some(&entry))?;
+                return Err(failed(
+                    "mode change produced unexpected state; restored the previous state",
+                ));
+            }
+            Ok(())
+        }
+        PatchOp::Discard => {
+            let (entry, _) = read_index_state(&ctx.root, path)?;
+            let Some(entry) = entry else {
+                return Err(failed("no index entry for mode change"));
+            };
+            let (existed, bytes, permissions) = read_worktree_state(&ctx.root, path)?;
+            let executable = mode_is_executable(&entry.mode);
+            set_worktree_executable(&ctx.root, path, executable)?;
+            let actual_bytes = current_worktree_bytes(&ctx.root, path)?;
+            let actual_executable = worktree_executable(&ctx.root, path)?;
+            let content_ok = actual_bytes == bytes;
+            let mode_ok = actual_executable == Some(executable);
+            if !(content_ok && mode_ok) {
+                restore_worktree(&ctx.root, path, existed, &bytes, permissions.as_ref())?;
+                return Err(failed(
+                    "mode change produced unexpected state; restored the previous state",
+                ));
+            }
+            Ok(())
+        }
+    }
 }

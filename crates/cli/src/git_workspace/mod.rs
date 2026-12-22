@@ -814,6 +814,51 @@ fn current_action_target(state: &GitWorkspaceState) -> Option<(state::ChangesSid
     }
 }
 
+/// Resolve a mode-only action to its file, operation, and expected diff hash.
+fn mode_action_target(
+    state: &GitWorkspaceState,
+    action: render::ChangesAction,
+) -> Option<(RepoPath, PatchOp, String)> {
+    let (side, path, patch) = match &state.view {
+        ViewState::Changes { .. } => {
+            let row = state.selected_change()?;
+            let preview = &state.changes.preview;
+            if preview.side != Some(row.side) || preview.path.as_ref() != Some(&row.path) {
+                return None;
+            }
+            let patch = preview.patch.as_ref()?;
+            (row.side, row.path, patch)
+        }
+        ViewState::FileDiff { .. } => {
+            let (side, path) = state.file_diff_target()?;
+            if state
+                .file_diff
+                .path
+                .as_ref()
+                .is_some_and(|loaded| *loaded != path)
+            {
+                return None;
+            }
+            let patch = state.file_diff.patch.as_ref()?;
+            (side, path, patch)
+        }
+        _ => return None,
+    };
+    if !patch.has_hunks() || patch.parsed.mode_change.is_none() {
+        return None;
+    }
+    let (expected_side, op) = match action {
+        render::ChangesAction::StageMode => (state::ChangesSide::Unstaged, PatchOp::Stage),
+        render::ChangesAction::UnstageMode => (state::ChangesSide::Staged, PatchOp::Unstage),
+        render::ChangesAction::DiscardMode => (state::ChangesSide::Unstaged, PatchOp::Discard),
+        _ => return None,
+    };
+    if side != expected_side {
+        return None;
+    }
+    Some((path, op, patch.hash.clone()))
+}
+
 /// Perform a Changes/File Diff action. Returns whether the pane should redraw.
 fn perform_action(
     state: &mut GitWorkspaceState,
@@ -884,6 +929,32 @@ fn perform_action(
                 paths: vec![path],
             };
             let _ = ops::start_dialog(state, dialog_tx, session, job, now);
+            true
+        }
+        render::ChangesAction::StageMode
+        | render::ChangesAction::UnstageMode
+        | render::ChangesAction::DiscardMode => {
+            let Some((path, op, expected_hash)) = mode_action_target(state, action) else {
+                return false;
+            };
+            if op == PatchOp::Discard {
+                let request = ops::discard_mode_confirmation(&path);
+                let job = ops::DialogJob::DiscardMode {
+                    repo: state.repo.clone(),
+                    path,
+                    expected_hash,
+                    request,
+                };
+                let _ = ops::start_dialog(state, dialog_tx, session, job, now);
+            } else {
+                let job = ops::WriteJob::Mode {
+                    repo: state.repo.clone(),
+                    path,
+                    op,
+                    expected_hash,
+                };
+                let _ = ops::submit_write(state, writer, job, now);
+            }
             true
         }
         render::ChangesAction::Back => state.back(),
@@ -4610,5 +4681,92 @@ mod tests {
         let completion = writer.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(completion.result.is_ok(), "{completion:?}");
         assert_eq!(git(&["show", ":f.txt"]), "a\nB\nc\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_diff_mode_action_stages_only_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        if !std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&root)
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .expect("git spawns");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("f.txt"), "a\nb\nc\n").unwrap();
+        git(&["add", "f.txt"]);
+        git(&["commit", "-q", "-m", "init"]);
+        std::fs::write(root.join("f.txt"), "a\nB\nc\n").unwrap();
+        std::fs::set_permissions(root.join("f.txt"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let ctx = discover(&root).unwrap();
+        let path = RepoPath::new("f.txt").unwrap();
+        let loaded =
+            crate::diff::load_patch_diff(&root, PatchSource::Unstaged, &path, None).unwrap();
+        let mut state = GitWorkspaceState::with_view(
+            ctx,
+            ViewState::FileDiff {
+                pair: DiffPair {
+                    old: rex_explorer_core::git::diff::DiffSide::Index,
+                    new: rex_explorer_core::git::diff::DiffSide::WorkTree,
+                },
+                path: path.clone(),
+                scroll: 0,
+            },
+        );
+        state.file_diff.path = Some(path);
+        state.file_diff.file = loaded.file;
+        state.file_diff.patch = loaded.patch;
+        let writer = ops::GitWriter::spawn();
+        let (dialog_tx, _dialog_rx) = std::sync::mpsc::channel();
+        let handled = perform_action(
+            &mut state,
+            &writer,
+            &dialog_tx,
+            "session:s",
+            render::ChangesAction::StageMode,
+            Instant::now(),
+        );
+        assert!(handled);
+        let completion = writer.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(completion.result.is_ok(), "{completion:?}");
+        assert_eq!(git(&["show", ":f.txt"]), "a\nb\nc\n");
+        let stage = git(&["ls-files", "--stage", "--", "f.txt"]);
+        assert!(stage.starts_with("100755 "), "{stage}");
+        assert_ne!(
+            std::fs::metadata(root.join("f.txt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o111,
+            0
+        );
     }
 }

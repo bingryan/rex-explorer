@@ -66,6 +66,9 @@ pub enum ChangesAction {
     Stage,
     Unstage,
     Discard,
+    StageMode,
+    UnstageMode,
+    DiscardMode,
     Commit,
     Amend,
     OpenDiff,
@@ -522,16 +525,28 @@ fn footer_content(state: &GitWorkspaceState, cols: usize, palette: Palette) -> S
 }
 
 /// Footer key hints for the actions actually offered (enabled) in this view.
-fn action_hints(actions: &[(ChangesAction, &'static str, bool)]) -> String {
+fn action_hints(actions: &[(ChangesAction, String, bool)]) -> String {
     let mut parts: Vec<&str> = actions
         .iter()
-        .filter(|(action, _, enabled)| *enabled && *action != ChangesAction::Amend)
+        .filter(|(action, _, enabled)| {
+            *enabled
+                && !matches!(
+                    action,
+                    ChangesAction::Amend
+                        | ChangesAction::StageMode
+                        | ChangesAction::UnstageMode
+                        | ChangesAction::DiscardMode
+                )
+        })
         .map(|(action, _, _)| match action {
             ChangesAction::Stage => "s stage",
             ChangesAction::Unstage => "u unstage",
             ChangesAction::Discard => "d discard",
+            ChangesAction::StageMode
+            | ChangesAction::UnstageMode
+            | ChangesAction::DiscardMode
+            | ChangesAction::Amend => "",
             ChangesAction::Commit => "c commit",
-            ChangesAction::Amend => "Amend…",
             ChangesAction::OpenDiff => "Enter diff",
             ChangesAction::Back => "b back",
         })
@@ -703,6 +718,15 @@ pub fn changes_action_enabled(state: &GitWorkspaceState, action: ChangesAction) 
         ChangesAction::Discard => selected
             .as_ref()
             .is_some_and(|row| row.side == ChangesSide::Unstaged),
+        ChangesAction::StageMode => {
+            mode_change_patch(state).is_some_and(|(side, _)| side == ChangesSide::Unstaged)
+        }
+        ChangesAction::UnstageMode => {
+            mode_change_patch(state).is_some_and(|(side, _)| side == ChangesSide::Staged)
+        }
+        ChangesAction::DiscardMode => {
+            mode_change_patch(state).is_some_and(|(side, _)| side == ChangesSide::Unstaged)
+        }
         ChangesAction::Commit => state
             .changes
             .status
@@ -714,21 +738,102 @@ pub fn changes_action_enabled(state: &GitWorkspaceState, action: ChangesAction) 
     }
 }
 
-fn changes_action_list(state: &GitWorkspaceState) -> Vec<(ChangesAction, &'static str, bool)> {
+/// The loaded patch with a mode change plus text hunks, if the current view
+/// has one. Used to offer the mode-only whole-file actions.
+fn mode_change_patch(state: &GitWorkspaceState) -> Option<(ChangesSide, &PatchView)> {
+    match &state.view {
+        ViewState::Changes { .. } => {
+            let selected = state.selected_change()?;
+            let preview = &state.changes.preview;
+            if preview.side != Some(selected.side) || preview.path.as_ref() != Some(&selected.path)
+            {
+                return None;
+            }
+            let patch = preview.patch.as_ref()?;
+            if !patch.has_hunks() || patch.parsed.mode_change.is_none() {
+                return None;
+            }
+            Some((selected.side, patch))
+        }
+        ViewState::FileDiff { .. } => {
+            let (side, path) = state.file_diff_target()?;
+            if state
+                .file_diff
+                .path
+                .as_ref()
+                .is_some_and(|loaded| *loaded != path)
+            {
+                return None;
+            }
+            let patch = state.file_diff.patch.as_ref()?;
+            if !patch.has_hunks() || patch.parsed.mode_change.is_none() {
+                return None;
+            }
+            Some((side, patch))
+        }
+        _ => None,
+    }
+}
+
+fn mode_action_label(action: ChangesAction, patch: &PatchView) -> String {
+    match action {
+        ChangesAction::StageMode => match &patch.parsed.mode_change {
+            Some(mode) => format!(
+                "Stage mode change ({} → {})",
+                mode.old_short(),
+                mode.new_short()
+            ),
+            None => "Stage mode change".to_string(),
+        },
+        ChangesAction::UnstageMode => "Unstage mode change".to_string(),
+        ChangesAction::DiscardMode => "Discard mode change…".to_string(),
+        _ => String::new(),
+    }
+}
+
+fn push_mode_actions(list: &mut Vec<(ChangesAction, String, bool)>, state: &GitWorkspaceState) {
+    let Some((side, patch)) = mode_change_patch(state) else {
+        return;
+    };
+    match side {
+        ChangesSide::Unstaged => {
+            list.push((
+                ChangesAction::StageMode,
+                mode_action_label(ChangesAction::StageMode, patch),
+                true,
+            ));
+            list.push((
+                ChangesAction::DiscardMode,
+                mode_action_label(ChangesAction::DiscardMode, patch),
+                true,
+            ));
+        }
+        ChangesSide::Staged => {
+            list.push((
+                ChangesAction::UnstageMode,
+                mode_action_label(ChangesAction::UnstageMode, patch),
+                true,
+            ));
+        }
+        _ => {}
+    }
+}
+
+fn changes_action_list(state: &GitWorkspaceState) -> Vec<(ChangesAction, String, bool)> {
     let selected = state.selected_change();
     let side = selected.as_ref().map(|row| row.side);
     let mut list = Vec::new();
     if side != Some(ChangesSide::Conflicted) {
         list.push((
             ChangesAction::Stage,
-            "Stage",
+            "Stage".to_string(),
             changes_action_enabled(state, ChangesAction::Stage),
         ));
     }
     if !matches!(side, Some(ChangesSide::Untracked | ChangesSide::Conflicted)) {
         list.push((
             ChangesAction::Unstage,
-            "Unstage",
+            "Unstage".to_string(),
             changes_action_enabled(state, ChangesAction::Unstage),
         ));
     }
@@ -736,25 +841,26 @@ fn changes_action_list(state: &GitWorkspaceState) -> Vec<(ChangesAction, &'stati
     if side == Some(ChangesSide::Unstaged) {
         list.push((
             ChangesAction::Discard,
-            "Discard…",
+            "Discard…".to_string(),
             changes_action_enabled(state, ChangesAction::Discard),
         ));
     }
+    push_mode_actions(&mut list, state);
     list.push((
         ChangesAction::Commit,
-        "Commit…",
+        "Commit…".to_string(),
         changes_action_enabled(state, ChangesAction::Commit),
     ));
     if state.amend_offered() {
         list.push((
             ChangesAction::Amend,
-            "Amend…",
+            "Amend…".to_string(),
             changes_action_enabled(state, ChangesAction::Amend),
         ));
     }
     list.push((
         ChangesAction::OpenDiff,
-        "Open diff",
+        "Open diff".to_string(),
         changes_action_enabled(state, ChangesAction::OpenDiff),
     ));
     list
@@ -1839,27 +1945,28 @@ fn worktrees_body(
     out
 }
 
-fn file_diff_action_list(state: &GitWorkspaceState) -> Vec<(ChangesAction, &'static str, bool)> {
+fn file_diff_action_list(state: &GitWorkspaceState) -> Vec<(ChangesAction, String, bool)> {
     let target = state.file_diff_target();
     let mut list = Vec::new();
     if let Some((side, _)) = &target {
         match side {
             ChangesSide::Staged => {
-                list.push((ChangesAction::Stage, "Stage", false));
-                list.push((ChangesAction::Unstage, "Unstage", true));
+                list.push((ChangesAction::Stage, "Stage".to_string(), false));
+                list.push((ChangesAction::Unstage, "Unstage".to_string(), true));
             }
             ChangesSide::Unstaged => {
-                list.push((ChangesAction::Stage, "Stage", true));
-                list.push((ChangesAction::Unstage, "Unstage", false));
-                list.push((ChangesAction::Discard, "Discard…", true));
+                list.push((ChangesAction::Stage, "Stage".to_string(), true));
+                list.push((ChangesAction::Unstage, "Unstage".to_string(), false));
+                list.push((ChangesAction::Discard, "Discard…".to_string(), true));
             }
             ChangesSide::Untracked => {
-                list.push((ChangesAction::Stage, "Stage", true));
+                list.push((ChangesAction::Stage, "Stage".to_string(), true));
             }
             ChangesSide::Conflicted => {}
         }
     }
-    list.push((ChangesAction::Back, "Back", true));
+    push_mode_actions(&mut list, state);
+    list.push((ChangesAction::Back, "Back".to_string(), true));
     list
 }
 
@@ -3367,7 +3474,9 @@ mod tests {
     use rex_explorer_core::git::diff::{DiffPair, DiffSide};
     use rex_explorer_core::git::graph::{GraphCell, GraphRow};
     use rex_explorer_core::git::in_progress::InProgressKind;
-    use rex_explorer_core::git::patch::{LineRef, ParsedDiff, PatchSource, WholeFileReason};
+    use rex_explorer_core::git::patch::{
+        LineRef, ModeChange, ParsedDiff, PatchSource, WholeFileReason,
+    };
     use rex_explorer_core::git::refs::{GitRef, RefKind};
     use rex_explorer_core::git::repo::{Head, Oid, RepoPath, RepositoryContext};
     use rex_explorer_core::git::status::{ChangeKind, FileChange, GitStatus};
@@ -5922,6 +6031,89 @@ mod tests {
                 hunk: 0,
                 link: HunkLink::Discard
             })
+        );
+    }
+
+    #[test]
+    fn mode_change_actions_show_labels_and_hit_test() {
+        let mut state = changes_state();
+        let pair = state.pair_for(ChangesSide::Unstaged);
+        state.push_view(ViewState::FileDiff {
+            pair,
+            path: RepoPath::new("b.rs").unwrap(),
+            scroll: 0,
+        });
+        let (file, mut patch) = patch_sample(PatchSource::Unstaged);
+        patch.parsed.mode_change = Some(Box::new(ModeChange {
+            old_mode: "100644".into(),
+            new_mode: "100755".into(),
+        }));
+        state.file_diff.file = Some(file);
+        state.file_diff.patch = Some(patch);
+        let frame = render_frame(&state, 180, 20, false);
+        let actions = strip_ansi(rows_of(&frame)[CHANGES_ACTIONS_ROW]);
+        assert!(
+            actions.contains("Stage mode change (644 → 755)"),
+            "{actions:?}"
+        );
+        assert!(actions.contains("Discard mode change…"), "{actions:?}");
+        let stage_col = actions.find("Stage mode change (644 → 755)").unwrap();
+        assert_eq!(
+            file_diff_action_at(&state, 180, CHANGES_ACTIONS_ROW, stage_col),
+            Some(ChangesAction::StageMode)
+        );
+        let discard_col = actions.find("Discard mode change…").unwrap();
+        assert_eq!(
+            file_diff_action_at(&state, 180, CHANGES_ACTIONS_ROW, discard_col),
+            Some(ChangesAction::DiscardMode)
+        );
+
+        let mut staged = changes_state();
+        let pair = staged.pair_for(ChangesSide::Staged);
+        staged.push_view(ViewState::FileDiff {
+            pair,
+            path: RepoPath::new("a.rs").unwrap(),
+            scroll: 0,
+        });
+        let (file, mut patch) = patch_sample(PatchSource::Staged);
+        patch.parsed.mode_change = Some(Box::new(ModeChange {
+            old_mode: "100644".into(),
+            new_mode: "100755".into(),
+        }));
+        staged.file_diff.file = Some(file);
+        staged.file_diff.patch = Some(patch);
+        let frame = render_frame(&staged, 150, 20, false);
+        let actions = strip_ansi(rows_of(&frame)[CHANGES_ACTIONS_ROW]);
+        assert!(actions.contains("Unstage mode change"), "{actions:?}");
+        assert!(!actions.contains("Stage mode change"), "{actions:?}");
+        assert!(!actions.contains("Discard mode change"), "{actions:?}");
+
+        // The Changes action bar exposes the same mode actions from the preview.
+        let mut preview = changes_state();
+        let (file, mut patch) = patch_sample(PatchSource::Unstaged);
+        patch.parsed.mode_change = Some(Box::new(ModeChange {
+            old_mode: "100644".into(),
+            new_mode: "100755".into(),
+        }));
+        preview.changes.preview = DiffPreview {
+            file: Some(file),
+            patch: Some(patch),
+            loading: false,
+            error: None,
+            side: Some(ChangesSide::Unstaged),
+            path: Some(RepoPath::new("b.rs").unwrap()),
+        };
+        let frame = render_frame(&preview, 180, 40, false);
+        let actions = strip_ansi(rows_of(&frame)[CHANGES_ACTIONS_ROW]);
+        assert!(
+            actions.contains("Stage mode change (644 → 755)"),
+            "{actions:?}"
+        );
+        assert!(actions.contains("Discard mode change…"), "{actions:?}");
+        let stage_col = actions.find("Stage mode change (644 → 755)").unwrap();
+        assert_eq!(
+            changes_action_at(&preview, 180, CHANGES_ACTIONS_ROW, stage_col),
+            Some(ChangesAction::StageMode)
         );
     }
 

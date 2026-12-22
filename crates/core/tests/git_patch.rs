@@ -3,8 +3,8 @@ mod git_fixtures;
 use git_fixtures::*;
 use rex_explorer_core::git::GIT_BIN_ENV;
 use rex_explorer_core::git::patch::{
-    LineRef, PatchDirection, PatchOp, PatchSource, STALE_MESSAGE, WholeFileReason, apply_selection,
-    build_patch, load_patch, parse_diff,
+    LineRef, PatchDirection, PatchOp, PatchSource, STALE_MESSAGE, WholeFileReason,
+    apply_mode_change, apply_selection, build_patch, load_patch, parse_diff,
 };
 use rex_explorer_core::git::repo::{RepoPath, discover};
 use rex_explorer_core::git::status::{ChangeKind, status};
@@ -71,6 +71,32 @@ fn git_cfg(dir: &Path, autocrlf: bool, args: &[&str]) {
 
 fn index_content(root: &Path, file: &str) -> String {
     git_ok(root, &["show", &format!(":{file}")])
+}
+
+#[cfg(unix)]
+fn index_mode(root: &Path, file: &str) -> String {
+    git_ok(root, &["ls-files", "--stage", "--", file])
+        .split_whitespace()
+        .next()
+        .expect("ls-files --stage has a mode")
+        .to_string()
+}
+
+#[cfg(unix)]
+fn chmod_worktree(file: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[cfg(unix)]
+fn worktree_is_executable(root: &Path, file: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(root.join(file))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o111
+        != 0
 }
 
 fn changed_lines_for_hunk(
@@ -995,6 +1021,219 @@ fn load_patch_forces_standard_prefixes() {
         apply_selection(&ctx, &path("f.txt"), PatchOp::Stage, &selected, &patch.hash).unwrap();
         assert_eq!(index_content(&root, "f.txt"), "a\nB\nc\n");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn hunk_actions_never_change_file_mode() {
+    let _iso = isolate();
+    if !require_git() {
+        return;
+    }
+    let base = "a\nb\nc\n";
+    let work = "a\nB\nc\nd\n";
+
+    // Stage only +d: mode stays 100644.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_repo(&root);
+    commit_file(&root, "f.txt", base, "init", 1_704_067_200);
+    std::fs::write(root.join("f.txt"), work).unwrap();
+    chmod_worktree(&root.join("f.txt"), 0o755);
+    let ctx = discover(&root).unwrap();
+    let unstaged = load_patch(&root, PatchSource::Unstaged, &path("f.txt")).unwrap();
+    assert!(unstaged.parsed.mode_change.is_some());
+    assert_eq!(unstaged.parsed.whole_file, None);
+    let added_d = line_ref(&unstaged.parsed, 0, '+', "d");
+    apply_selection(
+        &ctx,
+        &path("f.txt"),
+        PatchOp::Stage,
+        &[added_d],
+        &unstaged.hash,
+    )
+    .unwrap();
+    assert_eq!(index_content(&root, "f.txt"), "a\nb\nc\nd\n");
+    assert_eq!(index_mode(&root, "f.txt"), "100644");
+    assert!(worktree_is_executable(&root, "f.txt"));
+
+    // Unstage only +d after staging everything: mode stays 100755.
+    git_ok(&root, &["add", "--", "f.txt"]);
+    assert_eq!(index_mode(&root, "f.txt"), "100755");
+    let staged = load_patch(&root, PatchSource::Staged, &path("f.txt")).unwrap();
+    assert!(staged.parsed.mode_change.is_some());
+    let staged_d = line_ref(&staged.parsed, 0, '+', "d");
+    apply_selection(
+        &ctx,
+        &path("f.txt"),
+        PatchOp::Unstage,
+        &[staged_d],
+        &staged.hash,
+    )
+    .unwrap();
+    assert_eq!(index_content(&root, "f.txt"), "a\nB\nc\n");
+    assert_eq!(index_mode(&root, "f.txt"), "100755");
+    drop(tmp);
+
+    // Discard only +d from the work tree: executable bit stays.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_repo(&root);
+    commit_file(&root, "f.txt", base, "init", 1_704_067_200);
+    std::fs::write(root.join("f.txt"), work).unwrap();
+    chmod_worktree(&root.join("f.txt"), 0o755);
+    let ctx = discover(&root).unwrap();
+    let unstaged = load_patch(&root, PatchSource::Unstaged, &path("f.txt")).unwrap();
+    let added_d = line_ref(&unstaged.parsed, 0, '+', "d");
+    apply_selection(
+        &ctx,
+        &path("f.txt"),
+        PatchOp::Discard,
+        &[added_d],
+        &unstaged.hash,
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("f.txt")).unwrap(),
+        "a\nB\nc\n"
+    );
+    assert!(worktree_is_executable(&root, "f.txt"));
+    assert_eq!(index_mode(&root, "f.txt"), "100644");
+}
+
+#[cfg(unix)]
+#[test]
+fn separate_mode_actions_stage_unstage_and_discard() {
+    let _iso = isolate();
+    if !require_git() {
+        return;
+    }
+    let base = "a\nb\nc\n";
+    let work = "a\nB\nc\nd\n";
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_repo(&root);
+    commit_file(&root, "f.txt", base, "init", 1_704_067_200);
+    std::fs::write(root.join("f.txt"), work).unwrap();
+    chmod_worktree(&root.join("f.txt"), 0o755);
+    let ctx = discover(&root).unwrap();
+
+    let unstaged = load_patch(&root, PatchSource::Unstaged, &path("f.txt")).unwrap();
+    let mode = unstaged.parsed.mode_change.as_ref().expect("mode change");
+    assert_eq!(
+        (mode.old_mode.as_str(), mode.new_mode.as_str()),
+        ("100644", "100755")
+    );
+    apply_mode_change(&ctx, &path("f.txt"), PatchOp::Stage, &unstaged.hash).unwrap();
+    assert_eq!(index_mode(&root, "f.txt"), "100755");
+    assert_eq!(index_content(&root, "f.txt"), base, "text stays unstaged");
+    assert!(worktree_is_executable(&root, "f.txt"));
+
+    // The staged diff is now mode-only; unstage restores the HEAD mode.
+    let staged = load_patch(&root, PatchSource::Staged, &path("f.txt")).unwrap();
+    assert!(staged.parsed.mode_change.is_some());
+    apply_mode_change(&ctx, &path("f.txt"), PatchOp::Unstage, &staged.hash).unwrap();
+    assert_eq!(index_mode(&root, "f.txt"), "100644");
+    assert_eq!(index_content(&root, "f.txt"), base);
+
+    // Discard resets the work-tree bit from the index mode, keeping content.
+    let unstaged = load_patch(&root, PatchSource::Unstaged, &path("f.txt")).unwrap();
+    apply_mode_change(&ctx, &path("f.txt"), PatchOp::Discard, &unstaged.hash).unwrap();
+    assert!(!worktree_is_executable(&root, "f.txt"));
+    assert_eq!(std::fs::read_to_string(root.join("f.txt")).unwrap(), work);
+    assert_eq!(index_mode(&root, "f.txt"), "100644");
+    assert_eq!(index_content(&root, "f.txt"), base);
+}
+
+#[cfg(unix)]
+#[test]
+fn verification_rolls_back_injected_chmod() {
+    let _iso = isolate();
+    if !require_git() {
+        return;
+    }
+    let real_git = {
+        let out = Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    // Stage content; fake git chmods the index after the real apply.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_repo(&root);
+    commit_file(&root, "f.txt", "a\nb\nc\n", "init", 1_704_067_200);
+    std::fs::write(root.join("f.txt"), "a\nB\nc\n").unwrap();
+    let ctx = discover(&root).unwrap();
+    let patch = load_patch(&root, PatchSource::Unstaged, &path("f.txt")).unwrap();
+    let all = changed_lines_for_hunk(&patch.parsed, 0);
+    let fake = tmp.path().join("fake-git");
+    write_script(
+        &fake,
+        &format!(
+            "#!/bin/sh\nis_apply=0\nis_check=0\nfor a in \"$@\"; do\n  if [ \"$a\" = apply ]; then is_apply=1; fi\n  if [ \"$a\" = --check ]; then is_check=1; fi\ndone\n'{real_git}' \"$@\"\nst=$?\nif [ \"$is_apply\" -eq 1 ] && [ \"$is_check\" -eq 0 ] && [ \"$st\" -eq 0 ]; then\n  '{real_git}' -C '{}' update-index --chmod=+x -- f.txt\nfi\nexit $st\n",
+            root.display()
+        ),
+    );
+    {
+        let _bin = EnvGuard::set(GIT_BIN_ENV, fake.to_str().unwrap());
+        let err = apply_selection(&ctx, &path("f.txt"), PatchOp::Stage, &all, &patch.hash)
+            .expect_err("injected chmod must be caught");
+        assert!(err.to_string().contains("restored"), "{err}");
+        assert_eq!(index_content(&root, "f.txt"), "a\nb\nc\n");
+        assert_eq!(index_mode(&root, "f.txt"), "100644");
+    }
+    drop(tmp);
+
+    // Discard content; fake git makes the work tree executable after apply.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_repo(&root);
+    commit_file(&root, "f.txt", "a\nb\nc\n", "init", 1_704_067_200);
+    std::fs::write(root.join("f.txt"), "a\nB\nc\n").unwrap();
+    let ctx = discover(&root).unwrap();
+    let patch = load_patch(&root, PatchSource::Unstaged, &path("f.txt")).unwrap();
+    let all = changed_lines_for_hunk(&patch.parsed, 0);
+    let fake = tmp.path().join("fake-git");
+    write_script(
+        &fake,
+        &format!(
+            "#!/bin/sh\nis_apply=0\nis_check=0\nfor a in \"$@\"; do\n  if [ \"$a\" = apply ]; then is_apply=1; fi\n  if [ \"$a\" = --check ]; then is_check=1; fi\ndone\n'{real_git}' \"$@\"\nst=$?\nif [ \"$is_apply\" -eq 1 ] && [ \"$is_check\" -eq 0 ] && [ \"$st\" -eq 0 ]; then\n  chmod 755 '{}'\nfi\nexit $st\n",
+            root.join("f.txt").display()
+        ),
+    );
+    {
+        let _bin = EnvGuard::set(GIT_BIN_ENV, fake.to_str().unwrap());
+        let err = apply_selection(&ctx, &path("f.txt"), PatchOp::Discard, &all, &patch.hash)
+            .expect_err("injected chmod must be caught");
+        assert!(err.to_string().contains("restored"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("f.txt")).unwrap(),
+            "a\nB\nc\n"
+        );
+        assert!(!worktree_is_executable(&root, "f.txt"));
+    }
+}
+
+#[test]
+fn apply_whitespace_fix_does_not_rewrite_staged_lines() {
+    let _iso = isolate();
+    if !require_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_repo(&root);
+    commit_file(&root, "f.txt", "a\nb\nc\n", "init", 1_704_067_200);
+    git_ok(&root, &["config", "apply.whitespace", "fix"]);
+    std::fs::write(root.join("f.txt"), "a\nb   \nc\n").unwrap();
+    let ctx = discover(&root).unwrap();
+    let patch = load_patch(&root, PatchSource::Unstaged, &path("f.txt")).unwrap();
+    let all = changed_lines_for_hunk(&patch.parsed, 0);
+    apply_selection(&ctx, &path("f.txt"), PatchOp::Stage, &all, &patch.hash).unwrap();
+    assert_eq!(index_content(&root, "f.txt"), "a\nb   \nc\n");
 }
 
 #[test]
