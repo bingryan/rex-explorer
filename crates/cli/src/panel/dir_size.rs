@@ -362,6 +362,32 @@ pub(crate) fn dir_key(canonical_root: &Path, row: &super::FileRow) -> PathBuf {
     }
 }
 
+/// Per-row cache of [`dir_key`] results, so the render loop does not
+/// canonicalize symlinked rows on every tick. Clear it on re-root.
+#[derive(Debug, Default)]
+pub struct DirKeyCache {
+    keys: HashMap<PathBuf, PathBuf>,
+}
+
+impl DirKeyCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.keys.clear();
+    }
+
+    pub fn key(&mut self, canonical_root: &Path, row: &super::FileRow) -> PathBuf {
+        if let Some(key) = self.keys.get(&row.path) {
+            return key.clone();
+        }
+        let key = dir_key(canonical_root, row);
+        self.keys.insert(row.path.clone(), key.clone());
+        key
+    }
+}
+
 #[cfg(unix)]
 fn allocated_bytes(meta: &std::fs::Metadata) -> u64 {
     use std::os::unix::fs::MetadataExt;
@@ -409,6 +435,11 @@ pub fn walk_dir_sizes(dir: &Path) -> DirSizeWalk {
 
 /// Walk one directory tree, accumulating every subdirectory's total
 /// bottom-up in the same pass. `cancel` is checked on every entry.
+///
+/// Each directory's own allocated blocks are included in its total. A
+/// hard-linked file is counted once per walk, at the first path reached, so
+/// a child directory's total can differ from `du` on that child alone while
+/// the walked root matches `du`.
 pub fn walk_dir_sizes_until<C: Fn() -> bool + Sync>(
     dir: &Path,
     options: DirSizeWalkOptions,
@@ -465,8 +496,12 @@ pub fn walk_dir_sizes_until<C: Fn() -> bool + Sync>(
                 Ok(entry) => {
                     let path = entry.path().to_path_buf();
                     if entry.depth() == 0 {
+                        let bytes = entry
+                            .metadata()
+                            .map(|meta| allocated_bytes(&meta))
+                            .unwrap_or(0);
                         acc.dirs.insert(path.clone());
-                        acc.totals.entry(path.clone()).or_insert(0);
+                        acc.totals.entry(path.clone()).or_insert(bytes);
                         acc.counts.entry(path.clone()).or_insert(0);
                         return WalkState::Continue;
                     }
@@ -482,8 +517,15 @@ pub fn walk_dir_sizes_until<C: Fn() -> bool + Sync>(
                     }
                     let parent = path.parent().map(Path::to_path_buf);
                     if entry.file_type().is_some_and(|kind| kind.is_dir()) {
+                        let bytes = match entry.metadata() {
+                            Ok(meta) => allocated_bytes(&meta),
+                            Err(_) => {
+                                shared.partial.store(true, Ordering::Relaxed);
+                                0
+                            }
+                        };
                         acc.dirs.insert(path.clone());
-                        acc.totals.entry(path.clone()).or_insert(0);
+                        *acc.totals.entry(path.clone()).or_insert(0) += bytes;
                         acc.counts.entry(path.clone()).or_insert(0);
                         if let Some(parent) = parent {
                             *acc.counts.entry(parent).or_default() += 1;
@@ -920,8 +962,9 @@ mod tests {
         assert_eq!(sub_size.entries, 3, "nested dir, b.bin and c.bin");
         assert_eq!(nested_size.entries, 1);
 
-        // Hard link counted once: root total matches files' allocated blocks
-        // with one copy of the duplicated inode.
+        // Hard link counted once: root total matches files' and
+        // directories' allocated blocks with one copy of the duplicated
+        // inode.
         let a = allocated_bytes(&std::fs::metadata(root.join("a.bin")).unwrap());
         let hidden = allocated_bytes(&std::fs::metadata(root.join(".hidden")).unwrap());
         let b = allocated_bytes(&std::fs::metadata(root.join("sub").join("b.bin")).unwrap());
@@ -929,7 +972,53 @@ mod tests {
             &std::fs::metadata(root.join("sub").join("nested").join("c.bin")).unwrap(),
         );
         let link = allocated_bytes(&std::fs::symlink_metadata(root.join("link")).unwrap());
-        assert_eq!(root_size.total, a + hidden + b + c + link);
+        let root_dir = allocated_bytes(&std::fs::metadata(&root).unwrap());
+        let sub_dir = allocated_bytes(&std::fs::metadata(root.join("sub")).unwrap());
+        let nested_dir =
+            allocated_bytes(&std::fs::metadata(root.join("sub").join("nested")).unwrap());
+        assert_eq!(
+            root_size.total,
+            a + hidden + b + c + link + root_dir + sub_dir + nested_dir
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dir_key_cache_reuses_the_canonical_path_until_cleared() {
+        use std::os::unix::fs::symlink;
+        let outer = tempfile::tempdir().unwrap();
+        let first = outer.path().join("first");
+        let second = outer.path().join("second");
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        let link = outer.path().join("link");
+        symlink(&first, &link).unwrap();
+        let canonical_root = std::fs::canonicalize(outer.path()).unwrap();
+        let row = crate::panel::FileRow {
+            rel: "link".to_string(),
+            path: link.clone(),
+            is_dir: true,
+            depth: 0,
+            open: false,
+            is_symlink: true,
+            executable: false,
+            size: None,
+            dir_size: None,
+            ignored: false,
+        };
+        let mut cache = DirKeyCache::new();
+        let first_key = std::fs::canonicalize(&first).unwrap();
+        let second_key = std::fs::canonicalize(&second).unwrap();
+        assert_eq!(cache.key(&canonical_root, &row), first_key);
+        std::fs::remove_file(&link).unwrap();
+        symlink(&second, &link).unwrap();
+        assert_eq!(
+            cache.key(&canonical_root, &row),
+            first_key,
+            "cached until re-root"
+        );
+        cache.clear();
+        assert_eq!(cache.key(&canonical_root, &row), second_key);
     }
 
     #[test]

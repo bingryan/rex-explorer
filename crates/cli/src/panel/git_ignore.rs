@@ -100,7 +100,7 @@ struct CachedRepo {
 /// background worker for the panel process; tests can drive it directly.
 #[derive(Default)]
 pub struct IgnoreCache {
-    global_excludes: Option<Option<PathBuf>>,
+    global_excludes: HashMap<PathBuf, Option<PathBuf>>,
     repos: HashMap<PathBuf, CachedRepo>,
     rebuilds: usize,
 }
@@ -121,10 +121,11 @@ impl IgnoreCache {
         let canonical_root =
             std::fs::canonicalize(tree_root).unwrap_or_else(|_| tree_root.to_path_buf());
         let (repo_root, git_dir) = find_repo(&canonical_root)?;
-        if self.global_excludes.is_none() {
-            self.global_excludes = Some(resolve_global_excludes());
+        if !self.global_excludes.contains_key(&repo_root) {
+            let resolved = resolve_global_excludes(&repo_root);
+            self.global_excludes.insert(repo_root.clone(), resolved);
         }
-        let global = self.global_excludes.as_ref().and_then(|path| path.clone());
+        let global = self.global_excludes.get(&repo_root).cloned().flatten();
         let common_dir = common_git_dir(&git_dir);
         let info_exclude_path = common_dir.join("info").join("exclude");
 
@@ -287,11 +288,13 @@ fn common_git_dir(git_dir: &Path) -> PathBuf {
     git_dir.to_path_buf()
 }
 
-/// The global excludes file: `git config --get core.excludesFile`, else
+/// The global excludes file: `git config --get core.excludesFile`, run in
+/// the repository root so a repo-local setting is honoured, else
 /// `$XDG_CONFIG_HOME/git/ignore` (or `~/.config/git/ignore`). Resolved once
-/// per cache, on the background thread.
-fn resolve_global_excludes() -> Option<PathBuf> {
+/// per repository root, on the background thread.
+fn resolve_global_excludes(repo_root: &Path) -> Option<PathBuf> {
     if let Ok(out) = std::process::Command::new("git")
+        .current_dir(repo_root)
         .args(["config", "--path", "--get", "core.excludesFile"])
         .output()
         && out.status.success()

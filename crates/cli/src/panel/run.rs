@@ -303,6 +303,7 @@ pub(crate) fn run_panel_with_client(
                 let mut dir_size_sizes: std::sync::Arc<
                     std::collections::HashMap<std::path::PathBuf, DirSize>,
                 > = std::sync::Arc::new(std::collections::HashMap::new());
+                let mut dir_key_cache = super::dir_size::DirKeyCache::new();
                 let mut dir_size_generation = 0u64;
                 let mut dir_size_root: Option<std::path::PathBuf> = None;
                 let mut dir_size_raw_root: Option<std::path::PathBuf> = None;
@@ -666,6 +667,7 @@ pub(crate) fn run_panel_with_client(
                                 dir_size_raw_root = Some(root.clone());
                                 dir_size_sizes =
                                     std::sync::Arc::new(std::collections::HashMap::new());
+                                dir_key_cache.clear();
                                 dir_size_worker.set_root(dir_size_generation, Some(canonical));
                             }
                             if files_size == FilesSize::All
@@ -677,7 +679,7 @@ pub(crate) fn run_panel_with_client(
                                     if !row.is_dir {
                                         continue;
                                     }
-                                    let key = super::dir_size::dir_key(&canonical_root, row);
+                                    let key = dir_key_cache.key(&canonical_root, row);
                                     if row.open {
                                         expanded_keys.push(key.clone());
                                     }

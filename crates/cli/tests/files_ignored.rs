@@ -265,3 +265,39 @@ fn tree_root_inside_an_ignored_directory_dims_every_row() {
         .expect("git check-ignore runs");
     assert!(check.success(), "git agrees the path is ignored");
 }
+
+#[test]
+fn repo_local_excludes_file_is_honoured() {
+    if !git_available() {
+        return;
+    }
+    let _guard = lock_env();
+    let cfg = tempfile::tempdir().unwrap();
+    let cfg_file = cfg.path().join("gitconfig");
+    std::fs::write(&cfg_file, "").unwrap();
+    unsafe {
+        std::env::set_var("GIT_CONFIG_GLOBAL", &cfg_file);
+        std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    init_repo(repo);
+    let local_ignore = dir.path().join("local-ignore");
+    std::fs::write(&local_ignore, "*.localign\n").unwrap();
+    let out = std::process::Command::new("git")
+        .current_dir(repo)
+        .args([
+            "config",
+            "core.excludesFile",
+            local_ignore.to_str().unwrap(),
+        ])
+        .output()
+        .expect("git config runs");
+    assert!(out.status.success());
+    let canonical = std::fs::canonicalize(repo).unwrap();
+    let mut cache = IgnoreCache::new();
+    let rules = cache.refresh(repo, &[]).expect("rules");
+    assert!(rules.is_ignored(&canonical.join("thing.localign"), false));
+    assert!(!rules.is_ignored(&canonical.join("thing.txt"), false));
+}
