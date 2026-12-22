@@ -741,7 +741,7 @@ fn open_stash_routes_the_pane_targets() {
             ControlRequest::Navigate(nav) => assert_eq!(nav.target, expected),
             other => panic!("expected navigate, got {other:?}"),
         }
-        message.reply.send(Ok(())).unwrap();
+        let _ = message.reply.send(Ok(()));
         let out = handle.join().unwrap().unwrap();
         assert!(!out.created);
         assert_eq!(out.block_id, block_id);
