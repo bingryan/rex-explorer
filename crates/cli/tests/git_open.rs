@@ -775,6 +775,51 @@ fn git_workspace_open_never_reuses_a_user_block_with_the_same_label() {
 }
 
 #[test]
+fn git_workspace_open_validates_view_arguments() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !git_available() {
+        return;
+    }
+    let fx = fixture("block:git-open-bad-values", None, None);
+    let cases: [(&[&str], &str); 3] = [
+        (&["--view", "graph", "--sha", "abc"], "40-hex"),
+        (
+            &["--view", "changes", "--file", "../escape"],
+            "path escapes",
+        ),
+        (
+            &["--view", "changes", "--file", "a.txt", "--side", "sideways"],
+            "invalid value",
+        ),
+    ];
+    for (args, needle) in cases {
+        let mut full = vec![
+            "git-workspace-open",
+            "--session",
+            "session:test",
+            "--repo",
+            fx.repo.to_str().unwrap(),
+            "--format",
+            "json",
+        ];
+        full.extend_from_slice(args);
+        let out = command(&fx, &full).output().unwrap();
+        assert!(
+            !out.status.success(),
+            "{args:?} must be rejected, stdout: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(needle), "{args:?}: {stderr}");
+        assert!(
+            log_text(&fx).is_empty(),
+            "{args:?} rejected before calling rex: {}",
+            log_text(&fx)
+        );
+    }
+}
+
+#[test]
 fn git_workspace_open_accepts_a_hyphen_prefixed_file() {
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if !git_available() {

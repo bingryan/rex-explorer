@@ -17,9 +17,11 @@ Three entry points open or reuse the same floating layer:
 - **Palette**: `explorer_git_open` ("Git: Open Workspace") opens the floating
   workspace for the focused terminal's repository (any path inside the work
   tree). The optional `args.view` chooses the initial view (default
-  `changes`; for example `graph` or `worktrees`; views that need a specific
-  file, commit, or branch are opened from the sidebar or
-  `git-workspace-open`).
+  `changes`; for example `graph` or `worktrees`), and optional `args.sha`,
+  `args.file`, and `args.side` supply the commit/file/side arguments for
+  views such as `commit` and `file-diff` (the CLI validates the oid, path,
+  and side). Views needing a branch (`checkout`) are opened with
+  `git-workspace-open`.
 - **Sidebar `Tab3`**: the Repository name/branch rows, the CHANGES `+N more`
   row, file rows (directly on that file's File Diff), commit rows (Commit
   Detail), the COMMITS tail row (Commit Graph), branch/tag rows (Commit

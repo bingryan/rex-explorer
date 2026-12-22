@@ -3427,6 +3427,34 @@ test("explorer_git_open: uses the focused pane cwd and returns the layer", funct
   eq(calls.block_calls[1].method, "process", "pane process facts")
 end)
 
+test("explorer_git_open: passes optional sha, file and side as CLI flags", function()
+  local M, calls, o = load_actions()
+  calls.process = { foreground = { cwd = "/Users/x/Projects/sandx" } }
+  local sha = "0123456789abcdef0123456789abcdef01234567"
+  local res = M.open_git(o.ctx, {
+    view = "commit",
+    sha = sha,
+    file = "dir/it's file.txt",
+    side = "staged",
+  }, o.opts)
+  eq(res.ok, true, "ok")
+  eq(res.view, "commit", "view passed through")
+  local joined = exec_joined(calls)
+  check(joined:find(
+    "'git-workspace-open' '--session' 'session:here' '--repo' '/Users/x/Projects/sandx' '--view' 'commit' "
+      .. "'--sha' '" .. sha .. "' '--file' 'dir/it'\\''s file.txt' '--side' 'staged' '--format' 'json'",
+    1, true) ~= nil, "CLI argv: " .. joined)
+
+  -- Empty optional args are omitted, keeping the plain open argv.
+  local _ = M.open_git(o.ctx, { view = "changes", sha = "", file = "", side = "" }, o.opts)
+  local plain = table.concat(calls.exec_calls[#calls.exec_calls], " ")
+  check(plain:find("'--view' 'changes' '--format' 'json'", 1, true) ~= nil,
+    "empty view args omitted: " .. plain)
+  check(plain:find("'--sha'", 1, true) == nil, "no sha flag: " .. plain)
+  check(plain:find("'--file'", 1, true) == nil, "no file flag: " .. plain)
+  check(plain:find("'--side'", 1, true) == nil, "no side flag: " .. plain)
+end)
+
 test("explorer_git_open: CLI failure is surfaced through the confirm line", function()
   local M, calls, o = load_actions({
     exec_for = function(argv)
@@ -3461,6 +3489,9 @@ test("explorer_git_open: registered action is pcall-guarded", function()
   end
   check(action ~= nil, "action registered")
   eq(action.args.view, "string?", "view arg")
+  eq(action.args.sha, "string?", "sha arg")
+  eq(action.args.file, "string?", "file arg")
+  eq(action.args.side, "string?", "side arg")
   calls.process = { foreground = { cwd = "/tmp" } }
   calls.exec_throws = true
   local res = action.run(o.ctx, { view = "changes" })
