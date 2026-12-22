@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
-use rex_explorer_core::git::compare::{COMPARE_PAGE_SIZE, CompareTarget};
+use rex_explorer_core::git::compare::{BranchCompare, COMPARE_PAGE_SIZE, CompareTarget};
 use rex_explorer_core::git::diff::{DiffPair, DiffSide};
+use rex_explorer_core::git::history::FileHistoryPage;
 use rex_explorer_core::git::in_progress::detect as detect_in_progress;
 use rex_explorer_core::git::patch::{LineRef, PatchOp, PatchSource};
 use rex_explorer_core::git::repo::{Head, Oid, RepoPath, RepoStamp, discover};
@@ -500,6 +501,149 @@ fn apply_changes_result(
     };
     if selected_gone && let ViewState::Changes { selected, .. } = &mut state.view {
         *selected = None;
+    }
+    true
+}
+
+fn apply_branch_compare_result(
+    state: &mut GitWorkspaceState,
+    generation: u64,
+    repo_root: &Path,
+    base: &str,
+    target: &str,
+    page: usize,
+    result: Result<BranchCompare, String>,
+) -> bool {
+    if generation != state.generation || repo_root != state.repo.root {
+        return false;
+    }
+    if page > 0 {
+        state.branch_compare.loading_more = false;
+    }
+    if !matches!(&state.view, ViewState::BranchCompare { base: view_base, target: view_target, .. }
+        if view_base == base && view_target == target)
+    {
+        return false;
+    }
+    match result {
+        Ok(data) => {
+            if page == 0 {
+                let no_merge_base = data.merge_base.is_none();
+                state.branch_compare.data = Some(data);
+                state.branch_compare.generation = Some(generation);
+                state.branch_compare.loading = false;
+                state.branch_compare.loading_more = false;
+                state.branch_compare.error = None;
+                state.branch_compare.page = 1;
+                state.branch_compare.preview = state::DiffPreview::default();
+                if no_merge_base
+                    && let ViewState::BranchCompare { tab, .. } = &mut state.view
+                    && *tab == state::CompareTab::MergeBase
+                {
+                    *tab = state::CompareTab::Direct;
+                }
+                state.resolve_branch_compare_selection();
+                let (rows, _) = crate::viewer::terminal_size().unwrap_or((24, 80));
+                let height = render::branch_compare_list_height(rows);
+                if matches!(
+                    &state.view,
+                    ViewState::BranchCompare {
+                        tab: state::CompareTab::Commits,
+                        ..
+                    }
+                ) {
+                    state.reveal_selected_branch_compare_commit(height);
+                } else {
+                    state.reveal_selected_branch_compare_file(height);
+                }
+            } else if let Some(existing) = &mut state.branch_compare.data {
+                for commit in data.target_only {
+                    if !existing
+                        .target_only
+                        .iter()
+                        .any(|candidate| candidate.id == commit.id)
+                    {
+                        existing.target_only.push(commit);
+                    }
+                }
+                for commit in data.base_only {
+                    if !existing
+                        .base_only
+                        .iter()
+                        .any(|candidate| candidate.id == commit.id)
+                    {
+                        existing.base_only.push(commit);
+                    }
+                }
+                existing.target_only_has_more = data.target_only_has_more;
+                existing.base_only_has_more = data.base_only_has_more;
+                state.branch_compare.page = page + 1;
+                state.branch_compare.loading_more = false;
+                state.branch_compare.error = None;
+            }
+        }
+        Err(error) => {
+            if page == 0 {
+                state.branch_compare.loading = false;
+                state.branch_compare.generation = Some(generation);
+            } else {
+                state.branch_compare.loading_more = false;
+            }
+            state.branch_compare.error = Some(error);
+        }
+    }
+    true
+}
+
+fn apply_file_history_result(
+    state: &mut GitWorkspaceState,
+    generation: u64,
+    repo_root: &Path,
+    path: &RepoPath,
+    page: usize,
+    result: Result<FileHistoryPage, String>,
+) -> bool {
+    if generation != state.generation || repo_root != state.repo.root {
+        return false;
+    }
+    if page > 0 {
+        state.history.loading_more = false;
+    }
+    if !matches!(&state.view, ViewState::History { path: view_path, .. } if view_path == path) {
+        return false;
+    }
+    match result {
+        Ok(page_data) => {
+            let has_more = page_data.has_more;
+            if page == 0 {
+                state.history.entries = page_data.entries;
+                state.history.page = 1;
+                state.history.generation = Some(generation);
+                state.history.error = None;
+                state.history.loading = false;
+                state.history.loading_more = false;
+                state.history.path = Some(path.clone());
+                state.history.preview = state::DiffPreview::default();
+                state.resolve_history_selection();
+                let (rows, _) = crate::viewer::terminal_size().unwrap_or((24, 80));
+                state.reveal_selected_history(render::history_list_height(rows));
+            } else {
+                state.history.entries.extend(page_data.entries);
+                state.history.page = page + 1;
+                state.history.loading_more = false;
+                state.history.error = None;
+            }
+            state.history.has_more = has_more;
+        }
+        Err(error) => {
+            if page == 0 {
+                state.history.loading = false;
+                state.history.generation = Some(generation);
+            } else {
+                state.history.loading_more = false;
+            }
+            state.history.error = Some(error);
+        }
     }
     true
 }
@@ -3154,82 +3298,10 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                     {
                         submitted_branch_compare = None;
                     }
-                    if generation != state.generation || repo_root != state.repo.root {
-                        continue;
-                    }
-                    if !matches!(&state.view, ViewState::BranchCompare { base: view_base, target: view_target, .. }
-                        if view_base == &base && view_target == &target)
-                    {
-                        continue;
-                    }
-                    match result {
-                        Ok(data) => {
-                            if page == 0 {
-                                let no_merge_base = data.merge_base.is_none();
-                                state.branch_compare.data = Some(data);
-                                state.branch_compare.generation = Some(generation);
-                                state.branch_compare.loading = false;
-                                state.branch_compare.loading_more = false;
-                                state.branch_compare.error = None;
-                                state.branch_compare.page = 1;
-                                state.branch_compare.preview = state::DiffPreview::default();
-                                if no_merge_base
-                                    && let ViewState::BranchCompare { tab, .. } = &mut state.view
-                                    && *tab == state::CompareTab::MergeBase
-                                {
-                                    *tab = state::CompareTab::Direct;
-                                }
-                                state.resolve_branch_compare_selection();
-                                let (rows, _) = crate::viewer::terminal_size().unwrap_or((24, 80));
-                                let height = render::branch_compare_list_height(rows);
-                                if matches!(
-                                    &state.view,
-                                    ViewState::BranchCompare {
-                                        tab: state::CompareTab::Commits,
-                                        ..
-                                    }
-                                ) {
-                                    state.reveal_selected_branch_compare_commit(height);
-                                } else {
-                                    state.reveal_selected_branch_compare_file(height);
-                                }
-                            } else if let Some(existing) = &mut state.branch_compare.data {
-                                for commit in data.target_only {
-                                    if !existing
-                                        .target_only
-                                        .iter()
-                                        .any(|candidate| candidate.id == commit.id)
-                                    {
-                                        existing.target_only.push(commit);
-                                    }
-                                }
-                                for commit in data.base_only {
-                                    if !existing
-                                        .base_only
-                                        .iter()
-                                        .any(|candidate| candidate.id == commit.id)
-                                    {
-                                        existing.base_only.push(commit);
-                                    }
-                                }
-                                existing.target_only_has_more = data.target_only_has_more;
-                                existing.base_only_has_more = data.base_only_has_more;
-                                state.branch_compare.page = page + 1;
-                                state.branch_compare.loading_more = false;
-                                state.branch_compare.error = None;
-                            }
-                            query_redraw = true;
-                        }
-                        Err(error) => {
-                            if page == 0 {
-                                state.branch_compare.loading = false;
-                                state.branch_compare.generation = Some(generation);
-                            } else {
-                                state.branch_compare.loading_more = false;
-                            }
-                            state.branch_compare.error = Some(error);
-                            query_redraw = true;
-                        }
+                    if apply_branch_compare_result(
+                        &mut state, generation, &repo_root, &base, &target, page, result,
+                    ) {
+                        query_redraw = true;
                     }
                 }
                 ops::ReadResult::FileHistory {
@@ -3245,47 +3317,10 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                     {
                         submitted_history = None;
                     }
-                    if generation != state.generation || repo_root != state.repo.root {
-                        continue;
-                    }
-                    if !matches!(&state.view, ViewState::History { path: view_path, .. } if view_path == &path)
-                    {
-                        continue;
-                    }
-                    match result {
-                        Ok(page_data) => {
-                            let has_more = page_data.has_more;
-                            if page == 0 {
-                                state.history.entries = page_data.entries;
-                                state.history.page = 1;
-                                state.history.generation = Some(generation);
-                                state.history.error = None;
-                                state.history.loading = false;
-                                state.history.loading_more = false;
-                                state.history.path = Some(path);
-                                state.history.preview = state::DiffPreview::default();
-                                state.resolve_history_selection();
-                                let (rows, _) = crate::viewer::terminal_size().unwrap_or((24, 80));
-                                state.reveal_selected_history(render::history_list_height(rows));
-                            } else {
-                                state.history.entries.extend(page_data.entries);
-                                state.history.page = page + 1;
-                                state.history.loading_more = false;
-                                state.history.error = None;
-                            }
-                            state.history.has_more = has_more;
-                            query_redraw = true;
-                        }
-                        Err(error) => {
-                            if page == 0 {
-                                state.history.loading = false;
-                                state.history.generation = Some(generation);
-                            } else {
-                                state.history.loading_more = false;
-                            }
-                            state.history.error = Some(error);
-                            query_redraw = true;
-                        }
+                    if apply_file_history_result(
+                        &mut state, generation, &repo_root, &path, page, result,
+                    ) {
+                        query_redraw = true;
                     }
                 }
                 ops::ReadResult::Blob {
@@ -4935,6 +4970,71 @@ mod tests {
         assert!(failed);
         assert_eq!(state.changes.error.as_deref(), Some("status timed out"));
         assert!(state.changes.status.is_some(), "last good data kept");
+    }
+
+    #[test]
+    fn dropped_page_results_clear_loading_more_so_paging_recovers() {
+        let mut state = test_state();
+        let root = state.repo.root.clone();
+        let generation = state.generation;
+        let base = "main".to_string();
+        let target = "feature".to_string();
+        let data = BranchCompare {
+            base: oid('a'),
+            target: oid('b'),
+            base_label: base.clone(),
+            target_label: target.clone(),
+            ahead: 0,
+            behind: 0,
+            merge_base: Some(oid('c')),
+            merge_base_changes: Some(vec![]),
+            direct_changes: vec![],
+            target_only: vec![],
+            base_only: vec![],
+            target_only_has_more: true,
+            base_only_has_more: false,
+        };
+        state.branch_compare.base = Some(base.clone());
+        state.branch_compare.target = Some(target.clone());
+        state.branch_compare.loading_more = true;
+        assert!(
+            !apply_branch_compare_result(
+                &mut state,
+                generation,
+                &root,
+                &base,
+                &target,
+                1,
+                Ok(data),
+            ),
+            "result for a view no longer on top is dropped"
+        );
+        assert!(
+            !state.branch_compare.loading_more,
+            "dropped branch-compare page must clear loading_more"
+        );
+
+        let path = RepoPath::new("a.rs").unwrap();
+        state.history.path = Some(path.clone());
+        state.history.loading_more = true;
+        assert!(
+            !apply_file_history_result(
+                &mut state,
+                generation,
+                &root,
+                &path,
+                1,
+                Ok(FileHistoryPage {
+                    entries: vec![],
+                    has_more: true,
+                }),
+            ),
+            "history page for a view no longer on top is dropped"
+        );
+        assert!(
+            !state.history.loading_more,
+            "dropped history page must clear loading_more"
+        );
     }
 
     #[test]
