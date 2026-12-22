@@ -5,6 +5,7 @@ use rex_explorer_core::git::diff::{DiffSide, load_side};
 use rex_explorer_core::git::history::{FILE_HISTORY_PAGE_SIZE, file_history};
 use rex_explorer_core::git::repo::{RepoPath, discover};
 use rex_explorer_core::git::status::ChangeKind;
+use std::io::Write;
 
 fn require_git() -> bool {
     if git_available() {
@@ -230,6 +231,115 @@ fn history_pages_at_two_hundred_entries() {
     );
     assert_eq!(page1.entries[0].commit.id.as_str(), ids[4]);
     assert_eq!(page1.entries[4].commit.id.as_str(), ids[0]);
+}
+
+#[test]
+fn paging_follows_renames_across_page_boundaries() {
+    if !require_git() {
+        return;
+    }
+    let _lock = env_lock();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+
+    // 448 commits touching a.txt, then a.txt -> "b c.txt" -> "-ü.txt".
+    let mut stream = String::new();
+    let mut time = 1_704_067_200i64;
+    for index in 0..448 {
+        let message = format!("commit {index}\n");
+        let content = format!("line {index}\n");
+        stream.push_str("commit refs/heads/main\n");
+        stream.push_str(&format!("mark :{}\n", index + 1));
+        stream.push_str(&format!(
+            "author Test Author <test@example.com> {time} +0000\n"
+        ));
+        stream.push_str(&format!(
+            "committer Test Author <test@example.com> {time} +0000\n"
+        ));
+        stream.push_str(&format!("data {}\n{}", message.len(), message));
+        stream.push_str("M 100644 inline a.txt\n");
+        stream.push_str(&format!("data {}\n{}", content.len(), content));
+        time += 60;
+    }
+    let mut child = std::process::Command::new("git")
+        .current_dir(&root)
+        .args([
+            "-c",
+            "user.name=Test Author",
+            "-c",
+            "user.email=test@example.com",
+            "fast-import",
+            "--quiet",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("git fast-import spawns");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stream.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "fast-import failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    git_ok(&root, &["checkout", "-q", "-f", "main"]);
+    std::fs::rename(root.join("a.txt"), root.join("b c.txt")).unwrap();
+    git_ok(&root, &["add", "-A"]);
+    let rename1 = commit_at(&root, "rename to b c", time);
+    time += 60;
+    std::fs::rename(root.join("b c.txt"), root.join("-ü.txt")).unwrap();
+    git_ok(&root, &["add", "-A"]);
+    let rename2 = commit_at(&root, "rename to dash u", time);
+
+    let ctx = discover(&root).unwrap();
+    let path = RepoPath::new("-ü.txt").unwrap();
+    let page0 = file_history(&ctx, &path, 0).unwrap();
+    assert_eq!(page0.entries.len(), FILE_HISTORY_PAGE_SIZE);
+    assert!(page0.has_more);
+    let page1 = file_history(&ctx, &path, 1).unwrap();
+    assert_eq!(
+        page1.entries.len(),
+        FILE_HISTORY_PAGE_SIZE,
+        "page 1 must not be empty"
+    );
+    assert!(page1.has_more);
+    let page2 = file_history(&ctx, &path, 2).unwrap();
+    assert_eq!(page2.entries.len(), 50);
+    assert!(!page2.has_more);
+
+    let all: Vec<_> = page0
+        .entries
+        .iter()
+        .chain(page1.entries.iter())
+        .chain(page2.entries.iter())
+        .collect();
+    assert_eq!(all.len(), 450);
+    let mut seen = std::collections::HashSet::new();
+    for entry in &all {
+        assert!(
+            seen.insert(entry.commit.id.clone()),
+            "duplicate commit {}",
+            entry.commit.id
+        );
+    }
+    assert_eq!(all[0].commit.id.as_str(), rename2);
+    assert_eq!(all[0].path, path);
+    assert_eq!(all[0].old_path, Some(RepoPath::new("b c.txt").unwrap()));
+    assert_eq!(all[0].kind, ChangeKind::Renamed);
+    assert_eq!(all[1].commit.id.as_str(), rename1);
+    assert_eq!(all[1].path, RepoPath::new("b c.txt").unwrap());
+    assert_eq!(all[1].old_path, Some(RepoPath::new("a.txt").unwrap()));
+    assert_eq!(all[1].kind, ChangeKind::Renamed);
+    for entry in &all[2..] {
+        assert_eq!(entry.path, RepoPath::new("a.txt").unwrap());
+    }
 }
 
 #[test]

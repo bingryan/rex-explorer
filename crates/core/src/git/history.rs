@@ -4,7 +4,7 @@ use super::commit::{GitCommit, LOG_FIELDS, LOG_FORMAT, parse_record};
 use super::diff::{DiffPair, DiffSide};
 use super::error::GitError;
 use super::exec::GitCommand;
-use super::repo::{RepoPath, RepositoryContext};
+use super::repo::{Oid, RepoPath, RepositoryContext};
 use super::status::{ChangeKind, repo_path_from_bytes};
 
 /// Commits per file-history page.
@@ -128,14 +128,12 @@ fn parse_history_output(raw: &[u8]) -> Result<Vec<FileHistoryEntry>, GitError> {
     Ok(entries)
 }
 
-/// One page (0-based) of the history of `path`, following renames/copies.
-pub fn file_history(
+fn history_segment(
     ctx: &RepositoryContext,
     path: &RepoPath,
-    page: usize,
-) -> Result<FileHistoryPage, GitError> {
-    let skip = page.saturating_mul(FILE_HISTORY_PAGE_SIZE);
-    let fetch = FILE_HISTORY_PAGE_SIZE.saturating_add(1);
+    from_parent: Option<&Oid>,
+    fetch: usize,
+) -> Result<Vec<FileHistoryEntry>, GitError> {
     let mut args: Vec<String> = vec![
         "log".to_string(),
         "--no-show-signature".to_string(),
@@ -148,9 +146,8 @@ pub fn file_history(
         "-n".to_string(),
         fetch.to_string(),
     ];
-    if skip > 0 {
-        args.push("--skip".to_string());
-        args.push(skip.to_string());
+    if let Some(parent) = from_parent {
+        args.push(parent.as_str().to_string());
     }
     args.push("--".to_string());
     args.push(path.display_lossy());
@@ -158,10 +155,57 @@ pub fn file_history(
     if out.truncated {
         return Err(parse_error("log output truncated"));
     }
-    let mut entries = parse_history_output(&out.stdout)?;
-    let has_more = entries.len() > FILE_HISTORY_PAGE_SIZE;
-    entries.truncate(FILE_HISTORY_PAGE_SIZE);
-    Ok(FileHistoryPage { entries, has_more })
+    parse_history_output(&out.stdout)
+}
+
+/// One page (0-based) of the history of `path`, following renames/copies.
+///
+/// `--follow` rewrites the pathspec while walking history, so `--skip` cannot
+/// page it: skipped commits are never diffed and a rename crossing a page
+/// boundary loses its path switch. Pages after the first are therefore built
+/// by continuing from the last entry of the previous page (`<last>^` with the
+/// path that entry had before its change).
+pub fn file_history(
+    ctx: &RepositoryContext,
+    path: &RepoPath,
+    page: usize,
+) -> Result<FileHistoryPage, GitError> {
+    let fetch = FILE_HISTORY_PAGE_SIZE.saturating_add(1);
+    let mut current_path = path.clone();
+    let mut from_parent: Option<Oid> = None;
+    for current_page in 0..=page {
+        let mut entries = history_segment(ctx, &current_path, from_parent.as_ref(), fetch)?;
+        let has_more = entries.len() > FILE_HISTORY_PAGE_SIZE;
+        entries.truncate(FILE_HISTORY_PAGE_SIZE);
+        if current_page == page {
+            return Ok(FileHistoryPage { entries, has_more });
+        }
+        if !has_more {
+            return Ok(FileHistoryPage {
+                entries: Vec::new(),
+                has_more: false,
+            });
+        }
+        let Some(last) = entries.last() else {
+            return Ok(FileHistoryPage {
+                entries: Vec::new(),
+                has_more: false,
+            });
+        };
+        let Some(parent) = last.commit.parents.first().cloned() else {
+            return Ok(FileHistoryPage {
+                entries: Vec::new(),
+                has_more: false,
+            });
+        };
+        current_path = if matches!(last.kind, ChangeKind::Renamed | ChangeKind::Copied) {
+            last.old_path.clone().unwrap_or_else(|| last.path.clone())
+        } else {
+            last.path.clone()
+        };
+        from_parent = Some(parent);
+    }
+    unreachable!("the page loop returns on the requested page")
 }
 
 #[cfg(test)]
