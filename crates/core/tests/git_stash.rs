@@ -357,6 +357,119 @@ fn stash_detail_splits_staged_unstaged_and_untracked_parts() {
 }
 
 #[test]
+fn apply_and_pop_refuse_dirty_paths_the_stash_touches() {
+    if !git_available() {
+        return;
+    }
+    let _isolated = isolated();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    commit_file(&root, "a.txt", "base\n", "init", 1_704_067_200);
+    let ctx = discover(&root).unwrap();
+    std::fs::write(root.join("a.txt"), "stashed\n").unwrap();
+    create_stash(&ctx, StashCreateKind::Tracked, "dirty").unwrap();
+    let expected = stash_detail(&ctx, 0).unwrap().reference();
+
+    std::fs::write(root.join("a.txt"), "local\n").unwrap();
+    let before = status(&ctx).unwrap();
+    let stash_before = stash_shas(&root);
+    for outcome in [
+        apply_stash(&ctx, &expected, false).unwrap_err(),
+        pop_stash(&ctx, &expected, false).unwrap_err(),
+    ] {
+        let message = outcome.to_string();
+        assert!(
+            message.contains("local changes would be overwritten"),
+            "{message}"
+        );
+        assert!(message.contains("a.txt"), "{message}");
+    }
+    assert_eq!(status(&ctx).unwrap(), before);
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "local\n"
+    );
+    assert_eq!(stash_shas(&root), stash_before);
+}
+
+#[test]
+fn apply_and_pop_refuse_untracked_collisions_before_restoring_anything() {
+    if !git_available() {
+        return;
+    }
+    let _isolated = isolated();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    commit_file(&root, "a.txt", "base\n", "init", 1_704_067_200);
+    let ctx = discover(&root).unwrap();
+    std::fs::write(root.join("u1.txt"), "stash one\n").unwrap();
+    std::fs::write(root.join("u2.txt"), "stash two\n").unwrap();
+    create_stash(&ctx, StashCreateKind::IncludeUntracked, "untracked").unwrap();
+    let expected = stash_detail(&ctx, 0).unwrap().reference();
+
+    std::fs::write(root.join("u1.txt"), "local\n").unwrap();
+    let before = status(&ctx).unwrap();
+    let stash_before = stash_shas(&root);
+    for outcome in [
+        apply_stash(&ctx, &expected, false).unwrap_err(),
+        pop_stash(&ctx, &expected, false).unwrap_err(),
+    ] {
+        let message = outcome.to_string();
+        assert!(message.contains("already exists"), "{message}");
+        assert!(message.contains("u1.txt"), "{message}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(root.join("u1.txt")).unwrap(),
+        "local\n"
+    );
+    assert!(
+        !root.join("u2.txt").exists(),
+        "pre-refusal must not restore any untracked file"
+    );
+    assert_eq!(status(&ctx).unwrap(), before);
+    assert_eq!(stash_shas(&root), stash_before);
+}
+
+#[test]
+fn failed_apply_reports_partial_untracked_restore() {
+    if !git_available() {
+        return;
+    }
+    let _isolated = isolated();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    commit_file(&root, "a.txt", "base\n", "init", 1_704_067_200);
+    let ctx = discover(&root).unwrap();
+    std::fs::write(root.join("u1"), "one\n").unwrap();
+    std::fs::write(root.join("u2"), "two\n").unwrap();
+    std::fs::write(root.join("u3"), "three\n").unwrap();
+    create_stash(&ctx, StashCreateKind::IncludeUntracked, "partial").unwrap();
+    let expected = stash_detail(&ctx, 0).unwrap().reference();
+
+    // A directory at u1 does not intersect the exact touched path u1, so the
+    // pre-check lets git run; git restores u2 and u3 before refusing u1.
+    std::fs::create_dir_all(root.join("u1")).unwrap();
+    std::fs::write(root.join("u1/local.txt"), "local\n").unwrap();
+    let stash_before = stash_shas(&root);
+    let err = apply_stash(&ctx, &expected, false).unwrap_err();
+    let message = err.to_string();
+    assert!(
+        message.contains("restored 2 untracked files before refusing"),
+        "{message}"
+    );
+    assert!(message.contains("already exists"), "{message}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("u1/local.txt")).unwrap(),
+        "local\n"
+    );
+    assert!(root.join("u2").exists() && root.join("u3").exists());
+    assert_eq!(stash_shas(&root), stash_before);
+}
+
+#[test]
 fn apply_restores_clean_and_index_and_reports_conflicts() {
     if !git_available() {
         return;

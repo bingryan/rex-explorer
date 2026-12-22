@@ -20,7 +20,9 @@ use super::error::GitError;
 use super::exec::{GitCommand, TIMEOUT_PROBE, TIMEOUT_QUERY};
 use super::in_progress;
 use super::repo::{Oid, RepoPath, RepositoryContext};
-use super::status::{FileChange, apply_stats, parse_numstat, status};
+use super::status::{
+    FileChange, GitStatus, apply_stats, parse_numstat, repo_path_from_bytes, status,
+};
 
 /// Git's empty tree object id (SHA-1 repositories, the only object ids the
 /// domain model accepts).
@@ -616,29 +618,185 @@ pub fn create_stash(
         .ok_or_else(|| failed("stash was not created"))
 }
 
+/// Paths the stash commit touches, including untracked files (`stash^3`).
+fn stash_touched_paths(ctx: &RepositoryContext, sha: &Oid) -> Result<BTreeSet<RepoPath>, GitError> {
+    let out = GitCommand::read(
+        &ctx.root,
+        ["stash", "show", "--name-only", "-u", "-z", sha.as_str()],
+    )
+    .timeout(TIMEOUT_QUERY)
+    .run()?;
+    if out.truncated {
+        return Err(GitError::Parse {
+            what: "stash paths",
+            detail: "stash show output truncated".to_string(),
+        });
+    }
+    let mut paths = BTreeSet::new();
+    for raw in out.stdout.split(|byte| *byte == 0) {
+        if raw.is_empty() {
+            continue;
+        }
+        paths.insert(repo_path_from_bytes(raw)?);
+    }
+    Ok(paths)
+}
+
+fn dirty_paths(current: &GitStatus) -> BTreeSet<RepoPath> {
+    let mut paths = BTreeSet::new();
+    for change in current.staged.iter().chain(current.unstaged.iter()) {
+        paths.insert(change.path.clone());
+        if let Some(old_path) = &change.old_path {
+            paths.insert(old_path.clone());
+        }
+    }
+    paths.extend(current.untracked.iter().cloned());
+    paths.extend(current.conflicted.iter().cloned());
+    paths
+}
+
+fn paths_label(paths: &[RepoPath]) -> String {
+    let mut label = paths
+        .iter()
+        .take(3)
+        .map(RepoPath::display_lossy)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if paths.len() > 3 {
+        label.push_str(&format!(" (+{} more)", paths.len() - 3));
+    }
+    label
+}
+
+fn plural(count: usize, singular: &str) -> String {
+    if count == 1 {
+        format!("1 {singular}")
+    } else {
+        format!("{count} {singular}s")
+    }
+}
+
+/// Refuse before applying when the work tree is dirty on a path the stash
+/// touches, naming git's own tracked/untracked refusal reasons.
+fn refuse_dirty_touched_paths(
+    ctx: &RepositoryContext,
+    expected: &StashRef,
+    current: &GitStatus,
+) -> Result<(), GitError> {
+    let touched = stash_touched_paths(ctx, &expected.sha)?;
+    if touched.is_empty() {
+        return Ok(());
+    }
+    let dirty = dirty_paths(current);
+    let collisions: Vec<RepoPath> = touched.intersection(&dirty).cloned().collect();
+    if collisions.is_empty() {
+        return Ok(());
+    }
+    let untracked: BTreeSet<RepoPath> = current.untracked.iter().cloned().collect();
+    let mut existing = Vec::new();
+    let mut overwritten = Vec::new();
+    for path in collisions {
+        if untracked.contains(&path) {
+            existing.push(path);
+        } else {
+            overwritten.push(path);
+        }
+    }
+    let mut parts = Vec::new();
+    if !overwritten.is_empty() {
+        parts.push(format!(
+            "local changes would be overwritten: {}",
+            paths_label(&overwritten)
+        ));
+    }
+    if !existing.is_empty() {
+        parts.push(format!("{} already exists", paths_label(&existing)));
+    }
+    Err(failed(format!(
+        "{} — commit or discard them first",
+        parts.join("; ")
+    )))
+}
+
+/// Describe what a failed apply wrote to the work tree, comparing status
+/// before and after.
+fn partial_apply_summary(before: &GitStatus, after: &GitStatus) -> Option<String> {
+    let before_untracked: BTreeSet<RepoPath> = before.untracked.iter().cloned().collect();
+    let restored_untracked = after
+        .untracked
+        .iter()
+        .filter(|path| !before_untracked.contains(*path))
+        .count();
+    let before_tracked: BTreeSet<RepoPath> = before
+        .staged
+        .iter()
+        .chain(before.unstaged.iter())
+        .map(|change| change.path.clone())
+        .collect();
+    let after_tracked: BTreeSet<RepoPath> = after
+        .staged
+        .iter()
+        .chain(after.unstaged.iter())
+        .map(|change| change.path.clone())
+        .collect();
+    let modified_tracked = after_tracked.difference(&before_tracked).count();
+    let mut parts = Vec::new();
+    if restored_untracked > 0 {
+        parts.push(format!(
+            "restored {}",
+            plural(restored_untracked, "untracked file")
+        ));
+    }
+    if modified_tracked > 0 {
+        parts.push(format!(
+            "modified {}",
+            plural(modified_tracked, "tracked file")
+        ));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" and "))
+    }
+}
+
 fn apply_verified(
     ctx: &RepositoryContext,
     expected: &StashRef,
     restore_index: bool,
 ) -> Result<StashApplyOutcome, GitError> {
-    let current = status(ctx)?;
-    if !current.conflicted.is_empty() {
+    let before = status(ctx)?;
+    if !before.conflicted.is_empty() {
         return Err(failed("resolve existing conflicts first"));
     }
     verify_stash_ref(ctx, expected)?;
+    refuse_dirty_touched_paths(ctx, expected, &before)?;
     let mut args: Vec<OsString> = vec![OsString::from("stash"), OsString::from("apply")];
     if restore_index {
         args.push(OsString::from("--index"));
     }
     args.push(OsString::from(expected.name()));
     if let Err(error) = stash_write(ctx, args).run() {
-        let conflicts = status(ctx)?.conflicted;
-        if conflicts.is_empty() {
+        let after = status(ctx)?;
+        if after.conflicted.is_empty() {
+            if let Some(summary) = partial_apply_summary(&before, &after) {
+                let detail = match &error {
+                    GitError::Failed { stderr, .. } | GitError::Conflict { stderr } => {
+                        stderr.trim().to_string()
+                    }
+                    other => other.to_string(),
+                };
+                return Err(failed(if detail.is_empty() {
+                    format!("{summary} before refusing")
+                } else {
+                    format!("{summary} before refusing: {detail}")
+                }));
+            }
             return Err(error);
         }
         let stash_kept = stash_present(ctx, &expected.sha)?;
         return Ok(StashApplyOutcome::Conflicts {
-            paths: conflicts,
+            paths: after.conflicted,
             stash_kept,
         });
     }
