@@ -731,6 +731,7 @@ pub(crate) fn render_panel_frame_with_logos_and_status(
         render_files(
             model,
             color,
+            palette,
             rule_width,
             &mut lines,
             &mut hits,
@@ -2908,9 +2909,11 @@ fn panel_rel_time(now: i64, timestamp: i64) -> String {
 /// content. While a file is shown the tree is not drawn — the pane is ~40
 /// columns, and splitting it between a list and a file would leave neither
 /// readable; the file's own header names the folder to go back to.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_files(
     model: &PanelModel,
     color: bool,
+    palette: Palette,
     rule_width: usize,
     header: &mut Vec<String>,
     header_hits: &mut Vec<HitRow>,
@@ -2999,14 +3002,23 @@ pub(crate) fn render_files(
         let label = cut_to(base, room);
         let label_cells = crate::render::visible_len(&label);
         let indent = " ".repeat(indent_cols);
-        let icon_text = format!("{} ", paint_rgb(color, icon.rgb, icon.glyph));
-        let label_text = if row.is_dir {
+        let icon_glyph = if row.ignored {
+            palette.meta(icon.glyph)
+        } else {
+            paint_rgb(color, icon.rgb, icon.glyph)
+        };
+        let icon_text = format!("{icon_glyph} ");
+        let label_text = if row.ignored {
+            palette.meta(&label)
+        } else if row.is_dir {
             paint(color, "36", &label)
         } else {
             label
         };
         let suffix_text = if suffix.is_empty() {
             String::new()
+        } else if row.ignored {
+            palette.meta(suffix)
         } else {
             paint(color, "33", suffix)
         };
@@ -3026,7 +3038,11 @@ pub(crate) fn render_files(
                 let size_cells = crate::render::visible_len(&size_text);
                 let pad = rule_width.saturating_sub(used + size_cells);
                 text.push_str(&" ".repeat(pad));
-                text.push_str(&paint(color, "2", &size_text));
+                if row.ignored {
+                    text.push_str(&palette.meta(&size_text));
+                } else {
+                    text.push_str(&paint(color, "2", &size_text));
+                }
             }
         }
         content_hits.push(HitRow::whole_row(

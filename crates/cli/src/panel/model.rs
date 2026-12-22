@@ -213,6 +213,9 @@ pub struct FileRow {
     pub size: Option<u64>,
     /// A directory's cached background total; `None` until a walk finishes.
     pub dir_size: Option<DirSize>,
+    /// The entry is matched by the repository's gitignore rules (or is under
+    /// an ignored directory); rendered dim.
+    pub ignored: bool,
 }
 
 /// The file tree's state for one panel: where it is rooted, what it lists,

@@ -288,6 +288,8 @@ pub(crate) fn run_panel_with_client(
                 let (input_tx, input_rx) = std::sync::mpsc::channel::<crate::mouse::PanelInput>();
                 let action_worker = ActionWorker::spawn(rex_client, input_tx.clone());
                 let dir_size_worker = DirSizeWorker::spawn(input_tx.clone(), stop.clone());
+                let ignore_worker = IgnoreWorker::spawn(input_tx.clone(), stop.clone());
+                let mut ignore_rules: Option<std::sync::Arc<IgnoreRules>> = None;
                 let mut dir_size_cache = DirSizeCache::new();
                 let mut dir_size_generation = 0u64;
                 let mut dir_size_root: Option<std::path::PathBuf> = None;
@@ -521,6 +523,9 @@ pub(crate) fn run_panel_with_client(
                             }
                         }
                     }
+                    while let Some(result) = ignore_worker.try_recv() {
+                        ignore_rules = result.rules;
+                    }
                     if let Some(stored) =
                         session_id.and_then(|sid| read_panel_side(data_dir, Some(sid)))
                     {
@@ -664,6 +669,23 @@ pub(crate) fn run_panel_with_client(
                             dir_size_generation = dir_size_generation.wrapping_add(1);
                             dir_size_root = None;
                             dir_size_worker.set_root(dir_size_generation, None);
+                        }
+                        if let Some(canonical_root) = dir_size_root.clone() {
+                            let dirs: Vec<std::path::PathBuf> = model
+                                .files
+                                .rows
+                                .iter()
+                                .filter(|row| row.is_dir)
+                                .map(|row| canonical_root.join(&row.rel))
+                                .collect();
+                            ignore_worker.refresh(canonical_root.clone(), dirs);
+                            apply_ignored(
+                                &mut model.files.rows,
+                                ignore_rules.as_deref(),
+                                &canonical_root,
+                            );
+                        } else {
+                            ignore_rules = None;
                         }
                         if reset_files_scroll_on_reroot(
                             &mut scroll,

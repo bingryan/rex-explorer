@@ -1184,6 +1184,73 @@ fn file_sizes_render_right_aligned_and_hide_below_thirty_columns() {
 }
 
 #[test]
+fn ignored_rows_render_dim_in_ansi_and_truecolor_and_plain_without_color() {
+    use rex_explorer_cli::git_palette::{ColorDepth, Palette};
+    let dir = tree_root();
+    let mut model = files_model(dir.path().to_path_buf(), &[], None);
+    for row in &mut model.files.rows {
+        if row.rel == "zeta.txt" {
+            row.ignored = true;
+            row.executable = true;
+        }
+    }
+
+    let plain = panel::render_panel_frame(&model, false, 48, &Default::default());
+    let plain_row = plain
+        .text
+        .lines()
+        .find(|line| line.contains("zeta.txt"))
+        .expect("row");
+    assert!(plain_row.contains("zeta.txt*"), "{plain_row:?}");
+    assert!(!plain.text.contains('\x1b'), "no color: {plain_row:?}");
+
+    let ansi = panel::render_panel_frame(&model, true, 48, &Default::default());
+    let ansi_row = ansi
+        .text
+        .lines()
+        .find(|line| line.contains("zeta.txt"))
+        .expect("row");
+    assert!(
+        ansi_row.contains("\u{1b}[2mzeta.txt\u{1b}[0m"),
+        "ANSI-16 uses SGR 2 dim: {ansi_row:?}"
+    );
+    assert!(
+        ansi_row.contains("\u{1b}[2m*\u{1b}[0m"),
+        "suffix is dim too: {ansi_row:?}"
+    );
+    assert!(
+        ansi_row.ends_with("\u{1b}[2m5\u{1b}[0m"),
+        "size is dim too: {ansi_row:?}"
+    );
+
+    let truecolor = panel::render_panel_frame_with_logos(
+        &model,
+        true,
+        48,
+        None,
+        &Default::default(),
+        &Default::default(),
+        0,
+        false,
+        &Default::default(),
+        Palette::new(ColorDepth::TrueColor),
+    );
+    let tc_row = truecolor
+        .text
+        .lines()
+        .find(|line| line.contains("zeta.txt"))
+        .expect("row");
+    assert!(
+        tc_row.contains("\u{1b}[38;2;128;136;150mzeta.txt\u{1b}[0m"),
+        "truecolor uses the palette meta RGB: {tc_row:?}"
+    );
+    assert!(
+        tc_row.contains("\u{1b}[38;2;128;136;150m*\u{1b}[0m"),
+        "suffix uses meta RGB: {tc_row:?}"
+    );
+}
+
+#[test]
 fn directory_sizes_render_values_and_capped_lower_bounds() {
     let dir = tree_root();
     let mut model = files_model(dir.path().to_path_buf(), &[], None);
@@ -2966,6 +3033,7 @@ fn workspace_tab1_ignores_file_tree_and_tab2_keeps_it_exclusive() {
             executable: false,
             size: None,
             dir_size: None,
+            ignored: false,
         }],
         expanded: std::collections::HashSet::new(),
         shown: None,

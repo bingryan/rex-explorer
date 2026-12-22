@@ -27,6 +27,7 @@ use crate::render::{
 mod actions;
 mod dir_size;
 mod files;
+mod git_ignore;
 mod git_view;
 mod input;
 mod lifecycle;
@@ -45,6 +46,7 @@ mod tests;
 pub use actions::*;
 pub use dir_size::*;
 pub use files::*;
+pub use git_ignore::*;
 pub use git_view::*;
 pub use input::*;
 pub use lifecycle::*;

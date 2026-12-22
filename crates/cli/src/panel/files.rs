@@ -277,6 +277,7 @@ pub(crate) fn walk(
             executable,
             size,
             dir_size: None,
+            ignored: false,
         };
         if is_dir {
             dirs.push(row);
