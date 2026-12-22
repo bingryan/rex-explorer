@@ -177,6 +177,122 @@ impl PatchView {
         let entry = hunk.lines.get(line.line)?;
         Some((entry.origin, entry.text_lossy()))
     }
+
+    /// Row index in the matching `FileDiff::lines` for a changed line.
+    pub fn row_for_line(&self, line: LineRef) -> Option<usize> {
+        self.rows.iter().position(|row| {
+            matches!(row, PatchRow::Changed { hunk, line: row_line }
+                if *hunk == line.hunk && *row_line == line.line)
+        })
+    }
+
+    /// Plain click toggles one changed line and makes it the anchor/cursor.
+    pub fn toggle_line(&mut self, line: LineRef) -> bool {
+        if !self.changed.contains(&line) {
+            return false;
+        }
+        if !self.selected.remove(&line) {
+            self.selected.insert(line);
+        }
+        self.cursor = Some(line);
+        self.anchor = Some(line);
+        true
+    }
+
+    /// Shift-click extends the selection from the anchor to `line`.
+    pub fn extend_to(&mut self, line: LineRef) -> bool {
+        if !self.changed.contains(&line) {
+            return false;
+        }
+        let anchor = self.anchor.unwrap_or(line);
+        let start = self.changed.iter().position(|item| *item == anchor);
+        let end = self.changed.iter().position(|item| *item == line);
+        if let (Some(start), Some(end)) = (start, end) {
+            let (low, high) = if start <= end {
+                (start, end)
+            } else {
+                (end, start)
+            };
+            for item in &self.changed[low..=high] {
+                self.selected.insert(*item);
+            }
+        } else {
+            self.selected.insert(line);
+        }
+        self.cursor = Some(line);
+        self.anchor = Some(anchor);
+        true
+    }
+
+    /// Move the cursor over changed lines (in file order).
+    pub fn move_cursor(&mut self, delta: isize) -> bool {
+        if self.changed.is_empty() {
+            return false;
+        }
+        let current = self
+            .cursor
+            .and_then(|cursor| self.changed.iter().position(|line| *line == cursor));
+        let next = match current {
+            Some(index) if delta < 0 => index.saturating_sub(delta.unsigned_abs()),
+            Some(index) if delta > 0 => (index + delta as usize).min(self.changed.len() - 1),
+            Some(index) => index,
+            None if delta < 0 => self.changed.len() - 1,
+            None => 0,
+        };
+        let line = self.changed[next];
+        if self.cursor == Some(line) {
+            return false;
+        }
+        self.cursor = Some(line);
+        true
+    }
+
+    /// `a` selects every changed line of the cursor's hunk.
+    pub fn select_hunk_at_cursor(&mut self) -> bool {
+        let Some(hunk) = self
+            .cursor
+            .map(|line| line.hunk)
+            .or_else(|| self.changed.first().map(|line| line.hunk))
+        else {
+            return false;
+        };
+        let lines = self.hunk_changed_lines(hunk);
+        if lines.is_empty() {
+            return false;
+        }
+        self.selected = lines.iter().copied().collect();
+        self.anchor = lines.first().copied();
+        if self.cursor.is_none() {
+            self.cursor = lines.first().copied();
+        }
+        true
+    }
+
+    pub fn clear_selection(&mut self) -> bool {
+        let had = !self.selected.is_empty() || self.anchor.is_some();
+        self.selected.clear();
+        self.anchor = None;
+        had
+    }
+
+    /// Selection for an action: selected lines if any, else every changed
+    /// line of the hunk under the cursor.
+    pub fn selection_or_hunk(&self) -> Option<(usize, Vec<LineRef>)> {
+        if !self.selected.is_empty() {
+            let hunk = self
+                .cursor
+                .map(|line| line.hunk)
+                .or_else(|| self.selected.iter().next().map(|line| line.hunk))
+                .unwrap_or(0);
+            return Some((hunk, self.selected.iter().copied().collect()));
+        }
+        let hunk = self
+            .cursor
+            .map(|line| line.hunk)
+            .or_else(|| self.changed.first().map(|line| line.hunk))?;
+        let lines = self.hunk_changed_lines(hunk);
+        (!lines.is_empty()).then_some((hunk, lines))
+    }
 }
 
 /// Result of loading one diff for the workspace preview or File Diff view.
@@ -1101,5 +1217,78 @@ mod tests {
                 "mode change only — stage the whole file"
             );
         }
+    }
+
+    #[test]
+    fn patch_view_selection_toggle_extend_cursor_and_hunk() {
+        use rex_explorer_core::git::patch::{LoadedPatch, parse_diff};
+        let raw = b"diff --git a/f.txt b/f.txt\nindex 1111111..2222222 100644\n--- a/f.txt\n+++ b/f.txt\n@@ -1,4 +1,4 @@\n a\n-b\n+B\n-c\n+C\n@@ -10,2 +10,2 @@\n-x\n+X\n y\n";
+        let parsed = parse_diff(raw).unwrap();
+        let loaded = LoadedPatch {
+            parsed,
+            hash: "hash".into(),
+            truncated: false,
+        };
+        let (file, mut patch) = build_patch_diff(PatchSource::Unstaged, loaded, "f.txt", None);
+        let file = file.expect("file diff");
+        assert_eq!(file.lines.len(), 10);
+        assert_eq!(
+            patch.rows,
+            vec![
+                PatchRow::Hunk { index: 0 },
+                PatchRow::Other,
+                PatchRow::Changed { hunk: 0, line: 1 },
+                PatchRow::Changed { hunk: 0, line: 2 },
+                PatchRow::Changed { hunk: 0, line: 3 },
+                PatchRow::Changed { hunk: 0, line: 4 },
+                PatchRow::Hunk { index: 1 },
+                PatchRow::Changed { hunk: 1, line: 0 },
+                PatchRow::Changed { hunk: 1, line: 1 },
+                PatchRow::Other,
+            ]
+        );
+        assert_eq!(patch.changed.len(), 6);
+        patch.default_cursor();
+        let first = LineRef { hunk: 0, line: 1 };
+        assert_eq!(patch.cursor, Some(first));
+        assert!(patch.toggle_line(first));
+        assert!(patch.selected.contains(&first));
+        assert_eq!(patch.anchor, Some(first));
+        assert!(patch.toggle_line(first));
+        assert!(patch.selected.is_empty());
+
+        assert!(patch.toggle_line(first));
+        let fourth = LineRef { hunk: 0, line: 4 };
+        assert!(patch.extend_to(fourth));
+        assert_eq!(patch.selected.len(), 4, "range extends through hunk 0");
+        assert!(patch.selected.contains(&fourth));
+        assert!(patch.move_cursor(1));
+        assert_eq!(patch.cursor, Some(LineRef { hunk: 1, line: 0 }));
+        assert!(patch.select_hunk_at_cursor());
+        assert_eq!(
+            patch.selected,
+            [LineRef { hunk: 1, line: 0 }, LineRef { hunk: 1, line: 1 }]
+                .into_iter()
+                .collect()
+        );
+        assert_eq!(
+            patch.selection_or_hunk(),
+            Some((
+                1,
+                vec![LineRef { hunk: 1, line: 0 }, LineRef { hunk: 1, line: 1 }]
+            ))
+        );
+        assert!(patch.clear_selection());
+        assert!(!patch.clear_selection());
+        assert_eq!(
+            patch.selection_or_hunk(),
+            Some((
+                1,
+                vec![LineRef { hunk: 1, line: 0 }, LineRef { hunk: 1, line: 1 }]
+            )),
+            "no selection falls back to the hunk under the cursor"
+        );
+        patch.set_cursor_hunk(0);
+        assert_eq!(patch.cursor, Some(LineRef { hunk: 0, line: 1 }));
     }
 }

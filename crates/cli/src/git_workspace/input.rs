@@ -5,6 +5,7 @@ use crate::mouse::{Click, Key, PanelInput, Scroll};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Intent {
     Quit,
+    Escape,
     Back,
     Refresh,
     SelectUp,
@@ -19,9 +20,12 @@ pub enum Intent {
     NextMatch,
     NewTab,
     Prune,
+    ToggleLine,
+    SelectHunk,
     ScrollUp,
     ScrollDown,
     Click(Click),
+    ShiftClick(Click),
     Drag(Click),
     Release,
     Hover(Click),
@@ -33,6 +37,7 @@ pub enum Intent {
 pub fn map_input(input: PanelInput) -> Intent {
     match input {
         PanelInput::Click(click) => Intent::Click(click),
+        PanelInput::ShiftClick(click) => Intent::ShiftClick(click),
         PanelInput::RightClick(_) => Intent::None,
         PanelInput::Hover(click) => Intent::Hover(click),
         PanelInput::Drag(click) => Intent::Drag(click),
@@ -48,7 +53,8 @@ pub fn map_input(input: PanelInput) -> Intent {
             Key::PageDown => Intent::ScrollDown,
             Key::Enter => Intent::Open,
             Key::Backspace | Key::Char('b') => Intent::Back,
-            Key::Escape | Key::Char('q') => Intent::Quit,
+            Key::Escape => Intent::Escape,
+            Key::Char('q') => Intent::Quit,
             Key::Char('r') => Intent::Refresh,
             Key::Char('s') => Intent::Stage,
             Key::Char('u') => Intent::Unstage,
@@ -59,6 +65,8 @@ pub fn map_input(input: PanelInput) -> Intent {
             Key::Char('n') => Intent::NextMatch,
             Key::Char('t') => Intent::NewTab,
             Key::Char('p') => Intent::Prune,
+            Key::Char(' ') => Intent::ToggleLine,
+            Key::Char('a') => Intent::SelectHunk,
             Key::Char(_) => Intent::None,
         },
     }
@@ -83,7 +91,7 @@ mod tests {
         assert_eq!(key('b'), Intent::Back);
         assert_eq!(map_input(PanelInput::Key(Key::Backspace)), Intent::Back);
         assert_eq!(key('q'), Intent::Quit);
-        assert_eq!(map_input(PanelInput::Key(Key::Escape)), Intent::Quit);
+        assert_eq!(map_input(PanelInput::Key(Key::Escape)), Intent::Escape);
         assert_eq!(key('r'), Intent::Refresh);
         assert_eq!(key('s'), Intent::Stage);
         assert_eq!(key('u'), Intent::Unstage);
@@ -94,6 +102,8 @@ mod tests {
         assert_eq!(key('n'), Intent::NextMatch);
         assert_eq!(key('t'), Intent::NewTab);
         assert_eq!(key('p'), Intent::Prune);
+        assert_eq!(key(' '), Intent::ToggleLine);
+        assert_eq!(key('a'), Intent::SelectHunk);
         assert_eq!(key('x'), Intent::None);
     }
 
@@ -102,6 +112,10 @@ mod tests {
         assert_eq!(
             map_input(PanelInput::Click(Click { row: 2, col: 3 })),
             Intent::Click(Click { row: 2, col: 3 })
+        );
+        assert_eq!(
+            map_input(PanelInput::ShiftClick(Click { row: 2, col: 3 })),
+            Intent::ShiftClick(Click { row: 2, col: 3 })
         );
         assert_eq!(
             map_input(PanelInput::Drag(Click { row: 1, col: 4 })),

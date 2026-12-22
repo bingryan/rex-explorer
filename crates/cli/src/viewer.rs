@@ -193,6 +193,14 @@ fn highlighted_line_with_bg(
     Some(out)
 }
 
+/// Optional per-row decoration for workspace diff views: a one-cell gutter
+/// marker (selection/cursor) and a painted suffix (hunk links).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DiffRowMark {
+    pub gutter: Option<String>,
+    pub suffix: Option<String>,
+}
+
 /// Paint a viewport of diff rows with the viewer's syntax highlighting and
 /// added/removed tints. Returns the rows for `offset..offset+limit`; earlier
 /// lines are still fed to syntect so multiline state stays right.
@@ -202,6 +210,31 @@ pub(crate) fn paint_diff_rows(
     offset: usize,
     limit: usize,
     color: bool,
+) -> Vec<String> {
+    paint_diff_rows_inner(rel, lines, offset, limit, color, None)
+}
+
+/// Like [`paint_diff_rows`], reserving one gutter cell per row and applying
+/// optional per-row marks (used by the Git workspace for line selection and
+/// hunk links).
+pub(crate) fn paint_diff_rows_marked(
+    rel: &str,
+    lines: &[DiffLine],
+    offset: usize,
+    limit: usize,
+    color: bool,
+    marks: &[DiffRowMark],
+) -> Vec<String> {
+    paint_diff_rows_inner(rel, lines, offset, limit, color, Some(marks))
+}
+
+fn paint_diff_rows_inner(
+    rel: &str,
+    lines: &[DiffLine],
+    offset: usize,
+    limit: usize,
+    color: bool,
+    marks: Option<&[DiffRowMark]>,
 ) -> Vec<String> {
     let end = offset.saturating_add(limit).min(lines.len());
     let defaults = color.then(highlight_defaults);
@@ -265,12 +298,24 @@ pub(crate) fn paint_diff_rows(
             },
             None => line.text.clone(),
         };
-        out.push(format!(
-            "{} {} {}",
-            dim(&format!("{number:>4}")),
-            painted_sign,
-            body
-        ));
+        if let Some(marks) = marks {
+            let mark = marks.get(index);
+            let gutter = mark.and_then(|mark| mark.gutter.as_deref()).unwrap_or(" ");
+            let suffix = mark.and_then(|mark| mark.suffix.as_deref()).unwrap_or("");
+            out.push(format!(
+                "{gutter}{} {} {}{suffix}",
+                dim(&format!("{number:>4}")),
+                painted_sign,
+                body
+            ));
+        } else {
+            out.push(format!(
+                "{} {} {}",
+                dim(&format!("{number:>4}")),
+                painted_sign,
+                body
+            ));
+        }
     }
     out
 }

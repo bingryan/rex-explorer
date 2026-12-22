@@ -866,6 +866,10 @@ pub(crate) fn run_panel_with_client(
                                     }
                                 }
                             }
+                            crate::mouse::PanelInput::ShiftClick(click) => {
+                                needs_redraw = true;
+                                actions.push(crate::mouse::PanelInput::Click(click));
+                            }
                             crate::mouse::PanelInput::Wake => {
                                 git_worker.trigger();
                                 actions.push(crate::mouse::PanelInput::Wake);

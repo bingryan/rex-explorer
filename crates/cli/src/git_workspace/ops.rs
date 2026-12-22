@@ -17,7 +17,9 @@ use rex_explorer_core::git::compare::{CompareTarget, compare_changes};
 use rex_explorer_core::git::diff::{DiffPair, DiffSide};
 use rex_explorer_core::git::exec::{CancelToken, GitCommand, TIMEOUT_PROBE};
 use rex_explorer_core::git::in_progress::{self, InProgressKind};
-use rex_explorer_core::git::patch::{PatchSource, WholeFileReason};
+use rex_explorer_core::git::patch::{
+    LineRef, PatchOp, PatchSource, WholeFileReason, apply_selection,
+};
 use rex_explorer_core::git::refs::{GitRef, refs};
 use rex_explorer_core::git::repo::{Head, Oid, RepoPath, RepositoryContext, discover, is_shallow};
 use rex_explorer_core::git::status::{FileChange, GitStatus, status};
@@ -29,6 +31,8 @@ use rex_explorer_core::git::worktree::{
 use rex_explorer_core::git::write;
 
 use serde_json::{Value, json};
+
+use crate::diff::PatchView;
 
 use super::socket;
 use super::state::{
@@ -128,6 +132,13 @@ pub enum WriteJob {
     Discard {
         repo: RepositoryContext,
         paths: Vec<RepoPath>,
+    },
+    Patch {
+        repo: RepositoryContext,
+        path: RepoPath,
+        op: PatchOp,
+        selection: Vec<LineRef>,
+        expected_hash: String,
     },
     Commit {
         repo: RepositoryContext,
@@ -231,6 +242,7 @@ impl WriteJob {
             WriteJob::Stage { repo, .. }
             | WriteJob::Unstage { repo, .. }
             | WriteJob::Discard { repo, .. }
+            | WriteJob::Patch { repo, .. }
             | WriteJob::Commit { repo, .. }
             | WriteJob::Amend { repo, .. }
             | WriteJob::AddWorktree { repo, .. }
@@ -291,6 +303,11 @@ impl WriteJob {
             WriteJob::Stage { paths, .. } => format!("staged {} file(s)", paths.len()),
             WriteJob::Unstage { paths, .. } => format!("unstaged {} file(s)", paths.len()),
             WriteJob::Discard { paths, .. } => format!("discarded {} file(s)", paths.len()),
+            WriteJob::Patch { op, selection, .. } => match op {
+                PatchOp::Stage => format!("staged {} line(s)", selection.len()),
+                PatchOp::Unstage => format!("unstaged {} line(s)", selection.len()),
+                PatchOp::Discard => format!("discarded {} line(s)", selection.len()),
+            },
             WriteJob::Commit { .. } => "committed".to_string(),
             WriteJob::Amend { expected, .. } => {
                 format!("amended {}", short_oid(&expected.head))
@@ -433,6 +450,13 @@ impl WriteJob {
             job => finish(match job {
                 WriteJob::Stage { repo, paths } => write::stage(&repo, &paths),
                 WriteJob::Unstage { repo, paths } => write::unstage(&repo, &paths),
+                WriteJob::Patch {
+                    repo,
+                    path,
+                    op,
+                    selection,
+                    expected_hash,
+                } => apply_selection(&repo, &path, op, &selection, &expected_hash),
                 WriteJob::Commit { repo, message } => write::commit(&repo, &message),
                 WriteJob::AddWorktree { repo, path, mode } => add_worktree(&repo, &path, mode),
                 WriteJob::RemoveWorktree {
@@ -1248,6 +1272,41 @@ pub fn discard_confirmation(paths: &[RepoPath]) -> ConfirmRequest {
         title: format!("Discard changes in {}?", plural(count, "file")),
         detail: Some("This cannot be undone. Untracked files are not affected.".to_string()),
         confirm: format!("Discard {}", plural(count, "file")),
+        danger: true,
+    }
+}
+
+/// Danger confirmation for discarding selected hunk lines. The detail lists
+/// the changed lines that will be lost in the work tree.
+pub fn discard_lines_confirmation(
+    path: &RepoPath,
+    patch: &PatchView,
+    selection: &[LineRef],
+) -> ConfirmRequest {
+    const MAX_DETAIL_LINES: usize = 12;
+    let mut lines = Vec::new();
+    for line_ref in selection.iter().take(MAX_DETAIL_LINES) {
+        if let Some((origin, text)) = patch.line_text(*line_ref) {
+            let line = crate::render::sanitize_terminal_line(&format!("{origin}{text}"));
+            lines.push(line);
+        }
+    }
+    let total = selection.len();
+    let mut detail =
+        String::from("This cannot be undone. These changed lines will be lost from the work tree:");
+    if !lines.is_empty() {
+        detail.push('\n');
+        detail.push_str(&lines.join("\n"));
+        if total > lines.len() {
+            detail.push_str(&format!("\n… and {} more", total - lines.len()));
+        }
+    }
+    let count = plural(total, "line");
+    let path_text = crate::render::sanitize_terminal_line(&path.display_lossy());
+    ConfirmRequest {
+        title: format!("Discard {count} in {path_text}?"),
+        detail: Some(detail),
+        confirm: format!("Discard {count}"),
         danger: true,
     }
 }
@@ -2219,6 +2278,13 @@ pub enum DialogJob {
         repo: RepositoryContext,
         paths: Vec<RepoPath>,
     },
+    DiscardPatch {
+        repo: RepositoryContext,
+        path: RepoPath,
+        selection: Vec<LineRef>,
+        expected_hash: String,
+        request: ConfirmRequest,
+    },
     Revert {
         repo: RepositoryContext,
         oid: Oid,
@@ -2287,6 +2353,12 @@ pub enum DialogOutcome {
     Discard {
         repo: RepositoryContext,
         paths: Vec<RepoPath>,
+    },
+    DiscardPatch {
+        repo: RepositoryContext,
+        path: RepoPath,
+        selection: Vec<LineRef>,
+        expected_hash: String,
     },
     Revert {
         repo: RepositoryContext,
@@ -2364,6 +2436,24 @@ pub fn run_dialog_job_with_bin(bin: &str, session: &str, job: DialogJob) -> Dial
             let request = discard_confirmation(&paths);
             if run_confirm_with_bin(bin, session, &request) {
                 DialogOutcome::Discard { repo, paths }
+            } else {
+                DialogOutcome::Cancelled
+            }
+        }
+        DialogJob::DiscardPatch {
+            repo,
+            path,
+            selection,
+            expected_hash,
+            request,
+        } => {
+            if run_confirm_with_bin(bin, session, &request) {
+                DialogOutcome::DiscardPatch {
+                    repo,
+                    path,
+                    selection,
+                    expected_hash,
+                }
             } else {
                 DialogOutcome::Cancelled
             }
@@ -2895,6 +2985,25 @@ pub fn finish_dialog(
     match outcome {
         DialogOutcome::Discard { repo, paths } => {
             let _ = submit_write(state, writer, WriteJob::Discard { repo, paths }, now);
+        }
+        DialogOutcome::DiscardPatch {
+            repo,
+            path,
+            selection,
+            expected_hash,
+        } => {
+            let _ = submit_write(
+                state,
+                writer,
+                WriteJob::Patch {
+                    repo,
+                    path,
+                    op: PatchOp::Discard,
+                    selection,
+                    expected_hash,
+                },
+                now,
+            );
         }
         DialogOutcome::Commit { repo, message } => {
             let _ = submit_write(state, writer, WriteJob::Commit { repo, message }, now);
@@ -6596,5 +6705,139 @@ esac
             }
             other => panic!("expected failure, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn patch_write_job_stages_lines_and_rejects_stale_hash() {
+        if !git_available() {
+            return;
+        }
+        let (_tmp, ctx) = test_repo();
+        let a = RepoPath::new("a.txt").unwrap();
+        std::fs::write(ctx.root.join("a.txt"), "a\nB\n").unwrap();
+        let loaded =
+            rex_explorer_core::git::patch::load_patch(&ctx.root, PatchSource::Unstaged, &a)
+                .unwrap();
+        let selection: Vec<LineRef> = loaded.parsed.hunks[0]
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.is_change())
+            .map(|(line, _)| LineRef { hunk: 0, line })
+            .collect();
+        assert_eq!(selection.len(), 1);
+        let writer = GitWriter::spawn();
+        assert!(writer.submit(WriteJob::Patch {
+            repo: ctx.clone(),
+            path: a.clone(),
+            op: PatchOp::Stage,
+            selection,
+            expected_hash: loaded.hash.clone(),
+        }));
+        let completion = writer.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(completion.result.is_ok(), "{completion:?}");
+        assert!(completion.label.contains("staged 1 line"), "{completion:?}");
+        assert_eq!(git_stdout(&ctx.root, &["show", ":a.txt"]), "a\nB\n");
+
+        std::fs::write(ctx.root.join("a.txt"), "a\nC\n").unwrap();
+        let loaded =
+            rex_explorer_core::git::patch::load_patch(&ctx.root, PatchSource::Unstaged, &a)
+                .unwrap();
+        let selection: Vec<LineRef> = loaded.parsed.hunks[0]
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.is_change())
+            .map(|(line, _)| LineRef { hunk: 0, line })
+            .collect();
+        std::fs::write(ctx.root.join("a.txt"), "a\nD\n").unwrap();
+        assert!(writer.submit(WriteJob::Patch {
+            repo: ctx.clone(),
+            path: a.clone(),
+            op: PatchOp::Stage,
+            selection,
+            expected_hash: loaded.hash,
+        }));
+        let stale = writer.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(stale.result.is_err(), "{stale:?}");
+        assert!(
+            stale
+                .result
+                .as_ref()
+                .unwrap_err()
+                .contains("file changed, refresh and try again"),
+            "{stale:?}"
+        );
+        assert_eq!(
+            git_stdout(&ctx.root, &["show", ":a.txt"]),
+            "a\nB\n",
+            "stale action changes nothing"
+        );
+        assert_eq!(
+            std::fs::read_to_string(ctx.root.join("a.txt")).unwrap(),
+            "a\nD\n"
+        );
+    }
+
+    #[test]
+    fn discard_lines_confirmation_lists_lost_lines_and_cancel_writes_nothing() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let (_repo_tmp, ctx) = test_repo();
+        let a = RepoPath::new("a.txt").unwrap();
+        std::fs::write(ctx.root.join("a.txt"), "changed\n").unwrap();
+        let loaded =
+            crate::diff::load_patch_diff(&ctx.root, PatchSource::Unstaged, &a, None).unwrap();
+        let patch = loaded.patch.expect("patch data");
+        let selection = patch.hunk_changed_lines(0);
+        let request = discard_lines_confirmation(&a, &patch, &selection);
+        assert!(request.danger, "discard lines is a danger confirm");
+        assert_eq!(request.title, "Discard 2 lines in a.txt?");
+        assert_eq!(request.confirm, "Discard 2 lines");
+        let detail = request.detail.clone().unwrap();
+        assert!(detail.contains("-a"), "{detail}");
+        assert!(detail.contains("+changed"), "{detail}");
+
+        let bin = fake_rex(
+            tmp.path(),
+            "#!/bin/sh\nprintf '{\"confirmed\":false,\"why\":\"cancelled\"}\\n'\n",
+        );
+        let job = DialogJob::DiscardPatch {
+            repo: ctx.clone(),
+            path: a.clone(),
+            selection: selection.clone(),
+            expected_hash: patch.hash.clone(),
+            request: request.clone(),
+        };
+        let outcome = run_dialog_job_with_bin(bin.to_str().unwrap(), "session:s", job);
+        assert!(matches!(outcome, DialogOutcome::Cancelled));
+        assert_eq!(
+            std::fs::read_to_string(ctx.root.join("a.txt")).unwrap(),
+            "changed\n",
+            "cancelled discard changes nothing"
+        );
+
+        let bin = fake_rex(tmp.path(), "#!/bin/sh\nprintf '{\"confirmed\":true}\\n'\n");
+        let job = DialogJob::DiscardPatch {
+            repo: ctx.clone(),
+            path: a,
+            selection,
+            expected_hash: patch.hash,
+            request,
+        };
+        let outcome = run_dialog_job_with_bin(bin.to_str().unwrap(), "session:s", job);
+        assert!(matches!(outcome, DialogOutcome::DiscardPatch { .. }));
+        let writer = GitWriter::spawn();
+        let mut state = test_state(ctx.clone());
+        finish_dialog(&mut state, outcome, &writer, Instant::now());
+        let completion = writer.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(completion.result.is_ok(), "{completion:?}");
+        assert_eq!(
+            std::fs::read_to_string(ctx.root.join("a.txt")).unwrap(),
+            "a\n"
+        );
+        assert_eq!(completion.label, "discarded 2 line(s)", "{completion:?}");
     }
 }
