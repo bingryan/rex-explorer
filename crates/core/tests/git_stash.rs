@@ -440,6 +440,63 @@ fn apply_restores_clean_and_index_and_reports_conflicts() {
 }
 
 #[test]
+fn apply_and_pop_refuse_when_conflicts_already_exist() {
+    if !git_available() {
+        return;
+    }
+    let _isolated = isolated();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    commit_file(&root, "a.txt", "base\n", "init", 1_704_067_200);
+    let ctx = discover(&root).unwrap();
+    std::fs::write(root.join("a.txt"), "stashed\n").unwrap();
+    create_stash(&ctx, StashCreateKind::Tracked, "conflict").unwrap();
+    let expected = stash_detail(&ctx, 0).unwrap().reference();
+
+    std::fs::write(root.join("a.txt"), "moved\n").unwrap();
+    git_ok(&root, &["add", "a.txt"]);
+    commit_at(&root, "moved", 1_704_067_300);
+
+    let outcome = apply_stash(&ctx, &expected, false).unwrap();
+    assert!(
+        matches!(
+            outcome,
+            StashApplyOutcome::Conflicts { ref paths, stash_kept: true }
+                if paths.as_slice() == [path("a.txt")]
+        ),
+        "{outcome:?}"
+    );
+    let conflicted_status = status(&ctx).unwrap();
+    assert!(conflicted_status.conflicted.contains(&path("a.txt")));
+    let stash_before = stash_shas(&root);
+
+    let err = apply_stash(&ctx, &expected, false).unwrap_err();
+    assert!(
+        err.to_string().contains("resolve existing conflicts first"),
+        "{err}"
+    );
+    assert_eq!(
+        status(&ctx).unwrap(),
+        conflicted_status,
+        "refused apply must write nothing"
+    );
+    assert_eq!(stash_shas(&root), stash_before);
+
+    let err = pop_stash(&ctx, &expected, false).unwrap_err();
+    assert!(
+        err.to_string().contains("resolve existing conflicts first"),
+        "{err}"
+    );
+    assert_eq!(
+        status(&ctx).unwrap(),
+        conflicted_status,
+        "refused pop must write nothing"
+    );
+    assert_eq!(stash_shas(&root), stash_before);
+}
+
+#[test]
 fn pop_drops_only_on_clean_apply_and_keeps_stash_on_conflict() {
     if !git_available() {
         return;

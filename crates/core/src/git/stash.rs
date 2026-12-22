@@ -621,6 +621,10 @@ fn apply_verified(
     expected: &StashRef,
     restore_index: bool,
 ) -> Result<StashApplyOutcome, GitError> {
+    let current = status(ctx)?;
+    if !current.conflicted.is_empty() {
+        return Err(failed("resolve existing conflicts first"));
+    }
     verify_stash_ref(ctx, expected)?;
     let mut args: Vec<OsString> = vec![OsString::from("stash"), OsString::from("apply")];
     if restore_index {
