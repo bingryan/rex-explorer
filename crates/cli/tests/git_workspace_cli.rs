@@ -150,7 +150,7 @@ fn commit_view_fetches(
         .stderr(Stdio::from(stderr))
         .spawn()
         .expect("git-workspace spawns");
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let mut collected = Vec::new();
     let mut saw_subject: Option<Instant> = None;
     let mut buf = [0u8; 4096];

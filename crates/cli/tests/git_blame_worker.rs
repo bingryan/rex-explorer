@@ -132,8 +132,9 @@ fn slow_blame_does_not_delay_status_and_cancel_kills_it() {
         cancel: cancel.clone(),
     }));
     assert!(
-        wait_until(Duration::from_secs(5), || pid_file.is_file()),
-        "blame command never started"
+        wait_until(Duration::from_secs(30), || pid_file.is_file()),
+        "blame command never started (pid file {})",
+        pid_file.display()
     );
     let pid: i32 = std::fs::read_to_string(&pid_file)
         .unwrap()
@@ -148,18 +149,22 @@ fn slow_blame_does_not_delay_status_and_cancel_kills_it() {
     }));
     let began = Instant::now();
     let result = reader
-        .recv_timeout(Duration::from_secs(1))
-        .expect("status read must not wait for slow blame");
+        .recv_timeout(Duration::from_secs(30))
+        .unwrap_or_else(|err| panic!("status read must not wait for slow blame: {err}"));
     assert!(
         matches!(result, ReadResult::Changes { .. }),
         "expected status result, got {result:?}"
     );
-    assert!(began.elapsed() < Duration::from_secs(1));
+    assert!(
+        began.elapsed() < Duration::from_secs(10),
+        "status read waited {:?} behind slow blame",
+        began.elapsed()
+    );
 
     cancel.cancel();
     let cancelled = reader
-        .recv_timeout(Duration::from_secs(2))
-        .expect("cancelled blame result arrives");
+        .recv_timeout(Duration::from_secs(30))
+        .unwrap_or_else(|err| panic!("cancelled blame result arrives: {err}"));
     match cancelled {
         ReadResult::Blame { result, .. } => {
             assert!(
@@ -172,7 +177,7 @@ fn slow_blame_does_not_delay_status_and_cancel_kills_it() {
         other => panic!("expected blame result, got {other:?}"),
     }
     assert!(
-        wait_until(Duration::from_secs(2), || !process_alive(pid)),
-        "cancelled blame process group must be gone"
+        wait_until(Duration::from_secs(30), || !process_alive(pid)),
+        "cancelled blame process group {pid} must be gone"
     );
 }

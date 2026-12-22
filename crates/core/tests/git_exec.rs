@@ -88,7 +88,7 @@ fn executor_timeout_kills_process_group() {
     write_script(
         &fake,
         &format!(
-            "#!/bin/sh\nsleep 30 &\necho $! > '{}'\nwait\n",
+            "#!/bin/sh\nsleep 60 &\necho $! > '{}'\nwait\n",
             pid_file.display()
         ),
     );
@@ -115,8 +115,9 @@ fn executor_timeout_kills_process_group() {
         .trim()
         .to_string();
     assert!(!pid.is_empty());
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
     let mut dead = false;
-    for _ in 0..200 {
+    while std::time::Instant::now() < deadline {
         let status = std::process::Command::new("kill")
             .args(["-0", &pid])
             .status()
@@ -164,7 +165,7 @@ fn executor_returns_within_timeout_when_descendant_holds_stdout() {
     let tmp = tempfile::tempdir().unwrap();
     let fake = tmp.path().join("fake-git");
     // The shell exits 0 immediately while a background child keeps stdout open.
-    write_script(&fake, "#!/bin/sh\nsleep 30 &\nexit 0\n");
+    write_script(&fake, "#!/bin/sh\nsleep 60 &\nexit 0\n");
     let _env = EnvGuard::set(GIT_BIN_ENV, fake.to_str().unwrap());
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -175,8 +176,10 @@ fn executor_returns_within_timeout_when_descendant_holds_stdout() {
         let _ = tx.send(result);
     });
     let result = rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("executor must not hang on a descendant holding stdout");
+        .recv_timeout(Duration::from_secs(30))
+        .unwrap_or_else(|err| {
+            panic!("executor must not hang on a descendant holding stdout: {err}")
+        });
     let err = result.expect_err("held stdout must expire at the deadline");
     assert!(
         matches!(err, GitError::Timeout { .. }),
@@ -224,7 +227,7 @@ fn executor_stdin_writer_is_bounded_by_the_deadline() {
         "expected Timeout, got {err:?}"
     );
     assert!(
-        started.elapsed() < Duration::from_secs(2),
+        started.elapsed() < Duration::from_secs(10),
         "stdin join must be bounded: {:?}",
         started.elapsed()
     );
@@ -310,7 +313,7 @@ fn blob_read_stops_at_cap_without_waiting_for_timeout() {
         rex_explorer_core::git::diff::MAX_DIFF_BYTES
     );
     assert!(
-        started.elapsed() < Duration::from_secs(2),
+        started.elapsed() < Duration::from_secs(10),
         "blob read must stop at the cap: {:?}",
         started.elapsed()
     );

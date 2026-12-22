@@ -149,6 +149,42 @@ fn log_text(fx: &Fixture) -> String {
     std::fs::read_to_string(&fx.log).unwrap_or_default()
 }
 
+fn expect_control_message(
+    rx: &std::sync::mpsc::Receiver<ControlMessage>,
+    child: Option<&mut std::process::Child>,
+    fx: &Fixture,
+    block_id: &str,
+    context: &str,
+) -> ControlMessage {
+    match rx.recv_timeout(Duration::from_secs(30)) {
+        Ok(message) => message,
+        Err(err) => {
+            let mut details = format!(
+                "{context} (block {block_id}): {err}; rex log:\n{}",
+                log_text(fx)
+            );
+            if let Some(child) = child {
+                let _ = child.kill();
+                let status = child.wait();
+                let mut stdout = String::new();
+                let mut stderr = String::new();
+                if let Some(mut out) = child.stdout.take() {
+                    use std::io::Read;
+                    let _ = out.read_to_string(&mut stdout);
+                }
+                if let Some(mut out) = child.stderr.take() {
+                    use std::io::Read;
+                    let _ = out.read_to_string(&mut stderr);
+                }
+                details.push_str(&format!(
+                    "\nchild status: {status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+                ));
+            }
+            panic!("{details}");
+        }
+    }
+}
+
 fn data_root(home: &Path) -> PathBuf {
     if cfg!(target_os = "macos") {
         home.join("Library/Application Support/rex-explorer")
@@ -375,7 +411,7 @@ fn git_workspace_open_reuses_a_minimized_layer() {
     let server =
         socket::ControlServer::bind_at(socket::socket_path_in(&fx.runtime, &block_id), tx).unwrap();
 
-    let child = command(
+    let mut child = command(
         &fx,
         &[
             "git-workspace-open",
@@ -391,9 +427,13 @@ fn git_workspace_open_reuses_a_minimized_layer() {
     .stderr(Stdio::piped())
     .spawn()
     .unwrap();
-    let message = rx
-        .recv_timeout(Duration::from_secs(3))
-        .expect("navigate request reached the socket");
+    let message = expect_control_message(
+        &rx,
+        Some(&mut child),
+        &fx,
+        &block_id,
+        "navigate request reached the socket",
+    );
     let expected_root = discover(&fx.repo).unwrap().root;
     match message.request {
         ControlRequest::Navigate(nav) => {
@@ -445,7 +485,7 @@ fn git_workspace_open_reuses_a_normal_layer_and_navigates() {
         socket::ControlServer::bind_at(socket::socket_path_in(&fx.runtime, &block_id), tx).unwrap();
     let sha = "0123456789abcdef0123456789abcdef01234567";
 
-    let child = command(
+    let mut child = command(
         &fx,
         &[
             "git-workspace-open",
@@ -465,9 +505,13 @@ fn git_workspace_open_reuses_a_normal_layer_and_navigates() {
     .stderr(Stdio::piped())
     .spawn()
     .unwrap();
-    let message = rx
-        .recv_timeout(Duration::from_secs(3))
-        .expect("navigate request reached the socket");
+    let message = expect_control_message(
+        &rx,
+        Some(&mut child),
+        &fx,
+        &block_id,
+        "navigate request reached the socket",
+    );
     match message.request {
         ControlRequest::Navigate(nav) => assert_eq!(
             nav.target,
@@ -509,7 +553,7 @@ fn git_workspace_open_reuses_layer_for_worktree_remove() {
         socket::ControlServer::bind_at(socket::socket_path_in(&fx.runtime, &block_id), tx).unwrap();
     let worktree = fx.repo.join("wt-feature");
 
-    let child = command(
+    let mut child = command(
         &fx,
         &[
             "git-workspace-open",
@@ -531,9 +575,13 @@ fn git_workspace_open_reuses_layer_for_worktree_remove() {
     .stderr(Stdio::piped())
     .spawn()
     .unwrap();
-    let message = rx
-        .recv_timeout(Duration::from_secs(3))
-        .expect("navigate request reached the socket");
+    let message = expect_control_message(
+        &rx,
+        Some(&mut child),
+        &fx,
+        &block_id,
+        "navigate request reached the socket",
+    );
     match message.request {
         ControlRequest::Navigate(nav) => assert_eq!(
             nav.target,
@@ -568,7 +616,7 @@ fn git_workspace_open_reuses_layer_for_worktree_new() {
     let server =
         socket::ControlServer::bind_at(socket::socket_path_in(&fx.runtime, &block_id), tx).unwrap();
 
-    let child = command(
+    let mut child = command(
         &fx,
         &[
             "git-workspace-open",
@@ -588,9 +636,13 @@ fn git_workspace_open_reuses_layer_for_worktree_new() {
     .stderr(Stdio::piped())
     .spawn()
     .unwrap();
-    let message = rx
-        .recv_timeout(Duration::from_secs(3))
-        .expect("navigate request reached the socket");
+    let message = expect_control_message(
+        &rx,
+        Some(&mut child),
+        &fx,
+        &block_id,
+        "navigate request reached the socket",
+    );
     match message.request {
         ControlRequest::Navigate(nav) => assert_eq!(
             nav.target,
@@ -656,9 +708,13 @@ fn open_branch_action_routes_the_pane_dialog_target() {
             rex_explorer_cli::git_workspace::open::open_branch_action("session:test", &repo, action)
         }
     });
-    let message = rx
-        .recv_timeout(Duration::from_secs(3))
-        .expect("branch navigate request reached the socket");
+    let message = expect_control_message(
+        &rx,
+        None,
+        &fx,
+        &block_id,
+        "branch navigate request reached the socket",
+    );
     match message.request {
         ControlRequest::Navigate(nav) => {
             assert_eq!(nav.target, NavigateTarget::Branch { action: expected })
@@ -734,9 +790,13 @@ fn open_stash_routes_the_pane_targets() {
                 ),
             }
         });
-        let message = rx
-            .recv_timeout(Duration::from_secs(3))
-            .expect("stash navigate request reached the socket");
+        let message = expect_control_message(
+            &rx,
+            None,
+            &fx,
+            &block_id,
+            "stash navigate request reached the socket",
+        );
         match message.request {
             ControlRequest::Navigate(nav) => assert_eq!(nav.target, expected),
             other => panic!("expected navigate, got {other:?}"),

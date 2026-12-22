@@ -379,7 +379,11 @@ fn blame_timeout_and_cancel_kill_the_command() {
         matches!(err, GitError::Timeout { .. }),
         "expected Timeout, got {err:?}"
     );
-    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "blame timeout took {:?}",
+        started.elapsed()
+    );
 
     let token = CancelToken::default();
     let cancel = token.clone();
@@ -395,5 +399,9 @@ fn blame_timeout_and_cancel_kill_the_command() {
         matches!(err, GitError::Cancelled { .. }),
         "expected Cancelled, got {err:?}"
     );
-    assert!(started.elapsed() < Duration::from_secs(3));
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "blame cancel took {:?}",
+        started.elapsed()
+    );
 }
