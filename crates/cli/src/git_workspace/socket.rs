@@ -637,6 +637,18 @@ pub fn state_json(state: &GitWorkspaceState) -> Value {
             None,
         ),
         ViewState::Worktrees { .. } => ("worktrees", None, None, None),
+        ViewState::History { path, selected, .. } => (
+            "history",
+            selected.as_ref().map(|oid| oid.as_str().to_string()),
+            Some(path.display_lossy()),
+            None,
+        ),
+        ViewState::Blob { rev, path, .. } => (
+            "blob",
+            Some(rev.as_str().to_string()),
+            Some(path.display_lossy()),
+            None,
+        ),
     };
     json!({
         "repo_root": state.repo.root.display().to_string(),

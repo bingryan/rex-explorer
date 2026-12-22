@@ -20,6 +20,8 @@ pub enum Intent {
     NextMatch,
     NewTab,
     Prune,
+    History,
+    ViewFile,
     ToggleLine,
     SelectHunk,
     ScrollUp,
@@ -65,6 +67,8 @@ pub fn map_input(input: PanelInput) -> Intent {
             Key::Char('n') => Intent::NextMatch,
             Key::Char('t') => Intent::NewTab,
             Key::Char('p') => Intent::Prune,
+            Key::Char('h') => Intent::History,
+            Key::Char('v') => Intent::ViewFile,
             Key::Char(' ') => Intent::ToggleLine,
             Key::Char('a') => Intent::SelectHunk,
             Key::Char(_) => Intent::None,
@@ -102,6 +106,8 @@ mod tests {
         assert_eq!(key('n'), Intent::NextMatch);
         assert_eq!(key('t'), Intent::NewTab);
         assert_eq!(key('p'), Intent::Prune);
+        assert_eq!(key('h'), Intent::History);
+        assert_eq!(key('v'), Intent::ViewFile);
         assert_eq!(key(' '), Intent::ToggleLine);
         assert_eq!(key('a'), Intent::SelectHunk);
         assert_eq!(key('x'), Intent::None);

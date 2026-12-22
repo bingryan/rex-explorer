@@ -6,8 +6,9 @@ use std::time::Instant;
 
 use rex_explorer_core::git::commit::{CommitDetail, CommitPage, GitCommit};
 use rex_explorer_core::git::compare::CompareTarget;
-use rex_explorer_core::git::diff::{DiffPair, DiffSide};
+use rex_explorer_core::git::diff::{DiffPair, DiffSide, LoadedBlob};
 use rex_explorer_core::git::graph::{GraphBuilder, GraphRow};
+use rex_explorer_core::git::history::FileHistoryEntry;
 use rex_explorer_core::git::in_progress::InProgressKind;
 use rex_explorer_core::git::refs::GitRef;
 use rex_explorer_core::git::repo::{Head, Oid, RepoPath, RepositoryContext};
@@ -80,6 +81,16 @@ pub enum ViewState {
         selected: Option<PathBuf>,
         scroll: usize,
     },
+    History {
+        path: RepoPath,
+        selected: Option<Oid>,
+        scroll: usize,
+    },
+    Blob {
+        rev: Oid,
+        path: RepoPath,
+        scroll: usize,
+    },
 }
 
 /// One worktree row in the workspace Worktrees view.
@@ -122,6 +133,8 @@ impl ViewState {
             ViewState::FileDiff { .. } => "File Diff",
             ViewState::Compare { .. } => "Compare",
             ViewState::Worktrees { .. } => "Worktrees",
+            ViewState::History { .. } => "File History",
+            ViewState::Blob { .. } => "File",
         }
     }
 
@@ -145,6 +158,10 @@ impl ViewState {
                 Some(path) => path.display().to_string(),
                 None => "all worktrees".to_string(),
             },
+            ViewState::History { path, .. } => path.display_lossy(),
+            ViewState::Blob { rev, path, .. } => {
+                format!("{} @ {}", path.display_lossy(), short_oid(rev))
+            }
         }
     }
 }
@@ -353,6 +370,30 @@ impl InProgressState {
             && self.kind.is_some_and(|kind| kind.continue_available())
             && self.conflicts == Some(0)
     }
+}
+
+/// File History view query/preview state.
+#[derive(Debug, Clone, Default)]
+pub struct HistoryState {
+    pub path: Option<RepoPath>,
+    pub entries: Vec<FileHistoryEntry>,
+    pub page: usize,
+    pub has_more: bool,
+    pub loading: bool,
+    pub loading_more: bool,
+    pub error: Option<String>,
+    pub generation: Option<u64>,
+    pub preview: DiffPreview,
+}
+
+/// Read-only blob viewer state (`cat-file blob`, capped at 64 KiB).
+#[derive(Debug, Clone, Default)]
+pub struct BlobState {
+    pub rev: Option<Oid>,
+    pub path: Option<RepoPath>,
+    pub data: Option<LoadedBlob>,
+    pub loading: bool,
+    pub error: Option<String>,
 }
 
 /// Compare view query/preview state (commit vs HEAD/working tree).
@@ -568,6 +609,12 @@ pub struct GitWorkspaceState {
     pub pending_checkout: Option<String>,
     /// Worktrees view data.
     pub worktrees: WorktreesState,
+    /// File History view data.
+    pub history: HistoryState,
+    /// Read-only blob viewer data.
+    pub blob: BlobState,
+    /// Immutable blob cache keyed by `(repo_root, rev, path)`.
+    pub blob_cache: HashMap<(PathBuf, Oid, RepoPath), LoadedBlob>,
 }
 
 impl GitWorkspaceState {
@@ -597,6 +644,9 @@ impl GitWorkspaceState {
             pending_file_diff: None,
             pending_checkout: None,
             worktrees: WorktreesState::default(),
+            history: HistoryState::default(),
+            blob: BlobState::default(),
+            blob_cache: HashMap::new(),
         }
     }
 
@@ -650,6 +700,8 @@ impl GitWorkspaceState {
         self.pending_file_diff = None;
         self.pending_checkout = None;
         self.worktrees = WorktreesState::default();
+        self.history = HistoryState::default();
+        self.blob = BlobState::default();
     }
 
     pub fn bump_generation(&mut self) -> u64 {
@@ -714,7 +766,9 @@ impl GitWorkspaceState {
             | ViewState::Commit { scroll, .. }
             | ViewState::FileDiff { scroll, .. }
             | ViewState::Compare { scroll, .. }
-            | ViewState::Worktrees { scroll, .. } => apply(scroll, delta),
+            | ViewState::Worktrees { scroll, .. }
+            | ViewState::History { scroll, .. }
+            | ViewState::Blob { scroll, .. } => apply(scroll, delta),
             ViewState::Graph { top, .. } => apply(top, delta),
         }
     }
@@ -1013,6 +1067,122 @@ impl GitWorkspaceState {
             },
             change.path.clone(),
             change.old_path.clone(),
+        ))
+    }
+
+    /// Selected File History entry (falls back to the first entry).
+    pub fn selected_history_entry(&self) -> Option<&FileHistoryEntry> {
+        let ViewState::History { selected, .. } = &self.view else {
+            return None;
+        };
+        if let Some(oid) = selected
+            && let Some(entry) = self
+                .history
+                .entries
+                .iter()
+                .find(|entry| &entry.commit.id == oid)
+        {
+            return Some(entry);
+        }
+        self.history.entries.first()
+    }
+
+    /// Default the History selection to the newest entry when none is stored;
+    /// an existing selection survives refreshes while it still exists.
+    pub fn resolve_history_selection(&mut self) {
+        let first = self
+            .history
+            .entries
+            .first()
+            .map(|entry| entry.commit.id.clone());
+        let still_exists = match &self.view {
+            ViewState::History {
+                selected: Some(oid),
+                ..
+            } => self
+                .history
+                .entries
+                .iter()
+                .any(|entry| &entry.commit.id == oid),
+            _ => false,
+        };
+        if !still_exists && let ViewState::History { selected, .. } = &mut self.view {
+            *selected = first;
+        }
+    }
+
+    /// Move the History selection by `delta` entries.
+    pub fn move_history_selection(&mut self, delta: isize) -> bool {
+        if self.history.entries.is_empty() {
+            return false;
+        }
+        let ViewState::History { selected, .. } = &self.view else {
+            return false;
+        };
+        let current = selected.as_ref().and_then(|oid| {
+            self.history
+                .entries
+                .iter()
+                .position(|entry| &entry.commit.id == oid)
+        });
+        let next = match current {
+            Some(index) if delta < 0 => index.saturating_sub(delta.unsigned_abs()),
+            Some(index) if delta > 0 => {
+                (index + delta as usize).min(self.history.entries.len() - 1)
+            }
+            Some(index) => index,
+            None => 0,
+        };
+        let oid = self.history.entries[next].commit.id.clone();
+        let ViewState::History { selected, .. } = &mut self.view else {
+            return false;
+        };
+        if selected.as_ref() == Some(&oid) {
+            return false;
+        }
+        *selected = Some(oid);
+        self.history.preview = DiffPreview::default();
+        true
+    }
+
+    /// Keep the selected History entry inside the visible list window.
+    pub fn reveal_selected_history(&mut self, list_height: usize) {
+        if list_height == 0 {
+            return;
+        }
+        let ViewState::History {
+            selected: Some(oid),
+            ..
+        } = &self.view
+        else {
+            return;
+        };
+        let Some(index) = self
+            .history
+            .entries
+            .iter()
+            .position(|entry| &entry.commit.id == oid)
+        else {
+            return;
+        };
+        let ViewState::History { scroll, .. } = &mut self.view else {
+            return;
+        };
+        if index < *scroll {
+            *scroll = index;
+        } else if index >= *scroll + list_height {
+            *scroll = index + 1 - list_height;
+        }
+    }
+
+    /// Revision pair, path at that commit, and old path for the selected
+    /// File History entry.
+    pub fn history_diff_target(&self) -> Option<(DiffPair, RepoPath, Option<RepoPath>)> {
+        let entry = self.selected_history_entry()?;
+        Some((
+            entry.diff_pair(),
+            entry.path.clone(),
+            entry.old_path.clone(),
         ))
     }
 
@@ -1974,5 +2144,91 @@ mod tests {
         });
         assert!(state.resolve_pending_file_diff(Instant::now()));
         assert!(matches!(state.view, ViewState::FileDiff { .. }));
+    }
+}
+
+#[cfg(test)]
+mod history_navigation_tests {
+    use super::*;
+
+    fn repo() -> RepositoryContext {
+        RepositoryContext {
+            root: PathBuf::from("/tmp/myrepo"),
+            git_dir: PathBuf::from("/tmp/myrepo/.git"),
+            head: Head::Branch("main".into()),
+            upstream: None,
+        }
+    }
+
+    #[test]
+    fn history_and_blob_back_restore_view_selection_and_scroll() {
+        let mut state = GitWorkspaceState::with_view(
+            repo(),
+            ViewState::History {
+                path: RepoPath::new("a.rs").unwrap(),
+                selected: Some(Oid::new(&"b".repeat(40)).unwrap()),
+                scroll: 4,
+            },
+        );
+        state.push_view(ViewState::Blob {
+            rev: Oid::new(&"b".repeat(40)).unwrap(),
+            path: RepoPath::new("a.rs").unwrap(),
+            scroll: 9,
+        });
+        state.push_view(ViewState::Commit {
+            id: Oid::new(&"b".repeat(40)).unwrap(),
+            selected_file: None,
+            scroll: 2,
+        });
+        assert!(state.back());
+        assert!(matches!(&state.view, ViewState::Blob { scroll: 9, .. }));
+        assert!(state.back());
+        assert!(matches!(
+            &state.view,
+            ViewState::History { selected: Some(oid), scroll: 4, .. }
+                if oid.as_str() == "b".repeat(40)
+        ));
+    }
+
+    #[test]
+    fn history_selection_moves_and_survives_resolution() {
+        let mut state = GitWorkspaceState::with_view(
+            repo(),
+            ViewState::History {
+                path: RepoPath::new("a.rs").unwrap(),
+                selected: None,
+                scroll: 0,
+            },
+        );
+        let entry = |c: char| FileHistoryEntry {
+            commit: GitCommit {
+                id: Oid::new(&c.to_string().repeat(40)).unwrap(),
+                parents: vec![],
+                author_name: "Ada".into(),
+                author_email: None,
+                author_time: 0,
+                subject: "s".into(),
+                body: None,
+            },
+            path: RepoPath::new("a.rs").unwrap(),
+            old_path: None,
+            kind: ChangeKind::Modified,
+        };
+        state.history.entries = vec![entry('c'), entry('b'), entry('a')];
+        state.resolve_history_selection();
+        assert!(matches!(
+            &state.view,
+            ViewState::History { selected: Some(oid), .. } if oid.as_str() == "c".repeat(40)
+        ));
+        assert!(state.move_history_selection(1));
+        assert!(matches!(
+            &state.view,
+            ViewState::History { selected: Some(oid), .. } if oid.as_str() == "b".repeat(40)
+        ));
+        state.resolve_history_selection();
+        assert!(matches!(
+            &state.view,
+            ViewState::History { selected: Some(oid), .. } if oid.as_str() == "b".repeat(40)
+        ));
     }
 }

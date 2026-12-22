@@ -502,6 +502,7 @@ enum DiffOwner {
     FileDiff,
     CommitPreview,
     ComparePreview,
+    HistoryPreview,
 }
 
 fn merge_patch_state(
@@ -621,6 +622,27 @@ fn apply_diff_result(
                     state.compare.preview.error = None;
                 }
                 Err(error) => state.compare.preview.error = Some(error),
+            }
+        }
+        DiffOwner::HistoryPreview => {
+            let matches_history =
+                state
+                    .history_diff_target()
+                    .is_some_and(|(current_pair, current_path, _)| {
+                        current_pair == *pair && current_path == *path
+                    });
+            if !matches_history {
+                return false;
+            }
+            state.history.preview.loading = false;
+            state.history.preview.side = None;
+            state.history.preview.path = Some(path.clone());
+            match result {
+                Ok(load) => {
+                    state.history.preview.file = load.file;
+                    state.history.preview.error = None;
+                }
+                Err(error) => state.history.preview.error = Some(error),
             }
         }
     }
@@ -752,6 +774,28 @@ fn current_diff_target(state: &GitWorkspaceState) -> Option<(DiffKey, ops::ReadJ
             };
             Some((key, job))
         }
+        ViewState::History { .. } => {
+            let (pair, path, old_path) = state.history_diff_target()?;
+            let key = DiffKey {
+                generation: state.generation,
+                pair: pair.clone(),
+                path: path.clone(),
+                old_path: old_path.clone(),
+                side: None,
+                context: Some(3),
+                owner: DiffOwner::HistoryPreview,
+            };
+            let job = ops::ReadJob::Diff {
+                generation: state.generation,
+                repo: state.repo.clone(),
+                pair,
+                path,
+                old_path,
+                side: None,
+                context: Some(3),
+            };
+            Some((key, job))
+        }
         _ => None,
     }
 }
@@ -801,6 +845,13 @@ fn begin_diff_request(state: &mut GitWorkspaceState, previous: Option<&DiffKey>,
             state.compare.preview.file = None;
             state.compare.preview.path = None;
             state.compare.preview.side = None;
+        }
+        DiffOwner::HistoryPreview => {
+            state.history.preview.loading = true;
+            state.history.preview.error = None;
+            state.history.preview.file = None;
+            state.history.preview.path = None;
+            state.history.preview.side = None;
         }
     }
 }
@@ -956,6 +1007,12 @@ fn perform_action(
                 let _ = ops::submit_write(state, writer, job, now);
             }
             true
+        }
+        render::ChangesAction::History => {
+            let Some((_, path)) = target else {
+                return false;
+            };
+            open_file_history(state, path)
         }
         render::ChangesAction::Back => state.back(),
         render::ChangesAction::Commit => {
@@ -1550,6 +1607,15 @@ fn perform_commit_action(
             });
             true
         }
+        render::CommitAction::History => {
+            let Some(path) = state
+                .selected_commit_file()
+                .map(|change| change.path.clone())
+            else {
+                return false;
+            };
+            open_file_history(state, path)
+        }
         render::CommitAction::Parent(index) => {
             let Some(parent) = state
                 .commit
@@ -1700,6 +1766,67 @@ fn perform_checkout_branch(
     };
     let _ = ops::start_dialog(state, dialog_tx, session, job, now);
     true
+}
+
+/// Push the File History view for `path`, resetting its query when the path
+/// or repository generation changed.
+fn open_file_history(state: &mut GitWorkspaceState, path: RepoPath) -> bool {
+    let needs_query = state.history.path.as_ref() != Some(&path)
+        || state.history.generation != Some(state.generation);
+    if needs_query {
+        state.history = state::HistoryState {
+            path: Some(path.clone()),
+            loading: true,
+            ..Default::default()
+        };
+    }
+    state.push_view(ViewState::History {
+        path,
+        selected: None,
+        scroll: 0,
+    });
+    if state.history.generation == Some(state.generation) {
+        state.resolve_history_selection();
+    }
+    true
+}
+
+fn perform_history_action(state: &mut GitWorkspaceState, action: render::HistoryAction) -> bool {
+    match action {
+        render::HistoryAction::OpenCommit => {
+            let Some(entry) = state.selected_history_entry().cloned() else {
+                return false;
+            };
+            let id = entry.commit.id;
+            if state
+                .commit
+                .detail
+                .as_ref()
+                .is_none_or(|detail| detail.commit.id != id)
+            {
+                state.commit = state::CommitViewState::default();
+                state.commit.loading = true;
+            }
+            state.push_view(ViewState::Commit {
+                id,
+                selected_file: None,
+                scroll: 0,
+            });
+            true
+        }
+        render::HistoryAction::ViewFile => {
+            let Some(entry) = state.selected_history_entry().cloned() else {
+                return false;
+            };
+            state.push_view(ViewState::Blob {
+                rev: entry.commit.id,
+                path: entry.path,
+                scroll: 0,
+            });
+            true
+        }
+        render::HistoryAction::Back => state.back(),
+    }
 }
 
 fn perform_compare_action(state: &mut GitWorkspaceState, action: render::CompareAction) -> bool {
@@ -1876,6 +2003,8 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
     let mut submitted_operation: Option<u64> = None;
     let mut submitted_amend: Option<u64> = None;
     let mut submitted_worktrees: Option<u64> = None;
+    let mut submitted_history: Option<(u64, RepoPath, usize)> = None;
+    let mut submitted_blob: Option<(u64, Oid, RepoPath)> = None;
     let mut queued_navigates: Vec<socket::ControlMessage> = Vec::new();
     let mut last_needs_changes = false;
     let mut view_read_in_flight = false;
@@ -2021,6 +2150,107 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                 state.compare.loading = true;
                 state.compare.error = None;
                 query_redraw = true;
+            }
+        }
+        if let ViewState::History { path, .. } = &state.view {
+            let path = path.clone();
+            let needs_reset = state.history.path.as_ref() != Some(&path)
+                || state.history.generation != Some(state.generation);
+            if needs_reset && !state.history.loading {
+                state.history = state::HistoryState {
+                    path: Some(path.clone()),
+                    loading: true,
+                    ..Default::default()
+                };
+                query_redraw = true;
+            }
+            if state.history.loading {
+                let key = (state.generation, path.clone(), 0);
+                if submitted_history.as_ref() != Some(&key)
+                    && reader.submit(ops::ReadJob::FileHistory {
+                        generation: state.generation,
+                        repo: state.repo.clone(),
+                        path: path.clone(),
+                        page: 0,
+                    })
+                {
+                    submitted_history = Some(key);
+                    query_redraw = true;
+                }
+            } else if state.history.generation == Some(state.generation)
+                && state.history.path.as_ref() == Some(&path)
+                && state.history.has_more
+                && !state.history.loading_more
+                && state.history.error.is_none()
+            {
+                let (_, rows) = crate::viewer::terminal_size().unwrap_or((24, 80));
+                let list_height = render::history_list_height(rows);
+                let scroll = match &state.view {
+                    ViewState::History { scroll, .. } => *scroll,
+                    _ => 0,
+                };
+                let near_end = !state.history.entries.is_empty()
+                    && scroll + list_height + 40 >= state.history.entries.len();
+                if near_end {
+                    let page = state.history.page;
+                    let key = (state.generation, path.clone(), page);
+                    if submitted_history.as_ref() != Some(&key)
+                        && reader.submit(ops::ReadJob::FileHistory {
+                            generation: state.generation,
+                            repo: state.repo.clone(),
+                            path: path.clone(),
+                            page,
+                        })
+                    {
+                        submitted_history = Some(key);
+                        state.history.loading_more = true;
+                        query_redraw = true;
+                    }
+                }
+            }
+            if state.history.generation == Some(state.generation) && !state.history.loading {
+                state.resolve_history_selection();
+            }
+        }
+        if let ViewState::Blob { rev, path, .. } = &state.view {
+            let rev = rev.clone();
+            let path = path.clone();
+            if state.blob.rev.as_ref() != Some(&rev) || state.blob.path.as_ref() != Some(&path) {
+                if let Some(cached) = state
+                    .blob_cache
+                    .get(&(state.repo.root.clone(), rev.clone(), path.clone()))
+                    .cloned()
+                {
+                    state.blob = state::BlobState {
+                        rev: Some(rev.clone()),
+                        path: Some(path.clone()),
+                        data: Some(cached),
+                        loading: false,
+                        error: None,
+                    };
+                } else {
+                    state.blob = state::BlobState {
+                        rev: Some(rev.clone()),
+                        path: Some(path.clone()),
+                        data: None,
+                        loading: true,
+                        error: None,
+                    };
+                }
+                query_redraw = true;
+            }
+            if state.blob.loading {
+                let key = (state.generation, rev.clone(), path.clone());
+                if submitted_blob.as_ref() != Some(&key)
+                    && reader.submit(ops::ReadJob::Blob {
+                        generation: state.generation,
+                        repo: state.repo.clone(),
+                        rev,
+                        path,
+                    })
+                {
+                    submitted_blob = Some(key);
+                }
             }
         }
         if state.in_progress.generation != Some(state.generation)
@@ -2393,6 +2623,100 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                             query_redraw = true;
                         }
                     }
+                }
+                ops::ReadResult::FileHistory {
+                    generation,
+                    repo_root,
+                    path,
+                    page,
+                    result,
+                } => {
+                    if submitted_history
+                        .as_ref()
+                        .is_some_and(|(g, p, pg)| *g == generation && p == &path && *pg == page)
+                    {
+                        submitted_history = None;
+                    }
+                    if generation != state.generation || repo_root != state.repo.root {
+                        continue;
+                    }
+                    if !matches!(&state.view, ViewState::History { path: view_path, .. } if view_path == &path)
+                    {
+                        continue;
+                    }
+                    match result {
+                        Ok(page_data) => {
+                            let has_more = page_data.has_more;
+                            if page == 0 {
+                                state.history.entries = page_data.entries;
+                                state.history.page = 1;
+                                state.history.generation = Some(generation);
+                                state.history.error = None;
+                                state.history.loading = false;
+                                state.history.loading_more = false;
+                                state.history.path = Some(path);
+                                state.history.preview = state::DiffPreview::default();
+                                state.resolve_history_selection();
+                                let (rows, _) = crate::viewer::terminal_size().unwrap_or((24, 80));
+                                state.reveal_selected_history(render::history_list_height(rows));
+                            } else {
+                                state.history.entries.extend(page_data.entries);
+                                state.history.page = page + 1;
+                                state.history.loading_more = false;
+                                state.history.error = None;
+                            }
+                            state.history.has_more = has_more;
+                            query_redraw = true;
+                        }
+                        Err(error) => {
+                            if page == 0 {
+                                state.history.loading = false;
+                                state.history.generation = Some(generation);
+                            } else {
+                                state.history.loading_more = false;
+                            }
+                            state.history.error = Some(error);
+                            query_redraw = true;
+                        }
+                    }
+                }
+                ops::ReadResult::Blob {
+                    generation,
+                    repo_root,
+                    rev,
+                    path,
+                    result,
+                } => {
+                    if submitted_blob
+                        .as_ref()
+                        .is_some_and(|(g, r, p)| *g == generation && r == &rev && p == &path)
+                    {
+                        submitted_blob = None;
+                    }
+                    if generation != state.generation || repo_root != state.repo.root {
+                        continue;
+                    }
+                    if !matches!(&state.view, ViewState::Blob { rev: view_rev, path: view_path, .. }
+                        if view_rev == &rev && view_path == &path)
+                    {
+                        continue;
+                    }
+                    match result {
+                        Ok(blob) => {
+                            state.blob_cache.insert(
+                                (state.repo.root.clone(), rev.clone(), path.clone()),
+                                blob.clone(),
+                            );
+                            state.blob.data = Some(blob);
+                            state.blob.loading = false;
+                            state.blob.error = None;
+                        }
+                        Err(error) => {
+                            state.blob.loading = false;
+                            state.blob.error = Some(error);
+                        }
+                    }
+                    query_redraw = true;
                 }
                 ops::ReadResult::Diff {
                     generation,
@@ -3034,6 +3358,34 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                                 *selected = Some(path);
                                 redraw = true;
                             }
+                        } else if matches!(state.view, ViewState::History { .. }) {
+                            if let Some(action) =
+                                render::history_action_at(&state, cols, click.row, click.col)
+                            {
+                                redraw = perform_history_action(&mut state, action);
+                            } else if let Some(oid) =
+                                render::history_row_at(&state, rows, click.row)
+                            {
+                                let changed =
+                                    if let ViewState::History { selected, .. } = &mut state.view {
+                                        if selected.as_ref() != Some(&oid) {
+                                            *selected = Some(oid);
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    } else {
+                                        false
+                                    };
+                                if changed {
+                                    state.history.preview = state::DiffPreview::default();
+                                    redraw = true;
+                                }
+                            }
+                        } else if matches!(state.view, ViewState::Blob { .. })
+                            && render::blob_back_at(cols, click.row, click.col)
+                        {
+                            redraw = state.back();
                         }
                         redraw
                     }
@@ -3106,6 +3458,13 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                             let changed = state.move_worktree_selection(delta);
                             state.reveal_selected_worktree(render::worktrees_list_height(rows));
                             changed
+                        } else if matches!(state.view, ViewState::History { .. }) {
+                            let changed = state.move_history_selection(delta);
+                            state.reveal_selected_history(render::history_list_height(rows));
+                            changed
+                        } else if matches!(state.view, ViewState::Blob { .. }) {
+                            state.scroll_by(delta);
+                            true
                         } else if matches!(state.view, ViewState::FileDiff { .. }) {
                             let changed = state
                                 .file_diff
@@ -3150,6 +3509,10 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                                 render::WorktreesAction::Switch,
                                 Instant::now(),
                             )
+                        } else if matches!(state.view, ViewState::History { .. }) {
+                            perform_history_action(&mut state, render::HistoryAction::OpenCommit)
+                        } else if matches!(state.view, ViewState::Blob { .. }) {
+                            false
                         } else {
                             perform_action(
                                 &mut state,
@@ -3232,6 +3595,26 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                                 render::WorktreesAction::OpenInNewTab,
                                 Instant::now(),
                             )
+                        } else {
+                            false
+                        }
+                    }
+                    input::Intent::History => {
+                        if matches!(state.view, ViewState::Changes { .. }) {
+                            match state.selected_change() {
+                                Some(row) => open_file_history(&mut state, row.path),
+                                None => false,
+                            }
+                        } else if let ViewState::FileDiff { path, .. } = &state.view {
+                            let path = path.clone();
+                            open_file_history(&mut state, path)
+                        } else {
+                            false
+                        }
+                    }
+                    input::Intent::ViewFile => {
+                        if matches!(state.view, ViewState::History { .. }) {
+                            perform_history_action(&mut state, render::HistoryAction::ViewFile)
                         } else {
                             false
                         }

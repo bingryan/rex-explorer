@@ -29,6 +29,8 @@ pub const TITLE_CONTROLS: &str = "—   ⤢   ✕";
 const GRAPH_FOOTER_HINT: &str =
     "Enter details · y copy SHA · / find · n next · r refresh · q close";
 const COMMIT_FOOTER_HINT: &str = "y copy SHA · Enter diff · b back · r refresh · q close";
+const HISTORY_FOOTER_HINT: &str =
+    "Enter open commit · v view file · h history · b back · r refresh · q close";
 const CONFLICT_NOTE: &str = "resolve the conflict in your editor";
 /// Fixed rows of the Changes view (0-based terminal rows).
 pub const CHANGES_HEADER_ROW: usize = 3;
@@ -57,6 +59,16 @@ pub const COMPARE_LIST_START: usize = 6;
 /// Fixed rows of the Worktrees view.
 pub const WORKTREES_ACTIONS_ROW: usize = 3;
 pub const WORKTREES_LIST_START: usize = 4;
+/// Fixed rows of the File History view.
+pub const HISTORY_HEADER_ROW: usize = 3;
+pub const HISTORY_ACTIONS_ROW: usize = 4;
+pub const HISTORY_ERROR_ROW: usize = 5;
+pub const HISTORY_LIST_START: usize = 6;
+/// Fixed rows of the read-only Blob view.
+pub const BLOB_HEADER_ROW: usize = 3;
+pub const BLOB_ACTIONS_ROW: usize = 4;
+pub const BLOB_ERROR_ROW: usize = 5;
+pub const BLOB_LIST_START: usize = 6;
 const BRANCH_GLYPH: &str = "\u{e725}";
 const TAG_GLYPH: &str = "\u{f02b}";
 const MERGE_GLYPH: &str = "\u{f419}";
@@ -72,6 +84,7 @@ pub enum ChangesAction {
     Commit,
     Amend,
     OpenDiff,
+    History,
     Back,
 }
 
@@ -85,6 +98,7 @@ pub enum GraphAction {
 pub enum CommitAction {
     CopySha,
     OpenDiff,
+    History,
     Amend,
     Parent(usize),
     CompareHead,
@@ -98,6 +112,13 @@ pub enum CommitAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompareAction {
     OpenDiff,
+    Back,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryAction {
+    OpenCommit,
+    ViewFile,
     Back,
 }
 
@@ -520,6 +541,8 @@ fn footer_content(state: &GitWorkspaceState, cols: usize, palette: Palette) -> S
         ViewState::Graph { .. } => GRAPH_FOOTER_HINT.to_string(),
         ViewState::Commit { .. } => COMMIT_FOOTER_HINT.to_string(),
         ViewState::Worktrees { .. } => worktrees_hints(&worktrees_action_list(state)),
+        ViewState::History { .. } => HISTORY_FOOTER_HINT.to_string(),
+        ViewState::Blob { .. } => "b back · ↑/↓ scroll · r refresh · q close".to_string(),
     };
     palette.dim(&truncate_plain(&hint, width))
 }
@@ -533,6 +556,7 @@ fn action_hints(actions: &[(ChangesAction, String, bool)]) -> String {
                 && !matches!(
                     action,
                     ChangesAction::Amend
+                        | ChangesAction::History
                         | ChangesAction::StageMode
                         | ChangesAction::UnstageMode
                         | ChangesAction::DiscardMode
@@ -548,6 +572,7 @@ fn action_hints(actions: &[(ChangesAction, String, bool)]) -> String {
             | ChangesAction::Amend => "",
             ChangesAction::Commit => "c commit",
             ChangesAction::OpenDiff => "Enter diff",
+            ChangesAction::History => "",
             ChangesAction::Back => "b back",
         })
         .collect();
@@ -734,6 +759,7 @@ pub fn changes_action_enabled(state: &GitWorkspaceState, action: ChangesAction) 
             .is_some_and(|status| !status.staged.is_empty()),
         ChangesAction::Amend => state.amend_enabled(),
         ChangesAction::OpenDiff => selected.is_some(),
+        ChangesAction::History => matches!(state.view, ViewState::FileDiff { .. }),
         ChangesAction::Back => matches!(state.view, ViewState::FileDiff { .. }),
     }
 }
@@ -1966,6 +1992,7 @@ fn file_diff_action_list(state: &GitWorkspaceState) -> Vec<(ChangesAction, Strin
         }
     }
     push_mode_actions(&mut list, state);
+    list.push((ChangesAction::History, "History".to_string(), true));
     list.push((ChangesAction::Back, "Back".to_string(), true));
     list
 }
@@ -1991,7 +2018,10 @@ fn file_diff_actions_layout(
         }
         spans.push((*action, col, col + len));
         if *enabled {
-            if *action == ChangesAction::Stage || *action == ChangesAction::Back {
+            if matches!(
+                action,
+                ChangesAction::Stage | ChangesAction::Back | ChangesAction::History
+            ) {
                 content.push_str(&palette.accent(label));
             } else {
                 content.push_str(label);
@@ -2917,6 +2947,11 @@ fn commit_action_list(state: &GitWorkspaceState) -> Vec<(CommitAction, String, b
         "Open diff".to_string(),
         state.commit_diff_pair().is_some(),
     ));
+    list.push((
+        CommitAction::History,
+        "History".to_string(),
+        has_detail && state.selected_commit_file().is_some(),
+    ));
     if let Some(detail) = &state.commit.detail {
         for (index, parent) in detail.commit.parents.iter().enumerate() {
             list.push((
@@ -2951,7 +2986,10 @@ fn commit_actions_layout(
         }
         spans.push((*action, col, col + len));
         if *enabled {
-            if matches!(action, CommitAction::OpenDiff | CommitAction::Back) {
+            if matches!(
+                action,
+                CommitAction::OpenDiff | CommitAction::Back | CommitAction::History
+            ) {
                 content.push_str(&palette.accent(label));
             } else {
                 content.push_str(label);
@@ -3348,6 +3386,458 @@ fn commit_body(
     out
 }
 
+fn history_action_list(state: &GitWorkspaceState) -> Vec<(HistoryAction, &'static str, bool)> {
+    let has = state.selected_history_entry().is_some();
+    vec![
+        (HistoryAction::OpenCommit, "Open commit", has),
+        (HistoryAction::ViewFile, "View file at this revision", has),
+        (HistoryAction::Back, "Back", true),
+    ]
+}
+
+fn history_actions_layout(
+    state: &GitWorkspaceState,
+    cols: usize,
+    palette: Palette,
+) -> (String, Vec<(HistoryAction, usize, usize)>) {
+    let width = content_width(cols);
+    let pad = pad_len(cols);
+    let max_col = pad + width;
+    let mut content = String::new();
+    let mut spans = Vec::new();
+    let mut col = pad;
+    let actions = history_action_list(state);
+    let total = actions.len();
+    for (index, (action, label, enabled)) in actions.iter().enumerate() {
+        let len = chars_len(label);
+        let sep_len = if index + 1 < total { 3 } else { 0 };
+        if col + len + sep_len > max_col {
+            break;
+        }
+        spans.push((*action, col, col + len));
+        if *enabled {
+            if matches!(action, HistoryAction::OpenCommit | HistoryAction::Back) {
+                content.push_str(&palette.accent(label));
+            } else {
+                content.push_str(label);
+            }
+        } else {
+            content.push_str(&palette.dim(label));
+        }
+        col += len;
+        if index + 1 < total {
+            content.push_str(&palette.dim(" · "));
+            col += 3;
+        }
+    }
+    (content, spans)
+}
+
+pub fn history_action_at(
+    state: &GitWorkspaceState,
+    cols: usize,
+    row: usize,
+    col: usize,
+) -> Option<HistoryAction> {
+    if row != HISTORY_ACTIONS_ROW {
+        return None;
+    }
+    let (_, spans) = history_actions_layout(state, cols, Palette::new(ColorDepth::None));
+    spans
+        .into_iter()
+        .find(|(action, start, end)| {
+            col >= *start
+                && col < *end
+                && history_action_list(state)
+                    .iter()
+                    .any(|(candidate, _, enabled)| candidate == action && *enabled)
+        })
+        .map(|(action, _, _)| action)
+}
+
+fn history_header_content(state: &GitWorkspaceState, cols: usize, palette: Palette) -> String {
+    let width = content_width(cols);
+    let ViewState::History { path, .. } = &state.view else {
+        return String::new();
+    };
+    let path = sanitize_terminal_line(&path.display_lossy());
+    let mut out = String::new();
+    let mut used = 0usize;
+    push_fitted(palette, &mut out, &mut used, width, &path, Style::Bold);
+    if state.history.generation.is_some() {
+        push_fitted(palette, &mut out, &mut used, width, "  ", Style::Meta);
+        let count = state.history.entries.len();
+        let label = if count == 1 {
+            "1 commit".to_string()
+        } else {
+            format!("{count} commits")
+        };
+        push_fitted(palette, &mut out, &mut used, width, &label, Style::Meta);
+    }
+    out
+}
+
+pub fn history_list_height(rows: usize) -> usize {
+    let rows = rows.max(1);
+    let body_rows = if rows >= 2 { rows - 1 } else { rows };
+    let available = body_rows.saturating_sub(HISTORY_LIST_START);
+    if available == 0 {
+        0
+    } else if available >= 6 {
+        (available / 2).max(3)
+    } else {
+        available.saturating_sub(1).max(1).min(available)
+    }
+}
+
+fn history_scroll(state: &GitWorkspaceState) -> usize {
+    match &state.view {
+        ViewState::History { scroll, .. } => *scroll,
+        _ => 0,
+    }
+}
+
+pub fn history_row_at(state: &GitWorkspaceState, rows: usize, row: usize) -> Option<Oid> {
+    if row < HISTORY_LIST_START {
+        return None;
+    }
+    let height = history_list_height(rows);
+    let offset = row - HISTORY_LIST_START;
+    if offset >= height {
+        return None;
+    }
+    let index = history_scroll(state) + offset;
+    state
+        .history
+        .entries
+        .get(index)
+        .map(|entry| entry.commit.id.clone())
+}
+
+fn history_row_content(
+    entry: &rex_explorer_core::git::history::FileHistoryEntry,
+    cols: usize,
+    selected: bool,
+    palette: Palette,
+) -> String {
+    let width = content_width(cols);
+    let kind = change_letter(entry.kind);
+    let subject = sanitize_terminal_line(&entry.commit.subject);
+    let rename = entry
+        .old_path
+        .as_ref()
+        .filter(|old| *old != &entry.path)
+        .map(|old| format!("{} → {}", old.display_lossy(), entry.path.display_lossy()));
+    let rename = rename.map(|text| sanitize_terminal_line(&text));
+    let author = sanitize_terminal_line(&entry.commit.author_name);
+    let rel = rel_time(chrono::Utc::now().timestamp(), entry.commit.author_time);
+    let sha = short_sha(&entry.commit.id);
+    let mut suffix = String::new();
+    if shows_metadata_column(cols) {
+        suffix.push_str("  ");
+        suffix.push_str(&author);
+        suffix.push_str("  ");
+        suffix.push_str(&rel);
+    }
+    if shows_refs(cols) {
+        suffix.push_str("  ");
+        suffix.push_str(&sha);
+    }
+    let rename_len = rename.as_ref().map_or(0, |text| chars_len(text) + 2);
+    let suffix_len = chars_len(&suffix);
+    let subject_budget = width.saturating_sub(1 + 2 + rename_len + suffix_len).max(1);
+    let mut out = String::new();
+    let mut used = 0usize;
+    push_fitted(
+        palette,
+        &mut out,
+        &mut used,
+        width,
+        &kind.to_string(),
+        Style::Change(kind),
+    );
+    push_fitted(palette, &mut out, &mut used, width, "  ", Style::Default);
+    let subject = truncate_plain(&subject, subject_budget);
+    if selected {
+        out.push_str(&palette.bold(&subject));
+    } else if entry.commit.parents.len() > 1 {
+        out.push_str(&palette.dim(&subject));
+    } else {
+        out.push_str(&subject);
+    }
+    used += chars_len(&subject);
+    if let Some(rename) = &rename
+        && used + 2 + chars_len(rename) + suffix_len <= width
+    {
+        push_fitted(palette, &mut out, &mut used, width, "  ", Style::Meta);
+        push_fitted(palette, &mut out, &mut used, width, rename, Style::Meta);
+    }
+    if used + suffix_len <= width {
+        if shows_metadata_column(cols) {
+            push_fitted(palette, &mut out, &mut used, width, "  ", Style::Meta);
+            push_fitted(
+                palette,
+                &mut out,
+                &mut used,
+                width,
+                &author,
+                Style::Author(&author),
+            );
+            push_fitted(palette, &mut out, &mut used, width, "  ", Style::Meta);
+            push_fitted(palette, &mut out, &mut used, width, &rel, Style::Meta);
+        }
+        if shows_refs(cols) {
+            push_fitted(palette, &mut out, &mut used, width, "  ", Style::Meta);
+            push_fitted(palette, &mut out, &mut used, width, &sha, Style::Sha);
+        }
+    }
+    out
+}
+
+fn history_preview_rows(
+    state: &GitWorkspaceState,
+    width: usize,
+    max_rows: usize,
+    palette: Palette,
+) -> Vec<String> {
+    if max_rows == 0 {
+        return Vec::new();
+    }
+    if state.selected_history_entry().is_none() {
+        return vec![palette.dim(&truncate_plain(
+            "Select a commit to preview its diff",
+            width,
+        ))];
+    }
+    let preview = &state.history.preview;
+    if preview.loading {
+        return vec![palette.dim(&truncate_plain("Loading diff…", width))];
+    }
+    if let Some(error) = &preview.error {
+        let text = sanitize_terminal_line(error);
+        return vec![palette.notice(NoticeKind::Error, &truncate_plain(&text, width))];
+    }
+    match &preview.file {
+        Some(diff) => {
+            let color = palette.depth() != ColorDepth::None;
+            crate::viewer::paint_diff_rows(&diff.header_path(), &diff.lines, 0, max_rows, color)
+                .into_iter()
+                .map(|line| crate::viewer::clip_line(&line, width))
+                .collect()
+        }
+        None => vec![palette.dim(&truncate_plain("No diff to show", width))],
+    }
+}
+
+fn history_body(
+    state: &GitWorkspaceState,
+    cols: usize,
+    rows: usize,
+    palette: Palette,
+) -> Vec<String> {
+    let rows = rows.max(1);
+    let body_rows = if rows >= 2 { rows - 1 } else { rows };
+    let target = body_rows.saturating_sub(HISTORY_HEADER_ROW);
+    if target == 0 {
+        return Vec::new();
+    }
+    let width = content_width(cols);
+    let mut out: Vec<String> = Vec::with_capacity(target);
+    out.push(history_header_content(state, cols, palette));
+    let (actions, _) = history_actions_layout(state, cols, palette);
+    out.push(actions);
+    let error_row = state
+        .history
+        .error
+        .as_ref()
+        .map(|error| {
+            let text = sanitize_terminal_line(error);
+            palette.notice(
+                NoticeKind::Error,
+                &truncate_plain(&format!("error: {text}"), width),
+            )
+        })
+        .unwrap_or_default();
+    out.push(error_row);
+    let list_height = history_list_height(rows);
+    let selected = state
+        .selected_history_entry()
+        .map(|entry| entry.commit.id.clone());
+    let scroll = history_scroll(state);
+    if state.history.entries.is_empty() {
+        let message = if state.history.loading {
+            palette.dim(&truncate_plain("Loading file history…", width))
+        } else if state.history.error.is_some() {
+            String::new()
+        } else if state.history.generation.is_some() {
+            palette.dim(&truncate_plain("No commits touch this file", width))
+        } else {
+            String::new()
+        };
+        if out.len() < target {
+            out.push(message);
+        }
+    } else {
+        for offset in 0..list_height {
+            if out.len() >= target {
+                break;
+            }
+            let content = state
+                .history
+                .entries
+                .get(scroll + offset)
+                .map(|entry| {
+                    let is_selected = selected.as_ref() == Some(&entry.commit.id);
+                    history_row_content(entry, cols, is_selected, palette)
+                })
+                .unwrap_or_default();
+            out.push(content);
+        }
+        if state.history.loading_more && out.len() < target {
+            out.push(palette.dim(&truncate_plain("loading more…", width)));
+        }
+    }
+    if out.len() < target {
+        out.push(String::new());
+    }
+    if out.len() < target {
+        let heading = match state.selected_history_entry() {
+            Some(entry) => {
+                let mut out = String::new();
+                out.push_str(&palette.meta("Diff · "));
+                out.push_str(&palette.meta(&sanitize_terminal_line(&entry.path.display_lossy())));
+                out.push_str(&palette.meta(" @ "));
+                out.push_str(&palette.sha(&short_sha(&entry.commit.id)));
+                if let Some(diff) = &state.history.preview.file {
+                    out.push_str(&palette.meta(" · "));
+                    out.push_str(&palette.plus(&format!("+{}", diff.additions)));
+                    out.push(' ');
+                    out.push_str(&palette.minus(&format!("−{}", diff.deletions)));
+                }
+                out
+            }
+            None => String::new(),
+        };
+        out.push(heading);
+    }
+    let max_preview = target.saturating_sub(out.len());
+    if max_preview > 0 {
+        let lines = history_preview_rows(state, width, max_preview, palette);
+        for index in 0..max_preview {
+            out.push(lines.get(index).cloned().unwrap_or_default());
+        }
+    }
+    while out.len() < target {
+        out.push(String::new());
+    }
+    out.truncate(target);
+    out
+}
+
+fn blob_header_content(state: &GitWorkspaceState, cols: usize, palette: Palette) -> String {
+    let width = content_width(cols);
+    let ViewState::Blob { rev, path, .. } = &state.view else {
+        return String::new();
+    };
+    let path = sanitize_terminal_line(&path.display_lossy());
+    let mut out = String::new();
+    let mut used = 0usize;
+    push_fitted(palette, &mut out, &mut used, width, &path, Style::Bold);
+    push_fitted(palette, &mut out, &mut used, width, "  @ ", Style::Meta);
+    push_fitted(
+        palette,
+        &mut out,
+        &mut used,
+        width,
+        &short_sha(rev),
+        Style::Sha,
+    );
+    out
+}
+
+fn blob_action_content(cols: usize, palette: Palette) -> String {
+    let width = content_width(cols);
+    let _ = width;
+    palette.accent("Back")
+}
+
+pub fn blob_back_at(cols: usize, row: usize, col: usize) -> bool {
+    if row != BLOB_ACTIONS_ROW {
+        return false;
+    }
+    let pad = pad_len(cols);
+    col >= pad && col < pad + 4
+}
+
+fn blob_body(state: &GitWorkspaceState, cols: usize, rows: usize, palette: Palette) -> Vec<String> {
+    let rows = rows.max(1);
+    let body_rows = if rows >= 2 { rows - 1 } else { rows };
+    let target = body_rows.saturating_sub(BLOB_HEADER_ROW);
+    if target == 0 {
+        return Vec::new();
+    }
+    let width = content_width(cols);
+    let mut out: Vec<String> = Vec::with_capacity(target);
+    out.push(blob_header_content(state, cols, palette));
+    out.push(blob_action_content(cols, palette));
+    let notice = if let Some(error) = &state.blob.error {
+        let text = sanitize_terminal_line(error);
+        palette.notice(NoticeKind::Error, &truncate_plain(&text, width))
+    } else if state.blob.data.as_ref().is_some_and(|data| data.truncated) {
+        palette.meta(&truncate_plain("file truncated at 64 KiB", width))
+    } else {
+        String::new()
+    };
+    out.push(notice);
+    let scroll = match &state.view {
+        ViewState::Blob { scroll, .. } => *scroll,
+        _ => 0,
+    };
+    let max_lines = target.saturating_sub(out.len());
+    if max_lines > 0 {
+        if state.blob.loading && state.blob.data.is_none() {
+            out.push(palette.dim(&truncate_plain("Loading file…", width)));
+        } else if state.blob.error.is_some() && state.blob.data.is_none() {
+            // The error row above already names it.
+        } else if let Some(data) = &state.blob.data {
+            if data.bytes.iter().take(8192).any(|byte| *byte == 0) {
+                out.push(palette.dim(&truncate_plain("binary file — not shown", width)));
+            } else {
+                let text = String::from_utf8_lossy(&data.bytes);
+                let lines: Vec<String> = text
+                    .split('\n')
+                    .map(|line| line.strip_suffix('\r').unwrap_or(line).to_string())
+                    .collect();
+                let lines = if text.ends_with('\n') && lines.len() > 1 {
+                    lines[..lines.len() - 1].to_vec()
+                } else {
+                    lines
+                };
+                let rel = match &state.view {
+                    ViewState::Blob { path, .. } => path.display_lossy(),
+                    _ => String::new(),
+                };
+                let color = palette.depth() != ColorDepth::None;
+                let painted =
+                    crate::viewer::highlight_lines(&rel, &lines, scroll, max_lines, color);
+                for (offset, line) in painted.into_iter().enumerate() {
+                    let number = scroll + offset + 1;
+                    let gutter = palette.dim(&format!("{number:>4} "));
+                    out.push(format!(
+                        "{gutter}{}",
+                        crate::viewer::clip_line(&line, width.saturating_sub(5))
+                    ));
+                }
+            }
+        }
+    }
+    while out.len() < target {
+        out.push(String::new());
+    }
+    out.truncate(target);
+    out
+}
+
 /// Render one full frame at `cols` x `rows`. The frame starts with a clear +
 /// home cursor, then one row per line ending in `ESC[K`.
 pub fn render_frame(state: &GitWorkspaceState, cols: usize, rows: usize, color: bool) -> String {
@@ -3422,6 +3912,26 @@ pub fn render_frame_with_palette(
         }
     } else if matches!(state.view, ViewState::Commit { .. }) {
         for content in commit_body(state, cols, rows, palette) {
+            if body.len() >= body_rows {
+                break;
+            }
+            body.push(finish_row(&content, cols));
+        }
+        while body.len() < body_rows {
+            body.push(finish_row("", cols));
+        }
+    } else if matches!(state.view, ViewState::History { .. }) {
+        for content in history_body(state, cols, rows, palette) {
+            if body.len() >= body_rows {
+                break;
+            }
+            body.push(finish_row(&content, cols));
+        }
+        while body.len() < body_rows {
+            body.push(finish_row("", cols));
+        }
+    } else if matches!(state.view, ViewState::Blob { .. }) {
+        for content in blob_body(state, cols, rows, palette) {
             if body.len() >= body_rows {
                 break;
             }
@@ -6151,5 +6661,245 @@ mod tests {
         );
         assert!(!frame.contains("Stage hunk"));
         assert!(!frame.contains("Discard hunk"));
+    }
+}
+
+#[cfg(test)]
+mod history_view_tests {
+    use super::*;
+    use crate::diff::{DiffKind, DiffLine};
+    use crate::git_workspace::state::{DiffPreview, HistoryState};
+    use rex_explorer_core::git::commit::GitCommit;
+    use rex_explorer_core::git::diff::LoadedBlob;
+    use rex_explorer_core::git::history::FileHistoryEntry;
+    use rex_explorer_core::git::repo::RepositoryContext;
+    use std::path::PathBuf;
+
+    fn oid(c: char) -> Oid {
+        Oid::new(&c.to_string().repeat(40)).unwrap()
+    }
+
+    fn history_state() -> GitWorkspaceState {
+        let repo = RepositoryContext {
+            root: PathBuf::from("/tmp/myrepo"),
+            git_dir: PathBuf::from("/tmp/myrepo/.git"),
+            head: Head::Branch("main".into()),
+            upstream: None,
+        };
+        let mut state = GitWorkspaceState::with_view(
+            repo,
+            ViewState::History {
+                path: RepoPath::new("src/lib.rs").unwrap(),
+                selected: Some(oid('b')),
+                scroll: 0,
+            },
+        );
+        state.history = HistoryState {
+            path: Some(RepoPath::new("src/lib.rs").unwrap()),
+            entries: vec![
+                FileHistoryEntry {
+                    commit: GitCommit {
+                        id: oid('b'),
+                        parents: vec![oid('a')],
+                        author_name: "Ada Lovelace".into(),
+                        author_email: None,
+                        author_time: 1_704_067_260,
+                        subject: "rename lib".into(),
+                        body: None,
+                    },
+                    path: RepoPath::new("src/lib.rs").unwrap(),
+                    old_path: Some(RepoPath::new("src/old.rs").unwrap()),
+                    kind: rex_explorer_core::git::status::ChangeKind::Renamed,
+                },
+                FileHistoryEntry {
+                    commit: GitCommit {
+                        id: oid('a'),
+                        parents: vec![],
+                        author_name: "Grace Hopper".into(),
+                        author_email: None,
+                        author_time: 1_704_067_200,
+                        subject: "initial commit".into(),
+                        body: None,
+                    },
+                    path: RepoPath::new("src/old.rs").unwrap(),
+                    old_path: None,
+                    kind: rex_explorer_core::git::status::ChangeKind::Added,
+                },
+            ],
+            page: 1,
+            has_more: false,
+            loading: false,
+            loading_more: false,
+            error: None,
+            generation: Some(1),
+            preview: DiffPreview::default(),
+        };
+        state
+    }
+
+    fn plain(frame: &str) -> String {
+        let mut out = String::new();
+        let mut chars = frame.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\x1b' && chars.peek() == Some(&'[') {
+                chars.next();
+                for next in chars.by_ref() {
+                    if next.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+                continue;
+            }
+            out.push(ch);
+        }
+        out
+    }
+
+    #[test]
+    fn history_view_renders_rows_actions_and_width_tiers() {
+        let state = history_state();
+        for cols in [60usize, 100, 160] {
+            let frame = render_frame(&state, cols, 18, false);
+            for row in frame.strip_prefix(CLEAR).unwrap_or(&frame).split("\r\n") {
+                assert!(row.ends_with("\x1b[K"), "row missing ESC[K: {row:?}");
+            }
+            let text = plain(&frame);
+            assert!(text.contains("File History"), "{cols}: {text}");
+            assert!(text.contains("src/lib.rs"), "{cols}: {text}");
+            assert!(text.contains("2 commits"), "{cols}: {text}");
+            assert!(text.contains("rename lib"), "{cols}: {text}");
+            assert!(text.contains("Open commit"), "{cols}: {text}");
+            assert!(
+                text.contains("View file at this revision"),
+                "{cols}: {text}"
+            );
+            assert!(text.contains("Back"), "{cols}: {text}");
+            assert!(text.contains("bbbbbbb"), "{cols}: {text}");
+        }
+        let wide = plain(&render_frame(&state, 160, 18, false));
+        assert!(wide.contains("Ada Lovelace"), "{wide}");
+        assert!(wide.contains("src/old.rs → src/lib.rs"), "{wide}");
+        let medium = plain(&render_frame(&state, 100, 18, false));
+        assert!(medium.contains("Ada Lovelace"), "{medium}");
+        assert!(medium.contains("src/old.rs → src/lib.rs"), "{medium}");
+        let narrow = plain(&render_frame(&state, 60, 18, false));
+        assert!(
+            !narrow.contains("Ada Lovelace"),
+            "narrow drops author/age: {narrow}"
+        );
+    }
+
+    #[test]
+    fn history_rows_and_actions_are_hit_testable() {
+        let state = history_state();
+        let cols = 100;
+        let rows = 18;
+        let frame = render_frame(&state, cols, rows, false);
+        let lines: Vec<&str> = frame
+            .strip_prefix(CLEAR)
+            .unwrap_or(&frame)
+            .split("\r\n")
+            .collect();
+        assert_eq!(
+            history_row_at(&state, rows, HISTORY_LIST_START),
+            Some(oid('b'))
+        );
+        assert_eq!(
+            history_row_at(&state, rows, HISTORY_LIST_START + 1),
+            Some(oid('a'))
+        );
+        let actions = plain(lines[HISTORY_ACTIONS_ROW]);
+        let open_col = actions.find("Open commit").unwrap();
+        assert_eq!(
+            history_action_at(&state, cols, HISTORY_ACTIONS_ROW, open_col),
+            Some(HistoryAction::OpenCommit)
+        );
+        let file_col = actions.find("View file at this revision").unwrap();
+        assert_eq!(
+            history_action_at(&state, cols, HISTORY_ACTIONS_ROW, file_col),
+            Some(HistoryAction::ViewFile)
+        );
+        let back_col = actions.find("Back").unwrap();
+        assert_eq!(
+            history_action_at(&state, cols, HISTORY_ACTIONS_ROW, back_col),
+            Some(HistoryAction::Back)
+        );
+    }
+
+    #[test]
+    fn history_preview_shows_selected_commit_diff() {
+        let mut state = history_state();
+        state.history.preview.file = Some(FileDiff {
+            rel: "src/lib.rs".into(),
+            old_rel: Some("src/old.rs".into()),
+            lines: vec![DiffLine {
+                kind: DiffKind::Added,
+                old_no: None,
+                new_no: Some(1),
+                text: "pub fn renamed() {}".into(),
+            }],
+            additions: 1,
+            deletions: 0,
+        });
+        let text = plain(&render_frame(&state, 100, 22, false));
+        assert!(text.contains("Diff · src/lib.rs @ bbbbbbb"), "{text}");
+        assert!(text.contains("pub fn renamed() {}"), "{text}");
+    }
+
+    fn blob_state(bytes: &[u8], truncated: bool) -> GitWorkspaceState {
+        let repo = RepositoryContext {
+            root: PathBuf::from("/tmp/myrepo"),
+            git_dir: PathBuf::from("/tmp/myrepo/.git"),
+            head: Head::Branch("main".into()),
+            upstream: None,
+        };
+        let mut state = GitWorkspaceState::with_view(
+            repo,
+            ViewState::Blob {
+                rev: oid('a'),
+                path: RepoPath::new("src/lib.rs").unwrap(),
+                scroll: 0,
+            },
+        );
+        state.blob.rev = Some(oid('a'));
+        state.blob.path = Some(RepoPath::new("src/lib.rs").unwrap());
+        state.blob.data = Some(LoadedBlob {
+            bytes: bytes.to_vec(),
+            truncated,
+        });
+        state
+    }
+
+    #[test]
+    fn blob_view_renders_capped_text_binary_and_truncation() {
+        let state = blob_state(b"fn main() {}\n", false);
+        let cols = 100;
+        let rows = 12;
+        let frame = render_frame(&state, cols, rows, false);
+        let text = plain(&frame);
+        assert!(text.contains("File"), "{text}");
+        assert!(text.contains("src/lib.rs  @ aaaaaaa"), "{text}");
+        assert!(text.contains("fn main() {}"), "{text}");
+        assert!(text.contains("Back"), "{text}");
+        assert!(blob_back_at(cols, BLOB_ACTIONS_ROW, 2));
+        assert!(!blob_back_at(cols, BLOB_ACTIONS_ROW, 40));
+
+        let truncated = plain(&render_frame(
+            &blob_state(b"line\n", true),
+            cols,
+            rows,
+            false,
+        ));
+        assert!(
+            truncated.contains("file truncated at 64 KiB"),
+            "{truncated}"
+        );
+        let binary = plain(&render_frame(
+            &blob_state(b"a\0b\n", false),
+            cols,
+            rows,
+            false,
+        ));
+        assert!(binary.contains("binary file — not shown"), "{binary}");
     }
 }

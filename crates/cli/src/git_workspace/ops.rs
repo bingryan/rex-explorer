@@ -14,8 +14,9 @@ use std::time::{Duration, Instant};
 use rex_explorer_core::git::GitError;
 use rex_explorer_core::git::commit::{CommitDetail, CommitPage, LogQuery, log_page, show};
 use rex_explorer_core::git::compare::{CompareTarget, compare_changes};
-use rex_explorer_core::git::diff::{DiffPair, DiffSide};
+use rex_explorer_core::git::diff::{DiffPair, DiffSide, LoadedBlob, load_side};
 use rex_explorer_core::git::exec::{CancelToken, GitCommand, TIMEOUT_PROBE};
+use rex_explorer_core::git::history::{FileHistoryPage, file_history};
 use rex_explorer_core::git::in_progress::{self, InProgressKind};
 use rex_explorer_core::git::patch::{
     LineRef, PatchOp, PatchSource, WholeFileReason, apply_mode_change, apply_selection,
@@ -752,6 +753,18 @@ pub enum ReadJob {
         generation: u64,
         repo: RepositoryContext,
     },
+    FileHistory {
+        generation: u64,
+        repo: RepositoryContext,
+        path: RepoPath,
+        page: usize,
+    },
+    Blob {
+        generation: u64,
+        repo: RepositoryContext,
+        rev: Oid,
+        path: RepoPath,
+    },
 }
 
 /// Result of one background read.
@@ -804,6 +817,20 @@ pub enum ReadResult {
         generation: u64,
         repo_root: PathBuf,
         result: Result<Option<write::AmendInfo>, String>,
+    },
+    FileHistory {
+        generation: u64,
+        repo_root: PathBuf,
+        path: RepoPath,
+        page: usize,
+        result: Result<FileHistoryPage, String>,
+    },
+    Blob {
+        generation: u64,
+        repo_root: PathBuf,
+        rev: Oid,
+        path: RepoPath,
+        result: Result<LoadedBlob, String>,
     },
 }
 
@@ -972,6 +999,40 @@ impl GitReader {
                         ReadResult::AmendStatus {
                             generation,
                             repo_root,
+                            result,
+                        }
+                    }
+                    ReadJob::FileHistory {
+                        generation,
+                        repo,
+                        path,
+                        page,
+                    } => {
+                        let repo_root = repo.root.clone();
+                        let result =
+                            file_history(&repo, &path, page).map_err(|error| error.to_string());
+                        ReadResult::FileHistory {
+                            generation,
+                            repo_root,
+                            path,
+                            page,
+                            result,
+                        }
+                    }
+                    ReadJob::Blob {
+                        generation,
+                        repo,
+                        rev,
+                        path,
+                    } => {
+                        let repo_root = repo.root.clone();
+                        let result = load_side(&repo.root, &DiffSide::Rev(rev.clone()), &path)
+                            .map_err(|error| error.to_string());
+                        ReadResult::Blob {
+                            generation,
+                            repo_root,
+                            rev,
+                            path,
                             result,
                         }
                     }

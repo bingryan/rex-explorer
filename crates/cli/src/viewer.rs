@@ -201,6 +201,43 @@ pub(crate) struct DiffRowMark {
     pub suffix: Option<String>,
 }
 
+/// Paint plain source lines `offset..offset+limit` with syntax highlighting
+/// for `rel`. Earlier lines are still fed to syntect so multiline state stays
+/// right; with `color == false` the lines are returned unchanged.
+pub(crate) fn highlight_lines(
+    rel: &str,
+    lines: &[String],
+    offset: usize,
+    limit: usize,
+    color: bool,
+) -> Vec<String> {
+    let end = offset.saturating_add(limit).min(lines.len());
+    let defaults = color.then(highlight_defaults);
+    let mut highlighter = defaults.map(|d| {
+        let theme = d
+            .themes
+            .themes
+            .get("base16-ocean.dark")
+            .or_else(|| d.themes.themes.values().next())
+            .expect("syntect ships default themes");
+        HighlightLines::new(syntax_for(&d.syntaxes, rel), theme)
+    });
+    let mut out = Vec::new();
+    for (index, line) in lines.iter().take(end).enumerate() {
+        let painted = match (defaults, highlighter.as_mut()) {
+            (Some(defaults), Some(highlighter)) => {
+                highlighted_line(highlighter, &defaults.syntaxes, line)
+            }
+            _ => None,
+        };
+        if index < offset {
+            continue;
+        }
+        out.push(painted.unwrap_or_else(|| line.clone()));
+    }
+    out
+}
+
 /// Paint a viewport of diff rows with the viewer's syntax highlighting and
 /// added/removed tints. Returns the rows for `offset..offset+limit`; earlier
 /// lines are still fed to syntect so multiline state stays right.
