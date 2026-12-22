@@ -20,6 +20,7 @@ use rex_explorer_core::git::repo::{Oid, RepoPath, RepositoryContext, discover};
 
 use super::branch_action::BranchAction;
 use super::render::SyncAction;
+use super::stash_action::StashAction;
 use super::state::{GitWorkspaceState, Side, ViewState};
 
 /// Stable short hash for file names; keeps socket paths under `sun_path`.
@@ -228,6 +229,11 @@ pub enum NavigateTarget {
     },
     Branch {
         action: BranchAction,
+    },
+    Stash {
+        index: usize,
+        sha: Oid,
+        action: Option<StashAction>,
     },
 }
 
@@ -483,6 +489,28 @@ pub fn parse_request(line: &str) -> Result<ControlRequest, String> {
                         other => return Err(format!("unknown branch action: {other}")),
                     };
                     NavigateTarget::Branch { action }
+                }
+                "stash" => {
+                    let index = target_object
+                        .get("index")
+                        .and_then(|v| v.as_u64())
+                        .ok_or_else(|| "stash target requires index".to_string())?;
+                    let index = usize::try_from(index)
+                        .map_err(|_| "stash target index is too large".to_string())?;
+                    let sha = target_object
+                        .get("sha")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| "stash target requires sha".to_string())?;
+                    let sha = Oid::new(sha).map_err(|error| error.to_string())?;
+                    let action = match target_object.get("action") {
+                        Some(Value::String(action)) => Some(
+                            StashAction::from_wire(action)
+                                .ok_or_else(|| format!("unknown stash action: {action}"))?,
+                        ),
+                        Some(Value::Null) | None => None,
+                        Some(_) => return Err("target.action must be a string".to_string()),
+                    };
+                    NavigateTarget::Stash { index, sha, action }
                 }
                 "branch_compare" | "branch-compare" => {
                     let base = target_object
@@ -781,6 +809,12 @@ pub fn state_json(state: &GitWorkspaceState) -> Value {
             "blame",
             rev.as_ref().map(|oid| oid.as_str().to_string()),
             Some(path.display_lossy()),
+            None,
+        ),
+        ViewState::Stash { sha, selected, .. } => (
+            "stash",
+            Some(sha.as_str().to_string()),
+            selected.as_ref().map(|(_, path)| path.display_lossy()),
             None,
         ),
     };
@@ -1620,6 +1654,56 @@ mod tests {
             r#"{"kind":"branch","action":"rebase"}"#,
         ] {
             assert!(parse(bad).is_err(), "must reject {bad}");
+        }
+    }
+
+    #[test]
+    fn parses_stash_targets_and_rejects_bad_shapes() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        init_repo(&root);
+        let root_str = root.to_str().unwrap();
+        let parse = |target: &str| {
+            parse_request(&format!(
+                r#"{{"v":1,"op":"navigate","repo_root":{root_str:?},"target":{target}}}"#
+            ))
+        };
+        let sha = "a".repeat(40);
+        let expect_stash = |target: &str| match parse(target).unwrap() {
+            ControlRequest::Navigate(nav) => match nav.target {
+                NavigateTarget::Stash { index, sha, action } => (index, sha, action),
+                other => panic!("expected stash target, got {other:?}"),
+            },
+            other => panic!("expected navigate, got {other:?}"),
+        };
+        assert_eq!(
+            expect_stash(&format!(r#"{{"kind":"stash","index":2,"sha":"{sha}"}}"#)),
+            (2, Oid::new(&sha).unwrap(), None)
+        );
+        assert_eq!(
+            expect_stash(&format!(
+                r#"{{"kind":"stash","index":0,"sha":"{sha}","action":"drop"}}"#
+            )),
+            (0, Oid::new(&sha).unwrap(), Some(StashAction::Drop))
+        );
+        for action in ["apply", "pop", "branch"] {
+            let (_, _, parsed) = expect_stash(&format!(
+                r#"{{"kind":"stash","index":1,"sha":"{sha}","action":"{action}"}}"#
+            ));
+            assert_eq!(parsed, StashAction::from_wire(action));
+        }
+        for bad in [
+            r#"{"kind":"stash"}"#.to_string(),
+            r#"{"kind":"stash","index":0}"#.to_string(),
+            format!(r#"{{"kind":"stash","index":-1,"sha":"{sha}"}}"#),
+            r#"{"kind":"stash","index":0,"sha":"abc"}"#.to_string(),
+            format!(r#"{{"kind":"stash","index":0,"sha":"{sha}","action":"explode"}}"#),
+            format!(r#"{{"kind":"stash","index":0,"sha":"{sha}","action":3}}"#),
+        ] {
+            assert!(parse(&bad).is_err(), "must reject {bad}");
         }
     }
 }

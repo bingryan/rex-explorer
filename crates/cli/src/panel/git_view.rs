@@ -149,6 +149,8 @@ pub struct GitTagRow {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GitStashRow {
     pub name: String,
+    pub index: usize,
+    pub sha: String,
     pub subject: String,
     pub author_time: i64,
 }
@@ -696,10 +698,20 @@ fn load_sections(ctx: &RepositoryContext, worktrees_active: bool) -> GitSections
         stashes: stashes(ctx)
             .unwrap_or_default()
             .into_iter()
-            .map(|stash| GitStashRow {
-                name: stash.name,
-                subject: stash.subject,
-                author_time: stash.author_time,
+            .map(|stash| {
+                let index = stash
+                    .name
+                    .strip_prefix("stash@{")
+                    .and_then(|rest| rest.strip_suffix('}'))
+                    .and_then(|raw| raw.parse::<usize>().ok())
+                    .unwrap_or(0);
+                GitStashRow {
+                    name: stash.name,
+                    index,
+                    sha: stash.sha.as_str().to_string(),
+                    subject: stash.subject,
+                    author_time: stash.author_time,
+                }
             })
             .collect(),
         worktrees: load_worktrees(ctx, worktrees_active),
@@ -1199,6 +1211,8 @@ mod tests {
         assert_eq!(sections.tags[0].oid, feature_oid);
         assert!(sections.tags[0].time > 0, "tag date");
         assert_eq!(sections.stashes.len(), 1);
+        assert_eq!(sections.stashes[0].index, 0);
+        assert_eq!(sections.stashes[0].sha.len(), 40);
         assert!(
             sections.stashes[0].subject.contains("wip stash"),
             "{:?}",

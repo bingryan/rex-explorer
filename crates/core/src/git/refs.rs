@@ -23,6 +23,7 @@ pub struct GitRef {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitStash {
     pub name: String,
+    pub sha: Oid,
     pub author_time: i64,
     pub subject: String,
 }
@@ -166,7 +167,7 @@ pub fn stashes(ctx: &RepositoryContext) -> Result<Vec<GitStash>, GitError> {
             "list",
             "-z",
             "--no-show-signature",
-            "--format=%gd%x00%at%x00%s",
+            "--format=%gd%x00%H%x00%at%x00%s",
         ],
     )
     .run()?;
@@ -183,26 +184,28 @@ pub fn stashes(ctx: &RepositoryContext) -> Result<Vec<GitStash>, GitError> {
     if fields.is_empty() {
         return Ok(Vec::new());
     }
-    if !fields.len().is_multiple_of(3) {
+    if !fields.len().is_multiple_of(4) {
         return Err(GitError::Parse {
             what: "stashes",
             detail: format!(
-                "expected records of 3 NUL-separated fields, got {} fields",
+                "expected records of 4 NUL-separated fields, got {} fields",
                 fields.len()
             ),
         });
     }
     let mut stashes = Vec::new();
-    for record in fields.as_chunks::<3>().0 {
+    for record in fields.as_chunks::<4>().0 {
         let name = String::from_utf8_lossy(record[0]).into_owned();
-        let time = String::from_utf8_lossy(record[1]).into_owned();
-        let subject = String::from_utf8_lossy(record[2]).into_owned();
+        let sha = Oid::new(&String::from_utf8_lossy(record[1]))?;
+        let time = String::from_utf8_lossy(record[2]).into_owned();
+        let subject = String::from_utf8_lossy(record[3]).into_owned();
         let author_time = time.parse::<i64>().map_err(|_| GitError::Parse {
             what: "stashes",
             detail: format!("invalid stash timestamp: {time:?}"),
         })?;
         stashes.push(GitStash {
             name,
+            sha,
             author_time,
             subject,
         });

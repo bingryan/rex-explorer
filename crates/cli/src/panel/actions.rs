@@ -824,6 +824,39 @@ pub(crate) fn open_git_compare_branches(
     Ok(())
 }
 
+/// Open the Git workspace on a stash entry's Stash Detail view.
+pub(crate) fn open_git_stash(
+    repo: &std::path::Path,
+    session_id: Option<&str>,
+    index: usize,
+    sha: &str,
+) -> anyhow::Result<()> {
+    let session = session_id
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!("opening the Git workspace needs a session: the panel's own is unknown")
+        })?;
+    crate::git_workspace::open::open_stash(session, repo, index, sha)?;
+    Ok(())
+}
+
+/// Route a stash action to the Git workspace pane.
+pub(crate) fn open_git_stash_action(
+    repo: &std::path::Path,
+    session_id: Option<&str>,
+    index: usize,
+    sha: &str,
+    action: crate::git_workspace::stash_action::StashAction,
+) -> anyhow::Result<()> {
+    let session = session_id
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!("stash actions need a Rex session: the panel's own is unknown")
+        })?;
+    crate::git_workspace::open::open_stash_action(session, repo, index, sha, action)?;
+    Ok(())
+}
+
 /// Route a branch-management action to the Git workspace pane.
 pub(crate) fn open_git_branch_action(
     repo: &std::path::Path,

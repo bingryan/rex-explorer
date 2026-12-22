@@ -17,6 +17,7 @@ use super::branch_action::BranchAction;
 use super::layer::{self, WORKSPACE_LABEL};
 use super::render::SyncAction;
 use super::socket;
+use super::stash_action::StashAction;
 use super::{
     OpenOptions, OpenSide, OpenView, OpenWorktreeAction, WorktreeOpen, validate_worktree_options,
 };
@@ -371,6 +372,55 @@ pub fn open_branch_compare(
             "base": base,
             "target": target,
         })),
+    )
+}
+
+/// Open or reuse the workspace on a stash entry's Stash Detail view.
+pub fn open_stash(session: &str, repo: &Path, index: usize, sha: &str) -> Result<OpenOutput> {
+    let sha = Oid::new(sha).map_err(|error| anyhow::anyhow!("invalid stash sha: {error}"))?;
+    open_internal(
+        session,
+        repo,
+        OpenOptions {
+            view: OpenView::Changes,
+            sha: None,
+            file: None,
+            side: OpenSide::Unstaged,
+            worktree: WorktreeOpen::default(),
+            branch: None,
+        },
+        None,
+        Some(json!({
+            "kind": "stash",
+            "index": index,
+            "sha": sha.as_str(),
+        })),
+    )
+}
+
+/// Open or reuse the workspace and route a stash action (apply, pop, drop,
+/// branch) to the pane. The sidebar never writes.
+pub fn open_stash_action(
+    session: &str,
+    repo: &Path,
+    index: usize,
+    sha: &str,
+    action: StashAction,
+) -> Result<OpenOutput> {
+    let sha = Oid::new(sha).map_err(|error| anyhow::anyhow!("invalid stash sha: {error}"))?;
+    open_internal(
+        session,
+        repo,
+        OpenOptions {
+            view: OpenView::Changes,
+            sha: None,
+            file: None,
+            side: OpenSide::Unstaged,
+            worktree: WorktreeOpen::default(),
+            branch: None,
+        },
+        None,
+        Some(action.target_json(index, &sha)),
     )
 }
 

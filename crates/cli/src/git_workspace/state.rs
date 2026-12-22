@@ -14,12 +14,14 @@ use rex_explorer_core::git::history::FileHistoryEntry;
 use rex_explorer_core::git::in_progress::InProgressKind;
 use rex_explorer_core::git::refs::GitRef;
 use rex_explorer_core::git::repo::{Head, Oid, RepoPath, RepositoryContext};
+use rex_explorer_core::git::stash::{StashDetail, StashPart};
 use rex_explorer_core::git::status::{ChangeKind, FileChange, GitStatus};
 use rex_explorer_core::git::write::AmendInfo;
 
 use crate::diff::{FileDiff, PatchView};
 
 use super::ops::OperationState;
+use super::stash_action::StashAction;
 
 /// Back stack depth cap. Internal jumps push; sidebar navigation replaces the
 /// top instead of growing without bound.
@@ -160,6 +162,12 @@ pub enum ViewState {
         selected_line: Option<u32>,
         scroll: usize,
     },
+    Stash {
+        index: usize,
+        sha: Oid,
+        selected: Option<(StashPart, RepoPath)>,
+        scroll: usize,
+    },
 }
 
 /// Which tab of the Branch Compare view is showing.
@@ -225,6 +233,7 @@ impl ViewState {
             ViewState::Blob { .. } => "File",
             ViewState::BranchCompare { .. } => "Branch Compare",
             ViewState::Blame { .. } => "Blame",
+            ViewState::Stash { .. } => "Stash Detail",
         }
     }
 
@@ -257,6 +266,7 @@ impl ViewState {
                 Some(rev) => format!("{} @ {}", path.display_lossy(), short_oid(rev)),
                 None => format!("{} (working tree)", path.display_lossy()),
             },
+            ViewState::Stash { index, .. } => format!("stash@{{{index}}}"),
         }
     }
 }
@@ -502,6 +512,26 @@ pub struct BlameState {
     pub generation: Option<u64>,
 }
 
+/// Stash Detail query/preview state.
+#[derive(Debug, Clone, Default)]
+pub struct StashState {
+    pub index: Option<usize>,
+    pub sha: Option<Oid>,
+    pub detail: Option<StashDetail>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub generation: Option<u64>,
+    pub preview: DiffPreview,
+}
+
+/// A stash action routed from the sidebar, waiting for the pane's dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingStashAction {
+    pub index: usize,
+    pub sha: Oid,
+    pub action: StashAction,
+}
+
 /// Branch Compare view query/preview state.
 #[derive(Debug, Clone, Default)]
 pub struct BranchCompareState {
@@ -745,6 +775,10 @@ pub struct GitWorkspaceState {
     /// generation it was loaded under (immutable revisions are reused across
     /// generations).
     pub blame_cache: LruCache<(PathBuf, Option<Oid>, RepoPath), (u64, Blame)>,
+    /// Stash Detail view data.
+    pub stash: StashState,
+    /// Pending stash action routed from the sidebar.
+    pub pending_stash_action: Option<PendingStashAction>,
 }
 
 impl GitWorkspaceState {
@@ -781,6 +815,8 @@ impl GitWorkspaceState {
             branch_compare: BranchCompareState::default(),
             blame: BlameState::default(),
             blame_cache: LruCache::new(CACHE_CAPACITY),
+            stash: StashState::default(),
+            pending_stash_action: None,
         }
     }
 
@@ -817,6 +853,14 @@ impl GitWorkspaceState {
         }
     }
 
+    /// Leave the Stash Detail view after its entry was popped, dropped, or
+    /// used for a branch: return to the previous view, or Changes.
+    pub fn leave_stash_view(&mut self) {
+        if matches!(self.view, ViewState::Stash { .. }) && !self.back() {
+            self.view = default_view();
+        }
+    }
+
     /// Switch to another repository: the Back stack no longer applies.
     pub fn switch_repo(&mut self, repo: RepositoryContext) {
         self.repo = repo;
@@ -839,6 +883,8 @@ impl GitWorkspaceState {
         self.blob = BlobState::default();
         self.branch_compare = BranchCompareState::default();
         self.blame = BlameState::default();
+        self.stash = StashState::default();
+        self.pending_stash_action = None;
     }
 
     pub fn bump_generation(&mut self) -> u64 {
@@ -907,7 +953,8 @@ impl GitWorkspaceState {
             | ViewState::History { scroll, .. }
             | ViewState::Blob { scroll, .. }
             | ViewState::BranchCompare { scroll, .. }
-            | ViewState::Blame { scroll, .. } => apply(scroll, delta),
+            | ViewState::Blame { scroll, .. }
+            | ViewState::Stash { scroll, .. } => apply(scroll, delta),
             ViewState::Graph { top, .. } => apply(top, delta),
         }
     }
@@ -1207,6 +1254,116 @@ impl GitWorkspaceState {
             change.path.clone(),
             change.old_path.clone(),
         ))
+    }
+
+    /// Files in the loaded stash detail grouped Staged / Unstaged /
+    /// Untracked, in display order.
+    pub fn stash_files(&self) -> Vec<(StashPart, &FileChange)> {
+        let Some(detail) = &self.stash.detail else {
+            return Vec::new();
+        };
+        let mut rows = Vec::new();
+        rows.extend(
+            detail
+                .staged
+                .iter()
+                .map(|change| (StashPart::Staged, change)),
+        );
+        rows.extend(
+            detail
+                .unstaged
+                .iter()
+                .map(|change| (StashPart::Unstaged, change)),
+        );
+        rows.extend(
+            detail
+                .untracked
+                .iter()
+                .map(|change| (StashPart::Untracked, change)),
+        );
+        rows
+    }
+
+    /// Selected stash file (falls back to the first file).
+    pub fn selected_stash_file(&self) -> Option<(StashPart, &FileChange)> {
+        let ViewState::Stash { selected, .. } = &self.view else {
+            return None;
+        };
+        let files = self.stash_files();
+        if let Some((part, path)) = selected
+            && let Some((selected_part, change)) = files
+                .iter()
+                .find(|(candidate, change)| candidate == part && &change.path == path)
+        {
+            return Some((*selected_part, change));
+        }
+        files.into_iter().next()
+    }
+
+    /// Revision pair, path, and old path for the selected stash file.
+    pub fn stash_diff_target(&self) -> Option<(DiffPair, RepoPath, Option<RepoPath>)> {
+        let (part, change) = self.selected_stash_file()?;
+        let detail = self.stash.detail.as_ref()?;
+        let pair = detail.diff_pair(part)?;
+        Some((pair, change.path.clone(), change.old_path.clone()))
+    }
+
+    /// Default the Stash selection to the first file when none is stored or
+    /// the stored file disappeared.
+    pub fn resolve_stash_selection(&mut self) {
+        let first = self
+            .stash_files()
+            .first()
+            .map(|(part, change)| (*part, change.path.clone()));
+        let still_exists = match &self.view {
+            ViewState::Stash {
+                selected: Some((part, path)),
+                ..
+            } => self
+                .stash_files()
+                .iter()
+                .any(|(candidate, change)| candidate == part && &change.path == path),
+            _ => false,
+        };
+        if !still_exists && let ViewState::Stash { selected, .. } = &mut self.view {
+            *selected = first;
+        }
+    }
+
+    /// Move the Stash file selection by `delta` rows.
+    pub fn move_stash_file_selection(&mut self, delta: isize) -> bool {
+        let files: Vec<(StashPart, RepoPath)> = self
+            .stash_files()
+            .into_iter()
+            .map(|(part, change)| (part, change.path.clone()))
+            .collect();
+        if files.is_empty() {
+            return false;
+        }
+        let ViewState::Stash { selected, .. } = &self.view else {
+            return false;
+        };
+        let current = selected.as_ref().and_then(|(part, path)| {
+            files
+                .iter()
+                .position(|(candidate, file)| candidate == part && file == path)
+        });
+        let next = match current {
+            Some(index) if delta < 0 => index.saturating_sub(delta.unsigned_abs()),
+            Some(index) if delta > 0 => (index + delta as usize).min(files.len() - 1),
+            Some(index) => index,
+            None => 0,
+        };
+        let selection = files[next].clone();
+        let ViewState::Stash { selected, .. } = &mut self.view else {
+            return false;
+        };
+        if *selected == Some(selection.clone()) {
+            return false;
+        }
+        *selected = Some(selection);
+        self.stash.preview = DiffPreview::default();
+        true
     }
 
     /// Selected File History entry (falls back to the first entry).
@@ -1862,6 +2019,19 @@ impl GitWorkspaceState {
                 .iter()
                 .find(|change| &change.path == path)
                 .and_then(|change| change.old_path.clone());
+        }
+        if let Some(detail) = &self.stash.detail {
+            for (part, change) in [
+                (StashPart::Staged, &detail.staged),
+                (StashPart::Unstaged, &detail.unstaged),
+                (StashPart::Untracked, &detail.untracked),
+            ] {
+                if let Some(change) = change.iter().find(|change| &change.path == path)
+                    && detail.diff_pair(part).as_ref() == Some(pair)
+                {
+                    return change.old_path.clone();
+                }
+            }
         }
         self.commit_cache
             .get(&(self.repo.root.clone(), oid.clone()))

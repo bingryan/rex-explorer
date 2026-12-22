@@ -120,6 +120,30 @@ pub(crate) fn worktree_menu_job_for_target(
     })
 }
 
+/// Map a Tab3 stash row to its native menu job.
+pub(crate) fn stash_menu_job_for_target(
+    target: &PanelTarget,
+    model: &PanelModel,
+) -> Option<NativeMenuJob> {
+    let PanelTarget::StashMenu { repo, index, sha } = target else {
+        return None;
+    };
+    let GitHeader::Repository(info) = &model.git else {
+        return None;
+    };
+    if &info.root != repo {
+        return None;
+    }
+    info.stashes
+        .iter()
+        .find(|row| row.index == *index && &row.sha == sha)?;
+    Some(NativeMenuJob::Stash {
+        repo_root: info.root.clone(),
+        index: *index,
+        sha: sha.clone(),
+    })
+}
+
 /// Map a Tab3 branch row to its native menu job.
 pub(crate) fn branch_menu_job_for_target(
     target: &PanelTarget,
@@ -241,6 +265,16 @@ pub(crate) fn branch_row_menu_items(remote: bool, current: bool) -> Vec<PickItem
     branch_menu_items()
 }
 
+pub(crate) fn stash_menu_items() -> Vec<PickItem> {
+    vec![
+        PickItem::plain("apply", "Apply"),
+        PickItem::plain("pop", "Pop"),
+        PickItem::destructive("drop", "Drop…"),
+        PickItem::plain("branch", "Branch…"),
+        PickItem::plain("cancel", "Cancel"),
+    ]
+}
+
 pub(crate) fn worktree_menu_items(removable: bool) -> Vec<PickItem> {
     let mut items = vec![PickItem::plain("open-tab", "Open in new tab")];
     if removable {
@@ -274,6 +308,11 @@ pub(crate) enum NativeMenuJob {
         branch: String,
         remote: bool,
         current: bool,
+    },
+    Stash {
+        repo_root: PathBuf,
+        index: usize,
+        sha: String,
     },
 }
 
@@ -313,10 +352,21 @@ pub(crate) enum BranchMenuEffect {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StashMenuEffect {
+    Action {
+        repo_root: PathBuf,
+        index: usize,
+        sha: String,
+        action: crate::git_workspace::stash_action::StashAction,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum NativeMenuEffect {
     Project(ProjectMenuEffect),
     Worktree(WorktreeMenuEffect),
     Branch(BranchMenuEffect),
+    Stash(StashMenuEffect),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -722,6 +772,42 @@ fn branch_row_menu_completion(
     }
 }
 
+fn stash_menu_completion(
+    tracker: &crate::rex_do::ActiveDialog,
+    bin: &str,
+    session: &str,
+    repo_root: PathBuf,
+    index: usize,
+    sha: String,
+) -> NativeMenuCompletion {
+    let items = stash_menu_items();
+    let chosen = match run_pick(
+        tracker,
+        bin,
+        session,
+        &format!("Stash · stash@{{{index}}}"),
+        "",
+        &items,
+    ) {
+        Ok(Some(choice)) => choice,
+        Ok(None) => return NativeMenuCompletion::empty(),
+        Err(failure) => return dialog_failure_completion(failure),
+    };
+    let action = match chosen.as_str() {
+        "apply" => crate::git_workspace::stash_action::StashAction::Apply,
+        "pop" => crate::git_workspace::stash_action::StashAction::Pop,
+        "drop" => crate::git_workspace::stash_action::StashAction::Drop,
+        "branch" => crate::git_workspace::stash_action::StashAction::Branch,
+        _ => return NativeMenuCompletion::empty(),
+    };
+    NativeMenuCompletion::effect(NativeMenuEffect::Stash(StashMenuEffect::Action {
+        repo_root,
+        index,
+        sha,
+        action,
+    }))
+}
+
 fn project_by_id(registry: &Registry, id: Uuid) -> Option<Project> {
     registry.get(id).ok()
 }
@@ -771,6 +857,11 @@ fn run_native_menu_job_tracked(
             remote,
             current,
         } => branch_row_menu_completion(tracker, bin, session, repo_root, branch, remote, current),
+        NativeMenuJob::Stash {
+            repo_root,
+            index,
+            sha,
+        } => stash_menu_completion(tracker, bin, session, repo_root, index, sha),
     }
 }
 

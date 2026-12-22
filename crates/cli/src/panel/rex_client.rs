@@ -75,6 +75,21 @@ pub(crate) trait RexClient: Send + Sync {
         session_id: Option<&str>,
         action: crate::git_workspace::branch_action::BranchAction,
     ) -> anyhow::Result<()>;
+    fn open_git_stash(
+        &self,
+        repo: &std::path::Path,
+        session_id: Option<&str>,
+        index: usize,
+        sha: &str,
+    ) -> anyhow::Result<()>;
+    fn open_git_stash_action(
+        &self,
+        repo: &std::path::Path,
+        session_id: Option<&str>,
+        index: usize,
+        sha: &str,
+        action: crate::git_workspace::stash_action::StashAction,
+    ) -> anyhow::Result<()>;
     fn open_git_sync(
         &self,
         repo: &std::path::Path,
@@ -219,6 +234,27 @@ impl RexClient for SystemRexClient {
         open_git_branch_action(repo, session_id, action)
     }
 
+    fn open_git_stash(
+        &self,
+        repo: &std::path::Path,
+        session_id: Option<&str>,
+        index: usize,
+        sha: &str,
+    ) -> anyhow::Result<()> {
+        open_git_stash(repo, session_id, index, sha)
+    }
+
+    fn open_git_stash_action(
+        &self,
+        repo: &std::path::Path,
+        session_id: Option<&str>,
+        index: usize,
+        sha: &str,
+        action: crate::git_workspace::stash_action::StashAction,
+    ) -> anyhow::Result<()> {
+        open_git_stash_action(repo, session_id, index, sha, action)
+    }
+
     fn open_git_sync(
         &self,
         repo: &std::path::Path,
@@ -334,6 +370,19 @@ pub(crate) enum ActionJob {
         session_id: Option<String>,
         action: crate::git_workspace::branch_action::BranchAction,
     },
+    OpenGitStash {
+        repo: std::path::PathBuf,
+        session_id: Option<String>,
+        index: usize,
+        sha: String,
+    },
+    OpenGitStashAction {
+        repo: std::path::PathBuf,
+        session_id: Option<String>,
+        index: usize,
+        sha: String,
+        action: crate::git_workspace::stash_action::StashAction,
+    },
     OpenGitSync {
         repo: std::path::PathBuf,
         session_id: Option<String>,
@@ -399,6 +448,8 @@ impl ActionJob {
             ActionJob::OpenGitGraph { .. } => "open git graph",
             ActionJob::OpenGitCompareBranches { .. } => "compare git branches",
             ActionJob::OpenGitBranchAction { .. } => "branch action",
+            ActionJob::OpenGitStash { .. } => "open git stash",
+            ActionJob::OpenGitStashAction { .. } => "stash action",
             ActionJob::OpenGitSync { .. } => "sync git",
             ActionJob::OpenGitWorktree { .. } => "open git worktree",
             ActionJob::OpenGitWorktrees { .. } => "open git worktrees",
@@ -638,6 +689,29 @@ fn run_job(client: &dyn RexClient, job: ActionJob) -> ActionResult {
             error: result_error(client.open_git_branch_action(
                 &repo,
                 session_id.as_deref(),
+                action,
+            )),
+        },
+        ActionJob::OpenGitStash {
+            repo,
+            session_id,
+            index,
+            sha,
+        } => ActionResult::Done {
+            error: result_error(client.open_git_stash(&repo, session_id.as_deref(), index, &sha)),
+        },
+        ActionJob::OpenGitStashAction {
+            repo,
+            session_id,
+            index,
+            sha,
+            action,
+        } => ActionResult::Done {
+            error: result_error(client.open_git_stash_action(
+                &repo,
+                session_id.as_deref(),
+                index,
+                &sha,
                 action,
             )),
         },

@@ -316,6 +316,7 @@ pub(crate) fn run_panel_with_client(
                 let mut ready_project_effects: Vec<ProjectMenuEffect> = Vec::new();
                 let mut ready_worktree_effects: Vec<WorktreeMenuEffect> = Vec::new();
                 let mut ready_branch_effects: Vec<BranchMenuEffect> = Vec::new();
+                let mut ready_stash_effects: Vec<StashMenuEffect> = Vec::new();
                 let mut menu_dialog = MenuDialogState::new();
                 if mouse.is_some() {
                     crate::mouse::spawn_input_reader(stop.clone(), input_tx.clone());
@@ -510,6 +511,9 @@ pub(crate) fn run_panel_with_client(
                             }
                             Some(NativeMenuEffect::Branch(effect)) => {
                                 ready_branch_effects.push(effect);
+                            }
+                            Some(NativeMenuEffect::Stash(effect)) => {
+                                ready_stash_effects.push(effect);
                             }
                             None => {}
                         }
@@ -911,6 +915,11 @@ pub(crate) fn run_panel_with_client(
                                                                 target, &model,
                                                             )
                                                         })
+                                                        .or_else(|| {
+                                                            stash_menu_job_for_target(
+                                                                target, &model,
+                                                            )
+                                                        })
                                                 }
                                                 PanelView::Files => None,
                                             });
@@ -979,9 +988,13 @@ pub(crate) fn run_panel_with_client(
                                 } else if !help_open && view == PanelView::Git {
                                     let job = menu_target_at(&frame, click.row, click.col)
                                         .and_then(|target| {
-                                            worktree_menu_job_for_target(target, &model).or_else(
-                                                || branch_menu_job_for_target(target, &model),
-                                            )
+                                            worktree_menu_job_for_target(target, &model)
+                                                .or_else(|| {
+                                                    branch_menu_job_for_target(target, &model)
+                                                })
+                                                .or_else(|| {
+                                                    stash_menu_job_for_target(target, &model)
+                                                })
                                         });
                                     if let Some(job) = job {
                                         submit_native_menu(
@@ -1118,6 +1131,28 @@ pub(crate) fn run_panel_with_client(
                                     ActionJob::OpenGitBranchAction {
                                         repo,
                                         session_id: session_id.map(str::to_string),
+                                        action,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    for effect in ready_stash_effects.drain(..) {
+                        needs_redraw = true;
+                        match effect {
+                            StashMenuEffect::Action {
+                                repo_root,
+                                index,
+                                sha,
+                                action,
+                            } => {
+                                let _ = action_gate.submit(
+                                    &action_worker,
+                                    ActionJob::OpenGitStashAction {
+                                        repo: repo_root,
+                                        session_id: session_id.map(str::to_string),
+                                        index,
+                                        sha,
                                         action,
                                     },
                                 );
@@ -1520,6 +1555,18 @@ pub(crate) fn run_panel_with_client(
                                     },
                                 );
                             }
+                            Some(PanelTarget::OpenGitStash { repo, index, sha }) => {
+                                let _ = action_gate.submit(
+                                    &action_worker,
+                                    ActionJob::OpenGitStash {
+                                        repo: repo.clone(),
+                                        session_id: session_id.map(str::to_string),
+                                        index: *index,
+                                        sha: sha.clone(),
+                                    },
+                                );
+                            }
+                            Some(PanelTarget::StashMenu { .. }) => {}
                             Some(PanelTarget::OpenGitWorktree { repo }) => {
                                 let _ = action_gate.submit(
                                     &action_worker,

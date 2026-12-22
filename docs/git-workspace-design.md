@@ -456,7 +456,7 @@ Worktrees: the stamp resolves `.git` files (`gitdir:`) the same way
 | Merge commit files | same with `--first-parent` diff against parent 1 (shown as "changes vs first parent") |
 | Blob | `cat-file blob <rev>:<path>` (`:<path>` for the index) |
 | Refs | `for-each-ref --format=... refs/heads refs/remotes refs/tags` |
-| Stashes | `stash list --format=%gd%x1f%at%x1f%s` |
+| Stashes | `stash list -z --no-show-signature --format=%gd%x00%H%x00%at%x00%s` |
 | Stage / unstage | `add -- <paths>` / `restore --staged -- <paths>` |
 | Discard (tracked only) | `restore --worktree -- <paths>` |
 | Commit | `commit -F -` (message on stdin) |
@@ -1324,3 +1324,93 @@ Implemented on top of the workspace pane and Tab3 branch rows.
   chains, cancel paths write nothing, writer notices, header/action hit
   targets, socket parsing, Tab3 menu items/effects, panel routing, and the
   open path navigation target.
+
+## 24. Stash detail and actions (follow-up 6)
+
+Implemented on top of the workspace pane and Tab3 stash rows.
+
+- **Core** (`crates/core/src/git/stash.rs`): `StashDetail` carries the
+  stash `(index, sha)`, message and branch parsed from the stash subject
+  (`WIP on <branch>: …` / `On <branch>: …`, `(no branch)` detached), time,
+  base (`stash^1`), index commit (`stash^2`), optional untracked commit
+  (`stash^3`), and file lists split Staged (`base..index`), Unstaged
+  (`index..stash`), and Untracked (empty tree to `stash^3`), each with
+  rename detection and line stats; `diff_pair(part)` yields the revision
+  pairs used by the read-only diff viewer and `file_count()` counts
+  distinct paths. `create_stash` refuses in-progress operations and
+  nothing-to-stash, runs `stash push -q [-u|--staged] [-m msg]` (never
+  `-a`), gates `--staged` on `stash_staged_supported` (git ≥ 2.35), and
+  returns the new stash commit. Stash commands call
+  `GitCommand::env_remove("GIT_LITERAL_PATHSPECS")`: the executor sets
+  `GIT_LITERAL_PATHSPECS=1` for direct path arguments, but `git stash push
+  -u` internally runs `git clean … :/`, which would otherwise treat `:/`
+  literally and leave untracked files behind. `apply_stash` runs `stash
+  apply [--index] <sha>` and detects conflicts from unmerged status
+  paths (there is no in-progress state file), reporting paths and whether
+  the stash was kept. `pop_stash` applies then drops only on a clean
+  apply; conflicts keep the stash. After a successful apply, the drop finds
+  the applied SHA at its current position in a fresh `stash list` snapshot
+  (`stash@{k}` where `before[k] == sha`), so a concurrent push that shifted
+  indices does not block the drop; a missing entry reports "changes
+  applied; the stash entry was already removed", and drop failures report
+  "changes applied; dropping the stash entry failed: …" instead of asking
+  to confirm again. `drop_stash` re-verifies the confirmed `(index, sha)`
+  under the caller's lock, drops the verified index, and compares the stash
+  list against the expected list immediately after. Any wrong drop is
+  restored with `git stash store` (single-quoted full reflog subject) and
+  reported as put back at the top of the list (`stash@{0}`). `branch_from_stash`
+  validates the branch name with `validate_new_branch_name`, runs the
+  existing-conflicts and `refuse_dirty_touched_paths` pre-checks before
+  `switch -c <name> <stash^1>`, then applies the stash by SHA and drops it
+  by SHA; failures after the switch say the branch was created and checked
+  out and the stash was kept. `StashDetail` carries the full reflog subject
+  for recovery commands (`git stash store -m '<%gs>' <sha>`); `GitStash`
+  now carries the stash commit SHA, and `stash list` reads `%H` alongside
+  `%gd`, `%at`, and `%s`.
+- **Workspace**: `ViewState::Stash`/`StashState` load `StashDetail` on the
+  reader thread, verify the loaded SHA matches the view, and render the
+  read-only Stash Detail view (header/message, branch/time/base/sha meta,
+  Staged/Unstaged/Untracked file groups, selected-file diff preview via
+  `DiffOwner::StashPreview` and revision pairs). Action links are Apply,
+  Pop, Drop…, Branch…, Open diff, Back; `Open diff` opens the existing
+  read-only File Diff view. Dialogs: `StashCreate` (picker hides `--staged`
+  when unsupported, optional message input accepts empty), `StashApply`
+  (picker offers Apply / Apply and restore staged state too (`--index`)),
+  `StashPop` (normal confirm), `StashDrop` (danger confirm naming message,
+  file count, SHA, and single-quoted `git stash store -m <subject> <sha>`
+  plus `git stash apply <sha>` recovery), `StashBranch`
+  (validated name input + confirm). Every dialog refuses in-progress
+  operations before opening a Rex dialog; every write runs through
+  `GitWriter` and the per-repo lock. Apply/pop conflicts return red notices
+  naming unmerged paths and keep the stash; a successful pop/drop/branch
+  leaves the Stash Detail view (`WriteFollowUp::StashRemoved`). The Changes
+  header `Stash…` link opens the create picker when the work tree has
+  staged, unstaged, or untracked changes. Socket target `{"kind":"stash",
+  "index":n,"sha":"<oid>","action":"apply|pop|drop|branch"}` routes Tab3
+  rows and menus to the pane (`StashAction` module + `open_stash` /
+  `open_stash_action`).
+- **Sidebar**: Tab3 STASHES rows carry `OpenGitStash` for left click and
+  `StashMenu` for right-click/`m`; the native menu offers Apply, Pop,
+  Drop…, Branch…, Cancel and only routes `StashMenuEffect` to the
+  workspace pane. `GitStashRow` carries `index` and `sha`.
+- **Tests**: core `git_stash` uses isolated global git config and real
+  git fixtures for tracked / untracked / staged-only (version-gated) /
+  nothing-to-stash creation, ignored-file exclusion, detail parts and
+  revision-pair blobs, clean apply with and without `--index`, apply and
+  pop conflicts with unmerged paths and kept stash, drop index-shift CAS
+  refusal and post-drop mismatch, branch from stash validation/creation,
+  in-progress refusal for every write, and the git < 2.35 staged gate.
+  CLI tests cover create/apply/pop/drop/branch dialog chains and cancel
+  paths writing nothing, red conflict notices with paths and kept stash,
+  writer labels, Stash Detail render/hit testing, Changes header `Stash…`
+  link enablement, socket stash target parsing, Tab3 stash row targets and
+  menu items/effects, panel action routing, and the open path stash
+  navigation target.
+- **Limitations and races**: git has no compare-and-swap for `stash drop`;
+  the verified `(index, sha)` is dropped immediately after the check and
+  the stash list is compared right after, so a terminal stash race in that
+  window is reported as a mismatch (the shifted entry may have been
+  dropped). Stash apply/pop conflicts leave no state file, so they do not
+  show the Continue/Abort banner; they show a red notice and the Changes
+  Conflicted group instead. Ignored files are never stashed (`-a` is not
+  offered), and `--staged` is hidden below git 2.35.
