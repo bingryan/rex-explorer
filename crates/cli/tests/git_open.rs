@@ -8,6 +8,7 @@ use rex_explorer_cli::git_workspace::branch_action::BranchAction;
 use rex_explorer_cli::git_workspace::socket::{
     self, ControlMessage, ControlRequest, NavigateTarget,
 };
+use rex_explorer_cli::git_workspace::stash_action::StashAction;
 use rex_explorer_cli::git_workspace::state::Side;
 use rex_explorer_core::git::repo::{Oid, discover};
 use serde_json::{Value, json};
@@ -668,6 +669,83 @@ fn open_branch_action_routes_the_pane_dialog_target() {
     let out = handle.join().unwrap().unwrap();
     assert!(!out.created);
     assert_eq!(out.block_id, block_id);
+    drop(server);
+    let _ = std::fs::remove_file(socket::state_path_in(&fx.runtime, &block_id));
+}
+
+#[test]
+fn open_stash_routes_the_pane_targets() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !git_available() {
+        return;
+    }
+    let block_id = format!("block:git-open-stash-{}", unique_suffix());
+    let fx = fixture(&block_id, None, None);
+    struct RexEnv(&'static str, Option<std::ffi::OsString>);
+    impl Drop for RexEnv {
+        fn drop(&mut self) {
+            // SAFETY: the test holds ENV_LOCK.
+            unsafe {
+                match &self.1 {
+                    Some(value) => std::env::set_var(self.0, value),
+                    None => std::env::remove_var(self.0),
+                }
+            }
+        }
+    }
+    let _rex_env = RexEnv(
+        "REX_EXPLORER_REX_BIN",
+        std::env::var_os("REX_EXPLORER_REX_BIN"),
+    );
+    let _xdg_env = RexEnv("XDG_RUNTIME_DIR", std::env::var_os("XDG_RUNTIME_DIR"));
+    // SAFETY: the test holds ENV_LOCK.
+    unsafe {
+        std::env::set_var("REX_EXPLORER_REX_BIN", &fx.rex);
+        std::env::set_var("XDG_RUNTIME_DIR", &fx.xdg_runtime);
+    }
+    socket::write_owner_state_in(&fx.runtime, &block_id, "window:w1", &fx.repo).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<ControlMessage>();
+    let server =
+        socket::ControlServer::bind_at(socket::socket_path_in(&fx.runtime, &block_id), tx).unwrap();
+    let sha = "a".repeat(40);
+
+    for action in [None, Some(StashAction::Drop)] {
+        let expected = NavigateTarget::Stash {
+            index: 1,
+            sha: Oid::new(&sha).unwrap(),
+            action,
+        };
+        let handle = std::thread::spawn({
+            let repo = fx.repo.clone();
+            let sha = sha.clone();
+            move || match action {
+                Some(action) => rex_explorer_cli::git_workspace::open::open_stash_action(
+                    "session:test",
+                    &repo,
+                    1,
+                    &sha,
+                    action,
+                ),
+                None => rex_explorer_cli::git_workspace::open::open_stash(
+                    "session:test",
+                    &repo,
+                    1,
+                    &sha,
+                ),
+            }
+        });
+        let message = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("stash navigate request reached the socket");
+        match message.request {
+            ControlRequest::Navigate(nav) => assert_eq!(nav.target, expected),
+            other => panic!("expected navigate, got {other:?}"),
+        }
+        message.reply.send(Ok(())).unwrap();
+        let out = handle.join().unwrap().unwrap();
+        assert!(!out.created);
+        assert_eq!(out.block_id, block_id);
+    }
     drop(server);
     let _ = std::fs::remove_file(socket::state_path_in(&fx.runtime, &block_id));
 }

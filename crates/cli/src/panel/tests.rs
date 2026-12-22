@@ -1822,6 +1822,35 @@ impl RexClient for FakeRex {
         Ok(())
     }
 
+    fn open_git_stash(
+        &self,
+        repo: &std::path::Path,
+        session_id: Option<&str>,
+        index: usize,
+        sha: &str,
+    ) -> anyhow::Result<()> {
+        self.log(format!(
+            "open-git-stash {} {session_id:?} {index} {sha}",
+            repo.display()
+        ));
+        Ok(())
+    }
+
+    fn open_git_stash_action(
+        &self,
+        repo: &std::path::Path,
+        session_id: Option<&str>,
+        index: usize,
+        sha: &str,
+        action: crate::git_workspace::stash_action::StashAction,
+    ) -> anyhow::Result<()> {
+        self.log(format!(
+            "open-git-stash-action {} {session_id:?} {index} {sha} {action:?}",
+            repo.display()
+        ));
+        Ok(())
+    }
+
     fn open_git_sync(
         &self,
         repo: &std::path::Path,
@@ -3449,6 +3478,8 @@ fn tab3_commits_branches_tags_and_stashes_sections_render_fold_and_click() {
         }];
         info.stashes = vec![GitStashRow {
             name: "stash@{0}".into(),
+            index: 0,
+            sha: "d".repeat(40),
             subject: "wip stash".into(),
             author_time: now - 3600,
         }];
@@ -3555,7 +3586,20 @@ fn tab3_commits_branches_tags_and_stashes_sections_render_fold_and_click() {
         .split('\n')
         .position(|line| line.contains("stash@{0}"))
         .expect("stash row");
-    assert_eq!(hit_at(&frame, stash_row, 0), None, "stash is display only");
+    let stash_target = PanelTarget::OpenGitStash {
+        repo: std::path::PathBuf::from("/work/repo"),
+        index: 0,
+        sha: "d".repeat(40),
+    };
+    assert_eq!(hit_at(&frame, stash_row, 0), Some(&stash_target));
+    assert_eq!(
+        menu_target_at(&frame, stash_row, 0),
+        Some(&PanelTarget::StashMenu {
+            repo: std::path::PathBuf::from("/work/repo"),
+            index: 0,
+            sha: "d".repeat(40),
+        })
+    );
 
     // Folded COMMITS/BRANCHES/TAGS hide their rows but keep headings.
     let folded = HashSet::from([
@@ -4012,6 +4056,8 @@ fn tab3_repo_with_everything() -> GitHeader {
         }];
         info.stashes = vec![GitStashRow {
             name: "stash@{0}".into(),
+            index: 0,
+            sha: "d".repeat(40),
             subject: "wip stash".into(),
             author_time: now - 3600,
         }];
@@ -6222,6 +6268,153 @@ fn branch_menu_lists_and_emits_all_branch_actions() {
             branch: "origin/feature".to_string(),
             remote: true,
         }))
+    );
+}
+
+#[test]
+fn stash_menu_job_for_target_maps_rows_and_emits_all_actions() {
+    let _lock = REX_BIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut header = panel_git_repo("repo", "main", None, false);
+    if let GitHeader::Repository(info) = &mut header {
+        info.stashes = vec![GitStashRow {
+            name: "stash@{0}".into(),
+            index: 0,
+            sha: "d".repeat(40),
+            subject: "wip stash".into(),
+            author_time: 100,
+        }];
+    }
+    let model = panel_git_model(header);
+    let target = PanelTarget::StashMenu {
+        repo: std::path::PathBuf::from("/work/repo"),
+        index: 0,
+        sha: "d".repeat(40),
+    };
+    assert_eq!(
+        stash_menu_job_for_target(&target, &model),
+        Some(NativeMenuJob::Stash {
+            repo_root: std::path::PathBuf::from("/work/repo"),
+            index: 0,
+            sha: "d".repeat(40),
+        })
+    );
+    assert_eq!(
+        stash_menu_job_for_target(
+            &PanelTarget::StashMenu {
+                repo: std::path::PathBuf::from("/work/repo"),
+                index: 0,
+                sha: "e".repeat(40),
+            },
+            &model,
+        ),
+        None
+    );
+    assert_eq!(
+        stash_menu_job_for_target(&PanelTarget::FileBack, &model),
+        None
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let script = menu_rex_script(dir.path());
+    let _guard = RexBinGuard::set(&script);
+    let (registry, _registry_dir) = test_panel_registry();
+    let repo_root = std::path::PathBuf::from("/work/repo");
+    let job = NativeMenuJob::Stash {
+        repo_root: repo_root.clone(),
+        index: 0,
+        sha: "d".repeat(40),
+    };
+    for (choice, action) in [
+        (
+            "apply",
+            crate::git_workspace::stash_action::StashAction::Apply,
+        ),
+        ("pop", crate::git_workspace::stash_action::StashAction::Pop),
+        (
+            "drop",
+            crate::git_workspace::stash_action::StashAction::Drop,
+        ),
+        (
+            "branch",
+            crate::git_workspace::stash_action::StashAction::Branch,
+        ),
+    ] {
+        std::fs::write(dir.path().join("pick"), format!(r#"{{"id":"{choice}"}}"#)).unwrap();
+        let completion = run_native_menu_job_with_bin(
+            &registry,
+            script.to_str().unwrap(),
+            Some("session:s"),
+            job.clone(),
+        );
+        assert_eq!(
+            completion.effect,
+            Some(NativeMenuEffect::Stash(StashMenuEffect::Action {
+                repo_root: repo_root.clone(),
+                index: 0,
+                sha: "d".repeat(40),
+                action,
+            })),
+            "choice {choice}"
+        );
+    }
+    let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();
+    for label in ["Apply", "Pop", "Drop…", "Branch…"] {
+        assert!(calls.contains(label), "menu missing {label}: {calls}");
+    }
+    std::fs::write(dir.path().join("pick"), r#"{"id":"cancel"}"#).unwrap();
+    let cancel =
+        run_native_menu_job_with_bin(&registry, script.to_str().unwrap(), Some("session:s"), job);
+    assert_eq!(cancel.effect, None);
+}
+
+#[test]
+fn stash_action_jobs_dispatch_through_the_action_worker() {
+    let fake = std::sync::Arc::new(FakeRex::new());
+    let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+    let worker = ActionWorker::spawn(fake.clone(), wake_tx);
+    let mut gate = ActionGate::new();
+    assert!(gate.submit(
+        &worker,
+        ActionJob::OpenGitStash {
+            repo: std::path::PathBuf::from("/work/sandx"),
+            session_id: Some("session:s".to_string()),
+            index: 1,
+            sha: "d".repeat(40),
+        }
+    ));
+    let done = wait_completion(&worker, &wake_rx);
+    assert!(!done.navigation);
+    gate.complete(&done, std::time::Instant::now());
+    assert!(
+        fake.calls().iter().any(|call| call
+            == &format!(
+                "open-git-stash /work/sandx Some(\"session:s\") 1 {}",
+                "d".repeat(40)
+            )),
+        "calls: {:?}",
+        fake.calls()
+    );
+    assert!(gate.submit(
+        &worker,
+        ActionJob::OpenGitStashAction {
+            repo: std::path::PathBuf::from("/work/sandx"),
+            session_id: Some("session:s".to_string()),
+            index: 1,
+            sha: "d".repeat(40),
+            action: crate::git_workspace::stash_action::StashAction::Drop,
+        }
+    ));
+    let done = wait_completion(&worker, &wake_rx);
+    assert!(!done.navigation);
+    gate.complete(&done, std::time::Instant::now());
+    assert!(
+        fake.calls().iter().any(|call| call
+            == &format!(
+                "open-git-stash-action /work/sandx Some(\"session:s\") 1 {} Drop",
+                "d".repeat(40)
+            )),
+        "calls: {:?}",
+        fake.calls()
     );
 }
 

@@ -13,6 +13,7 @@ use rex_explorer_core::git::in_progress::InProgressKind;
 use rex_explorer_core::git::patch::{LineRef, PatchSource, WholeFileReason};
 use rex_explorer_core::git::refs::{GitRef, RefKind};
 use rex_explorer_core::git::repo::{Head, Oid, RepoPath};
+use rex_explorer_core::git::stash::{StashDetail, StashPart};
 use rex_explorer_core::git::status::FileChange;
 
 use crate::diff::{FileDiff, PatchRow, PatchView};
@@ -83,6 +84,11 @@ pub const BLAME_HEADER_ROW: usize = 3;
 pub const BLAME_ACTIONS_ROW: usize = 4;
 pub const BLAME_ERROR_ROW: usize = 5;
 pub const BLAME_LIST_START: usize = 6;
+
+pub const STASH_ACTIONS_ROW: usize = 3;
+pub const STASH_HEADER_ROW: usize = 4;
+pub const STASH_META_ROW: usize = 5;
+pub const STASH_CONTENT_START: usize = 6;
 const BRANCH_GLYPH: &str = "\u{e725}";
 const TAG_GLYPH: &str = "\u{f02b}";
 const MERGE_GLYPH: &str = "\u{f419}";
@@ -154,6 +160,16 @@ pub enum BlameAction {
     OpenDiff,
     BlameParent,
     OpenCommit,
+    Back,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StashDetailAction {
+    Apply,
+    Pop,
+    Drop,
+    Branch,
+    OpenDiff,
     Back,
 }
 
@@ -241,6 +257,7 @@ pub fn sync_disabled_reason(state: &GitWorkspaceState, action: SyncAction) -> Op
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ChangesHeaderLink {
     Worktrees,
+    Stash,
     SetUpstream,
     Sync(SyncAction),
 }
@@ -588,6 +605,7 @@ fn footer_content(state: &GitWorkspaceState, cols: usize, palette: Palette) -> S
         ViewState::Blame { .. } => {
             "Enter diff · p parent blame · b back · r refresh · q close".to_string()
         }
+        ViewState::Stash { .. } => "Enter diff · b back · r refresh · q close".to_string(),
     };
     palette.dim(&truncate_plain(&hint, width))
 }
@@ -635,9 +653,16 @@ fn plural_files(count: usize) -> String {
     }
 }
 
+fn stash_creatable(state: &GitWorkspaceState) -> bool {
+    state.changes.status.as_ref().is_some_and(|status| {
+        !status.staged.is_empty() || !status.unstaged.is_empty() || !status.untracked.is_empty()
+    })
+}
+
 fn changes_header_links(state: &GitWorkspaceState) -> Vec<(ChangesHeaderLink, &'static str, bool)> {
     let mut links = Vec::new();
     links.push((ChangesHeaderLink::Worktrees, "Worktrees", true));
+    links.push((ChangesHeaderLink::Stash, "Stash…", stash_creatable(state)));
     if matches!(state.repo.head, Head::Branch(_)) && state.repo.upstream.is_none() {
         links.push((ChangesHeaderLink::SetUpstream, "Set upstream…", true));
     }
@@ -734,6 +759,22 @@ pub fn changes_worktrees_link_at(
     spans.iter().any(|(link, start, end)| {
         *link == ChangesHeaderLink::Worktrees && col >= *start && col < *end
     })
+}
+
+/// Whether the enabled `Stash…` link in the Changes header occupies `col`.
+pub fn changes_stash_link_at(
+    state: &GitWorkspaceState,
+    cols: usize,
+    row: usize,
+    col: usize,
+) -> bool {
+    if row != CHANGES_HEADER_ROW || !stash_creatable(state) {
+        return false;
+    }
+    let (_, spans) = changes_header_layout(state, cols, Palette::new(ColorDepth::None));
+    spans
+        .iter()
+        .any(|(link, start, end)| *link == ChangesHeaderLink::Stash && col >= *start && col < *end)
 }
 
 /// Whether the `Set upstream…` link in the Changes header occupies `col`.
@@ -4842,6 +4883,444 @@ fn blame_body(
     out
 }
 
+fn stash_part_label(part: StashPart) -> &'static str {
+    match part {
+        StashPart::Staged => "Staged",
+        StashPart::Unstaged => "Unstaged",
+        StashPart::Untracked => "Untracked",
+    }
+}
+
+fn stash_part_changes(detail: &StashDetail, part: StashPart) -> &[FileChange] {
+    match part {
+        StashPart::Staged => &detail.staged,
+        StashPart::Unstaged => &detail.unstaged,
+        StashPart::Untracked => &detail.untracked,
+    }
+}
+
+fn stash_action_list(state: &GitWorkspaceState) -> Vec<(StashDetailAction, &'static str, bool)> {
+    let has_detail = state.stash.detail.is_some();
+    let has_file = state.stash_diff_target().is_some();
+    vec![
+        (StashDetailAction::Apply, "Apply", has_detail),
+        (StashDetailAction::Pop, "Pop", has_detail),
+        (StashDetailAction::Drop, "Drop…", has_detail),
+        (StashDetailAction::Branch, "Branch…", has_detail),
+        (StashDetailAction::OpenDiff, "Open diff", has_file),
+        (StashDetailAction::Back, "Back", true),
+    ]
+}
+
+fn stash_actions_layout(
+    state: &GitWorkspaceState,
+    cols: usize,
+    palette: Palette,
+) -> (String, Vec<(StashDetailAction, usize, usize)>) {
+    let width = content_width(cols);
+    let pad = pad_len(cols);
+    let max_col = pad + width;
+    let mut content = String::new();
+    let mut spans = Vec::new();
+    let mut col = pad;
+    let actions = stash_action_list(state);
+    let total = actions.len();
+    for (index, (action, label, enabled)) in actions.iter().enumerate() {
+        let len = chars_len(label);
+        let sep_len = if index + 1 < total { 3 } else { 0 };
+        if col + len + sep_len > max_col {
+            break;
+        }
+        spans.push((*action, col, col + len));
+        if *enabled {
+            if matches!(
+                action,
+                StashDetailAction::OpenDiff | StashDetailAction::Branch | StashDetailAction::Back
+            ) {
+                content.push_str(&palette.accent(label));
+            } else {
+                content.push_str(label);
+            }
+        } else {
+            content.push_str(&palette.dim(label));
+        }
+        col += len;
+        if index + 1 < total {
+            content.push_str(&palette.dim(" · "));
+            col += 3;
+        }
+    }
+    (content, spans)
+}
+
+pub fn stash_action_at(
+    state: &GitWorkspaceState,
+    cols: usize,
+    row: usize,
+    col: usize,
+) -> Option<StashDetailAction> {
+    if row != STASH_ACTIONS_ROW {
+        return None;
+    }
+    let (_, spans) = stash_actions_layout(state, cols, Palette::new(ColorDepth::None));
+    spans
+        .into_iter()
+        .find(|(action, start, end)| {
+            col >= *start
+                && col < *end
+                && stash_action_list(state)
+                    .iter()
+                    .any(|(candidate, _, enabled)| candidate == action && *enabled)
+        })
+        .map(|(action, _, _)| action)
+}
+
+enum StashLine {
+    Group(StashPart),
+    File(StashPart, RepoPath),
+    Empty,
+    Blank,
+    PreviewHeading(StashPart, RepoPath),
+}
+
+struct StashLayout {
+    prefix: Vec<StashLine>,
+    preview_start: usize,
+    preview_count: usize,
+    total: usize,
+}
+
+fn stash_layout(state: &GitWorkspaceState, _cols: usize) -> StashLayout {
+    let Some(detail) = &state.stash.detail else {
+        return StashLayout {
+            prefix: Vec::new(),
+            preview_start: 0,
+            preview_count: 0,
+            total: 0,
+        };
+    };
+    let mut prefix = Vec::new();
+    for part in [StashPart::Staged, StashPart::Unstaged, StashPart::Untracked] {
+        let changes = stash_part_changes(detail, part);
+        if changes.is_empty() {
+            continue;
+        }
+        prefix.push(StashLine::Group(part));
+        for change in changes {
+            prefix.push(StashLine::File(part, change.path.clone()));
+        }
+    }
+    if prefix.is_empty() {
+        prefix.push(StashLine::Empty);
+    }
+    let selected = state
+        .selected_stash_file()
+        .map(|(part, change)| (part, change.path.clone()));
+    if let Some((part, path)) = &selected {
+        prefix.push(StashLine::Blank);
+        prefix.push(StashLine::PreviewHeading(*part, path.clone()));
+    }
+    let preview_start = prefix.len();
+    let preview_count = if selected.is_some() {
+        if state.stash.preview.loading || state.stash.preview.error.is_some() {
+            1
+        } else {
+            match &state.stash.preview.file {
+                Some(file) if !file.lines.is_empty() => file.lines.len(),
+                _ => 1,
+            }
+        }
+    } else {
+        0
+    };
+    let total = preview_start + preview_count;
+    StashLayout {
+        prefix,
+        preview_start,
+        preview_count,
+        total,
+    }
+}
+
+pub fn stash_content_height(rows: usize) -> usize {
+    let rows = rows.max(1);
+    let body_rows = if rows >= 2 { rows - 1 } else { rows };
+    body_rows.saturating_sub(STASH_CONTENT_START)
+}
+
+pub fn stash_file_at(
+    state: &GitWorkspaceState,
+    cols: usize,
+    rows: usize,
+    row: usize,
+) -> Option<(StashPart, RepoPath)> {
+    if row < STASH_CONTENT_START {
+        return None;
+    }
+    let height = stash_content_height(rows);
+    let offset = row - STASH_CONTENT_START;
+    if offset >= height {
+        return None;
+    }
+    let scroll = match &state.view {
+        ViewState::Stash { scroll, .. } => *scroll,
+        _ => 0,
+    };
+    let logical = scroll + offset;
+    let layout = stash_layout(state, cols);
+    match layout.prefix.get(logical) {
+        Some(StashLine::File(part, path)) => Some((*part, path.clone())),
+        _ => None,
+    }
+}
+
+/// Scroll offset that keeps the selected stash file inside the visible
+/// content window.
+pub fn stash_selection_scroll(
+    state: &GitWorkspaceState,
+    cols: usize,
+    rows: usize,
+) -> Option<usize> {
+    let height = stash_content_height(rows);
+    if height == 0 {
+        return None;
+    }
+    let (part, path) = state
+        .selected_stash_file()
+        .map(|(part, change)| (part, change.path.clone()))?;
+    let layout = stash_layout(state, cols);
+    let index = layout.prefix.iter().position(|line| {
+        matches!(line, StashLine::File(candidate, file) if *candidate == part && *file == path)
+    })?;
+    let scroll = match &state.view {
+        ViewState::Stash { scroll, .. } => *scroll,
+        _ => 0,
+    };
+    Some(if index < scroll {
+        index
+    } else if index >= scroll + height {
+        index + 1 - height
+    } else {
+        scroll
+    })
+}
+
+fn stash_header_content(state: &GitWorkspaceState, cols: usize, palette: Palette) -> String {
+    let width = content_width(cols);
+    let index = match &state.view {
+        ViewState::Stash { index, .. } => *index,
+        _ => 0,
+    };
+    let name = format!("stash@{{{index}}}");
+    let text = match &state.stash.detail {
+        Some(detail) => {
+            let message = sanitize_terminal_line(&detail.message);
+            format!("{name}  {message}")
+        }
+        None if state.stash.loading => "Loading stash…".to_string(),
+        None => name,
+    };
+    if state.stash.detail.is_some() {
+        palette.bold(&truncate_plain(&text, width))
+    } else if state.stash.loading {
+        palette.dim(&truncate_plain(&text, width))
+    } else {
+        palette.bold(&truncate_plain(&text, width))
+    }
+}
+
+fn stash_meta_content(state: &GitWorkspaceState, cols: usize, palette: Palette) -> String {
+    let width = content_width(cols);
+    if let Some(error) = &state.stash.error {
+        let text = sanitize_terminal_line(error);
+        return palette.notice(
+            NoticeKind::Error,
+            &truncate_plain(&format!("error: {text}"), width),
+        );
+    }
+    let Some(detail) = &state.stash.detail else {
+        return String::new();
+    };
+    let mut out = String::new();
+    let mut used = 0usize;
+    let branch = detail
+        .branch
+        .as_deref()
+        .map(sanitize_terminal_line)
+        .unwrap_or_else(|| "(detached)".to_string());
+    push_fitted(palette, &mut out, &mut used, width, "branch ", Style::Meta);
+    push_fitted(
+        palette,
+        &mut out,
+        &mut used,
+        width,
+        &branch,
+        Style::Branch { head: false },
+    );
+    push_fitted(palette, &mut out, &mut used, width, " · ", Style::Meta);
+    push_fitted(
+        palette,
+        &mut out,
+        &mut used,
+        width,
+        &format_date(detail.author_time),
+        Style::Meta,
+    );
+    push_fitted(palette, &mut out, &mut used, width, " · ", Style::Meta);
+    push_fitted(palette, &mut out, &mut used, width, "base ", Style::Meta);
+    push_fitted(
+        palette,
+        &mut out,
+        &mut used,
+        width,
+        &short_sha(&detail.base),
+        Style::Sha,
+    );
+    push_fitted(palette, &mut out, &mut used, width, " · ", Style::Meta);
+    push_fitted(
+        palette,
+        &mut out,
+        &mut used,
+        width,
+        &short_sha(&detail.sha),
+        Style::Sha,
+    );
+    out
+}
+
+fn stash_body(
+    state: &GitWorkspaceState,
+    cols: usize,
+    rows: usize,
+    palette: Palette,
+) -> Vec<String> {
+    let rows = rows.max(1);
+    let body_rows = if rows >= 2 { rows - 1 } else { rows };
+    let target = body_rows.saturating_sub(STASH_ACTIONS_ROW);
+    if target == 0 {
+        return Vec::new();
+    }
+    let width = content_width(cols);
+    let mut out: Vec<String> = Vec::with_capacity(target);
+    let (actions, _) = stash_actions_layout(state, cols, palette);
+    out.push(actions);
+    out.push(stash_header_content(state, cols, palette));
+    out.push(stash_meta_content(state, cols, palette));
+    let Some(detail) = state.stash.detail.as_ref() else {
+        if !state.stash.loading && state.stash.error.is_none() && out.len() < target {
+            out.push(palette.dim(&truncate_plain(
+                "The stash may have been dropped or the repository changed.",
+                width,
+            )));
+        }
+        while out.len() < target {
+            out.push(String::new());
+        }
+        out.truncate(target);
+        return out;
+    };
+    let layout = stash_layout(state, cols);
+    let content_rows = target.saturating_sub(out.len());
+    let scroll = match &state.view {
+        ViewState::Stash { scroll, .. } => *scroll,
+        _ => 0,
+    };
+    let preview = &state.stash.preview;
+    let mut preview_cache: Vec<(usize, String)> = Vec::new();
+    if layout.preview_count > 0
+        && !preview.loading
+        && preview.error.is_none()
+        && let Some(file) = &preview.file
+    {
+        let start = scroll.max(layout.preview_start);
+        let end = (scroll + content_rows).min(layout.preview_start + layout.preview_count);
+        if start < end {
+            let offset = start - layout.preview_start;
+            let count = end - start;
+            let color = palette.depth() != ColorDepth::None;
+            let painted = crate::viewer::paint_diff_rows(
+                &file.header_path(),
+                &file.lines,
+                offset,
+                count,
+                color,
+            );
+            for (index, line) in painted.into_iter().enumerate() {
+                preview_cache.push((start + index, crate::viewer::clip_line(&line, width)));
+            }
+        }
+    }
+    let selected = state
+        .selected_stash_file()
+        .map(|(part, change)| (part, change.path.clone()));
+    for offset in 0..content_rows {
+        let logical = scroll + offset;
+        if logical >= layout.total {
+            out.push(String::new());
+            continue;
+        }
+        let line = if logical < layout.prefix.len() {
+            match &layout.prefix[logical] {
+                StashLine::Group(part) => {
+                    let count = stash_part_changes(detail, *part).len();
+                    palette.meta(&truncate_plain(
+                        &format!("{} ({count})", stash_part_label(*part)),
+                        width,
+                    ))
+                }
+                StashLine::File(part, path) => stash_part_changes(detail, *part)
+                    .iter()
+                    .find(|change| &change.path == path)
+                    .map(|change| {
+                        let is_selected = selected.as_ref() == Some(&(*part, change.path.clone()));
+                        commit_file_row(change, width, is_selected, palette)
+                    })
+                    .unwrap_or_default(),
+                StashLine::Empty => palette.dim(&truncate_plain("No changed files", width)),
+                StashLine::Blank => String::new(),
+                StashLine::PreviewHeading(part, path) => {
+                    let text = sanitize_terminal_line(&format!(
+                        "Diff · {} ({})",
+                        path.display_lossy(),
+                        stash_part_label(*part)
+                    ));
+                    let mut line = palette.meta(&truncate_plain(&text, width));
+                    if let Some(file) = &preview.file {
+                        let stats = format!("  +{} −{}", file.additions, file.deletions);
+                        if chars_len(&text) + chars_len(&stats) <= width {
+                            line.push_str(&palette.plus(&format!("  +{}", file.additions)));
+                            line.push(' ');
+                            line.push_str(&palette.minus(&format!("−{}", file.deletions)));
+                        }
+                    }
+                    line
+                }
+            }
+        } else if let Some((_, line)) = preview_cache.iter().find(|(index, _)| *index == logical) {
+            line.clone()
+        } else if preview.loading {
+            palette.dim(&truncate_plain("Loading diff…", width))
+        } else if let Some(error) = &preview.error {
+            let text = sanitize_terminal_line(error);
+            palette.notice(NoticeKind::Error, &truncate_plain(&text, width))
+        } else if preview
+            .file
+            .as_ref()
+            .is_some_and(|file| !file.lines.is_empty())
+        {
+            String::new()
+        } else {
+            palette.dim(&truncate_plain("No diff to show", width))
+        };
+        out.push(line);
+    }
+    while out.len() < target {
+        out.push(String::new());
+    }
+    out.truncate(target);
+    out
+}
+
 /// Render one full frame at `cols` x `rows`. The frame starts with a clear +
 /// home cursor, then one row per line ending in `ESC[K`.
 pub fn render_frame(state: &GitWorkspaceState, cols: usize, rows: usize, color: bool) -> String {
@@ -4926,6 +5405,16 @@ pub fn render_frame_with_palette(
         }
     } else if matches!(state.view, ViewState::Blame { .. }) {
         for content in blame_body(state, cols, rows, palette) {
+            if body.len() >= body_rows {
+                break;
+            }
+            body.push(finish_row(&content, cols));
+        }
+        while body.len() < body_rows {
+            body.push(finish_row("", cols));
+        }
+    } else if matches!(state.view, ViewState::Stash { .. }) {
+        for content in stash_body(state, cols, rows, palette) {
             if body.len() >= body_rows {
                 break;
             }
@@ -8194,6 +8683,222 @@ mod branch_compare_view_tests {
         );
         assert!(text.contains("feature.txt"), "{text}");
         assert!(text.contains("main.txt"), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod stash_view_tests {
+    use super::*;
+    use crate::diff::{DiffKind, DiffLine, FileDiff};
+    use crate::git_workspace::state::{ChangesFilter, ChangesState, DiffPreview, StashState};
+    use rex_explorer_core::git::repo::{Head, RepositoryContext};
+    use rex_explorer_core::git::stash::{StashDetail, StashPart};
+    use rex_explorer_core::git::status::{ChangeKind, FileChange, GitStatus};
+    use std::path::PathBuf;
+
+    fn oid(c: char) -> Oid {
+        Oid::new(&c.to_string().repeat(40)).unwrap()
+    }
+
+    fn change(path: &str, kind: ChangeKind) -> FileChange {
+        FileChange {
+            path: RepoPath::new(path).unwrap(),
+            old_path: None,
+            kind,
+            additions: Some(1),
+            deletions: Some(1),
+            binary: false,
+        }
+    }
+
+    fn repo_ctx() -> RepositoryContext {
+        RepositoryContext {
+            root: PathBuf::from("/tmp/myrepo"),
+            git_dir: PathBuf::from("/tmp/myrepo/.git"),
+            head: Head::Branch("main".into()),
+            upstream: None,
+        }
+    }
+
+    fn stash_state() -> GitWorkspaceState {
+        let detail = StashDetail {
+            name: "stash@{0}".into(),
+            index: 0,
+            sha: oid('d'),
+            message: "wip work".into(),
+            branch: Some("feature/x".into()),
+            author_time: 1_704_067_200,
+            base: oid('a'),
+            index_commit: oid('b'),
+            untracked_commit: Some(oid('e')),
+            staged: vec![change("a.rs", ChangeKind::Modified)],
+            unstaged: vec![change("b.rs", ChangeKind::Modified)],
+            untracked: vec![change("new.rs", ChangeKind::Added)],
+        };
+        let mut state = GitWorkspaceState::with_view(
+            repo_ctx(),
+            ViewState::Stash {
+                index: 0,
+                sha: oid('d'),
+                selected: None,
+                scroll: 0,
+            },
+        );
+        state.stash = StashState {
+            index: Some(0),
+            sha: Some(oid('d')),
+            detail: Some(detail),
+            loading: false,
+            error: None,
+            generation: Some(0),
+            preview: DiffPreview {
+                file: Some(FileDiff {
+                    rel: "a.rs".into(),
+                    old_rel: None,
+                    lines: vec![
+                        DiffLine {
+                            kind: DiffKind::HunkHeader,
+                            old_no: None,
+                            new_no: None,
+                            text: "@@ -1,1 +1,1 @@".into(),
+                        },
+                        DiffLine {
+                            kind: DiffKind::Added,
+                            old_no: None,
+                            new_no: Some(1),
+                            text: "let added = 1;".into(),
+                        },
+                    ],
+                    additions: 1,
+                    deletions: 0,
+                }),
+                patch: None,
+                loading: false,
+                error: None,
+                side: None,
+                path: Some(RepoPath::new("a.rs").unwrap()),
+            },
+        };
+        state.resolve_stash_selection();
+        state
+    }
+
+    fn rows_of(frame: &str) -> Vec<String> {
+        frame
+            .strip_prefix(CLEAR)
+            .unwrap_or(frame)
+            .split("\r\n")
+            .map(|row| row.trim_end_matches("\x1b[K").to_string())
+            .collect()
+    }
+
+    #[test]
+    fn stash_detail_renders_metadata_parts_preview_and_hit_tests() {
+        let state = stash_state();
+        let frame = render_frame(&state, 100, 30, false);
+        let plain = rows_of(&frame).join("\n");
+        assert!(plain.contains("Stash Detail"), "{plain}");
+        assert!(plain.contains("stash@{0}  wip work"), "{plain}");
+        assert!(plain.contains("branch feature/x"), "{plain}");
+        assert!(plain.contains("base aaaaaaa"), "{plain}");
+        assert!(plain.contains("2024-01-01"), "{plain}");
+        assert!(plain.contains("Staged (1)"), "{plain}");
+        assert!(plain.contains("Unstaged (1)"), "{plain}");
+        assert!(plain.contains("Untracked (1)"), "{plain}");
+        assert!(plain.contains("a.rs"), "{plain}");
+        assert!(plain.contains("b.rs"), "{plain}");
+        assert!(plain.contains("new.rs"), "{plain}");
+        assert!(plain.contains("Diff · a.rs (Staged)"), "{plain}");
+        assert!(plain.contains("let added = 1;"), "{plain}");
+
+        let actions = rows_of(&frame)[STASH_ACTIONS_ROW].clone();
+        for label in ["Apply", "Pop", "Drop…", "Branch…", "Open diff", "Back"] {
+            let byte = actions
+                .find(label)
+                .unwrap_or_else(|| panic!("missing {label}"));
+            let col = actions[..byte].chars().count();
+            assert!(
+                stash_action_at(&state, 100, STASH_ACTIONS_ROW, col).is_some(),
+                "hit test {label}"
+            );
+        }
+        let rows = rows_of(&frame);
+        let b_row = rows.iter().position(|row| row.contains("b.rs")).unwrap();
+        assert_eq!(
+            stash_file_at(&state, 100, 30, b_row),
+            Some((StashPart::Unstaged, RepoPath::new("b.rs").unwrap()))
+        );
+        let new_row = rows.iter().position(|row| row.contains("new.rs")).unwrap();
+        assert_eq!(
+            stash_file_at(&state, 100, 30, new_row),
+            Some((StashPart::Untracked, RepoPath::new("new.rs").unwrap()))
+        );
+        assert_eq!(stash_file_at(&state, 100, 30, STASH_ACTIONS_ROW), None);
+
+        let (pair, path, _) = state.stash_diff_target().unwrap();
+        assert_eq!(path, RepoPath::new("a.rs").unwrap());
+        assert_eq!(
+            pair,
+            state
+                .stash
+                .detail
+                .as_ref()
+                .unwrap()
+                .diff_pair(StashPart::Staged)
+                .unwrap()
+        );
+
+        let mut moved = state.clone();
+        assert!(moved.move_stash_file_selection(1));
+        let (_, path, _) = moved.stash_diff_target().unwrap();
+        assert_eq!(path, RepoPath::new("b.rs").unwrap());
+        assert!(stash_selection_scroll(&moved, 100, 30).is_some());
+    }
+
+    #[test]
+    fn changes_header_stash_link_is_hit_testable_and_disabled_when_clean() {
+        let mut state = GitWorkspaceState::with_view(
+            repo_ctx(),
+            ViewState::Changes {
+                filter: ChangesFilter::All,
+                selected: None,
+                scroll: 0,
+            },
+        );
+        state.changes = ChangesState {
+            status: Some(GitStatus {
+                staged: vec![],
+                unstaged: vec![change("a.rs", ChangeKind::Modified)],
+                untracked: vec![],
+                conflicted: vec![],
+            }),
+            ..Default::default()
+        };
+        let frame = render_frame(&state, 100, 20, false);
+        let header = rows_of(&frame)[CHANGES_HEADER_ROW].clone();
+        let byte = header.find("Stash…").expect("stash link");
+        let col = header[..byte].chars().count();
+        assert!(changes_stash_link_at(&state, 100, CHANGES_HEADER_ROW, col));
+        assert!(!changes_stash_link_at(
+            &state,
+            100,
+            CHANGES_HEADER_ROW,
+            col.saturating_sub(1)
+        ));
+
+        state.changes.status = Some(GitStatus {
+            staged: vec![],
+            unstaged: vec![],
+            untracked: vec![],
+            conflicted: vec![],
+        });
+        let frame = render_frame(&state, 100, 20, false);
+        let header = rows_of(&frame)[CHANGES_HEADER_ROW].clone();
+        let byte = header
+            .find("Stash…")
+            .expect("disabled stash link still shown");
+        let col = header[..byte].chars().count();
+        assert!(!changes_stash_link_at(&state, 100, CHANGES_HEADER_ROW, col));
     }
 }
 

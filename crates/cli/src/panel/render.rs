@@ -110,6 +110,18 @@ pub enum PanelTarget {
     },
     /// Open the Git workspace's Commit Graph view (selecting HEAD).
     OpenGitGraph { repo: std::path::PathBuf },
+    /// Clicking a Tab3 STASHES row opens the workspace Stash Detail view.
+    OpenGitStash {
+        repo: std::path::PathBuf,
+        index: usize,
+        sha: String,
+    },
+    /// Right-click/menu target for a Tab3 stash row.
+    StashMenu {
+        repo: std::path::PathBuf,
+        index: usize,
+        sha: String,
+    },
     /// Clicking a Tab3 WORKTREES row switches the workspace to that worktree.
     OpenGitWorktree { repo: std::path::PathBuf },
     /// Clicking the Tab3 WORKTREES heading opens the workspace Worktrees view.
@@ -2876,7 +2888,23 @@ pub(crate) fn render_git(
                         "  {}  {}  {rel}",
                         stash.name, stash.subject
                     ));
+                    let row_index = lines.len();
                     lines.push(palette.dim(&cut_to(&plain, width)));
+                    hits.push(
+                        HitRow::whole_row(
+                            row_index,
+                            PanelTarget::OpenGitStash {
+                                repo: info.root.clone(),
+                                index: stash.index,
+                                sha: stash.sha.clone(),
+                            },
+                        )
+                        .with_menu_target(Some(PanelTarget::StashMenu {
+                            repo: info.root.clone(),
+                            index: stash.index,
+                            sha: stash.sha.clone(),
+                        })),
+                    );
                 }
             }
         }

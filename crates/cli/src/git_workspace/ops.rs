@@ -30,6 +30,9 @@ use rex_explorer_core::git::patch::{
 };
 use rex_explorer_core::git::refs::{GitRef, refs};
 use rex_explorer_core::git::repo::{Head, Oid, RepoPath, RepositoryContext, discover, is_shallow};
+use rex_explorer_core::git::stash::{
+    self, StashApplyOutcome, StashCreateKind, StashDetail, StashPopOutcome, StashRef,
+};
 use rex_explorer_core::git::status::{FileChange, GitStatus, status};
 use rex_explorer_core::git::sync::{self, PullOutcome, PullStrategy, SyncOptions};
 use rex_explorer_core::git::worktree::{
@@ -43,6 +46,7 @@ use serde_json::{Value, json};
 use crate::diff::PatchView;
 
 use super::socket;
+use super::stash_action::StashAction;
 use super::state::{
     ChangesSide, GitWorkspaceState, GraphSearch, ViewState, WorktreeRow, short_oid,
 };
@@ -261,12 +265,37 @@ pub enum WriteJob {
         onto: String,
         confirm_pushed_rewrite: bool,
     },
+    CreateStash {
+        repo: RepositoryContext,
+        kind: StashCreateKind,
+        message: String,
+    },
+    ApplyStash {
+        repo: RepositoryContext,
+        expected: StashRef,
+        restore_index: bool,
+    },
+    PopStash {
+        repo: RepositoryContext,
+        expected: StashRef,
+        restore_index: bool,
+    },
+    DropStash {
+        repo: RepositoryContext,
+        expected: StashRef,
+    },
+    BranchFromStash {
+        repo: RepositoryContext,
+        name: String,
+        expected: StashRef,
+    },
 }
 
 /// Follow-up the pane should start after a completed write.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WriteFollowUp {
     PullDiverged { ahead: u32, behind: u32 },
+    StashRemoved,
 }
 
 /// Failure of one queued write, keeping diverged pulls structured.
@@ -316,7 +345,23 @@ impl WriteJob {
             | WriteJob::SetUpstream { repo, .. }
             | WriteJob::UnsetUpstream { repo, .. }
             | WriteJob::Merge { repo, .. }
-            | WriteJob::Rebase { repo, .. } => &repo.root,
+            | WriteJob::Rebase { repo, .. }
+            | WriteJob::CreateStash { repo, .. }
+            | WriteJob::ApplyStash { repo, .. }
+            | WriteJob::PopStash { repo, .. }
+            | WriteJob::DropStash { repo, .. }
+            | WriteJob::BranchFromStash { repo, .. } => &repo.root,
+        }
+    }
+
+    /// Follow-up for a successful write (stash pop/drop/branch remove the
+    /// entry the Stash Detail view is showing).
+    pub fn follow_up(&self) -> Option<WriteFollowUp> {
+        match self {
+            WriteJob::PopStash { .. }
+            | WriteJob::DropStash { .. }
+            | WriteJob::BranchFromStash { .. } => Some(WriteFollowUp::StashRemoved),
+            _ => None,
         }
     }
 
@@ -425,6 +470,41 @@ impl WriteJob {
             }
             WriteJob::Merge { branch, .. } => format!("merged {branch}"),
             WriteJob::Rebase { onto, .. } => format!("rebased onto {onto}"),
+            WriteJob::CreateStash { kind, .. } => match kind {
+                StashCreateKind::Tracked => "stashed tracked changes".to_string(),
+                StashCreateKind::IncludeUntracked => {
+                    "stashed changes including untracked".to_string()
+                }
+                StashCreateKind::StagedOnly => "stashed staged changes".to_string(),
+            },
+            WriteJob::ApplyStash {
+                expected,
+                restore_index,
+                ..
+            } => {
+                if *restore_index {
+                    format!("applied {} (staged state restored)", expected.name())
+                } else {
+                    format!("applied {}", expected.name())
+                }
+            }
+            WriteJob::PopStash {
+                expected,
+                restore_index,
+                ..
+            } => {
+                if *restore_index {
+                    format!("popped {} (staged state restored)", expected.name())
+                } else {
+                    format!("popped {}", expected.name())
+                }
+            }
+            WriteJob::DropStash { expected, .. } => {
+                format!("dropped {} ({})", expected.name(), short_oid(&expected.sha))
+            }
+            WriteJob::BranchFromStash { name, expected, .. } => {
+                format!("created branch {name} from {}", expected.name())
+            }
         }
     }
 
@@ -552,6 +632,52 @@ impl WriteJob {
                 Ok(RebaseOutcome::Rebased) => Ok(label.clone()),
                 Err(error) => Err(WriteError::Message(format_branch_operation_error(error))),
             },
+            WriteJob::CreateStash {
+                repo,
+                kind,
+                message,
+            } => stash::create_stash(&repo, kind, &message)
+                .map(|_| label.clone())
+                .map_err(|error| WriteError::Message(format_plain_error(error))),
+            WriteJob::ApplyStash {
+                repo,
+                expected,
+                restore_index,
+            } => match stash::apply_stash(&repo, &expected, restore_index) {
+                Ok(StashApplyOutcome::Applied) => Ok(label.clone()),
+                Ok(StashApplyOutcome::Conflicts { paths, stash_kept }) => Err(WriteError::Message(
+                    stash_apply_conflict_notice(&expected, &paths, stash_kept),
+                )),
+                Err(error) => Err(WriteError::Message(format_plain_error(error))),
+            },
+            WriteJob::PopStash {
+                repo,
+                expected,
+                restore_index,
+            } => match stash::pop_stash(&repo, &expected, restore_index) {
+                Ok(StashPopOutcome::Popped) => Ok(label.clone()),
+                Ok(StashPopOutcome::Conflicts { paths, stash_kept }) => Err(WriteError::Message(
+                    stash_pop_conflict_notice(&expected, &paths, stash_kept),
+                )),
+                Err(error) => Err(WriteError::Message(format_plain_error(error))),
+            },
+            WriteJob::DropStash { repo, expected } => stash::drop_stash(&repo, &expected)
+                .map(|()| label.clone())
+                .map_err(|error| WriteError::Message(format_plain_error(error))),
+            WriteJob::BranchFromStash {
+                repo,
+                name,
+                expected,
+            } => stash::branch_from_stash(&repo, &name, &expected)
+                .map(|()| label.clone())
+                .map_err(|error| {
+                    WriteError::Message(match error {
+                        GitError::Conflict { .. } => {
+                            "conflict — resolve the files in Changes".to_string()
+                        }
+                        other => format_plain_error(other),
+                    })
+                }),
             WriteJob::Push {
                 repo,
                 remote,
@@ -643,7 +769,12 @@ impl WriteJob {
                 | WriteJob::SetUpstream { .. }
                 | WriteJob::UnsetUpstream { .. }
                 | WriteJob::Merge { .. }
-                | WriteJob::Rebase { .. } => unreachable!("handled above"),
+                | WriteJob::Rebase { .. }
+                | WriteJob::CreateStash { .. }
+                | WriteJob::ApplyStash { .. }
+                | WriteJob::PopStash { .. }
+                | WriteJob::DropStash { .. }
+                | WriteJob::BranchFromStash { .. } => unreachable!("handled above"),
             }),
         }
     }
@@ -667,6 +798,43 @@ fn format_branch_operation_error(error: GitError) -> String {
         }
         other => format_checkout_error(other),
     }
+}
+
+fn conflict_paths_label(paths: &[RepoPath]) -> String {
+    let names: Vec<String> = paths.iter().take(3).map(RepoPath::display_lossy).collect();
+    let mut text = names.join(", ");
+    if paths.len() > 3 {
+        text.push_str(&format!(" (+{} more)", paths.len() - 3));
+    }
+    text
+}
+
+fn stash_apply_conflict_notice(
+    expected: &StashRef,
+    paths: &[RepoPath],
+    stash_kept: bool,
+) -> String {
+    let kept = if stash_kept {
+        format!("{} kept", expected.name())
+    } else {
+        format!("{} is no longer in the stash list", expected.name())
+    };
+    format!(
+        "stash applied with conflicts — resolve {} in Changes; {kept}",
+        conflict_paths_label(paths)
+    )
+}
+
+fn stash_pop_conflict_notice(expected: &StashRef, paths: &[RepoPath], stash_kept: bool) -> String {
+    let kept = if stash_kept {
+        format!("{} kept (git keeps the stash on conflict)", expected.name())
+    } else {
+        format!("{} is no longer in the stash list", expected.name())
+    };
+    format!(
+        "stash pop conflicts — resolve {} in Changes; {kept}",
+        conflict_paths_label(paths)
+    )
 }
 
 fn format_amend_error(error: GitError) -> String {
@@ -749,8 +917,9 @@ impl GitWriter {
             while let Ok(job) = job_rx.recv() {
                 let fallback = job.label();
                 let switch_to = job.switch_target();
+                let success_follow_up = job.follow_up();
                 let (label, result, follow_up) = match run_locked(job) {
-                    Ok(label) => (label.clone(), Ok(()), None),
+                    Ok(label) => (label.clone(), Ok(()), success_follow_up),
                     Err(WriteError::Diverged { ahead, behind }) => (
                         fallback,
                         Err(WriteError::Diverged { ahead, behind }.to_string()),
@@ -936,6 +1105,11 @@ pub enum ReadJob {
         rev: Option<Oid>,
         cancel: CancelToken,
     },
+    StashDetail {
+        generation: u64,
+        repo: RepositoryContext,
+        index: usize,
+    },
 }
 
 /// Result of one background read.
@@ -1025,6 +1199,12 @@ pub enum ReadResult {
         path: RepoPath,
         rev: Option<Oid>,
         result: Result<Blame, String>,
+    },
+    StashDetail {
+        generation: u64,
+        repo_root: PathBuf,
+        index: usize,
+        result: Result<StashDetail, String>,
     },
 }
 
@@ -1283,6 +1463,20 @@ fn run_read_job(job: ReadJob) -> ReadResult {
                 repo_root,
                 path,
                 rev,
+                result,
+            }
+        }
+        ReadJob::StashDetail {
+            generation,
+            repo,
+            index,
+        } => {
+            let repo_root = repo.root.clone();
+            let result = stash::stash_detail(&repo, index).map_err(|error| error.to_string());
+            ReadResult::StashDetail {
+                generation,
+                repo_root,
+                index,
                 result,
             }
         }
@@ -1560,8 +1754,12 @@ pub fn finish_write(state: &mut GitWorkspaceState, completion: WriteCompletion, 
         Ok(()) => state.op.set_notice(true, completion.label, now),
         Err(error) => state.op.set_notice(false, error, now),
     }
-    if let Some(WriteFollowUp::PullDiverged { ahead, behind }) = completion.follow_up {
-        state.op.pending_pull_diverged = Some((ahead, behind));
+    match completion.follow_up {
+        Some(WriteFollowUp::PullDiverged { ahead, behind }) => {
+            state.op.pending_pull_diverged = Some((ahead, behind));
+        }
+        Some(WriteFollowUp::StashRemoved) if ok => state.leave_stash_view(),
+        _ => {}
     }
     if ok
         && let Some(path) = completion.switch_to
@@ -2487,6 +2685,29 @@ pub fn run_input_with_bin(bin: &str, session: &str, request: &InputRequest) -> O
     Some(text.to_string())
 }
 
+/// Input dialog where an empty answer is meaningful (an optional stash
+/// message): returns `Some("")` for empty text and `None` only for cancel,
+/// `why`, or a failed call.
+pub fn run_optional_input_with_bin(
+    bin: &str,
+    session: &str,
+    request: &InputRequest,
+) -> Option<String> {
+    let args = json!({
+        "title": request.title,
+        "placeholder": request.placeholder,
+        "value": request.value,
+    });
+    let value = rex_do_json(bin, session, "explorer_git_input", &args)?;
+    if why_set(&value) {
+        return None;
+    }
+    value
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
 pub fn run_input(session: &str, request: &InputRequest) -> Option<String> {
     run_input_with_bin(&resolve_rex_bin(), session, request)
 }
@@ -2812,6 +3033,117 @@ pub fn rebase_pushed_confirmation(plan: &branch::RebasePlan) -> ConfirmRequest {
     }
 }
 
+/// Picker for what a new stash includes. `Stash staged only` is hidden
+/// when the repository's git is older than 2.35.
+pub fn stash_create_request(staged_supported: bool) -> PickRequest {
+    let mut options = vec![
+        (
+            "tracked".to_string(),
+            StashCreateKind::Tracked.label().to_string(),
+        ),
+        (
+            "untracked".to_string(),
+            StashCreateKind::IncludeUntracked.label().to_string(),
+        ),
+    ];
+    if staged_supported {
+        options.push((
+            "staged".to_string(),
+            StashCreateKind::StagedOnly.label().to_string(),
+        ));
+    }
+    PickRequest {
+        title: "Stash changes".to_string(),
+        detail: Some("Choose what to include".to_string()),
+        options,
+    }
+}
+
+/// Optional message input for a new stash. An empty answer still creates
+/// the stash; only cancelling aborts.
+pub fn stash_message_request() -> InputRequest {
+    InputRequest {
+        title: "Stash message (optional)".to_string(),
+        placeholder: Some("Describe the stash".to_string()),
+        value: None,
+    }
+}
+
+/// Picker offering a plain apply or restoring the staged state (`--index`).
+pub fn stash_apply_request(detail: &StashDetail) -> PickRequest {
+    PickRequest {
+        title: format!("Apply stash@{{{}}}?", detail.index),
+        detail: Some(format!(
+            "{} · {}",
+            clean_text(&detail.message),
+            short_oid(&detail.sha)
+        )),
+        options: vec![
+            ("apply".to_string(), "Apply".to_string()),
+            (
+                "index".to_string(),
+                "Apply and restore staged state too (--index)".to_string(),
+            ),
+        ],
+    }
+}
+
+/// Confirmation for popping a stash (apply, then drop only when clean).
+pub fn stash_pop_confirmation(detail: &StashDetail) -> ConfirmRequest {
+    ConfirmRequest {
+        title: format!("Pop stash@{{{}}}?", detail.index),
+        detail: Some(format!(
+            "{}\nApplies the stash and drops it only when the apply is clean; a conflicting apply keeps the stash.",
+            clean_text(&detail.message)
+        )),
+        confirm: "Pop stash".to_string(),
+        danger: false,
+    }
+}
+
+/// Danger confirmation for dropping a stash. Names the message, file count,
+/// and stash commit SHA, with the recovery command.
+pub fn stash_drop_confirmation(detail: &StashDetail) -> ConfirmRequest {
+    let message = clean_text(&detail.message);
+    let files = plural(detail.file_count(), "file");
+    ConfirmRequest {
+        title: format!("Drop stash@{{{}}}?", detail.index),
+        detail: Some(format!(
+            "{message}\n{files} · commit {}\nDropping removes the stash entry. Recover with `git stash apply {}` until git garbage-collects it.",
+            detail.sha.as_str(),
+            detail.sha.as_str()
+        )),
+        confirm: "Drop stash".to_string(),
+        danger: true,
+    }
+}
+
+/// Branch-name input for branching from a stash.
+pub fn stash_branch_input_request(expected: &StashRef) -> InputRequest {
+    InputRequest {
+        title: format!("Branch from {}", expected.name()),
+        placeholder: Some("feature/name".to_string()),
+        value: None,
+    }
+}
+
+/// Confirmation for creating a branch from a stash.
+pub fn stash_branch_confirmation(name: &str, expected: &StashRef) -> ConfirmRequest {
+    ConfirmRequest {
+        title: format!(
+            "Create branch {} from {}?",
+            clean_text(name),
+            expected.name()
+        ),
+        detail: Some(
+            "The branch starts at the stash base; the stash is applied and dropped on success."
+                .to_string(),
+        ),
+        confirm: "Create branch".to_string(),
+        danger: false,
+    }
+}
+
 /// A background dialog flow (design §11.3).
 #[derive(Debug, Clone)]
 pub enum DialogJob {
@@ -2918,6 +3250,25 @@ pub enum DialogJob {
     RebaseBranch {
         repo: RepositoryContext,
         onto: String,
+    },
+    StashCreate {
+        repo: RepositoryContext,
+    },
+    StashApply {
+        repo: RepositoryContext,
+        expected: StashRef,
+    },
+    StashPop {
+        repo: RepositoryContext,
+        expected: StashRef,
+    },
+    StashDrop {
+        repo: RepositoryContext,
+        expected: StashRef,
+    },
+    StashBranch {
+        repo: RepositoryContext,
+        expected: StashRef,
     },
 }
 
@@ -3041,6 +3392,29 @@ pub enum DialogOutcome {
         repo: RepositoryContext,
         onto: String,
         confirm_pushed_rewrite: bool,
+    },
+    CreateStash {
+        repo: RepositoryContext,
+        kind: StashCreateKind,
+        message: String,
+    },
+    ApplyStash {
+        repo: RepositoryContext,
+        expected: StashRef,
+        restore_index: bool,
+    },
+    PopStash {
+        repo: RepositoryContext,
+        expected: StashRef,
+    },
+    DropStash {
+        repo: RepositoryContext,
+        expected: StashRef,
+    },
+    BranchFromStash {
+        repo: RepositoryContext,
+        name: String,
+        expected: StashRef,
     },
     Cancelled,
     Failed(String),
@@ -3254,6 +3628,173 @@ pub fn dialog_job_for_branch_action(
         super::branch_action::BranchAction::Rebase { onto } => {
             DialogJob::RebaseBranch { repo, onto }
         }
+    }
+}
+
+fn stash_detail_for_expected(
+    repo: &RepositoryContext,
+    expected: &StashRef,
+) -> Result<StashDetail, String> {
+    let detail = stash::stash_detail(repo, expected.index).map_err(format_plain_error)?;
+    if detail.sha != expected.sha {
+        return Err("stash list changed — refresh and try again".to_string());
+    }
+    Ok(detail)
+}
+
+fn stash_create_dialog_with_bin(
+    bin: &str,
+    session: &str,
+    repo: RepositoryContext,
+) -> DialogOutcome {
+    if let Err(error) = in_progress::refuse_in_progress(&repo, "stash") {
+        return DialogOutcome::Failed(format_plain_error(error));
+    }
+    let current = match status(&repo) {
+        Ok(current) => current,
+        Err(error) => return DialogOutcome::Failed(format_plain_error(error)),
+    };
+    if current.staged.is_empty() && current.unstaged.is_empty() && current.untracked.is_empty() {
+        return DialogOutcome::Failed("nothing to stash".to_string());
+    }
+    let supported = stash::stash_staged_supported(&repo.root);
+    let Some(choice) = run_pick_with_bin(bin, session, &stash_create_request(supported)) else {
+        return DialogOutcome::Cancelled;
+    };
+    let kind = match choice.as_str() {
+        "tracked" => StashCreateKind::Tracked,
+        "untracked" => StashCreateKind::IncludeUntracked,
+        "staged" if supported => StashCreateKind::StagedOnly,
+        _ => return DialogOutcome::Cancelled,
+    };
+    let Some(message) = run_optional_input_with_bin(bin, session, &stash_message_request()) else {
+        return DialogOutcome::Cancelled;
+    };
+    DialogOutcome::CreateStash {
+        repo,
+        kind,
+        message,
+    }
+}
+
+fn stash_apply_dialog_with_bin(
+    bin: &str,
+    session: &str,
+    repo: RepositoryContext,
+    expected: StashRef,
+) -> DialogOutcome {
+    if let Err(error) = in_progress::refuse_in_progress(&repo, "apply stash") {
+        return DialogOutcome::Failed(format_plain_error(error));
+    }
+    let detail = match stash_detail_for_expected(&repo, &expected) {
+        Ok(detail) => detail,
+        Err(error) => return DialogOutcome::Failed(error),
+    };
+    let Some(choice) = run_pick_with_bin(bin, session, &stash_apply_request(&detail)) else {
+        return DialogOutcome::Cancelled;
+    };
+    let restore_index = match choice.as_str() {
+        "apply" => false,
+        "index" => true,
+        _ => return DialogOutcome::Cancelled,
+    };
+    DialogOutcome::ApplyStash {
+        repo,
+        expected: detail.reference(),
+        restore_index,
+    }
+}
+
+fn stash_pop_dialog_with_bin(
+    bin: &str,
+    session: &str,
+    repo: RepositoryContext,
+    expected: StashRef,
+) -> DialogOutcome {
+    if let Err(error) = in_progress::refuse_in_progress(&repo, "pop stash") {
+        return DialogOutcome::Failed(format_plain_error(error));
+    }
+    let detail = match stash_detail_for_expected(&repo, &expected) {
+        Ok(detail) => detail,
+        Err(error) => return DialogOutcome::Failed(error),
+    };
+    if !run_confirm_with_bin(bin, session, &stash_pop_confirmation(&detail)) {
+        return DialogOutcome::Cancelled;
+    }
+    DialogOutcome::PopStash {
+        repo,
+        expected: detail.reference(),
+    }
+}
+
+fn stash_drop_dialog_with_bin(
+    bin: &str,
+    session: &str,
+    repo: RepositoryContext,
+    expected: StashRef,
+) -> DialogOutcome {
+    if let Err(error) = in_progress::refuse_in_progress(&repo, "drop stash") {
+        return DialogOutcome::Failed(format_plain_error(error));
+    }
+    let detail = match stash_detail_for_expected(&repo, &expected) {
+        Ok(detail) => detail,
+        Err(error) => return DialogOutcome::Failed(error),
+    };
+    if !run_confirm_with_bin(bin, session, &stash_drop_confirmation(&detail)) {
+        return DialogOutcome::Cancelled;
+    }
+    DialogOutcome::DropStash {
+        repo,
+        expected: detail.reference(),
+    }
+}
+
+fn stash_branch_dialog_with_bin(
+    bin: &str,
+    session: &str,
+    repo: RepositoryContext,
+    expected: StashRef,
+) -> DialogOutcome {
+    if let Err(error) = in_progress::refuse_in_progress(&repo, "branch from stash") {
+        return DialogOutcome::Failed(format_plain_error(error));
+    }
+    let detail = match stash_detail_for_expected(&repo, &expected) {
+        Ok(detail) => detail,
+        Err(error) => return DialogOutcome::Failed(error),
+    };
+    let Some(raw) = run_input_with_bin(bin, session, &stash_branch_input_request(&expected)) else {
+        return DialogOutcome::Cancelled;
+    };
+    let name = raw.trim().to_string();
+    if name.is_empty() {
+        return DialogOutcome::Cancelled;
+    }
+    if let Err(error) = branch::validate_new_branch_name(&repo, &name) {
+        return DialogOutcome::Failed(format_plain_error(error));
+    }
+    if !run_confirm_with_bin(bin, session, &stash_branch_confirmation(&name, &expected)) {
+        return DialogOutcome::Cancelled;
+    }
+    DialogOutcome::BranchFromStash {
+        repo,
+        name,
+        expected: detail.reference(),
+    }
+}
+
+/// Turn a sidebar-routed stash action into its pane dialog job.
+pub fn dialog_job_for_stash_action(
+    repo: RepositoryContext,
+    index: usize,
+    sha: Oid,
+    action: StashAction,
+) -> DialogJob {
+    let expected = StashRef { index, sha };
+    match action {
+        StashAction::Apply => DialogJob::StashApply { repo, expected },
+        StashAction::Pop => DialogJob::StashPop { repo, expected },
+        StashAction::Drop => DialogJob::StashDrop { repo, expected },
+        StashAction::Branch => DialogJob::StashBranch { repo, expected },
     }
 }
 
@@ -3601,6 +4142,19 @@ pub fn run_dialog_job_with_bin(bin: &str, session: &str, job: DialogJob) -> Dial
         }
         DialogJob::RebaseBranch { repo, onto } => {
             rebase_branch_dialog_with_bin(bin, session, repo, onto)
+        }
+        DialogJob::StashCreate { repo } => stash_create_dialog_with_bin(bin, session, repo),
+        DialogJob::StashApply { repo, expected } => {
+            stash_apply_dialog_with_bin(bin, session, repo, expected)
+        }
+        DialogJob::StashPop { repo, expected } => {
+            stash_pop_dialog_with_bin(bin, session, repo, expected)
+        }
+        DialogJob::StashDrop { repo, expected } => {
+            stash_drop_dialog_with_bin(bin, session, repo, expected)
+        }
+        DialogJob::StashBranch { repo, expected } => {
+            stash_branch_dialog_with_bin(bin, session, repo, expected)
         }
     }
 }
@@ -4185,6 +4739,69 @@ pub fn finish_dialog(
                     repo,
                     onto,
                     confirm_pushed_rewrite,
+                },
+                now,
+            );
+        }
+        DialogOutcome::CreateStash {
+            repo,
+            kind,
+            message,
+        } => {
+            let _ = submit_write(
+                state,
+                writer,
+                WriteJob::CreateStash {
+                    repo,
+                    kind,
+                    message,
+                },
+                now,
+            );
+        }
+        DialogOutcome::ApplyStash {
+            repo,
+            expected,
+            restore_index,
+        } => {
+            let _ = submit_write(
+                state,
+                writer,
+                WriteJob::ApplyStash {
+                    repo,
+                    expected,
+                    restore_index,
+                },
+                now,
+            );
+        }
+        DialogOutcome::PopStash { repo, expected } => {
+            let _ = submit_write(
+                state,
+                writer,
+                WriteJob::PopStash {
+                    repo,
+                    expected,
+                    restore_index: false,
+                },
+                now,
+            );
+        }
+        DialogOutcome::DropStash { repo, expected } => {
+            let _ = submit_write(state, writer, WriteJob::DropStash { repo, expected }, now);
+        }
+        DialogOutcome::BranchFromStash {
+            repo,
+            name,
+            expected,
+        } => {
+            let _ = submit_write(
+                state,
+                writer,
+                WriteJob::BranchFromStash {
+                    repo,
+                    name,
+                    expected,
                 },
                 now,
             );
@@ -8380,5 +8997,511 @@ esac
             completion.result,
             Err(REBASE_AUTOSTASH_CONFLICT_NOTICE.to_string())
         );
+    }
+
+    fn stash_rex_script(
+        dir: &Path,
+        pick: Option<&str>,
+        input: Option<&str>,
+        confirm: Option<bool>,
+        log: &Path,
+    ) -> PathBuf {
+        let pick_body = match pick {
+            Some(id) => format!("  *explorer_git_pick*) printf '{{\"id\":\"{id}\"}}\\n';;\n"),
+            None => "  *explorer_git_pick*) printf '{\"id\":null}\\n';;\n".to_string(),
+        };
+        let input_body = match input {
+            Some("__cancel__") => {
+                "  *explorer_git_input*) printf '{\"text\":null,\"why\":\"cancelled\"}\\n';;\n"
+                    .to_string()
+            }
+            Some(text) => {
+                format!("  *explorer_git_input*) printf '{{\"text\":\"{text}\"}}\\n';;\n")
+            }
+            None => "  *explorer_git_input*) printf '{\"text\":null,\"why\":\"cancelled\"}\\n';;\n"
+                .to_string(),
+        };
+        let confirm_body = match confirm {
+            Some(true) => "  *explorer_git_confirm*) printf '{\"confirmed\":true}\\n';;\n",
+            _ => {
+                "  *explorer_git_confirm*) printf '{\"confirmed\":false,\"why\":\"cancelled\"}\\n';;\n"
+            }
+        };
+        let body = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\ncase \" $* \" in\n{pick_body}{input_body}{confirm_body}  *) exit 1 ;;\nesac\n",
+            log.display()
+        );
+        fake_rex(dir, &body)
+    }
+
+    #[test]
+    fn stash_create_dialog_options_cancel_paths_and_writer() {
+        if !git_available() {
+            return;
+        }
+        let old = stash_create_request(false);
+        assert_eq!(
+            old.options
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["tracked", "untracked"]
+        );
+        let new = stash_create_request(true);
+        assert_eq!(
+            new.options
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["tracked", "untracked", "staged"]
+        );
+        assert_eq!(new.options[2].1, "Stash staged only");
+        assert_eq!(stash_message_request().title, "Stash message (optional)");
+
+        let (_tmp, ctx) = test_repo();
+        let writer = GitWriter::spawn();
+        let rex_dir = tempfile::tempdir().unwrap();
+        let log = rex_dir.path().join("args.log");
+        std::fs::write(ctx.root.join("a.txt"), "changed\n").unwrap();
+
+        // Cancelling the message input writes nothing.
+        let bin = stash_rex_script(
+            rex_dir.path(),
+            Some("tracked"),
+            Some("__cancel__"),
+            None,
+            &log,
+        );
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::StashCreate { repo: ctx.clone() },
+        );
+        assert!(matches!(outcome, DialogOutcome::Cancelled), "{outcome:?}");
+        let mut state = test_state(ctx.clone());
+        finish_dialog(&mut state, outcome, &writer, Instant::now());
+        assert!(git_stdout(&ctx.root, &["stash", "list"]).trim().is_empty());
+        assert_eq!(
+            std::fs::read_to_string(ctx.root.join("a.txt")).unwrap(),
+            "changed\n"
+        );
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(logged.contains("Stash changes"), "{logged}");
+        assert!(logged.contains("Stash message (optional)"), "{logged}");
+
+        // Cancelling the picker writes nothing.
+        let bin = stash_rex_script(rex_dir.path(), None, None, None, &log);
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::StashCreate { repo: ctx.clone() },
+        );
+        assert!(matches!(outcome, DialogOutcome::Cancelled), "{outcome:?}");
+        assert!(git_stdout(&ctx.root, &["stash", "list"]).trim().is_empty());
+
+        // Empty message is allowed and creates a stash with the default
+        // subject; the writer notice reports the chosen kind.
+        let bin = stash_rex_script(rex_dir.path(), Some("tracked"), Some(""), None, &log);
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::StashCreate { repo: ctx.clone() },
+        );
+        assert!(
+            matches!(
+                outcome,
+                DialogOutcome::CreateStash {
+                    kind: StashCreateKind::Tracked,
+                    ref message,
+                    ..
+                } if message.is_empty()
+            ),
+            "{outcome:?}"
+        );
+        finish_dialog(&mut state, outcome, &writer, Instant::now());
+        let completion = writer.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(completion.result.is_ok(), "{completion:?}");
+        assert_eq!(completion.label, "stashed tracked changes");
+        finish_write(&mut state, completion, Instant::now());
+        assert_eq!(git_stdout(&ctx.root, &["stash", "list"]).lines().count(), 1);
+        assert_eq!(
+            std::fs::read_to_string(ctx.root.join("a.txt")).unwrap(),
+            "a\n"
+        );
+
+        // Dialogs started while an operation is in progress refuse before
+        // opening any Rex dialog.
+        let expected = stash::stash_detail(&ctx, 0).unwrap().reference();
+        std::fs::write(ctx.git_dir.join("MERGE_HEAD"), "deadbeef\n").unwrap();
+        let jobs = [
+            DialogJob::StashCreate { repo: ctx.clone() },
+            DialogJob::StashApply {
+                repo: ctx.clone(),
+                expected: expected.clone(),
+            },
+            DialogJob::StashPop {
+                repo: ctx.clone(),
+                expected: expected.clone(),
+            },
+            DialogJob::StashDrop {
+                repo: ctx.clone(),
+                expected: expected.clone(),
+            },
+            DialogJob::StashBranch {
+                repo: ctx.clone(),
+                expected,
+            },
+        ];
+        for (index, job) in jobs.into_iter().enumerate() {
+            let log = rex_dir.path().join(format!("in-progress-{index}.log"));
+            let bin =
+                stash_rex_script(rex_dir.path(), Some("tracked"), Some("x"), Some(true), &log);
+            let outcome = run_dialog_job_with_bin(bin.to_str().unwrap(), "session:s", job);
+            assert!(
+                matches!(&outcome, DialogOutcome::Failed(message) if message.contains("in progress")),
+                "job {index}: {outcome:?}"
+            );
+            assert!(
+                !log.exists(),
+                "job {index}: no dialog may open while in progress"
+            );
+        }
+        std::fs::remove_file(ctx.git_dir.join("MERGE_HEAD")).ok();
+    }
+
+    #[test]
+    fn stash_apply_pop_drop_branch_dialogs_cancel_and_write() {
+        if !git_available() {
+            return;
+        }
+        let (_tmp, ctx) = test_repo();
+        let writer = GitWriter::spawn();
+        let rex_dir = tempfile::tempdir().unwrap();
+        let log = rex_dir.path().join("args.log");
+
+        std::fs::write(ctx.root.join("a.txt"), "stashed\n").unwrap();
+        git_ok(&ctx.root, &["stash", "push", "-q", "-m", "wip one"]);
+        let detail = stash::stash_detail(&ctx, 0).unwrap();
+        let expected = detail.reference();
+
+        let apply_request = stash_apply_request(&detail);
+        assert_eq!(apply_request.title, "Apply stash@{0}?");
+        assert!(
+            apply_request
+                .options
+                .iter()
+                .any(|(_, title)| title == "Apply and restore staged state too (--index)")
+        );
+        let pop = stash_pop_confirmation(&detail);
+        assert_eq!(pop.title, "Pop stash@{0}?");
+        assert!(!pop.danger);
+        let drop = stash_drop_confirmation(&detail);
+        assert!(drop.danger);
+        assert_eq!(drop.title, "Drop stash@{0}?");
+        let drop_detail = drop.detail.as_deref().unwrap();
+        assert!(drop_detail.contains("wip one"), "{drop_detail}");
+        assert!(drop_detail.contains("1 file"), "{drop_detail}");
+        assert!(drop_detail.contains(expected.sha.as_str()), "{drop_detail}");
+        assert!(
+            drop_detail.contains(&format!("git stash apply {}", expected.sha.as_str())),
+            "{drop_detail}"
+        );
+        assert!(
+            drop_detail.contains("until git garbage-collects it"),
+            "{drop_detail}"
+        );
+        assert_eq!(
+            stash_branch_input_request(&expected).title,
+            "Branch from stash@{0}"
+        );
+
+        // Cancel paths: picker, confirm, branch input and confirm write nothing.
+        let cases = [
+            (
+                DialogJob::StashApply {
+                    repo: ctx.clone(),
+                    expected: expected.clone(),
+                },
+                stash_rex_script(rex_dir.path(), None, None, None, &log),
+                "cancelled apply",
+            ),
+            (
+                DialogJob::StashPop {
+                    repo: ctx.clone(),
+                    expected: expected.clone(),
+                },
+                stash_rex_script(rex_dir.path(), None, None, Some(false), &log),
+                "cancelled pop",
+            ),
+            (
+                DialogJob::StashDrop {
+                    repo: ctx.clone(),
+                    expected: expected.clone(),
+                },
+                stash_rex_script(rex_dir.path(), None, None, Some(false), &log),
+                "cancelled drop",
+            ),
+            (
+                DialogJob::StashBranch {
+                    repo: ctx.clone(),
+                    expected: expected.clone(),
+                },
+                stash_rex_script(rex_dir.path(), None, Some("__cancel__"), None, &log),
+                "cancelled branch input",
+            ),
+            (
+                DialogJob::StashBranch {
+                    repo: ctx.clone(),
+                    expected: expected.clone(),
+                },
+                stash_rex_script(rex_dir.path(), None, Some("from-stash"), Some(false), &log),
+                "cancelled branch confirm",
+            ),
+        ];
+        let mut state = test_state(ctx.clone());
+        for (job, bin, label) in cases {
+            let outcome = run_dialog_job_with_bin(bin.to_str().unwrap(), "session:s", job);
+            assert!(
+                matches!(outcome, DialogOutcome::Cancelled),
+                "{label}: {outcome:?}"
+            );
+            finish_dialog(&mut state, outcome, &writer, Instant::now());
+        }
+        assert_eq!(
+            std::fs::read_to_string(ctx.root.join("a.txt")).unwrap(),
+            "a\n"
+        );
+        assert_eq!(git_stdout(&ctx.root, &["stash", "list"]).lines().count(), 1);
+
+        // Invalid branch names are refused before confirmation.
+        for (name, needle) in [
+            ("bad name", "invalid branch name"),
+            ("main", "already exists"),
+        ] {
+            let bin = stash_rex_script(rex_dir.path(), None, Some(name), Some(true), &log);
+            let outcome = run_dialog_job_with_bin(
+                bin.to_str().unwrap(),
+                "session:s",
+                DialogJob::StashBranch {
+                    repo: ctx.clone(),
+                    expected: expected.clone(),
+                },
+            );
+            assert!(
+                matches!(&outcome, DialogOutcome::Failed(message) if message.contains(needle)),
+                "{name}: {outcome:?}"
+            );
+        }
+
+        // Apply clean with --index keeps the stash and restores the file.
+        let bin = stash_rex_script(rex_dir.path(), Some("index"), None, None, &log);
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::StashApply {
+                repo: ctx.clone(),
+                expected: expected.clone(),
+            },
+        );
+        assert!(
+            matches!(
+                outcome,
+                DialogOutcome::ApplyStash {
+                    restore_index: true,
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+        finish_dialog(&mut state, outcome, &writer, Instant::now());
+        let completion = writer.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(completion.result.is_ok(), "{completion:?}");
+        assert_eq!(
+            completion.label,
+            "applied stash@{0} (staged state restored)"
+        );
+        finish_write(&mut state, completion, Instant::now());
+        assert_eq!(
+            std::fs::read_to_string(ctx.root.join("a.txt")).unwrap(),
+            "stashed\n"
+        );
+        assert_eq!(git_stdout(&ctx.root, &["stash", "list"]).lines().count(), 1);
+        git_ok(&ctx.root, &["reset", "-q", "--hard"]);
+
+        // Pop clean drops the stash.
+        let bin = stash_rex_script(rex_dir.path(), None, None, Some(true), &log);
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::StashPop {
+                repo: ctx.clone(),
+                expected: expected.clone(),
+            },
+        );
+        assert!(
+            matches!(outcome, DialogOutcome::PopStash { .. }),
+            "{outcome:?}"
+        );
+        finish_dialog(&mut state, outcome, &writer, Instant::now());
+        let completion = writer.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(completion.result.is_ok(), "{completion:?}");
+        assert_eq!(completion.label, "popped stash@{0}");
+        finish_write(&mut state, completion, Instant::now());
+        assert_eq!(
+            std::fs::read_to_string(ctx.root.join("a.txt")).unwrap(),
+            "stashed\n"
+        );
+        assert!(git_stdout(&ctx.root, &["stash", "list"]).trim().is_empty());
+        git_ok(&ctx.root, &["reset", "-q", "--hard"]);
+
+        // Drop verified.
+        std::fs::write(ctx.root.join("a.txt"), "drop me\n").unwrap();
+        git_ok(&ctx.root, &["stash", "push", "-q", "-m", "drop"]);
+        let expected = stash::stash_detail(&ctx, 0).unwrap().reference();
+        let bin = stash_rex_script(rex_dir.path(), None, None, Some(true), &log);
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::StashDrop {
+                repo: ctx.clone(),
+                expected: expected.clone(),
+            },
+        );
+        assert!(
+            matches!(outcome, DialogOutcome::DropStash { .. }),
+            "{outcome:?}"
+        );
+        finish_dialog(&mut state, outcome, &writer, Instant::now());
+        let completion = writer.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(completion.result.is_ok(), "{completion:?}");
+        assert!(completion.label.starts_with("dropped stash@{0} ("));
+        finish_write(&mut state, completion, Instant::now());
+        assert!(git_stdout(&ctx.root, &["stash", "list"]).trim().is_empty());
+
+        // Branch from stash.
+        std::fs::write(ctx.root.join("a.txt"), "branch me\n").unwrap();
+        git_ok(&ctx.root, &["stash", "push", "-q", "-m", "branch"]);
+        let expected = stash::stash_detail(&ctx, 0).unwrap().reference();
+        let bin = stash_rex_script(rex_dir.path(), None, Some("from-stash"), Some(true), &log);
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::StashBranch {
+                repo: ctx.clone(),
+                expected: expected.clone(),
+            },
+        );
+        assert!(
+            matches!(
+                outcome,
+                DialogOutcome::BranchFromStash { ref name, .. } if name == "from-stash"
+            ),
+            "{outcome:?}"
+        );
+        finish_dialog(&mut state, outcome, &writer, Instant::now());
+        let completion = writer.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(completion.result.is_ok(), "{completion:?}");
+        assert_eq!(completion.label, "created branch from-stash from stash@{0}");
+        finish_write(&mut state, completion, Instant::now());
+        assert_eq!(
+            git_stdout(&ctx.root, &["symbolic-ref", "--short", "HEAD"]).trim(),
+            "from-stash"
+        );
+        assert!(git_stdout(&ctx.root, &["stash", "list"]).trim().is_empty());
+    }
+
+    #[test]
+    fn stash_writer_conflict_notices_report_paths_and_kept_stash() {
+        if !git_available() {
+            return;
+        }
+        let (_tmp, ctx) = test_repo();
+        std::fs::write(ctx.root.join("a.txt"), "stashed\n").unwrap();
+        git_ok(&ctx.root, &["stash", "push", "-q", "-m", "conflict"]);
+        let expected = stash::stash_detail(&ctx, 0).unwrap().reference();
+        std::fs::write(ctx.root.join("a.txt"), "moved\n").unwrap();
+        git_ok(&ctx.root, &["add", "a.txt"]);
+        git_ok(&ctx.root, &["commit", "-q", "-m", "moved"]);
+
+        let writer = GitWriter::spawn();
+        let mut state = test_state(ctx.clone());
+        submit_write(
+            &mut state,
+            &writer,
+            WriteJob::ApplyStash {
+                repo: ctx.clone(),
+                expected: expected.clone(),
+                restore_index: false,
+            },
+            Instant::now(),
+        )
+        .unwrap();
+        let completion = writer.recv_timeout(Duration::from_secs(10)).unwrap();
+        let message = completion
+            .result
+            .as_ref()
+            .expect_err("apply must conflict")
+            .clone();
+        assert!(
+            message.contains("stash applied with conflicts"),
+            "{message}"
+        );
+        assert!(message.contains("a.txt"), "{message}");
+        assert!(message.contains("stash@{0} kept"), "{message}");
+        finish_write(&mut state, completion, Instant::now());
+        assert!(
+            state
+                .op
+                .last_result
+                .as_ref()
+                .is_some_and(|result| !result.ok && result.message.contains("conflicts")),
+            "{:?}",
+            state.op.last_result
+        );
+        assert!(
+            status(&ctx)
+                .unwrap()
+                .conflicted
+                .contains(&RepoPath::new("a.txt").unwrap())
+        );
+        assert_eq!(git_stdout(&ctx.root, &["stash", "list"]).lines().count(), 1);
+
+        // Clean the conflict and pop: git keeps the stash on conflict and the
+        // red notice says so.
+        git_ok(&ctx.root, &["reset", "-q", "--hard"]);
+        submit_write(
+            &mut state,
+            &writer,
+            WriteJob::PopStash {
+                repo: ctx.clone(),
+                expected,
+                restore_index: false,
+            },
+            Instant::now(),
+        )
+        .unwrap();
+        let completion = writer.recv_timeout(Duration::from_secs(10)).unwrap();
+        let message = completion
+            .result
+            .as_ref()
+            .expect_err("pop must conflict")
+            .clone();
+        assert!(message.contains("stash pop conflicts"), "{message}");
+        assert!(message.contains("a.txt"), "{message}");
+        assert!(
+            message.contains("kept (git keeps the stash on conflict)"),
+            "{message}"
+        );
+        finish_write(&mut state, completion, Instant::now());
+        assert!(
+            state
+                .op
+                .last_result
+                .as_ref()
+                .is_some_and(|result| !result.ok),
+            "{:?}",
+            state.op.last_result
+        );
+        assert_eq!(git_stdout(&ctx.root, &["stash", "list"]).lines().count(), 1);
     }
 }

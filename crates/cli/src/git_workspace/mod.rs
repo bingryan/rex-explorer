@@ -32,6 +32,7 @@ pub mod open;
 pub mod ops;
 pub mod render;
 pub mod socket;
+pub mod stash_action;
 pub mod state;
 
 use state::{ChangesFilter, GitWorkspaceState, Side, ViewState};
@@ -268,6 +269,12 @@ fn view_for_target(target: &socket::NavigateTarget) -> ViewState {
             selected_commit: None,
             scroll: 0,
         },
+        socket::NavigateTarget::Stash { index, sha, .. } => ViewState::Stash {
+            index: *index,
+            sha: sha.clone(),
+            selected: None,
+            scroll: 0,
+        },
     }
 }
 
@@ -336,6 +343,18 @@ fn apply_navigate(
         socket::NavigateTarget::Branch { action } => Some(action.clone()),
         _ => None,
     };
+    let pending_stash_action = match &nav.target {
+        socket::NavigateTarget::Stash {
+            index,
+            sha,
+            action: Some(action),
+        } => Some(state::PendingStashAction {
+            index: *index,
+            sha: sha.clone(),
+            action: *action,
+        }),
+        _ => None,
+    };
     let target_view = view_for_target(&nav.target);
     if state.repo.root == nav.repo.root {
         state.navigate(target_view);
@@ -350,6 +369,7 @@ fn apply_navigate(
     state.pending_file_diff = None;
     state.pending_checkout = pending_checkout;
     state.pending_branch_action = pending_branch_action;
+    state.pending_stash_action = pending_stash_action;
     if let Some(path) = pending {
         let generation = state.bump_generation();
         state.pending_file_diff = Some(state::PendingFileDiff { path, generation });
@@ -823,6 +843,7 @@ enum DiffOwner {
     ComparePreview,
     HistoryPreview,
     BranchComparePreview,
+    StashPreview,
 }
 
 fn merge_patch_state(
@@ -981,6 +1002,27 @@ fn apply_diff_result(
                     state.branch_compare.preview.error = None;
                 }
                 Err(error) => state.branch_compare.preview.error = Some(error),
+            }
+        }
+        DiffOwner::StashPreview => {
+            let matches_stash =
+                state
+                    .stash_diff_target()
+                    .is_some_and(|(current_pair, current_path, _)| {
+                        current_pair == *pair && current_path == *path
+                    });
+            if !matches_stash {
+                return false;
+            }
+            state.stash.preview.loading = false;
+            state.stash.preview.side = None;
+            state.stash.preview.path = Some(path.clone());
+            match result {
+                Ok(load) => {
+                    state.stash.preview.file = load.file;
+                    state.stash.preview.error = None;
+                }
+                Err(error) => state.stash.preview.error = Some(error),
             }
         }
     }
@@ -1156,6 +1198,28 @@ fn current_diff_target(state: &GitWorkspaceState) -> Option<(DiffKey, ops::ReadJ
             };
             Some((key, job))
         }
+        ViewState::Stash { .. } => {
+            let (pair, path, old_path) = state.stash_diff_target()?;
+            let key = DiffKey {
+                generation: state.generation,
+                pair: pair.clone(),
+                path: path.clone(),
+                old_path: old_path.clone(),
+                side: None,
+                context: Some(3),
+                owner: DiffOwner::StashPreview,
+            };
+            let job = ops::ReadJob::Diff {
+                generation: state.generation,
+                repo: state.repo.clone(),
+                pair,
+                path,
+                old_path,
+                side: None,
+                context: Some(3),
+            };
+            Some((key, job))
+        }
         _ => None,
     }
 }
@@ -1219,6 +1283,13 @@ fn begin_diff_request(state: &mut GitWorkspaceState, previous: Option<&DiffKey>,
             state.branch_compare.preview.file = None;
             state.branch_compare.preview.path = None;
             state.branch_compare.preview.side = None;
+        }
+        DiffOwner::StashPreview => {
+            state.stash.preview.loading = true;
+            state.stash.preview.error = None;
+            state.stash.preview.file = None;
+            state.stash.preview.path = None;
+            state.stash.preview.side = None;
         }
     }
 }
@@ -2148,6 +2219,48 @@ fn perform_commit_git_action(
     }
 }
 
+fn perform_stash_action(
+    state: &mut GitWorkspaceState,
+    dialog_tx: &std::sync::mpsc::Sender<ops::DialogOutcome>,
+    session: &str,
+    action: render::StashDetailAction,
+    now: Instant,
+) -> bool {
+    match action {
+        render::StashDetailAction::Back => state.back(),
+        render::StashDetailAction::OpenDiff => {
+            let Some((pair, path, _)) = state.stash_diff_target() else {
+                return false;
+            };
+            state.push_view(ViewState::FileDiff {
+                pair,
+                path,
+                scroll: 0,
+            });
+            true
+        }
+        render::StashDetailAction::Apply
+        | render::StashDetailAction::Pop
+        | render::StashDetailAction::Drop
+        | render::StashDetailAction::Branch => {
+            let Some(expected) = state.stash.detail.as_ref().map(|detail| detail.reference())
+            else {
+                return false;
+            };
+            let repo = state.repo.clone();
+            let job = match action {
+                render::StashDetailAction::Apply => ops::DialogJob::StashApply { repo, expected },
+                render::StashDetailAction::Pop => ops::DialogJob::StashPop { repo, expected },
+                render::StashDetailAction::Drop => ops::DialogJob::StashDrop { repo, expected },
+                render::StashDetailAction::Branch => ops::DialogJob::StashBranch { repo, expected },
+                _ => unreachable!(),
+            };
+            let _ = ops::start_dialog(state, dialog_tx, session, job, now);
+            true
+        }
+    }
+}
+
 fn perform_checkout_branch(
     state: &mut GitWorkspaceState,
     dialog_tx: &std::sync::mpsc::Sender<ops::DialogOutcome>,
@@ -2664,6 +2777,7 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
     let mut submitted_branch_compare: Option<(u64, String, String, usize)> = None;
     let mut submitted_blame: Option<(u64, Option<Oid>, RepoPath)> = None;
     let mut blame_cancel: Option<CancelToken> = None;
+    let mut submitted_stash: Option<(u64, usize)> = None;
     let mut queued_navigates: Vec<socket::ControlMessage> = Vec::new();
     let mut last_needs_changes = false;
     let mut view_read_in_flight = false;
@@ -3005,6 +3119,38 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
         }
         if drive_blame_query(&mut state, &reader, &mut submitted_blame, &mut blame_cancel) {
             query_redraw = true;
+        }
+        if let ViewState::Stash { index, sha, .. } = &state.view {
+            let index = *index;
+            let sha = sha.clone();
+            let same_entry =
+                state.stash.index == Some(index) && state.stash.sha.as_ref() == Some(&sha);
+            let needs_reset = !same_entry || state.stash.generation != Some(state.generation);
+            if needs_reset && (!state.stash.loading || !same_entry) {
+                state.stash = state::StashState {
+                    index: Some(index),
+                    sha: Some(sha),
+                    loading: true,
+                    ..Default::default()
+                };
+                query_redraw = true;
+            }
+            if state.stash.loading {
+                let key = (state.generation, index);
+                if submitted_stash != Some(key)
+                    && reader.submit(ops::ReadJob::StashDetail {
+                        generation: state.generation,
+                        repo: state.repo.clone(),
+                        index,
+                    })
+                {
+                    submitted_stash = Some(key);
+                    query_redraw = true;
+                }
+            }
+            if state.stash.generation == Some(state.generation) && !state.stash.loading {
+                state.resolve_stash_selection();
+            }
         }
         if state.in_progress.generation != Some(state.generation)
             && submitted_operation != Some(state.generation)
@@ -3428,6 +3574,55 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                     }
                     query_redraw = true;
                 }
+                ops::ReadResult::StashDetail {
+                    generation,
+                    repo_root,
+                    index,
+                    result,
+                } => {
+                    if submitted_stash == Some((generation, index)) {
+                        submitted_stash = None;
+                    }
+                    if generation != state.generation || repo_root != state.repo.root {
+                        continue;
+                    }
+                    let expected_sha = match &state.view {
+                        ViewState::Stash {
+                            index: view_index,
+                            sha,
+                            ..
+                        } if *view_index == index => Some(sha.clone()),
+                        _ => None,
+                    };
+                    let Some(expected_sha) = expected_sha else {
+                        continue;
+                    };
+                    match result {
+                        Ok(detail) => {
+                            state.stash.index = Some(index);
+                            state.stash.sha = Some(expected_sha.clone());
+                            if detail.sha != expected_sha {
+                                state.stash.loading = false;
+                                state.stash.generation = Some(generation);
+                                state.stash.error = Some("stash list changed — back".to_string());
+                            } else {
+                                state.stash.detail = Some(detail);
+                                state.stash.loading = false;
+                                state.stash.error = None;
+                                state.stash.generation = Some(generation);
+                                state.stash.preview = state::DiffPreview::default();
+                                state.resolve_stash_selection();
+                            }
+                            query_redraw = true;
+                        }
+                        Err(error) => {
+                            state.stash.loading = false;
+                            state.stash.generation = Some(generation);
+                            state.stash.error = Some(error);
+                            query_redraw = true;
+                        }
+                    }
+                }
                 ops::ReadResult::BranchCompare {
                     generation,
                     repo_root,
@@ -3597,6 +3792,23 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
             let now = Instant::now();
             let job = ops::dialog_job_for_branch_action(state.repo.clone(), action);
             let _ = ops::start_dialog(&mut state, &dialog_tx, &session, job, now);
+            query_redraw = true;
+        }
+        if !matches!(state.view, ViewState::Stash { .. }) {
+            state.pending_stash_action = None;
+        }
+        if let Some(pending) = state.pending_stash_action.clone()
+            && !state.op.dialog_open
+            && !state.op.running
+        {
+            state.pending_stash_action = None;
+            let job = ops::dialog_job_for_stash_action(
+                state.repo.clone(),
+                pending.index,
+                pending.sha,
+                pending.action,
+            );
+            let _ = ops::start_dialog(&mut state, &dialog_tx, &session, job, Instant::now());
             query_redraw = true;
         }
         clear_pending_worktree_outside_worktrees(&state, &mut pending_worktree);
@@ -4009,6 +4221,20 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                                     scroll: 0,
                                 });
                                 redraw = true;
+                            } else if render::changes_stash_link_at(
+                                &state, cols, click.row, click.col,
+                            ) {
+                                let job = ops::DialogJob::StashCreate {
+                                    repo: state.repo.clone(),
+                                };
+                                let _ = ops::start_dialog(
+                                    &mut state,
+                                    &dialog_tx,
+                                    &session,
+                                    job,
+                                    Instant::now(),
+                                );
+                                redraw = true;
                             } else if render::changes_set_upstream_link_at(
                                 &state, cols, click.row, click.col,
                             ) {
@@ -4303,6 +4529,26 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                                     redraw = true;
                                 }
                             }
+                        } else if matches!(state.view, ViewState::Stash { .. }) {
+                            if let Some(action) =
+                                render::stash_action_at(&state, cols, click.row, click.col)
+                            {
+                                redraw = perform_stash_action(
+                                    &mut state,
+                                    &dialog_tx,
+                                    &session,
+                                    action,
+                                    Instant::now(),
+                                );
+                            } else if let Some((part, path)) =
+                                render::stash_file_at(&state, cols, rows, click.row)
+                                && let ViewState::Stash { selected, .. } = &mut state.view
+                                && selected.as_ref() != Some(&(part, path.clone()))
+                            {
+                                *selected = Some((part, path));
+                                state.stash.preview = state::DiffPreview::default();
+                                redraw = true;
+                            }
                         } else if matches!(state.view, ViewState::Blame { .. }) {
                             if let Some(action) =
                                 render::blame_action_at(&state, cols, click.row, click.col)
@@ -4402,7 +4648,7 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                         } else {
                             1
                         };
-                        let (rows, _) = crate::viewer::terminal_size().unwrap_or((24, 80));
+                        let (rows, cols) = crate::viewer::terminal_size().unwrap_or((24, 80));
                         if matches!(state.view, ViewState::Graph { .. }) {
                             let changed = state.move_graph_selection(delta);
                             state.reveal_selected_graph(render::graph_list_height(rows));
@@ -4446,6 +4692,18 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                         } else if matches!(state.view, ViewState::History { .. }) {
                             let changed = state.move_history_selection(delta);
                             state.reveal_selected_history(render::history_list_height(rows));
+                            changed
+                        } else if matches!(state.view, ViewState::Stash { .. }) {
+                            let changed = state.move_stash_file_selection(delta);
+                            if changed
+                                && let Some(scroll) =
+                                    render::stash_selection_scroll(&state, cols, rows)
+                                && let ViewState::Stash {
+                                    scroll: current, ..
+                                } = &mut state.view
+                            {
+                                *current = scroll;
+                            }
                             changed
                         } else if matches!(state.view, ViewState::Blob { .. }) {
                             state.scroll_by(delta);
@@ -4507,6 +4765,14 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                             perform_history_action(&mut state, render::HistoryAction::OpenCommit)
                         } else if matches!(state.view, ViewState::Blame { .. }) {
                             perform_blame_action(&mut state, render::BlameAction::OpenDiff)
+                        } else if matches!(state.view, ViewState::Stash { .. }) {
+                            perform_stash_action(
+                                &mut state,
+                                &dialog_tx,
+                                &session,
+                                render::StashDetailAction::OpenDiff,
+                                Instant::now(),
+                            )
                         } else if matches!(state.view, ViewState::Blob { .. }) {
                             false
                         } else {
@@ -5117,6 +5383,45 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn stash_navigation_maps_view_and_pending_action() {
+        let sha = Oid::new(&"a".repeat(40)).unwrap();
+        let view = view_for_target(&socket::NavigateTarget::Stash {
+            index: 1,
+            sha: sha.clone(),
+            action: None,
+        });
+        assert!(matches!(view, ViewState::Stash { index: 1, .. }));
+        let mut state = test_state();
+        let mut stamp = None;
+        let nav = socket::NavigateRequest {
+            repo: state.repo.clone(),
+            target: socket::NavigateTarget::Stash {
+                index: 1,
+                sha: sha.clone(),
+                action: Some(super::stash_action::StashAction::Pop),
+            },
+        };
+        assert!(apply_navigate(&mut state, nav, &mut stamp).is_none());
+        assert!(matches!(state.view, ViewState::Stash { index: 1, .. }));
+        assert_eq!(
+            state
+                .pending_stash_action
+                .as_ref()
+                .map(|pending| pending.action),
+            Some(super::stash_action::StashAction::Pop)
+        );
+        let away = socket::NavigateRequest {
+            repo: state.repo.clone(),
+            target: socket::NavigateTarget::Changes {
+                file: None,
+                side: Side::Unstaged,
+            },
+        };
+        apply_navigate(&mut state, away, &mut stamp);
+        assert!(state.pending_stash_action.is_none());
     }
 
     #[test]
