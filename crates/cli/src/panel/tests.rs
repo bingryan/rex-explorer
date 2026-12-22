@@ -5516,7 +5516,7 @@ fn tab3_worktrees_always_shown_folded_for_single_main_worktree() {
         "WORKTREES heading folds the section"
     );
 
-    let collapsed: HashSet<String> = ["git:worktrees".to_string()].into();
+    let collapsed: HashSet<String> = ["git:worktrees:open".to_string()].into();
     let expanded_frame = render_panel_frame(&model, false, 60, &collapsed);
     let expanded = strip_panel_ansi(&expanded_frame.text);
     tab3_assert_heading(&expanded_frame, "WORKTREES", 1, 60);
@@ -5674,7 +5674,7 @@ fn tab3_worktrees_probe_only_while_expanded() {
         !worktrees_active(&single, &HashSet::new()),
         "single-main section starts folded, so summaries stay skipped"
     );
-    let expanded: HashSet<String> = ["git:worktrees".to_string()].into();
+    let expanded: HashSet<String> = ["git:worktrees:open".to_string()].into();
     assert!(
         worktrees_active(&single, &expanded),
         "expanded single-main section probes summaries"
@@ -5691,11 +5691,62 @@ fn tab3_worktrees_probe_only_while_expanded() {
         worktrees_active(&multi, &HashSet::new()),
         "multi-worktree section starts expanded"
     );
-    let folded: HashSet<String> = ["git:worktrees".to_string()].into();
+    let folded: HashSet<String> = ["git:worktrees:folded".to_string()].into();
     assert!(
         !worktrees_active(&multi, &folded),
         "folded multi-worktree section skips summaries"
     );
+}
+
+#[test]
+fn tab3_worktrees_fold_choice_survives_new_worktree_and_repo_switch() {
+    let single = vec![git_worktree_fixture(
+        "repo",
+        "work",
+        Some("main"),
+        true,
+        0,
+        10,
+    )];
+    let multi = vec![
+        git_worktree_fixture("repo", "work", Some("main"), true, 0, 20),
+        git_worktree_fixture("feat", "work", Some("feature/x"), false, 0, 10),
+    ];
+
+    // Defaults with no stored choice: single-main folded, multi open.
+    let collapsed = HashSet::new();
+    assert!(worktrees_folded(&single, &collapsed));
+    assert!(!worktrees_folded(&multi, &collapsed));
+
+    // Unfold in a one-worktree repo, then create the first linked worktree:
+    // the explicit open choice keeps the section open.
+    let mut collapsed = HashSet::new();
+    toggle_worktrees_folded(&single, &mut collapsed);
+    assert!(!worktrees_folded(&single, &collapsed), "user unfolded");
+    assert!(
+        !worktrees_folded(&multi, &collapsed),
+        "stays open after creating the first linked worktree"
+    );
+
+    // Switching repos keeps the explicit choice instead of re-deriving it
+    // from the new repo's worktree count.
+    let other_repo = vec![
+        git_worktree_fixture("other", "work", Some("main"), true, 0, 30),
+        git_worktree_fixture("linked", "work", Some("feat"), false, 0, 20),
+    ];
+    assert!(
+        !worktrees_folded(&other_repo, &collapsed),
+        "open choice carries to the other repo"
+    );
+
+    // A repo where the user folded stays folded when switching away and back.
+    let mut folded = HashSet::new();
+    toggle_worktrees_folded(&multi, &mut folded);
+    assert!(worktrees_folded(&multi, &folded));
+    assert!(worktrees_folded(&single, &folded));
+    toggle_worktrees_folded(&multi, &mut folded);
+    assert!(!worktrees_folded(&multi, &folded));
+    assert!(!worktrees_folded(&other_repo, &folded));
 }
 
 #[test]

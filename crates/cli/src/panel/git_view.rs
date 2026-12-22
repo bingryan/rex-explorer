@@ -419,13 +419,40 @@ pub(crate) fn worktrees_single_main(worktrees: &[GitWorktreeRow]) -> bool {
     worktrees.len() <= 1 && !worktrees.iter().any(|worktree| worktree.prunable.is_some())
 }
 
-/// Whether Tab3's WORKTREES section is folded. The in-memory `git:worktrees`
-/// fold key stores the user's toggle: single-main repositories start folded
-/// (the key means opened), while repositories with multiple or prunable
-/// worktrees start expanded (the key means folded), matching the other Tab3
-/// sections.
+const WORKTREES_OPEN: &str = "git:worktrees:open";
+const WORKTREES_FOLDED: &str = "git:worktrees:folded";
+
+/// Whether Tab3's WORKTREES section is folded. User toggles store an explicit
+/// `git:worktrees:open` or `git:worktrees:folded` key; with no stored choice,
+/// single-main repositories start folded and repositories with multiple or
+/// prunable worktrees start expanded.
 pub(crate) fn worktrees_folded(worktrees: &[GitWorktreeRow], collapsed: &HashSet<String>) -> bool {
-    worktrees_single_main(worktrees) != collapsed.contains("git:worktrees")
+    if collapsed.contains(WORKTREES_OPEN) {
+        false
+    } else if collapsed.contains(WORKTREES_FOLDED) {
+        true
+    } else {
+        worktrees_single_main(worktrees)
+    }
+}
+
+/// Record the user's explicit WORKTREES fold toggle: opening stores
+/// `git:worktrees:open`, folding stores `git:worktrees:folded`.
+pub(crate) fn toggle_worktrees_folded(
+    worktrees: &[GitWorktreeRow],
+    collapsed: &mut HashSet<String>,
+) {
+    let folded = worktrees_folded(worktrees, collapsed);
+    collapsed.remove(WORKTREES_OPEN);
+    collapsed.remove(WORKTREES_FOLDED);
+    collapsed.insert(
+        if folded {
+            WORKTREES_OPEN
+        } else {
+            WORKTREES_FOLDED
+        }
+        .to_string(),
+    );
 }
 
 /// Whether the panel should probe per-worktree summaries: Tab3 is showing a

@@ -3,7 +3,7 @@ mod git_fixtures;
 use git_fixtures::*;
 use rex_explorer_core::git::GIT_BIN_ENV;
 use rex_explorer_core::git::GitError;
-use rex_explorer_core::git::repo::{Oid, RepoPath, RepositoryContext, discover};
+use rex_explorer_core::git::repo::{Oid, RepoPath, RepoStamp, RepositoryContext, discover};
 use rex_explorer_core::git::status::status;
 use rex_explorer_core::git::write::{
     AmendExpectation, amend, amend_info, checkout_branch, checkout_detached, cherry_pick, commit,
@@ -14,7 +14,7 @@ fn expectation(head: Oid) -> AmendExpectation {
     AmendExpectation {
         head,
         detached: false,
-        tree: Oid::new(&"b".repeat(40)).unwrap(),
+        staged_fingerprint: "not-a-real-fingerprint".to_string(),
     }
 }
 
@@ -737,6 +737,62 @@ fn index_lock_maps_to_lock_held() {
 }
 
 #[test]
+fn amend_info_is_read_only_for_index_mtime_and_repo_stamp() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_with_commit(&root);
+    let ctx = discover(&root).unwrap();
+    std::fs::write(root.join("b.txt"), "b\n").unwrap();
+    stage(&ctx, &[path("b.txt")]).unwrap();
+    let index = root.join(".git/index");
+    let past = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    std::fs::File::options()
+        .write(true)
+        .open(&index)
+        .unwrap()
+        .set_modified(past)
+        .unwrap();
+    let mtime_before = std::fs::metadata(&index).unwrap().modified().unwrap();
+    let stamp_before = RepoStamp::compute(&root);
+    let info = amend_info(&ctx).unwrap().expect("born HEAD");
+    assert_eq!(info.staged, vec![path("b.txt")]);
+    assert_eq!(
+        std::fs::metadata(&index).unwrap().modified().unwrap(),
+        mtime_before,
+        "amend_info must not rewrite .git/index"
+    );
+    assert_eq!(
+        RepoStamp::compute(&root),
+        stamp_before,
+        "amend_info must not change the RepoStamp"
+    );
+}
+
+#[test]
+fn amend_info_ignores_a_held_index_lock() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_with_commit(&root);
+    let ctx = discover(&root).unwrap();
+    std::fs::write(root.join("b.txt"), "b\n").unwrap();
+    stage(&ctx, &[path("b.txt")]).unwrap();
+    let lock = root.join(".git/index.lock");
+    std::fs::write(&lock, "locked").unwrap();
+    let info = amend_info(&ctx).expect("amend_info must not need index.lock");
+    let info = info.expect("HEAD is amendable while the lock is held");
+    assert_eq!(info.staged, vec![path("b.txt")]);
+    let _ = std::fs::remove_file(lock);
+}
+
+#[test]
 fn amend_message_only_keeps_author_and_updates_the_commit() {
     let _lock = env_lock();
     if !git_available() {
@@ -904,6 +960,40 @@ fn amend_passes_allow_empty_only_for_message_only_empty_head_commits() {
         return;
     }
     let tmp = tempfile::tempdir().unwrap();
+
+    // Root empty commit, message-only.
+    let root_empty = tmp.path().join("root-empty");
+    init_empty_repo(&root_empty);
+    git_ok(
+        &root_empty,
+        &["commit", "--allow-empty", "-q", "-m", "root empty"],
+    );
+    let ctx_root_empty = discover(&root_empty).unwrap();
+
+    // Child empty commit, message-only.
+    let child_empty = tmp.path().join("child-empty");
+    init_with_commit(&child_empty);
+    git_ok(
+        &child_empty,
+        &["commit", "--allow-empty", "-q", "-m", "child empty"],
+    );
+    let ctx_child_empty = discover(&child_empty).unwrap();
+
+    // Empty HEAD with staged changes is not message-only.
+    let staged = tmp.path().join("staged");
+    init_empty_repo(&staged);
+    git_ok(&staged, &["commit", "--allow-empty", "-q", "-m", "empty"]);
+    let ctx_staged = discover(&staged).unwrap();
+    std::fs::write(staged.join("b.txt"), "b\n").unwrap();
+    stage(&ctx_staged, &[path("b.txt")]).unwrap();
+
+    // Normal non-empty commit, message-only.
+    let normal = tmp.path().join("normal");
+    init_with_commit(&normal);
+    let ctx_normal = discover(&normal).unwrap();
+
+    // Install the fake git only after discovery so the wrapper never sits in
+    // front of the tight probe timeouts during repository setup.
     let real_git = real_git_path();
     let log = tmp.path().join("amend.args");
     let fake = tmp.path().join("fake-git");
@@ -924,43 +1014,16 @@ fn amend_passes_allow_empty_only_for_message_only_empty_head_commits() {
         std::fs::read_to_string(&log).unwrap_or_default()
     };
 
-    // Root empty commit, message-only.
-    let root_empty = tmp.path().join("root-empty");
-    init_empty_repo(&root_empty);
-    git_ok(
-        &root_empty,
-        &["commit", "--allow-empty", "-q", "-m", "root empty"],
-    );
-    let ctx = discover(&root_empty).unwrap();
-    let args = amend_args(&ctx, "root amended");
+    let args = amend_args(&ctx_root_empty, "root amended");
     assert!(args.contains("--allow-empty"), "{args}");
 
-    // Child empty commit, message-only.
-    let child_empty = tmp.path().join("child-empty");
-    init_with_commit(&child_empty);
-    git_ok(
-        &child_empty,
-        &["commit", "--allow-empty", "-q", "-m", "child empty"],
-    );
-    let ctx = discover(&child_empty).unwrap();
-    let args = amend_args(&ctx, "child amended");
+    let args = amend_args(&ctx_child_empty, "child amended");
     assert!(args.contains("--allow-empty"), "{args}");
 
-    // Empty HEAD with staged changes is not message-only.
-    let staged = tmp.path().join("staged");
-    init_empty_repo(&staged);
-    git_ok(&staged, &["commit", "--allow-empty", "-q", "-m", "empty"]);
-    let ctx = discover(&staged).unwrap();
-    std::fs::write(staged.join("b.txt"), "b\n").unwrap();
-    stage(&ctx, &[path("b.txt")]).unwrap();
-    let args = amend_args(&ctx, "with staged file");
+    let args = amend_args(&ctx_staged, "with staged file");
     assert!(!args.contains("--allow-empty"), "{args}");
 
-    // Normal non-empty commit, message-only.
-    let normal = tmp.path().join("normal");
-    init_with_commit(&normal);
-    let ctx = discover(&normal).unwrap();
-    let args = amend_args(&ctx, "normal amended");
+    let args = amend_args(&ctx_normal, "normal amended");
     assert!(!args.contains("--allow-empty"), "{args}");
 }
 

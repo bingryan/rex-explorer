@@ -1066,9 +1066,21 @@ pub(crate) fn run_panel_with_client(
                                 }
                             }
                             Some(PanelTarget::FoldGit { section }) => {
-                                let key = format!("git:{section}");
-                                if !collapsed.remove(&key) {
-                                    collapsed.insert(key);
+                                if section == "worktrees" {
+                                    match &model.git {
+                                        GitHeader::Repository(info) => {
+                                            toggle_worktrees_folded(
+                                                &info.worktrees,
+                                                &mut collapsed,
+                                            );
+                                        }
+                                        GitHeader::NotRepository => {}
+                                    }
+                                } else {
+                                    let key = format!("git:{section}");
+                                    if !collapsed.remove(&key) {
+                                        collapsed.insert(key);
+                                    }
                                 }
                             }
                             Some(PanelTarget::MoreGit { section }) => {

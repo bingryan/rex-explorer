@@ -37,14 +37,38 @@ fn parse_oid_output(what: &'static str, out: &GitOutput) -> Result<Oid, GitError
     Oid::new(&String::from_utf8_lossy(&out.stdout))
 }
 
-/// The tree object id of the current index (`git write-tree`). Comparing
-/// this under the lock catches staged-content edits that leave the path list
-/// unchanged.
-fn staged_tree_oid(ctx: &RepositoryContext) -> Result<Oid, GitError> {
-    let out = GitCommand::write(&ctx.root, ["write-tree"])
+/// Fingerprint of the staged index entries (`git ls-files -s -z`), read-only
+/// (no index lock, no index rewrite). Comparing this under the lock catches
+/// staged-content edits that leave the path list unchanged.
+fn staged_fingerprint(ctx: &RepositoryContext) -> Result<String, GitError> {
+    let out = GitCommand::read(&ctx.root, ["ls-files", "-s", "-z"])
         .timeout(TIMEOUT_QUERY)
         .run()?;
-    parse_oid_output("staged tree", &out)
+    if out.truncated {
+        return Err(GitError::Parse {
+            what: "staged fingerprint",
+            detail: "ls-files output truncated".to_string(),
+        });
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in &out.stdout {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    Ok(format!("{hash:016x}"))
+}
+
+/// Whether the index matches HEAD (`git diff --cached --quiet HEAD`),
+/// read-only. `Ok(true)` means nothing is staged relative to HEAD.
+fn staged_matches_head(ctx: &RepositoryContext) -> Result<bool, GitError> {
+    let (code, _, stderr) = GitCommand::read(&ctx.root, ["diff", "--cached", "--quiet", "HEAD"])
+        .timeout(TIMEOUT_QUERY)
+        .run_unchecked()?;
+    match code {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(GitError::Failed { code, stderr }),
+    }
 }
 
 fn commit_tree_oid(ctx: &RepositoryContext, oid: &Oid) -> Result<Oid, GitError> {
@@ -345,8 +369,8 @@ pub struct AmendInfo {
     pub tag: Option<String>,
     /// Paths staged in the index (sorted), folded into the amended commit.
     pub staged: Vec<RepoPath>,
-    /// Oid of the staged index tree (`git write-tree`).
-    pub tree: Oid,
+    /// Fingerprint of the staged index entries (`git ls-files -s -z`).
+    pub staged_fingerprint: String,
 }
 
 impl AmendInfo {
@@ -370,7 +394,7 @@ impl AmendInfo {
         AmendExpectation {
             head: self.head.clone(),
             detached: self.detached,
-            tree: self.tree.clone(),
+            staged_fingerprint: self.staged_fingerprint.clone(),
         }
     }
 }
@@ -382,8 +406,8 @@ impl AmendInfo {
 pub struct AmendExpectation {
     pub head: Oid,
     pub detached: bool,
-    /// Tree oid of the staged index at dialog time.
-    pub tree: Oid,
+    /// Staged index fingerprint (`git ls-files -s -z`) at dialog time.
+    pub staged_fingerprint: String,
 }
 
 /// Resolve HEAD's commit id, or `None` on an unborn branch.
@@ -543,7 +567,7 @@ pub fn amend_info(ctx: &RepositoryContext) -> Result<Option<AmendInfo>, GitError
     let merge = head_is_merge_oid(ctx, &head)?;
     let (pushed, tag) = head_publish_state(ctx, &head)?;
     let staged = staged_paths(ctx)?;
-    let tree = staged_tree_oid(ctx)?;
+    let staged_fingerprint = staged_fingerprint(ctx)?;
     Ok(Some(AmendInfo {
         head,
         message,
@@ -552,7 +576,7 @@ pub fn amend_info(ctx: &RepositoryContext) -> Result<Option<AmendInfo>, GitError
         pushed,
         tag,
         staged,
-        tree,
+        staged_fingerprint,
     }))
 }
 
@@ -562,8 +586,9 @@ pub fn amend_info(ctx: &RepositoryContext) -> Result<Option<AmendInfo>, GitError
 /// run again here, under the caller's repository lock: `expected.head` must
 /// still be HEAD (otherwise "HEAD changed, confirm again"), the repository
 /// must have no in-progress operation, HEAD must not be a merge or published
-/// (remote-tracking ref, upstream, or tag), the detached state and staged tree
-/// must still match the dialog (otherwise "… changed, confirm again"), and the
+/// (remote-tracking ref, upstream, or tag), the detached state and staged
+/// index fingerprint must still match the dialog (otherwise "… changed,
+/// confirm again"), and the
 /// commit is created with `--cleanup=whitespace` so `commit.cleanup=strip`
 /// cannot drop `#` lines typed by the user. A message-only amend of an empty
 /// HEAD commit (tree matching the parent or the empty tree) passes
@@ -600,12 +625,12 @@ pub fn amend(
     if head_is_detached(ctx)? != expected.detached {
         return Err(failed("HEAD detached state changed, confirm again"));
     }
-    let current_tree = staged_tree_oid(ctx)?;
-    if current_tree != expected.tree {
+    let current_fingerprint = staged_fingerprint(ctx)?;
+    if current_fingerprint != expected.staged_fingerprint {
         return Err(failed("staged changes changed, confirm again"));
     }
     let head_tree = commit_tree_oid(ctx, &current)?;
-    let allow_empty = current_tree == head_tree && commit_is_empty(ctx, &current, &head_tree)?;
+    let allow_empty = staged_matches_head(ctx)? && commit_is_empty(ctx, &current, &head_tree)?;
     let mut args = vec![
         OsString::from("commit"),
         OsString::from("--amend"),

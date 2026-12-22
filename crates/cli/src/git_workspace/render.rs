@@ -5228,7 +5228,7 @@ mod tests {
             pushed,
             tag: None,
             staged: vec![],
-            tree: graph_oid('b'),
+            staged_fingerprint: "b".repeat(40),
         }
     }
 
