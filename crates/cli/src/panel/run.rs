@@ -300,7 +300,9 @@ pub(crate) fn run_panel_with_client(
                     None
                 };
                 let mut ignore_rules: Option<std::sync::Arc<IgnoreRules>> = None;
-                let mut dir_size_cache = DirSizeCache::new();
+                let mut dir_size_sizes: std::sync::Arc<
+                    std::collections::HashMap<std::path::PathBuf, DirSize>,
+                > = std::sync::Arc::new(std::collections::HashMap::new());
                 let mut dir_size_generation = 0u64;
                 let mut dir_size_root: Option<std::path::PathBuf> = None;
                 let mut dir_size_raw_root: Option<std::path::PathBuf> = None;
@@ -522,13 +524,11 @@ pub(crate) fn run_panel_with_client(
                     {
                         history = feed;
                     }
-                    let mut dir_size_results: Vec<super::dir_size::DirSizeResult> = Vec::new();
-                    while let Some(result) = dir_size_worker.try_recv() {
-                        if result.generation == dir_size_generation
-                            && dir_size_root.as_ref() == Some(&result.root)
-                            && !result.walk.cancelled
+                    while let Some(update) = dir_size_worker.try_recv() {
+                        if update.generation == dir_size_generation
+                            && dir_size_root.as_ref() == Some(&update.root)
                         {
-                            dir_size_results.push(result);
+                            dir_size_sizes = update.sizes;
                         }
                     }
                     if let Some(worker) = &ignore_worker {
@@ -669,36 +669,24 @@ pub(crate) fn run_panel_with_client(
                             if files_size == FilesSize::All
                                 && let Some(canonical_root) = dir_size_root.clone()
                             {
-                                let now = std::time::Instant::now();
                                 let mut keys = Vec::with_capacity(model.files.rows.len());
-                                let mut visible = std::collections::HashSet::new();
-                                let mut expanded_keys = std::collections::HashSet::new();
+                                let mut expanded_keys = Vec::new();
                                 for row in &model.files.rows {
                                     if !row.is_dir {
                                         continue;
                                     }
                                     let key = super::dir_size::dir_key(&canonical_root, row);
                                     if row.open {
-                                        expanded_keys.insert(key.clone());
+                                        expanded_keys.push(key.clone());
                                     }
-                                    visible.insert(key.clone());
                                     keys.push(key);
                                 }
-                                dir_size_cache.set_pinned(&visible);
-                                for result in dir_size_results.drain(..) {
-                                    if result.generation != dir_size_generation
-                                        || dir_size_root.as_ref() != Some(&result.root)
-                                    {
-                                        continue;
-                                    }
-                                    dir_size_cache.insert_walk(
-                                        &result.walked,
-                                        &result.walk,
-                                        &visible,
-                                        &expanded_keys,
-                                        now,
-                                    );
-                                }
+                                dir_size_worker.observe(
+                                    dir_size_generation,
+                                    canonical_root.clone(),
+                                    keys.clone(),
+                                    expanded_keys,
+                                );
                                 let mut key_index = 0usize;
                                 for row in &mut model.files.rows {
                                     if !row.is_dir {
@@ -706,19 +694,13 @@ pub(crate) fn run_panel_with_client(
                                     }
                                     let key = &keys[key_index];
                                     key_index += 1;
-                                    row.dir_size = dir_size_cache.get(key);
-                                }
-                                for dir in plan_requests(&dir_size_cache, now, &keys) {
-                                    dir_size_worker.request(
-                                        dir_size_generation,
-                                        canonical_root.clone(),
-                                        dir,
-                                    );
+                                    row.dir_size = dir_size_sizes.get(key).copied();
                                 }
                             }
                         } else if dir_size_raw_root.take().is_some() {
                             dir_size_generation = dir_size_generation.wrapping_add(1);
                             dir_size_root = None;
+                            dir_size_sizes = std::sync::Arc::new(std::collections::HashMap::new());
                             dir_size_worker.set_root(dir_size_generation, None);
                         }
                         if files_dim_ignored {
@@ -1415,7 +1397,7 @@ pub(crate) fn run_panel_with_client(
                                 }
                                 ToolbarAction::Refresh => {
                                     if let Some(root) = &dir_size_root {
-                                        dir_size_cache.invalidate_under(root);
+                                        dir_size_worker.invalidate(root.clone());
                                     }
                                 }
                                 other => {

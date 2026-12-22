@@ -69,22 +69,30 @@ pub struct DirSizeWalk {
     pub cancelled: bool,
 }
 
-#[derive(Debug, Clone)]
-struct CacheEntry {
+#[derive(Debug)]
+struct CacheSlot {
+    path: PathBuf,
     size: DirSize,
     computed_at: Instant,
-    last_used: u64,
+    prev: Option<usize>,
+    next: Option<usize>,
+    linked: bool,
 }
 
-/// Bounded LRU cache of directory sizes, owned by the render loop. It lives
-/// across ticks, view switches, folds, scrolling and re-roots.
+/// Bounded O(1) LRU cache of directory sizes, owned by the size worker.
+/// Pinned entries (visible rows) live outside the LRU list and are never
+/// evicted.
 #[derive(Debug)]
 pub struct DirSizeCache {
     capacity: usize,
-    entries: HashMap<PathBuf, CacheEntry>,
-    clock: u64,
+    index: HashMap<PathBuf, usize>,
+    slots: Vec<CacheSlot>,
+    free: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
     /// Directories currently visible in the tree; never evicted.
     pinned: HashSet<PathBuf>,
+    work: u64,
 }
 
 impl Default for DirSizeCache {
@@ -101,19 +109,23 @@ impl DirSizeCache {
     pub(crate) fn with_capacity(capacity: usize) -> Self {
         Self {
             capacity: capacity.max(1),
-            entries: HashMap::new(),
-            clock: 0,
+            index: HashMap::new(),
+            slots: Vec::new(),
+            free: Vec::new(),
+            head: None,
+            tail: None,
             pinned: HashSet::new(),
+            work: 0,
         }
     }
 
     /// The cached value for `path`, marking it most recently used.
     pub fn get(&mut self, path: &Path) -> Option<DirSize> {
-        self.clock = self.clock.wrapping_add(1);
-        let clock = self.clock;
-        let entry = self.entries.get_mut(path)?;
-        entry.last_used = clock;
-        Some(entry.size)
+        let index = *self.index.get(path)?;
+        if self.slots[index].linked {
+            self.move_to_front(index);
+        }
+        Some(self.slots[index].size)
     }
 
     pub fn peek(&self, path: &Path) -> Option<DirSize> {
@@ -123,45 +135,133 @@ impl DirSizeCache {
     /// Whether `path` has a value younger than [`DIR_SIZE_TTL`]. An expired
     /// value still renders (stale-while-revalidate) and is refreshed.
     pub fn is_fresh(&self, path: &Path, now: Instant) -> bool {
-        self.entries
-            .get(path)
-            .is_some_and(|entry| now.saturating_duration_since(entry.computed_at) < DIR_SIZE_TTL)
+        self.index.get(path).is_some_and(|index| {
+            now.saturating_duration_since(self.slots[*index].computed_at) < DIR_SIZE_TTL
+        })
+    }
+
+    fn unlink(&mut self, index: usize) {
+        let slot = &mut self.slots[index];
+        if !slot.linked {
+            return;
+        }
+        self.work = self.work.wrapping_add(1);
+        let prev = slot.prev;
+        let next = slot.next;
+        slot.prev = None;
+        slot.next = None;
+        slot.linked = false;
+        match prev {
+            Some(prev) => self.slots[prev].next = next,
+            None => self.head = next,
+        }
+        match next {
+            Some(next) => self.slots[next].prev = prev,
+            None => self.tail = prev,
+        }
+    }
+
+    fn link_front(&mut self, index: usize) {
+        self.work = self.work.wrapping_add(1);
+        let old_head = self.head;
+        {
+            let slot = &mut self.slots[index];
+            slot.prev = None;
+            slot.next = old_head;
+            slot.linked = true;
+        }
+        if let Some(old_head) = old_head {
+            self.slots[old_head].prev = Some(index);
+        }
+        self.head = Some(index);
+        if self.tail.is_none() {
+            self.tail = Some(index);
+        }
+    }
+
+    fn move_to_front(&mut self, index: usize) {
+        if self.head == Some(index) {
+            return;
+        }
+        self.unlink(index);
+        self.link_front(index);
+    }
+
+    fn remove_index(&mut self, index: usize) {
+        self.unlink(index);
+        let path = self.slots[index].path.clone();
+        self.index.remove(&path);
+        self.free.push(index);
+        self.work = self.work.wrapping_add(1);
     }
 
     /// Pin the directories currently visible in the tree. Pinned entries are
     /// never evicted, so a large walk cannot push visible rows out.
     pub fn set_pinned(&mut self, pinned: &HashSet<PathBuf>) {
-        self.pinned = pinned.clone();
+        let old = std::mem::replace(&mut self.pinned, pinned.clone());
+        for path in old.difference(pinned) {
+            if let Some(&index) = self.index.get(path)
+                && !self.slots[index].linked
+            {
+                self.link_front(index);
+            }
+        }
+        for path in pinned.difference(&old) {
+            if let Some(&index) = self.index.get(path)
+                && self.slots[index].linked
+            {
+                self.unlink(index);
+            }
+        }
     }
 
     pub fn insert(&mut self, path: PathBuf, size: DirSize, now: Instant) {
-        self.clock = self.clock.wrapping_add(1);
-        let last_used = self.clock;
-        if !self.entries.contains_key(&path) {
-            while self.entries.len() >= self.capacity {
-                let Some(oldest) = self
-                    .entries
-                    .iter()
-                    .filter(|(candidate, _)| !self.pinned.contains(*candidate))
-                    .min_by_key(|(_, entry)| entry.last_used)
-                    .map(|(path, _)| path.clone())
-                else {
-                    if self.pinned.contains(&path) {
-                        break;
-                    }
+        let is_pinned = self.pinned.contains(&path);
+        if let Some(&index) = self.index.get(&path) {
+            let slot = &mut self.slots[index];
+            slot.size = size;
+            slot.computed_at = now;
+            if is_pinned {
+                self.unlink(index);
+            } else {
+                self.move_to_front(index);
+            }
+            return;
+        }
+        if !is_pinned {
+            while self.index.len() >= self.capacity {
+                let Some(tail) = self.tail else {
                     return;
                 };
-                self.entries.remove(&oldest);
+                self.remove_index(tail);
             }
         }
-        self.entries.insert(
-            path,
-            CacheEntry {
+        let index = if let Some(index) = self.free.pop() {
+            let slot = &mut self.slots[index];
+            slot.path = path.clone();
+            slot.size = size;
+            slot.computed_at = now;
+            slot.prev = None;
+            slot.next = None;
+            slot.linked = false;
+            index
+        } else {
+            let index = self.slots.len();
+            self.slots.push(CacheSlot {
+                path: path.clone(),
                 size,
                 computed_at: now,
-                last_used,
-            },
-        );
+                prev: None,
+                next: None,
+                linked: false,
+            });
+            index
+        };
+        self.index.insert(path, index);
+        if !is_pinned {
+            self.link_front(index);
+        }
+        self.work = self.work.wrapping_add(1);
     }
 
     /// Insert the parts of one walk the tree can show or is likely to show
@@ -197,18 +297,40 @@ impl DirSizeCache {
         }
     }
 
+    /// A ready snapshot of the cached sizes for the render loop.
+    pub fn snapshot(&self) -> Arc<HashMap<PathBuf, DirSize>> {
+        Arc::new(
+            self.index
+                .iter()
+                .map(|(path, &index)| (path.clone(), self.slots[index].size))
+                .collect(),
+        )
+    }
+
     /// Drops every cached directory at or below `root` (manual refresh).
     pub fn invalidate_under(&mut self, root: &Path) {
-        self.entries
-            .retain(|path, _| !(path == root || path.starts_with(root)));
+        let stale: Vec<usize> = self
+            .index
+            .iter()
+            .filter(|(path, _)| *path == root || path.starts_with(root))
+            .map(|(_, &index)| index)
+            .collect();
+        for index in stale {
+            self.remove_index(index);
+        }
     }
 
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.index.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.index.is_empty()
+    }
+
+    #[cfg(test)]
+    fn work(&self) -> u64 {
+        self.work
     }
 }
 
@@ -464,19 +586,22 @@ enum DirSizeCommand {
         generation: u64,
         root: Option<PathBuf>,
     },
-    Request {
+    Observe {
         generation: u64,
         root: PathBuf,
-        dir: PathBuf,
+        visible: Vec<PathBuf>,
+        expanded: Vec<PathBuf>,
+    },
+    Invalidate {
+        root: PathBuf,
     },
 }
 
-/// One finished walk, tagged with the tree root/generation it was for.
-pub struct DirSizeResult {
+/// A ready map snapshot handed to the render loop by the worker.
+pub struct DirSizeUpdate {
     pub generation: u64,
     pub root: PathBuf,
-    pub walked: PathBuf,
-    pub walk: DirSizeWalk,
+    pub sizes: Arc<HashMap<PathBuf, DirSize>>,
 }
 
 type WalkQueue = VecDeque<(u64, PathBuf, PathBuf)>;
@@ -511,40 +636,99 @@ fn enqueue_walk(
     queue.push_back((generation, root, dir));
 }
 
-fn apply_command(
-    command: DirSizeCommand,
-    current_generation: &mut u64,
-    active_root: &mut Option<PathBuf>,
-    queue: &mut WalkQueue,
-    queued: &mut HashSet<PathBuf>,
-    in_flight: Option<&PathBuf>,
-) {
-    match command {
-        DirSizeCommand::SetRoot { generation, root } => {
-            if generation >= *current_generation {
-                *current_generation = generation;
-                *active_root = root;
-                queue.clear();
-                queued.clear();
-            }
+struct WorkerState {
+    cache: DirSizeCache,
+    generation: u64,
+    root: Option<PathBuf>,
+    queue: WalkQueue,
+    queued: HashSet<PathBuf>,
+    in_flight: Option<PathBuf>,
+    visible: HashSet<PathBuf>,
+    expanded: HashSet<PathBuf>,
+    snapshot_key: Option<(u64, PathBuf)>,
+    results: mpsc::Sender<DirSizeUpdate>,
+    wake: mpsc::Sender<PanelInput>,
+}
+
+impl WorkerState {
+    fn send_snapshot(&mut self, generation: u64, root: &Path) -> bool {
+        let sizes = self.cache.snapshot();
+        self.snapshot_key = Some((generation, root.to_path_buf()));
+        if self
+            .results
+            .send(DirSizeUpdate {
+                generation,
+                root: root.to_path_buf(),
+                sizes,
+            })
+            .is_err()
+        {
+            return false;
         }
-        DirSizeCommand::Request {
-            generation,
-            root,
-            dir,
-        } => {
-            if generation == *current_generation && active_root.as_ref() == Some(&root) {
-                enqueue_walk(queue, queued, in_flight, generation, root, dir);
+        let _ = self.wake.send(PanelInput::Wake);
+        true
+    }
+
+    fn handle(&mut self, command: DirSizeCommand) -> bool {
+        match command {
+            DirSizeCommand::SetRoot { generation, root } => {
+                if generation >= self.generation {
+                    self.generation = generation;
+                    self.root = root;
+                    self.queue.clear();
+                    self.queued.clear();
+                    self.visible.clear();
+                    self.expanded.clear();
+                    self.cache.set_pinned(&HashSet::new());
+                    self.snapshot_key = None;
+                }
+                true
+            }
+            DirSizeCommand::Invalidate { root } => {
+                self.cache.invalidate_under(&root);
+                if let Some(active) = self.root.clone() {
+                    return self.send_snapshot(self.generation, &active);
+                }
+                true
+            }
+            DirSizeCommand::Observe {
+                generation,
+                root,
+                visible,
+                expanded,
+            } => {
+                if generation == self.generation && self.root.as_ref() == Some(&root) {
+                    self.visible = visible.iter().cloned().collect();
+                    self.expanded = expanded.into_iter().collect();
+                    let pinned = self.visible.clone();
+                    self.cache.set_pinned(&pinned);
+                    let now = Instant::now();
+                    for dir in plan_requests(&self.cache, now, &visible) {
+                        enqueue_walk(
+                            &mut self.queue,
+                            &mut self.queued,
+                            self.in_flight.as_ref(),
+                            generation,
+                            root.clone(),
+                            dir,
+                        );
+                    }
+                    if self.snapshot_key.as_ref() != Some(&(generation, root.clone())) {
+                        return self.send_snapshot(generation, &root);
+                    }
+                }
+                true
             }
         }
     }
 }
 
-/// Background worker for directory sizes. The render loop sends requests and
-/// reads finished walks without ever waiting on the thread.
+/// Background worker for directory sizes. The render loop only sends the
+/// visible rows and swaps in the ready map snapshots; all cache inserts and
+/// evictions happen here.
 pub struct DirSizeWorker {
     commands: mpsc::Sender<DirSizeCommand>,
-    results: mpsc::Receiver<DirSizeResult>,
+    results: mpsc::Receiver<DirSizeUpdate>,
     generation: Arc<AtomicU64>,
     walks_started: Arc<AtomicUsize>,
 }
@@ -552,17 +736,25 @@ pub struct DirSizeWorker {
 impl DirSizeWorker {
     pub fn spawn(wake: mpsc::Sender<PanelInput>, stop: Arc<AtomicBool>) -> Self {
         let (command_tx, command_rx) = mpsc::channel::<DirSizeCommand>();
-        let (result_tx, result_rx) = mpsc::channel::<DirSizeResult>();
+        let (result_tx, result_rx) = mpsc::channel::<DirSizeUpdate>();
         let generation = Arc::new(AtomicU64::new(0));
         let walks_started = Arc::new(AtomicUsize::new(0));
         let thread_generation = Arc::clone(&generation);
         let thread_walks = Arc::clone(&walks_started);
         std::thread::spawn(move || {
-            let mut current_generation = 0u64;
-            let mut active_root: Option<PathBuf> = None;
-            let mut queue: WalkQueue = VecDeque::new();
-            let mut queued: HashSet<PathBuf> = HashSet::new();
-            let mut in_flight: Option<PathBuf> = None;
+            let mut state = WorkerState {
+                cache: DirSizeCache::new(),
+                generation: 0,
+                root: None,
+                queue: VecDeque::new(),
+                queued: HashSet::new(),
+                in_flight: None,
+                visible: HashSet::new(),
+                expanded: HashSet::new(),
+                snapshot_key: None,
+                results: result_tx,
+                wake,
+            };
             loop {
                 if stop.load(Ordering::Relaxed) {
                     return;
@@ -570,14 +762,11 @@ impl DirSizeWorker {
                 let mut disconnected = false;
                 loop {
                     match command_rx.try_recv() {
-                        Ok(command) => apply_command(
-                            command,
-                            &mut current_generation,
-                            &mut active_root,
-                            &mut queue,
-                            &mut queued,
-                            in_flight.as_ref(),
-                        ),
+                        Ok(command) => {
+                            if !state.handle(command) {
+                                return;
+                            }
+                        }
                         Err(mpsc::TryRecvError::Empty) => break,
                         Err(mpsc::TryRecvError::Disconnected) => {
                             disconnected = true;
@@ -585,28 +774,28 @@ impl DirSizeWorker {
                         }
                     }
                 }
-                if disconnected && queue.is_empty() {
+                if disconnected && state.queue.is_empty() {
                     return;
                 }
-                if queue.is_empty() {
-                    in_flight = None;
+                if state.queue.is_empty() {
+                    state.in_flight = None;
                 }
-                if let Some((generation, root, dir)) = queue.pop_front() {
-                    queued.remove(&dir);
-                    if generation != current_generation
-                        || active_root.as_ref() != Some(&root)
+                if let Some((generation, root, dir)) = state.queue.pop_front() {
+                    state.queued.remove(&dir);
+                    if generation != state.generation
+                        || state.root.as_ref() != Some(&root)
                         || thread_generation.load(Ordering::Relaxed) != generation
                     {
                         continue;
                     }
-                    in_flight = Some(dir.clone());
+                    state.in_flight = Some(dir.clone());
                     thread_walks.fetch_add(1, Ordering::Relaxed);
                     let walk = walk_dir_sizes_until(&dir, DirSizeWalkOptions::default(), &|| {
                         stop.load(Ordering::Relaxed)
                             || thread_generation.load(Ordering::Relaxed) != generation
                     });
                     if walk.cancelled {
-                        in_flight = None;
+                        state.in_flight = None;
                         continue;
                     }
                     if result_tx
@@ -620,18 +809,14 @@ impl DirSizeWorker {
                     {
                         return;
                     }
-                    let _ = wake.send(PanelInput::Wake);
                     continue;
                 }
                 match command_rx.recv_timeout(Duration::from_millis(100)) {
-                    Ok(command) => apply_command(
-                        command,
-                        &mut current_generation,
-                        &mut active_root,
-                        &mut queue,
-                        &mut queued,
-                        in_flight.as_ref(),
-                    ),
+                    Ok(command) => {
+                        if !state.handle(command) {
+                            return;
+                        }
+                    }
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => return,
                 }
@@ -654,18 +839,32 @@ impl DirSizeWorker {
             .send(DirSizeCommand::SetRoot { generation, root });
     }
 
-    pub fn request(&self, generation: u64, root: PathBuf, dir: PathBuf) {
+    /// Report the directories currently shown (and expanded) so the worker
+    /// can pin them and plan the next walks.
+    pub fn observe(
+        &self,
+        generation: u64,
+        root: PathBuf,
+        visible: Vec<PathBuf>,
+        expanded: Vec<PathBuf>,
+    ) {
         if self.generation.load(Ordering::Relaxed) != generation {
             return;
         }
-        let _ = self.commands.send(DirSizeCommand::Request {
+        let _ = self.commands.send(DirSizeCommand::Observe {
             generation,
             root,
-            dir,
+            visible,
+            expanded,
         });
     }
 
-    pub fn try_recv(&self) -> Option<DirSizeResult> {
+    /// Drop every cached directory at or below `root` (manual refresh).
+    pub fn invalidate(&self, root: PathBuf) {
+        let _ = self.commands.send(DirSizeCommand::Invalidate { root });
+    }
+
+    pub fn try_recv(&self) -> Option<DirSizeUpdate> {
         self.results.try_recv().ok()
     }
 
@@ -1025,6 +1224,32 @@ mod tests {
     }
 
     #[test]
+    fn full_cache_inserts_do_constant_work() {
+        let mut cache = DirSizeCache::new();
+        let now = Instant::now();
+        let size = DirSize {
+            total: 1,
+            entries: 1,
+            capped: false,
+            partial: false,
+        };
+        for index in 0..DIR_SIZE_CACHE_CAPACITY {
+            cache.insert(PathBuf::from(format!("/fill/{index}")), size, now);
+        }
+        assert_eq!(cache.len(), DIR_SIZE_CACHE_CAPACITY);
+        let before = cache.work();
+        for index in 0..10_000 {
+            cache.insert(PathBuf::from(format!("/new/{index}")), size, now);
+        }
+        let work = cache.work() - before;
+        assert!(
+            work <= 10_000 * 8,
+            "inserts into a full cache must be O(1), did {work} units of work"
+        );
+        assert_eq!(cache.len(), DIR_SIZE_CACHE_CAPACITY);
+    }
+
+    #[test]
     fn worker_walks_once_and_reports_results() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("sub")).unwrap();
@@ -1036,25 +1261,23 @@ mod tests {
         worker.set_root(1, Some(canonical.clone()));
         worker.request(1, canonical.clone(), canonical.clone());
         let result = loop {
-            if let Some(result) = worker.try_recv() {
+            if let Some(result) = worker.try_recv()
+                && result.sizes.contains_key(&canonical)
+            {
                 break result;
             }
             std::thread::sleep(Duration::from_millis(10));
         };
-        stop.store(true, Ordering::Relaxed);
         assert_eq!(result.generation, 1);
         assert_eq!(worker.walks_started(), 1);
-        assert!(result.walk.sizes.contains_key(&canonical));
-        assert!(result.walk.sizes.keys().any(|path| path.ends_with("sub")));
+        assert!(result.sizes.contains_key(&canonical));
+        assert!(result.sizes.keys().any(|path| path.ends_with("sub")));
 
         // One walk fills the child too: expanding `sub` needs no second walk.
-        let now = Instant::now();
-        let mut cache = DirSizeCache::new();
-        for (path, size) in result.walk.sizes {
-            cache.insert(path, size, now);
-        }
         let child = canonical.join("sub");
-        assert!(plan_requests(&cache, now, &[child]).is_empty());
+        worker.observe(1, canonical.clone(), vec![child], Vec::new());
+        std::thread::sleep(Duration::from_millis(100));
+        stop.store(true, Ordering::Relaxed);
         assert_eq!(worker.walks_started(), 1);
     }
 }
