@@ -2670,23 +2670,25 @@ pub(crate) fn render_git(
             }
             lines.push(String::new());
 
-            // WORKTREES sits between BRANCHES and TAGS and is hidden for the
-            // ordinary single-worktree repository.
-            if super::git_view::worktrees_visible(&info.worktrees) {
-                let worktrees_expanded = collapsed.contains("git:worktrees:all");
-                let heading_row = lines.len();
-                lines.push(with_meta(
-                    color,
-                    section_header(color, "WORKTREES"),
-                    &info.worktrees.len().to_string(),
-                    width,
-                ));
-                hits.push(HitRow::whole_row(
-                    heading_row,
-                    PanelTarget::OpenGitWorktrees {
-                        repo: info.root.clone(),
-                    },
-                ));
+            // WORKTREES sits between BRANCHES and TAGS and is always shown so
+            // the first worktree can be created. A single-main repository
+            // starts folded; multiple or prunable worktrees start expanded.
+            let worktrees_folded = super::git_view::worktrees_folded(&info.worktrees, collapsed);
+            let worktrees_expanded = collapsed.contains("git:worktrees:all");
+            let heading_row = lines.len();
+            lines.push(with_meta(
+                color,
+                section_header(color, "WORKTREES"),
+                &info.worktrees.len().to_string(),
+                width,
+            ));
+            hits.push(HitRow::whole_row(
+                heading_row,
+                PanelTarget::FoldGit {
+                    section: "worktrees".to_string(),
+                },
+            ));
+            if !worktrees_folded {
                 let ordered = ordered_worktrees(info);
                 let preview: Vec<&GitWorktreeRow> = ordered.iter().copied().take(3).collect();
                 let shown: &[&GitWorktreeRow] = if worktrees_expanded {

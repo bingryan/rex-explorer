@@ -419,6 +419,24 @@ pub(crate) fn worktrees_single_main(worktrees: &[GitWorktreeRow]) -> bool {
     worktrees.len() <= 1 && !worktrees.iter().any(|worktree| worktree.prunable.is_some())
 }
 
+/// Whether Tab3's WORKTREES section is folded. The in-memory `git:worktrees`
+/// fold key stores the user's toggle: single-main repositories start folded
+/// (the key means opened), while repositories with multiple or prunable
+/// worktrees start expanded (the key means folded), matching the other Tab3
+/// sections.
+pub(crate) fn worktrees_folded(worktrees: &[GitWorktreeRow], collapsed: &HashSet<String>) -> bool {
+    worktrees_single_main(worktrees) != collapsed.contains("git:worktrees")
+}
+
+/// Whether the panel should probe per-worktree summaries: Tab3 is showing a
+/// repository and the WORKTREES section is expanded.
+pub(crate) fn worktrees_active(header: &GitHeader, collapsed: &HashSet<String>) -> bool {
+    match header {
+        GitHeader::Repository(info) => !worktrees_folded(&info.worktrees, collapsed),
+        GitHeader::NotRepository => false,
+    }
+}
+
 fn load_worktrees(ctx: &RepositoryContext, summaries: bool) -> Vec<GitWorktreeRow> {
     let list = list_worktrees(ctx).unwrap_or_default();
     let probe = summaries;

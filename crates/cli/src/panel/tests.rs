@@ -4747,6 +4747,23 @@ fn git_header_click_job_runs_through_the_action_worker() {
         "worktree remove call: {:?}",
         fake.calls()
     );
+    assert!(gate.submit(
+        &worker,
+        ActionJob::OpenGitNewWorktree {
+            repo: std::path::PathBuf::from("/work/sandx"),
+            session_id: Some("session:s".to_string()),
+        }
+    ));
+    let done = wait_completion(&worker, &wake_rx);
+    assert!(!done.navigation);
+    gate.complete(&done, std::time::Instant::now());
+    assert!(
+        fake.calls()
+            .iter()
+            .any(|call| call == "open-git-new-worktree /work/sandx Some(\"session:s\")"),
+        "new worktree call: {:?}",
+        fake.calls()
+    );
 }
 
 #[test]

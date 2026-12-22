@@ -1446,8 +1446,12 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
             .ok_or_else(|| anyhow::anyhow!("--view checkout requires --branch"))?;
         state.pending_checkout = Some(branch.to_string());
     }
-    let mut pending_worktree_remove: Option<PathBuf> = match (worktree.path, worktree.action) {
-        (Some(path), Some(OpenWorktreeAction::Remove)) => Some(path.to_path_buf()),
+    let mut pending_worktree: Option<PendingWorktreeAction> = match (worktree.path, worktree.action)
+    {
+        (Some(path), Some(OpenWorktreeAction::Remove)) => {
+            Some(PendingWorktreeAction::Remove(path.to_path_buf()))
+        }
+        (None, Some(OpenWorktreeAction::New)) => Some(PendingWorktreeAction::New),
         _ => None,
     };
     if view == OpenView::FileDiff
@@ -1916,7 +1920,9 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                             state.worktrees.loading = false;
                             state.worktrees.error = Some(error);
                             state.worktrees.generation = Some(generation);
-                            pending_worktree_remove = None;
+                            if matches!(pending_worktree, Some(PendingWorktreeAction::Remove(_))) {
+                                pending_worktree = None;
+                            }
                             query_redraw = true;
                         }
                     }
@@ -2100,16 +2106,60 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                         ops::start_dialog(&mut state, &dialog_tx, &session, job, Instant::now());
                     query_redraw = true;
                 }
-                query_redraw = true;
-            } else if state.worktrees.error.is_none() {
-                pending_worktree_remove = None;
-                ops::show_notice(
-                    &mut state,
-                    false,
-                    format!("worktree not found: {}", path.display()),
-                    Instant::now(),
-                );
-                query_redraw = true;
+                Some(PendingWorktreeAction::Remove(path))
+                    if state.worktrees.generation == Some(state.generation) =>
+                {
+                    if let Some(row) = state
+                        .worktrees
+                        .rows
+                        .iter()
+                        .find(|row| row.path == path)
+                        .cloned()
+                    {
+                        pending_worktree = None;
+                        if let ViewState::Worktrees { selected, .. } = &mut state.view {
+                            *selected = Some(row.path.clone());
+                        }
+                        let now = Instant::now();
+                        if row.is_current || same_repo_path(&row.path, &state.repo.root) {
+                            ops::show_notice(
+                                &mut state,
+                                false,
+                                format!(
+                                    "refusing to remove the current worktree: {}",
+                                    row.path.display()
+                                ),
+                                now,
+                            );
+                        } else if !render::worktree_removable(&row) {
+                            ops::show_notice(
+                                &mut state,
+                                false,
+                                format!("worktree cannot be removed: {}", row.path.display()),
+                                now,
+                            );
+                        } else {
+                            let job = ops::DialogJob::RemoveWorktree {
+                                repo: state.repo.clone(),
+                                path: row.path.clone(),
+                                name: row.name.clone(),
+                                branch: row.branch.clone(),
+                            };
+                            let _ = ops::start_dialog(&mut state, &dialog_tx, &session, job, now);
+                        }
+                        query_redraw = true;
+                    } else if state.worktrees.error.is_none() {
+                        pending_worktree = None;
+                        ops::show_notice(
+                            &mut state,
+                            false,
+                            format!("worktree not found: {}", path.display()),
+                            Instant::now(),
+                        );
+                        query_redraw = true;
+                    }
+                }
+                _ => {}
             }
         }
         if query_redraw {
@@ -3500,6 +3550,7 @@ mod tests {
 
         let mut stamp = None;
         let pending = apply_navigate(&mut state, nav, &mut stamp);
+        assert_eq!(pending, Some(PendingWorktreeAction::Remove(target.clone())));
         assert_eq!(
             state.view,
             ViewState::Worktrees {
@@ -3528,7 +3579,7 @@ mod tests {
             &mut stamp,
             &mut pending,
         );
-        assert_eq!(pending, Some(target.clone()));
+        assert_eq!(pending, Some(PendingWorktreeAction::Remove(target.clone())));
 
         let away = socket::NavigateRequest {
             repo: state.repo.clone(),
@@ -3552,8 +3603,8 @@ mod tests {
         );
 
         // Leaving the Worktrees view through a UI action clears it too.
-        apply_navigate_with_pending_remove(&mut state, remove_nav, &mut stamp, &mut pending);
-        assert_eq!(pending, Some(target));
+        apply_navigate_with_pending_worktree(&mut state, remove_nav, &mut stamp, &mut pending);
+        assert_eq!(pending, Some(PendingWorktreeAction::Remove(target)));
         state.navigate(ViewState::Changes {
             filter: ChangesFilter::All,
             selected: None,
