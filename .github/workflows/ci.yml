@@ -66,8 +66,13 @@ jobs:
     timeout-minutes: 25
     strategy:
       fail-fast: false
+      # macOS runners can sit queued with no runner assigned for 15+ minutes
+      # (observed on main pushes, 2026-12). Code is already verified by the PR
+      # run before merge, so only pay for macOS on pull_request; main pushes
+      # stay on ubuntu. Pin macos-15 (arm64) instead of macos-latest so an
+      # image migration of `latest` does not swap the runner pool underneath.
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: ${{ github.event_name == 'pull_request' && fromJSON('["ubuntu-latest","macos-15"]') || fromJSON('["ubuntu-latest"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
