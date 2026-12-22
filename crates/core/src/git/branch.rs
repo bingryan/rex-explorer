@@ -338,13 +338,18 @@ pub fn merge_branch(
         return Err(failed(format!("cannot merge branch {branch} into itself")));
     }
     in_progress::refuse_in_progress(ctx, "merge")?;
-    let mut args: Vec<OsString> = vec![OsString::from("merge"), OsString::from("--no-edit")];
+    let mut args: Vec<OsString> = vec![
+        OsString::from("merge"),
+        OsString::from("--no-edit"),
+        OsString::from("-m"),
+        OsString::from(format!("Merge branch '{branch}'")),
+    ];
     match strategy {
         MergeStrategy::FastForwardIfPossible => {}
         MergeStrategy::NoFastForward => args.push(OsString::from("--no-ff")),
         MergeStrategy::FastForwardOnly => args.push(OsString::from("--ff-only")),
     }
-    args.push(OsString::from(branch));
+    args.push(OsString::from(format!("refs/heads/{branch}")));
     match GitCommand::write(&ctx.root, args).run() {
         Ok(_) => Ok(()),
         Err(GitError::Failed { code, stderr }) => {
@@ -455,7 +460,15 @@ pub fn rebase_onto(
             plan.branch, plan.onto, plan.pushed_commits
         )));
     }
-    match GitCommand::write(&ctx.root, [OsString::from("rebase"), OsString::from(onto)]).run() {
+    match GitCommand::write(
+        &ctx.root,
+        [
+            OsString::from("rebase"),
+            OsString::from(format!("refs/heads/{onto}")),
+        ],
+    )
+    .run()
+    {
         Ok(_) => {
             let conflicted = !super::status::status(ctx)?.conflicted.is_empty();
             if conflicted {

@@ -638,6 +638,74 @@ fn merge_fast_forward_and_no_ff_modes_create_expected_history() {
 }
 
 #[test]
+fn merge_uses_local_branch_when_a_tag_has_the_same_name() {
+    if !git_available() {
+        return;
+    }
+    let _isolated = isolated();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = repo_with_commit(tmp.path(), "repo");
+    let base = rev_parse(&root, "HEAD").unwrap();
+    git_ok(&root, &["checkout", "-q", "-b", "feature"]);
+    let feature = commit_file(&root, "f.txt", "f\n", "feature work", 1_704_067_260);
+    git_ok(&root, &["checkout", "-q", "main"]);
+    git_ok(&root, &["tag", "feature", &base]);
+    let ctx = discover(&root).unwrap();
+
+    merge_branch(&ctx, "feature", MergeStrategy::NoFastForward).unwrap();
+    let merge_commit = rev_parse(&root, "HEAD").unwrap();
+    assert_ne!(merge_commit, base, "must merge the branch, not the tag");
+    let parents = git_ok(&root, &["rev-list", "--parents", "-n", "1", "HEAD"]);
+    let parents: Vec<&str> = parents.split_whitespace().collect();
+    assert!(parents.contains(&base.as_str()), "{parents:?}");
+    assert!(parents.contains(&feature.as_str()), "{parents:?}");
+    assert_eq!(
+        git_ok(&root, &["log", "-1", "--format=%s", "HEAD"]).trim(),
+        "Merge branch 'feature'"
+    );
+    assert!(root.join("f.txt").is_file());
+}
+
+#[test]
+fn rebase_uses_local_branch_when_a_tag_has_the_same_name() {
+    if !git_available() {
+        return;
+    }
+    let _isolated = isolated();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = repo_with_commit(tmp.path(), "repo");
+    git_ok(&root, &["branch", "target"]);
+    git_ok(&root, &["checkout", "-q", "target"]);
+    let target = commit_file(&root, "t.txt", "t\n", "target work", 1_704_067_260);
+    git_ok(&root, &["checkout", "-q", "main"]);
+    git_ok(&root, &["checkout", "-q", "-b", "work"]);
+    let work = commit_file(&root, "w.txt", "w\n", "work commit", 1_704_067_320);
+    // Tag `target` points at the work tip, far away from the branch tip.
+    git_ok(&root, &["tag", "target", "HEAD"]);
+    let ctx = discover(&root).unwrap();
+
+    let plan = rebase_plan(&ctx, "target").unwrap();
+    assert_eq!(
+        plan.rewrite_count, 1,
+        "plan must count against refs/heads/target"
+    );
+
+    assert_eq!(
+        rebase_onto(&ctx, "target", false).unwrap(),
+        RebaseOutcome::Rebased
+    );
+    let new_head = rev_parse(&root, "HEAD").unwrap();
+    assert_ne!(new_head, work);
+    git_ok(&root, &["merge-base", "--is-ancestor", &target, "HEAD"]);
+    assert_eq!(
+        git_ok(&root, &["log", "-1", "--format=%s", "HEAD"]).trim(),
+        "work commit"
+    );
+    assert!(root.join("w.txt").is_file());
+    assert!(root.join("t.txt").is_file());
+}
+
+#[test]
 fn merge_ff_only_refuses_diverged_branch_without_merge_state() {
     if !git_available() {
         return;
