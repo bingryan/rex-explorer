@@ -10,7 +10,7 @@ use std::ffi::OsString;
 use std::path::Component;
 use std::path::Path;
 
-use super::diff::MAX_DIFF_BYTES;
+use super::diff::{MAX_DIFF_BYTES, reject_symlink_parents};
 use super::error::GitError;
 use super::exec::GitCommand;
 use super::repo::{RepoPath, RepositoryContext};
@@ -823,9 +823,16 @@ fn worktree_executable(root: &Path, path: &RepoPath) -> Result<Option<bool>, Git
 
 #[cfg(unix)]
 fn set_worktree_executable(root: &Path, path: &RepoPath, executable: bool) -> Result<(), GitError> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    reject_symlink_parents(root, path)?;
     let full = root.join(path.as_path());
-    let metadata = std::fs::symlink_metadata(&full)?;
+    // O_NOFOLLOW closes the swap race between the path check and the chmod:
+    // a file swapped for a symlink fails to open instead of being followed.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&full)?;
+    let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(failed("only regular files support mode changes"));
     }
@@ -837,7 +844,7 @@ fn set_worktree_executable(root: &Path, path: &RepoPath, executable: bool) -> Re
         mode & !0o111
     };
     permissions.set_mode(updated);
-    std::fs::set_permissions(&full, permissions)?;
+    file.set_permissions(permissions)?;
     Ok(())
 }
 
@@ -1289,5 +1296,75 @@ pub fn apply_mode_change(
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    fn mode_of(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn set_worktree_executable_changes_a_regular_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let file = root.join("script.sh");
+        std::fs::write(&file, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let path = RepoPath::new("script.sh").unwrap();
+
+        set_worktree_executable(root, &path, true).unwrap();
+        assert_eq!(mode_of(&file), 0o755);
+        set_worktree_executable(root, &path, false).unwrap();
+        assert_eq!(mode_of(&file), 0o644);
+    }
+
+    #[test]
+    fn set_worktree_executable_refuses_a_symlink_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let target = root.join("target.sh");
+        std::fs::write(&target, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let link = root.join("link.sh");
+        symlink("target.sh", &link).unwrap();
+        let path = RepoPath::new("link.sh").unwrap();
+
+        let _err = set_worktree_executable(root, &path, true).expect_err("symlink must be refused");
+        assert_eq!(mode_of(&target), 0o644, "symlink target must be untouched");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the symlink itself must remain"
+        );
+    }
+
+    #[test]
+    fn set_worktree_executable_refuses_a_symlinked_parent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let target = outside.join("script.sh");
+        std::fs::write(&target, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        symlink(&outside, root.join("dir")).unwrap();
+        let path = RepoPath::new("dir/script.sh").unwrap();
+
+        let err = set_worktree_executable(&root, &path, true)
+            .expect_err("symlinked parent must be refused");
+        assert!(matches!(err, GitError::Parse { .. }), "{err:?}");
+        assert_eq!(
+            mode_of(&target),
+            0o644,
+            "target outside repo must be untouched"
+        );
     }
 }

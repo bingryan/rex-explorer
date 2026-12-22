@@ -145,7 +145,7 @@ fn path_bytes(path: &Path) -> Vec<u8> {
 
 /// Reject a path whose parent directories under `root` contain a symlink, so
 /// a working-tree read can never escape the repository.
-fn reject_symlink_parents(root: &Path, path: &RepoPath) -> Result<(), GitError> {
+pub(super) fn reject_symlink_parents(root: &Path, path: &RepoPath) -> Result<(), GitError> {
     let mut current = root.to_path_buf();
     let components: Vec<_> = path.as_path().components().collect();
     for component in components.iter().take(components.len().saturating_sub(1)) {
