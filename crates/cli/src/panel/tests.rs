@@ -6467,3 +6467,72 @@ fn tab3_branch_rows_carry_menu_targets_for_current_and_remote_rows() {
         .expect("remote branch menu target");
     assert!(branch_menu_job_for_target(remote, &model).is_some());
 }
+
+#[test]
+fn files_size_is_hidden_on_deep_rows_when_the_name_has_fewer_than_four_cells() {
+    let root = std::path::PathBuf::from("/repo");
+    let size = DirSize {
+        total: 4_300,
+        entries: 1,
+        capped: false,
+        partial: false,
+    };
+    let mut rows = Vec::new();
+    let mut rel = String::new();
+    for depth in 0..=9 {
+        let name = format!("d{depth}");
+        rel = if rel.is_empty() {
+            name
+        } else {
+            format!("{rel}/{name}")
+        };
+        rows.push(FileRow {
+            rel: rel.clone(),
+            path: root.join(&rel),
+            is_dir: true,
+            depth,
+            open: depth < 9,
+            is_symlink: false,
+            executable: false,
+            size: None,
+            dir_size: Some(size),
+            ignored: false,
+        });
+    }
+    let model = PanelModel {
+        sessions: None,
+        projects: Vec::new(),
+        selected_name: Some("demo".to_string()),
+        selected: None,
+        view: PanelView::Files,
+        files: FileTree {
+            root: Some(root),
+            rows,
+            expanded: HashSet::new(),
+            shown: None,
+            error: None,
+            files_size: FilesSize::All,
+            dim_ignored: true,
+        },
+        git: GitHeader::default(),
+    };
+    let frame = render_panel_frame(&model, false, 30, &HashSet::new());
+    let plain = strip_panel_ansi(&frame.text);
+    let shallow = plain
+        .lines()
+        .find(|line| line.contains("d0"))
+        .expect("d0 row");
+    assert!(
+        shallow.contains("4.2K"),
+        "shallow row keeps its size: {shallow:?}"
+    );
+    let deep = plain
+        .lines()
+        .find(|line| line.contains("d9"))
+        .expect("d9 row");
+    assert!(deep.contains("d9"), "deep row keeps its name: {deep:?}");
+    assert!(
+        !deep.contains("4.2K"),
+        "deep row hides the size so the name survives: {deep:?}"
+    );
+}

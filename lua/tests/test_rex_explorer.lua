@@ -323,6 +323,118 @@ test("cli.run prefers rex.exec.session when present", function()
   eq(#calls.exec_calls, 0, "plain rex.exec not used when session exec exists")
 end)
 
+test("cli.run with load context skips rex.exec.session and uses rex.exec", function()
+  local rex, calls = make_rex()
+  _G.rex = rex
+  local cli = require("rex-explorer.cli")
+  local session_calls = 0
+  rex.exec.session = function()
+    session_calls = session_calls + 1
+    error("rex.exec.session: there is no session to run the command in.", 0)
+  end
+  calls.exec_result = "[]"
+  local decoded, err = cli.run({}, { context = "load" })
+  eq(type(decoded), "table", "decoded via plain rex.exec")
+  eq(err, nil, "no error at load")
+  eq(session_calls, 0, "rex.exec.session not called in load context")
+  eq(#calls.exec_calls, 1, "plain rex.exec used in load context")
+end)
+
+test("cli.run falls back to rex.exec when rex.exec.session has no session", function()
+  local rex, calls = make_rex()
+  _G.rex = rex
+  local cli = require("rex-explorer.cli")
+  local session_calls = 0
+  rex.exec.session = function()
+    session_calls = session_calls + 1
+    error("rex.exec.session: there is no session to run the command in.", 0)
+  end
+  calls.exec_result = "[]"
+  local decoded, err = cli.run({})
+  eq(type(decoded), "table", "decoded via fallback")
+  eq(err, nil, "no error after fallback")
+  eq(session_calls, 1, "session exec tried first")
+  eq(#calls.exec_calls, 1, "plain rex.exec retried once")
+end)
+
+test("cli.run falls back when rex.exec.session returns a no-session error", function()
+  local rex, calls = make_rex()
+  _G.rex = rex
+  local cli = require("rex-explorer.cli")
+  rex.exec.session = function()
+    return nil, "there is no session to run the command in"
+  end
+  calls.exec_result = "[]"
+  local decoded, err = cli.run({})
+  eq(type(decoded), "table", "decoded via fallback")
+  eq(err, nil, "no error after returned-error fallback")
+  eq(#calls.exec_calls, 1, "plain rex.exec retried once")
+end)
+
+test("cli.run falls back when rex.exec.session cannot make API calls", function()
+  local rex, calls = make_rex()
+  _G.rex = rex
+  local cli = require("rex-explorer.cli")
+  local session_calls = 0
+  rex.exec.session = function()
+    session_calls = session_calls + 1
+    error("rex.exec.session: this script cannot make API calls, so it cannot create a terminal.", 0)
+  end
+  calls.exec_result = "[]"
+  local decoded, err = cli.run({})
+  eq(type(decoded), "table", "decoded via fallback")
+  eq(err, nil, "no error after API-call fallback")
+  eq(session_calls, 1, "session exec tried first")
+  eq(#calls.exec_calls, 1, "plain rex.exec retried once")
+end)
+
+test("cli.run does not fall back for other rex.exec.session failures", function()
+  local rex, calls = make_rex()
+  _G.rex = rex
+  local cli = require("rex-explorer.cli")
+  rex.exec.session = function()
+    error("rex.exec.session: remote session unreachable", 0)
+  end
+  calls.exec_result = "[]"
+  local decoded, err = cli.run({})
+  eq(decoded, nil, "no fallback result")
+  eq(err.kind, "spawn", "session failure surfaced")
+  check(tostring(err.detail):find("remote session unreachable", 1, true) ~= nil,
+    "original failure carried")
+  eq(#calls.exec_calls, 0, "plain rex.exec never called for a non-context failure")
+end)
+
+test("cli.run does not fall back for a generic nonzero session exit", function()
+  local rex, calls = make_rex()
+  _G.rex = rex
+  local cli = require("rex-explorer.cli")
+  rex.exec.session = function()
+    return { ok = false, output = "Error: permission denied", code = 3 }
+  end
+  calls.exec_result = "[]"
+  local decoded, err = cli.run({})
+  eq(decoded, nil, "no fallback result")
+  eq(err.kind, "exit", "session exit surfaced")
+  check(tostring(err.detail):find("permission denied", 1, true) ~= nil,
+    "original failure carried")
+  eq(#calls.exec_calls, 0, "plain rex.exec never called for a generic exit")
+end)
+
+test("cli.run does not surface the no-session warning when the fallback fails", function()
+  local rex, calls = make_rex()
+  _G.rex = rex
+  local cli = require("rex-explorer.cli")
+  rex.exec.session = function()
+    error("rex.exec.session: there is no session to run the command in.", 0)
+  end
+  calls.exec_result = { ok = false, stdout = "", stderr = "Error: real failure", code = 2 }
+  local decoded, err = cli.run({})
+  eq(decoded, nil, "no decode on fallback failure")
+  eq(err.kind, "exit", "exit error from the fallback")
+  check(tostring(err.detail):find("real failure", 1, true) ~= nil, "fallback failure carried")
+  check(tostring(err.detail):find("no session", 1, true) == nil, "session warning not surfaced")
+end)
+
 test("cli.run on nonzero exit returns an exit error table, never raises", function()
   local cli, calls = load_cli()
   calls.exec_result = { ok = false, stdout = "", stderr = "Error: project not found: ghost", code = 1 }
@@ -2715,6 +2827,45 @@ test("explorer_open: a table answer with neither text nor ids is a cancel", func
   eq(res, nil, "an empty prompt result is a clean nil, not a crash")
 end)
 
+test("panel: files_size and files_dim_ignored reach the panel command", function()
+  local panel = load_panel()
+  local files = panel.command({ command = "/x/rex-explorer", files_size = "files" }, "session:1")
+  check(files[5]:find("'--files%-size' 'files'", 1) ~= nil, "files mode is passed")
+  local off = panel.command({ command = "/x/rex-explorer", files_size = "off", files_dim_ignored = false })
+  check(off[5]:find("'--files%-size' 'off'", 1) ~= nil, "off mode is passed")
+  check(off[5]:find("'--files%-dim%-ignored' 'false'", 1) ~= nil, "dim off is passed")
+  local defaults = panel.command({ command = "/x/rex-explorer", files_size = "all", files_dim_ignored = true })
+  eq(defaults[5], "'/x/rex-explorer' 'panel' '--refresh' '5'", "defaults add no flags")
+  local layout = require("rex-explorer.layout")
+  local words = layout.panel_command(5, {
+    command = "/x/rex-explorer",
+    files_size = "off",
+    files_dim_ignored = false,
+  })
+  eq(table.concat(words, " "),
+    "/x/rex-explorer panel --refresh 5 --files-size off --files-dim-ignored false",
+    "the default layout passes both options")
+end)
+
+test("setup passes files options to the panel it creates", function()
+  local M, calls, o = load_actions({
+    opts = { command = "/x/rex-explorer", files_size = "off", files_dim_ignored = false },
+  })
+  local action
+  for _, spec in ipairs(calls.actions) do
+    if spec.name == "explorer_panel" then action = spec end
+  end
+  check(action ~= nil, "explorer_panel is registered")
+  local res = action.run(o.ctx, {})
+  check(res ~= nil, "the panel action ran")
+  local created = calls.new_splits[1]
+  check(created ~= nil, "a panel was created")
+  local command = table.concat(created.layout.block.options.command, " ")
+  check(command:find("'--files%-size' 'off'", 1) ~= nil, "files_size passed: " .. command)
+  check(command:find("'--files%-dim%-ignored' 'false'", 1) ~= nil,
+    "files_dim_ignored passed: " .. command)
+end)
+
 test("panel: the command carries the session id for the selection file", function()
   local panel = load_panel()
   local argv = panel.command({ command = "/x/rex-explorer" }, "session:1")
@@ -2930,6 +3081,127 @@ test("setup: no plugin actions is the normal case", function()
   local M, calls = load_actions()  -- the default router answers []
   eq(#calls.actions, 22, "only the built-in catalog")
   eq(M.plugin_actions_error, nil, "an empty list is not an error")
+end)
+
+test("setup: load context uses rex.exec when rex.exec.session has no session", function()
+  local listed = [[{ { id = "git.action.status", title = "Git: Status",
+      plugin_id = "git" } }]]
+  local M, calls = load_with_rex()
+  local session_calls = 0
+  _G.rex.exec.session = function()
+    session_calls = session_calls + 1
+    error("rex.exec.session: there is no session to run the command in.", 0)
+  end
+  calls.exec_for = function(argv)
+    if table.concat(argv, " "):find("'plugin' 'actions'", 1, true) then return listed end
+  end
+  M.setup({})
+  eq(#calls.actions, 23, "built-ins plus the plugin action")
+  eq(session_calls, 0, "rex.exec.session not called at load")
+  eq(#calls.exec_calls, 1, "plain rex.exec used at load")
+  eq(M.plugin_actions_error, nil, "no error recorded")
+  eq(M.plugin_actions_pending, false, "nothing pending")
+end)
+
+test("an action prefers rex.exec.session when present", function()
+  local M, calls, o = load_actions({
+    exec_for = function(argv)
+      if table.concat(argv, " "):find("'refresh'", 1, true) then
+        return "{ unavailable = 0 }"
+      end
+    end,
+  })
+  local session_calls = 0
+  _G.rex.exec.session = function()
+    session_calls = session_calls + 1
+    return { ok = true, output = "{ unavailable = 0 }" }
+  end
+  local res = M.refresh_projects(o.ctx, {}, o.opts)
+  eq(res.ok, true, "action succeeded through session exec")
+  eq(session_calls, 1, "session exec preferred inside the action")
+  eq(#calls.exec_calls, 0, "plain rex.exec not used")
+end)
+
+test("an action falls back to rex.exec when rex.exec.session has no session", function()
+  local M, calls, o = load_actions({
+    exec_for = function(argv)
+      if table.concat(argv, " "):find("'refresh'", 1, true) then
+        return "{ unavailable = 0 }"
+      end
+    end,
+  })
+  local session_calls = 0
+  _G.rex.exec.session = function()
+    session_calls = session_calls + 1
+    error("rex.exec.session: there is no session to run the command in.", 0)
+  end
+  local res = M.refresh_projects(o.ctx, {}, o.opts)
+  eq(res.ok, true, "action succeeded through fallback")
+  eq(session_calls, 1, "session exec tried first")
+  eq(#calls.exec_calls, 1, "plain rex.exec retried once")
+end)
+
+test("setup: plugin actions retry lazily on the first action when load has no exec", function()
+  local listed = [[{ { id = "git.action.status", title = "Git: Status",
+      plugin_id = "git" } }]]
+  local M, calls = load_with_rex()
+  local real_exec = _G.rex.exec
+  local session_calls = 0
+  -- Neither exec is usable at load (config check): plain rex.exec throws,
+  -- and rex.exec.session exists but must never be asked at load.
+  _G.rex.exec = setmetatable({
+    session = function()
+      session_calls = session_calls + 1
+      error("rex.exec.session: this script cannot make API calls, so it cannot create a terminal.", 0)
+    end,
+  }, {
+    __call = function() error("plain exec unavailable", 0) end,
+  })
+  M.setup({})
+  _G.rex.exec = real_exec
+  eq(session_calls, 0, "rex.exec.session not called at load")
+  eq(#calls.actions, 22, "built-ins registered")
+  eq(M.plugin_actions_pending, true, "plugin listing pending")
+  check(M.plugin_actions_error ~= nil, "load failure reason kept")
+  calls.exec_for = function(argv)
+    local joined = table.concat(argv, " ")
+    if joined:find("'plugin' 'actions'", 1, true) then return listed end
+    if joined:find("'refresh'", 1, true) then return "{ unavailable = 0 }" end
+  end
+  local by_name = {}
+  for _, a in ipairs(calls.actions) do by_name[a.name] = a end
+  local res = by_name["explorer_refresh"].run({}, {})
+  eq(res.ok, true, "the action ran")
+  eq(M.plugin_actions_pending, false, "pending cleared")
+  eq(M.plugin_actions_error, nil, "error cleared after successful retry")
+  eq(#calls.actions, 23, "plugin action registered from the action context")
+end)
+
+test("setup: a failed lazy plugin registration is kept, not raised", function()
+  local listed = [[{ { id = "git.action.status", title = "Git: Status",
+      plugin_id = "git" } }]]
+  local M, calls = load_with_rex()
+  local real_exec = _G.rex.exec
+  _G.rex.exec = nil
+  M.setup({})
+  _G.rex.exec = real_exec
+  local real_action = _G.rex.action
+  _G.rex.action = function()
+    error("actions are closed after load", 0)
+  end
+  calls.exec_for = function(argv)
+    local joined = table.concat(argv, " ")
+    if joined:find("'plugin' 'actions'", 1, true) then return listed end
+    if joined:find("'refresh'", 1, true) then return "{ unavailable = 0 }" end
+  end
+  local by_name = {}
+  for _, a in ipairs(calls.actions) do by_name[a.name] = a end
+  local res = by_name["explorer_refresh"].run({}, {})
+  _G.rex.action = real_action
+  eq(res.ok, true, "the action still ran")
+  check(M.plugin_actions_error ~= nil
+    and tostring(M.plugin_actions_error):find("actions are closed", 1, true) ~= nil,
+    "registration error kept in plugin_actions_error")
 end)
 
 -- The shell-quoted command line of the `plugin run` call (cli.argv puts it

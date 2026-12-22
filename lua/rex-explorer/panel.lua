@@ -38,6 +38,21 @@ function M.side(opts)
   return M.DEFAULT_SIDE
 end
 
+-- Which sizes the Files view shows: "all" (default), "files" or "off".
+M.DEFAULT_FILES_SIZE = "all"
+
+--- The configured files size mode: "all" (default), "files" or "off".
+function M.files_size(opts)
+  local mode = opts and opts.files_size
+  if mode == "files" or mode == "off" then return mode end
+  return M.DEFAULT_FILES_SIZE
+end
+
+--- Whether git-ignored rows are dimmed (default true).
+function M.files_dim_ignored(opts)
+  return not (opts ~= nil and opts.files_dim_ignored == false)
+end
+
 -- The Rex shell block's flavor (verified, research/rex-api-compatibility.md).
 local SHELL = "com.superlogical.terminal.shell"
 
@@ -81,6 +96,14 @@ function M.command(opts, session_id)
   if M.side(opts) == "left" then
     args[#args + 1] = "--side"
     args[#args + 1] = "left"
+  end
+  if M.files_size(opts) ~= M.DEFAULT_FILES_SIZE then
+    args[#args + 1] = "--files-size"
+    args[#args + 1] = M.files_size(opts)
+  end
+  if not M.files_dim_ignored(opts) then
+    args[#args + 1] = "--files-dim-ignored"
+    args[#args + 1] = "false"
   end
   return cli.argv(cli.bin(opts), args)
 end

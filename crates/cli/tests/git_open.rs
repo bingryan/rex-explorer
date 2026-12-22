@@ -408,7 +408,7 @@ fn git_workspace_open_reuses_a_minimized_layer() {
         }
         other => panic!("expected navigate, got {other:?}"),
     }
-    message.reply.send(Ok(())).unwrap();
+    let _ = message.reply.send(Ok(()));
     let out = child.wait_with_output().unwrap();
     assert!(
         out.status.success(),
@@ -477,7 +477,7 @@ fn git_workspace_open_reuses_a_normal_layer_and_navigates() {
         ),
         other => panic!("expected navigate, got {other:?}"),
     }
-    message.reply.send(Ok(())).unwrap();
+    let _ = message.reply.send(Ok(()));
     let out = child.wait_with_output().unwrap();
     assert!(
         out.status.success(),
@@ -544,7 +544,7 @@ fn git_workspace_open_reuses_layer_for_worktree_remove() {
         ),
         other => panic!("expected navigate, got {other:?}"),
     }
-    message.reply.send(Ok(())).unwrap();
+    let _ = message.reply.send(Ok(()));
     let out = child.wait_with_output().unwrap();
     assert!(
         out.status.success(),
@@ -601,7 +601,7 @@ fn git_workspace_open_reuses_layer_for_worktree_new() {
         ),
         other => panic!("expected navigate, got {other:?}"),
     }
-    message.reply.send(Ok(())).unwrap();
+    let _ = message.reply.send(Ok(()));
     let out = child.wait_with_output().unwrap();
     assert!(
         out.status.success(),
@@ -665,7 +665,7 @@ fn open_branch_action_routes_the_pane_dialog_target() {
         }
         other => panic!("expected navigate, got {other:?}"),
     }
-    message.reply.send(Ok(())).unwrap();
+    let _ = message.reply.send(Ok(()));
     let out = handle.join().unwrap().unwrap();
     assert!(!out.created);
     assert_eq!(out.block_id, block_id);

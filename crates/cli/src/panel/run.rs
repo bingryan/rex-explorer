@@ -20,6 +20,8 @@ pub struct PanelRunOptions<'a> {
     pub ensure_tabs: bool,
     pub side: PanelSide,
     pub initial_view: PanelView,
+    pub files_size: FilesSize,
+    pub files_dim_ignored: bool,
 }
 
 /// Per-view scroll offsets: each scrolling view keeps its own position, so
@@ -178,6 +180,8 @@ pub(crate) fn run_panel_with_client(
         ensure_tabs,
         side,
         initial_view,
+        files_size,
+        files_dim_ignored,
     } = options;
     // A panel started from a session layout has no id to pass — the session
     // does not exist yet when its layout is built. It asks Rex which session
@@ -224,6 +228,8 @@ pub(crate) fn run_panel_with_client(
                     Some(root) => build_file_tree(root, &Default::default()),
                     None => FileTree::default(),
                 };
+                model.files.files_size = files_size;
+                model.files.dim_ignored = files_dim_ignored;
             }
             if initial_view == PanelView::Git {
                 let mut git_cache = GitHeaderCache::new();
@@ -287,6 +293,20 @@ pub(crate) fn run_panel_with_client(
                 // disconnect and spin.
                 let (input_tx, input_rx) = std::sync::mpsc::channel::<crate::mouse::PanelInput>();
                 let action_worker = ActionWorker::spawn(rex_client, input_tx.clone());
+                let dir_size_worker = DirSizeWorker::spawn(input_tx.clone(), stop.clone());
+                let ignore_worker = if files_dim_ignored {
+                    Some(IgnoreWorker::spawn(input_tx.clone(), stop.clone()))
+                } else {
+                    None
+                };
+                let mut ignore_rules: Option<std::sync::Arc<IgnoreRules>> = None;
+                let mut dir_size_sizes: std::sync::Arc<
+                    std::collections::HashMap<std::path::PathBuf, DirSize>,
+                > = std::sync::Arc::new(std::collections::HashMap::new());
+                let mut dir_key_cache = super::dir_size::DirKeyCache::new();
+                let mut dir_size_generation = 0u64;
+                let mut dir_size_root: Option<std::path::PathBuf> = None;
+                let mut dir_size_raw_root: Option<std::path::PathBuf> = None;
                 let native_menu_worker = NativeMenuWorker::spawn(
                     scope,
                     registry,
@@ -509,6 +529,18 @@ pub(crate) fn run_panel_with_client(
                     {
                         history = feed;
                     }
+                    while let Some(update) = dir_size_worker.try_recv() {
+                        if update.generation == dir_size_generation
+                            && dir_size_root.as_ref() == Some(&update.root)
+                        {
+                            dir_size_sizes = update.sizes;
+                        }
+                    }
+                    if let Some(worker) = &ignore_worker {
+                        while let Some(result) = worker.try_recv() {
+                            ignore_rules = result.rules;
+                        }
+                    }
                     if let Some(stored) =
                         session_id.and_then(|sid| read_panel_side(data_dir, Some(sid)))
                     {
@@ -518,7 +550,15 @@ pub(crate) fn run_panel_with_client(
                         && let Some(sid) = session_id
                         && (ensure_due || last_ensure.elapsed() >= ensure_every)
                     {
-                        ensure_every_tab_has_panel(sid, data_dir, secs, share, side);
+                        ensure_every_tab_has_panel(
+                            sid,
+                            data_dir,
+                            secs,
+                            share,
+                            side,
+                            files_size,
+                            files_dim_ignored,
+                        );
                         ensure_due = false;
                         last_ensure = std::time::Instant::now();
                     }
@@ -620,6 +660,80 @@ pub(crate) fn run_panel_with_client(
                                 ..Default::default()
                             },
                         };
+                        model.files.files_size = files_size;
+                        model.files.dim_ignored = files_dim_ignored;
+                        if let Some(root) = model.files.root.clone() {
+                            if dir_size_raw_root.as_ref() != Some(&root) {
+                                let canonical =
+                                    std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+                                dir_size_generation = dir_size_generation.wrapping_add(1);
+                                dir_size_root = Some(canonical.clone());
+                                dir_size_raw_root = Some(root.clone());
+                                dir_size_sizes =
+                                    std::sync::Arc::new(std::collections::HashMap::new());
+                                dir_key_cache.clear();
+                                dir_size_worker.set_root(dir_size_generation, Some(canonical));
+                            }
+                            if files_size == FilesSize::All
+                                && let Some(canonical_root) = dir_size_root.clone()
+                            {
+                                let mut keys = Vec::with_capacity(model.files.rows.len());
+                                let mut expanded_keys = Vec::new();
+                                for row in &model.files.rows {
+                                    if !row.is_dir {
+                                        continue;
+                                    }
+                                    let key = dir_key_cache.key(&canonical_root, row);
+                                    if row.open {
+                                        expanded_keys.push(key.clone());
+                                    }
+                                    keys.push(key);
+                                }
+                                dir_size_worker.observe(
+                                    dir_size_generation,
+                                    canonical_root.clone(),
+                                    keys.clone(),
+                                    expanded_keys,
+                                );
+                                let mut key_index = 0usize;
+                                for row in &mut model.files.rows {
+                                    if !row.is_dir {
+                                        continue;
+                                    }
+                                    let key = &keys[key_index];
+                                    key_index += 1;
+                                    row.dir_size = dir_size_sizes.get(key).copied();
+                                }
+                            }
+                        } else if dir_size_raw_root.take().is_some() {
+                            dir_size_generation = dir_size_generation.wrapping_add(1);
+                            dir_size_root = None;
+                            dir_size_sizes = std::sync::Arc::new(std::collections::HashMap::new());
+                            dir_size_worker.set_root(dir_size_generation, None);
+                        }
+                        if files_dim_ignored {
+                            if let Some(canonical_root) = dir_size_root.clone() {
+                                let dirs: Vec<std::path::PathBuf> = model
+                                    .files
+                                    .rows
+                                    .iter()
+                                    .filter(|row| row.is_dir)
+                                    .map(|row| canonical_root.join(&row.rel))
+                                    .collect();
+                                if let Some(worker) = &ignore_worker {
+                                    worker.refresh(canonical_root.clone(), dirs);
+                                }
+                                apply_ignored(
+                                    &mut model.files.rows,
+                                    ignore_rules.as_deref(),
+                                    &canonical_root,
+                                );
+                            } else {
+                                ignore_rules = None;
+                            }
+                        } else {
+                            ignore_rules = None;
+                        }
                         if reset_files_scroll_on_reroot(
                             &mut scroll,
                             &mut files_root,
@@ -1319,6 +1433,11 @@ pub(crate) fn run_panel_with_client(
                                 ToolbarAction::ViewGit => {
                                     view = PanelView::Git;
                                     shown = None;
+                                }
+                                ToolbarAction::Refresh => {
+                                    if let Some(root) = &dir_size_root {
+                                        dir_size_worker.invalidate(root.clone());
+                                    }
                                 }
                                 other => {
                                     let _ = action_gate.submit(

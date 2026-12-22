@@ -216,12 +216,15 @@ pub fn missing_from_with_hidden(
 /// can add a pane to it. The running panel spots the gap on its next tick
 /// and calls `rex split`, whose child is an independent `rex-explorer panel`
 /// — a pane of its own, with its own process, exactly like the first one.
+#[allow(clippy::too_many_arguments)]
 pub fn start_panel_in(
     tab: &MissingPanel,
     session_id: &str,
     refresh: u64,
     share: f64,
     side: PanelSide,
+    files_size: super::FilesSize,
+    files_dim_ignored: bool,
 ) -> anyhow::Result<()> {
     let program = resolve_rex_bin();
     let cli = std::env::current_exe()
@@ -257,6 +260,18 @@ pub fn start_panel_in(
             "--side",
             side.as_str(),
         ])
+        .args({
+            let mut extra: Vec<String> = Vec::new();
+            if files_size != super::FilesSize::All {
+                extra.push("--files-size".to_string());
+                extra.push(files_size.as_str().to_string());
+            }
+            if !files_dim_ignored {
+                extra.push("--files-dim-ignored".to_string());
+                extra.push("false".to_string());
+            }
+            extra
+        })
         .output()
         .map_err(|e| anyhow::anyhow!("failed to run `{program} split`: {e}"))?;
     if !out.status.success() {
@@ -308,12 +323,15 @@ pub fn parse_split_block(json: &str) -> Option<String> {
 /// since those are separate processes (the race rex-info's D12 documents).
 /// The loser of the lock simply skips this tick; the winner's split is
 /// visible to its next read.
+#[allow(clippy::too_many_arguments)]
 pub fn ensure_every_tab_has_panel(
     session_id: &str,
     data_dir: &std::path::Path,
     refresh: u64,
     share: f64,
     side: PanelSide,
+    files_size: super::FilesSize,
+    files_dim_ignored: bool,
 ) -> Vec<String> {
     // A detached panel should wait to be moved back, not fill other tabs.
     let Some(own) = own_block() else {
@@ -332,7 +350,17 @@ pub fn ensure_every_tab_has_panel(
     };
     let mut started = Vec::new();
     for tab in tabs_missing_panel(session_id, data_dir) {
-        if start_panel_in(&tab, session_id, refresh, share, side).is_ok() {
+        if start_panel_in(
+            &tab,
+            session_id,
+            refresh,
+            share,
+            side,
+            files_size,
+            files_dim_ignored,
+        )
+        .is_ok()
+        {
             started.push(tab.window_id);
         }
     }

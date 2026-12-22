@@ -262,6 +262,15 @@ enum Commands {
         /// a click on a folder expands it, on a file opens it in the content-area viewer pane.
         #[arg(long, value_name = "VIEW", default_value = "terminal")]
         view: rex_explorer_cli::panel::PanelView,
+        /// Which sizes the Files view shows: `all` (files and directories),
+        /// `files` (file sizes only, no directory walks), or `off` (no size
+        /// column). Set by `setup({ files_size = ... })`.
+        #[arg(long, value_enum, value_name = "MODE", default_value = "all")]
+        files_size: rex_explorer_cli::panel::FilesSize,
+        /// Dim git-ignored entries in the Files view. Set by
+        /// `setup({ files_dim_ignored = false })`.
+        #[arg(long, value_name = "BOOL", default_value_t = true, action = clap::ArgAction::Set)]
+        files_dim_ignored: bool,
     },
     /// Show a file in the content-area viewer pane. Started by the panel
     /// when a tree row is clicked; paints the file (line numbers, no
@@ -971,6 +980,8 @@ fn main() -> Result<()> {
             ensure_tabs,
             side,
             view,
+            files_size,
+            files_dim_ignored,
         } => {
             if let Some(block) = fit_block {
                 let anchor = fit_anchor.unwrap_or_default();
@@ -1124,6 +1135,8 @@ fn main() -> Result<()> {
                         ensure_tabs,
                         side,
                         initial_view: view,
+                        files_size,
+                        files_dim_ignored,
                     },
                     sections,
                 )?;

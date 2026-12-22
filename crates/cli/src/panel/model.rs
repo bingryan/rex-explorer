@@ -207,11 +207,20 @@ pub struct FileRow {
     pub is_symlink: bool,
     /// The entry is an executable regular file, shown with a `*` marker.
     pub executable: bool,
+    /// The file's size in bytes from the metadata the walk already read. A
+    /// symlink to a file carries the target's size; a broken link has none.
+    /// Directories leave this empty and use the background size cache.
+    pub size: Option<u64>,
+    /// A directory's cached background total; `None` until a walk finishes.
+    pub dir_size: Option<DirSize>,
+    /// The entry is matched by the repository's gitignore rules (or is under
+    /// an ignored directory); rendered dim.
+    pub ignored: bool,
 }
 
 /// The file tree's state for one panel: where it is rooted, what it lists,
 /// and which file, if any, is shown in the content area.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileTree {
     /// The project root the tree is for; `None` when no project is selected.
     pub root: Option<std::path::PathBuf>,
@@ -224,6 +233,24 @@ pub struct FileTree {
     pub shown: Option<ShownFile>,
     /// Why the tree could not be built, when it could not.
     pub error: Option<String>,
+    /// Which sizes the view renders (`files_size`).
+    pub files_size: FilesSize,
+    /// Whether git-ignored rows are dimmed (`files_dim_ignored`).
+    pub dim_ignored: bool,
+}
+
+impl Default for FileTree {
+    fn default() -> Self {
+        Self {
+            root: None,
+            rows: Vec::new(),
+            expanded: std::collections::HashSet::new(),
+            shown: None,
+            error: None,
+            files_size: FilesSize::All,
+            dim_ignored: true,
+        }
+    }
 }
 
 /// A file the person clicked in the tree, with the content read for it.

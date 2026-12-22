@@ -238,6 +238,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "crossbeam-deque"
+version = "0.8.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "622f3fc73690be383c7214310406f28a90e6edeadc3cea882f9d71e495b9711a"
+dependencies = [
+ "crossbeam-epoch",
+ "crossbeam-utils",
+]
+
+[[package]]
+name = "crossbeam-epoch"
+version = "0.9.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc74980687109a3b14c72fd458107bf0baa1da1a1a805e178d15501ba9b86d9d"
+dependencies = [
+ "crossbeam-utils",
+]
+
+[[package]]
+name = "crossbeam-utils"
+version = "0.8.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
+
+[[package]]
 name = "deranged"
 version = "0.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -374,6 +399,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "globset"
+version = "0.4.22"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "71217a07f20b48b4938c14203b77b610f8a7fa6762c3f75394a10c5f31e5aee0"
+dependencies = [
+ "aho-corasick",
+ "bstr",
+ "log",
+ "regex-automata",
+ "regex-syntax",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -419,6 +457,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f31827a206f56af32e590ba56d5d2d085f558508192593743f16b2306495269f"
 dependencies = [
  "cc",
+]
+
+[[package]]
+name = "ignore"
+version = "0.4.35"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df0a7d5f105e76bda602bed0a44af048542d3c9af12ec35aaf16f106c6f34270"
+dependencies = [
+ "crossbeam-deque",
+ "globset",
+ "log",
+ "memchr",
+ "regex-automata",
+ "same-file",
+ "walkdir",
+ "winapi-util",
 ]
 
 [[package]]
@@ -652,13 +706,14 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "rex-explorer-cli"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "anyhow",
  "base64",
  "chrono",
  "clap",
  "dirs",
+ "ignore",
  "libc",
  "rex-explorer-core",
  "rex-explorer-plugin-api",
@@ -678,7 +733,7 @@ dependencies = [
 
 [[package]]
 name = "rex-explorer-core"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "chrono",
  "dirs",
@@ -693,7 +748,7 @@ dependencies = [
 
 [[package]]
 name = "rex-explorer-official-plugins"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "chrono",
  "rex-explorer-cli",
@@ -711,7 +766,7 @@ dependencies = [
 
 [[package]]
 name = "rex-explorer-plugin-api"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -721,7 +776,7 @@ dependencies = [
 
 [[package]]
 name = "rex-explorer-plugin-runtime"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "libc",
  "rex-explorer-plugin-api",
@@ -735,7 +790,7 @@ dependencies = [
 
 [[package]]
 name = "rex-explorer-storage"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "chrono",
  "rex-explorer-core",
