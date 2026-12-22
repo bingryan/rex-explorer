@@ -120,6 +120,31 @@ pub(crate) fn worktree_menu_job_for_target(
     })
 }
 
+/// Map a Tab3 non-current local branch row to its native menu job.
+pub(crate) fn branch_menu_job_for_target(
+    target: &PanelTarget,
+    model: &PanelModel,
+) -> Option<NativeMenuJob> {
+    let PanelTarget::OpenGitCheckoutBranch { branch, .. } = target else {
+        return None;
+    };
+    let GitHeader::Repository(info) = &model.git else {
+        return None;
+    };
+    info.branches
+        .iter()
+        .find(|row| &row.name == branch && !row.remote && !row.current)?;
+    let target = match info.head_kind {
+        super::git_view::GitHeadKind::Branch => info.head.clone(),
+        _ => "HEAD".to_string(),
+    };
+    Some(NativeMenuJob::Branch {
+        repo_root: info.root.clone(),
+        branch: branch.clone(),
+        target,
+    })
+}
+
 /// One choice sent to the generic `explorer_pick` Lua action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PickItem {
@@ -167,6 +192,13 @@ pub(crate) fn project_menu_items(favorite: bool) -> Vec<PickItem> {
     ]
 }
 
+pub(crate) fn branch_menu_items() -> Vec<PickItem> {
+    vec![
+        PickItem::plain("compare", "Compare with current…"),
+        PickItem::plain("cancel", "Cancel"),
+    ]
+}
+
 pub(crate) fn worktree_menu_items(removable: bool) -> Vec<PickItem> {
     let mut items = vec![PickItem::plain("open-tab", "Open in new tab")];
     if removable {
@@ -190,12 +222,28 @@ pub(crate) enum NativeMenuJob {
         name: String,
         removable: bool,
     },
+    Branch {
+        repo_root: PathBuf,
+        branch: String,
+        target: String,
+    },
+}
+
+/// What a native branch menu choice asks the panel loop to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BranchMenuEffect {
+    CompareWithCurrent {
+        repo_root: PathBuf,
+        base: String,
+        target: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum NativeMenuEffect {
     Project(ProjectMenuEffect),
     Worktree(WorktreeMenuEffect),
+    Branch(BranchMenuEffect),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -488,6 +536,39 @@ fn worktree_menu_completion(
     }
 }
 
+fn branch_menu_completion(
+    tracker: &crate::rex_do::ActiveDialog,
+    bin: &str,
+    session: &str,
+    repo_root: PathBuf,
+    branch: String,
+    target: String,
+) -> NativeMenuCompletion {
+    let items = branch_menu_items();
+    let chosen = match run_pick(
+        tracker,
+        bin,
+        session,
+        &format!("Branch · {branch}"),
+        "",
+        &items,
+    ) {
+        Ok(Some(choice)) => choice,
+        Ok(None) => return NativeMenuCompletion::empty(),
+        Err(failure) => return dialog_failure_completion(failure),
+    };
+    match chosen.as_str() {
+        "compare" => NativeMenuCompletion::effect(NativeMenuEffect::Branch(
+            BranchMenuEffect::CompareWithCurrent {
+                repo_root,
+                base: branch,
+                target,
+            },
+        )),
+        _ => NativeMenuCompletion::empty(),
+    }
+}
+
 fn project_by_id(registry: &Registry, id: Uuid) -> Option<Project> {
     registry.get(id).ok()
 }
@@ -526,6 +607,11 @@ fn run_native_menu_job_tracked(
             name,
             removable,
         } => worktree_menu_completion(tracker, bin, session, repo_root, path, name, removable),
+        NativeMenuJob::Branch {
+            repo_root,
+            branch,
+            target,
+        } => branch_menu_completion(tracker, bin, session, repo_root, branch, target),
     }
 }
 

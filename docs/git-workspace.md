@@ -64,7 +64,7 @@ status re-probes on a 5 s timer and on focus return.
 | `REPOSITORY` | Repository name, branch (detached short SHA or `unborn <branch>`), nonzero `↑ahead ↓behind`, dirty count, in-progress marker, and a quiet `Fetch · Pull · Push` row | Name/branch/in-progress rows open the workspace Changes view; sync links route Fetch/Pull/Push to the pane over the control socket |
 | `CHANGES` | Group counts plus up to 10 files (`kind path +a −d`); the workspace's selected file is bold | Heading folds/unfolds; a file row opens its File Diff with its side; `+N more` opens the workspace Changes view |
 | `COMMITS` | First 20 commits of HEAD as a compact graph (4-lane cap), 5-row preview | Commit row opens Commit Detail; the dim tail row (`+N more in graph ›`, or `open graph ›` when 5 or fewer; shortened on narrow panes) opens Commit Graph |
-| `BRANCHES` | Local then remote branches, 2-row preview; current bold with `●`; upstream `↑a ↓b` when nonzero | Non-current local branch row routes a checkout confirmation to the workspace; current/remote rows open that tip's Commit Detail |
+| `BRANCHES` | Local then remote branches, 2-row preview; current bold with `●`; upstream `↑a ↓b` when nonzero | Non-current local branch row routes a checkout confirmation to the workspace; current/remote rows open that tip's Commit Detail; right-click or `m` on a non-current local branch opens the branch menu (`Compare with current…`) |
 | `WORKTREES` | Always shown; 3-row preview (folded by default when the repository has only the main worktree, expanded by default otherwise); expanded content ends with a dim `+ New worktree…` row | Heading folds/unfolds; a row switches the workspace to that worktree (Changes view); `+ New worktree…` opens the workspace Worktrees view and starts its New-worktree dialog chain; right-click or `m` opens the native menu: Open in new tab (`rex window new` in the same session), Remove… (clean, non-main, non-current only; routed to the workspace confirmation), Copy path |
 | `TAGS` | 2-row preview `name short-sha` | Opens Commit Detail |
 | `STASHES` | Folded by default, `stash@{n} message time` | Display-only |
@@ -90,7 +90,7 @@ clean work tree shows `working tree clean`; only actions valid for the
 selected row/side are offered.
 
 Actions: **Stage**, **Unstage**, **Discard…**, **Commit…**, **Amend…**,
-**Open diff**, and (in File Diff) **Back**. The Changes header also carries
+**Open diff**, and (in File Diff) **History**, **Blame**, **Back**. The Changes header also carries
 `Fetch · Pull · Push · Fetch all` and a `Worktrees` link.
 
 - Stage and Unstage act on the selected file immediately (no dialog).
@@ -192,6 +192,52 @@ Lists the file changes for `<commit>..HEAD` or `<commit>..working tree` with
 a diff preview. `Enter` or `Open diff` opens the selected file in the
 read-only File Diff view; `b` goes back.
 
+### File History
+
+`git log --follow` for one file, paged 200 commits at a time. Each row shows
+the change kind, subject, rename/copy marker `old → new`, author, relative
+time, and short SHA (narrow panes drop the author/age columns first). The
+selected commit shows that commit's diff for the file using the path as it
+was at that commit (renames followed; root/add uses an empty old side; merges
+diff against the first parent).
+
+Actions: **Open commit** (Commit Detail), **View file at this revision**
+(capped read-only blob viewer, 64 KiB), **Blame at this revision**, **Back**.
+Entry points: `History` in the File Diff header, `History` in Commit Detail
+for the selected changed file, and `h` on a Changes row (or in File Diff).
+
+### Branch Compare
+
+Compares two refs with three separately labelled results: reachability
+(`↑ahead ↓behind` plus paged `Only in <target>` / `Only in <base>` commit
+lists), the merge-base diff (`base...target`), and the direct tip-vs-tip diff.
+The header shows `base ← target` with a `swap` link and the counts; tabs are
+`Changes (merge base)` · `Changes (direct)` · `Commits`. File rows open File
+Diff with the matching revision pair; commit rows open Commit Detail. When
+the histories have no merge base the view says so and shows only the direct
+diff.
+
+Entry points: `Compare with current…` in the Tab3 BRANCHES row menu, `Compare…`
+in the Commit Graph header (native picker of local branches), and right-click
+on a Commit Graph ref chip (`Compare with HEAD`).
+
+### Blame
+
+Line-by-line attribution with a separate left gutter: short SHA, author
+(palette color), and age appear only on the first line of each run; code keeps
+its syntax highlighting. Uncommitted working-tree lines show `Not committed`.
+The chosen flags are `--porcelain` only (no `-M`/`-C`/`-w`), so lines moved
+within a file belong to the commit that moved them. Files over the 64 KiB
+viewer cap and binary files are refused with a reason; the command has a 10 s
+budget.
+
+Clicking a gutter run opens Commit Detail; `p` blames the parent revision
+(`previous` path) of the selected line's commit; `Enter` opens that commit's
+File Diff for this file (uncommitted lines open the working-tree diff).
+Actions: **Open diff**, **Blame parent**, **Open commit**, **Back**. Entry
+points: `Blame` in the File Diff header, `Blame at this revision` in File
+History, and `Blame` in Commit Detail.
+
 ### Worktrees
 
 Lists every worktree (current marked, branch or detached short SHA, path,
@@ -250,12 +296,16 @@ Global workspace keys (pane focused):
 | `/` | Find commit (Commit Graph) |
 | `n` | Next match (Commit Graph) or New worktree… (Worktrees) |
 | `t` | Open in new tab (Worktrees) |
-| `p` | Prune (Worktrees) |
+| `h` | File History for the selected file (Changes) or current file (File Diff) |
+| `v` | View file at this revision (File History) |
+| `p` | Blame the parent revision of the selected line (Blame) or Prune (Worktrees) |
 
-Mouse: left-click selects rows and activates links/actions; the wheel and
-PageUp/PageDown scroll three rows per notch (selection changes only on
-click or keys); dragging the title row moves the layer; title controls
-minimize, maximize/restore, and close.
+Mouse: left-click selects rows and activates links/actions; in Blame,
+clicking the gutter opens Commit Detail; right-click on a Commit Graph ref
+chip opens Branch Compare with HEAD; the wheel and PageUp/PageDown scroll
+three rows per notch (selection changes only on click or keys); dragging the
+title row moves the layer; title controls minimize, maximize/restore, and
+close.
 
 ## Actions and safety
 
@@ -417,3 +467,12 @@ as a Lua error and the Rust caller treats the failed call as "no".
 - **Graph search and paging are capped** at 2,000 loaded commits (200 per
   page); the footer reports `end of history` or `shallow history` at the
   boundary.
+- **Blame flags are exact attribution**: `--porcelain` only, without
+  `-M`/`-C`/`-w`. Lines moved within a file are attributed to the move commit
+  and whitespace-only edits are attributed normally. Blame refuses binary
+  files and files over 64 KiB, and runs with a 10 s timeout.
+- **File History merge commits** are diffed against their first parent; with
+  `--follow`, history follows a single path through renames and copies.
+- **Branch Compare has no merge base** for unrelated histories: the view
+  reports that and shows only the direct diff. Commit lists load 200 per
+  page as you scroll the Commits tab.

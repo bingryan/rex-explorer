@@ -1795,6 +1795,20 @@ impl RexClient for FakeRex {
         Ok(())
     }
 
+    fn open_git_compare_branches(
+        &self,
+        repo: &std::path::Path,
+        session_id: Option<&str>,
+        base: &str,
+        target: &str,
+    ) -> anyhow::Result<()> {
+        self.log(format!(
+            "open-git-compare-branches {} {session_id:?} {base} {target}",
+            repo.display()
+        ));
+        Ok(())
+    }
+
     fn open_git_sync(
         &self,
         repo: &std::path::Path,
@@ -5947,4 +5961,88 @@ fn rerooting_the_files_tree_resets_its_scroll_offset() {
         &root_b
     ));
     assert_eq!(offsets.get(PanelView::Files), 0, "re-root resets to top");
+}
+
+#[test]
+fn branch_menu_job_for_target_maps_non_current_local_branch() {
+    let mut header = panel_git_repo("repo", "main", None, false);
+    if let GitHeader::Repository(info) = &mut header {
+        info.branches = vec![
+            git_branch_fixture("main", true, false, 20),
+            git_branch_fixture("feature", false, false, 10),
+            git_branch_fixture("origin/feature", false, true, 10),
+        ];
+    }
+    let model = panel_git_model(header);
+    assert_eq!(
+        branch_menu_job_for_target(
+            &PanelTarget::OpenGitCheckoutBranch {
+                repo: std::path::PathBuf::from("/work/repo"),
+                branch: "feature".to_string(),
+                oid: "feature".to_string(),
+            },
+            &model,
+        ),
+        Some(NativeMenuJob::Branch {
+            repo_root: std::path::PathBuf::from("/work/repo"),
+            branch: "feature".to_string(),
+            target: "main".to_string(),
+        })
+    );
+    assert_eq!(
+        branch_menu_job_for_target(&PanelTarget::FileBack, &model),
+        None
+    );
+    assert_eq!(
+        branch_menu_job_for_target(
+            &PanelTarget::OpenGitCheckoutBranch {
+                repo: std::path::PathBuf::from("/work/repo"),
+                branch: "missing".to_string(),
+                oid: "x".to_string(),
+            },
+            &model,
+        ),
+        None
+    );
+}
+
+#[test]
+fn branch_menu_compare_and_cancel_paths() {
+    let _lock = REX_BIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let script = menu_rex_script(dir.path());
+    let _guard = RexBinGuard::set(&script);
+    let (registry, _registry_dir) = test_panel_registry();
+    let job = NativeMenuJob::Branch {
+        repo_root: std::path::PathBuf::from("/work/repo"),
+        branch: "feature".to_string(),
+        target: "main".to_string(),
+    };
+
+    std::fs::write(dir.path().join("pick"), r#"{"id":"compare"}"#).unwrap();
+    let compare = run_native_menu_job_with_bin(
+        &registry,
+        script.to_str().unwrap(),
+        Some("session:s"),
+        job.clone(),
+    );
+    assert_eq!(
+        compare.effect,
+        Some(NativeMenuEffect::Branch(
+            BranchMenuEffect::CompareWithCurrent {
+                repo_root: std::path::PathBuf::from("/work/repo"),
+                base: "feature".to_string(),
+                target: "main".to_string(),
+            }
+        ))
+    );
+    let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();
+    assert!(calls.contains("Compare with current…"), "{calls}");
+    assert!(calls.contains("explorer_pick"), "{calls}");
+
+    std::fs::write(dir.path().join("pick"), r#"{"id":"cancel"}"#).unwrap();
+    let cancel =
+        run_native_menu_job_with_bin(&registry, script.to_str().unwrap(), Some("session:s"), job);
+    assert_eq!(cancel.effect, None);
+    assert_eq!(cancel.notice, None);
 }

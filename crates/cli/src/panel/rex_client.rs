@@ -62,6 +62,13 @@ pub(crate) trait RexClient: Send + Sync {
         repo: &std::path::Path,
         session_id: Option<&str>,
     ) -> anyhow::Result<()>;
+    fn open_git_compare_branches(
+        &self,
+        repo: &std::path::Path,
+        session_id: Option<&str>,
+        base: &str,
+        target: &str,
+    ) -> anyhow::Result<()>;
     fn open_git_sync(
         &self,
         repo: &std::path::Path,
@@ -187,6 +194,16 @@ impl RexClient for SystemRexClient {
         open_git_graph(repo, session_id)
     }
 
+    fn open_git_compare_branches(
+        &self,
+        repo: &std::path::Path,
+        session_id: Option<&str>,
+        base: &str,
+        target: &str,
+    ) -> anyhow::Result<()> {
+        open_git_compare_branches(repo, session_id, base, target)
+    }
+
     fn open_git_sync(
         &self,
         repo: &std::path::Path,
@@ -291,6 +308,12 @@ pub(crate) enum ActionJob {
         repo: std::path::PathBuf,
         session_id: Option<String>,
     },
+    OpenGitCompareBranches {
+        repo: std::path::PathBuf,
+        session_id: Option<String>,
+        base: String,
+        target: String,
+    },
     OpenGitSync {
         repo: std::path::PathBuf,
         session_id: Option<String>,
@@ -354,6 +377,7 @@ impl ActionJob {
             ActionJob::OpenGitCommit { .. } => "open git commit",
             ActionJob::OpenGitCheckoutBranch { .. } => "checkout git branch",
             ActionJob::OpenGitGraph { .. } => "open git graph",
+            ActionJob::OpenGitCompareBranches { .. } => "compare git branches",
             ActionJob::OpenGitSync { .. } => "sync git",
             ActionJob::OpenGitWorktree { .. } => "open git worktree",
             ActionJob::OpenGitWorktrees { .. } => "open git worktrees",
@@ -571,6 +595,19 @@ fn run_job(client: &dyn RexClient, job: ActionJob) -> ActionResult {
         },
         ActionJob::OpenGitGraph { repo, session_id } => ActionResult::Done {
             error: result_error(client.open_git_graph(&repo, session_id.as_deref())),
+        },
+        ActionJob::OpenGitCompareBranches {
+            repo,
+            session_id,
+            base,
+            target,
+        } => ActionResult::Done {
+            error: result_error(client.open_git_compare_branches(
+                &repo,
+                session_id.as_deref(),
+                &base,
+                &target,
+            )),
         },
         ActionJob::OpenGitSync {
             repo,

@@ -808,6 +808,22 @@ pub(crate) fn open_git_checkout_branch(
     Ok(())
 }
 
+/// Open the Git workspace on a branch comparison (the Tab3 branch menu).
+pub(crate) fn open_git_compare_branches(
+    repo: &std::path::Path,
+    session_id: Option<&str>,
+    base: &str,
+    target: &str,
+) -> anyhow::Result<()> {
+    let session = session_id
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!("comparing branches needs a Rex session: the panel's own is unknown")
+        })?;
+    crate::git_workspace::open::open_branch_compare(session, repo, base, target)?;
+    Ok(())
+}
+
 /// Open the Git workspace's Commit Graph view (selecting HEAD).
 pub(crate) fn open_git_graph(
     repo: &std::path::Path,

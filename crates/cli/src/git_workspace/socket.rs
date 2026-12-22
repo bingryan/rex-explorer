@@ -220,6 +220,10 @@ pub enum NavigateTarget {
     Sync {
         action: SyncAction,
     },
+    BranchCompare {
+        base: String,
+        target: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -390,6 +394,24 @@ pub fn parse_request(line: &str) -> Result<ControlRequest, String> {
                     let action = SyncAction::from_wire(action)
                         .ok_or_else(|| format!("unknown sync action: {action}"))?;
                     NavigateTarget::Sync { action }
+                }
+                "branch_compare" | "branch-compare" => {
+                    let base = target_object
+                        .get("base")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .ok_or_else(|| "branch_compare target requires base".to_string())?;
+                    let target = target_object
+                        .get("target")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .ok_or_else(|| "branch_compare target requires target".to_string())?;
+                    NavigateTarget::BranchCompare {
+                        base: base.to_string(),
+                        target: target.to_string(),
+                    }
                 }
                 other => return Err(format!("unknown target kind: {other}")),
             };
@@ -637,6 +659,35 @@ pub fn state_json(state: &GitWorkspaceState) -> Value {
             None,
         ),
         ViewState::Worktrees { .. } => ("worktrees", None, None, None),
+        ViewState::History { path, selected, .. } => (
+            "history",
+            selected.as_ref().map(|oid| oid.as_str().to_string()),
+            Some(path.display_lossy()),
+            None,
+        ),
+        ViewState::Blob { rev, path, .. } => (
+            "blob",
+            Some(rev.as_str().to_string()),
+            Some(path.display_lossy()),
+            None,
+        ),
+        ViewState::BranchCompare {
+            base,
+            target,
+            selected_commit,
+            ..
+        } => (
+            "branch_compare",
+            selected_commit.as_ref().map(|oid| oid.as_str().to_string()),
+            Some(format!("{base} ← {target}")),
+            None,
+        ),
+        ViewState::Blame { path, rev, .. } => (
+            "blame",
+            rev.as_ref().map(|oid| oid.as_str().to_string()),
+            Some(path.display_lossy()),
+            None,
+        ),
     };
     json!({
         "repo_root": state.repo.root.display().to_string(),
@@ -1349,5 +1400,38 @@ mod tests {
         assert_eq!(n, 0, "fifth connection must be dropped");
         drop(held);
         drop(server);
+    }
+
+    #[test]
+    fn parses_branch_compare_target_and_rejects_empty_refs() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        init_repo(&root);
+        let root_str = root.to_str().unwrap();
+        let parsed = parse_request(&format!(
+            r#"{{"v":1,"op":"navigate","repo_root":{root_str:?},"target":{{"kind":"branch_compare","base":"main","target":"feature"}}}}"#
+        ))
+        .unwrap();
+        match parsed {
+            ControlRequest::Navigate(nav) => assert_eq!(
+                nav.target,
+                NavigateTarget::BranchCompare {
+                    base: "main".to_string(),
+                    target: "feature".to_string(),
+                }
+            ),
+            other => panic!("expected navigate, got {other:?}"),
+        }
+        let missing = parse_request(&format!(
+            r#"{{"v":1,"op":"navigate","repo_root":{root_str:?},"target":{{"kind":"branch_compare","base":"main"}}}}"#
+        ));
+        assert!(missing.is_err());
+        let empty = parse_request(&format!(
+            r#"{{"v":1,"op":"navigate","repo_root":{root_str:?},"target":{{"kind":"branch_compare","base":"  ","target":"feature"}}}}"#
+        ));
+        assert!(empty.is_err());
     }
 }

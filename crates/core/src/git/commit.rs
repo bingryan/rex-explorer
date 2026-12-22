@@ -8,8 +8,8 @@ use super::status::{
     ChangeKind, FileChange, Numstat, apply_stats, parse_numstat, repo_path_from_bytes,
 };
 
-const LOG_FORMAT: &str = "--format=%H%x00%P%x00%an%x00%ae%x00%at%x00%D%x00%s";
-const LOG_FIELDS: usize = 7;
+pub(crate) const LOG_FORMAT: &str = "--format=%H%x00%P%x00%an%x00%ae%x00%at%x00%D%x00%s";
+pub(crate) const LOG_FIELDS: usize = 7;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitCommit {
@@ -60,7 +60,7 @@ fn parse_error(what: &'static str, detail: impl Into<String>) -> GitError {
     }
 }
 
-fn parse_record(fields: &[&[u8]]) -> Result<GitCommit, GitError> {
+pub(crate) fn parse_record(fields: &[&[u8]]) -> Result<GitCommit, GitError> {
     if fields.len() != LOG_FIELDS {
         return Err(parse_error(
             "log",
@@ -100,7 +100,7 @@ fn parse_record(fields: &[&[u8]]) -> Result<GitCommit, GitError> {
 
 /// Parse NUL-terminated log/show records. Every record has exactly
 /// [`LOG_FIELDS`] NUL-separated fields; anything else is a parse error.
-fn parse_log_output(raw: &[u8]) -> Result<Vec<GitCommit>, GitError> {
+pub(crate) fn parse_log_output(raw: &[u8]) -> Result<Vec<GitCommit>, GitError> {
     let mut fields: Vec<&[u8]> = raw.split(|b| *b == 0).collect();
     if fields.last().is_some_and(|field| field.is_empty()) {
         fields.pop();

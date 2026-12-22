@@ -20,12 +20,15 @@ pub enum Intent {
     NextMatch,
     NewTab,
     Prune,
+    History,
+    ViewFile,
     ToggleLine,
     SelectHunk,
     ScrollUp,
     ScrollDown,
     Click(Click),
     ShiftClick(Click),
+    RightClick(Click),
     Drag(Click),
     Release,
     Hover(Click),
@@ -38,7 +41,7 @@ pub fn map_input(input: PanelInput) -> Intent {
     match input {
         PanelInput::Click(click) => Intent::Click(click),
         PanelInput::ShiftClick(click) => Intent::ShiftClick(click),
-        PanelInput::RightClick(_) => Intent::None,
+        PanelInput::RightClick(click) => Intent::RightClick(click),
         PanelInput::Hover(click) => Intent::Hover(click),
         PanelInput::Drag(click) => Intent::Drag(click),
         PanelInput::Release => Intent::Release,
@@ -65,6 +68,8 @@ pub fn map_input(input: PanelInput) -> Intent {
             Key::Char('n') => Intent::NextMatch,
             Key::Char('t') => Intent::NewTab,
             Key::Char('p') => Intent::Prune,
+            Key::Char('h') => Intent::History,
+            Key::Char('v') => Intent::ViewFile,
             Key::Char(' ') => Intent::ToggleLine,
             Key::Char('a') => Intent::SelectHunk,
             Key::Char(_) => Intent::None,
@@ -102,6 +107,8 @@ mod tests {
         assert_eq!(key('n'), Intent::NextMatch);
         assert_eq!(key('t'), Intent::NewTab);
         assert_eq!(key('p'), Intent::Prune);
+        assert_eq!(key('h'), Intent::History);
+        assert_eq!(key('v'), Intent::ViewFile);
         assert_eq!(key(' '), Intent::ToggleLine);
         assert_eq!(key('a'), Intent::SelectHunk);
         assert_eq!(key('x'), Intent::None);
@@ -116,6 +123,10 @@ mod tests {
         assert_eq!(
             map_input(PanelInput::ShiftClick(Click { row: 2, col: 3 })),
             Intent::ShiftClick(Click { row: 2, col: 3 })
+        );
+        assert_eq!(
+            map_input(PanelInput::RightClick(Click { row: 2, col: 3 })),
+            Intent::RightClick(Click { row: 2, col: 3 })
         );
         assert_eq!(
             map_input(PanelInput::Drag(Click { row: 1, col: 4 })),

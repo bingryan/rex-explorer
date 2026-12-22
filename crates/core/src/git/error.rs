@@ -32,6 +32,14 @@ pub enum GitError {
     Cancelled { args: String },
     #[error("git failed (code {code:?}): {stderr}")]
     Failed { code: Option<i32>, stderr: String },
+    #[error("binary file: {}", .path.display())]
+    Binary { path: PathBuf },
+    #[error("file larger than {limit} bytes ({} bytes): {}", .size, .path.display())]
+    TooLarge {
+        path: PathBuf,
+        size: u64,
+        limit: usize,
+    },
     #[error("git parse error ({what}): {detail}")]
     Parse { what: &'static str, detail: String },
     #[error(transparent)]
@@ -54,6 +62,8 @@ impl GitError {
             GitError::PushRejected { .. } => "PushRejected",
             GitError::AuthenticationRequired => "AuthenticationRequired",
             GitError::Cancelled { .. } => "Cancelled",
+            GitError::Binary { .. } => "Binary",
+            GitError::TooLarge { .. } => "TooLarge",
             GitError::Failed { .. } => "Failed",
             GitError::Parse { .. } => "Parse",
             GitError::Io(_) => "Io",

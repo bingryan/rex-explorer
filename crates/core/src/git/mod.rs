@@ -12,12 +12,14 @@
 
 use std::path::Path;
 
+pub mod blame;
 pub mod commit;
 pub mod compare;
 pub mod diff;
 pub mod error;
 pub mod exec;
 pub mod graph;
+pub mod history;
 pub mod in_progress;
 pub mod patch;
 pub mod refs;
@@ -27,12 +29,20 @@ pub mod sync;
 pub mod worktree;
 pub mod write;
 
+pub use blame::{BLAME_TIMEOUT, Blame, BlameLine, BlamePrevious, blame, blame_with_timeout};
 pub use commit::{CommitDetail, CommitPage, GitCommit, LogQuery, log_page, show};
-pub use compare::{CompareTarget, compare_changes, head_oid};
+pub use compare::{
+    BranchCompare, BranchComparePage, BranchCompareQuery, COMPARE_PAGE_SIZE, CompareTarget,
+    compare, compare_changes, compare_commit_page, compare_with, head_oid, resolve_compare_ref,
+};
 pub use diff::{DiffPair, DiffSide, LoadedBlob, MAX_DIFF_BYTES, load_side, load_side_with_timeout};
 pub use error::GitError;
 pub use exec::{CancelToken, GIT_BIN_ENV, GitAccess, GitCommand, GitOutput, sanitize_remote_urls};
 pub use graph::{GraphBuilder, GraphCell, GraphRow, graph_rows};
+pub use history::{
+    FILE_HISTORY_PAGE_SIZE, FileHistoryEntry, FileHistoryPage, file_history,
+    file_history_with_generation,
+};
 pub use in_progress::{
     InProgress, InProgressKind, abort_operation, conflict_count, continue_operation, detect,
 };
@@ -45,7 +55,7 @@ pub use refs::{GitRef, GitStash, RefKind};
 pub use repo::{
     Head, Oid, RepoPath, RepoStamp, RepositoryContext, Upstream, decorations, discover,
 };
-pub use status::{ChangeKind, FileChange, GitStatus};
+pub use status::{ChangeKind, FileChange, GitStatus, unquote_c_path};
 pub use sync::{
     PullOutcome, PullStrategy, PushResult, SyncOptions, branch_remote, default_push_remote, fetch,
     fetch_all, preferred_pull_strategy, pull, push, push_destination, push_prefers_upstream,
