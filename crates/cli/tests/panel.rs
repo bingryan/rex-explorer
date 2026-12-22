@@ -2848,6 +2848,7 @@ fn workspace_tab1_ignores_file_tree_and_tab2_keeps_it_exclusive() {
             is_symlink: false,
             executable: false,
             size: None,
+            dir_size: None,
         }],
         expanded: std::collections::HashSet::new(),
         shown: None,

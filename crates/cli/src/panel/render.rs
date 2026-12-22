@@ -3007,7 +3007,11 @@ pub(crate) fn render_files(
         let mut text = format!("{indent}{icon_text}{label_text}{suffix_text}");
         if show_size {
             let size_text = if row.is_dir {
-                "…".to_string()
+                match row.dir_size {
+                    Some(size) if size.capped => format!("≥{}", format_size(size.total)),
+                    Some(size) => format_size(size.total),
+                    None => "…".to_string(),
+                }
             } else {
                 row.size.map(format_size).unwrap_or_default()
             };

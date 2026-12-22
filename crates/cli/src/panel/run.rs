@@ -287,6 +287,11 @@ pub(crate) fn run_panel_with_client(
                 // disconnect and spin.
                 let (input_tx, input_rx) = std::sync::mpsc::channel::<crate::mouse::PanelInput>();
                 let action_worker = ActionWorker::spawn(rex_client, input_tx.clone());
+                let dir_size_worker = DirSizeWorker::spawn(input_tx.clone(), stop.clone());
+                let mut dir_size_cache = DirSizeCache::new();
+                let mut dir_size_generation = 0u64;
+                let mut dir_size_root: Option<std::path::PathBuf> = None;
+                let mut dir_size_raw_root: Option<std::path::PathBuf> = None;
                 let native_menu_worker = NativeMenuWorker::spawn(
                     scope,
                     registry,
@@ -504,6 +509,17 @@ pub(crate) fn run_panel_with_client(
                         && let Some(feed) = slot.take()
                     {
                         history = feed;
+                    }
+                    while let Some(result) = dir_size_worker.try_recv() {
+                        if result.generation == dir_size_generation
+                            && dir_size_root.as_ref() == Some(&result.root)
+                            && !result.walk.cancelled
+                        {
+                            let now = std::time::Instant::now();
+                            for (path, size) in result.walk.sizes {
+                                dir_size_cache.insert(path, size, now);
+                            }
+                        }
                     }
                     if let Some(stored) =
                         session_id.and_then(|sid| read_panel_side(data_dir, Some(sid)))
@@ -1284,6 +1300,11 @@ pub(crate) fn run_panel_with_client(
                                 ToolbarAction::ViewGit => {
                                     view = PanelView::Git;
                                     shown = None;
+                                }
+                                ToolbarAction::Refresh => {
+                                    if let Some(root) = &dir_size_root {
+                                        dir_size_cache.invalidate_under(root);
+                                    }
                                 }
                                 other => {
                                     let _ = action_gate.submit(

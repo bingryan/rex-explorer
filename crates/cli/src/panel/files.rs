@@ -276,6 +276,7 @@ pub(crate) fn walk(
             is_symlink,
             executable,
             size,
+            dir_size: None,
         };
         if is_dir {
             dirs.push(row);

@@ -211,6 +211,8 @@ pub struct FileRow {
     /// symlink to a file carries the target's size; a broken link has none.
     /// Directories leave this empty and use the background size cache.
     pub size: Option<u64>,
+    /// A directory's cached background total; `None` until a walk finishes.
+    pub dir_size: Option<DirSize>,
 }
 
 /// The file tree's state for one panel: where it is rooted, what it lists,

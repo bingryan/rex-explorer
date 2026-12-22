@@ -25,6 +25,7 @@ use crate::render::{
 };
 
 mod actions;
+mod dir_size;
 mod files;
 mod git_view;
 mod input;
@@ -42,6 +43,7 @@ mod viewer_bridge;
 mod tests;
 
 pub use actions::*;
+pub use dir_size::*;
 pub use files::*;
 pub use git_view::*;
 pub use input::*;
