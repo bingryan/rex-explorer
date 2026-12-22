@@ -6,8 +6,10 @@
 //! dropping any stash shifts every later index. Git has no compare-and-swap
 //! for `stash drop`: one `stash list` snapshot is taken immediately before the
 //! drop, the dropped SHA is read from git's output (or the before/after
-//! difference), and a wrong drop is restored with `git stash store` so nothing
-//! is lost.
+//! difference), and a wrong drop is restored with `git stash store` at the top
+//! of the list (`stash@{0}`) so nothing is lost. A drop that follows a
+//! successful apply finds the applied SHA at its current position in a fresh
+//! snapshot instead of re-verifying the stale confirmed index.
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -45,6 +47,19 @@ fn stash_write(ctx: &RepositoryContext, args: Vec<OsString>) -> GitCommand<'_> {
 
 fn short_oid(oid: &Oid) -> String {
     oid.as_str().chars().take(7).collect()
+}
+
+fn shell_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn error_text(error: &GitError) -> String {
+    match error {
+        GitError::Conflict { stderr } | GitError::Failed { stderr, .. } => {
+            stderr.trim().to_string()
+        }
+        other => other.to_string(),
+    }
 }
 
 /// Which changes a create-stash action includes.
@@ -101,6 +116,8 @@ pub struct StashDetail {
     pub sha: Oid,
     /// Subject with the `WIP on <branch>: ` / `On <branch>: ` prefix removed.
     pub message: String,
+    /// Full reflog subject (`%gs`), e.g. `On main: wip one`.
+    pub subject: String,
     /// Branch the stash was created on; `None` for a detached HEAD.
     pub branch: Option<String>,
     pub author_time: i64,
@@ -373,13 +390,14 @@ fn stash_commit_subject(ctx: &RepositoryContext, sha: &Oid) -> Result<String, Gi
         .to_string())
 }
 
-/// Restore a wrongly dropped stash with `git stash store`, then report the
-/// race. If the restore itself fails, report the full SHA and exact command.
+/// Restore a wrongly dropped stash with `git stash store`. `Ok(())` means the
+/// entry is back at the top of the list; an error carries the full SHA and
+/// exact restore command when the restore itself failed.
 fn restore_wrongly_dropped_stash(
     ctx: &RepositoryContext,
     before: &[StashListEntry],
     dropped: &Oid,
-    expected: &StashRef,
+    expected: &Oid,
 ) -> Result<(), GitError> {
     let subject = before
         .iter()
@@ -396,20 +414,16 @@ fn restore_wrongly_dropped_stash(
         OsString::from(dropped.as_str()),
     ];
     let store_command = format!(
-        "git stash store -m \"{}\" {}",
-        subject.replace('"', "\\\""),
+        "git stash store -m {} {}",
+        shell_single_quote(&subject),
         dropped.as_str()
     );
     match stash_write(ctx, args).run() {
-        Ok(_) => Err(failed(format!(
-            "a new stash arrived while dropping; nothing was lost, confirm again (dropped {} instead of {})",
-            short_oid(dropped),
-            short_oid(&expected.sha)
-        ))),
+        Ok(_) => Ok(()),
         Err(_) => Err(failed(format!(
             "dropped stash {} instead of {} — restore it with: {store_command}",
             dropped.as_str(),
-            expected.sha.as_str()
+            expected.as_str()
         ))),
     }
 }
@@ -507,6 +521,16 @@ pub fn stash_detail(ctx: &RepositoryContext, index: usize) -> Result<StashDetail
         detail: format!("invalid stash timestamp: {time_raw:?}"),
     })?;
     let (branch, message) = parse_stash_subject(subject);
+    let full_subject = stash_list_entries(ctx)
+        .ok()
+        .and_then(|entries| {
+            entries
+                .into_iter()
+                .find(|entry| entry.sha == sha)
+                .map(|entry| entry.subject)
+        })
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| subject.to_string());
     let staged = diff_files(ctx, base.as_str(), index_commit.as_str())?;
     let unstaged = diff_files(ctx, index_commit.as_str(), sha.as_str())?;
     let untracked = match &untracked_commit {
@@ -518,6 +542,7 @@ pub fn stash_detail(ctx: &RepositoryContext, index: usize) -> Result<StashDetail
         index,
         sha,
         message,
+        subject: full_subject,
         branch,
         author_time,
         base,
@@ -846,7 +871,14 @@ fn drop_verified(ctx: &RepositoryContext, expected: &StashRef) -> Result<(), Git
     });
     match dropped {
         Some(sha) if sha == expected.sha => Ok(()),
-        Some(sha) => restore_wrongly_dropped_stash(ctx, &before, &sha, expected),
+        Some(sha) => match restore_wrongly_dropped_stash(ctx, &before, &sha, &expected.sha) {
+            Ok(()) => Err(failed(format!(
+                "a new stash arrived while dropping; nothing was lost, confirm again (dropped {} instead of {}); put it back at the top of the list (stash@{{0}})",
+                short_oid(&sha),
+                short_oid(&expected.sha)
+            ))),
+            Err(error) => Err(error),
+        },
         None => {
             if after.iter().any(|entry| entry.sha == expected.sha) {
                 Err(failed(format!(
@@ -872,12 +904,16 @@ pub fn pop_stash(
         StashApplyOutcome::Conflicts { paths, stash_kept } => {
             Ok(StashPopOutcome::Conflicts { paths, stash_kept })
         }
-        StashApplyOutcome::Applied => {
-            if let Err(error) = drop_verified(ctx, expected) {
-                return Err(failed(format!("stash applied, but not dropped: {error}")));
-            }
-            Ok(StashPopOutcome::Popped)
-        }
+        StashApplyOutcome::Applied => match drop_after_apply(ctx, &expected.sha) {
+            Ok(PostApplyDropOutcome::Dropped) => Ok(StashPopOutcome::Popped),
+            Ok(PostApplyDropOutcome::AlreadyRemoved) => Err(failed(
+                "changes applied; the stash entry was already removed",
+            )),
+            Err(error) => Err(failed(format!(
+                "changes applied; dropping the stash entry failed: {}",
+                error_text(&error)
+            ))),
+        },
     }
 }
 
@@ -885,6 +921,55 @@ pub fn pop_stash(
 pub fn drop_stash(ctx: &RepositoryContext, expected: &StashRef) -> Result<(), GitError> {
     in_progress::refuse_in_progress(ctx, "drop stash")?;
     drop_verified(ctx, expected)
+}
+
+enum PostApplyDropOutcome {
+    Dropped,
+    AlreadyRemoved,
+}
+
+/// Drop the stash a successful apply consumed, wherever it now sits in a
+/// fresh snapshot (`before[k].sha == sha`). The same before/after detection
+/// restores a raced drop; a missing entry means someone already removed it.
+fn drop_after_apply(ctx: &RepositoryContext, sha: &Oid) -> Result<PostApplyDropOutcome, GitError> {
+    let before = stash_list_entries(ctx)?;
+    let Some(position) = before.iter().position(|entry| &entry.sha == sha) else {
+        return Ok(PostApplyDropOutcome::AlreadyRemoved);
+    };
+    let args: Vec<OsString> = vec![
+        OsString::from("stash"),
+        OsString::from("drop"),
+        OsString::from(before[position].name.clone()),
+    ];
+    let output = stash_write(ctx, args).run()?;
+    let after = stash_list_entries(ctx)?;
+    let dropped = parse_dropped_sha(&String::from_utf8_lossy(&output.stdout)).or_else(|| {
+        before
+            .iter()
+            .find(|entry| !after.iter().any(|current| current.sha == entry.sha))
+            .map(|entry| entry.sha.clone())
+    });
+    match dropped {
+        Some(dropped) if dropped == *sha => Ok(PostApplyDropOutcome::Dropped),
+        Some(dropped) => match restore_wrongly_dropped_stash(ctx, &before, &dropped, sha) {
+            Ok(()) => Err(failed(format!(
+                "a new stash arrived while dropping; nothing was lost (dropped {} instead of {}); put it back at the top of the list (stash@{{0}})",
+                short_oid(&dropped),
+                short_oid(sha)
+            ))),
+            Err(error) => Err(error),
+        },
+        None => {
+            if after.iter().any(|entry| &entry.sha == sha) {
+                Err(failed(format!(
+                    "stash list changed during drop: {} is still in the stash list",
+                    short_oid(sha)
+                )))
+            } else {
+                Ok(PostApplyDropOutcome::Dropped)
+            }
+        }
+    }
 }
 
 /// Resolve a stash commit's first parent (`stash^1`), the commit the stash
@@ -914,9 +999,21 @@ fn conflict_with_paths(error: Option<GitError>, paths: &[RepoPath]) -> GitError 
     GitError::Conflict { stderr }
 }
 
-/// Create a branch from a stash and apply it: `switch -c <name> <stash^1>`,
-/// `stash apply --index <expected sha>`, then the verified drop (T1). The
-/// stash is kept when the apply conflicts or fails.
+fn wrap_branch_error(name: &str, error: GitError) -> GitError {
+    let detail = error_text(&error);
+    let message =
+        format!("branch `{name}` was created and checked out; the stash was kept: {detail}");
+    match error {
+        GitError::Conflict { .. } => GitError::Conflict { stderr: message },
+        _ => failed(message),
+    }
+}
+
+/// Create a branch from a stash and apply it: pre-check conflicts and dirty
+/// touched paths, `switch -c <name> <stash^1>`, `stash apply --index
+/// <expected sha>`, then drop the applied stash by SHA. Pre-check failures
+/// leave no branch; failures after the switch say the branch exists and the
+/// stash was kept.
 pub fn branch_from_stash(
     ctx: &RepositoryContext,
     name: &str,
@@ -925,6 +1022,11 @@ pub fn branch_from_stash(
     in_progress::refuse_in_progress(ctx, "branch from stash")?;
     branch::validate_new_branch_name(ctx, name)?;
     verify_stash_ref(ctx, expected)?;
+    let before = status(ctx)?;
+    if !before.conflicted.is_empty() {
+        return Err(failed("resolve existing conflicts first"));
+    }
+    refuse_dirty_touched_paths(ctx, expected, &before)?;
     let base = stash_base_commit(ctx, &expected.sha)?;
     GitCommand::write(
         &ctx.root,
@@ -944,20 +1046,35 @@ pub fn branch_from_stash(
     ];
     match stash_write(ctx, apply_args).run() {
         Ok(_) => {
-            let conflicts = status(ctx)?.conflicted;
+            let conflicts = status(ctx)
+                .map_err(|error| wrap_branch_error(name, error))?
+                .conflicted;
             if conflicts.is_empty() {
-                drop_verified(ctx, expected)
+                match drop_after_apply(ctx, &expected.sha) {
+                    Ok(PostApplyDropOutcome::Dropped) => Ok(()),
+                    Ok(PostApplyDropOutcome::AlreadyRemoved) => Err(failed(format!(
+                        "branch `{name}` was created and checked out; changes applied; the stash entry was already removed"
+                    ))),
+                    Err(error) => Err(failed(format!(
+                        "branch `{name}` was created and checked out; the stash was kept; changes applied; dropping the stash entry failed: {}",
+                        error_text(&error)
+                    ))),
+                }
             } else {
-                Err(conflict_with_paths(None, &conflicts))
+                Err(wrap_branch_error(
+                    name,
+                    conflict_with_paths(None, &conflicts),
+                ))
             }
         }
         Err(error) => {
             let conflicts = status(ctx).map(|st| st.conflicted).unwrap_or_default();
-            if conflicts.is_empty() {
-                Err(error)
+            let error = if conflicts.is_empty() {
+                error
             } else {
-                Err(conflict_with_paths(Some(error), &conflicts))
-            }
+                conflict_with_paths(Some(error), &conflicts)
+            };
+            Err(wrap_branch_error(name, error))
         }
     }
 }

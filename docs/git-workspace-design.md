@@ -1345,16 +1345,28 @@ Implemented on top of the workspace pane and Tab3 stash rows.
   `GIT_LITERAL_PATHSPECS=1` for direct path arguments, but `git stash push
   -u` internally runs `git clean … :/`, which would otherwise treat `:/`
   literally and leave untracked files behind. `apply_stash` runs `stash
-  apply [--index] stash@{n}` and detects conflicts from unmerged status
+  apply [--index] <sha>` and detects conflicts from unmerged status
   paths (there is no in-progress state file), reporting paths and whether
   the stash was kept. `pop_stash` applies then drops only on a clean
-  apply; conflicts keep the stash. `drop_stash` re-verifies the confirmed
-  `(index, sha)` under the caller's lock, drops the verified index, and
-  compares the stash list against the expected list immediately after,
-  reporting a mismatch instead of pretending success. `branch_from_stash`
-  validates the branch name with `validate_new_branch_name` and runs
-  `stash branch <name> stash@{n}`. `GitStash` now carries the stash commit
-  SHA; `stash list` reads `%H` alongside `%gd`, `%at`, and `%s`.
+  apply; conflicts keep the stash. After a successful apply, the drop finds
+  the applied SHA at its current position in a fresh `stash list` snapshot
+  (`stash@{k}` where `before[k] == sha`), so a concurrent push that shifted
+  indices does not block the drop; a missing entry reports "changes
+  applied; the stash entry was already removed", and drop failures report
+  "changes applied; dropping the stash entry failed: …" instead of asking
+  to confirm again. `drop_stash` re-verifies the confirmed `(index, sha)`
+  under the caller's lock, drops the verified index, and compares the stash
+  list against the expected list immediately after. Any wrong drop is
+  restored with `git stash store` (single-quoted full reflog subject) and
+  reported as put back at the top of the list (`stash@{0}`). `branch_from_stash`
+  validates the branch name with `validate_new_branch_name`, runs the
+  existing-conflicts and `refuse_dirty_touched_paths` pre-checks before
+  `switch -c <name> <stash^1>`, then applies the stash by SHA and drops it
+  by SHA; failures after the switch say the branch was created and checked
+  out and the stash was kept. `StashDetail` carries the full reflog subject
+  for recovery commands (`git stash store -m '<%gs>' <sha>`); `GitStash`
+  now carries the stash commit SHA, and `stash list` reads `%H` alongside
+  `%gd`, `%at`, and `%s`.
 - **Workspace**: `ViewState::Stash`/`StashState` load `StashDetail` on the
   reader thread, verify the loaded SHA matches the view, and render the
   read-only Stash Detail view (header/message, branch/time/base/sha meta,
@@ -1365,7 +1377,8 @@ Implemented on top of the workspace pane and Tab3 stash rows.
   when unsupported, optional message input accepts empty), `StashApply`
   (picker offers Apply / Apply and restore staged state too (`--index`)),
   `StashPop` (normal confirm), `StashDrop` (danger confirm naming message,
-  file count, SHA, and `git stash apply <sha>` recovery), `StashBranch`
+  file count, SHA, and single-quoted `git stash store -m <subject> <sha>`
+  plus `git stash apply <sha>` recovery), `StashBranch`
   (validated name input + confirm). Every dialog refuses in-progress
   operations before opening a Rex dialog; every write runs through
   `GitWriter` and the per-repo lock. Apply/pop conflicts return red notices

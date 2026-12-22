@@ -670,14 +670,7 @@ impl WriteJob {
                 expected,
             } => stash::branch_from_stash(&repo, &name, &expected)
                 .map(|()| label.clone())
-                .map_err(|error| {
-                    WriteError::Message(match error {
-                        GitError::Conflict { .. } => {
-                            "conflict — resolve the files in Changes".to_string()
-                        }
-                        other => format_plain_error(other),
-                    })
-                }),
+                .map_err(|error| WriteError::Message(format_plain_error(error))),
             WriteJob::Push {
                 repo,
                 remote,
@@ -3101,17 +3094,22 @@ pub fn stash_pop_confirmation(detail: &StashDetail) -> ConfirmRequest {
     }
 }
 
+fn shell_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
 /// Danger confirmation for dropping a stash. Names the message, file count,
 /// and stash commit SHA, with recovery commands for both the entry and its
 /// changes.
 pub fn stash_drop_confirmation(detail: &StashDetail) -> ConfirmRequest {
     let message = clean_text(&detail.message);
+    let subject = shell_single_quote(&clean_text(&detail.subject));
     let files = plural(detail.file_count(), "file");
     let sha = detail.sha.as_str();
     ConfirmRequest {
         title: format!("Drop stash@{{{}}}?", detail.index),
         detail: Some(format!(
-            "{message}\n{files} · commit {sha}\nDropping removes the stash entry. Restore the entry with `git stash store -m \"{message}\" {sha}`, or apply the changes with `git stash apply {sha}`, until git garbage-collects it."
+            "{message}\n{files} · commit {sha}\nDropping removes the stash entry. Restore the entry with `git stash store -m {subject} {sha}`, or apply the changes with `git stash apply {sha}`, until git garbage-collects it."
         )),
         confirm: "Drop stash".to_string(),
         danger: true,
@@ -9180,7 +9178,7 @@ esac
         let log = rex_dir.path().join("args.log");
 
         std::fs::write(ctx.root.join("a.txt"), "stashed\n").unwrap();
-        git_ok(&ctx.root, &["stash", "push", "-q", "-m", "wip one"]);
+        git_ok(&ctx.root, &["stash", "push", "-q", "-m", "wip one's"]);
         let detail = stash::stash_detail(&ctx, 0).unwrap();
         let expected = detail.reference();
 
@@ -9208,7 +9206,7 @@ esac
         );
         assert!(
             drop_detail.contains(&format!(
-                "git stash store -m \"wip one\" {}",
+                "git stash store -m 'On main: wip one'\\''s' {}",
                 expected.sha.as_str()
             )),
             "{drop_detail}"

@@ -799,10 +799,14 @@ fn drop_restores_the_stash_a_race_dropped_and_reports_nothing_lost() {
         let _env = EnvGuard::set(GIT_BIN_ENV, fake.to_str().unwrap());
         drop_stash(&ctx, &expected).expect_err("wrong-stash drop must be reported")
     };
+    let message = err.to_string();
     assert!(
-        err.to_string()
-            .contains("a new stash arrived while dropping; nothing was lost, confirm again"),
-        "{err}"
+        message.contains("a new stash arrived while dropping; nothing was lost, confirm again"),
+        "{message}"
+    );
+    assert!(
+        message.contains("put it back at the top of the list (stash@{0})"),
+        "{message}"
     );
     let shas = stash_shas(&root);
     assert_eq!(shas.len(), 2, "both stashes must survive: {shas:?}");
@@ -819,6 +823,139 @@ fn drop_restores_the_stash_a_race_dropped_and_reports_nothing_lost() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn pop_finds_and_drops_the_applied_stash_after_the_index_shifts() {
+    if !git_available() {
+        return;
+    }
+    let _isolated = isolated();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    commit_file(&root, "a.txt", "base\n", "init", 1_704_067_200);
+    commit_file(&root, "b.txt", "b\n", "second", 1_704_067_260);
+    let ctx = discover(&root).unwrap();
+
+    std::fs::write(root.join("a.txt"), "expected\n").unwrap();
+    let sha = create_stash(&ctx, StashCreateKind::Tracked, "expected").unwrap();
+    let expected = stash_detail(&ctx, 0).unwrap().reference();
+
+    // A racing push lands just before `stash apply`: the apply by SHA
+    // succeeds, but the confirmed stash moved to stash@{1}.
+    std::fs::write(root.join("b.txt"), "race\n").unwrap();
+    let fake = git_wrapper_pushing_before_stash_command(tmp.path(), "apply", "race");
+    let outcome = {
+        let _env = EnvGuard::set(GIT_BIN_ENV, fake.to_str().unwrap());
+        pop_stash(&ctx, &expected, false)
+    };
+    assert_eq!(outcome.unwrap(), StashPopOutcome::Popped);
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "expected\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("b.txt")).unwrap(),
+        "b\n",
+        "the racing stash must not be applied"
+    );
+    let shas = stash_shas(&root);
+    assert_eq!(shas.len(), 1, "only the racing stash remains: {shas:?}");
+    assert!(!shas.contains(&sha.as_str().to_string()));
+    assert!(
+        stash_subjects(&root)
+            .iter()
+            .any(|subject| subject.contains("race")),
+        "{:?}",
+        stash_subjects(&root)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn pop_reports_when_the_applied_stash_was_already_removed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if !git_available() {
+        return;
+    }
+    let _isolated = isolated();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    commit_file(&root, "a.txt", "base\n", "init", 1_704_067_200);
+    let ctx = discover(&root).unwrap();
+    std::fs::write(root.join("a.txt"), "expected\n").unwrap();
+    create_stash(&ctx, StashCreateKind::Tracked, "expected").unwrap();
+    let expected = stash_detail(&ctx, 0).unwrap().reference();
+
+    let real_git = real_git_path();
+    let fake = tmp.path().join("fake-git-removes-after-apply");
+    std::fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\nrepo=''\nprev=''\nis_apply=0\nsaw_stash=0\nfor a in \"$@\"; do\n  if [ \"$prev\" = \"-C\" ]; then repo=\"$a\"; fi\n  if [ \"$a\" = \"stash\" ]; then saw_stash=1; fi\n  if [ \"$saw_stash\" = 1 ] && [ \"$a\" = \"apply\" ]; then is_apply=1; fi\n  prev=\"$a\"\ndone\nif [ \"$is_apply\" = 1 ]; then\n  '{real_git}' \"$@\" || exit $?\n  '{real_git}' -C \"$repo\" stash drop -q >/dev/null 2>&1\n  exit 0\nfi\nexec '{real_git}' \"$@\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let err = {
+        let _env = EnvGuard::set(GIT_BIN_ENV, fake.to_str().unwrap());
+        pop_stash(&ctx, &expected, false).expect_err("already removed must be reported")
+    };
+    let message = err.to_string();
+    assert!(
+        message.contains("changes applied; the stash entry was already removed"),
+        "{message}"
+    );
+    assert!(!message.contains("confirm again"), "{message}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "expected\n"
+    );
+    assert!(stash_shas(&root).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn pop_reports_a_drop_race_after_apply_without_confirm_again() {
+    if !git_available() {
+        return;
+    }
+    let _isolated = isolated();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    commit_file(&root, "a.txt", "base\n", "init", 1_704_067_200);
+    commit_file(&root, "b.txt", "b\n", "second", 1_704_067_260);
+    let ctx = discover(&root).unwrap();
+    std::fs::write(root.join("a.txt"), "expected\n").unwrap();
+    let sha = create_stash(&ctx, StashCreateKind::Tracked, "expected").unwrap();
+    let expected = stash_detail(&ctx, 0).unwrap().reference();
+
+    // The apply succeeds cleanly; a racing push then lands between the fresh
+    // snapshot and the drop, so the wrong entry is dropped and restored.
+    std::fs::write(root.join("b.txt"), "race\n").unwrap();
+    let fake = git_wrapper_pushing_before_stash_command(tmp.path(), "drop", "race");
+    let err = {
+        let _env = EnvGuard::set(GIT_BIN_ENV, fake.to_str().unwrap());
+        pop_stash(&ctx, &expected, false).expect_err("drop race must be reported")
+    };
+    let message = err.to_string();
+    assert!(
+        message.contains("changes applied; dropping the stash entry failed:"),
+        "{message}"
+    );
+    assert!(message.contains("nothing was lost"), "{message}");
+    assert!(
+        message.contains("put it back at the top of the list (stash@{0})"),
+        "{message}"
+    );
+    assert!(!message.contains("confirm again"), "{message}");
+    let shas = stash_shas(&root);
+    assert_eq!(shas.len(), 2, "both stashes must survive: {shas:?}");
+    assert!(shas.contains(&sha.as_str().to_string()));
+}
 #[cfg(unix)]
 #[test]
 fn drop_restores_the_shifted_neighbour_when_the_index_moves() {
@@ -902,11 +1039,11 @@ fn drop_reports_the_store_command_when_restore_fails() {
     };
     let message = err.to_string();
     assert!(
-        message.contains("git stash store -m \"On main: race\" "),
+        message.contains("git stash store -m 'On main: race' "),
         "{message}"
     );
     let sha_part = message
-        .split("git stash store -m \"On main: race\" ")
+        .split("git stash store -m 'On main: race' ")
         .nth(1)
         .and_then(|rest| rest.split_whitespace().next())
         .unwrap_or("");
@@ -958,6 +1095,52 @@ fn branch_from_stash_validates_names_and_creates_the_branch() {
 
 #[cfg(unix)]
 #[test]
+fn branch_from_stash_drops_by_sha_after_the_index_shifts() {
+    if !git_available() {
+        return;
+    }
+    let _isolated = isolated();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    commit_file(&root, "a.txt", "base\n", "init", 1_704_067_200);
+    let base = commit_file(&root, "b.txt", "b\n", "second", 1_704_067_260);
+    let ctx = discover(&root).unwrap();
+    std::fs::write(root.join("a.txt"), "stashed\n").unwrap();
+    let sha = create_stash(&ctx, StashCreateKind::Tracked, "branch race").unwrap();
+    let expected = stash_detail(&ctx, 0).unwrap().reference();
+
+    // A racing push lands just before `stash apply`: the apply by SHA
+    // succeeds, and the confirmed stash must still be dropped from its new
+    // index while the racing stash survives.
+    std::fs::write(root.join("b.txt"), "dirty\n").unwrap();
+    let fake = git_wrapper_pushing_before_stash_command(tmp.path(), "apply", "race");
+    {
+        let _env = EnvGuard::set(GIT_BIN_ENV, fake.to_str().unwrap());
+        branch_from_stash(&ctx, "from-stash", &expected).unwrap();
+    }
+    assert_eq!(
+        git_ok(&root, &["symbolic-ref", "--short", "HEAD"]).trim(),
+        "from-stash"
+    );
+    assert_eq!(rev_parse(&root, "HEAD").as_deref(), Some(base.as_str()));
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "stashed\n"
+    );
+    let shas = stash_shas(&root);
+    assert_eq!(shas.len(), 1, "only the racing stash remains: {shas:?}");
+    assert!(!shas.contains(&sha.as_str().to_string()));
+    assert!(
+        stash_subjects(&root)
+            .iter()
+            .any(|subject| subject.contains("race")),
+        "{:?}",
+        stash_subjects(&root)
+    );
+}
+#[cfg(unix)]
+#[test]
 fn branch_from_stash_switches_applies_and_restores_the_stash_a_race_dropped() {
     if !git_available() {
         return;
@@ -983,11 +1166,20 @@ fn branch_from_stash_switches_applies_and_restores_the_stash_a_race_dropped() {
         branch_from_stash(&ctx, "from-stash", &expected)
             .expect_err("racing drop must be reported, not silently lost")
     };
+    let message = err.to_string();
     assert!(
-        err.to_string()
-            .contains("a new stash arrived while dropping; nothing was lost, confirm again"),
-        "{err}"
+        message.contains("branch `from-stash` was created and checked out; the stash was kept"),
+        "{message}"
     );
+    assert!(
+        message.contains("changes applied; dropping the stash entry failed:"),
+        "{message}"
+    );
+    assert!(
+        message.contains("put it back at the top of the list (stash@{0})"),
+        "{message}"
+    );
+    assert!(!message.contains("confirm again"), "{message}");
     assert_eq!(
         git_ok(&root, &["symbolic-ref", "--short", "HEAD"]).trim(),
         "from-stash"
@@ -1009,7 +1201,7 @@ fn branch_from_stash_switches_applies_and_restores_the_stash_a_race_dropped() {
 }
 
 #[test]
-fn branch_from_stash_keeps_the_stash_when_apply_conflicts() {
+fn branch_from_stash_refuses_dirty_touched_paths_before_switching() {
     if !git_available() {
         return;
     }
@@ -1023,19 +1215,99 @@ fn branch_from_stash_keeps_the_stash_when_apply_conflicts() {
     let sha = create_stash(&ctx, StashCreateKind::Tracked, "branch conflict").unwrap();
     let expected = stash_detail(&ctx, 0).unwrap().reference();
 
-    // A staged local change on the stashed path conflicts with --index.
+    // A local change on the stashed path is refused before switch -c, so no
+    // branch is created and the stash stays.
     std::fs::write(root.join("a.txt"), "local\n").unwrap();
+    let err = branch_from_stash(&ctx, "from-stash", &expected).unwrap_err();
+    let message = err.to_string();
+    assert!(
+        message.contains("local changes would be overwritten"),
+        "{message}"
+    );
+    assert!(message.contains("a.txt"), "{message}");
+    assert_eq!(
+        git_ok(&root, &["symbolic-ref", "--short", "HEAD"]).trim(),
+        "main"
+    );
+    assert!(rev_parse(&root, "refs/heads/from-stash").is_none());
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "local\n"
+    );
+    assert_eq!(rev_parse(&root, "stash@{0}").as_deref(), Some(sha.as_str()));
+}
+
+#[test]
+fn branch_from_stash_refuses_existing_conflicts_before_switching() {
+    if !git_available() {
+        return;
+    }
+    let _isolated = isolated();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    commit_file(&root, "a.txt", "base\n", "init", 1_704_067_200);
+    let ctx = discover(&root).unwrap();
+    std::fs::write(root.join("a.txt"), "stashed\n").unwrap();
+    let sha = create_stash(&ctx, StashCreateKind::Tracked, "conflict").unwrap();
+    let expected = stash_detail(&ctx, 0).unwrap().reference();
+    std::fs::write(root.join("a.txt"), "moved\n").unwrap();
     git_ok(&root, &["add", "a.txt"]);
+    commit_at(&root, "moved", 1_704_067_300);
+    let outcome = apply_stash(&ctx, &expected, false).unwrap();
+    assert!(matches!(outcome, StashApplyOutcome::Conflicts { .. }));
+
     let err = branch_from_stash(&ctx, "from-stash", &expected).unwrap_err();
     assert!(
-        matches!(err, rex_explorer_core::git::GitError::Conflict { .. }),
+        err.to_string().contains("resolve existing conflicts first"),
         "{err}"
     );
+    assert!(rev_parse(&root, "refs/heads/from-stash").is_none());
+    assert_eq!(rev_parse(&root, "stash@{0}").as_deref(), Some(sha.as_str()));
+}
+
+#[cfg(unix)]
+#[test]
+fn branch_from_stash_wraps_post_switch_apply_failures() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if !git_available() {
+        return;
+    }
+    let _isolated = isolated();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    commit_file(&root, "a.txt", "base\n", "init", 1_704_067_200);
+    let ctx = discover(&root).unwrap();
+    std::fs::write(root.join("a.txt"), "stashed\n").unwrap();
+    let sha = create_stash(&ctx, StashCreateKind::Tracked, "branch fail").unwrap();
+    let expected = stash_detail(&ctx, 0).unwrap().reference();
+
+    let real_git = real_git_path();
+    let fake = tmp.path().join("fake-git-apply-fails");
+    std::fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\nis_apply=0\nsaw_stash=0\nfor a in \"$@\"; do\n  if [ \"$a\" = \"stash\" ]; then saw_stash=1; fi\n  if [ \"$saw_stash\" = 1 ] && [ \"$a\" = \"apply\" ]; then is_apply=1; fi\ndone\nif [ \"$is_apply\" = 1 ]; then\n  echo 'apply boom' >&2\n  exit 1\nfi\nexec '{real_git}' \"$@\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let err = {
+        let _env = EnvGuard::set(GIT_BIN_ENV, fake.to_str().unwrap());
+        branch_from_stash(&ctx, "from-stash", &expected).expect_err("apply failure must surface")
+    };
+    let message = err.to_string();
+    assert!(
+        message.contains("branch `from-stash` was created and checked out; the stash was kept"),
+        "{message}"
+    );
+    assert!(message.contains("apply boom"), "{message}");
     assert_eq!(
         git_ok(&root, &["symbolic-ref", "--short", "HEAD"]).trim(),
         "from-stash"
     );
-    assert!(status(&ctx).unwrap().conflicted.contains(&path("a.txt")));
     assert_eq!(rev_parse(&root, "stash@{0}").as_deref(), Some(sha.as_str()));
 }
 

@@ -8726,6 +8726,7 @@ mod stash_view_tests {
             index: 0,
             sha: oid('d'),
             message: "wip work".into(),
+            subject: "On feature/x: wip work".into(),
             branch: Some("feature/x".into()),
             author_time: 1_704_067_200,
             base: oid('a'),
