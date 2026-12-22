@@ -13,6 +13,7 @@ use anyhow::{Context, Result, bail};
 
 use rex_explorer_core::git::compare::{BranchCompare, COMPARE_PAGE_SIZE, CompareTarget};
 use rex_explorer_core::git::diff::{DiffPair, DiffSide};
+use rex_explorer_core::git::exec::CancelToken;
 use rex_explorer_core::git::history::FileHistoryPage;
 use rex_explorer_core::git::in_progress::detect as detect_in_progress;
 use rex_explorer_core::git::patch::{LineRef, PatchOp, PatchSource};
@@ -593,6 +594,86 @@ fn apply_branch_compare_result(
         }
     }
     true
+}
+
+fn drive_blame_query(
+    state: &mut GitWorkspaceState,
+    reader: &ops::GitReader,
+    submitted_blame: &mut Option<(u64, Option<Oid>, RepoPath)>,
+    blame_cancel: &mut Option<CancelToken>,
+) -> bool {
+    let ViewState::Blame { path, rev, .. } = &state.view else {
+        if let Some(token) = blame_cancel.take() {
+            token.cancel();
+            *submitted_blame = None;
+            state.blame = state::BlameState::default();
+        }
+        return false;
+    };
+    let path = path.clone();
+    let rev = rev.clone();
+    let mut redraw = false;
+    let key = (state.generation, rev.clone(), path.clone());
+    let in_flight = submitted_blame.as_ref() == Some(&key);
+    let key_mismatch = state.blame.path.as_ref() != Some(&path) || state.blame.rev != rev;
+    let stale_worktree = rev.is_none()
+        && state
+            .blame
+            .generation
+            .is_some_and(|generation| generation != state.generation);
+    if key_mismatch || stale_worktree {
+        if !in_flight {
+            if let Some(token) = blame_cancel.take() {
+                token.cancel();
+            }
+            *submitted_blame = None;
+        }
+        let cache_key = (state.repo.root.clone(), rev.clone(), path.clone());
+        let cached = state
+            .blame_cache
+            .get(&cache_key)
+            .and_then(|(cached_generation, data)| {
+                (rev.is_some() || *cached_generation == state.generation).then(|| data.clone())
+            });
+        if let Some(data) = cached {
+            state.blame = state::BlameState {
+                path: Some(path.clone()),
+                rev: rev.clone(),
+                data: Some(data),
+                loading: false,
+                error: None,
+                generation: Some(state.generation),
+            };
+            state.resolve_blame_selection();
+            let (rows, _) = crate::viewer::terminal_size().unwrap_or((24, 80));
+            state.reveal_selected_blame(render::blame_list_height(rows));
+        } else {
+            state.blame = state::BlameState {
+                path: Some(path.clone()),
+                rev: rev.clone(),
+                loading: true,
+                ..Default::default()
+            };
+        }
+        redraw = true;
+    }
+    if state.blame.loading && submitted_blame.as_ref() != Some(&key) {
+        if let Some(token) = blame_cancel.take() {
+            token.cancel();
+        }
+        let cancel = CancelToken::new();
+        if reader.submit(ops::ReadJob::Blame {
+            generation: state.generation,
+            repo: state.repo.clone(),
+            path: path.clone(),
+            rev: rev.clone(),
+            cancel: cancel.clone(),
+        }) {
+            *submitted_blame = Some(key);
+            *blame_cancel = Some(cancel);
+        }
+    }
+    redraw
 }
 
 fn apply_file_history_result(
@@ -2486,6 +2567,7 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
     let mut submitted_blob: Option<(u64, Oid, RepoPath)> = None;
     let mut submitted_branch_compare: Option<(u64, String, String, usize)> = None;
     let mut submitted_blame: Option<(u64, Option<Oid>, RepoPath)> = None;
+    let mut blame_cancel: Option<CancelToken> = None;
     let mut queued_navigates: Vec<socket::ControlMessage> = Vec::new();
     let mut last_needs_changes = false;
     let mut view_read_in_flight = false;
@@ -2813,56 +2895,8 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                 }
             }
         }
-        if let ViewState::Blame { path, rev, .. } = &state.view {
-            let path = path.clone();
-            let rev = rev.clone();
-            let key_mismatch = state.blame.path.as_ref() != Some(&path) || state.blame.rev != rev;
-            let stale_worktree = rev.is_none() && state.blame.generation != Some(state.generation);
-            if key_mismatch || stale_worktree {
-                let cache_key = (state.repo.root.clone(), rev.clone(), path.clone());
-                let cached =
-                    state
-                        .blame_cache
-                        .get(&cache_key)
-                        .and_then(|(cached_generation, data)| {
-                            (rev.is_some() || *cached_generation == state.generation)
-                                .then(|| data.clone())
-                        });
-                if let Some(data) = cached {
-                    state.blame = state::BlameState {
-                        path: Some(path.clone()),
-                        rev: rev.clone(),
-                        data: Some(data),
-                        loading: false,
-                        error: None,
-                        generation: Some(state.generation),
-                    };
-                    state.resolve_blame_selection();
-                    let (rows, _) = crate::viewer::terminal_size().unwrap_or((24, 80));
-                    state.reveal_selected_blame(render::blame_list_height(rows));
-                } else {
-                    state.blame = state::BlameState {
-                        path: Some(path.clone()),
-                        rev: rev.clone(),
-                        loading: true,
-                        ..Default::default()
-                    };
-                }
-                query_redraw = true;
-            }
-            if state.blame.loading {
-                let key = (state.generation, rev.clone(), path.clone());
-                if submitted_blame.as_ref() != Some(&key)
-                    && reader.submit(ops::ReadJob::Blame {
-                        generation: state.generation,
-                        repo: state.repo.clone(),
-                        path: path.clone(),
-                        rev: rev.clone(),
-                    })
-                {
-                    submitted_blame = Some(key);
-                }
-            }
+        if drive_blame_query(&mut state, &reader, &mut submitted_blame, &mut blame_cancel) {
+            query_redraw = true;
         }
         if state.in_progress.generation != Some(state.generation)
             && submitted_operation != Some(state.generation)
@@ -3247,6 +3281,7 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                         .is_some_and(|(g, r, p)| *g == generation && r == &rev && p == &path)
                     {
                         submitted_blame = None;
+                        blame_cancel = None;
                     }
                     if generation != state.generation || repo_root != state.repo.root {
                         continue;
@@ -4970,6 +5005,96 @@ mod tests {
         assert!(failed);
         assert_eq!(state.changes.error.as_deref(), Some("status timed out"));
         assert!(state.changes.status.is_some(), "last good data kept");
+    }
+
+    #[test]
+    fn leaving_blame_view_cancels_pending_request() {
+        let mut state = test_state();
+        let path = RepoPath::new("a.rs").unwrap();
+        state.view = ViewState::Blame {
+            path: path.clone(),
+            rev: None,
+            selected_line: None,
+            scroll: 0,
+        };
+        state.blame = state::BlameState {
+            path: Some(path.clone()),
+            rev: None,
+            loading: true,
+            ..Default::default()
+        };
+        let token = CancelToken::new();
+        let mut submitted = Some((state.generation, None, path));
+        let mut cancel = Some(token.clone());
+        let reader = ops::GitReader::spawn();
+        assert!(
+            !drive_blame_query(&mut state, &reader, &mut submitted, &mut cancel),
+            "an already-submitted blame query needs no new request"
+        );
+        assert!(!token.is_cancelled());
+        assert!(submitted.is_some());
+
+        state.view = ViewState::Changes {
+            filter: ChangesFilter::All,
+            selected: None,
+            scroll: 0,
+        };
+        assert!(!drive_blame_query(
+            &mut state,
+            &reader,
+            &mut submitted,
+            &mut cancel
+        ));
+        assert!(
+            token.is_cancelled(),
+            "leaving the Blame view must cancel the in-flight request"
+        );
+        assert!(submitted.is_none());
+        assert!(cancel.is_none());
+        assert!(!state.blame.loading);
+        assert!(state.blame.data.is_none());
+    }
+
+    #[test]
+    fn new_blame_request_cancels_the_previous_one() {
+        let mut state = test_state();
+        let old_path = RepoPath::new("a.rs").unwrap();
+        let new_path = RepoPath::new("b.rs").unwrap();
+        state.view = ViewState::Blame {
+            path: new_path.clone(),
+            rev: Some(oid('b')),
+            selected_line: None,
+            scroll: 0,
+        };
+        state.blame = state::BlameState {
+            path: Some(old_path.clone()),
+            rev: Some(oid('a')),
+            loading: true,
+            generation: Some(state.generation),
+            ..Default::default()
+        };
+        let token = CancelToken::new();
+        let mut submitted = Some((state.generation, Some(oid('a')), old_path));
+        let mut cancel = Some(token.clone());
+        let reader = ops::GitReader::spawn();
+        assert!(drive_blame_query(
+            &mut state,
+            &reader,
+            &mut submitted,
+            &mut cancel
+        ));
+        assert!(
+            token.is_cancelled(),
+            "a new blame request must cancel the previous one"
+        );
+        assert_eq!(
+            submitted,
+            Some((state.generation, Some(oid('b')), new_path))
+        );
+        assert!(
+            cancel.as_ref().is_some_and(|token| !token.is_cancelled()),
+            "the new request gets a fresh cancel token"
+        );
     }
 
     #[test]

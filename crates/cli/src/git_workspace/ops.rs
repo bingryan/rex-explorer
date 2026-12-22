@@ -12,7 +12,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use rex_explorer_core::git::GitError;
-use rex_explorer_core::git::blame::{Blame, blame};
+use rex_explorer_core::git::blame::{BLAME_TIMEOUT, Blame, blame_with_timeout};
 use rex_explorer_core::git::commit::{CommitDetail, CommitPage, LogQuery, log_page, show};
 use rex_explorer_core::git::compare::{
     BranchCompare, BranchCompareQuery, CompareTarget, compare_changes, compare_with,
@@ -781,6 +781,7 @@ pub enum ReadJob {
         repo: RepositoryContext,
         path: RepoPath,
         rev: Option<Oid>,
+        cancel: CancelToken,
     },
 }
 
@@ -977,251 +978,42 @@ fn load_diff(
 
 /// One background reader thread per pane; reads never run on the render
 /// loop. The writer is separate, so reads keep working during writes.
+/// Blame runs on its own worker so a slow blame never delays other reads.
 pub struct GitReader {
     tx: mpsc::Sender<ReadJob>,
+    blame_tx: mpsc::Sender<ReadJob>,
     rx: mpsc::Receiver<ReadResult>,
 }
 
 impl GitReader {
     pub fn spawn() -> Self {
         let (tx, job_rx) = mpsc::channel::<ReadJob>();
+        let (blame_tx, blame_job_rx) = mpsc::channel::<ReadJob>();
         let (result_tx, rx) = mpsc::channel::<ReadResult>();
+        let normal_results = result_tx.clone();
         std::thread::spawn(move || {
             while let Ok(job) = job_rx.recv() {
-                let result = match job {
-                    ReadJob::Changes { generation, repo } => {
-                        let repo_root = repo.root.clone();
-                        let value = status(&repo)
-                            .map(|status| (status, head_oid(&repo.root)))
-                            .map_err(|error| error.to_string());
-                        ReadResult::Changes {
-                            generation,
-                            repo_root,
-                            result: value,
-                        }
-                    }
-                    ReadJob::CommitDetail {
-                        generation,
-                        repo,
-                        oid,
-                    } => {
-                        let repo_root = repo.root.clone();
-                        let result = show(&repo, &oid)
-                            .map(|detail| (detail, refs(&repo).unwrap_or_default()))
-                            .map_err(|error| error.to_string());
-                        ReadResult::CommitDetail {
-                            generation,
-                            repo_root,
-                            oid,
-                            result,
-                        }
-                    }
-                    ReadJob::Worktrees { generation, repo } => {
-                        let repo_root = repo.root.clone();
-                        let result = load_worktree_rows(&repo);
-                        ReadResult::Worktrees {
-                            generation,
-                            repo_root,
-                            result,
-                        }
-                    }
-                    ReadJob::AmendStatus { generation, repo } => {
-                        let repo_root = repo.root.clone();
-                        let result = write::amend_info(&repo).map_err(|error| error.to_string());
-                        ReadResult::AmendStatus {
-                            generation,
-                            repo_root,
-                            result,
-                        }
-                    }
-                    ReadJob::FileHistory {
-                        generation,
-                        repo,
-                        path,
-                        page,
-                    } => {
-                        let repo_root = repo.root.clone();
-                        let result =
-                            file_history(&repo, &path, page).map_err(|error| error.to_string());
-                        ReadResult::FileHistory {
-                            generation,
-                            repo_root,
-                            path,
-                            page,
-                            result,
-                        }
-                    }
-                    ReadJob::Blob {
-                        generation,
-                        repo,
-                        rev,
-                        path,
-                    } => {
-                        let repo_root = repo.root.clone();
-                        let result = load_side(&repo.root, &DiffSide::Rev(rev.clone()), &path)
-                            .map_err(|error| error.to_string());
-                        ReadResult::Blob {
-                            generation,
-                            repo_root,
-                            rev,
-                            path,
-                            result,
-                        }
-                    }
-                    ReadJob::Blame {
-                        generation,
-                        repo,
-                        path,
-                        rev,
-                    } => {
-                        let repo_root = repo.root.clone();
-                        let result =
-                            blame(&repo, &path, rev.as_ref()).map_err(|error| error.to_string());
-                        ReadResult::Blame {
-                            generation,
-                            repo_root,
-                            path,
-                            rev,
-                            result,
-                        }
-                    }
-                    ReadJob::BranchCompare {
-                        generation,
-                        repo,
-                        base,
-                        target,
-                        page,
-                        limit,
-                    } => {
-                        let repo_root = repo.root.clone();
-                        let result = compare_with(
-                            &repo,
-                            BranchCompareQuery {
-                                base: &base,
-                                target: &target,
-                                page,
-                                limit,
-                            },
-                        )
-                        .map_err(|error| error.to_string());
-                        ReadResult::BranchCompare {
-                            generation,
-                            repo_root,
-                            base,
-                            target,
-                            page,
-                            result,
-                        }
-                    }
-                    ReadJob::OperationStatus { generation, repo } => {
-                        let repo_root = repo.root.clone();
-                        let result = match in_progress::detect(&repo) {
-                            Some(operation) => {
-                                let conflicts = in_progress::conflict_count(&repo).ok();
-                                let empty = conflicts == Some(0)
-                                    && in_progress::is_empty_operation(&repo).unwrap_or(false);
-                                Ok((Some(operation.kind), conflicts, empty))
-                            }
-                            None => Ok((None, None, false)),
-                        };
-                        ReadResult::OperationStatus {
-                            generation,
-                            repo_root,
-                            result,
-                        }
-                    }
-                    ReadJob::Compare {
-                        generation,
-                        repo,
-                        commit,
-                        target,
-                    } => {
-                        let repo_root = repo.root.clone();
-                        let result = (|| -> Result<(Vec<FileChange>, DiffPair), String> {
-                            let new = match target {
-                                CompareTarget::Head => {
-                                    let head = rex_explorer_core::git::compare::head_oid(&repo)
-                                        .map_err(|error| error.to_string())?
-                                        .ok_or_else(|| "HEAD has no commits yet".to_string())?;
-                                    DiffSide::Rev(head)
-                                }
-                                CompareTarget::WorkTree => DiffSide::WorkTree,
-                            };
-                            let files = compare_changes(&repo, &commit, target)
-                                .map_err(|error| error.to_string())?;
-                            Ok((
-                                files,
-                                DiffPair {
-                                    old: DiffSide::Rev(commit.clone()),
-                                    new,
-                                },
-                            ))
-                        })();
-                        ReadResult::Compare {
-                            generation,
-                            repo_root,
-                            commit,
-                            target,
-                            result,
-                        }
-                    }
-                    ReadJob::GraphPage {
-                        generation,
-                        repo,
-                        skip,
-                        limit,
-                    } => {
-                        let repo_root = repo.root.clone();
-                        let result = log_page(
-                            &repo,
-                            LogQuery {
-                                all: true,
-                                limit,
-                                skip,
-                            },
-                        )
-                        .map(|page| (page, is_shallow(&repo.root)))
-                        .map_err(|error| error.to_string());
-                        ReadResult::GraphPage {
-                            generation,
-                            repo_root,
-                            skip,
-                            result,
-                        }
-                    }
-                    ReadJob::Diff {
-                        generation,
-                        repo,
-                        pair,
-                        path,
-                        old_path,
-                        side,
-                        context,
-                    } => {
-                        let result =
-                            load_diff(&repo.root, side, &pair, &path, old_path.as_ref(), context)
-                                .map_err(|error| error.to_string());
-                        ReadResult::Diff {
-                            generation,
-                            repo_root: repo.root,
-                            pair,
-                            path,
-                            old_path,
-                            side,
-                            result,
-                        }
-                    }
-                };
-                if result_tx.send(result).is_err() {
+                if normal_results.send(run_read_job(job)).is_err() {
                     break;
                 }
             }
         });
-        Self { tx, rx }
+        std::thread::spawn(move || {
+            while let Ok(job) = blame_job_rx.recv() {
+                if result_tx.send(run_read_job(job)).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { tx, blame_tx, rx }
     }
 
     pub fn submit(&self, job: ReadJob) -> bool {
-        self.tx.send(job).is_ok()
+        if matches!(job, ReadJob::Blame { .. }) {
+            self.blame_tx.send(job).is_ok()
+        } else {
+            self.tx.send(job).is_ok()
+        }
     }
 
     pub fn try_recv(&self) -> Option<ReadResult> {
@@ -1230,6 +1022,233 @@ impl GitReader {
 
     pub fn recv_timeout(&self, timeout: Duration) -> Result<ReadResult, mpsc::RecvTimeoutError> {
         self.rx.recv_timeout(timeout)
+    }
+}
+
+fn run_read_job(job: ReadJob) -> ReadResult {
+    match job {
+        ReadJob::Changes { generation, repo } => {
+            let repo_root = repo.root.clone();
+            let value = status(&repo)
+                .map(|status| (status, head_oid(&repo.root)))
+                .map_err(|error| error.to_string());
+            ReadResult::Changes {
+                generation,
+                repo_root,
+                result: value,
+            }
+        }
+        ReadJob::CommitDetail {
+            generation,
+            repo,
+            oid,
+        } => {
+            let repo_root = repo.root.clone();
+            let result = show(&repo, &oid)
+                .map(|detail| (detail, refs(&repo).unwrap_or_default()))
+                .map_err(|error| error.to_string());
+            ReadResult::CommitDetail {
+                generation,
+                repo_root,
+                oid,
+                result,
+            }
+        }
+        ReadJob::Worktrees { generation, repo } => {
+            let repo_root = repo.root.clone();
+            let result = load_worktree_rows(&repo);
+            ReadResult::Worktrees {
+                generation,
+                repo_root,
+                result,
+            }
+        }
+        ReadJob::AmendStatus { generation, repo } => {
+            let repo_root = repo.root.clone();
+            let result = write::amend_info(&repo).map_err(|error| error.to_string());
+            ReadResult::AmendStatus {
+                generation,
+                repo_root,
+                result,
+            }
+        }
+        ReadJob::FileHistory {
+            generation,
+            repo,
+            path,
+            page,
+        } => {
+            let repo_root = repo.root.clone();
+            let result = file_history(&repo, &path, page).map_err(|error| error.to_string());
+            ReadResult::FileHistory {
+                generation,
+                repo_root,
+                path,
+                page,
+                result,
+            }
+        }
+        ReadJob::Blob {
+            generation,
+            repo,
+            rev,
+            path,
+        } => {
+            let repo_root = repo.root.clone();
+            let result = load_side(&repo.root, &DiffSide::Rev(rev.clone()), &path)
+                .map_err(|error| error.to_string());
+            ReadResult::Blob {
+                generation,
+                repo_root,
+                rev,
+                path,
+                result,
+            }
+        }
+        ReadJob::Blame {
+            generation,
+            repo,
+            path,
+            rev,
+            cancel,
+        } => {
+            let repo_root = repo.root.clone();
+            let result =
+                blame_with_timeout(&repo, &path, rev.as_ref(), BLAME_TIMEOUT, Some(cancel))
+                    .map_err(|error| error.to_string());
+            ReadResult::Blame {
+                generation,
+                repo_root,
+                path,
+                rev,
+                result,
+            }
+        }
+        ReadJob::BranchCompare {
+            generation,
+            repo,
+            base,
+            target,
+            page,
+            limit,
+        } => {
+            let repo_root = repo.root.clone();
+            let result = compare_with(
+                &repo,
+                BranchCompareQuery {
+                    base: &base,
+                    target: &target,
+                    page,
+                    limit,
+                },
+            )
+            .map_err(|error| error.to_string());
+            ReadResult::BranchCompare {
+                generation,
+                repo_root,
+                base,
+                target,
+                page,
+                result,
+            }
+        }
+        ReadJob::OperationStatus { generation, repo } => {
+            let repo_root = repo.root.clone();
+            let result = match in_progress::detect(&repo) {
+                Some(operation) => {
+                    let conflicts = in_progress::conflict_count(&repo).ok();
+                    let empty = conflicts == Some(0)
+                        && in_progress::is_empty_operation(&repo).unwrap_or(false);
+                    Ok((Some(operation.kind), conflicts, empty))
+                }
+                None => Ok((None, None, false)),
+            };
+            ReadResult::OperationStatus {
+                generation,
+                repo_root,
+                result,
+            }
+        }
+        ReadJob::Compare {
+            generation,
+            repo,
+            commit,
+            target,
+        } => {
+            let repo_root = repo.root.clone();
+            let result = (|| -> Result<(Vec<FileChange>, DiffPair), String> {
+                let new = match target {
+                    CompareTarget::Head => {
+                        let head = rex_explorer_core::git::compare::head_oid(&repo)
+                            .map_err(|error| error.to_string())?
+                            .ok_or_else(|| "HEAD has no commits yet".to_string())?;
+                        DiffSide::Rev(head)
+                    }
+                    CompareTarget::WorkTree => DiffSide::WorkTree,
+                };
+                let files =
+                    compare_changes(&repo, &commit, target).map_err(|error| error.to_string())?;
+                Ok((
+                    files,
+                    DiffPair {
+                        old: DiffSide::Rev(commit.clone()),
+                        new,
+                    },
+                ))
+            })();
+            ReadResult::Compare {
+                generation,
+                repo_root,
+                commit,
+                target,
+                result,
+            }
+        }
+        ReadJob::GraphPage {
+            generation,
+            repo,
+            skip,
+            limit,
+        } => {
+            let repo_root = repo.root.clone();
+            let result = log_page(
+                &repo,
+                LogQuery {
+                    all: true,
+                    limit,
+                    skip,
+                },
+            )
+            .map(|page| (page, is_shallow(&repo.root)))
+            .map_err(|error| error.to_string());
+            ReadResult::GraphPage {
+                generation,
+                repo_root,
+                skip,
+                result,
+            }
+        }
+        ReadJob::Diff {
+            generation,
+            repo,
+            pair,
+            path,
+            old_path,
+            side,
+            context,
+        } => {
+            let result = load_diff(&repo.root, side, &pair, &path, old_path.as_ref(), context)
+                .map_err(|error| error.to_string());
+            ReadResult::Diff {
+                generation,
+                repo_root: repo.root,
+                pair,
+                path,
+                old_path,
+                side,
+                result,
+            }
+        }
     }
 }
 
