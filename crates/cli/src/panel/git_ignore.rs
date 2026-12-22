@@ -46,7 +46,7 @@ impl IgnoreRules {
                 break;
             }
             if let Some(matcher) = self.matchers.get(current) {
-                match matcher.matched(path, is_dir) {
+                match matcher.matched_path_or_any_parents(path, is_dir) {
                     Match::Ignore(_) => return true,
                     Match::Whitelist(_) => return false,
                     Match::None => {}
@@ -58,7 +58,7 @@ impl IgnoreRules {
             dir = current.parent();
         }
         for matcher in [&self.info_exclude, &self.global].into_iter().flatten() {
-            match matcher.matched(path, is_dir) {
+            match matcher.matched_path_or_any_parents(path, is_dir) {
                 Match::Ignore(_) => return true,
                 Match::Whitelist(_) => return false,
                 Match::None => {}

@@ -216,3 +216,52 @@ fn outside_a_repository_nothing_is_ignored() {
     panel::apply_ignored(&mut tree.rows, None, &canonical);
     assert!(tree.rows.iter().all(|row| !row.ignored));
 }
+
+#[test]
+fn tree_root_inside_an_ignored_directory_dims_every_row() {
+    if !git_available() {
+        return;
+    }
+    let _guard = lock_env();
+    let cfg = tempfile::tempdir().unwrap();
+    let cfg_file = cfg.path().join("gitconfig");
+    std::fs::write(&cfg_file, "").unwrap();
+    unsafe {
+        std::env::set_var("GIT_CONFIG_GLOBAL", &cfg_file);
+        std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    init_repo(repo);
+    std::fs::write(repo.join(".gitignore"), "target/\n").unwrap();
+    let root = repo.join("target").join("debug");
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    std::fs::write(root.join("out.txt"), "x").unwrap();
+    std::fs::write(root.join("sub").join("file.txt"), "x").unwrap();
+
+    let canonical = std::fs::canonicalize(&root).unwrap();
+    let mut cache = IgnoreCache::new();
+    let rules = cache
+        .refresh(&root, &[canonical.join("sub")])
+        .expect("repository rules");
+    let expanded: std::collections::HashSet<String> =
+        ["sub"].into_iter().map(str::to_string).collect();
+    let mut tree = panel::build_file_tree(root.clone(), &expanded);
+    panel::apply_ignored(&mut tree.rows, Some(&rules), &canonical);
+    assert!(!tree.rows.is_empty());
+    for row in &tree.rows {
+        assert!(
+            row.ignored,
+            "row {} under an ignored root must be dimmed",
+            row.rel
+        );
+    }
+
+    let check = std::process::Command::new("git")
+        .current_dir(repo)
+        .args(["check-ignore", "-q", "target/debug/out.txt"])
+        .status()
+        .expect("git check-ignore runs");
+    assert!(check.success(), "git agrees the path is ignored");
+}
