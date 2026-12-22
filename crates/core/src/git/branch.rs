@@ -652,8 +652,10 @@ pub fn delete_branch_info(
 /// Delete `branch`. Re-checks the current/checked-out refusal, merged state,
 /// and tip under the caller's repository lock: if the tip moved or the
 /// merged state changed since the dialog, the delete aborts with
-/// "confirm again". Merged branches use `git branch -d`; unmerged branches
-/// require the danger-path expectation and use `-D`.
+/// "confirm again". Every delete is a compare-and-swap against the expected
+/// tip (`git update-ref -d refs/heads/<b> <tip>`), so a commit raced in
+/// between the check and the delete cannot be lost; the branch's config
+/// section is removed afterwards.
 pub fn delete_branch(
     ctx: &RepositoryContext,
     branch: &str,
@@ -670,35 +672,38 @@ pub fn delete_branch(
             "branch {branch} merge state changed since confirmation, confirm again"
         )));
     }
-    let flag = if info.merged { "-d" } else { "-D" };
-    match GitCommand::write(
+    let full_ref = format!("refs/heads/{branch}");
+    if let Err(error) = GitCommand::write(
         &ctx.root,
         [
-            OsString::from("branch"),
-            OsString::from(flag),
-            OsString::from(branch),
+            OsString::from("update-ref"),
+            OsString::from("-d"),
+            OsString::from(&full_ref),
+            OsString::from(info.tip.as_str()),
         ],
     )
     .run()
     {
-        Ok(_) => Ok(()),
-        // Git's `-d` only trusts the upstream when one is configured, so a
-        // branch merged into HEAD can still be refused when a stale upstream
-        // does not contain it. `info.merged` already proved it is safe.
-        Err(GitError::Failed { stderr, .. })
-            if info.merged && stderr.contains("not fully merged") =>
-        {
-            GitCommand::write(
-                &ctx.root,
-                [
-                    OsString::from("branch"),
-                    OsString::from("-D"),
-                    OsString::from(branch),
-                ],
-            )
-            .run()?;
-            Ok(())
+        if resolve_commit_optional(ctx, &full_ref)?.is_some_and(|tip| tip != info.tip) {
+            return Err(failed(format!(
+                "branch {branch} moved since confirmation, confirm again"
+            )));
         }
-        Err(error) => Err(error),
+        return Err(error);
     }
+    let section = format!("branch.{branch}");
+    let (code, _out, stderr) = GitCommand::write(
+        &ctx.root,
+        [
+            OsString::from("config"),
+            OsString::from("--local"),
+            OsString::from("--remove-section"),
+            OsString::from(&section),
+        ],
+    )
+    .run_unchecked()?;
+    if code != Some(0) && !stderr.contains("no such section") {
+        return Err(GitError::Failed { code, stderr });
+    }
+    Ok(())
 }

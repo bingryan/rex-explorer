@@ -3,6 +3,7 @@ mod git_fixtures;
 use std::path::{Path, PathBuf};
 
 use git_fixtures::*;
+use rex_explorer_core::git::GIT_BIN_ENV;
 use rex_explorer_core::git::branch::{
     BranchSource, MergeStrategy, RebaseOutcome, create_branch, delete_branch, delete_branch_info,
     merge_branch, rebase_onto, rebase_plan, remote_branches, rename_branch, set_upstream,
@@ -11,6 +12,14 @@ use rex_explorer_core::git::branch::{
 use rex_explorer_core::git::in_progress::{InProgressKind, abort_operation, detect};
 use rex_explorer_core::git::repo::discover;
 use rex_explorer_core::git::status::status;
+
+fn real_git_path() -> String {
+    let out = std::process::Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .expect("sh runs");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
 
 struct Isolated {
     _lock: std::sync::MutexGuard<'static, ()>,
@@ -326,12 +335,26 @@ fn delete_merged_branch_uses_safe_delete() {
     );
     let ctx = discover(&root).unwrap();
 
+    git_ok(
+        &root,
+        &["config", "--local", "branch.merged.description", "keep"],
+    );
     let info = delete_branch_info(&ctx, "merged").unwrap();
     assert!(info.merged, "{info:?}");
     assert_eq!(info.unreachable_count, 0);
     assert!(info.unreachable_subjects.is_empty());
     delete_branch(&ctx, "merged", &info.expectation()).unwrap();
     assert!(rev_parse(&root, "refs/heads/merged").is_none());
+    assert!(
+        git_raw(
+            &root,
+            &["config", "--local", "--get", "branch.merged.description"]
+        )
+        .status
+        .code()
+            != Some(0),
+        "branch config section removed on delete"
+    );
 
     // Merged into HEAD while a stale upstream does not contain it: still a
     // safe delete (git -d alone refuses this case).
@@ -344,6 +367,22 @@ fn delete_merged_branch_uses_safe_delete() {
     assert_eq!(info.upstream.as_deref(), Some("refs/heads/pinned"));
     delete_branch(&ctx, "stale", &info.expectation()).unwrap();
     assert!(rev_parse(&root, "refs/heads/stale").is_none());
+    assert!(
+        git_raw(
+            &root,
+            &["config", "--local", "--get", "branch.stale.remote"]
+        )
+        .status
+        .code()
+            != Some(0),
+        "upstream config removed on delete"
+    );
+
+    // A branch with no `branch.<name>` config section deletes cleanly.
+    git_ok(&root, &["branch", "plain"]);
+    let info = delete_branch_info(&ctx, "plain").unwrap();
+    delete_branch(&ctx, "plain", &info.expectation()).unwrap();
+    assert!(rev_parse(&root, "refs/heads/plain").is_none());
 }
 
 #[test]
@@ -384,11 +423,82 @@ fn unmerged_delete_lists_unreachable_commits_and_rechecks_tip() {
     assert!(rev_parse(&root, "refs/heads/feature").is_some());
 
     // Re-confirmed danger-path delete removes the unmerged branch.
+    git_ok(
+        &root,
+        &["config", "--local", "branch.feature.description", "keep"],
+    );
     let fresh = delete_branch_info(&ctx, "feature").unwrap();
     assert!(!fresh.merged);
     assert_eq!(fresh.unreachable_count, 3);
     delete_branch(&ctx, "feature", &fresh.expectation()).unwrap();
     assert!(rev_parse(&root, "refs/heads/feature").is_none());
+    assert!(
+        git_raw(
+            &root,
+            &["config", "--local", "--get", "branch.feature.description"]
+        )
+        .status
+        .code()
+            != Some(0),
+        "branch config section removed on unmerged delete"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn delete_branch_aborts_when_the_ref_moves_between_check_and_delete() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if !git_available() {
+        return;
+    }
+    let _isolated = isolated();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = repo_with_commit(tmp.path(), "repo");
+    git_ok(&root, &["checkout", "-q", "-b", "feature"]);
+    let feature_tip = commit_file(&root, "f.txt", "f\n", "feature work", 1_704_067_260);
+    git_ok(&root, &["checkout", "-q", "main"]);
+    git_ok(
+        &root,
+        &["config", "--local", "branch.feature.description", "keep"],
+    );
+    let ctx = discover(&root).unwrap();
+    let info = delete_branch_info(&ctx, "feature").unwrap();
+
+    let real_git = real_git_path();
+    let fake = tmp.path().join("fake-git");
+    std::fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\nrepo=$2\ncase \" $* \" in\n  *\" update-ref -d \"*)\n    if [ ! -f \"$repo/race-done\" ]; then\n      : > \"$repo/race-done\"\n      tip=$('{real_git}' -C \"$repo\" rev-parse refs/heads/feature) || exit 1\n      tree=$('{real_git}' -C \"$repo\" rev-parse 'refs/heads/feature^{{tree}}') || exit 1\n      new=$(printf 'racing commit\\n' | '{real_git}' -C \"$repo\" commit-tree \"$tree\" -p \"$tip\") || exit 1\n      '{real_git}' -C \"$repo\" update-ref refs/heads/feature \"$new\" || exit 1\n    fi\n    ;;\nesac\nexec '{real_git}' \"$@\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _env = EnvGuard::set(GIT_BIN_ENV, fake.to_str().unwrap());
+
+    let err = delete_branch(&ctx, "feature", &info.expectation()).unwrap_err();
+    assert!(
+        err.to_string().contains("moved") && err.to_string().contains("confirm again"),
+        "{err}"
+    );
+    assert!(root.join("race-done").is_file(), "race must have run");
+    let new_tip = rev_parse(&root, "refs/heads/feature").expect("branch survives");
+    assert_ne!(new_tip, feature_tip);
+    assert_eq!(
+        git_ok(&root, &["log", "-1", "--format=%s", "refs/heads/feature"]).trim(),
+        "racing commit",
+        "racingly committed work stays reachable"
+    );
+    assert!(
+        git_raw(
+            &root,
+            &["config", "--local", "--get", "branch.feature.description"]
+        )
+        .status
+        .success(),
+        "aborted delete leaves branch config intact"
+    );
 }
 
 #[test]
