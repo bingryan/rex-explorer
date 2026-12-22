@@ -725,9 +725,36 @@ pub fn drop_stash(ctx: &RepositoryContext, expected: &StashRef) -> Result<(), Gi
     drop_verified(ctx, expected)
 }
 
-/// Create a branch from a stash and apply it (`git stash branch <name>
-/// stash@{n}`), validating the branch name like branch creation. Git drops
-/// the stash on success.
+/// Resolve a stash commit's first parent (`stash^1`), the commit the stash
+/// was created on.
+fn stash_base_commit(ctx: &RepositoryContext, sha: &Oid) -> Result<Oid, GitError> {
+    let spec = format!("{}^1", sha.as_str());
+    let out = GitCommand::read(&ctx.root, ["rev-parse", "--verify", &spec])
+        .timeout(TIMEOUT_PROBE)
+        .run()?;
+    if out.truncated {
+        return Err(GitError::Parse {
+            what: "stash base",
+            detail: "rev-parse output truncated".to_string(),
+        });
+    }
+    Oid::new(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn conflict_with_paths(error: Option<GitError>, paths: &[RepoPath]) -> GitError {
+    let stderr = match error {
+        Some(GitError::Conflict { stderr }) | Some(GitError::Failed { stderr, .. }) => stderr,
+        _ => {
+            let names: Vec<String> = paths.iter().map(RepoPath::display_lossy).collect();
+            format!("conflict in {}", names.join(", "))
+        }
+    };
+    GitError::Conflict { stderr }
+}
+
+/// Create a branch from a stash and apply it: `switch -c <name> <stash^1>`,
+/// `stash apply --index <expected sha>`, then the verified drop (T1). The
+/// stash is kept when the apply conflicts or fails.
 pub fn branch_from_stash(
     ctx: &RepositoryContext,
     name: &str,
@@ -736,24 +763,39 @@ pub fn branch_from_stash(
     in_progress::refuse_in_progress(ctx, "branch from stash")?;
     branch::validate_new_branch_name(ctx, name)?;
     verify_stash_ref(ctx, expected)?;
-    let args: Vec<OsString> = vec![
+    let base = stash_base_commit(ctx, &expected.sha)?;
+    GitCommand::write(
+        &ctx.root,
+        [
+            OsString::from("switch"),
+            OsString::from("-c"),
+            OsString::from(name),
+            OsString::from(base.as_str()),
+        ],
+    )
+    .run()?;
+    let apply_args: Vec<OsString> = vec![
         OsString::from("stash"),
-        OsString::from("branch"),
-        OsString::from(name),
-        OsString::from(expected.name()),
+        OsString::from("apply"),
+        OsString::from("--index"),
+        OsString::from(expected.sha.as_str()),
     ];
-    match stash_write(ctx, args).run() {
-        Ok(_) => Ok(()),
+    match stash_write(ctx, apply_args).run() {
+        Ok(_) => {
+            let conflicts = status(ctx)?.conflicted;
+            if conflicts.is_empty() {
+                drop_verified(ctx, expected)
+            } else {
+                Err(conflict_with_paths(None, &conflicts))
+            }
+        }
         Err(error) => {
             let conflicts = status(ctx).map(|st| st.conflicted).unwrap_or_default();
             if conflicts.is_empty() {
-                return Err(error);
+                Err(error)
+            } else {
+                Err(conflict_with_paths(Some(error), &conflicts))
             }
-            let stderr = match error {
-                GitError::Failed { stderr, .. } | GitError::Conflict { stderr } => stderr,
-                other => other.to_string(),
-            };
-            Err(GitError::Conflict { stderr })
         }
     }
 }

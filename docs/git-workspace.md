@@ -218,8 +218,9 @@ Actions: **Apply**, **Pop**, **Drop…**, **Branch…**, **Open diff**, **Back**
   difference); if a racing stash made the drop remove a different entry, it
   is restored with `git stash store` and the notice says nothing was lost.
 - **Branch…** asks for a branch name (validated like branch creation),
-  confirms, and runs `git stash branch <name> stash@{n}`; git drops the
-  stash on success.
+  confirms, and runs `git switch -c <name> <stash^1>`, `git stash apply
+  --index <sha>`, then the verified drop; the stash is kept when the apply
+  conflicts or fails.
 
 Entry points: Tab3 STASHES rows (click for Stash Detail; native menu Apply,
 Pop, Drop…, Branch…), the Stash Detail action links, and the Changes
@@ -411,7 +412,7 @@ close.
 | Create stash | Picker (tracked / including untracked / staged only, version-gated) + optional message → `stash push [-u\|--staged] -m <msg>` | Never `-a`; refuses nothing to stash and in-progress operations; `--staged` hidden below git 2.35 |
 | Apply / Pop stash | Apply picker (`--index` choice) or Pop confirm → `stash apply [--index] stash@{n}`; pop drops only on a clean apply | Verified `(index, sha)` before writing; refused in-progress; conflicts report unmerged paths in a red notice and keep the stash |
 | Drop stash | Danger confirmation (Cancel first) names message, file count, and stash SHA with `git stash apply <sha>` recovery → `stash drop stash@{n}` | Verified from one `stash list` snapshot before; dropped SHA checked against the confirmed one; a wrong drop is restored with `git stash store` and reported (`nothing was lost, confirm again`) |
-| Branch from stash | Name input validated like branch create, then confirmation → `stash branch <name> stash@{n}` | `check-ref-format --branch` and existing local names refused; verified `(index, sha)`; refused in-progress; git drops the stash on success |
+| Branch from stash | Name input validated like branch create, then confirmation → `switch -c <name> <stash^1>`, `stash apply --index <sha>`, verified drop | `check-ref-format --branch` and existing local names refused; verified `(index, sha)`; refused in-progress; conflicts keep the stash and report |
 | Continue / Skip / Abort | Continue asks confirmation (only with no conflicts); Skip runs for an empty cherry-pick/revert; Abort is a danger confirmation | `GIT_EDITOR=true` keeps revert/cherry-pick from opening an editor |
 | New / Remove / Prune worktree | Dialog chains described above | Removal validates clean/non-main/non-current/unlocked and terminal usage; never `--force`; ignored-entry snapshot checked at write time |
 | Fetch / Pull / Push | See [Sync and authentication](#sync-and-authentication) | Never forces; non-interactive; credentials stripped |

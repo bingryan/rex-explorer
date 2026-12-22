@@ -65,14 +65,32 @@ fn git_wrapper_pushing_before_stash_command(
     subcommand: &str,
     message: &str,
 ) -> std::path::PathBuf {
+    git_wrapper_pushing_before_stash_any(dir, &[subcommand], message)
+}
+
+#[cfg(unix)]
+fn git_wrapper_pushing_before_stash_any(
+    dir: &Path,
+    subcommands: &[&str],
+    message: &str,
+) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
 
     let real_git = real_git_path();
-    let fake = dir.join(format!("fake-git-{subcommand}"));
+    let name = subcommands.join("-");
+    let fake = dir.join(format!("fake-git-{name}"));
+    let checks = subcommands
+        .iter()
+        .map(|subcommand| {
+            format!(
+                "  if [ \"$saw_stash\" = 1 ] && [ \"$a\" = '{subcommand}' ]; then is_target=1; fi\n"
+            )
+        })
+        .collect::<String>();
     std::fs::write(
         &fake,
         format!(
-            "#!/bin/sh\nrepo=''\nprev=''\nis_target=0\nsaw_stash=0\nfor a in \"$@\"; do\n  if [ \"$prev\" = \"-C\" ]; then repo=\"$a\"; fi\n  if [ \"$a\" = \"stash\" ]; then saw_stash=1; fi\n  if [ \"$saw_stash\" = 1 ] && [ \"$a\" = '{subcommand}' ]; then is_target=1; fi\n  prev=\"$a\"\ndone\nif [ \"$is_target\" = 1 ]; then\n  '{real_git}' -C \"$repo\" stash push -q -m '{message}' >/dev/null 2>&1\nfi\nexec '{real_git}' \"$@\"\n"
+            "#!/bin/sh\nrepo=''\nprev=''\nis_target=0\nsaw_stash=0\nfor a in \"$@\"; do\n  if [ \"$prev\" = \"-C\" ]; then repo=\"$a\"; fi\n  if [ \"$a\" = \"stash\" ]; then saw_stash=1; fi\n{checks}  prev=\"$a\"\ndone\nif [ \"$is_target\" = 1 ]; then\n  '{real_git}' -C \"$repo\" stash push -q -m '{message}' >/dev/null 2>&1\nfi\nexec '{real_git}' \"$@\"\n"
         ),
     )
     .unwrap();
@@ -725,6 +743,89 @@ fn branch_from_stash_validates_names_and_creates_the_branch() {
         stash_shas(&root).is_empty(),
         "git stash branch drops the stash"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn branch_from_stash_switches_applies_and_restores_the_stash_a_race_dropped() {
+    if !git_available() {
+        return;
+    }
+    let _isolated = isolated();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    commit_file(&root, "a.txt", "base\n", "init", 1_704_067_200);
+    let base = commit_file(&root, "b.txt", "b\n", "second", 1_704_067_260);
+    let ctx = discover(&root).unwrap();
+
+    std::fs::write(root.join("a.txt"), "stashed\n").unwrap();
+    let sha = create_stash(&ctx, StashCreateKind::Tracked, "branch race").unwrap();
+    let expected = stash_detail(&ctx, 0).unwrap().reference();
+    // Dirty the work tree so the wrapper's stash push has something to save
+    // whether it intercepts the old `stash branch` or the new `stash drop`.
+    std::fs::write(root.join("b.txt"), "dirty\n").unwrap();
+
+    let fake = git_wrapper_pushing_before_stash_any(tmp.path(), &["branch", "drop"], "race");
+    let err = {
+        let _env = EnvGuard::set(GIT_BIN_ENV, fake.to_str().unwrap());
+        branch_from_stash(&ctx, "from-stash", &expected)
+            .expect_err("racing drop must be reported, not silently lost")
+    };
+    assert!(
+        err.to_string()
+            .contains("a new stash arrived while dropping; nothing was lost, confirm again"),
+        "{err}"
+    );
+    assert_eq!(
+        git_ok(&root, &["symbolic-ref", "--short", "HEAD"]).trim(),
+        "from-stash"
+    );
+    assert_eq!(rev_parse(&root, "HEAD").as_deref(), Some(base.as_str()));
+    let shas = stash_shas(&root);
+    assert_eq!(shas.len(), 2, "both stashes must survive: {shas:?}");
+    assert!(
+        shas.contains(&sha.as_str().to_string()),
+        "the confirmed stash must survive: {shas:?}"
+    );
+    assert!(
+        stash_subjects(&root)
+            .iter()
+            .any(|subject| subject.contains("race")),
+        "racing stash missing: {:?}",
+        stash_subjects(&root)
+    );
+}
+
+#[test]
+fn branch_from_stash_keeps_the_stash_when_apply_conflicts() {
+    if !git_available() {
+        return;
+    }
+    let _isolated = isolated();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    commit_file(&root, "a.txt", "base\n", "init", 1_704_067_200);
+    let ctx = discover(&root).unwrap();
+    std::fs::write(root.join("a.txt"), "stashed\n").unwrap();
+    let sha = create_stash(&ctx, StashCreateKind::Tracked, "branch conflict").unwrap();
+    let expected = stash_detail(&ctx, 0).unwrap().reference();
+
+    // A staged local change on the stashed path conflicts with --index.
+    std::fs::write(root.join("a.txt"), "local\n").unwrap();
+    git_ok(&root, &["add", "a.txt"]);
+    let err = branch_from_stash(&ctx, "from-stash", &expected).unwrap_err();
+    assert!(
+        matches!(err, rex_explorer_core::git::GitError::Conflict { .. }),
+        "{err}"
+    );
+    assert_eq!(
+        git_ok(&root, &["symbolic-ref", "--short", "HEAD"]).trim(),
+        "from-stash"
+    );
+    assert!(status(&ctx).unwrap().conflicted.contains(&path("a.txt")));
+    assert_eq!(rev_parse(&root, "stash@{0}").as_deref(), Some(sha.as_str()));
 }
 
 #[test]
