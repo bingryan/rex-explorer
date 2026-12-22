@@ -342,6 +342,47 @@ fn paging_follows_renames_across_page_boundaries() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn non_utf8_path_is_passed_as_os_bytes() {
+    if !require_git() {
+        return;
+    }
+    let _lock = env_lock();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let name = OsStr::from_bytes(b"bad\xff.txt");
+    std::fs::write(root.join(name), "one\n").unwrap();
+    let out = std::process::Command::new("git")
+        .current_dir(&root)
+        .args([
+            "-c",
+            "user.name=Test Author",
+            "-c",
+            "user.email=test@example.com",
+        ])
+        .arg("add")
+        .arg("--")
+        .arg(name)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git add failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let oid = commit_at(&root, "add non utf8", 1_704_067_200);
+    let ctx = discover(&root).unwrap();
+    let path = RepoPath::new(std::path::Path::new(name)).unwrap();
+    let page = file_history(&ctx, &path, 0).unwrap();
+    assert_eq!(page.entries.len(), 1, "non-UTF-8 pathspec must match");
+    assert_eq!(page.entries[0].commit.id.as_str(), oid);
+    assert_eq!(page.entries[0].path, path);
+}
+
 #[test]
 fn paths_with_spaces_and_unicode_are_literal() {
     if !require_git() {

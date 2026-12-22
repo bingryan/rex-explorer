@@ -3,6 +3,7 @@
 //! Phase 2 shell: state, placeholder views, rendering, input, layer
 //! self-management, and the sidebar control socket.
 
+use std::collections::HashSet;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -11,7 +12,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
-use rex_explorer_core::git::compare::{BranchCompare, COMPARE_PAGE_SIZE, CompareTarget};
+use rex_explorer_core::git::commit::GitCommit;
+use rex_explorer_core::git::compare::{
+    BranchCompare, BranchComparePage, COMPARE_PAGE_SIZE, CompareTarget,
+};
 use rex_explorer_core::git::diff::{DiffPair, DiffSide};
 use rex_explorer_core::git::exec::CancelToken;
 use rex_explorer_core::git::history::FileHistoryPage;
@@ -517,6 +521,37 @@ fn apply_changes_result(
     true
 }
 
+fn append_branch_compare_lists(
+    existing: &mut BranchCompare,
+    target_only: Vec<GitCommit>,
+    base_only: Vec<GitCommit>,
+    target_only_has_more: bool,
+    base_only_has_more: bool,
+) {
+    let mut target_ids: HashSet<Oid> = existing
+        .target_only
+        .iter()
+        .map(|commit| commit.id.clone())
+        .collect();
+    for commit in target_only {
+        if target_ids.insert(commit.id.clone()) {
+            existing.target_only.push(commit);
+        }
+    }
+    let mut base_ids: HashSet<Oid> = existing
+        .base_only
+        .iter()
+        .map(|commit| commit.id.clone())
+        .collect();
+    for commit in base_only {
+        if base_ids.insert(commit.id.clone()) {
+            existing.base_only.push(commit);
+        }
+    }
+    existing.target_only_has_more = target_only_has_more;
+    existing.base_only_has_more = base_only_has_more;
+}
+
 fn apply_branch_compare_result(
     state: &mut GitWorkspaceState,
     generation: u64,
@@ -569,26 +604,13 @@ fn apply_branch_compare_result(
                     state.reveal_selected_branch_compare_file(height);
                 }
             } else if let Some(existing) = &mut state.branch_compare.data {
-                for commit in data.target_only {
-                    if !existing
-                        .target_only
-                        .iter()
-                        .any(|candidate| candidate.id == commit.id)
-                    {
-                        existing.target_only.push(commit);
-                    }
-                }
-                for commit in data.base_only {
-                    if !existing
-                        .base_only
-                        .iter()
-                        .any(|candidate| candidate.id == commit.id)
-                    {
-                        existing.base_only.push(commit);
-                    }
-                }
-                existing.target_only_has_more = data.target_only_has_more;
-                existing.base_only_has_more = data.base_only_has_more;
+                append_branch_compare_lists(
+                    existing,
+                    data.target_only,
+                    data.base_only,
+                    data.target_only_has_more,
+                    data.base_only_has_more,
+                );
                 state.branch_compare.page = page + 1;
                 state.branch_compare.loading_more = false;
                 state.branch_compare.error = None;
@@ -601,6 +623,47 @@ fn apply_branch_compare_result(
             } else {
                 state.branch_compare.loading_more = false;
             }
+            state.branch_compare.error = Some(error);
+        }
+    }
+    true
+}
+
+fn apply_branch_compare_page_result(
+    state: &mut GitWorkspaceState,
+    generation: u64,
+    repo_root: &Path,
+    base: &str,
+    target: &str,
+    page: usize,
+    result: Result<BranchComparePage, String>,
+) -> bool {
+    if generation != state.generation || repo_root != state.repo.root {
+        return false;
+    }
+    if page > 0 {
+        state.branch_compare.loading_more = false;
+    }
+    if !matches!(&state.view, ViewState::BranchCompare { base: view_base, target: view_target, .. }
+        if view_base == base && view_target == target)
+    {
+        return false;
+    }
+    match result {
+        Ok(page_data) => {
+            if let Some(existing) = &mut state.branch_compare.data {
+                append_branch_compare_lists(
+                    existing,
+                    page_data.target_only,
+                    page_data.base_only,
+                    page_data.target_only_has_more,
+                    page_data.base_only_has_more,
+                );
+                state.branch_compare.page = page + 1;
+                state.branch_compare.error = None;
+            }
+        }
+        Err(error) => {
             state.branch_compare.error = Some(error);
         }
     }
@@ -2894,11 +2957,18 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                         let page = state.branch_compare.page;
                         let key = (state.generation, base.clone(), target.clone(), page);
                         if submitted_branch_compare.as_ref() != Some(&key)
-                            && reader.submit(ops::ReadJob::BranchCompare {
+                            && let Some((base_oid, target_oid)) = state
+                                .branch_compare
+                                .data
+                                .as_ref()
+                                .map(|data| (data.base.clone(), data.target.clone()))
+                            && reader.submit(ops::ReadJob::BranchComparePage {
                                 generation: state.generation,
                                 repo: state.repo.clone(),
                                 base: base.clone(),
                                 target: target.clone(),
+                                base_oid,
+                                target_oid,
                                 page,
                                 limit: COMPARE_PAGE_SIZE,
                             })
@@ -3353,6 +3423,28 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                         submitted_branch_compare = None;
                     }
                     if apply_branch_compare_result(
+                        &mut state, generation, &repo_root, &base, &target, page, result,
+                    ) {
+                        query_redraw = true;
+                    }
+                }
+                ops::ReadResult::BranchComparePage {
+                    generation,
+                    repo_root,
+                    base,
+                    target,
+                    page,
+                    result,
+                } => {
+                    if submitted_branch_compare
+                        .as_ref()
+                        .is_some_and(|(g, b, t, p)| {
+                            *g == generation && b == &base && t == &target && *p == page
+                        })
+                    {
+                        submitted_branch_compare = None;
+                    }
+                    if apply_branch_compare_page_result(
                         &mut state, generation, &repo_root, &base, &target, page, result,
                     ) {
                         query_redraw = true;

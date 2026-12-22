@@ -15,7 +15,8 @@ use rex_explorer_core::git::GitError;
 use rex_explorer_core::git::blame::{BLAME_TIMEOUT, Blame, blame_with_timeout};
 use rex_explorer_core::git::commit::{CommitDetail, CommitPage, LogQuery, log_page, show};
 use rex_explorer_core::git::compare::{
-    BranchCompare, BranchCompareQuery, CompareTarget, compare_changes, compare_with,
+    BranchCompare, BranchComparePage, BranchCompareQuery, CompareTarget, compare_changes,
+    compare_commit_page, compare_with,
 };
 use rex_explorer_core::git::diff::{DiffPair, DiffSide, LoadedBlob, load_side};
 use rex_explorer_core::git::exec::{CancelToken, GitCommand, TIMEOUT_PROBE};
@@ -776,6 +777,16 @@ pub enum ReadJob {
         page: usize,
         limit: usize,
     },
+    BranchComparePage {
+        generation: u64,
+        repo: RepositoryContext,
+        base: String,
+        target: String,
+        base_oid: Oid,
+        target_oid: Oid,
+        page: usize,
+        limit: usize,
+    },
     Blame {
         generation: u64,
         repo: RepositoryContext,
@@ -857,6 +868,14 @@ pub enum ReadResult {
         target: String,
         page: usize,
         result: Result<BranchCompare, String>,
+    },
+    BranchComparePage {
+        generation: u64,
+        repo_root: PathBuf,
+        base: String,
+        target: String,
+        page: usize,
+        result: Result<BranchComparePage, String>,
     },
     Blame {
         generation: u64,
@@ -1144,6 +1163,28 @@ fn run_read_job(job: ReadJob) -> ReadResult {
             )
             .map_err(|error| error.to_string());
             ReadResult::BranchCompare {
+                generation,
+                repo_root,
+                base,
+                target,
+                page,
+                result,
+            }
+        }
+        ReadJob::BranchComparePage {
+            generation,
+            repo,
+            base,
+            target,
+            base_oid,
+            target_oid,
+            page,
+            limit,
+        } => {
+            let repo_root = repo.root.clone();
+            let result = compare_commit_page(&repo, &base_oid, &target_oid, page, limit)
+                .map_err(|error| error.to_string());
+            ReadResult::BranchComparePage {
                 generation,
                 repo_root,
                 base,

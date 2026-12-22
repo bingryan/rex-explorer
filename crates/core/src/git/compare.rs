@@ -78,6 +78,7 @@ fn run_diff(
         })?;
         args.push(head.as_str().to_string());
     }
+    args.push("--".to_string());
     let out = GitCommand::read(&ctx.root, args).run()?;
     if out.truncated {
         return Err(GitError::Parse {
@@ -202,6 +203,7 @@ fn compare_diff(
             args.push(left.as_str().to_string());
             args.push(right.as_str().to_string());
         }
+        args.push("--".to_string());
         let out = GitCommand::read(&ctx.root, args).run()?;
         if out.truncated {
             return Err(GitError::Parse {
@@ -303,6 +305,7 @@ fn commit_list(
         args.push(skip.to_string());
     }
     args.push(range.to_string());
+    args.push("--".to_string());
     let out = GitCommand::read(&ctx.root, args).run()?;
     if out.truncated {
         return Err(GitError::Parse {
@@ -314,6 +317,39 @@ fn commit_list(
     let has_more = commits.len() > limit;
     commits.truncate(limit);
     Ok((commits, has_more))
+}
+
+/// One page of the two commit lists for an already-resolved comparison.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchComparePage {
+    /// `base..target` commits, newest first.
+    pub target_only: Vec<GitCommit>,
+    /// `target..base` commits, newest first.
+    pub base_only: Vec<GitCommit>,
+    pub target_only_has_more: bool,
+    pub base_only_has_more: bool,
+}
+
+/// Page only the commit lists for resolved revisions; counts, merge-base and
+/// diffs belong to the initial comparison and are not recomputed here.
+pub fn compare_commit_page(
+    ctx: &RepositoryContext,
+    base: &Oid,
+    target: &Oid,
+    page: usize,
+    limit: usize,
+) -> Result<BranchComparePage, GitError> {
+    let skip = page.saturating_mul(limit);
+    let target_range = format!("{}..{}", base.as_str(), target.as_str());
+    let base_range = format!("{}..{}", target.as_str(), base.as_str());
+    let (target_only, target_only_has_more) = commit_list(ctx, &target_range, skip, limit)?;
+    let (base_only, base_only_has_more) = commit_list(ctx, &base_range, skip, limit)?;
+    Ok(BranchComparePage {
+        target_only,
+        base_only,
+        target_only_has_more,
+        base_only_has_more,
+    })
 }
 
 /// Compare two refs with explicit page/limit (see [`BranchCompareQuery`]).
@@ -330,11 +366,11 @@ pub fn compare_with(
         None => None,
     };
     let direct_changes = compare_diff(ctx, &base, &target, false)?;
-    let skip = query.page.saturating_mul(query.limit);
-    let target_range = format!("{}..{}", base.as_str(), target.as_str());
-    let base_range = format!("{}..{}", target.as_str(), base.as_str());
-    let (target_only, target_only_has_more) = commit_list(ctx, &target_range, skip, query.limit)?;
-    let (base_only, base_only_has_more) = commit_list(ctx, &base_range, skip, query.limit)?;
+    let lists = compare_commit_page(ctx, &base, &target, query.page, query.limit)?;
+    let target_only = lists.target_only;
+    let base_only = lists.base_only;
+    let target_only_has_more = lists.target_only_has_more;
+    let base_only_has_more = lists.base_only_has_more;
     Ok(BranchCompare {
         base_label: query.base.trim().to_string(),
         target_label: query.target.trim().to_string(),

@@ -2,7 +2,7 @@ mod git_fixtures;
 
 use git_fixtures::*;
 use rex_explorer_core::git::compare::{
-    BranchCompareQuery, compare, compare_with, resolve_compare_ref,
+    BranchCompareQuery, compare, compare_commit_page, compare_with, resolve_compare_ref,
 };
 use rex_explorer_core::git::repo::{Oid, RepoPath, discover};
 use rex_explorer_core::git::status::ChangeKind;
@@ -211,6 +211,52 @@ fn commit_lists_page_without_overlap() {
     assert!(page1.target_only_has_more);
     assert_eq!(page2.target_only.len(), 1);
     assert!(!page2.target_only_has_more);
+    let all: Vec<String> = page0
+        .target_only
+        .iter()
+        .chain(page1.target_only.iter())
+        .chain(page2.target_only.iter())
+        .map(|commit| commit.id.as_str().to_string())
+        .collect();
+    let expected: Vec<String> = ids.iter().rev().cloned().collect();
+    assert_eq!(all, expected);
+}
+
+#[test]
+fn commit_lists_can_be_paged_from_resolved_oids() {
+    if !require_git() {
+        return;
+    }
+    let _lock = env_lock();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    commit_file(&root, "base.txt", "base\n", "base", 1_704_067_200);
+    git_ok(&root, &["checkout", "-q", "-b", "feature"]);
+    let mut ids = Vec::new();
+    let mut time = 1_704_067_260i64;
+    for index in 0..5 {
+        ids.push(commit_file(
+            &root,
+            "f.txt",
+            &format!("line {index}\n"),
+            &format!("commit {index}"),
+            time,
+        ));
+        time += 60;
+    }
+    let ctx = discover(&root).unwrap();
+    let full = compare(&ctx, "main", "feature").unwrap();
+    let page0 = compare_commit_page(&ctx, &full.base, &full.target, 0, 2).unwrap();
+    let page1 = compare_commit_page(&ctx, &full.base, &full.target, 1, 2).unwrap();
+    let page2 = compare_commit_page(&ctx, &full.base, &full.target, 2, 2).unwrap();
+    assert_eq!(page0.target_only.len(), 2);
+    assert!(page0.target_only_has_more);
+    assert_eq!(page1.target_only.len(), 2);
+    assert!(page1.target_only_has_more);
+    assert_eq!(page2.target_only.len(), 1);
+    assert!(!page2.target_only_has_more);
+    assert!(page0.base_only.is_empty());
     let all: Vec<String> = page0
         .target_only
         .iter()

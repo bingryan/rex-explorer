@@ -1,6 +1,7 @@
 //! Workspace pane state: repository context, active view, and the Back stack.
 
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -23,6 +24,59 @@ use super::ops::OperationState;
 /// Back stack depth cap. Internal jumps push; sidebar navigation replaces the
 /// top instead of growing without bound.
 pub const MAX_BACK: usize = 50;
+
+/// Entries kept by the bounded blame and blob caches.
+pub const CACHE_CAPACITY: usize = 32;
+
+/// Small insertion-ordered cache that evicts the least recently used entry.
+#[derive(Debug, Clone)]
+pub struct LruCache<K, V> {
+    capacity: usize,
+    tick: u64,
+    entries: HashMap<K, (V, u64)>,
+}
+
+impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            tick: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    pub fn get(&mut self, key: &K) -> Option<&V> {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let entry = self.entries.get_mut(key)?;
+        entry.1 = tick;
+        Some(&entry.0)
+    }
+
+    pub fn insert(&mut self, key: K, value: V) {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        if !self.entries.contains_key(&key)
+            && self.entries.len() >= self.capacity
+            && let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(key, _)| key.clone())
+        {
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(key, (value, tick));
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ChangesFilter {
@@ -679,15 +733,16 @@ pub struct GitWorkspaceState {
     pub history: HistoryState,
     /// Read-only blob viewer data.
     pub blob: BlobState,
-    /// Immutable blob cache keyed by `(repo_root, rev, path)`.
-    pub blob_cache: HashMap<(PathBuf, Oid, RepoPath), LoadedBlob>,
+    /// Bounded LRU blob cache keyed by `(repo_root, rev, path)`.
+    pub blob_cache: LruCache<(PathBuf, Oid, RepoPath), LoadedBlob>,
     /// Branch Compare view data.
     pub branch_compare: BranchCompareState,
     /// Blame view data.
     pub blame: BlameState,
-    /// Blame cache keyed by `(repo_root, rev, path)` with the generation it
-    /// was loaded under (immutable revisions are reused across generations).
-    pub blame_cache: HashMap<(PathBuf, Option<Oid>, RepoPath), (u64, Blame)>,
+    /// Bounded LRU blame cache keyed by `(repo_root, rev, path)` with the
+    /// generation it was loaded under (immutable revisions are reused across
+    /// generations).
+    pub blame_cache: LruCache<(PathBuf, Option<Oid>, RepoPath), (u64, Blame)>,
 }
 
 impl GitWorkspaceState {
@@ -719,10 +774,10 @@ impl GitWorkspaceState {
             worktrees: WorktreesState::default(),
             history: HistoryState::default(),
             blob: BlobState::default(),
-            blob_cache: HashMap::new(),
+            blob_cache: LruCache::new(CACHE_CAPACITY),
             branch_compare: BranchCompareState::default(),
             blame: BlameState::default(),
-            blame_cache: HashMap::new(),
+            blame_cache: LruCache::new(CACHE_CAPACITY),
         }
     }
 
@@ -2090,6 +2145,48 @@ mod tests {
 
     fn path(s: &str) -> RepoPath {
         RepoPath::new(s).unwrap()
+    }
+
+    #[test]
+    fn lru_cache_evicts_least_recently_used() {
+        let mut cache = LruCache::new(2);
+        cache.insert(1, "one");
+        cache.insert(2, "two");
+        assert_eq!(cache.get(&1), Some(&"one"));
+        cache.insert(3, "three");
+        assert_eq!(cache.get(&2), None, "least recently used entry is evicted");
+        assert_eq!(cache.get(&1), Some(&"one"));
+        assert_eq!(cache.get(&3), Some(&"three"));
+        assert_eq!(cache.len(), 2);
+    }
+
+    #[test]
+    fn blob_and_blame_caches_are_bounded() {
+        let mut state = GitWorkspaceState::new(repo("r", "main"));
+        let root = state.repo.root.clone();
+        let file = path("a.rs");
+        for n in 0..(CACHE_CAPACITY as u32 + 8) {
+            state.blob_cache.insert(
+                (root.clone(), oid(n), file.clone()),
+                LoadedBlob {
+                    bytes: vec![],
+                    truncated: false,
+                },
+            );
+            state.blame_cache.insert(
+                (root.clone(), Some(oid(n)), file.clone()),
+                (
+                    0,
+                    Blame {
+                        path: file.clone(),
+                        rev: None,
+                        lines: vec![],
+                    },
+                ),
+            );
+        }
+        assert_eq!(state.blob_cache.len(), CACHE_CAPACITY);
+        assert_eq!(state.blame_cache.len(), CACHE_CAPACITY);
     }
 
     #[test]

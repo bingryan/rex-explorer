@@ -1,5 +1,7 @@
 //! File history with rename/copy following (`git log --follow`).
 
+use std::ffi::OsString;
+
 use super::commit::{GitCommit, LOG_FIELDS, LOG_FORMAT, parse_record};
 use super::diff::{DiffPair, DiffSide};
 use super::error::GitError;
@@ -134,23 +136,23 @@ fn history_segment(
     from_parent: Option<&Oid>,
     fetch: usize,
 ) -> Result<Vec<FileHistoryEntry>, GitError> {
-    let mut args: Vec<String> = vec![
-        "log".to_string(),
-        "--no-show-signature".to_string(),
-        "--follow".to_string(),
-        "--diff-merges=first-parent".to_string(),
-        "--name-status".to_string(),
-        "-M".to_string(),
-        "-z".to_string(),
-        LOG_FORMAT.to_string(),
-        "-n".to_string(),
-        fetch.to_string(),
+    let mut args: Vec<OsString> = vec![
+        OsString::from("log"),
+        OsString::from("--no-show-signature"),
+        OsString::from("--follow"),
+        OsString::from("--diff-merges=first-parent"),
+        OsString::from("--name-status"),
+        OsString::from("-M"),
+        OsString::from("-z"),
+        OsString::from(LOG_FORMAT),
+        OsString::from("-n"),
+        OsString::from(fetch.to_string()),
     ];
     if let Some(parent) = from_parent {
-        args.push(parent.as_str().to_string());
+        args.push(OsString::from(parent.as_str()));
     }
-    args.push("--".to_string());
-    args.push(path.display_lossy());
+    args.push(OsString::from("--"));
+    args.push(path.as_path().as_os_str().to_os_string());
     let out = GitCommand::read(&ctx.root, args).run()?;
     if out.truncated {
         return Err(parse_error("log output truncated"));

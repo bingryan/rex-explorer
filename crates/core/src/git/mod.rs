@@ -32,8 +32,8 @@ pub mod write;
 pub use blame::{BLAME_TIMEOUT, Blame, BlameLine, BlamePrevious, blame, blame_with_timeout};
 pub use commit::{CommitDetail, CommitPage, GitCommit, LogQuery, log_page, show};
 pub use compare::{
-    BranchCompare, BranchCompareQuery, COMPARE_PAGE_SIZE, CompareTarget, compare, compare_changes,
-    compare_with, head_oid, resolve_compare_ref,
+    BranchCompare, BranchComparePage, BranchCompareQuery, COMPARE_PAGE_SIZE, CompareTarget,
+    compare, compare_changes, compare_commit_page, compare_with, head_oid, resolve_compare_ref,
 };
 pub use diff::{DiffPair, DiffSide, LoadedBlob, MAX_DIFF_BYTES, load_side, load_side_with_timeout};
 pub use error::GitError;
