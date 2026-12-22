@@ -1192,3 +1192,75 @@ git workflow.
   semantics, hunk links/markers/hit testing/whole-file notes, patch write
   jobs and stale rejection, discard confirmation/cancel/confirm paths, and
   File Diff/Changes preview dispatch.
+
+
+## 22. Advanced views: file history, branch comparison, blame
+
+Implemented on top of the workspace pane. All three are read-only and run on
+the existing `GitReader` thread; every result is generation-tagged and stale
+results are dropped, and each view's selection and scroll live in
+`ViewState` so Back restores them.
+
+- **Core — file history** (`crates/core/src/git/history.rs`):
+  `file_history(ctx, path, page)` runs
+  `log --follow --diff-merges=first-parent --name-status -M -z` with the
+  shared NUL log format, pages 200 entries, and parses the path as it was at
+  each commit (`FileHistoryEntry { commit, path, old_path, kind }`).
+  Renames and copies are followed (`old → new`); merge commits are diffed
+  against their first parent so they appear once; root/add entries use an
+  empty old side in `FileHistoryEntry::diff_pair`. Tests cover rename chains,
+  copies, delete/re-add, merge resolutions, paging, spaces/unicode, and the
+  path used on each side of the diff.
+- **Core — branch comparison** (`crates/core/src/git/compare.rs`):
+  `compare(ctx, base, target)` / `compare_with(ctx, BranchCompareQuery)`
+  validate both refs with `rev-parse --verify --end-of-options <ref>^{commit}`
+  (option-like names are revisions, never flags) and return three separately
+  labelled results: reachability (`rev-list --left-right --count` plus paged
+  `base..target` / `target..base` commit lists), the merge-base diff
+  (`diff --name-status -M -z base...target` + numstat), and the direct diff
+  (`diff base target`). Unrelated histories have `merge_base = None` and
+  `merge_base_changes = None`, leaving only the direct diff. Tests cover
+  ahead/behind, commit lists, both diffs differing after main moves,
+  fast-forward, no merge base, invalid/option-like refs, and paging.
+- **Core — blame** (`crates/core/src/git/blame.rs`):
+  `blame(ctx, path, rev)` (and `blame_with_timeout` with an optional
+  `CancelToken`) runs `git blame --porcelain` with exact attribution — no
+  `-M`/`-C`/`-w` by default — parses per-line commit/original line/final
+  line/author/author-time/summary/`previous`/`filename`/content, marks the
+  all-zero commit as uncommitted, refuses binary files and files over the
+  64 KiB viewer cap (`GitError::Binary`, `GitError::TooLarge`), and bounds the
+  command with a 10 s timeout and process-group kill. Tests cover run
+  boundaries, uncommitted lines, moved lines, previous-parent navigation,
+  binary/oversize refusal, timeout, and cancellation.
+- **Workspace views** (`crates/cli/src/git_workspace/{state,render,input,mod,ops}.rs`):
+  `ViewState::{History, Blob, BranchCompare, Blame}` with per-view
+  selection/scroll; `HistoryState`, `BlobState`, `BranchCompareState`,
+  `BlameState`; read jobs `FileHistory`, `Blob`, `BranchCompare`, `Blame`.
+  History shows a list with kind/subject/rename/author/time/SHA and a diff
+  preview loaded through `DiffOwner::HistoryPreview`; its `Open commit` pushes
+  Commit Detail, `View file at this revision` pushes the capped Blob viewer,
+  and `Blame at this revision` pushes Blame. Blob results are cached by
+  `(repo, rev, path)`; blame results by `(repo, rev, path)` (immutable
+  revisions survive generation bumps). Branch Compare has a `base ← target`
+  header with `swap`, tabs for merge-base changes, direct changes and commits,
+  matching revision pairs for File Diff, Commit Detail for commit rows,
+  `DiffOwner::BranchComparePreview`, and paging on the Commits tab. Blame has
+  a separate gutter column (short SHA + author + age only on the first line
+  of a run; narrow widths drop author/age first), syntax-highlighted code via
+  `viewer::highlight_lines`, `Not committed` for working-tree lines, gutter
+  clicks to Commit Detail, `p` for parent blame, and `Enter` to that commit's
+  File Diff (uncommitted lines open the working-tree diff).
+- **Entry points**: Changes `h` key and File Diff header `History`/`Blame`;
+  Commit Detail selected-file `History`/`Blame`; History `Blame at this
+  revision`; Tab3 BRANCHES non-current local branch row menu
+  `Compare with current…` (right-click or `m`) opening the workspace through
+  a new `branch_compare` control-socket navigate target; Commit Graph header
+  `Compare…` opening a native `explorer_git_pick` of local branches; and
+  right-clicking a Commit Graph ref chip for `Compare with HEAD`.
+- **Rendering rules**: palette roles via `git_palette.rs`, sanitized dynamic
+  text, every row ends `ESC[K`, width tiers at 60/100/160 columns, and the
+  navigation stack pushes every jump (History→Blob/Commit/Blame,
+  BranchCompare→FileDiff/Commit, Blame→Commit/FileDiff/Blame parent) so Back
+  restores selection and scroll. Tests cover renders at 60/100/160, hit
+  testing, Back restoration across all three views, socket parsing, and the
+  sidebar branch menu.
