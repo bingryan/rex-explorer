@@ -102,10 +102,20 @@ end
 -- claim a system shortcut. `setup({ panel_menu_key = "<key>" })` opts in.
 
 -- The CLI's options for every run: the configured binary, when one is set.
-local function run_opts(opts)
+-- A context ("load") is passed through to cli.run so load-time calls skip
+-- rex.exec.session (there is no session at config load on newer Rex).
+local function run_opts(opts, context)
+  local chosen = {}
+  local any = false
   if opts and opts.command ~= nil and opts.command ~= "" then
-    return { command = opts.command }
+    chosen.command = opts.command
+    any = true
   end
+  if context ~= nil then
+    chosen.context = context
+    any = true
+  end
+  if any then return chosen end
 end
 
 -- The CLI's listing rows, or nil and the typed error. A success that is not
@@ -1523,24 +1533,43 @@ function M.select_panel_project(ctx, args, opts)
   return { ok = true, selected = row.id, name = row.name }
 end
 
+-- Lists the enabled plugins' palette actions through the CLI, recording the
+-- failure in M.plugin_actions_error. context is "load" at setup and nil when
+-- retried from an action. Returns the list, or nil and the error table.
+local function plugin_action_rows(opts, context)
+  local listed, err = cli.run(
+    { "plugin", "actions", "--format", "json" }, run_opts(opts, context))
+  if listed == nil then
+    M.plugin_actions_error = cli.render(err)
+    return nil, err
+  end
+  if type(listed) ~= "table" then
+    M.plugin_actions_error = "the rex-explorer CLI did not return a list of plugin actions"
+    return nil
+  end
+  return listed
+end
+
 --- The palette actions the enabled plugins declare (V3 §8.1: a plugin's
 --- action lands in Rex's command palette, not on a page).
 ---
 --- Read once, at config load: Rex registers actions when init.lua runs, so
 --- this is the one moment a plugin's rows can join the catalog. One bounded
---- CLI pass, and a failure is not fatal -- the built-in catalog registers
---- regardless and the reason is kept in M.plugin_actions_error.
+--- CLI pass, in the load context (plain rex.exec, never rex.exec.session),
+--- and a failure is not fatal -- the built-in catalog registers regardless
+--- and the reason is kept in M.plugin_actions_error. A spawn failure (no
+--- usable exec at load) leaves M.plugin_actions_pending set so the first
+--- explorer_* action retries from its own session context.
 --- Returns the action list (possibly empty). Never raises.
 function M.plugin_actions(opts)
-  local listed, err = cli.run({ "plugin", "actions", "--format", "json" }, run_opts(opts))
+  local listed, err = plugin_action_rows(opts, "load")
   if listed == nil then
-    M.plugin_actions_error = cli.render(err)
+    if err ~= nil and err.kind == "spawn" then
+      M.plugin_actions_pending = true
+    end
     return {}
   end
-  if type(listed) ~= "table" then
-    M.plugin_actions_error = "the rex-explorer CLI did not return a list of plugin actions"
-    return {}
-  end
+  M.plugin_actions_pending = false
   return listed
 end
 
@@ -1648,6 +1677,21 @@ function M.register_plugin_actions(opts, listed)
   return registered
 end
 
+-- Retries the plugin action listing once, from the first explorer_* action's
+-- session context, when config load had no usable exec. Registration through
+-- rex.action is pcall-guarded: if this Rex does not allow actions to be added
+-- after load, the reason stays in M.plugin_actions_error instead of failing
+-- the action or warning on reload.
+local function ensure_plugin_actions(opts)
+  if not M.plugin_actions_pending then return end
+  M.plugin_actions_pending = false
+  local listed = plugin_action_rows(opts, nil)
+  if listed == nil then return end
+  M.plugin_actions_error = nil
+  local ok, err = pcall(M.register_plugin_actions, opts, listed)
+  if not ok then M.plugin_actions_error = tostring(err) end
+end
+
 --- Registers the catalog in the command palette.
 --- Returns the module. Outside Rex (or when rex.action is missing) it
 --- registers nothing and stays in degraded mode.
@@ -1658,7 +1702,19 @@ function M.setup(opts)
     return M
   end
   M.degraded = false
-  rex.action({
+  -- Every built-in action runs through this wrapper so a plugin listing that
+  -- could not run at load is retried once, from the action's session context.
+  local function action(spec)
+    local run = spec.run
+    if type(run) == "function" then
+      spec.run = function(ctx, args)
+        ensure_plugin_actions(opts)
+        return run(ctx, args)
+      end
+    end
+    return rex.action(spec)
+  end
+  action({
     name = "explorer_open",
     title = "Projects: Open…",
     description = "Pick a project, or type a path to register one, and open its session",
@@ -1669,7 +1725,7 @@ function M.setup(opts)
       return M.open_projects(ctx, args, opts)
     end,
   })
-  rex.action({
+  action({
     name = "explorer_open_repo",
     title = "Projects: Open Repository…",
     description = "Pick a repository in a project and open it in a tab of the project's session",
@@ -1680,7 +1736,7 @@ function M.setup(opts)
       return M.open_repo(ctx, args, opts)
     end,
   })
-  rex.action({
+  action({
     name = "explorer_new",
     title = "Projects: New…",
     description = "Type a name and a path to register a project, then choose whether to open it",
@@ -1690,7 +1746,7 @@ function M.setup(opts)
       return M.new_project(ctx, args, opts)
     end,
   })
-  rex.action({
+  action({
     name = "explorer_add_repo",
     title = "Projects: Add Repository…",
     description = "Pick a project and type a repository path to associate it",
@@ -1700,7 +1756,7 @@ function M.setup(opts)
       return M.add_repo(ctx, args, opts)
     end,
   })
-  rex.action({
+  action({
     name = "explorer_remove",
     title = "Projects: Remove…",
     description = "Pick a project and remove its registration; files are untouched",
@@ -1710,7 +1766,7 @@ function M.setup(opts)
       return M.remove_project(ctx, args, opts)
     end,
   })
-  rex.action({
+  action({
     name = "explorer_rename",
     title = "Projects: Rename…",
     description = "Pick a project and type its new name",
@@ -1720,7 +1776,7 @@ function M.setup(opts)
       return M.rename_project(ctx, args, opts)
     end,
   })
-  rex.action({
+  action({
     name = "explorer_favorite",
     title = "Projects: Favorite…",
     description = "Pick a project and toggle its favorite flag",
@@ -1730,7 +1786,7 @@ function M.setup(opts)
       return M.favorite_project(ctx, args, opts)
     end,
   })
-  rex.action({
+  action({
     name = "explorer_panel",
     title = "Projects: Toggle Panel",
     description = "Show or hide the workspace sidebar (panel_side = right or left; keeps the terminal's focus)",
@@ -1740,7 +1796,7 @@ function M.setup(opts)
       return M.toggle_panel(ctx, args, opts)
     end,
   })
-  rex.action({
+  action({
     name = "explorer_panel_select",
     title = "Projects: Select Panel Project…",
     description = "Pick the project the sidebar panel shows (a live panel follows on its next refresh)",
@@ -1750,7 +1806,7 @@ function M.setup(opts)
       return M.select_panel_project(ctx, args, opts)
     end,
   })
-  rex.action({
+  action({
     name = "explorer_panel_menu",
     title = "Sidebar: Actions…",
     description = "Pick an action: toggle the sidebar, or move it left/right",
@@ -1760,7 +1816,7 @@ function M.setup(opts)
       return M.panel_menu(ctx, args, opts)
     end,
   })
-  rex.action({
+  action({
     name = "explorer_status",
     title = "Projects: Status",
     description = "Split a status pane below this one for the current project, without taking focus",
@@ -1771,7 +1827,7 @@ function M.setup(opts)
       return M.status_project(ctx, args, opts)
     end,
   })
-   rex.action({
+   action({
      name = "explorer_file_open",
      title = "Projects: Open File…",
      description = "Pick a project and a file, then open it in the content-area viewer",
@@ -1782,7 +1838,7 @@ function M.setup(opts)
        return M.open_file(ctx, args, opts)
      end,
    })
-   rex.action({
+   action({
      name = "explorer_layout",
      title = "Projects: Apply Layout…",
     description = "Pick a project and open its configured layout (shell + status) in a new window",
@@ -1793,7 +1849,7 @@ function M.setup(opts)
       return M.layout_project(ctx, args, opts)
     end,
   })
-  rex.action({
+  action({
     name = "explorer_discover",
     title = "Projects: Discover…",
     description = "Scan the configured roots, then pick a candidate to register (and open)",
@@ -1803,7 +1859,7 @@ function M.setup(opts)
       return M.discover_projects(ctx, args, opts)
     end,
   })
-  rex.action({
+  action({
     name = "explorer_refresh",
     title = "Projects: Refresh",
     description = "Re-check every registered project's availability",
@@ -1813,7 +1869,7 @@ function M.setup(opts)
       return M.refresh_projects(ctx, args, opts)
     end,
   })
-  rex.action({
+  action({
     name = "explorer_session_switch",
     title = "Projects: Switch Session…",
     description = "Pick a live Rex session and bring it to the front",
@@ -1824,7 +1880,7 @@ function M.setup(opts)
       return M.switch_session(ctx, args, opts)
     end,
   })
-  rex.action({
+  action({
     name = "explorer_session_new",
     title = "Projects: New Session…",
     description = "Type a label, create a Rex session, and show it",
@@ -1834,7 +1890,7 @@ function M.setup(opts)
       return M.new_session(ctx, args, opts)
     end,
   })
-  rex.action({
+  action({
     name = "explorer_git_open",
     title = "Git: Open Workspace",
     description = "Open or reuse the floating Git workspace for the focused terminal's repository",
@@ -1852,7 +1908,7 @@ function M.setup(opts)
   -- explicit ("Git: Confirm", "Git: Input") if run from the palette. It also
   -- has no error hook; UI errors escape the action and the Rust `rex do`
   -- caller treats the failed call as "no".
-  rex.action({
+  action({
     name = "explorer_git_confirm",
     title = "Git: Confirm",
     description = "Git workspace dialog: confirm or cancel an operation",
@@ -1863,7 +1919,7 @@ function M.setup(opts)
       return M.git_confirm(ctx, args)
     end,
   })
-  rex.action({
+  action({
     name = "explorer_git_input",
     title = "Git: Input",
     description = "Git workspace dialog: type a commit message",
@@ -1874,7 +1930,7 @@ function M.setup(opts)
       return M.git_input(ctx, args)
     end,
   })
-  rex.action({
+  action({
     name = "explorer_git_pick",
     title = "Git: Pick",
     description = "Git workspace dialog: choose one option",
@@ -1885,7 +1941,7 @@ function M.setup(opts)
       return M.git_pick(ctx, args)
     end,
   })
-  rex.action({
+  action({
     name = "explorer_pick",
     title = "Sidebar: Pick",
     description = "Sidebar dialog: choose one option",
@@ -1925,6 +1981,7 @@ function M.setup(opts)
   -- Last, so a slow plugin never delays the built-in catalog. A failure is
   -- reported, not raised: the catalog above is already registered.
   M.plugin_actions_error = nil
+  M.plugin_actions_pending = false
   M.register_plugin_actions(opts, M.plugin_actions(opts))
   return M
 end
