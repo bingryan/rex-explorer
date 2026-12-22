@@ -257,6 +257,11 @@ pub(crate) fn walk(
         };
         let is_dir = target.as_ref().map(|m| m.is_dir()).unwrap_or(false);
         let executable = !is_dir && target.as_ref().map(is_executable).unwrap_or(false);
+        let size = if is_dir {
+            None
+        } else {
+            target.as_ref().map(|meta| meta.len())
+        };
         let child_rel = if rel.is_empty() {
             name.clone()
         } else {
@@ -270,6 +275,7 @@ pub(crate) fn walk(
             open: is_dir && expanded.contains(&child_rel),
             is_symlink,
             executable,
+            size,
         };
         if is_dir {
             dirs.push(row);
@@ -292,6 +298,32 @@ pub(crate) fn walk(
     }
     ancestors.pop();
     out
+}
+
+/// Human-readable file size: raw bytes below 1024, then 1024-based `K`, `M`,
+/// `G`, `T` with one decimal under 10 (`812`, `4.2K`, `1.3M`, `2.0G`). Kept
+/// within six display cells so the Tab2 size column never needs more.
+pub fn format_size(bytes: u64) -> String {
+    const UNITS: [&str; 7] = ["", "K", "M", "G", "T", "P", "E"];
+    if bytes < 1024 {
+        return bytes.to_string();
+    }
+    let mut value = bytes as f64;
+    let mut unit = 0usize;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if value < 9.95 {
+        format!("{value:.1}{}", UNITS[unit])
+    } else {
+        let rounded = value.round();
+        if rounded >= 1024.0 && unit + 1 < UNITS.len() {
+            format!("{:.1}{}", rounded / 1024.0, UNITS[unit + 1])
+        } else {
+            format!("{rounded:.0}{}", UNITS[unit])
+        }
+    }
 }
 
 /// Whether a file's mode has any execute bit set. On non-Unix platforms the
@@ -383,5 +415,39 @@ pub(crate) fn panel_repo(repo: &Repository) -> PanelRepo {
         branch: status.branch,
         dirty: status.dirty,
         exists: true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_size_uses_binary_units_with_one_decimal_under_ten() {
+        assert_eq!(format_size(0), "0");
+        assert_eq!(format_size(812), "812");
+        assert_eq!(format_size(1023), "1023");
+        assert_eq!(format_size(1024), "1.0K");
+        assert_eq!(format_size(4_300), "4.2K");
+        assert_eq!(format_size(10 * 1024), "10K");
+        assert_eq!(format_size(1_363_149), "1.3M");
+        assert_eq!(format_size(2 * 1024 * 1024 * 1024), "2.0G");
+        for bytes in [
+            0,
+            812,
+            1023,
+            1024,
+            4_300,
+            10 * 1024,
+            1_363_149,
+            2 * 1024 * 1024 * 1024,
+            u64::MAX,
+        ] {
+            assert!(
+                format_size(bytes).chars().count() <= 6,
+                "size stays in six cells: {}",
+                format_size(bytes)
+            );
+        }
     }
 }

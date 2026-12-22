@@ -1112,6 +1112,7 @@ fn the_tree_lists_directories_first_then_files_alphabetically() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn an_expanded_directory_splices_its_children_in() {
     let dir = tree_root();
@@ -2846,6 +2847,7 @@ fn workspace_tab1_ignores_file_tree_and_tab2_keeps_it_exclusive() {
             open: false,
             is_symlink: false,
             executable: false,
+            size: None,
         }],
         expanded: std::collections::HashSet::new(),
         shown: None,

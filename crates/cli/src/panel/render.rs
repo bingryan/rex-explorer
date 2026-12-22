@@ -2989,8 +2989,9 @@ pub(crate) fn render_files(
         let suffix_cells = suffix.chars().count();
         let fixed = ICON_CELLS + 1 + suffix_cells;
         let indent_cols = ((row.depth + 1) * 2).min(rule_width.saturating_sub(fixed));
-        let room = rule_width.saturating_sub(indent_cols + fixed);
+        let room = rule_width.saturating_sub(indent_cols + fixed + size_column);
         let label = cut_to(base, room);
+        let label_cells = crate::render::visible_len(&label);
         let indent = " ".repeat(indent_cols);
         let icon_text = format!("{} ", paint_rgb(color, icon.rgb, icon.glyph));
         let label_text = if row.is_dir {
@@ -3003,7 +3004,21 @@ pub(crate) fn render_files(
         } else {
             paint(color, "33", suffix)
         };
-        let text = format!("{indent}{icon_text}{label_text}{suffix_text}");
+        let mut text = format!("{indent}{icon_text}{label_text}{suffix_text}");
+        if show_size {
+            let size_text = if row.is_dir {
+                "…".to_string()
+            } else {
+                row.size.map(format_size).unwrap_or_default()
+            };
+            if !size_text.is_empty() {
+                let used = indent_cols + fixed + label_cells;
+                let size_cells = crate::render::visible_len(&size_text);
+                let pad = rule_width.saturating_sub(used + size_cells);
+                text.push_str(&" ".repeat(pad));
+                text.push_str(&paint(color, "2", &size_text));
+            }
+        }
         content_hits.push(HitRow::whole_row(
             content.len(),
             PanelTarget::File {

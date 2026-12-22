@@ -207,6 +207,10 @@ pub struct FileRow {
     pub is_symlink: bool,
     /// The entry is an executable regular file, shown with a `*` marker.
     pub executable: bool,
+    /// The file's size in bytes from the metadata the walk already read. A
+    /// symlink to a file carries the target's size; a broken link has none.
+    /// Directories leave this empty and use the background size cache.
+    pub size: Option<u64>,
 }
 
 /// The file tree's state for one panel: where it is rooted, what it lists,
