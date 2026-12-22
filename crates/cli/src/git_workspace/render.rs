@@ -5228,6 +5228,7 @@ mod tests {
             pushed,
             tag: None,
             staged: vec![],
+            tree: graph_oid('b'),
         }
     }
 
