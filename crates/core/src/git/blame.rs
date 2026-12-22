@@ -96,7 +96,6 @@ fn parse_previous(rest: &[u8], fallback_path: &RepoPath) -> Result<BlamePrevious
 fn parse_porcelain(raw: &[u8], requested: &RepoPath) -> Result<Vec<BlameLine>, GitError> {
     let lines: Vec<&[u8]> = raw.split(|byte| *byte == b'\n').collect();
     let mut cache: HashMap<Oid, Meta> = HashMap::new();
-    let mut current: Option<Meta> = None;
     let mut out = Vec::new();
     let mut i = 0;
     while i < lines.len() {
@@ -126,48 +125,76 @@ fn parse_porcelain(raw: &[u8], requested: &RepoPath) -> Result<Vec<BlameLine>, G
             .next()
             .and_then(|value| value.parse::<u32>().ok())
             .ok_or_else(|| parse_error("missing final line number"))?;
-        let has_header = parts.next().is_some();
+        let has_count = parts.next().is_some();
         i += 1;
-        let meta = if has_header {
-            let mut author = String::new();
-            let mut author_time = 0i64;
-            let mut summary = String::new();
-            let mut path = requested.clone();
-            let mut previous = None;
-            while i < lines.len() && !lines[i].starts_with(b"\t") {
-                let header = lines[i];
-                if let Some(rest) = header.strip_prefix(b"author ") {
-                    author = String::from_utf8_lossy(rest).into_owned();
-                } else if let Some(rest) = header.strip_prefix(b"author-time ") {
-                    author_time = String::from_utf8_lossy(rest)
+        let mut author = None;
+        let mut author_time = None;
+        let mut summary = None;
+        let mut path = None;
+        let mut previous = None;
+        while i < lines.len() && !lines[i].starts_with(b"\t") {
+            let header = lines[i];
+            if header.is_empty() {
+                i += 1;
+                continue;
+            }
+            if let Some(rest) = header.strip_prefix(b"author ") {
+                author = Some(String::from_utf8_lossy(rest).into_owned());
+            } else if let Some(rest) = header.strip_prefix(b"author-time ") {
+                author_time = Some(
+                    String::from_utf8_lossy(rest)
                         .trim()
                         .parse::<i64>()
-                        .map_err(|_| parse_error("invalid author-time"))?;
-                } else if let Some(rest) = header.strip_prefix(b"summary ") {
-                    summary = String::from_utf8_lossy(rest).into_owned();
-                } else if let Some(rest) = header.strip_prefix(b"previous ") {
-                    previous = Some(parse_previous(rest, &path)?);
-                } else if let Some(rest) = header.strip_prefix(b"filename ") {
-                    path = repo_path_from_bytes(rest)?;
-                }
-                i += 1;
+                        .map_err(|_| parse_error("invalid author-time"))?,
+                );
+            } else if let Some(rest) = header.strip_prefix(b"summary ") {
+                summary = Some(String::from_utf8_lossy(rest).into_owned());
+            } else if let Some(rest) = header.strip_prefix(b"previous ") {
+                let fallback = path
+                    .as_ref()
+                    .or_else(|| cache.get(&commit).map(|meta| &meta.path))
+                    .unwrap_or(requested);
+                previous = Some(parse_previous(rest, fallback)?);
+            } else if let Some(rest) = header.strip_prefix(b"filename ") {
+                path = Some(repo_path_from_bytes(rest)?);
             }
+            i += 1;
+        }
+        let meta = if let Some(meta) = cache.get_mut(&commit) {
+            if let Some(author) = author {
+                meta.author = author;
+            }
+            if let Some(author_time) = author_time {
+                meta.author_time = author_time;
+            }
+            if let Some(summary) = summary {
+                meta.summary = summary;
+            }
+            if let Some(path) = path {
+                meta.path = path;
+            }
+            if let Some(previous) = previous {
+                meta.previous = Some(previous);
+            }
+            meta.clone()
+        } else if author.is_none()
+            && author_time.is_none()
+            && summary.is_none()
+            && path.is_none()
+            && previous.is_none()
+            && !has_count
+        {
+            return Err(parse_error("continuation line without commit header"));
+        } else {
             let meta = Meta {
-                author,
-                author_time,
-                summary,
-                path,
+                author: author.unwrap_or_default(),
+                author_time: author_time.unwrap_or_default(),
+                summary: summary.unwrap_or_default(),
+                path: path.unwrap_or_else(|| requested.clone()),
                 previous,
             };
             cache.insert(commit.clone(), meta.clone());
-            current = Some(meta.clone());
             meta
-        } else {
-            cache
-                .get(&commit)
-                .or(current.as_ref())
-                .cloned()
-                .ok_or_else(|| parse_error("continuation line without commit header"))?
         };
         let mut content = String::new();
         if i < lines.len() && lines[i].starts_with(b"\t") {
