@@ -67,7 +67,7 @@ status re-probes on a 5 s timer and on focus return.
 | `BRANCHES` | Local then remote branches, 2-row preview; current bold with `●`; upstream `↑a ↓b` when nonzero | Non-current local branch row routes a checkout confirmation to the workspace; current/remote rows open that tip's Commit Detail; right-click or `m` opens the branch menu (non-current local: Compare with current…, New branch from here…, Rename…, Delete…, Set upstream…, Merge into current…, Rebase current onto…; current local: New branch from here…, Rename…, Set upstream…; remote: New branch from here…). Menu choices only route to the workspace pane |
 | `WORKTREES` | Always shown; 3-row preview (folded by default when the repository has only the main worktree, expanded by default otherwise); expanded content ends with a dim `+ New worktree…` row | Heading folds/unfolds; a row switches the workspace to that worktree (Changes view); `+ New worktree…` opens the workspace Worktrees view and starts its New-worktree dialog chain; right-click or `m` opens the native menu: Open in new tab (`rex window new` in the same session), Remove… (clean, non-main, non-current only; routed to the workspace confirmation), Copy path |
 | `TAGS` | 2-row preview `name short-sha` | Opens Commit Detail |
-| `STASHES` | Folded by default, `stash@{n} message time` | Display-only |
+| `STASHES` | Folded by default, `stash@{n} message time` | Click opens Stash Detail; right-click or `m` opens the native menu (Apply, Pop, Drop…, Branch…) |
 
 `+N more` / `◂ show less` rows expand and collapse the BRANCHES, TAGS, and
 WORKTREES previews; fold state is in memory. WORKTREES starts folded only
@@ -91,9 +91,15 @@ selected row/side are offered.
 
 Actions: **Stage**, **Unstage**, **Discard…**, **Commit…**, **Amend…**,
 **Open diff**, and (in File Diff) **History**, **Blame**, **Back**. The Changes header also carries
-`Fetch · Pull · Push · Fetch all`, a `Worktrees` link, and `Set upstream…`
-when the current branch has no upstream.
+`Fetch · Pull · Push · Fetch all`, a `Worktrees` link, `Stash…`, and
+`Set upstream…` when the current branch has no upstream.
 
+- `Stash…` opens a picker for `Stash tracked changes`,
+  `Stash including untracked` (`-u`), or `Stash staged only` (`--staged`,
+  hidden when git is older than 2.35), then an optional message input
+  (empty is allowed), and runs `git stash push [-u|--staged] -m <msg>`.
+  Ignored files are never stashed (`-a` is not offered); nothing to stash
+  is refused.
 - Stage and Unstage act on the selected file immediately (no dialog).
 - Discard is offered only for unstaged rows; it confirms the file count,
   restores tracked work-tree changes, and never touches untracked files.
@@ -186,6 +192,36 @@ Actions:
 - Secondary actions: `Compare with HEAD` (`<commit>..HEAD`), `Compare with
   working tree` (`<commit>..working tree`), `Revert…`, `Cherry-pick…`,
   `Checkout…` (detached HEAD).
+
+### Stash Detail
+
+Read-only detail for one stash entry: message, branch it was made on,
+time, base commit, and the file list split into `Staged` (`stash^1` to
+`stash^2`), `Unstaged` (`stash^2` to `stash`), and `Untracked` (empty tree
+to `stash^3`, when present). Selecting a file shows its diff preview from
+the matching revision pair; `Open diff` opens the read-only File Diff view.
+
+Actions: **Apply**, **Pop**, **Drop…**, **Branch…**, **Open diff**, **Back**.
+
+- **Apply** offers `Apply` or `Apply and restore staged state too
+  (--index)`. The stash is kept; conflicts leave no in-progress state
+  file, so the workspace reports a red notice naming the unmerged paths and
+  the Changes view shows the Conflicted group.
+- **Pop** confirms, applies, and drops the stash only when the apply is
+  clean. A conflicting pop keeps the stash and says so in the red notice.
+- **Drop…** is a danger confirmation (Cancel first) naming the message,
+  file count, and stash commit SHA, with `recover with git stash apply
+  <sha> until git garbage-collects it`. The entry is re-verified by
+  `(stash@{n}, sha)` under the lock before dropping; if the list shifted
+  since confirmation the drop is refused with `confirm again`, and a
+  post-drop mismatch is reported.
+- **Branch…** asks for a branch name (validated like branch creation),
+  confirms, and runs `git stash branch <name> stash@{n}`; git drops the
+  stash on success.
+
+Entry points: Tab3 STASHES rows (click for Stash Detail; native menu Apply,
+Pop, Drop…, Branch…), the Stash Detail action links, and the Changes
+header `Stash…`.
 
 ### Compare
 
@@ -370,6 +406,10 @@ close.
 | Set / Unset upstream | Picker of remote branches; `Unset upstream` when one is configured | Sets/unsets `branch.<name>.remote`/`merge` via `branch --set-upstream-to` / `--unset-upstream` |
 | Merge into current | Strategy picker (`ff if possible` / `--no-ff` / `--ff-only`) | `merge --no-edit`; refused during in-progress operations; dirty-tree refusal shown with git's file list; conflicts use the banner; hooks run |
 | Rebase current onto | Non-interactive `rebase <upstream>`; danger confirmation when it would rewrite pushed commits | `GIT_SEQUENCE_EDITOR=true`, never `-i`; re-checks pushed state under the lock; never pushes; conflicts use the banner; autostash conflict reported like Pull |
+| Create stash | Picker (tracked / including untracked / staged only, version-gated) + optional message → `stash push [-u\|--staged] -m <msg>` | Never `-a`; refuses nothing to stash and in-progress operations; `--staged` hidden below git 2.35 |
+| Apply / Pop stash | Apply picker (`--index` choice) or Pop confirm → `stash apply [--index] stash@{n}`; pop drops only on a clean apply | Verified `(index, sha)` before writing; refused in-progress; conflicts report unmerged paths in a red notice and keep the stash |
+| Drop stash | Danger confirmation (Cancel first) names message, file count, and stash SHA with `git stash apply <sha>` recovery → `stash drop stash@{n}` | Verified `(index, sha)` before and expected stash list after; mismatch refuses (`confirm again`) or reports the post-drop mismatch |
+| Branch from stash | Name input validated like branch create, then confirmation → `stash branch <name> stash@{n}` | `check-ref-format --branch` and existing local names refused; verified `(index, sha)`; refused in-progress; git drops the stash on success |
 | Continue / Skip / Abort | Continue asks confirmation (only with no conflicts); Skip runs for an empty cherry-pick/revert; Abort is a danger confirmation | `GIT_EDITOR=true` keeps revert/cherry-pick from opening an editor |
 | New / Remove / Prune worktree | Dialog chains described above | Removal validates clean/non-main/non-current/unlocked and terminal usage; never `--force`; ignored-entry snapshot checked at write time |
 | Fetch / Pull / Push | See [Sync and authentication](#sync-and-authentication) | Never forces; non-interactive; credentials stripped |
@@ -535,3 +575,13 @@ as a Lua error and the Rust caller treats the failed call as "no".
 - **Branch Compare has no merge base** for unrelated histories: the view
   reports that and shows only the direct diff. Commit lists load 200 per
   page as you scroll the Commits tab.
+- **Stash creation never includes ignored files**: `-a` is not offered;
+  `Stash staged only` is hidden when the repository's git is older than
+  2.35. Stash detail addresses the entry by `(stash@{n}, sha)`; if the
+  stash list shifts under it, the view reports `stash list changed — back`.
+- **Stash conflicts have no in-progress state file**: an apply/pop
+  conflict shows a red notice and the Changes Conflicted group instead of
+  the Continue/Abort banner, and the stash is kept. Git has no
+  compare-and-swap for `stash drop`; the verified index is dropped
+  immediately after the check and the stash list is compared right after,
+  reporting a mismatch if a terminal changed the list in that window.
