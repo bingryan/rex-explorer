@@ -522,15 +522,13 @@ pub(crate) fn run_panel_with_client(
                     {
                         history = feed;
                     }
+                    let mut dir_size_results: Vec<super::dir_size::DirSizeResult> = Vec::new();
                     while let Some(result) = dir_size_worker.try_recv() {
                         if result.generation == dir_size_generation
                             && dir_size_root.as_ref() == Some(&result.root)
                             && !result.walk.cancelled
                         {
-                            let now = std::time::Instant::now();
-                            for (path, size) in result.walk.sizes {
-                                dir_size_cache.insert(path, size, now);
-                            }
+                            dir_size_results.push(result);
                         }
                     }
                     if let Some(worker) = &ignore_worker {
@@ -673,13 +671,42 @@ pub(crate) fn run_panel_with_client(
                             {
                                 let now = std::time::Instant::now();
                                 let mut keys = Vec::with_capacity(model.files.rows.len());
-                                for row in &mut model.files.rows {
+                                let mut visible = std::collections::HashSet::new();
+                                let mut expanded_keys = std::collections::HashSet::new();
+                                for row in &model.files.rows {
                                     if !row.is_dir {
                                         continue;
                                     }
                                     let key = super::dir_size::dir_key(&canonical_root, row);
-                                    row.dir_size = dir_size_cache.get(&key);
+                                    if row.open {
+                                        expanded_keys.insert(key.clone());
+                                    }
+                                    visible.insert(key.clone());
                                     keys.push(key);
+                                }
+                                dir_size_cache.set_pinned(&visible);
+                                for result in dir_size_results.drain(..) {
+                                    if result.generation != dir_size_generation
+                                        || dir_size_root.as_ref() != Some(&result.root)
+                                    {
+                                        continue;
+                                    }
+                                    dir_size_cache.insert_walk(
+                                        &result.walked,
+                                        &result.walk,
+                                        &visible,
+                                        &expanded_keys,
+                                        now,
+                                    );
+                                }
+                                let mut key_index = 0usize;
+                                for row in &mut model.files.rows {
+                                    if !row.is_dir {
+                                        continue;
+                                    }
+                                    let key = &keys[key_index];
+                                    key_index += 1;
+                                    row.dir_size = dir_size_cache.get(key);
                                 }
                                 for dir in plan_requests(&dir_size_cache, now, &keys) {
                                     dir_size_worker.request(

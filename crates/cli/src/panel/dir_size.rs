@@ -83,6 +83,8 @@ pub struct DirSizeCache {
     capacity: usize,
     entries: HashMap<PathBuf, CacheEntry>,
     clock: u64,
+    /// Directories currently visible in the tree; never evicted.
+    pinned: HashSet<PathBuf>,
 }
 
 impl Default for DirSizeCache {
@@ -101,6 +103,7 @@ impl DirSizeCache {
             capacity: capacity.max(1),
             entries: HashMap::new(),
             clock: 0,
+            pinned: HashSet::new(),
         }
     }
 
@@ -125,9 +128,32 @@ impl DirSizeCache {
             .is_some_and(|entry| now.saturating_duration_since(entry.computed_at) < DIR_SIZE_TTL)
     }
 
+    /// Pin the directories currently visible in the tree. Pinned entries are
+    /// never evicted, so a large walk cannot push visible rows out.
+    pub fn set_pinned(&mut self, pinned: &HashSet<PathBuf>) {
+        self.pinned = pinned.clone();
+    }
+
     pub fn insert(&mut self, path: PathBuf, size: DirSize, now: Instant) {
         self.clock = self.clock.wrapping_add(1);
         let last_used = self.clock;
+        if !self.entries.contains_key(&path) {
+            while self.entries.len() >= self.capacity {
+                let Some(oldest) = self
+                    .entries
+                    .iter()
+                    .filter(|(candidate, _)| !self.pinned.contains(*candidate))
+                    .min_by_key(|(_, entry)| entry.last_used)
+                    .map(|(path, _)| path.clone())
+                else {
+                    if self.pinned.contains(&path) {
+                        break;
+                    }
+                    return;
+                };
+                self.entries.remove(&oldest);
+            }
+        }
         self.entries.insert(
             path,
             CacheEntry {
@@ -136,16 +162,38 @@ impl DirSizeCache {
                 last_used,
             },
         );
-        while self.entries.len() > self.capacity {
-            let Some(oldest) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.last_used)
-                .map(|(path, _)| path.clone())
-            else {
-                break;
-            };
-            self.entries.remove(&oldest);
+    }
+
+    /// Insert the parts of one walk the tree can show or is likely to show
+    /// next: the walked directory, its immediate children, currently visible
+    /// rows, and descendants down to the deepest expanded level under it.
+    pub fn insert_walk(
+        &mut self,
+        walked: &Path,
+        walk: &DirSizeWalk,
+        visible: &HashSet<PathBuf>,
+        expanded: &HashSet<PathBuf>,
+        now: Instant,
+    ) {
+        let mut max_depth = 1usize;
+        for dir in expanded {
+            if dir.starts_with(walked) {
+                let depth = dir
+                    .strip_prefix(walked)
+                    .map(|rel| rel.components().count())
+                    .unwrap_or(0);
+                max_depth = max_depth.max(depth + 1);
+            }
+        }
+        let walked_depth = walked.components().count();
+        for (path, size) in &walk.sizes {
+            let depth = path.components().count().saturating_sub(walked_depth);
+            let keep = path == walked
+                || visible.contains(path)
+                || (path.starts_with(walked) && depth <= max_depth);
+            if keep {
+                self.insert(path.clone(), *size, now);
+            }
         }
     }
 
