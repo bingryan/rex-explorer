@@ -52,7 +52,7 @@ pub use refs::{GitRef, GitStash, RefKind};
 pub use repo::{
     Head, Oid, RepoPath, RepoStamp, RepositoryContext, Upstream, decorations, discover,
 };
-pub use status::{ChangeKind, FileChange, GitStatus};
+pub use status::{ChangeKind, FileChange, GitStatus, unquote_c_path};
 pub use sync::{
     PullOutcome, PullStrategy, PushResult, SyncOptions, branch_remote, default_push_remote, fetch,
     fetch_all, preferred_pull_strategy, pull, push, push_destination, push_prefers_upstream,

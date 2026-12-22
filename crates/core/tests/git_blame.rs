@@ -194,6 +194,51 @@ fn blame_keeps_metadata_for_repeated_commit_groups() {
 }
 
 #[test]
+fn blame_unquotes_c_quoted_paths_in_filename_and_previous() {
+    if !require_git() {
+        return;
+    }
+    let _lock = env_lock();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    let names = ["-ü.txt", "a\"b.txt", "tab\tname"];
+    let mut time = 1_704_067_200i64;
+    for name in names {
+        std::fs::write(root.join(name), "one\ntwo\n").unwrap();
+        git_ok(&root, &["add", "--", name]);
+        commit_at(&root, "add special", time);
+        time += 60;
+    }
+    for name in names {
+        std::fs::write(root.join(name), "one\nTWO\n").unwrap();
+        git_ok(&root, &["add", "--", name]);
+        commit_at(&root, "change special", time);
+        time += 60;
+    }
+    let ctx = discover(&root).unwrap();
+    for name in names {
+        let path = RepoPath::new(name).unwrap();
+        let result = blame(&ctx, &path, None).unwrap();
+        assert_eq!(result.path, path);
+        assert_eq!(result.lines.len(), 2, "lines for {name:?}");
+        assert_eq!(
+            result.lines[0].path, path,
+            "first line filename for {name:?}"
+        );
+        assert_eq!(
+            result.lines[1].path, path,
+            "second line filename for {name:?}"
+        );
+        let previous = result.lines[1]
+            .previous
+            .as_ref()
+            .unwrap_or_else(|| panic!("previous for {name:?}"));
+        assert_eq!(previous.path, path, "previous path for {name:?}");
+    }
+}
+
+#[test]
 fn uncommitted_worktree_lines_are_marked() {
     if !require_git() {
         return;

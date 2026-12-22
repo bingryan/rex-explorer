@@ -60,6 +60,92 @@ pub(crate) fn repo_path_from_bytes(bytes: &[u8]) -> Result<RepoPath, GitError> {
     RepoPath::new(path_from_bytes(bytes))
 }
 
+/// Decode a Git C-style quoted path (`"..."`) to its raw bytes. Unquoted
+/// input is returned unchanged.
+pub fn unquote_c_path(bytes: &[u8]) -> Vec<u8> {
+    if bytes.len() < 2 || bytes[0] != b'"' || bytes[bytes.len() - 1] != b'"' {
+        return bytes.to_vec();
+    }
+    let inner = &bytes[1..bytes.len() - 1];
+    let mut out = Vec::with_capacity(inner.len());
+    let mut i = 0;
+    while i < inner.len() {
+        let byte = inner[i];
+        if byte != b'\\' {
+            out.push(byte);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let Some(&escaped) = inner.get(i) else {
+            out.push(b'\\');
+            break;
+        };
+        match escaped {
+            b'\\' => {
+                out.push(b'\\');
+                i += 1;
+            }
+            b'"' => {
+                out.push(b'"');
+                i += 1;
+            }
+            b'a' => {
+                out.push(0x07);
+                i += 1;
+            }
+            b'b' => {
+                out.push(0x08);
+                i += 1;
+            }
+            b'f' => {
+                out.push(0x0c);
+                i += 1;
+            }
+            b'n' => {
+                out.push(b'\n');
+                i += 1;
+            }
+            b'r' => {
+                out.push(b'\r');
+                i += 1;
+            }
+            b't' => {
+                out.push(b'\t');
+                i += 1;
+            }
+            b'v' => {
+                out.push(0x0b);
+                i += 1;
+            }
+            b'0'..=b'7' => {
+                let mut value = 0u32;
+                let mut digits = 0;
+                while digits < 3 {
+                    match inner.get(i + digits) {
+                        Some(&digit @ b'0'..=b'7') => {
+                            value = value * 8 + u32::from(digit - b'0');
+                            digits += 1;
+                        }
+                        _ => break,
+                    }
+                }
+                if digits == 3 {
+                    out.push((value & 0xff) as u8);
+                    i += 3;
+                } else {
+                    out.push(b'\\');
+                }
+            }
+            other => {
+                out.push(other);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
 fn repo_path(bytes: &[u8]) -> Result<RepoPath, GitError> {
     repo_path_from_bytes(bytes)
 }
@@ -320,4 +406,18 @@ pub fn status(ctx: &RepositoryContext) -> Result<GitStatus, GitError> {
         apply_stats(&mut status.staged, &stats);
     }
     Ok(status)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unquote_c_path_decodes_git_escapes() {
+        assert_eq!(unquote_c_path(b"plain path"), b"plain path");
+        assert_eq!(unquote_c_path(br#""-\303\274.txt""#), "-ü.txt".as_bytes());
+        assert_eq!(unquote_c_path(br#""a\"b.txt""#), b"a\"b.txt");
+        assert_eq!(unquote_c_path(br#""tab\tname""#), b"tab\tname");
+        assert_eq!(unquote_c_path(br#""nl\ncr\rbell\a""#), b"nl\ncr\rbell\x07");
+    }
 }

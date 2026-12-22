@@ -14,7 +14,7 @@ use super::diff::{DiffSide, MAX_DIFF_BYTES, load_side_with_timeout};
 use super::error::GitError;
 use super::exec::{CancelToken, GitCommand};
 use super::repo::{Oid, RepoPath, RepositoryContext};
-use super::status::repo_path_from_bytes;
+use super::status::{repo_path_from_bytes, unquote_c_path};
 
 /// Hard time budget for one blame command.
 pub const BLAME_TIMEOUT: Duration = Duration::from_secs(10);
@@ -88,7 +88,7 @@ fn parse_previous(rest: &[u8], fallback_path: &RepoPath) -> Result<BlamePrevious
     let path = if path_bytes.is_empty() {
         fallback_path.clone()
     } else {
-        repo_path_from_bytes(path_bytes)?
+        repo_path_from_bytes(&unquote_c_path(path_bytes))?
     };
     Ok(BlamePrevious { commit, path })
 }
@@ -156,7 +156,7 @@ fn parse_porcelain(raw: &[u8], requested: &RepoPath) -> Result<Vec<BlameLine>, G
                     .unwrap_or(requested);
                 previous = Some(parse_previous(rest, fallback)?);
             } else if let Some(rest) = header.strip_prefix(b"filename ") {
-                path = Some(repo_path_from_bytes(rest)?);
+                path = Some(repo_path_from_bytes(&unquote_c_path(rest))?);
             }
             i += 1;
         }
