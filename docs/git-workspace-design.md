@@ -580,6 +580,12 @@ pub struct DiffPair { pub old: DiffSide, pub new: DiffSide }
   "file larger than 64 KiB — not shown") instead of text.
 - Renames: the pair carries `old_path` and `new_path`, and the header shows
   `old → new`.
+- Workspace work-tree pairs (Unstaged/Staged) render from git's own patch
+  (`git diff --no-color --no-ext-diff -U3 [--cached] -- <path>`) parsed into
+  hunks with exact headers; `similar` remains for revision pairs, Tab2,
+  untracked/conflicted previews, and the hunk-less summary fallbacks.
+  Binary/mode-only/rename/submodule/conflicted/untracked/over-64 KiB files
+  are whole-file only with a visible reason.
 - Tab2's existing callers move to `DiffPair { Rev(HEAD), WorkTree }` with
   no behavior change. Regression tests pin this.
 
@@ -1133,3 +1139,56 @@ Implemented on top of the workspace pane.
   the dialog chain, picker order and cancel paths, staged-file confirmation
   wording, exact failure notices, detached warning, and the hidden/disabled
   render states. No force push and no new Lua action.
+
+
+## 21. Hunk and line staging (follow-up 4)
+
+Stage, unstage, and discard part of a file, following the GitLens/VS Code
+git workflow.
+
+- **Core** (`crates/core/src/git/patch.rs`): `load_patch` runs the exact
+  diff command, hashes the bytes (FNV-1a), and parses headers/hunks
+  byte-preservingly (`LineRef { hunk, line }` addresses changed lines).
+  `build_patch` keeps selected `+`/`-` lines, drops unselected `+` lines,
+  turns unselected `-` lines into context (the `git add -p` edit rule),
+  handles `\ No newline at end of file` (including the split when a kept
+  line-gains-newline feeds later additions), recounts headers, and adjusts
+  hunk starts for omitted earlier changes. `apply_selection` validates the
+  path, refuses conflicted/untracked/renamed paths, re-runs the diff under
+  the caller's repository lock and aborts with
+  `file changed, refresh and try again` when the hash differs, then runs
+  `git apply --check` before applying from stdin (`-`): `--cached --recount
+  --no-unidiff-zero` for stage, `--cached --reverse --recount
+  --no-unidiff-zero` for unstage, and `--reverse --recount
+  --no-unidiff-zero` for discard in the work tree. (The plan's
+  `--unidiff-zero=false` spelling is rejected by git; `--no-unidiff-zero`
+  is the supported equivalent.) Patch bytes never touch a temporary file.
+- **Whole-file only**: binary, mode-only, rename/copy ("stage the whole
+  file"), submodules (`160000` index mode or `Subproject commit`), conflicted
+  files, untracked files, and diffs over the 64 KiB cap; each renders a
+  reason instead of hunk links. `apply_selection` re-checks status/patch
+  under the lock as a second guard.
+- **Workspace**: `FileDiffView`/`DiffPreview` carry an optional `PatchView`
+  (parsed patch, row-to-line map, hash, selection/cursor/anchor, keep-hunk).
+  File Diff and the Changes preview paint hunks with one gutter cell per row
+  and hunk-header links (`Stage hunk · Discard hunk…` Unstaged, `Unstage
+  hunk` Staged). Click `+`/`-` toggles, shift-click extends, `↑/↓` moves the
+  cursor over changed lines, `space` toggles, `a` selects the current hunk,
+  `s/u/d` act on the selection or the hunk under the cursor (falling back to
+  the whole-file action only when no hunks are patchable), and `Esc` clears
+  a non-empty selection before it closes the layer (`q` always closes).
+  Selected lines show `▎` and the cursor `›` in the gutter. Discard builds a
+  danger `ConfirmRequest` whose detail lists up to 12 lost lines plus a
+  `… and N more` suffix. A successful write bumps the generation, reloads
+  the diff, clears the selection, and keeps the cursor on the nearest
+  remaining hunk; Tab3 counts follow the same bump.
+- **Tests**: core `git_patch` uses real git fixtures for one-of-three hunk
+  stage/unstage/discard with blob comparisons, 2-of-5 mixed line selection,
+  no-newline-at-EOF whole and partial selections, CRLF under
+  `core.autocrlf=false|true`, tab/space-only edits, stale-hash abort,
+  `--check` failure surfacing, binary/mode/rename/submodule/large reasons,
+  and untracked/conflicted refusal, all with an isolated global git config.
+  CLI tests cover git-diff display rows/hashes, `PatchView` selection
+  semantics, hunk links/markers/hit testing/whole-file notes, patch write
+  jobs and stale rejection, discard confirmation/cancel/confirm paths, and
+  File Diff/Changes preview dispatch.

@@ -14,6 +14,7 @@ use anyhow::{Context, Result, bail};
 use rex_explorer_core::git::compare::CompareTarget;
 use rex_explorer_core::git::diff::DiffPair;
 use rex_explorer_core::git::in_progress::detect as detect_in_progress;
+use rex_explorer_core::git::patch::{LineRef, PatchOp, PatchSource};
 use rex_explorer_core::git::repo::{Head, Oid, RepoPath, RepoStamp, discover};
 use rex_explorer_core::git::sync::{self, PullStrategy};
 
@@ -503,6 +504,29 @@ enum DiffOwner {
     ComparePreview,
 }
 
+fn merge_patch_state(
+    next: Option<crate::diff::PatchView>,
+    previous: Option<crate::diff::PatchView>,
+) -> Option<crate::diff::PatchView> {
+    let mut next = next?;
+    if let Some(prev) = previous {
+        let keep_hunk = prev.keep_hunk.or(prev.cursor.map(|line| line.hunk));
+        next.selected.clear();
+        next.anchor = None;
+        next.keep_hunk = None;
+        next.cursor = None;
+        next.default_cursor();
+        if let Some(hunk) = keep_hunk
+            && next.has_hunks()
+        {
+            next.set_cursor_hunk(hunk);
+        }
+    } else {
+        next.default_cursor();
+    }
+    Some(next)
+}
+
 fn apply_diff_result(
     state: &mut GitWorkspaceState,
     generation: u64,
@@ -510,7 +534,7 @@ fn apply_diff_result(
     pair: &DiffPair,
     path: &RepoPath,
     owner: DiffOwner,
-    result: Result<Option<crate::diff::FileDiff>, String>,
+    result: Result<crate::diff::DiffLoad, String>,
 ) -> bool {
     if generation != state.generation || repo_root != state.repo.root {
         return false;
@@ -529,8 +553,10 @@ fn apply_diff_result(
             state.file_diff.pair = Some(pair.clone());
             state.file_diff.path = Some(path.clone());
             match result {
-                Ok(file) => {
-                    state.file_diff.file = file;
+                Ok(load) => {
+                    let previous = state.file_diff.patch.take();
+                    state.file_diff.file = load.file;
+                    state.file_diff.patch = merge_patch_state(load.patch, previous);
                     state.file_diff.error = None;
                 }
                 Err(error) => state.file_diff.error = Some(error),
@@ -547,8 +573,9 @@ fn apply_diff_result(
             state.changes.preview.side = GitWorkspaceState::side_for_pair(pair);
             state.changes.preview.path = Some(path.clone());
             match result {
-                Ok(file) => {
-                    state.changes.preview.file = file;
+                Ok(load) => {
+                    state.changes.preview.file = load.file;
+                    state.changes.preview.patch = load.patch;
                     state.changes.preview.error = None;
                 }
                 Err(error) => state.changes.preview.error = Some(error),
@@ -568,8 +595,8 @@ fn apply_diff_result(
             state.commit.preview.side = None;
             state.commit.preview.path = Some(path.clone());
             match result {
-                Ok(file) => {
-                    state.commit.preview.file = file;
+                Ok(load) => {
+                    state.commit.preview.file = load.file;
                     state.commit.preview.error = None;
                 }
                 Err(error) => state.commit.preview.error = Some(error),
@@ -589,8 +616,8 @@ fn apply_diff_result(
             state.compare.preview.side = None;
             state.compare.preview.path = Some(path.clone());
             match result {
-                Ok(file) => {
-                    state.compare.preview.file = file;
+                Ok(load) => {
+                    state.compare.preview.file = load.file;
                     state.compare.preview.error = None;
                 }
                 Err(error) => state.compare.preview.error = Some(error),
@@ -606,6 +633,7 @@ struct DiffKey {
     pair: DiffPair,
     path: RepoPath,
     old_path: Option<RepoPath>,
+    side: Option<state::ChangesSide>,
     context: Option<usize>,
     owner: DiffOwner,
 }
@@ -624,11 +652,13 @@ fn current_diff_target(state: &GitWorkspaceState) -> Option<(DiffKey, ops::ReadJ
         ViewState::Changes { .. } => {
             let row = state.selected_change()?;
             let pair = state.pair_for(row.side);
+            let side = Some(row.side);
             let key = DiffKey {
                 generation: state.generation,
                 pair: pair.clone(),
                 path: row.path.clone(),
                 old_path: row.old_path.clone(),
+                side,
                 context: Some(3),
                 owner: DiffOwner::ChangesPreview,
             };
@@ -638,6 +668,7 @@ fn current_diff_target(state: &GitWorkspaceState) -> Option<(DiffKey, ops::ReadJ
                 pair,
                 path: row.path,
                 old_path: row.old_path,
+                side,
                 context: Some(3),
             };
             Some((key, job))
@@ -656,11 +687,13 @@ fn current_diff_target(state: &GitWorkspaceState) -> Option<(DiffKey, ops::ReadJ
                         .and_then(|change| change.old_path.clone())
                 })
                 .or_else(|| state.revision_old_path(pair, path));
+            let side = state.file_diff_target().map(|(side, _)| side);
             let key = DiffKey {
                 generation: state.generation,
                 pair: pair.clone(),
                 path: path.clone(),
                 old_path: old_path.clone(),
+                side,
                 context: Some(3),
                 owner: DiffOwner::FileDiff,
             };
@@ -670,6 +703,7 @@ fn current_diff_target(state: &GitWorkspaceState) -> Option<(DiffKey, ops::ReadJ
                 pair: pair.clone(),
                 path: path.clone(),
                 old_path,
+                side,
                 context: Some(3),
             };
             Some((key, job))
@@ -681,6 +715,7 @@ fn current_diff_target(state: &GitWorkspaceState) -> Option<(DiffKey, ops::ReadJ
                 pair: pair.clone(),
                 path: path.clone(),
                 old_path: old_path.clone(),
+                side: None,
                 context: Some(3),
                 owner: DiffOwner::CommitPreview,
             };
@@ -690,6 +725,7 @@ fn current_diff_target(state: &GitWorkspaceState) -> Option<(DiffKey, ops::ReadJ
                 pair,
                 path,
                 old_path,
+                side: None,
                 context: Some(3),
             };
             Some((key, job))
@@ -701,6 +737,7 @@ fn current_diff_target(state: &GitWorkspaceState) -> Option<(DiffKey, ops::ReadJ
                 pair: pair.clone(),
                 path: path.clone(),
                 old_path: old_path.clone(),
+                side: None,
                 context: Some(3),
                 owner: DiffOwner::ComparePreview,
             };
@@ -710,6 +747,7 @@ fn current_diff_target(state: &GitWorkspaceState) -> Option<(DiffKey, ops::ReadJ
                 pair,
                 path,
                 old_path,
+                side: None,
                 context: Some(3),
             };
             Some((key, job))
@@ -726,6 +764,7 @@ fn diff_target_changed(previous: Option<&DiffKey>, key: &DiffKey) -> bool {
             && old.pair == key.pair
             && old.path == key.path
             && old.old_path == key.old_path
+            && old.side == key.side
     })
 }
 
@@ -736,6 +775,7 @@ fn begin_diff_request(state: &mut GitWorkspaceState, previous: Option<&DiffKey>,
         DiffOwner::FileDiff => {
             if diff_target_changed(previous, key) {
                 state.file_diff.file = None;
+                state.file_diff.patch = None;
                 state.file_diff.pair = None;
                 state.file_diff.path = None;
                 state.file_diff.old_path = None;
@@ -747,6 +787,7 @@ fn begin_diff_request(state: &mut GitWorkspaceState, previous: Option<&DiffKey>,
             state.changes.preview.loading = true;
             state.changes.preview.error = None;
             state.changes.preview.file = None;
+            state.changes.preview.patch = None;
         }
         DiffOwner::CommitPreview => {
             state.commit.preview.loading = true;
@@ -771,6 +812,51 @@ fn current_action_target(state: &GitWorkspaceState) -> Option<(state::ChangesSid
         ViewState::FileDiff { .. } => state.file_diff_target(),
         _ => None,
     }
+}
+
+/// Resolve a mode-only action to its file, operation, and expected diff hash.
+fn mode_action_target(
+    state: &GitWorkspaceState,
+    action: render::ChangesAction,
+) -> Option<(RepoPath, PatchOp, String)> {
+    let (side, path, patch) = match &state.view {
+        ViewState::Changes { .. } => {
+            let row = state.selected_change()?;
+            let preview = &state.changes.preview;
+            if preview.side != Some(row.side) || preview.path.as_ref() != Some(&row.path) {
+                return None;
+            }
+            let patch = preview.patch.as_ref()?;
+            (row.side, row.path, patch)
+        }
+        ViewState::FileDiff { .. } => {
+            let (side, path) = state.file_diff_target()?;
+            if state
+                .file_diff
+                .path
+                .as_ref()
+                .is_some_and(|loaded| *loaded != path)
+            {
+                return None;
+            }
+            let patch = state.file_diff.patch.as_ref()?;
+            (side, path, patch)
+        }
+        _ => return None,
+    };
+    if !patch.has_hunks() || patch.parsed.mode_change.is_none() {
+        return None;
+    }
+    let (expected_side, op) = match action {
+        render::ChangesAction::StageMode => (state::ChangesSide::Unstaged, PatchOp::Stage),
+        render::ChangesAction::UnstageMode => (state::ChangesSide::Staged, PatchOp::Unstage),
+        render::ChangesAction::DiscardMode => (state::ChangesSide::Unstaged, PatchOp::Discard),
+        _ => return None,
+    };
+    if side != expected_side {
+        return None;
+    }
+    Some((path, op, patch.hash.clone()))
 }
 
 /// Perform a Changes/File Diff action. Returns whether the pane should redraw.
@@ -845,6 +931,32 @@ fn perform_action(
             let _ = ops::start_dialog(state, dialog_tx, session, job, now);
             true
         }
+        render::ChangesAction::StageMode
+        | render::ChangesAction::UnstageMode
+        | render::ChangesAction::DiscardMode => {
+            let Some((path, op, expected_hash)) = mode_action_target(state, action) else {
+                return false;
+            };
+            if op == PatchOp::Discard {
+                let request = ops::discard_mode_confirmation(&path);
+                let job = ops::DialogJob::DiscardMode {
+                    repo: state.repo.clone(),
+                    path,
+                    expected_hash,
+                    request,
+                };
+                let _ = ops::start_dialog(state, dialog_tx, session, job, now);
+            } else {
+                let job = ops::WriteJob::Mode {
+                    repo: state.repo.clone(),
+                    path,
+                    op,
+                    expected_hash,
+                };
+                let _ = ops::submit_write(state, writer, job, now);
+            }
+            true
+        }
         render::ChangesAction::Back => state.back(),
         render::ChangesAction::Commit => {
             if !in_changes {
@@ -876,6 +988,247 @@ fn perform_action(
             };
             let _ = ops::start_dialog(state, dialog_tx, session, job, now);
             true
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PatchActionKind {
+    Stage,
+    Unstage,
+    Discard,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PatchOwner {
+    FileDiff,
+    ChangesPreview,
+}
+
+fn patch_action_from_link(link: render::HunkLink) -> PatchActionKind {
+    match link {
+        render::HunkLink::Stage => PatchActionKind::Stage,
+        render::HunkLink::Unstage => PatchActionKind::Unstage,
+        render::HunkLink::Discard => PatchActionKind::Discard,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_patch_action(
+    state: &mut GitWorkspaceState,
+    writer: &ops::GitWriter,
+    dialog_tx: &std::sync::mpsc::Sender<ops::DialogOutcome>,
+    session: &str,
+    owner: PatchOwner,
+    path: RepoPath,
+    side: state::ChangesSide,
+    source: PatchSource,
+    hash: String,
+    hunk: usize,
+    selection: Vec<LineRef>,
+    action: PatchActionKind,
+    discard_request: Option<ops::ConfirmRequest>,
+    now: Instant,
+) -> bool {
+    let allowed = match action {
+        PatchActionKind::Stage => {
+            source == PatchSource::Unstaged && side == state::ChangesSide::Unstaged
+        }
+        PatchActionKind::Unstage => {
+            source == PatchSource::Staged && side == state::ChangesSide::Staged
+        }
+        PatchActionKind::Discard => {
+            source == PatchSource::Unstaged && side == state::ChangesSide::Unstaged
+        }
+    };
+    if !allowed {
+        return false;
+    }
+    if owner == PatchOwner::FileDiff
+        && let Some(patch) = state.file_diff.patch.as_mut()
+    {
+        patch.keep_hunk = Some(hunk);
+        if action != PatchActionKind::Discard {
+            patch.selected.clear();
+            patch.anchor = None;
+        }
+    }
+    match action {
+        PatchActionKind::Stage | PatchActionKind::Unstage => {
+            let op = if action == PatchActionKind::Stage {
+                PatchOp::Stage
+            } else {
+                PatchOp::Unstage
+            };
+            let job = ops::WriteJob::Patch {
+                repo: state.repo.clone(),
+                path,
+                op,
+                selection,
+                expected_hash: hash,
+            };
+            let _ = ops::submit_write(state, writer, job, now);
+            true
+        }
+        PatchActionKind::Discard => {
+            let Some(request) = discard_request else {
+                return false;
+            };
+            let job = ops::DialogJob::DiscardPatch {
+                repo: state.repo.clone(),
+                path,
+                selection,
+                expected_hash: hash,
+                request,
+            };
+            let _ = ops::start_dialog(state, dialog_tx, session, job, now);
+            true
+        }
+    }
+}
+
+fn perform_hunk_click(
+    state: &mut GitWorkspaceState,
+    writer: &ops::GitWriter,
+    dialog_tx: &std::sync::mpsc::Sender<ops::DialogOutcome>,
+    session: &str,
+    owner: PatchOwner,
+    click: render::HunkClick,
+    now: Instant,
+) -> bool {
+    let action = patch_action_from_link(click.link);
+    match owner {
+        PatchOwner::FileDiff => {
+            let Some((side, path)) = state.file_diff_target() else {
+                return false;
+            };
+            let Some(patch) = state.file_diff.patch.as_ref() else {
+                return false;
+            };
+            if !patch.has_hunks() {
+                return false;
+            }
+            let selection = patch.hunk_changed_lines(click.hunk);
+            if selection.is_empty() {
+                return false;
+            }
+            let source = patch.source;
+            let hash = patch.hash.clone();
+            let request = (action == PatchActionKind::Discard)
+                .then(|| ops::discard_lines_confirmation(&path, patch, &selection));
+            dispatch_patch_action(
+                state, writer, dialog_tx, session, owner, path, side, source, hash, click.hunk,
+                selection, action, request, now,
+            )
+        }
+        PatchOwner::ChangesPreview => {
+            let Some(row) = state.selected_change() else {
+                return false;
+            };
+            let path = row.path.clone();
+            if state.changes.preview.path.as_ref() != Some(&path) {
+                return false;
+            }
+            let Some(patch) = state.changes.preview.patch.as_ref() else {
+                return false;
+            };
+            if !patch.has_hunks() {
+                return false;
+            }
+            let selection = patch.hunk_changed_lines(click.hunk);
+            if selection.is_empty() {
+                return false;
+            }
+            let source = patch.source;
+            let hash = patch.hash.clone();
+            let request = (action == PatchActionKind::Discard)
+                .then(|| ops::discard_lines_confirmation(&path, patch, &selection));
+            dispatch_patch_action(
+                state, writer, dialog_tx, session, owner, path, row.side, source, hash, click.hunk,
+                selection, action, request, now,
+            )
+        }
+    }
+}
+
+fn perform_file_diff_patch_key(
+    state: &mut GitWorkspaceState,
+    writer: &ops::GitWriter,
+    dialog_tx: &std::sync::mpsc::Sender<ops::DialogOutcome>,
+    session: &str,
+    action: render::ChangesAction,
+    now: Instant,
+) -> Option<bool> {
+    let action = match action {
+        render::ChangesAction::Stage => PatchActionKind::Stage,
+        render::ChangesAction::Unstage => PatchActionKind::Unstage,
+        render::ChangesAction::Discard => PatchActionKind::Discard,
+        _ => return None,
+    };
+    let (side, path) = state.file_diff_target()?;
+    let patch = state.file_diff.patch.as_ref()?;
+    if !patch.has_hunks() {
+        return None;
+    }
+    let Some((hunk, selection)) = patch.selection_or_hunk() else {
+        return Some(false);
+    };
+    let source = patch.source;
+    let hash = patch.hash.clone();
+    let request = (action == PatchActionKind::Discard)
+        .then(|| ops::discard_lines_confirmation(&path, patch, &selection));
+    Some(dispatch_patch_action(
+        state,
+        writer,
+        dialog_tx,
+        session,
+        PatchOwner::FileDiff,
+        path,
+        side,
+        source,
+        hash,
+        hunk,
+        selection,
+        action,
+        request,
+        now,
+    ))
+}
+
+fn perform_diff_or_whole_file_action(
+    state: &mut GitWorkspaceState,
+    writer: &ops::GitWriter,
+    dialog_tx: &std::sync::mpsc::Sender<ops::DialogOutcome>,
+    session: &str,
+    action: render::ChangesAction,
+    now: Instant,
+) -> bool {
+    if matches!(state.view, ViewState::FileDiff { .. })
+        && let Some(redraw) =
+            perform_file_diff_patch_key(state, writer, dialog_tx, session, action, now)
+    {
+        return redraw;
+    }
+    perform_action(state, writer, dialog_tx, session, action, now)
+}
+
+fn reveal_file_diff_cursor(state: &mut GitWorkspaceState, height: usize) {
+    if height == 0 {
+        return;
+    }
+    let Some(row_index) = state
+        .file_diff
+        .patch
+        .as_ref()
+        .and_then(|patch| patch.cursor.and_then(|line| patch.row_for_line(line)))
+    else {
+        return;
+    };
+    if let ViewState::FileDiff { scroll, .. } = &mut state.view {
+        if row_index < *scroll {
+            *scroll = row_index;
+        } else if row_index >= *scroll + height {
+            *scroll = row_index + 1 - height;
         }
     }
 }
@@ -2047,6 +2400,7 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                     pair,
                     path,
                     old_path,
+                    side,
                     result,
                 } => {
                     if submitted_diff.as_ref().is_some_and(|key| {
@@ -2054,6 +2408,7 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                             && key.pair == pair
                             && key.path == path
                             && key.old_path == old_path
+                            && key.side == side
                     }) {
                         submitted_diff = None;
                     }
@@ -2064,12 +2419,20 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                         || key.pair != pair
                         || key.path != path
                         || key.old_path != old_path
+                        || key.side != side
                     {
                         continue; // stale result dropped
                     }
                     if apply_diff_result(
                         &mut state, generation, &repo_root, &pair, &path, key.owner, result,
                     ) {
+                        if key.owner == DiffOwner::FileDiff {
+                            let (rows, _) = crate::viewer::terminal_size().unwrap_or((24, 80));
+                            reveal_file_diff_cursor(
+                                &mut state,
+                                render::file_diff_line_height(rows),
+                            );
+                        }
                         loaded_diff = Some(key);
                         query_redraw = true;
                     }
@@ -2384,28 +2747,41 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
         match next_input(&mut queued_inputs, &input_rx, Duration::from_millis(20)) {
             Ok(input) => {
                 let intent = input::map_input(input);
+                let shift_click = matches!(intent, input::Intent::ShiftClick(_));
+                let escape_key = matches!(intent, input::Intent::Escape);
                 let redraw = match intent {
-                    input::Intent::Quit => {
-                        layers.drag_end("cancel");
-                        if let Some(layer_id) = layers.layer_id().map(str::to_string) {
-                            worker.submit(layer::LayerJob::Close { layer_id });
-                            let deadline = Instant::now() + Duration::from_secs(3);
-                            while Instant::now() < deadline {
-                                match worker.recv_timeout(
-                                    deadline.saturating_duration_since(Instant::now()),
-                                ) {
-                                    Ok(layer::LayerJobResult::Close(Err(error))) => {
-                                        eprintln!("git-workspace: {error}");
-                                        break;
+                    input::Intent::Quit | input::Intent::Escape => {
+                        if escape_key
+                            && matches!(state.view, ViewState::FileDiff { .. })
+                            && state
+                                .file_diff
+                                .patch
+                                .as_mut()
+                                .is_some_and(|patch| patch.clear_selection())
+                        {
+                            true
+                        } else {
+                            layers.drag_end("cancel");
+                            if let Some(layer_id) = layers.layer_id().map(str::to_string) {
+                                worker.submit(layer::LayerJob::Close { layer_id });
+                                let deadline = Instant::now() + Duration::from_secs(3);
+                                while Instant::now() < deadline {
+                                    match worker.recv_timeout(
+                                        deadline.saturating_duration_since(Instant::now()),
+                                    ) {
+                                        Ok(layer::LayerJobResult::Close(Err(error))) => {
+                                            eprintln!("git-workspace: {error}");
+                                            break;
+                                        }
+                                        Ok(layer::LayerJobResult::Close(Ok(()))) | Err(_) => break,
+                                        Ok(_) => {}
                                     }
-                                    Ok(layer::LayerJobResult::Close(Ok(()))) | Err(_) => break,
-                                    Ok(_) => {}
                                 }
                             }
+                            break 'serve;
                         }
-                        break 'serve;
                     }
-                    input::Intent::Click(click) => {
+                    input::Intent::Click(click) | input::Intent::ShiftClick(click) => {
                         let (rows, cols) = crate::viewer::terminal_size().unwrap_or((24, 80));
                         let mut redraw = false;
                         let was_dragging = layers.is_dragging();
@@ -2510,6 +2886,18 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                                     action,
                                     Instant::now(),
                                 );
+                            } else if let Some(hunk) = render::changes_preview_hunk_link_at(
+                                &state, cols, rows, click.row, click.col,
+                            ) {
+                                redraw = perform_hunk_click(
+                                    &mut state,
+                                    &writer,
+                                    &dialog_tx,
+                                    &session,
+                                    PatchOwner::ChangesPreview,
+                                    hunk,
+                                    Instant::now(),
+                                );
                             } else if let Some(selection) =
                                 render::changes_row_at(&state, rows, click.row)
                             {
@@ -2518,18 +2906,40 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                                 }
                                 redraw = true;
                             }
-                        } else if matches!(state.view, ViewState::FileDiff { .. })
-                            && let Some(action) =
+                        } else if matches!(state.view, ViewState::FileDiff { .. }) {
+                            if let Some(action) =
                                 render::file_diff_action_at(&state, cols, click.row, click.col)
-                        {
-                            redraw = perform_action(
-                                &mut state,
-                                &writer,
-                                &dialog_tx,
-                                &session,
-                                action,
-                                Instant::now(),
-                            );
+                            {
+                                redraw = perform_action(
+                                    &mut state,
+                                    &writer,
+                                    &dialog_tx,
+                                    &session,
+                                    action,
+                                    Instant::now(),
+                                );
+                            } else if let Some(hunk) = render::file_diff_hunk_link_at(
+                                &state, cols, rows, click.row, click.col,
+                            ) {
+                                redraw = perform_hunk_click(
+                                    &mut state,
+                                    &writer,
+                                    &dialog_tx,
+                                    &session,
+                                    PatchOwner::FileDiff,
+                                    hunk,
+                                    Instant::now(),
+                                );
+                            } else if let Some(line) =
+                                render::file_diff_line_at(&state, cols, rows, click.row, click.col)
+                                && let Some(patch) = state.file_diff.patch.as_mut()
+                            {
+                                redraw = if shift_click {
+                                    patch.extend_to(line)
+                                } else {
+                                    patch.toggle_line(line)
+                                };
+                            }
                         } else if matches!(state.view, ViewState::Compare { .. }) {
                             if let Some(action) =
                                 render::compare_action_at(&state, cols, click.row, click.col)
@@ -2696,6 +3106,19 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                             let changed = state.move_worktree_selection(delta);
                             state.reveal_selected_worktree(render::worktrees_list_height(rows));
                             changed
+                        } else if matches!(state.view, ViewState::FileDiff { .. }) {
+                            let changed = state
+                                .file_diff
+                                .patch
+                                .as_mut()
+                                .is_some_and(|patch| patch.move_cursor(delta));
+                            if changed {
+                                reveal_file_diff_cursor(
+                                    &mut state,
+                                    render::file_diff_line_height(rows),
+                                );
+                            }
+                            changed
                         } else {
                             let changed = state.move_selection(delta);
                             state.reveal_selected_change(render::changes_list_height(rows));
@@ -2828,7 +3251,7 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                             false
                         }
                     }
-                    input::Intent::Stage => perform_action(
+                    input::Intent::Stage => perform_diff_or_whole_file_action(
                         &mut state,
                         &writer,
                         &dialog_tx,
@@ -2836,7 +3259,7 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                         render::ChangesAction::Stage,
                         Instant::now(),
                     ),
-                    input::Intent::Unstage => perform_action(
+                    input::Intent::Unstage => perform_diff_or_whole_file_action(
                         &mut state,
                         &writer,
                         &dialog_tx,
@@ -2864,7 +3287,7 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                                 Instant::now(),
                             )
                         } else {
-                            perform_action(
+                            perform_diff_or_whole_file_action(
                                 &mut state,
                                 &writer,
                                 &dialog_tx,
@@ -2872,6 +3295,27 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                                 render::ChangesAction::Discard,
                                 Instant::now(),
                             )
+                        }
+                    }
+                    input::Intent::ToggleLine => {
+                        if matches!(state.view, ViewState::FileDiff { .. }) {
+                            state.file_diff.patch.as_mut().is_some_and(|patch| {
+                                patch.default_cursor();
+                                patch.cursor.is_some_and(|line| patch.toggle_line(line))
+                            })
+                        } else {
+                            false
+                        }
+                    }
+                    input::Intent::SelectHunk => {
+                        if matches!(state.view, ViewState::FileDiff { .. }) {
+                            state
+                                .file_diff
+                                .patch
+                                .as_mut()
+                                .is_some_and(|patch| patch.select_hunk_at_cursor())
+                        } else {
+                            false
                         }
                     }
                     input::Intent::Refresh | input::Intent::Wake => {
@@ -3285,6 +3729,7 @@ mod tests {
             pair: pair.clone(),
             path: RepoPath::new("a.rs").unwrap(),
             old_path: None,
+            side: None,
             context: Some(3),
             owner: DiffOwner::FileDiff,
         };
@@ -3293,6 +3738,7 @@ mod tests {
             pair: pair.clone(),
             path: RepoPath::new("b.rs").unwrap(),
             old_path: None,
+            side: None,
             context: Some(3),
             owner: DiffOwner::FileDiff,
         };
@@ -3317,6 +3763,7 @@ mod tests {
             pair: pair.clone(),
             path: RepoPath::new("b.rs").unwrap(),
             old_path: None,
+            side: None,
             context: Some(3),
             owner: DiffOwner::FileDiff,
         };
@@ -3498,7 +3945,10 @@ mod tests {
                 &pair,
                 &path,
                 DiffOwner::ChangesPreview,
-                Ok(Some(diff.clone()))
+                Ok(crate::diff::DiffLoad {
+                    file: Some(diff.clone()),
+                    patch: None,
+                })
             ),
             "stale generation dropped"
         );
@@ -3514,7 +3964,10 @@ mod tests {
                 &wrong_pair,
                 &path,
                 DiffOwner::ChangesPreview,
-                Ok(Some(diff.clone()))
+                Ok(crate::diff::DiffLoad {
+                    file: Some(diff.clone()),
+                    patch: None,
+                })
             ),
             "pair that does not match the selection is dropped"
         );
@@ -3525,7 +3978,10 @@ mod tests {
             &pair,
             &path,
             DiffOwner::ChangesPreview,
-            Ok(Some(diff))
+            Ok(crate::diff::DiffLoad {
+                file: Some(diff),
+                patch: None,
+            })
         ));
         assert!(state.changes.preview.file.is_some());
     }
@@ -4059,5 +4515,258 @@ mod tests {
         assert!(apply_navigate(&mut state, other, &mut stamp).is_none());
         assert_eq!(state.repo.root, other_repo.root);
         assert!(matches!(state.view, ViewState::Changes { .. }));
+    }
+
+    #[test]
+    fn file_diff_patch_key_stages_selected_hunk_and_keeps_cursor_on_hunk() {
+        if !std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&root)
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .expect("git spawns");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("f.txt"), "a\nb\nc\n").unwrap();
+        git(&["add", "f.txt"]);
+        git(&["commit", "-q", "-m", "init"]);
+        std::fs::write(root.join("f.txt"), "a\nB\nc\n").unwrap();
+        let ctx = discover(&root).unwrap();
+        let path = RepoPath::new("f.txt").unwrap();
+        let loaded =
+            crate::diff::load_patch_diff(&root, PatchSource::Unstaged, &path, None).unwrap();
+        let file = loaded.file.expect("file diff");
+        let patch = loaded.patch.expect("patch");
+        let mut state = GitWorkspaceState::with_view(
+            ctx.clone(),
+            ViewState::FileDiff {
+                pair: DiffPair {
+                    old: rex_explorer_core::git::diff::DiffSide::Index,
+                    new: rex_explorer_core::git::diff::DiffSide::WorkTree,
+                },
+                path,
+                scroll: 0,
+            },
+        );
+        state.file_diff.file = Some(file);
+        state.file_diff.patch = Some(patch);
+        let writer = ops::GitWriter::spawn();
+        let (dialog_tx, _dialog_rx) = std::sync::mpsc::channel();
+        let handled = perform_file_diff_patch_key(
+            &mut state,
+            &writer,
+            &dialog_tx,
+            "session:s",
+            render::ChangesAction::Stage,
+            Instant::now(),
+        );
+        assert_eq!(handled, Some(true));
+        assert!(state.op.running);
+        let patch = state.file_diff.patch.as_ref().unwrap();
+        assert_eq!(patch.keep_hunk, Some(0));
+        assert!(patch.selected.is_empty());
+        let completion = writer.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(completion.result.is_ok(), "{completion:?}");
+        assert_eq!(git(&["show", ":f.txt"]), "a\nB\nc\n");
+    }
+
+    #[test]
+    fn changes_preview_hunk_click_stages_the_hunk() {
+        if !std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&root)
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .expect("git spawns");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("f.txt"), "a\nb\nc\n").unwrap();
+        git(&["add", "f.txt"]);
+        git(&["commit", "-q", "-m", "init"]);
+        std::fs::write(root.join("f.txt"), "a\nB\nc\n").unwrap();
+        let ctx = discover(&root).unwrap();
+        let path = RepoPath::new("f.txt").unwrap();
+        let loaded =
+            crate::diff::load_patch_diff(&root, PatchSource::Unstaged, &path, None).unwrap();
+        let mut state = GitWorkspaceState::with_view(
+            ctx,
+            ViewState::Changes {
+                filter: ChangesFilter::All,
+                selected: Some((Side::Unstaged, path.clone())),
+                scroll: 0,
+            },
+        );
+        state.changes.status = Some(rex_explorer_core::git::status::GitStatus {
+            staged: vec![],
+            unstaged: vec![rex_explorer_core::git::status::FileChange {
+                path,
+                old_path: None,
+                kind: rex_explorer_core::git::status::ChangeKind::Modified,
+                additions: Some(1),
+                deletions: Some(1),
+                binary: false,
+            }],
+            untracked: vec![],
+            conflicted: vec![],
+        });
+        state.changes.preview.file = loaded.file;
+        state.changes.preview.patch = loaded.patch;
+        state.changes.preview.side = Some(state::ChangesSide::Unstaged);
+        state.changes.preview.path = Some(RepoPath::new("f.txt").unwrap());
+        let writer = ops::GitWriter::spawn();
+        let (dialog_tx, _dialog_rx) = std::sync::mpsc::channel();
+        let redraw = perform_hunk_click(
+            &mut state,
+            &writer,
+            &dialog_tx,
+            "session:s",
+            PatchOwner::ChangesPreview,
+            render::HunkClick {
+                hunk: 0,
+                link: render::HunkLink::Stage,
+            },
+            Instant::now(),
+        );
+        assert!(redraw);
+        let completion = writer.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(completion.result.is_ok(), "{completion:?}");
+        assert_eq!(git(&["show", ":f.txt"]), "a\nB\nc\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_diff_mode_action_stages_only_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        if !std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&root)
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .expect("git spawns");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("f.txt"), "a\nb\nc\n").unwrap();
+        git(&["add", "f.txt"]);
+        git(&["commit", "-q", "-m", "init"]);
+        std::fs::write(root.join("f.txt"), "a\nB\nc\n").unwrap();
+        std::fs::set_permissions(root.join("f.txt"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let ctx = discover(&root).unwrap();
+        let path = RepoPath::new("f.txt").unwrap();
+        let loaded =
+            crate::diff::load_patch_diff(&root, PatchSource::Unstaged, &path, None).unwrap();
+        let mut state = GitWorkspaceState::with_view(
+            ctx,
+            ViewState::FileDiff {
+                pair: DiffPair {
+                    old: rex_explorer_core::git::diff::DiffSide::Index,
+                    new: rex_explorer_core::git::diff::DiffSide::WorkTree,
+                },
+                path: path.clone(),
+                scroll: 0,
+            },
+        );
+        state.file_diff.path = Some(path);
+        state.file_diff.file = loaded.file;
+        state.file_diff.patch = loaded.patch;
+        let writer = ops::GitWriter::spawn();
+        let (dialog_tx, _dialog_rx) = std::sync::mpsc::channel();
+        let handled = perform_action(
+            &mut state,
+            &writer,
+            &dialog_tx,
+            "session:s",
+            render::ChangesAction::StageMode,
+            Instant::now(),
+        );
+        assert!(handled);
+        let completion = writer.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(completion.result.is_ok(), "{completion:?}");
+        assert_eq!(git(&["show", ":f.txt"]), "a\nb\nc\n");
+        let stage = git(&["ls-files", "--stage", "--", "f.txt"]);
+        assert!(stage.starts_with("100755 "), "{stage}");
+        assert_ne!(
+            std::fs::metadata(root.join("f.txt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o111,
+            0
+        );
     }
 }

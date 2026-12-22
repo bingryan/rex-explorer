@@ -19,6 +19,7 @@ pub mod error;
 pub mod exec;
 pub mod graph;
 pub mod in_progress;
+pub mod patch;
 pub mod refs;
 pub mod repo;
 pub mod status;
@@ -34,6 +35,11 @@ pub use exec::{CancelToken, GIT_BIN_ENV, GitAccess, GitCommand, GitOutput, sanit
 pub use graph::{GraphBuilder, GraphCell, GraphRow, graph_rows};
 pub use in_progress::{
     InProgress, InProgressKind, abort_operation, conflict_count, continue_operation, detect,
+};
+pub use patch::{
+    Hunk, HunkLine, LineRef, LoadedPatch, ModeChange, ParsedDiff, PatchDirection, PatchOp,
+    PatchSource, WholeFileReason, apply_mode_change, apply_selection, build_patch, diff_hash,
+    load_patch, parse_diff,
 };
 pub use refs::{GitRef, GitStash, RefKind};
 pub use repo::{

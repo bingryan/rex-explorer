@@ -85,6 +85,8 @@ pub enum Key {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PanelInput {
     Click(Click),
+    /// A shift-left press at a 0-based cell (extends a line selection).
+    ShiftClick(Click),
     /// A right-button press at a 0-based cell. Opens the project context menu.
     RightClick(Click),
     /// Pointer motion at a 0-based cell. Used only for the hand pointer.
@@ -116,6 +118,7 @@ pub enum PanelInput {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SgrEvent {
     LeftPress { x: usize, y: usize },
+    ShiftLeftPress { x: usize, y: usize },
     LeftRelease,
     RightPress { x: usize, y: usize },
     Move { x: usize, y: usize },
@@ -168,6 +171,7 @@ fn parse_sgr(payload: &[u8], final_byte: u8) -> Option<SgrEvent> {
         return Some(SgrEvent::Move { x, y });
     }
     match base {
+        0 if button & 4 != 0 => Some(SgrEvent::ShiftLeftPress { x, y }),
         0 => Some(SgrEvent::LeftPress { x, y }),
         2 => Some(SgrEvent::RightPress { x, y }),
         _ => {
@@ -196,6 +200,7 @@ pub struct SgrReader {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RawEvent {
     LeftPress { x: usize, y: usize },
+    ShiftLeftPress { x: usize, y: usize },
     Release,
     RightPress { x: usize, y: usize },
     Move { x: usize, y: usize },
@@ -240,6 +245,9 @@ impl SgrReader {
                             if let Some(event) = parse_sgr(&bytes[start..end], final_byte) {
                                 out.push(match event {
                                     SgrEvent::LeftPress { x, y } => RawEvent::LeftPress { x, y },
+                                    SgrEvent::ShiftLeftPress { x, y } => {
+                                        RawEvent::ShiftLeftPress { x, y }
+                                    }
                                     SgrEvent::LeftRelease => RawEvent::Release,
                                     SgrEvent::RightPress { x, y } => RawEvent::RightPress { x, y },
                                     SgrEvent::Move { x, y } => RawEvent::Move { x, y },
@@ -339,6 +347,7 @@ impl SgrReader {
             .into_iter()
             .filter_map(|event| match event {
                 RawEvent::LeftPress { x, y } => Some(SgrEvent::LeftPress { x, y }),
+                RawEvent::ShiftLeftPress { x, y } => Some(SgrEvent::ShiftLeftPress { x, y }),
                 RawEvent::Release => None,
                 RawEvent::RightPress { x, y } => Some(SgrEvent::RightPress { x, y }),
                 RawEvent::Move { x, y } => Some(SgrEvent::Move { x, y }),
@@ -360,7 +369,7 @@ impl SgrReader {
         self.feed(bytes)
             .into_iter()
             .filter_map(|event| match event {
-                SgrEvent::LeftPress { x, y } => Some(Click {
+                SgrEvent::LeftPress { x, y } | SgrEvent::ShiftLeftPress { x, y } => Some(Click {
                     row: y - 1,
                     col: x - 1,
                 }),
@@ -381,6 +390,7 @@ impl SgrReader {
             .filter_map(|event| match event {
                 SgrEvent::Wheel(scroll) => Some(scroll),
                 SgrEvent::LeftPress { .. }
+                | SgrEvent::ShiftLeftPress { .. }
                 | SgrEvent::LeftRelease
                 | SgrEvent::RightPress { .. }
                 | SgrEvent::Move { .. }
@@ -441,6 +451,10 @@ impl SgrReader {
             .into_iter()
             .map(|event| match event {
                 RawEvent::LeftPress { x, y } => PanelInput::Click(Click {
+                    row: y - 1,
+                    col: x - 1,
+                }),
+                RawEvent::ShiftLeftPress { x, y } => PanelInput::ShiftClick(Click {
                     row: y - 1,
                     col: x - 1,
                 }),
@@ -936,6 +950,18 @@ mod tests {
         // Ctrl-left is button 16+0: the panel's rows do not care which
         // modifier was held, only that the left button went down.
         assert_eq!(SgrReader::clicks(b"\x1b[<16;2;2M").len(), 1);
+    }
+
+    #[test]
+    fn shift_left_press_is_reported_as_shift_click() {
+        let mut parser = SgrReader::new();
+        assert_eq!(
+            parser.feed_inputs(b"\x1b[<4;6;4M"),
+            vec![PanelInput::ShiftClick(Click { row: 3, col: 5 })]
+        );
+        // Shift-click still counts as a click for panel surfaces that ignore
+        // the modifier.
+        assert_eq!(SgrReader::clicks(b"\x1b[<4;6;4M").len(), 1);
     }
 
     #[test]

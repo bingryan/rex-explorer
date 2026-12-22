@@ -96,6 +96,12 @@ Actions: **Stage**, **Unstage**, **Discard…**, **Commit…**, **Amend…**,
 - Stage and Unstage act on the selected file immediately (no dialog).
 - Discard is offered only for unstaged rows; it confirms the file count,
   restores tracked work-tree changes, and never touches untracked files.
+- The diff preview shows the exact git hunks for tracked work-tree pairs;
+  each hunk header carries `Stage hunk · Discard hunk…` (Unstaged) or
+  `Unstage hunk` (Staged) links.
+- Files that cannot be patched by hunk (binary, mode-only, rename/copy,
+  submodule, conflicted, untracked, or diff over 64 KiB) show a whole-file
+  reason next to the actions and no hunk links.
 - Commit is enabled when something is staged: an input dialog asks for the
   message, then a confirmation shows the staged count and subject. When
   amend is available and something is staged, Commit first asks `New commit`
@@ -108,6 +114,40 @@ Actions: **Stage**, **Unstage**, **Discard…**, **Commit…**, **Amend…**,
 One file, one diff pair, full scroll. A work-tree pair keeps the Changes
 actions (Stage / Unstage / Discard… / Back, according to its side). A
 revision pair (from a commit or compare) is read-only: only Back is offered.
+
+For a tracked Unstaged or Staged pair the hunks come from `git diff
+--no-color --no-ext-diff -U3` (`--cached` for Staged), so the header text
+and hunk boundaries are git's exact unified-diff output with syntax
+highlighting and the existing colours kept. Each hunk header has quiet
+links: Unstaged `Stage hunk · Discard hunk…`, Staged `Unstage hunk`.
+
+Line selection in File Diff:
+
+- Click a `+` or `-` line to toggle it; shift-click extends the selection
+  from the anchor to the clicked line. `↑/↓` (or `j/k`) move a cursor over
+  changed lines; `space` toggles the cursor line; `a` selects the whole
+  current hunk; `Esc` clears the selection (a second `Esc` closes the
+  layer; `q` always closes); `s`, `u`, and `d` stage, unstage, or discard
+  the selected lines, or the hunk under the cursor when nothing is
+  selected. The header action links still act on the whole file.
+- Selected lines show the palette's `▎` marker in a one-cell gutter, the
+  cursor shows `›`; colour is never the only signal.
+- Unselected `+` lines are dropped and unselected `-` lines become context
+  when a minimal patch is built (the `git add -p` edit rule), headers are
+  recounted, and `\ No newline at end of file` is preserved. `Discard`
+  opens a danger confirmation (Cancel first) whose detail lists the lines
+  that will be lost.
+- Every action carries a hash of the diff it was built from. Under the
+  repository lock the diff is re-run and the action aborts with `file
+  changed, refresh and try again` if it changed; `git apply --check` runs
+  first and any git failure is shown without changing anything. Patch bytes
+  go to stdin, never a temporary file in the repository.
+- After an action the view refreshes and keeps the cursor near the same
+  hunk; the sidebar CHANGES counts update through the generation bump.
+- Whole-file only (no hunk links, with the reason shown): binary, mode-only,
+  rename/copy ("stage the whole file"), submodules, conflicted files,
+  untracked files (use Stage for the whole file), and diffs larger than the
+  64 KiB cap.
 
 ### Commit Graph
 
@@ -199,9 +239,13 @@ Global workspace keys (pane focused):
 | `b` or Backspace | Back along the navigation stack (capped at 50) |
 | `r` | Refresh |
 | `q` or `Esc` | Close the layer |
-| `s` | Stage (Changes/File Diff); `u` unstage |
+| `↑` / `↓` in File Diff | Move the line cursor over changed lines |
+| `space` / `a` in File Diff | Toggle the cursor line / select the current hunk |
+| `Esc` in File Diff | Clear the line selection when non-empty, otherwise close |
+| `s` | Stage (Changes/File Diff): in File Diff, selected lines or the hunk under the cursor when patchable; whole-file link otherwise |
+| `u` | Unstage (Changes/File Diff), same hunk/selection rule |
 | `c` | Commit… (Changes) |
-| `d` | Discard… (Changes, unstaged only) or Remove… (Worktrees) |
+| `d` | Discard… (Changes/File Diff, unstaged only; danger confirm lists lost lines for hunk/line selections) or Remove… (Worktrees) |
 | `y` | Copy SHA (Commit Graph and Commit Detail) |
 | `/` | Find commit (Commit Graph) |
 | `n` | Next match (Commit Graph) or New worktree… (Worktrees) |
@@ -218,6 +262,8 @@ minimize, maximize/restore, and close.
 | Action | Behavior | Safety |
 |---|---|---|
 | Stage / Unstage | Runs immediately; notice reports the result | Per-repository lock; path-validated arguments; unborn HEAD unstages with `rm --cached` |
+| Stage / Unstage hunk or lines | Minimal patch for the selected `+`/`-` lines (`git add -p` edit rule) applied on stdin with `git apply --cached` / `--cached --reverse --recount`; notice reports the line count | Stale-diff hash re-checked under the lock (`file changed, refresh and try again`); `--check` first; no temp file; whole-file only for binary/mode/rename/submodule/conflicted/untracked/over-cap |
+| Discard hunk or lines | Danger confirmation lists the selected changed lines that will be lost; applies `git apply --reverse --recount` on stdin | Cancel first; stale-diff hash guard; `--check` first; never touches untracked files |
 | Discard | Confirmation names the file count, detail says untracked files are not affected | `restore --worktree` on tracked paths only; untracked/unknown paths refused; `git clean` never called |
 | Commit | Message input (empty message does nothing) → confirmation naming staged count and subject; hooks run | `commit --cleanup=whitespace -F -`; nothing staged fails before writing |
 | Amend | Message input prefilled with HEAD's full message → confirmation naming the commit, staged files, and detached warning | `commit --amend --no-reset-author --cleanup=whitespace -F -`; hidden for unborn/merge/in-progress; disabled when pushed/tagged; re-checks HEAD, staged set, detached state, publish state and in-progress under the lock |
@@ -358,6 +404,11 @@ as a Lua error and the Rust caller treats the failed call as "no".
 - **Status freshness**: work-tree status refreshes on a bounded 5 s timer
   and on focus return, so the dirty marker and Change counts can lag a
   quick external edit by up to 5 s.
+- **Hunk/line staging is strict about stale diffs**: a hunk or line action
+  aborts with `file changed, refresh and try again` if the file's diff
+  differs from what was rendered. Whole-file-only reasons (binary,
+  mode-only, rename/copy, submodule, conflicted, untracked, diff over
+  64 KiB) are shown next to the actions instead of hunk links.
 - **No forward navigation**: Back restores selection and scroll from a
   stack capped at 50; there is no Back-forward pair.
 - **New worktree creates a new branch** through the UI flow (branch → path

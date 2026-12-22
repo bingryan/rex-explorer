@@ -8,12 +8,15 @@
 
 use rex_explorer_core::git::commit::CommitDetail;
 use rex_explorer_core::git::in_progress::InProgressKind;
+use rex_explorer_core::git::patch::{LineRef, PatchSource, WholeFileReason};
 use rex_explorer_core::git::refs::{GitRef, RefKind};
 use rex_explorer_core::git::repo::{Head, Oid, RepoPath};
 use rex_explorer_core::git::status::FileChange;
 
+use crate::diff::{FileDiff, PatchRow, PatchView};
 use crate::git_palette::{ColorDepth, NoticeKind, Palette, Style};
 use crate::render::sanitize_terminal_line;
+use crate::viewer::DiffRowMark;
 
 use super::state::{
     ChangeRow, ChangesDisplayRow, ChangesSide, GitWorkspaceState, Side, ViewState, WorktreeRow,
@@ -63,6 +66,9 @@ pub enum ChangesAction {
     Stage,
     Unstage,
     Discard,
+    StageMode,
+    UnstageMode,
+    DiscardMode,
     Commit,
     Amend,
     OpenDiff,
@@ -117,6 +123,21 @@ pub enum SyncAction {
     Pull,
     Push,
     FetchAll,
+}
+
+/// A quiet link rendered on a hunk header row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HunkLink {
+    Stage,
+    Unstage,
+    Discard,
+}
+
+/// A clicked hunk-header link: which hunk and which action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HunkClick {
+    pub hunk: usize,
+    pub link: HunkLink,
 }
 
 impl SyncAction {
@@ -494,7 +515,7 @@ fn footer_content(state: &GitWorkspaceState, cols: usize, palette: Palette) -> S
     }
     let hint = match state.view {
         ViewState::Changes { .. } => action_hints(&changes_action_list(state)),
-        ViewState::FileDiff { .. } => action_hints(&file_diff_action_list(state)),
+        ViewState::FileDiff { .. } => file_diff_footer_hint(state),
         ViewState::Compare { .. } => "Enter diff · b back · r refresh · q close".to_string(),
         ViewState::Graph { .. } => GRAPH_FOOTER_HINT.to_string(),
         ViewState::Commit { .. } => COMMIT_FOOTER_HINT.to_string(),
@@ -504,16 +525,28 @@ fn footer_content(state: &GitWorkspaceState, cols: usize, palette: Palette) -> S
 }
 
 /// Footer key hints for the actions actually offered (enabled) in this view.
-fn action_hints(actions: &[(ChangesAction, &'static str, bool)]) -> String {
+fn action_hints(actions: &[(ChangesAction, String, bool)]) -> String {
     let mut parts: Vec<&str> = actions
         .iter()
-        .filter(|(action, _, enabled)| *enabled && *action != ChangesAction::Amend)
+        .filter(|(action, _, enabled)| {
+            *enabled
+                && !matches!(
+                    action,
+                    ChangesAction::Amend
+                        | ChangesAction::StageMode
+                        | ChangesAction::UnstageMode
+                        | ChangesAction::DiscardMode
+                )
+        })
         .map(|(action, _, _)| match action {
             ChangesAction::Stage => "s stage",
             ChangesAction::Unstage => "u unstage",
             ChangesAction::Discard => "d discard",
+            ChangesAction::StageMode
+            | ChangesAction::UnstageMode
+            | ChangesAction::DiscardMode
+            | ChangesAction::Amend => "",
             ChangesAction::Commit => "c commit",
-            ChangesAction::Amend => "Amend…",
             ChangesAction::OpenDiff => "Enter diff",
             ChangesAction::Back => "b back",
         })
@@ -685,6 +718,15 @@ pub fn changes_action_enabled(state: &GitWorkspaceState, action: ChangesAction) 
         ChangesAction::Discard => selected
             .as_ref()
             .is_some_and(|row| row.side == ChangesSide::Unstaged),
+        ChangesAction::StageMode => {
+            mode_change_patch(state).is_some_and(|(side, _)| side == ChangesSide::Unstaged)
+        }
+        ChangesAction::UnstageMode => {
+            mode_change_patch(state).is_some_and(|(side, _)| side == ChangesSide::Staged)
+        }
+        ChangesAction::DiscardMode => {
+            mode_change_patch(state).is_some_and(|(side, _)| side == ChangesSide::Unstaged)
+        }
         ChangesAction::Commit => state
             .changes
             .status
@@ -696,21 +738,102 @@ pub fn changes_action_enabled(state: &GitWorkspaceState, action: ChangesAction) 
     }
 }
 
-fn changes_action_list(state: &GitWorkspaceState) -> Vec<(ChangesAction, &'static str, bool)> {
+/// The loaded patch with a mode change plus text hunks, if the current view
+/// has one. Used to offer the mode-only whole-file actions.
+fn mode_change_patch(state: &GitWorkspaceState) -> Option<(ChangesSide, &PatchView)> {
+    match &state.view {
+        ViewState::Changes { .. } => {
+            let selected = state.selected_change()?;
+            let preview = &state.changes.preview;
+            if preview.side != Some(selected.side) || preview.path.as_ref() != Some(&selected.path)
+            {
+                return None;
+            }
+            let patch = preview.patch.as_ref()?;
+            if !patch.has_hunks() || patch.parsed.mode_change.is_none() {
+                return None;
+            }
+            Some((selected.side, patch))
+        }
+        ViewState::FileDiff { .. } => {
+            let (side, path) = state.file_diff_target()?;
+            if state
+                .file_diff
+                .path
+                .as_ref()
+                .is_some_and(|loaded| *loaded != path)
+            {
+                return None;
+            }
+            let patch = state.file_diff.patch.as_ref()?;
+            if !patch.has_hunks() || patch.parsed.mode_change.is_none() {
+                return None;
+            }
+            Some((side, patch))
+        }
+        _ => None,
+    }
+}
+
+fn mode_action_label(action: ChangesAction, patch: &PatchView) -> String {
+    match action {
+        ChangesAction::StageMode => match &patch.parsed.mode_change {
+            Some(mode) => format!(
+                "Stage mode change ({} → {})",
+                mode.old_short(),
+                mode.new_short()
+            ),
+            None => "Stage mode change".to_string(),
+        },
+        ChangesAction::UnstageMode => "Unstage mode change".to_string(),
+        ChangesAction::DiscardMode => "Discard mode change…".to_string(),
+        _ => String::new(),
+    }
+}
+
+fn push_mode_actions(list: &mut Vec<(ChangesAction, String, bool)>, state: &GitWorkspaceState) {
+    let Some((side, patch)) = mode_change_patch(state) else {
+        return;
+    };
+    match side {
+        ChangesSide::Unstaged => {
+            list.push((
+                ChangesAction::StageMode,
+                mode_action_label(ChangesAction::StageMode, patch),
+                true,
+            ));
+            list.push((
+                ChangesAction::DiscardMode,
+                mode_action_label(ChangesAction::DiscardMode, patch),
+                true,
+            ));
+        }
+        ChangesSide::Staged => {
+            list.push((
+                ChangesAction::UnstageMode,
+                mode_action_label(ChangesAction::UnstageMode, patch),
+                true,
+            ));
+        }
+        _ => {}
+    }
+}
+
+fn changes_action_list(state: &GitWorkspaceState) -> Vec<(ChangesAction, String, bool)> {
     let selected = state.selected_change();
     let side = selected.as_ref().map(|row| row.side);
     let mut list = Vec::new();
     if side != Some(ChangesSide::Conflicted) {
         list.push((
             ChangesAction::Stage,
-            "Stage",
+            "Stage".to_string(),
             changes_action_enabled(state, ChangesAction::Stage),
         ));
     }
     if !matches!(side, Some(ChangesSide::Untracked | ChangesSide::Conflicted)) {
         list.push((
             ChangesAction::Unstage,
-            "Unstage",
+            "Unstage".to_string(),
             changes_action_enabled(state, ChangesAction::Unstage),
         ));
     }
@@ -718,25 +841,26 @@ fn changes_action_list(state: &GitWorkspaceState) -> Vec<(ChangesAction, &'stati
     if side == Some(ChangesSide::Unstaged) {
         list.push((
             ChangesAction::Discard,
-            "Discard…",
+            "Discard…".to_string(),
             changes_action_enabled(state, ChangesAction::Discard),
         ));
     }
+    push_mode_actions(&mut list, state);
     list.push((
         ChangesAction::Commit,
-        "Commit…",
+        "Commit…".to_string(),
         changes_action_enabled(state, ChangesAction::Commit),
     ));
     if state.amend_offered() {
         list.push((
             ChangesAction::Amend,
-            "Amend…",
+            "Amend…".to_string(),
             changes_action_enabled(state, ChangesAction::Amend),
         ));
     }
     list.push((
         ChangesAction::OpenDiff,
-        "Open diff",
+        "Open diff".to_string(),
         changes_action_enabled(state, ChangesAction::OpenDiff),
     ));
     list
@@ -789,6 +913,8 @@ fn changes_actions_layout(
             &spans,
             CONFLICT_NOTE,
         );
+    } else if let Some(note) = whole_file_note(state) {
+        push_note(palette, &mut content, &mut col, max_col, &spans, note);
     }
     (content, spans)
 }
@@ -931,6 +1057,153 @@ fn changes_preview_heading(
     out
 }
 
+const DIFF_BODY_PREFIX_COLS: usize = 8;
+const HUNK_LINK_GAP_COLS: usize = 2;
+
+fn hunk_link_labels(source: PatchSource) -> &'static [(HunkLink, &'static str)] {
+    match source {
+        PatchSource::Unstaged => &[
+            (HunkLink::Stage, "Stage hunk"),
+            (HunkLink::Discard, "Discard hunk…"),
+        ],
+        PatchSource::Staged => &[(HunkLink::Unstage, "Unstage hunk")],
+    }
+}
+
+fn hunk_link_spans(
+    header: &str,
+    patch: &PatchView,
+    width: usize,
+) -> Vec<(HunkLink, &'static str, usize, usize)> {
+    if !patch.has_hunks() {
+        return Vec::new();
+    }
+    let mut spans = Vec::new();
+    let mut col = DIFF_BODY_PREFIX_COLS + chars_len(header) + HUNK_LINK_GAP_COLS;
+    for (index, (link, label)) in hunk_link_labels(patch.source).iter().enumerate() {
+        let separator = if index == 0 { 0 } else { 3 };
+        let len = chars_len(label);
+        if col + separator + len > width {
+            break;
+        }
+        col += separator;
+        spans.push((*link, *label, col, col + len));
+        col += len;
+    }
+    spans
+}
+
+fn paint_hunk_links(palette: Palette, spans: &[(HunkLink, &'static str, usize, usize)]) -> String {
+    if spans.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    out.push_str("  ");
+    for (index, (link, label, _, _)) in spans.iter().enumerate() {
+        if index > 0 {
+            out.push_str(&palette.dim(" · "));
+        }
+        match link {
+            HunkLink::Stage | HunkLink::Unstage => out.push_str(&palette.accent(label)),
+            HunkLink::Discard => out.push_str(label),
+        }
+    }
+    out
+}
+
+fn diff_marks(
+    file: &FileDiff,
+    patch: Option<&PatchView>,
+    width: usize,
+    palette: Palette,
+    interactive: bool,
+) -> Vec<DiffRowMark> {
+    let mut marks = vec![DiffRowMark::default(); file.lines.len()];
+    let Some(patch) = patch else {
+        return marks;
+    };
+    if patch.rows.len() != file.lines.len() {
+        return marks;
+    }
+    for (index, row) in patch.rows.iter().enumerate() {
+        match row {
+            PatchRow::Hunk { .. } => {
+                if patch.has_hunks() {
+                    let spans = hunk_link_spans(&file.lines[index].text, patch, width);
+                    if !spans.is_empty() {
+                        marks[index].suffix = Some(paint_hunk_links(palette, &spans));
+                    }
+                }
+            }
+            PatchRow::Changed { hunk, line } if interactive => {
+                let target = LineRef {
+                    hunk: *hunk,
+                    line: *line,
+                };
+                if patch.selected.contains(&target) {
+                    marks[index].gutter = Some(palette.selected_bar("▎"));
+                } else if patch.cursor == Some(target) {
+                    marks[index].gutter = Some(palette.accent("›"));
+                }
+            }
+            _ => {}
+        }
+    }
+    marks
+}
+
+fn paint_workspace_diff(
+    file: &FileDiff,
+    patch: Option<&PatchView>,
+    offset: usize,
+    limit: usize,
+    width: usize,
+    palette: Palette,
+    interactive: bool,
+) -> Vec<String> {
+    let marks = diff_marks(file, patch, width, palette, interactive);
+    let color = palette.depth() != ColorDepth::None;
+    crate::viewer::paint_diff_rows_marked(
+        &file.header_path(),
+        &file.lines,
+        offset,
+        limit,
+        color,
+        &marks,
+    )
+    .into_iter()
+    .map(|line| crate::viewer::clip_line(&line, width))
+    .collect()
+}
+
+fn whole_file_note(state: &GitWorkspaceState) -> Option<&'static str> {
+    let patch = match &state.view {
+        ViewState::FileDiff { .. } => state.file_diff.patch.as_ref()?,
+        ViewState::Changes { .. } => state.changes.preview.patch.as_ref()?,
+        _ => return None,
+    };
+    let reason = patch.whole_file?;
+    (reason != WholeFileReason::Conflicted).then_some(reason.message())
+}
+
+fn file_diff_footer_hint(state: &GitWorkspaceState) -> String {
+    let hint = action_hints(&file_diff_action_list(state));
+    let Some(patch) = state
+        .file_diff
+        .patch
+        .as_ref()
+        .filter(|patch| patch.has_hunks())
+    else {
+        return hint;
+    };
+    let prefix = if patch.selected.is_empty() {
+        "↑↓ lines · space toggle · a hunk"
+    } else {
+        "↑↓ lines · space select · a hunk · Esc clear"
+    };
+    format!("{prefix} · {hint}")
+}
+
 fn changes_preview_rows(
     state: &GitWorkspaceState,
     width: usize,
@@ -952,13 +1225,15 @@ fn changes_preview_rows(
         return vec![palette.notice(NoticeKind::Error, &truncate_plain(&text, width))];
     }
     match &preview.file {
-        Some(diff) => {
-            let color = palette.depth() != ColorDepth::None;
-            crate::viewer::paint_diff_rows(&diff.header_path(), &diff.lines, 0, max_rows, color)
-                .into_iter()
-                .map(|line| crate::viewer::clip_line(&line, width))
-                .collect()
-        }
+        Some(diff) => paint_workspace_diff(
+            diff,
+            preview.patch.as_ref(),
+            0,
+            max_rows,
+            width,
+            palette,
+            false,
+        ),
         None => vec![palette.dim(&truncate_plain("No diff to show", width))],
     }
 }
@@ -1670,27 +1945,28 @@ fn worktrees_body(
     out
 }
 
-fn file_diff_action_list(state: &GitWorkspaceState) -> Vec<(ChangesAction, &'static str, bool)> {
+fn file_diff_action_list(state: &GitWorkspaceState) -> Vec<(ChangesAction, String, bool)> {
     let target = state.file_diff_target();
     let mut list = Vec::new();
     if let Some((side, _)) = &target {
         match side {
             ChangesSide::Staged => {
-                list.push((ChangesAction::Stage, "Stage", false));
-                list.push((ChangesAction::Unstage, "Unstage", true));
+                list.push((ChangesAction::Stage, "Stage".to_string(), false));
+                list.push((ChangesAction::Unstage, "Unstage".to_string(), true));
             }
             ChangesSide::Unstaged => {
-                list.push((ChangesAction::Stage, "Stage", true));
-                list.push((ChangesAction::Unstage, "Unstage", false));
-                list.push((ChangesAction::Discard, "Discard…", true));
+                list.push((ChangesAction::Stage, "Stage".to_string(), true));
+                list.push((ChangesAction::Unstage, "Unstage".to_string(), false));
+                list.push((ChangesAction::Discard, "Discard…".to_string(), true));
             }
             ChangesSide::Untracked => {
-                list.push((ChangesAction::Stage, "Stage", true));
+                list.push((ChangesAction::Stage, "Stage".to_string(), true));
             }
             ChangesSide::Conflicted => {}
         }
     }
-    list.push((ChangesAction::Back, "Back", true));
+    push_mode_actions(&mut list, state);
+    list.push((ChangesAction::Back, "Back".to_string(), true));
     list
 }
 
@@ -1738,6 +2014,8 @@ fn file_diff_actions_layout(
             &spans,
             CONFLICT_NOTE,
         );
+    } else if let Some(note) = whole_file_note(state) {
+        push_note(palette, &mut content, &mut col, max_col, &spans, note);
     }
     (content, spans)
 }
@@ -1804,6 +2082,123 @@ fn file_diff_header_content(state: &GitWorkspaceState, cols: usize, palette: Pal
     out
 }
 
+/// Visible diff-line rows in the File Diff view for a pane `rows` high.
+pub fn file_diff_line_height(rows: usize) -> usize {
+    let rows = rows.max(1);
+    let body_rows = if rows >= 2 { rows - 1 } else { rows };
+    let target = body_rows.saturating_sub(CHANGES_HEADER_ROW);
+    target.saturating_sub(3)
+}
+
+fn changes_preview_start_row(rows: usize) -> Option<usize> {
+    if rows < 2 {
+        return None;
+    }
+    let body_rows = rows - 1;
+    let target = body_rows.saturating_sub(CHANGES_HEADER_ROW);
+    let list_height = changes_list_height(rows);
+    let before_preview = 5 + list_height;
+    (before_preview < target).then_some(3 + before_preview)
+}
+
+fn hunk_click_at(
+    patch: &PatchView,
+    file: &FileDiff,
+    diff_row: usize,
+    width: usize,
+    content_col: usize,
+) -> Option<HunkClick> {
+    if !patch.has_hunks() {
+        return None;
+    }
+    let Some(PatchRow::Hunk { index: hunk }) = patch.rows.get(diff_row).copied() else {
+        return None;
+    };
+    let header = &file.lines.get(diff_row)?.text;
+    hunk_link_spans(header, patch, width)
+        .into_iter()
+        .find(|(_, _, start, end)| content_col >= *start && content_col < *end)
+        .map(|(link, _, _, _)| HunkClick { hunk, link })
+}
+
+/// Which hunk-header link (if any) occupies `(row, col)` in File Diff.
+pub fn file_diff_hunk_link_at(
+    state: &GitWorkspaceState,
+    cols: usize,
+    rows: usize,
+    row: usize,
+    col: usize,
+) -> Option<HunkClick> {
+    let ViewState::FileDiff { scroll, .. } = &state.view else {
+        return None;
+    };
+    let file = state.file_diff.file.as_ref()?;
+    let patch = state.file_diff.patch.as_ref()?;
+    let offset = row.checked_sub(CHANGES_LIST_START)?;
+    if offset >= file_diff_line_height(rows) {
+        return None;
+    }
+    let diff_row = scroll.checked_add(offset)?;
+    let content_col = col.checked_sub(pad_len(cols))?;
+    hunk_click_at(patch, file, diff_row, content_width(cols), content_col)
+}
+
+/// Which changed line (if any) occupies `(row, col)` in File Diff.
+pub fn file_diff_line_at(
+    state: &GitWorkspaceState,
+    cols: usize,
+    rows: usize,
+    row: usize,
+    col: usize,
+) -> Option<LineRef> {
+    let ViewState::FileDiff { scroll, .. } = &state.view else {
+        return None;
+    };
+    let file = state.file_diff.file.as_ref()?;
+    let patch = state.file_diff.patch.as_ref()?;
+    if !patch.has_hunks() || col < pad_len(cols) || col >= pad_len(cols) + content_width(cols) {
+        return None;
+    }
+    let offset = row.checked_sub(CHANGES_LIST_START)?;
+    if offset >= file_diff_line_height(rows) {
+        return None;
+    }
+    let diff_row = scroll.checked_add(offset)?;
+    if diff_row >= file.lines.len() {
+        return None;
+    }
+    match patch.rows.get(diff_row).copied()? {
+        PatchRow::Changed { hunk, line } => Some(LineRef { hunk, line }),
+        _ => None,
+    }
+}
+
+/// Which hunk-header link (if any) occupies `(row, col)` in the Changes preview.
+pub fn changes_preview_hunk_link_at(
+    state: &GitWorkspaceState,
+    cols: usize,
+    rows: usize,
+    row: usize,
+    col: usize,
+) -> Option<HunkClick> {
+    let ViewState::Changes { .. } = &state.view else {
+        return None;
+    };
+    state.selected_change()?;
+    let file = state.changes.preview.file.as_ref()?;
+    let patch = state.changes.preview.patch.as_ref()?;
+    if row >= rows.saturating_sub(1) {
+        return None;
+    }
+    let start = changes_preview_start_row(rows)?;
+    let diff_row = row.checked_sub(start)?;
+    if diff_row >= file.lines.len() {
+        return None;
+    }
+    let content_col = col.checked_sub(pad_len(cols))?;
+    hunk_click_at(patch, file, diff_row, content_width(cols), content_col)
+}
+
 fn file_diff_body(
     state: &GitWorkspaceState,
     cols: usize,
@@ -1840,7 +2235,6 @@ fn file_diff_body(
     };
     let max_lines = target.saturating_sub(out.len());
     if max_lines > 0 {
-        let color = palette.depth() != ColorDepth::None;
         if state.file_diff.loading && state.file_diff.file.is_none() {
             out.push(palette.dim(&truncate_plain("Loading diff…", width)));
         } else if let Some(error) = &state.file_diff.error
@@ -1849,15 +2243,17 @@ fn file_diff_body(
             let text = sanitize_terminal_line(error);
             out.push(palette.notice(NoticeKind::Error, &truncate_plain(&text, width)));
         } else if let Some(file) = &state.file_diff.file {
-            let painted = crate::viewer::paint_diff_rows(
-                &file.header_path(),
-                &file.lines,
+            let painted = paint_workspace_diff(
+                file,
+                state.file_diff.patch.as_ref(),
                 scroll,
                 max_lines,
-                color,
+                width,
+                palette,
+                true,
             );
             for line in painted {
-                out.push(crate::viewer::clip_line(&line, width));
+                out.push(line);
             }
         } else {
             out.push(palette.dim(&truncate_plain("No diff to show", width)));
@@ -3069,7 +3465,7 @@ pub fn render_frame_with_palette(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::diff::{DiffKind, DiffLine, FileDiff};
+    use crate::diff::{DiffKind, DiffLine, FileDiff, PatchRow, PatchView};
     use crate::git_workspace::state::{
         ChangesFilter, ChangesSide, ChangesState, DiffPreview, GitWorkspaceState, Side, ViewState,
     };
@@ -3078,10 +3474,14 @@ mod tests {
     use rex_explorer_core::git::diff::{DiffPair, DiffSide};
     use rex_explorer_core::git::graph::{GraphCell, GraphRow};
     use rex_explorer_core::git::in_progress::InProgressKind;
+    use rex_explorer_core::git::patch::{
+        LineRef, ModeChange, ParsedDiff, PatchSource, WholeFileReason,
+    };
     use rex_explorer_core::git::refs::{GitRef, RefKind};
     use rex_explorer_core::git::repo::{Head, Oid, RepoPath, RepositoryContext};
     use rex_explorer_core::git::status::{ChangeKind, FileChange, GitStatus};
     use rex_explorer_core::git::write::AmendInfo;
+    use std::collections::BTreeSet;
     use std::path::PathBuf;
 
     fn state_with(branch: &str) -> GitWorkspaceState {
@@ -3539,6 +3939,7 @@ mod tests {
         );
 
         state.changes.preview = DiffPreview {
+            patch: None,
             file: Some(FileDiff {
                 rel: "b.rs".into(),
                 old_rel: None,
@@ -3999,6 +4400,7 @@ mod tests {
         )];
         let mut state = commit_detail_state(commit, files);
         state.commit.preview = DiffPreview {
+            patch: None,
             file: Some(FileDiff {
                 rel: "src/lib.rs".into(),
                 old_rel: None,
@@ -4883,6 +5285,7 @@ mod tests {
             new: DiffSide::Rev(graph_oid('b')),
         });
         state.compare.preview = DiffPreview {
+            patch: None,
             file: Some(FileDiff {
                 rel: "src/lib.rs".into(),
                 old_rel: None,
@@ -5368,5 +5771,385 @@ mod tests {
             footer.contains("already pushed — amending would require a force push"),
             "{footer}"
         );
+    }
+
+    fn patch_sample(source: PatchSource) -> (FileDiff, PatchView) {
+        let file = FileDiff {
+            rel: "b.rs".into(),
+            old_rel: None,
+            lines: vec![
+                DiffLine {
+                    kind: DiffKind::HunkHeader,
+                    old_no: None,
+                    new_no: None,
+                    text: "@@ -1,4 +1,4 @@".into(),
+                },
+                DiffLine {
+                    kind: DiffKind::Context,
+                    old_no: Some(1),
+                    new_no: Some(1),
+                    text: "context".into(),
+                },
+                DiffLine {
+                    kind: DiffKind::Removed,
+                    old_no: Some(2),
+                    new_no: None,
+                    text: "old".into(),
+                },
+                DiffLine {
+                    kind: DiffKind::Added,
+                    old_no: None,
+                    new_no: Some(2),
+                    text: "new".into(),
+                },
+                DiffLine {
+                    kind: DiffKind::Context,
+                    old_no: Some(3),
+                    new_no: Some(3),
+                    text: "tail".into(),
+                },
+                DiffLine {
+                    kind: DiffKind::HunkHeader,
+                    old_no: None,
+                    new_no: None,
+                    text: "@@ -10,2 +10,2 @@".into(),
+                },
+                DiffLine {
+                    kind: DiffKind::Removed,
+                    old_no: Some(10),
+                    new_no: None,
+                    text: "gone".into(),
+                },
+                DiffLine {
+                    kind: DiffKind::Added,
+                    old_no: None,
+                    new_no: Some(10),
+                    text: "fresh".into(),
+                },
+            ],
+            additions: 2,
+            deletions: 2,
+        };
+        let rows = vec![
+            PatchRow::Hunk { index: 0 },
+            PatchRow::Other,
+            PatchRow::Changed { hunk: 0, line: 0 },
+            PatchRow::Changed { hunk: 0, line: 1 },
+            PatchRow::Other,
+            PatchRow::Hunk { index: 1 },
+            PatchRow::Changed { hunk: 1, line: 0 },
+            PatchRow::Changed { hunk: 1, line: 1 },
+        ];
+        let changed = vec![
+            LineRef { hunk: 0, line: 0 },
+            LineRef { hunk: 0, line: 1 },
+            LineRef { hunk: 1, line: 0 },
+            LineRef { hunk: 1, line: 1 },
+        ];
+        let patch = PatchView {
+            source,
+            hash: "hash".into(),
+            whole_file: None,
+            parsed: ParsedDiff::default(),
+            rows,
+            changed,
+            selected: BTreeSet::new(),
+            cursor: None,
+            anchor: None,
+            keep_hunk: None,
+        };
+        (file, patch)
+    }
+
+    #[test]
+    fn file_diff_renders_hunk_links_markers_and_hit_tests() {
+        let mut state = changes_state();
+        let pair = state.pair_for(ChangesSide::Unstaged);
+        state.push_view(ViewState::FileDiff {
+            pair,
+            path: RepoPath::new("b.rs").unwrap(),
+            scroll: 0,
+        });
+        let (file, mut patch) = patch_sample(PatchSource::Unstaged);
+        patch.cursor = Some(LineRef { hunk: 0, line: 0 });
+        patch.selected.insert(LineRef { hunk: 0, line: 1 });
+        state.file_diff.file = Some(file);
+        state.file_diff.patch = Some(patch);
+        let frame = render_frame(&state, 100, 20, false);
+        let rows = rows_of(&frame);
+        let plain: Vec<String> = rows.iter().map(|row| strip_ansi(row)).collect();
+        let hunk_row = plain
+            .iter()
+            .position(|row| row.contains("@@ -1,4 +1,4 @@"))
+            .expect("hunk header row");
+        assert_eq!(hunk_row, CHANGES_LIST_START);
+        assert!(
+            plain[hunk_row].contains("Stage hunk"),
+            "{:?}",
+            plain[hunk_row]
+        );
+        assert!(
+            plain[hunk_row].contains("Discard hunk…"),
+            "{:?}",
+            plain[hunk_row]
+        );
+        assert!(
+            rows[hunk_row + 2].contains('›'),
+            "cursor gutter marker: {:?}",
+            rows[hunk_row + 2]
+        );
+        assert!(
+            rows[hunk_row + 3].contains('▎'),
+            "selected gutter marker: {:?}",
+            rows[hunk_row + 3]
+        );
+        let stage_col = plain[hunk_row].find("Stage hunk").unwrap();
+        let discard_col = plain[hunk_row].find("Discard hunk…").unwrap();
+        assert_eq!(
+            file_diff_hunk_link_at(&state, 100, 20, hunk_row, stage_col),
+            Some(HunkClick {
+                hunk: 0,
+                link: HunkLink::Stage
+            })
+        );
+        assert_eq!(
+            file_diff_hunk_link_at(&state, 100, 20, hunk_row, discard_col),
+            Some(HunkClick {
+                hunk: 0,
+                link: HunkLink::Discard
+            })
+        );
+        assert_eq!(file_diff_hunk_link_at(&state, 100, 20, hunk_row, 4), None);
+        assert_eq!(
+            file_diff_line_at(&state, 100, 20, hunk_row + 2, 10),
+            Some(LineRef { hunk: 0, line: 0 })
+        );
+        assert_eq!(
+            file_diff_line_at(&state, 100, 20, hunk_row + 3, 10),
+            Some(LineRef { hunk: 0, line: 1 })
+        );
+        assert_eq!(file_diff_line_at(&state, 100, 20, hunk_row, 10), None);
+        let hunk1_row = plain
+            .iter()
+            .position(|row| row.contains("@@ -10,2 +10,2 @@"))
+            .expect("second hunk header");
+        let stage1_col = plain[hunk1_row].find("Stage hunk").unwrap();
+        assert_eq!(
+            file_diff_hunk_link_at(&state, 100, 20, hunk1_row, stage1_col),
+            Some(HunkClick {
+                hunk: 1,
+                link: HunkLink::Stage
+            })
+        );
+        let footer = strip_ansi(rows.last().unwrap());
+        assert!(footer.contains("↑↓ lines"), "{footer}");
+        assert!(footer.contains("space select"), "{footer}");
+        assert!(footer.contains("a hunk"), "{footer}");
+        assert!(footer.contains("Esc clear"), "{footer}");
+        assert!(footer.contains("s stage"), "{footer}");
+    }
+
+    #[test]
+    fn staged_file_diff_offers_only_unstage_hunk() {
+        let mut state = changes_state();
+        let pair = state.pair_for(ChangesSide::Staged);
+        state.push_view(ViewState::FileDiff {
+            pair,
+            path: RepoPath::new("a.rs").unwrap(),
+            scroll: 0,
+        });
+        let (file, mut patch) = patch_sample(PatchSource::Staged);
+        patch.cursor = Some(LineRef { hunk: 0, line: 0 });
+        state.file_diff.file = Some(file);
+        state.file_diff.patch = Some(patch);
+        let frame = render_frame(&state, 100, 20, false);
+        let rows = rows_of(&frame);
+        let plain: Vec<String> = rows.iter().map(|row| strip_ansi(row)).collect();
+        let hunk_row = plain
+            .iter()
+            .position(|row| row.contains("@@ -1,4 +1,4 @@"))
+            .unwrap();
+        assert!(
+            plain[hunk_row].contains("Unstage hunk"),
+            "{:?}",
+            plain[hunk_row]
+        );
+        assert!(!plain[hunk_row].contains("Stage hunk"));
+        assert!(!plain[hunk_row].contains("Discard hunk"));
+        let unstage_col = plain[hunk_row].find("Unstage hunk").unwrap();
+        assert_eq!(
+            file_diff_hunk_link_at(&state, 100, 20, hunk_row, unstage_col),
+            Some(HunkClick {
+                hunk: 0,
+                link: HunkLink::Unstage
+            })
+        );
+        let footer = strip_ansi(rows.last().unwrap());
+        assert!(footer.contains("space toggle"), "{footer}");
+        assert!(!footer.contains("Esc clear"), "{footer}");
+    }
+
+    #[test]
+    fn changes_preview_renders_and_hit_tests_hunk_links() {
+        let mut state = changes_state();
+        let (file, mut patch) = patch_sample(PatchSource::Unstaged);
+        patch.cursor = Some(LineRef { hunk: 0, line: 0 });
+        state.changes.preview = DiffPreview {
+            file: Some(file),
+            patch: Some(patch),
+            loading: false,
+            error: None,
+            side: Some(ChangesSide::Unstaged),
+            path: Some(RepoPath::new("b.rs").unwrap()),
+        };
+        let frame = render_frame(&state, 100, 40, false);
+        let rows = rows_of(&frame);
+        let plain: Vec<String> = rows.iter().map(|row| strip_ansi(row)).collect();
+        let hunk_row = plain
+            .iter()
+            .position(|row| row.contains("@@ -1,4 +1,4 @@"))
+            .expect("preview hunk header");
+        assert!(hunk_row > CHANGES_LIST_START);
+        assert!(
+            plain[hunk_row].contains("Stage hunk"),
+            "{:?}",
+            plain[hunk_row]
+        );
+        assert!(plain[hunk_row].contains("Discard hunk…"));
+        let stage_col = plain[hunk_row].find("Stage hunk").unwrap();
+        assert_eq!(
+            changes_preview_hunk_link_at(&state, 100, 40, hunk_row, stage_col),
+            Some(HunkClick {
+                hunk: 0,
+                link: HunkLink::Stage
+            })
+        );
+        let discard_col = plain[hunk_row].find("Discard hunk…").unwrap();
+        assert_eq!(
+            changes_preview_hunk_link_at(&state, 100, 40, hunk_row, discard_col),
+            Some(HunkClick {
+                hunk: 0,
+                link: HunkLink::Discard
+            })
+        );
+    }
+
+    #[test]
+    fn mode_change_actions_show_labels_and_hit_test() {
+        let mut state = changes_state();
+        let pair = state.pair_for(ChangesSide::Unstaged);
+        state.push_view(ViewState::FileDiff {
+            pair,
+            path: RepoPath::new("b.rs").unwrap(),
+            scroll: 0,
+        });
+        let (file, mut patch) = patch_sample(PatchSource::Unstaged);
+        patch.parsed.mode_change = Some(Box::new(ModeChange {
+            old_mode: "100644".into(),
+            new_mode: "100755".into(),
+        }));
+        state.file_diff.file = Some(file);
+        state.file_diff.patch = Some(patch);
+        let frame = render_frame(&state, 180, 20, false);
+        let actions = strip_ansi(rows_of(&frame)[CHANGES_ACTIONS_ROW]);
+        assert!(
+            actions.contains("Stage mode change (644 → 755)"),
+            "{actions:?}"
+        );
+        assert!(actions.contains("Discard mode change…"), "{actions:?}");
+        let stage_col = actions.find("Stage mode change (644 → 755)").unwrap();
+        assert_eq!(
+            file_diff_action_at(&state, 180, CHANGES_ACTIONS_ROW, stage_col),
+            Some(ChangesAction::StageMode)
+        );
+        let discard_col = actions.find("Discard mode change…").unwrap();
+        assert_eq!(
+            file_diff_action_at(&state, 180, CHANGES_ACTIONS_ROW, discard_col),
+            Some(ChangesAction::DiscardMode)
+        );
+
+        let mut staged = changes_state();
+        let pair = staged.pair_for(ChangesSide::Staged);
+        staged.push_view(ViewState::FileDiff {
+            pair,
+            path: RepoPath::new("a.rs").unwrap(),
+            scroll: 0,
+        });
+        let (file, mut patch) = patch_sample(PatchSource::Staged);
+        patch.parsed.mode_change = Some(Box::new(ModeChange {
+            old_mode: "100644".into(),
+            new_mode: "100755".into(),
+        }));
+        staged.file_diff.file = Some(file);
+        staged.file_diff.patch = Some(patch);
+        let frame = render_frame(&staged, 150, 20, false);
+        let actions = strip_ansi(rows_of(&frame)[CHANGES_ACTIONS_ROW]);
+        assert!(actions.contains("Unstage mode change"), "{actions:?}");
+        assert!(!actions.contains("Stage mode change"), "{actions:?}");
+        assert!(!actions.contains("Discard mode change"), "{actions:?}");
+
+        // The Changes action bar exposes the same mode actions from the preview.
+        let mut preview = changes_state();
+        let (file, mut patch) = patch_sample(PatchSource::Unstaged);
+        patch.parsed.mode_change = Some(Box::new(ModeChange {
+            old_mode: "100644".into(),
+            new_mode: "100755".into(),
+        }));
+        preview.changes.preview = DiffPreview {
+            file: Some(file),
+            patch: Some(patch),
+            loading: false,
+            error: None,
+            side: Some(ChangesSide::Unstaged),
+            path: Some(RepoPath::new("b.rs").unwrap()),
+        };
+        let frame = render_frame(&preview, 180, 40, false);
+        let actions = strip_ansi(rows_of(&frame)[CHANGES_ACTIONS_ROW]);
+        assert!(
+            actions.contains("Stage mode change (644 → 755)"),
+            "{actions:?}"
+        );
+        assert!(actions.contains("Discard mode change…"), "{actions:?}");
+        let stage_col = actions.find("Stage mode change (644 → 755)").unwrap();
+        assert_eq!(
+            changes_action_at(&preview, 180, CHANGES_ACTIONS_ROW, stage_col),
+            Some(ChangesAction::StageMode)
+        );
+    }
+
+    #[test]
+    fn whole_file_only_patch_shows_reason_and_no_hunk_links() {
+        let mut state = changes_state();
+        let pair = state.pair_for(ChangesSide::Unstaged);
+        state.push_view(ViewState::FileDiff {
+            pair,
+            path: RepoPath::new("b.rs").unwrap(),
+            scroll: 0,
+        });
+        state.file_diff.file = Some(FileDiff {
+            rel: "b.rs".into(),
+            old_rel: None,
+            lines: vec![DiffLine {
+                kind: DiffKind::Summary,
+                old_no: None,
+                new_no: None,
+                text: WholeFileReason::Binary.message().into(),
+            }],
+            additions: 0,
+            deletions: 0,
+        });
+        state.file_diff.patch = Some(PatchView::placeholder(
+            PatchSource::Unstaged,
+            WholeFileReason::Binary,
+        ));
+        let frame = render_frame(&state, 100, 20, false);
+        let rows = rows_of(&frame);
+        let actions = strip_ansi(rows[CHANGES_ACTIONS_ROW]);
+        assert!(
+            actions.contains("binary file — stage the whole file"),
+            "{actions}"
+        );
+        assert!(!frame.contains("Stage hunk"));
+        assert!(!frame.contains("Discard hunk"));
     }
 }
