@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 use rex_explorer_core::git::repo::{Oid, RepoPath, discover};
 
+use super::branch_action::BranchAction;
 use super::layer::{self, WORKSPACE_LABEL};
 use super::render::SyncAction;
 use super::socket;
@@ -370,6 +371,25 @@ pub fn open_branch_compare(
             "base": base,
             "target": target,
         })),
+    )
+}
+
+/// Open or reuse the workspace and route a branch-management action to it.
+/// The sidebar never writes; the pane runs the dialogs and GitWriter jobs.
+pub fn open_branch_action(session: &str, repo: &Path, action: BranchAction) -> Result<OpenOutput> {
+    open_internal(
+        session,
+        repo,
+        OpenOptions {
+            view: OpenView::Changes,
+            sha: None,
+            file: None,
+            side: OpenSide::Unstaged,
+            worktree: WorktreeOpen::default(),
+            branch: None,
+        },
+        None,
+        Some(action.target_json()),
     )
 }
 

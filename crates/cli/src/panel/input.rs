@@ -85,3 +85,30 @@ pub fn hit_at(frame: &PanelFrame, row: usize, col: usize) -> Option<&PanelTarget
         .find(|hit| hit.covers(row, col))
         .map(|hit| &hit.target)
 }
+
+/// The context-menu target at `(row, col)`: the hit's explicit menu target
+/// when present, otherwise its primary target.
+pub fn menu_target_at(frame: &PanelFrame, row: usize, col: usize) -> Option<&PanelTarget> {
+    frame
+        .hits
+        .iter()
+        .find(|hit| hit.covers(row, col))
+        .map(|hit| hit.menu_target.as_ref().unwrap_or(&hit.target))
+}
+
+/// The context-menu target for a keyboard-selected primary target.
+pub fn menu_target_for<'a>(frame: &'a PanelFrame, target: &PanelTarget) -> Option<&'a PanelTarget> {
+    let mut fallback = None;
+    for hit in &frame.hits {
+        if &hit.target != target {
+            continue;
+        }
+        if let Some(menu) = &hit.menu_target {
+            return Some(menu);
+        }
+        if fallback.is_none() {
+            fallback = Some(&hit.target);
+        }
+    }
+    fallback
+}

@@ -108,6 +108,7 @@ pub enum GraphAction {
     OpenDetails,
     Compare,
     CopySha,
+    NewBranch,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,6 +125,7 @@ pub enum CommitAction {
     CherryPick,
     Checkout,
     Back,
+    NewBranch,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -239,6 +241,7 @@ pub fn sync_disabled_reason(state: &GitWorkspaceState, action: SyncAction) -> Op
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ChangesHeaderLink {
     Worktrees,
+    SetUpstream,
     Sync(SyncAction),
 }
 const CLEAR: &str = "\x1b[2J\x1b[H";
@@ -635,6 +638,9 @@ fn plural_files(count: usize) -> String {
 fn changes_header_links(state: &GitWorkspaceState) -> Vec<(ChangesHeaderLink, &'static str, bool)> {
     let mut links = Vec::new();
     links.push((ChangesHeaderLink::Worktrees, "Worktrees", true));
+    if matches!(state.repo.head, Head::Branch(_)) && state.repo.upstream.is_none() {
+        links.push((ChangesHeaderLink::SetUpstream, "Set upstream…", true));
+    }
     for action in [
         SyncAction::Fetch,
         SyncAction::Pull,
@@ -727,6 +733,22 @@ pub fn changes_worktrees_link_at(
     let (_, spans) = changes_header_layout(state, cols, Palette::new(ColorDepth::None));
     spans.iter().any(|(link, start, end)| {
         *link == ChangesHeaderLink::Worktrees && col >= *start && col < *end
+    })
+}
+
+/// Whether the `Set upstream…` link in the Changes header occupies `col`.
+pub fn changes_set_upstream_link_at(
+    state: &GitWorkspaceState,
+    cols: usize,
+    row: usize,
+    col: usize,
+) -> bool {
+    if row != CHANGES_HEADER_ROW {
+        return false;
+    }
+    let (_, spans) = changes_header_layout(state, cols, Palette::new(ColorDepth::None));
+    spans.iter().any(|(link, start, end)| {
+        *link == ChangesHeaderLink::SetUpstream && col >= *start && col < *end
     })
 }
 
@@ -3153,6 +3175,7 @@ fn graph_action_list(state: &GitWorkspaceState) -> Vec<(GraphAction, &'static st
         (GraphAction::OpenDetails, "Open details", enabled),
         (GraphAction::Compare, "Compare…", enabled),
         (GraphAction::CopySha, "Copy SHA", enabled),
+        (GraphAction::NewBranch, "New branch here…", enabled),
     ]
 }
 
@@ -3191,7 +3214,10 @@ fn graph_header_layout(
         }
         spans.push((*action, col, col + len));
         if *enabled {
-            if matches!(action, GraphAction::OpenDetails | GraphAction::Compare) {
+            if matches!(
+                action,
+                GraphAction::OpenDetails | GraphAction::Compare | GraphAction::NewBranch
+            ) {
                 content.push_str(&palette.accent(label));
             } else {
                 content.push_str(label);
@@ -3599,6 +3625,13 @@ fn commit_action_list(state: &GitWorkspaceState) -> Vec<(CommitAction, String, b
         }
     }
     list.push((CommitAction::Back, "Back".to_string(), true));
+    if has_detail {
+        list.push((
+            CommitAction::NewBranch,
+            "New branch here…".to_string(),
+            true,
+        ));
+    }
     list
 }
 
@@ -3629,6 +3662,7 @@ fn commit_actions_layout(
                     | CommitAction::Back
                     | CommitAction::History
                     | CommitAction::Blame
+                    | CommitAction::NewBranch
             ) {
                 content.push_str(&palette.accent(label));
             } else {
@@ -8166,10 +8200,12 @@ mod branch_compare_view_tests {
 #[cfg(test)]
 mod blame_view_tests {
     use super::*;
-    use crate::git_workspace::state::{BlameState, ChangesState};
+    use crate::git_workspace::state::{BlameState, ChangesFilter, ChangesState};
     use rex_explorer_core::git::blame::{Blame, BlameLine, BlamePrevious};
+    use rex_explorer_core::git::commit::{CommitDetail, CommitPage, GitCommit};
     use rex_explorer_core::git::diff::{DiffPair, DiffSide};
-    use rex_explorer_core::git::repo::RepositoryContext;
+    use rex_explorer_core::git::repo::{Head, RepositoryContext, Upstream};
+    use rex_explorer_core::git::status::GitStatus;
     use std::path::PathBuf;
 
     fn oid(c: char) -> Oid {
@@ -8407,6 +8443,155 @@ mod blame_view_tests {
                 .iter()
                 .any(|(action, label, _)| *action == CommitAction::Blame && label == "Blame"),
             "{commit:?}"
+        );
+    }
+
+    #[test]
+    fn branch_management_links_render_and_hit_test() {
+        fn repo_ctx() -> RepositoryContext {
+            RepositoryContext {
+                root: PathBuf::from("/tmp/myrepo"),
+                git_dir: PathBuf::from("/tmp/myrepo/.git"),
+                head: Head::Branch("main".into()),
+                upstream: None,
+            }
+        }
+        fn row(frame: &str, index: usize) -> String {
+            plain(frame)
+                .split("\r\n")
+                .nth(index)
+                .unwrap_or_default()
+                .to_string()
+        }
+        fn commit(c: char, parents: &[char], subject: &str) -> GitCommit {
+            GitCommit {
+                id: oid(c),
+                parents: parents.iter().map(|p| oid(*p)).collect(),
+                author_name: "Ada".into(),
+                author_email: Some("ada@example.com".into()),
+                author_time: 1_704_067_200,
+                subject: subject.into(),
+                body: None,
+            }
+        }
+
+        // Changes header offers Set upstream… only for a born current branch
+        // without one.
+        let mut state = GitWorkspaceState::with_view(
+            repo_ctx(),
+            ViewState::Changes {
+                filter: ChangesFilter::All,
+                selected: None,
+                scroll: 0,
+            },
+        );
+        state.changes = ChangesState {
+            status: Some(GitStatus {
+                staged: Vec::new(),
+                unstaged: Vec::new(),
+                untracked: Vec::new(),
+                conflicted: Vec::new(),
+            }),
+            ..Default::default()
+        };
+        let frame = render_frame(&state, 100, 32, false);
+        let header = row(&frame, CHANGES_HEADER_ROW);
+        let label = "Set upstream…";
+        let col = header[..header.find(label).unwrap()].chars().count();
+        assert!(changes_set_upstream_link_at(
+            &state,
+            100,
+            CHANGES_HEADER_ROW,
+            col
+        ));
+        assert!(!changes_set_upstream_link_at(
+            &state,
+            100,
+            CHANGES_HEADER_ROW,
+            0
+        ));
+        state.repo.upstream = Some(Upstream {
+            name: "origin/main".into(),
+            ahead: 0,
+            behind: 0,
+        });
+        let frame = render_frame(&state, 100, 32, false);
+        assert!(
+            !row(&frame, CHANGES_HEADER_ROW).contains(label),
+            "upstream already configured"
+        );
+        state.repo.head = Head::Detached(oid('a'));
+        let frame = render_frame(&state, 100, 32, false);
+        assert!(
+            !row(&frame, CHANGES_HEADER_ROW).contains(label),
+            "detached HEAD has no branch to set upstream on"
+        );
+
+        // Commit Graph and Commit Detail expose New branch here….
+        let mut graph = GitWorkspaceState::with_view(
+            repo_ctx(),
+            ViewState::Graph {
+                selected: Some(oid('a')),
+                top: 0,
+            },
+        );
+        graph.graph.apply_page(
+            0,
+            0,
+            CommitPage {
+                commits: vec![commit('a', &[], "A")],
+                refs: vec![],
+                head: Some(oid('a')),
+                has_more: false,
+            },
+            false,
+        );
+        graph.resolve_graph_selection();
+        let frame = render_frame(&graph, 100, 24, false);
+        let actions = row(&frame, GRAPH_ACTIONS_ROW);
+        let col = actions[..actions.find("New branch here…").unwrap()]
+            .chars()
+            .count();
+        assert_eq!(
+            graph_action_at(&graph, 100, GRAPH_ACTIONS_ROW, col),
+            Some(GraphAction::NewBranch)
+        );
+        let mut no_selection = graph;
+        no_selection.view = ViewState::Graph {
+            selected: None,
+            top: 0,
+        };
+        let frame = render_frame(&no_selection, 100, 24, false);
+        let actions = row(&frame, GRAPH_ACTIONS_ROW);
+        let col = actions[..actions.find("New branch here…").unwrap()]
+            .chars()
+            .count();
+        assert_eq!(
+            graph_action_at(&no_selection, 100, GRAPH_ACTIONS_ROW, col),
+            None,
+            "disabled without a selected commit"
+        );
+
+        let mut detail = GitWorkspaceState::with_view(
+            repo_ctx(),
+            ViewState::Commit {
+                id: oid('c'),
+                selected_file: None,
+                scroll: 0,
+            },
+        );
+        detail.commit.detail = Some(CommitDetail {
+            commit: commit('c', &['b'], "Commit subject"),
+            files: vec![],
+        });
+        let frame = render_frame(&detail, 100, 24, false);
+        let actions = row(&frame, COMMIT_ACTIONS_ROW);
+        let col = actions[..actions.find("New branch here…").unwrap()]
+            .chars()
+            .count();
+        assert_eq!(
+            commit_action_at(&detail, 100, COMMIT_ACTIONS_ROW, col),
+            Some(CommitAction::NewBranch)
         );
     }
 }

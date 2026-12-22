@@ -99,6 +99,15 @@ pub enum PanelTarget {
         branch: String,
         oid: String,
     },
+    /// Right-click/menu target for a Tab3 branch row whose left click is a
+    /// commit link (current and remote rows).
+    BranchMenu {
+        repo: std::path::PathBuf,
+        branch: String,
+        oid: String,
+        remote: bool,
+        current: bool,
+    },
     /// Open the Git workspace's Commit Graph view (selecting HEAD).
     OpenGitGraph { repo: std::path::PathBuf },
     /// Clicking a Tab3 WORKTREES row switches the workspace to that worktree.
@@ -165,6 +174,9 @@ pub struct HitRow {
     /// Inclusive start and exclusive end, in frame columns.
     pub cols: Option<(usize, usize)>,
     pub target: PanelTarget,
+    /// Optional context-menu target used by right-click and `m`; falls back
+    /// to `target` when absent.
+    pub menu_target: Option<PanelTarget>,
 }
 
 impl HitRow {
@@ -174,6 +186,7 @@ impl HitRow {
             row,
             cols: None,
             target,
+            menu_target: None,
         }
     }
 
@@ -183,7 +196,13 @@ impl HitRow {
             row,
             cols: Some((start, end)),
             target,
+            menu_target: None,
         }
+    }
+
+    pub fn with_menu_target(mut self, menu_target: Option<PanelTarget>) -> Self {
+        self.menu_target = menu_target;
+        self
     }
 
     /// Whether a click at `(row, col)` lands on this target. A whole-row
@@ -2632,19 +2651,31 @@ pub(crate) fn render_git(
                             .collect()
                     };
                     lines.push(line);
-                    let target = if !branch.remote && !branch.current {
-                        PanelTarget::OpenGitCheckoutBranch {
-                            repo: info.root.clone(),
-                            branch: branch.name.clone(),
-                            oid: branch.oid.clone(),
-                        }
+                    let (target, menu_target) = if !branch.remote && !branch.current {
+                        (
+                            PanelTarget::OpenGitCheckoutBranch {
+                                repo: info.root.clone(),
+                                branch: branch.name.clone(),
+                                oid: branch.oid.clone(),
+                            },
+                            None,
+                        )
                     } else {
-                        PanelTarget::OpenGitCommit {
-                            repo: info.root.clone(),
-                            oid: branch.oid.clone(),
-                        }
+                        (
+                            PanelTarget::OpenGitCommit {
+                                repo: info.root.clone(),
+                                oid: branch.oid.clone(),
+                            },
+                            Some(PanelTarget::BranchMenu {
+                                repo: info.root.clone(),
+                                branch: branch.name.clone(),
+                                oid: branch.oid.clone(),
+                                remote: branch.remote,
+                                current: branch.current,
+                            }),
+                        )
                     };
-                    hits.push(HitRow::whole_row(row_index, target));
+                    hits.push(HitRow::whole_row(row_index, target).with_menu_target(menu_target));
                 }
                 if branches_expanded && info.branches.len() > 2 {
                     render_git_more_row(

@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
+use rex_explorer_core::git::branch::BranchSource;
 use rex_explorer_core::git::commit::GitCommit;
 use rex_explorer_core::git::compare::{
     BranchCompare, BranchComparePage, COMPARE_PAGE_SIZE, CompareTarget,
@@ -24,6 +25,7 @@ use rex_explorer_core::git::patch::{LineRef, PatchOp, PatchSource};
 use rex_explorer_core::git::repo::{Head, Oid, RepoPath, RepoStamp, discover};
 use rex_explorer_core::git::sync::{self, PullStrategy};
 
+pub mod branch_action;
 pub mod input;
 pub mod layer;
 pub mod open;
@@ -253,6 +255,11 @@ fn view_for_target(target: &socket::NavigateTarget) -> ViewState {
             selected: None,
             scroll: 0,
         },
+        socket::NavigateTarget::Branch { .. } => ViewState::Changes {
+            filter: ChangesFilter::All,
+            selected: None,
+            scroll: 0,
+        },
         socket::NavigateTarget::BranchCompare { base, target } => ViewState::BranchCompare {
             base: base.clone(),
             target: target.clone(),
@@ -325,6 +332,10 @@ fn apply_navigate(
         socket::NavigateTarget::CheckoutBranch { branch, .. } => Some(branch.clone()),
         _ => None,
     };
+    let pending_branch_action = match &nav.target {
+        socket::NavigateTarget::Branch { action } => Some(action.clone()),
+        _ => None,
+    };
     let target_view = view_for_target(&nav.target);
     if state.repo.root == nav.repo.root {
         state.navigate(target_view);
@@ -338,6 +349,7 @@ fn apply_navigate(
     }
     state.pending_file_diff = None;
     state.pending_checkout = pending_checkout;
+    state.pending_branch_action = pending_branch_action;
     if let Some(path) = pending {
         let generation = state.bump_generation();
         state.pending_file_diff = Some(state::PendingFileDiff { path, generation });
@@ -1820,6 +1832,7 @@ fn perform_graph_action(
             true
         }
         render::GraphAction::Compare => false,
+        render::GraphAction::NewBranch => false,
         render::GraphAction::CopySha => {
             let Some(oid) = state
                 .selected_graph_commit()
@@ -2020,7 +2033,8 @@ fn perform_commit_action(
         | render::CommitAction::Revert
         | render::CommitAction::CherryPick
         | render::CommitAction::Checkout
-        | render::CommitAction::Amend => false,
+        | render::CommitAction::Amend
+        | render::CommitAction::NewBranch => false,
     }
 }
 
@@ -2118,6 +2132,14 @@ fn perform_commit_git_action(
                 repo: state.repo.clone(),
                 oid,
                 subject,
+            };
+            let _ = ops::start_dialog(state, dialog_tx, session, job, now);
+            true
+        }
+        render::CommitAction::NewBranch => {
+            let job = ops::DialogJob::CreateBranch {
+                repo: state.repo.clone(),
+                source: BranchSource::Commit(oid),
             };
             let _ = ops::start_dialog(state, dialog_tx, session, job, now);
             true
@@ -3567,6 +3589,16 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
             }
             query_redraw = true;
         }
+        if let Some(action) = state.pending_branch_action.clone()
+            && !state.op.dialog_open
+            && !state.op.running
+        {
+            state.pending_branch_action = None;
+            let now = Instant::now();
+            let job = ops::dialog_job_for_branch_action(state.repo.clone(), action);
+            let _ = ops::start_dialog(&mut state, &dialog_tx, &session, job, now);
+            query_redraw = true;
+        }
         clear_pending_worktree_outside_worktrees(&state, &mut pending_worktree);
         if !state.op.dialog_open
             && !state.op.running
@@ -3977,6 +4009,23 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                                     scroll: 0,
                                 });
                                 redraw = true;
+                            } else if render::changes_set_upstream_link_at(
+                                &state, cols, click.row, click.col,
+                            ) {
+                                if let Head::Branch(branch) = state.repo.head.clone() {
+                                    let job = ops::DialogJob::SetUpstream {
+                                        repo: state.repo.clone(),
+                                        branch,
+                                    };
+                                    let _ = ops::start_dialog(
+                                        &mut state,
+                                        &dialog_tx,
+                                        &session,
+                                        job,
+                                        Instant::now(),
+                                    );
+                                }
+                                redraw = true;
                             } else if let Some(action) =
                                 render::changes_sync_action_at(&state, cols, click.row, click.col)
                             {
@@ -4081,18 +4130,41 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                             } else if let Some(action) =
                                 render::graph_action_at(&state, cols, click.row, click.col)
                             {
-                                redraw = if action == render::GraphAction::Compare {
-                                    let repo = state.repo.clone();
-                                    let _ = ops::start_dialog(
-                                        &mut state,
-                                        &dialog_tx,
-                                        &session,
-                                        ops::DialogJob::CompareBranches { repo },
-                                        Instant::now(),
-                                    );
-                                    true
-                                } else {
-                                    perform_graph_action(&mut state, action, &clipboard)
+                                redraw = match action {
+                                    render::GraphAction::Compare => {
+                                        let repo = state.repo.clone();
+                                        let _ = ops::start_dialog(
+                                            &mut state,
+                                            &dialog_tx,
+                                            &session,
+                                            ops::DialogJob::CompareBranches { repo },
+                                            Instant::now(),
+                                        );
+                                        true
+                                    }
+                                    render::GraphAction::NewBranch => {
+                                        match state
+                                            .selected_graph_commit()
+                                            .map(|commit| commit.id.clone())
+                                        {
+                                            Some(oid) => {
+                                                let job = ops::DialogJob::CreateBranch {
+                                                    repo: state.repo.clone(),
+                                                    source: BranchSource::Commit(oid),
+                                                };
+                                                let _ = ops::start_dialog(
+                                                    &mut state,
+                                                    &dialog_tx,
+                                                    &session,
+                                                    job,
+                                                    Instant::now(),
+                                                );
+                                                true
+                                            }
+                                            None => false,
+                                        }
+                                    }
+                                    other => perform_graph_action(&mut state, other, &clipboard),
                                 };
                             } else if let Some(git_ref) =
                                 render::graph_ref_at(&state, cols, rows, click.row, click.col)
@@ -4121,7 +4193,8 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                                     | render::CommitAction::Revert
                                     | render::CommitAction::CherryPick
                                     | render::CommitAction::Checkout
-                                    | render::CommitAction::Amend => perform_commit_git_action(
+                                    | render::CommitAction::Amend
+                                    | render::CommitAction::NewBranch => perform_commit_git_action(
                                         &mut state,
                                         &dialog_tx,
                                         &session,

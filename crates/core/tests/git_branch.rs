@@ -332,6 +332,18 @@ fn delete_merged_branch_uses_safe_delete() {
     assert!(info.unreachable_subjects.is_empty());
     delete_branch(&ctx, "merged", &info.expectation()).unwrap();
     assert!(rev_parse(&root, "refs/heads/merged").is_none());
+
+    // Merged into HEAD while a stale upstream does not contain it: still a
+    // safe delete (git -d alone refuses this case).
+    git_ok(&root, &["branch", "pinned", "HEAD~1"]);
+    git_ok(&root, &["branch", "stale"]);
+    git_ok(&root, &["branch", "--set-upstream-to=pinned", "stale"]);
+    let ctx = discover(&root).unwrap();
+    let info = delete_branch_info(&ctx, "stale").unwrap();
+    assert!(info.merged, "{info:?}");
+    assert_eq!(info.upstream.as_deref(), Some("refs/heads/pinned"));
+    delete_branch(&ctx, "stale", &info.expectation()).unwrap();
+    assert!(rev_parse(&root, "refs/heads/stale").is_none());
 }
 
 #[test]

@@ -15,8 +15,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use rex_explorer_core::git::branch::BranchSource;
 use rex_explorer_core::git::repo::{Oid, RepoPath, RepositoryContext, discover};
 
+use super::branch_action::BranchAction;
 use super::render::SyncAction;
 use super::state::{GitWorkspaceState, Side, ViewState};
 
@@ -224,6 +226,9 @@ pub enum NavigateTarget {
         base: String,
         target: String,
     },
+    Branch {
+        action: BranchAction,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -394,6 +399,90 @@ pub fn parse_request(line: &str) -> Result<ControlRequest, String> {
                     let action = SyncAction::from_wire(action)
                         .ok_or_else(|| format!("unknown sync action: {action}"))?;
                     NavigateTarget::Sync { action }
+                }
+                "branch" | "branch_action" | "branch-action" => {
+                    let action_name = target_object
+                        .get("action")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| "branch target requires action".to_string())?;
+                    let branch_field = |field: &str| -> Result<String, String> {
+                        target_object
+                            .get(field)
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|value| !value.is_empty())
+                            .map(str::to_string)
+                            .ok_or_else(|| format!("branch {action_name} requires {field}"))
+                    };
+                    let action = match action_name {
+                        "create" => {
+                            let source = target_object
+                                .get("source")
+                                .and_then(|v| v.as_object())
+                                .ok_or_else(|| "branch create requires source".to_string())?;
+                            let kind = source
+                                .get("kind")
+                                .and_then(|v| v.as_str())
+                                .ok_or_else(|| "branch create source requires kind".to_string())?;
+                            let source = match kind {
+                                "head" => BranchSource::Head,
+                                "commit" => {
+                                    let sha = source
+                                        .get("sha")
+                                        .and_then(|v| v.as_str())
+                                        .ok_or_else(|| "commit source requires sha".to_string())?;
+                                    BranchSource::Commit(
+                                        Oid::new(sha).map_err(|error| error.to_string())?,
+                                    )
+                                }
+                                "branch" => {
+                                    let name = source
+                                        .get("name")
+                                        .and_then(|v| v.as_str())
+                                        .map(str::trim)
+                                        .filter(|value| !value.is_empty())
+                                        .ok_or_else(|| "branch source requires name".to_string())?
+                                        .to_string();
+                                    let remote = match source.get("remote") {
+                                        Some(Value::Bool(remote)) => *remote,
+                                        None => false,
+                                        Some(_) => {
+                                            return Err("branch source remote must be a boolean"
+                                                .to_string());
+                                        }
+                                    };
+                                    if remote {
+                                        BranchSource::RemoteBranch(name)
+                                    } else {
+                                        BranchSource::LocalBranch(name)
+                                    }
+                                }
+                                other => {
+                                    return Err(format!(
+                                        "unknown branch create source kind: {other}"
+                                    ));
+                                }
+                            };
+                            BranchAction::Create { source }
+                        }
+                        "rename" => BranchAction::Rename {
+                            branch: branch_field("branch")?,
+                        },
+                        "delete" => BranchAction::Delete {
+                            branch: branch_field("branch")?,
+                        },
+                        "set_upstream" | "set-upstream" => BranchAction::SetUpstream {
+                            branch: branch_field("branch")?,
+                        },
+                        "merge" => BranchAction::Merge {
+                            branch: branch_field("branch")?,
+                        },
+                        "rebase" => BranchAction::Rebase {
+                            onto: branch_field("onto")?,
+                        },
+                        other => return Err(format!("unknown branch action: {other}")),
+                    };
+                    NavigateTarget::Branch { action }
                 }
                 "branch_compare" | "branch-compare" => {
                     let base = target_object
@@ -1433,5 +1522,94 @@ mod tests {
             r#"{{"v":1,"op":"navigate","repo_root":{root_str:?},"target":{{"kind":"branch_compare","base":"  ","target":"feature"}}}}"#
         ));
         assert!(empty.is_err());
+    }
+
+    #[test]
+    fn parses_branch_action_targets_and_rejects_bad_shapes() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        init_repo(&root);
+        let root_str = root.to_str().unwrap();
+        let parse = |target: &str| {
+            parse_request(&format!(
+                r#"{{"v":1,"op":"navigate","repo_root":{root_str:?},"target":{target}}}"#
+            ))
+        };
+        let expect_action = |target: &str| match parse(target).unwrap() {
+            ControlRequest::Navigate(nav) => match nav.target {
+                NavigateTarget::Branch { action } => action,
+                other => panic!("expected branch target, got {other:?}"),
+            },
+            other => panic!("expected navigate, got {other:?}"),
+        };
+        assert_eq!(
+            expect_action(r#"{"kind":"branch","action":"create","source":{"kind":"head"}}"#),
+            BranchAction::Create {
+                source: BranchSource::Head
+            }
+        );
+        let sha = "a".repeat(40);
+        assert_eq!(
+            expect_action(&format!(
+                r#"{{"kind":"branch","action":"create","source":{{"kind":"commit","sha":"{sha}"}}}}"#
+            )),
+            BranchAction::Create {
+                source: BranchSource::Commit(Oid::new(&sha).unwrap())
+            }
+        );
+        assert_eq!(
+            expect_action(
+                r#"{"kind":"branch","action":"create","source":{"kind":"branch","name":"origin/main","remote":true}}"#
+            ),
+            BranchAction::Create {
+                source: BranchSource::RemoteBranch("origin/main".into())
+            }
+        );
+        assert_eq!(
+            expect_action(r#"{"kind":"branch","action":"rename","branch":"feat"}"#),
+            BranchAction::Rename {
+                branch: "feat".into()
+            }
+        );
+        assert_eq!(
+            expect_action(r#"{"kind":"branch","action":"delete","branch":"feat"}"#),
+            BranchAction::Delete {
+                branch: "feat".into()
+            }
+        );
+        assert_eq!(
+            expect_action(r#"{"kind":"branch","action":"set_upstream","branch":"feat"}"#),
+            BranchAction::SetUpstream {
+                branch: "feat".into()
+            }
+        );
+        assert_eq!(
+            expect_action(r#"{"kind":"branch","action":"merge","branch":"feat"}"#),
+            BranchAction::Merge {
+                branch: "feat".into()
+            }
+        );
+        assert_eq!(
+            expect_action(r#"{"kind":"branch","action":"rebase","onto":"main"}"#),
+            BranchAction::Rebase {
+                onto: "main".into()
+            }
+        );
+
+        for bad in [
+            r#"{"kind":"branch"}"#,
+            r#"{"kind":"branch","action":"rename"}"#,
+            r#"{"kind":"branch","action":"create"}"#,
+            r#"{"kind":"branch","action":"create","source":{"kind":"commit"}}"#,
+            r#"{"kind":"branch","action":"create","source":{"kind":"branch","name":"","remote":false}}"#,
+            r#"{"kind":"branch","action":"create","source":{"kind":"branch","name":"x","remote":"no"}}"#,
+            r#"{"kind":"branch","action":"unknown","branch":"x"}"#,
+            r#"{"kind":"branch","action":"rebase"}"#,
+        ] {
+            assert!(parse(bad).is_err(), "must reject {bad}");
+        }
     }
 }

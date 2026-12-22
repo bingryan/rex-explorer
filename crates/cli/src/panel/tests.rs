@@ -1809,6 +1809,19 @@ impl RexClient for FakeRex {
         Ok(())
     }
 
+    fn open_git_branch_action(
+        &self,
+        repo: &std::path::Path,
+        session_id: Option<&str>,
+        action: crate::git_workspace::branch_action::BranchAction,
+    ) -> anyhow::Result<()> {
+        self.log(format!(
+            "open-git-branch-action {} {session_id:?} {action:?}",
+            repo.display()
+        ));
+        Ok(())
+    }
+
     fn open_git_sync(
         &self,
         repo: &std::path::Path,
@@ -4725,6 +4738,27 @@ fn git_header_click_job_runs_through_the_action_worker() {
     );
     assert!(gate.submit(
         &worker,
+        ActionJob::OpenGitBranchAction {
+            repo: std::path::PathBuf::from("/work/sandx"),
+            session_id: Some("session:s".to_string()),
+            action: crate::git_workspace::branch_action::BranchAction::Rename {
+                branch: "feature".to_string(),
+            },
+        }
+    ));
+    let done = wait_completion(&worker, &wake_rx);
+    assert!(!done.navigation, "routing a branch action is not a switch");
+    gate.complete(&done, std::time::Instant::now());
+    assert!(
+        fake.calls()
+            .iter()
+            .any(|call| call
+                .contains("open-git-branch-action /work/sandx Some(\"session:s\") Rename")),
+        "branch action call: {:?}",
+        fake.calls()
+    );
+    assert!(gate.submit(
+        &worker,
         ActionJob::OpenGitCheckoutBranch {
             repo: std::path::PathBuf::from("/work/sandx"),
             session_id: Some("session:s".to_string()),
@@ -6045,4 +6079,198 @@ fn branch_menu_compare_and_cancel_paths() {
         run_native_menu_job_with_bin(&registry, script.to_str().unwrap(), Some("session:s"), job);
     assert_eq!(cancel.effect, None);
     assert_eq!(cancel.notice, None);
+}
+
+#[test]
+fn branch_menu_lists_and_emits_all_branch_actions() {
+    let _lock = REX_BIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let script = menu_rex_script(dir.path());
+    let _guard = RexBinGuard::set(&script);
+    let (registry, _registry_dir) = test_panel_registry();
+    let repo_root = std::path::PathBuf::from("/work/repo");
+    let job = NativeMenuJob::Branch {
+        repo_root: repo_root.clone(),
+        branch: "feature".to_string(),
+        target: "main".to_string(),
+    };
+
+    let cases: [(&str, BranchMenuEffect); 6] = [
+        (
+            "new",
+            BranchMenuEffect::CreateBranch {
+                repo_root: repo_root.clone(),
+                branch: "feature".to_string(),
+                remote: false,
+            },
+        ),
+        (
+            "rename",
+            BranchMenuEffect::RenameBranch {
+                repo_root: repo_root.clone(),
+                branch: "feature".to_string(),
+            },
+        ),
+        (
+            "delete",
+            BranchMenuEffect::DeleteBranch {
+                repo_root: repo_root.clone(),
+                branch: "feature".to_string(),
+            },
+        ),
+        (
+            "set-upstream",
+            BranchMenuEffect::SetUpstream {
+                repo_root: repo_root.clone(),
+                branch: "feature".to_string(),
+            },
+        ),
+        (
+            "merge",
+            BranchMenuEffect::MergeIntoCurrent {
+                repo_root: repo_root.clone(),
+                branch: "feature".to_string(),
+            },
+        ),
+        (
+            "rebase",
+            BranchMenuEffect::RebaseOnto {
+                repo_root: repo_root.clone(),
+                onto: "feature".to_string(),
+            },
+        ),
+    ];
+    for (choice, expected) in cases {
+        std::fs::write(dir.path().join("pick"), format!(r#"{{"id":"{choice}"}}"#)).unwrap();
+        let completion = run_native_menu_job_with_bin(
+            &registry,
+            script.to_str().unwrap(),
+            Some("session:s"),
+            job.clone(),
+        );
+        assert_eq!(
+            completion.effect,
+            Some(NativeMenuEffect::Branch(expected)),
+            "choice {choice}"
+        );
+    }
+    let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();
+    for label in [
+        "New branch from here…",
+        "Rename…",
+        "Delete…",
+        "Set upstream…",
+        "Merge into current…",
+        "Rebase current onto…",
+    ] {
+        assert!(calls.contains(label), "menu missing {label}: {calls}");
+    }
+
+    // Current and remote rows have their own item set and route to the pane.
+    let current_job = NativeMenuJob::BranchRow {
+        repo_root: repo_root.clone(),
+        branch: "main".to_string(),
+        remote: false,
+        current: true,
+    };
+    std::fs::write(dir.path().join("pick"), r#"{"id":"new"}"#).unwrap();
+    let current = run_native_menu_job_with_bin(
+        &registry,
+        script.to_str().unwrap(),
+        Some("session:s"),
+        current_job.clone(),
+    );
+    assert_eq!(
+        current.effect,
+        Some(NativeMenuEffect::Branch(BranchMenuEffect::CreateBranch {
+            repo_root: repo_root.clone(),
+            branch: "main".to_string(),
+            remote: false,
+        }))
+    );
+    std::fs::write(dir.path().join("pick"), r#"{"id":"rename"}"#).unwrap();
+    let current = run_native_menu_job_with_bin(
+        &registry,
+        script.to_str().unwrap(),
+        Some("session:s"),
+        current_job,
+    );
+    assert_eq!(
+        current.effect,
+        Some(NativeMenuEffect::Branch(BranchMenuEffect::RenameBranch {
+            repo_root: repo_root.clone(),
+            branch: "main".to_string(),
+        }))
+    );
+    let remote_job = NativeMenuJob::BranchRow {
+        repo_root: repo_root.clone(),
+        branch: "origin/feature".to_string(),
+        remote: true,
+        current: false,
+    };
+    std::fs::write(dir.path().join("pick"), r#"{"id":"new"}"#).unwrap();
+    let remote = run_native_menu_job_with_bin(
+        &registry,
+        script.to_str().unwrap(),
+        Some("session:s"),
+        remote_job,
+    );
+    assert_eq!(
+        remote.effect,
+        Some(NativeMenuEffect::Branch(BranchMenuEffect::CreateBranch {
+            repo_root,
+            branch: "origin/feature".to_string(),
+            remote: true,
+        }))
+    );
+}
+
+#[test]
+fn tab3_branch_rows_carry_menu_targets_for_current_and_remote_rows() {
+    let mut header = panel_git_repo("repo", "main", None, false);
+    if let GitHeader::Repository(info) = &mut header {
+        info.branches = vec![
+            git_branch_fixture("main", true, false, 20),
+            git_branch_fixture("feature", false, false, 10),
+            git_branch_fixture("origin/feature", false, true, 10),
+        ];
+    }
+    let model = panel_git_model(header);
+    let collapsed = HashSet::from(["git:branches:all".to_string()]);
+    let frame = render_panel_frame(&model, false, 80, &collapsed);
+    let menu_targets: Vec<&PanelTarget> = frame
+        .hits
+        .iter()
+        .filter_map(|hit| hit.menu_target.as_ref())
+        .collect();
+    let current = menu_targets
+        .iter()
+        .find(|target| {
+            matches!(
+                target,
+                PanelTarget::BranchMenu {
+                    branch,
+                    remote: false,
+                    current: true,
+                    ..
+                } if branch == "main"
+            )
+        })
+        .expect("current branch menu target");
+    assert!(branch_menu_job_for_target(current, &model).is_some());
+    let remote = menu_targets
+        .iter()
+        .find(|target| {
+            matches!(
+                target,
+                PanelTarget::BranchMenu {
+                    branch,
+                    remote: true,
+                    current: false,
+                    ..
+                } if branch == "origin/feature"
+            )
+        })
+        .expect("remote branch menu target");
+    assert!(branch_menu_job_for_target(remote, &model).is_some());
 }

@@ -671,7 +671,7 @@ pub fn delete_branch(
         )));
     }
     let flag = if info.merged { "-d" } else { "-D" };
-    GitCommand::write(
+    match GitCommand::write(
         &ctx.root,
         [
             OsString::from("branch"),
@@ -679,6 +679,26 @@ pub fn delete_branch(
             OsString::from(branch),
         ],
     )
-    .run()?;
-    Ok(())
+    .run()
+    {
+        Ok(_) => Ok(()),
+        // Git's `-d` only trusts the upstream when one is configured, so a
+        // branch merged into HEAD can still be refused when a stale upstream
+        // does not contain it. `info.merged` already proved it is safe.
+        Err(GitError::Failed { stderr, .. })
+            if info.merged && stderr.contains("not fully merged") =>
+        {
+            GitCommand::write(
+                &ctx.root,
+                [
+                    OsString::from("branch"),
+                    OsString::from("-D"),
+                    OsString::from(branch),
+                ],
+            )
+            .run()?;
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
 }

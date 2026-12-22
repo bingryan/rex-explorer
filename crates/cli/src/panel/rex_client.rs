@@ -69,6 +69,12 @@ pub(crate) trait RexClient: Send + Sync {
         base: &str,
         target: &str,
     ) -> anyhow::Result<()>;
+    fn open_git_branch_action(
+        &self,
+        repo: &std::path::Path,
+        session_id: Option<&str>,
+        action: crate::git_workspace::branch_action::BranchAction,
+    ) -> anyhow::Result<()>;
     fn open_git_sync(
         &self,
         repo: &std::path::Path,
@@ -204,6 +210,15 @@ impl RexClient for SystemRexClient {
         open_git_compare_branches(repo, session_id, base, target)
     }
 
+    fn open_git_branch_action(
+        &self,
+        repo: &std::path::Path,
+        session_id: Option<&str>,
+        action: crate::git_workspace::branch_action::BranchAction,
+    ) -> anyhow::Result<()> {
+        open_git_branch_action(repo, session_id, action)
+    }
+
     fn open_git_sync(
         &self,
         repo: &std::path::Path,
@@ -314,6 +329,11 @@ pub(crate) enum ActionJob {
         base: String,
         target: String,
     },
+    OpenGitBranchAction {
+        repo: std::path::PathBuf,
+        session_id: Option<String>,
+        action: crate::git_workspace::branch_action::BranchAction,
+    },
     OpenGitSync {
         repo: std::path::PathBuf,
         session_id: Option<String>,
@@ -378,6 +398,7 @@ impl ActionJob {
             ActionJob::OpenGitCheckoutBranch { .. } => "checkout git branch",
             ActionJob::OpenGitGraph { .. } => "open git graph",
             ActionJob::OpenGitCompareBranches { .. } => "compare git branches",
+            ActionJob::OpenGitBranchAction { .. } => "branch action",
             ActionJob::OpenGitSync { .. } => "sync git",
             ActionJob::OpenGitWorktree { .. } => "open git worktree",
             ActionJob::OpenGitWorktrees { .. } => "open git worktrees",
@@ -607,6 +628,17 @@ fn run_job(client: &dyn RexClient, job: ActionJob) -> ActionResult {
                 session_id.as_deref(),
                 &base,
                 &target,
+            )),
+        },
+        ActionJob::OpenGitBranchAction {
+            repo,
+            session_id,
+            action,
+        } => ActionResult::Done {
+            error: result_error(client.open_git_branch_action(
+                &repo,
+                session_id.as_deref(),
+                action,
             )),
         },
         ActionJob::OpenGitSync {
