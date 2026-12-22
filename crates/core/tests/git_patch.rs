@@ -963,3 +963,36 @@ fn load_patch_ignores_textconv() {
     apply_selection(&ctx, &path("f.txt"), PatchOp::Stage, &selected, &patch.hash).unwrap();
     assert_eq!(index_content(&root, "f.txt"), "beta\n");
 }
+
+#[test]
+fn load_patch_forces_standard_prefixes() {
+    let _iso = isolate();
+    if !require_git() {
+        return;
+    }
+    for (key, value) in [
+        ("diff.noprefix", "true"),
+        ("diff.mnemonicPrefix", "true"),
+        ("diff.srcPrefix", "x/"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        init_repo(&root);
+        git_ok(&root, &["config", key, value]);
+        commit_file(&root, "f.txt", "a\nb\nc\n", "init", 1_704_067_200);
+        std::fs::write(root.join("f.txt"), "a\nB\nc\n").unwrap();
+        let ctx = discover(&root).unwrap();
+
+        let patch = load_patch(&root, PatchSource::Unstaged, &path("f.txt")).unwrap();
+        let header = String::from_utf8_lossy(&patch.parsed.header).into_owned();
+        assert!(
+            header.contains("diff --git a/f.txt b/f.txt\n"),
+            "{key}={value}: {header}"
+        );
+        assert!(header.contains("--- a/f.txt\n"), "{key}={value}: {header}");
+        assert!(header.contains("+++ b/f.txt\n"), "{key}={value}: {header}");
+        let selected = changed_lines_for_hunk(&patch.parsed, 0);
+        apply_selection(&ctx, &path("f.txt"), PatchOp::Stage, &selected, &patch.hash).unwrap();
+        assert_eq!(index_content(&root, "f.txt"), "a\nB\nc\n");
+    }
+}

@@ -363,10 +363,16 @@ pub fn load_patch(
     path: &RepoPath,
 ) -> Result<LoadedPatch, GitError> {
     let mut args: Vec<OsString> = vec![
+        OsString::from("-c"),
+        OsString::from("diff.noprefix=false"),
+        OsString::from("-c"),
+        OsString::from("diff.mnemonicPrefix=false"),
         OsString::from("diff"),
         OsString::from("--no-color"),
         OsString::from("--no-ext-diff"),
         OsString::from("--no-textconv"),
+        OsString::from("--src-prefix=a/"),
+        OsString::from("--dst-prefix=b/"),
         OsString::from("-U3"),
     ];
     if source == PatchSource::Staged {
