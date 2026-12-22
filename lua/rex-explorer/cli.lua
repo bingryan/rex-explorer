@@ -77,29 +77,64 @@ local function exec_session()
   if ok and type(f) == "function" then return f end
 end
 
--- Runs argv on the machine the session is on. Returns the trimmed output, or
--- nil, the reason and the exit code (nil when it never ran). The two result
--- shapes are the ones rex-workspaces host.lua handles: rex.exec.session's
--- carries .output, rex.exec's carries .stdout and .stderr.
-local function run_once(argv)
-  local r, run_err, out
-  local session_fn = exec_session()
-  if session_fn ~= nil then
-    r, run_err = call_exec(session_fn, argv)
-    if r ~= nil then out = type(r.output) == "string" and r.output:gsub("\r", "") or "" end
-  elseif type(rex) == "table" and rex.exec ~= nil then
-    -- Anything callable: a function, or a table Rex gave a __call.
-    r, run_err = call_exec(rex.exec, argv)
-    if r ~= nil then out = r.ok and r.stdout or r.stderr end
-  else
+-- Whether a rex.exec.session failure is a no-context case (config load,
+-- config check, a script with no session/API access) that should retry
+-- through plain rex.exec. Both thrown and returned errors are checked; any
+-- other failure (for example an unreachable remote session) must not fall
+-- back to running locally.
+local function session_failed_for_no_context(r, run_err)
+  local text = run_err
+  if text == nil and type(r) == "table" and not r.ok then
+    text = r.output or r.stderr or r.stdout
+  end
+  if text == nil then return false end
+  local lower = tostring(text):lower()
+  return lower:find("no session to run the command in", 1, true) ~= nil
+    or lower:find("cannot make api calls", 1, true) ~= nil
+end
+
+-- Runs argv through plain rex.exec (machine-local, always usable at config
+-- load). Returns the same triple as run_once.
+local function run_plain(argv)
+  if type(rex) ~= "table" or rex.exec == nil then
     return nil, "rex.exec is missing; this Rex can't run commands", nil
   end
+  local r, run_err = call_exec(rex.exec, argv)
   if r == nil then return nil, run_err, nil end
+  local out = r.ok and r.stdout or r.stderr
   out = type(out) == "string" and out:gsub("%s+$", "") or ""
   if not r.ok then
     return nil, out, (r.code or 1)
   end
   return out
+end
+
+-- Runs argv on the machine the session is on. opts.context = "load" skips
+-- rex.exec.session: at config load there is no session to run in on newer
+-- Rex, and asking it prints a warning. Inside an action the session path is
+-- preferred; only no-context failures fall back once to plain rex.exec.
+local function run_once(argv, opts)
+  local load = type(opts) == "table" and opts.context == "load"
+  local session_fn = (not load) and exec_session() or nil
+  if session_fn ~= nil then
+    local r, run_err = call_exec(session_fn, argv)
+    if r ~= nil and r.ok then
+      local out = type(r.output) == "string" and r.output:gsub("\r", "") or ""
+      out = out:gsub("%s+$", "")
+      return out
+    end
+    if session_failed_for_no_context(r, run_err) then
+      if type(rex) == "table" and rex.exec ~= nil then
+        return run_plain(argv)
+      end
+      return nil, "no session is available and rex.exec is missing; this Rex can't run commands", nil
+    end
+    if r == nil then return nil, run_err, nil end
+    local out = type(r.output) == "string" and r.output:gsub("\r", "") or ""
+    out = out:gsub("%s+$", "")
+    return nil, out, (r.code or 1)
+  end
+  return run_plain(argv)
 end
 
 -- Keeps an error detail to one line.
@@ -116,7 +151,7 @@ end
 --- error table { kind, detail }. Never raises.
 function M.run(args, opts)
   local bin = bin_of(opts)
-  local out, err, code = run_once(M.argv(bin, args or {}))
+  local out, err, code = run_once(M.argv(bin, args or {}), opts)
   if out == nil then
     if code ~= nil then
       local why = (err ~= nil and err ~= "") and err or "no output"
