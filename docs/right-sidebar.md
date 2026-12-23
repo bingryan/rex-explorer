@@ -808,8 +808,9 @@ filled/reversed hover box).
   line-numbered viewport whose lines are clipped to the pane's width (long
   lines end in `…` and never wrap, so the frame stays exactly the pane's
   height), syntax-highlighted with syntect (bundled Sublime syntaxes plus a small
-  TOML syntax for Cargo.toml/Cargo.lock, `base16-ocean.dark` theme, 24-bit
-  SGR, plain fallback for unknown extensions). **Read-only diff:** clicking a
+  TOML syntax for Cargo.toml/Cargo.lock, `base16-ocean.dark` on dark
+  backgrounds and `InspiredGitHub` on light backgrounds, 24-bit SGR, plain
+  fallback for unknown extensions). **Read-only diff:** clicking a
   file that differs from its Git `HEAD` blob (modified or untracked, including
   files under a workspace subdirectory of a repository) opens a working-tree
   vs `HEAD` diff instead — `diff vs HEAD · +A -R` header, a single
@@ -818,7 +819,8 @@ filled/reversed hover box).
   whole file with changed lines inline: unchanged regions are never folded
   into context-limited hunks. Diff rows keep syntax highlighting (same syntax
   set/theme as the source view); added/removed rows get a subtle green/red
-  background tint plus a coloured `+`/`-` sign so syntax colours stay visible.
+  background tint plus a coloured `+`/`-` sign so syntax colours stay visible
+  (dark tints on dark backgrounds, pale red/green tints on light ones).
   It is computed with the `similar` crate (Patience algorithm, indent
   heuristic).
   Clicking the same file again toggles between the diff and the source view;
@@ -998,6 +1000,28 @@ pane and without losing its scrollback.
   default applies, exactly as before the feature existed.
 
 ## Configuration
+
+`general.theme` in `<data_dir>/config.toml` controls the panel, Git
+workspace, and file viewer/diff colours:
+
+- `"auto"` (the default; legacy `"default"` is treated as `"auto"`) — start
+  dark, query the terminal background with OSC 11, and switch to light when
+  the reply is light (WCAG relative luminance above 0.5). The query never
+  blocks the first frame; an unanswered query keeps dark after 300 ms. Panes
+  re-query when they regain focus, so a terminal theme switch is picked up
+  without restarting them.
+- `"dark"` / `"light"` — fixed appearance, no OSC 11 query.
+
+In light mode the dark-tuned colours are not replaced by a second palette:
+each RGB keeps its OKLCH hue and is darkened step-wise until it reaches WCAG
+contrast ≥ 3.0 against the background for icons, window marks, and Git lanes,
+or ≥ 4.5 for text-bearing colours (SHA, branch, tag, meta text, diff
+`+`/`-`). Diff row backgrounds switch to pale tints, bright-white toolbar
+emphasis uses the default foreground with bold instead of ANSI `97`, and
+syntect switches to its bundled `InspiredGitHub` theme. The
+`REX_EXPLORER_APPEARANCE=dark|light` environment variable overrides the config
+for tests and scripts. One-shot and piped output never sends the query.
+Agent Kitty PNG logos and Rex's own chrome are outside this setting.
 
 `setup` options (the action passes them through): `command` (the CLI
 binary, as before), `panel` (default `true`; `false` opens new sessions as

@@ -16,4 +16,5 @@ fn keybindings_table_parses_and_defaults_empty() {
     assert_eq!(cfg.keybindings.get("help").map(String::as_str), Some("h"));
     let default: GlobalConfig = toml::from_str("").unwrap();
     assert!(default.keybindings.is_empty());
+    assert_eq!(default.general.theme, "auto");
 }

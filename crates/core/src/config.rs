@@ -27,7 +27,7 @@ pub struct GeneralConfig {
 impl Default for GeneralConfig {
     fn default() -> Self {
         Self {
-            theme: "default".into(),
+            theme: "auto".into(),
             default_view: "projects".into(),
             confirm_destructive_actions: true,
         }

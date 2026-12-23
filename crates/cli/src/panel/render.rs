@@ -1,5 +1,6 @@
 use super::*;
 
+use crate::appearance::Theme;
 use crate::git_palette::{ColorDepth, NoticeKind, Palette, Style};
 use crate::git_workspace::render::SyncAction;
 use crate::render::sanitize_terminal_text;
@@ -18,9 +19,10 @@ pub(crate) fn paint(active: bool, code: &str, text: &str) -> String {
 
 /// Wrap `text` in a 24-bit foreground SGR when colors are active. The tree's
 /// file icons carry frex's exact RGB, which the 16/256 palette cannot name.
-pub(crate) fn paint_rgb(active: bool, (r, g, b): (u8, u8, u8), text: &str) -> String {
+pub(crate) fn paint_rgb(active: bool, theme: Theme, rgb: (u8, u8, u8), text: &str) -> String {
     let text = sanitize_terminal_text(text);
     if active {
+        let (r, g, b) = theme.icon_rgb(rgb);
         format!("\x1b[38;2;{r};{g};{b}m{text}\x1b[0m")
     } else {
         text
@@ -386,8 +388,9 @@ pub(crate) fn with_painted_meta(
 /// as terminal cells allow: a 3-column button (the 1-cell glyph with one
 /// padding column each side), a 1-column gap, 1-column leading margin, and
 /// a blank spacer row below (header height ≈ 2 cells). All five icons are
-/// neutral white like the sidebar's native window logos — bright (`1;97`) for
-/// the active view, dim (`2;97`) for the other view and the utility actions.
+/// the terminal's default foreground — bold (`1;39`) for the active view,
+/// dim (`2;39`) for the other view and the utility actions — so it reads on
+/// both dark and light backgrounds.
 /// When Kitty graphics is available (Rex), the same icons render from bundled
 /// white 2x1 PNGs so they match the native logo size; otherwise the 1-cell
 /// glyphs fall back at the same column positions. No filled box touches the
@@ -524,7 +527,7 @@ pub(crate) fn toolbar_row(
             // bright for the active view, dim for everything else. Padding
             // stays plain — no reversed/filled box around the icon, which
             // read as a hover highlight.
-            let code = if bright { "1;97" } else { "2;97" };
+            let code = if bright { "1;39" } else { "2;39" };
             text.push_str(&paint(color, code, glyph));
             text.push(' ');
         }
@@ -667,7 +670,9 @@ pub fn render_panel_frame_with(
         scroll,
         false,
         &crate::history::HistoryFeed::default(),
-        Palette::from_enabled(color),
+        Palette::from_enabled(color).with_theme(
+            crate::appearance::theme_from_env().unwrap_or(crate::appearance::Theme::DARK),
+        ),
     )
 }
 
@@ -720,6 +725,7 @@ pub(crate) fn render_panel_frame_with_logos_and_status(
     hover: Option<(usize, usize)>,
 ) -> PanelFrame {
     let rule_width = rule_width.max(1);
+    let theme = palette.theme();
     let mut lines: Vec<String> = Vec::new();
     let mut hits: Vec<HitRow> = Vec::new();
 
@@ -777,6 +783,7 @@ pub(crate) fn render_panel_frame_with_logos_and_status(
             project_open,
             kitty_logos,
             history,
+            theme,
         )
     };
     // Tab2/Tab3 scroll their own content without the Tab1 shortcut footer;
@@ -984,9 +991,14 @@ pub(crate) fn collect_agents(sessions: &[PanelSession]) -> Vec<AgentView> {
 
 /// Logo prefix for a nested tab/agent row: Kitty placeholder when enabled,
 /// otherwise the text glyph padded to the same column width.
-pub(crate) fn logo_prefix(color: bool, logo: &WindowLogo, kitty_logos: bool) -> (String, usize) {
+pub(crate) fn logo_prefix(
+    color: bool,
+    logo: &WindowLogo,
+    kitty_logos: bool,
+    theme: Theme,
+) -> (String, usize) {
     let text_logo = match logo.mark() {
-        Some(mark) => paint_rgb(color, mark.rgb, mark.glyph),
+        Some(mark) => paint_rgb(color, theme, mark.rgb, mark.glyph),
         None => paint(color, "36", WINDOW_LOGO),
     };
     let kitty_logo = kitty_logos
@@ -1000,6 +1012,7 @@ pub(crate) fn logo_prefix(color: bool, logo: &WindowLogo, kitty_logos: bool) -> 
 
 /// The SPACES section: Rex sessions as containers with their windows nested.
 /// No urgency grouping or status badges here — agent state lives in AGENTS.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_spaces(
     sessions: &[PanelSession],
     color: bool,
@@ -1008,6 +1021,7 @@ pub(crate) fn render_spaces(
     kitty_logos: bool,
     lines: &mut Vec<String>,
     hits: &mut Vec<HitRow>,
+    theme: Theme,
 ) {
     lines.push(with_meta(
         color,
@@ -1109,7 +1123,7 @@ pub(crate) fn render_spaces(
             } else {
                 "├─"
             };
-            let (logo, logo_width) = logo_prefix(color, &tab.logo, kitty_logos);
+            let (logo, logo_width) = logo_prefix(color, &tab.logo, kitty_logos, theme);
             let prefix = format!("  {} {logo}", paint(color, "2", branch));
             let prefix_len = 5 + logo_width;
             // Reserve the trailing " ●" active-dot on the cut budget.
@@ -1208,6 +1222,7 @@ pub(crate) struct AgentRenderer<'a> {
     pub(crate) width: usize,
     pub(crate) collapsed: &'a HashSet<String>,
     pub(crate) kitty_logos: bool,
+    pub(crate) theme: Theme,
     pub(crate) lines: &'a mut Vec<String>,
     pub(crate) hits: &'a mut Vec<HitRow>,
 }
@@ -1261,7 +1276,7 @@ impl<'a> AgentRenderer<'a> {
         };
         let marker_col = crate::render::visible_len(&tree_plain);
         let prefix_plain_len = marker_col + 2 + 3;
-        let (logo, _logo_width) = logo_prefix(color, &agent.logo, self.kitty_logos);
+        let (logo, _logo_width) = logo_prefix(color, &agent.logo, self.kitty_logos, self.theme);
         let marker_painted = if marker == " " {
             " ".to_string()
         } else {
@@ -1482,6 +1497,7 @@ pub(crate) fn render_agents(
     kitty_logos: bool,
     lines: &mut Vec<String>,
     hits: &mut Vec<HitRow>,
+    theme: Theme,
 ) {
     let agents = collect_agents(sessions);
     lines.push(with_meta(
@@ -1565,6 +1581,7 @@ pub(crate) fn render_agents(
         width,
         collapsed,
         kitty_logos,
+        theme,
         lines,
         hits,
     };
@@ -1589,6 +1606,7 @@ pub(crate) fn render_agents(
 
 /// The scrollable middle content of Tab1: SESSIONS and PROJECTS, each with
 /// row-relative hit targets.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn workspace_content(
     model: &PanelModel,
     color: bool,
@@ -1597,6 +1615,7 @@ pub(crate) fn workspace_content(
     project_open: &HashMap<String, bool>,
     kitty_logos: bool,
     history: &crate::history::HistoryFeed,
+    theme: Theme,
 ) -> (Vec<String>, Vec<HitRow>) {
     let width = width.max(1);
     let mut lines: Vec<String> = Vec::new();
@@ -1611,6 +1630,7 @@ pub(crate) fn workspace_content(
             kitty_logos,
             &mut lines,
             &mut hits,
+            theme,
         );
         render_agents(
             sessions,
@@ -1621,6 +1641,7 @@ pub(crate) fn workspace_content(
             kitty_logos,
             &mut lines,
             &mut hits,
+            theme,
         );
     }
 
@@ -1643,7 +1664,7 @@ pub(crate) fn workspace_content(
         for session in preview {
             let logo = crate::history::history_logo(session);
             let agent = logo.label().unwrap_or("Agent");
-            let (logo, _logo_width) = logo_prefix(color, &logo, kitty_logos);
+            let (logo, _logo_width) = logo_prefix(color, &logo, kitty_logos, theme);
             let prefix = format!("  {logo}");
             let mut meta = format!(
                 "{} {}",
@@ -1742,7 +1763,7 @@ pub(crate) fn workspace_content(
             let mut row = format!(
                 "  {} {} ",
                 paint(color, "2", marker),
-                paint_rgb(color, folder.rgb, folder.glyph)
+                paint_rgb(color, theme, folder.rgb, folder.glyph)
             );
             if selected {
                 row.push_str(&paint(color, "1", &label));
@@ -1798,7 +1819,7 @@ pub(crate) fn workspace_content(
             for repo in &project.repos {
                 let repo_row = lines.len();
                 let git = crate::icons::git_icon();
-                let prefix = format!("    {} ", paint_rgb(color, git.rgb, git.glyph));
+                let prefix = format!("    {} ", paint_rgb(color, theme, git.rgb, git.glyph));
                 let prefix_len = 6;
                 let meta = repo
                     .dirty
@@ -1860,7 +1881,7 @@ pub(crate) fn workspace_content(
 
     if history.today.sessions > 0 || !history.today.per_agent.is_empty() {
         lines.push(String::new());
-        render_usage(&history.today, color, width, kitty_logos, &mut lines);
+        render_usage(&history.today, color, width, kitty_logos, &mut lines, theme);
     }
 
     (lines, hits)
@@ -1872,6 +1893,7 @@ fn render_usage(
     width: usize,
     kitty_logos: bool,
     lines: &mut Vec<String>,
+    theme: Theme,
 ) {
     lines.push(with_meta(
         color,
@@ -1901,7 +1923,7 @@ fn render_usage(
     for usage in &today.per_agent {
         let logo = crate::history::history_logo_for_agent(&usage.agent);
         let label = logo.label().unwrap_or(usage.agent.as_str());
-        let (logo, _logo_width) = logo_prefix(color, &logo, kitty_logos);
+        let (logo, _logo_width) = logo_prefix(color, &logo, kitty_logos, theme);
         let mut parts: Vec<String> = Vec::new();
         if usage.tokens > 0 {
             parts.push(format!("{} tok", format_tokens(usage.tokens)));
@@ -3040,7 +3062,7 @@ pub(crate) fn render_files(
         let icon_glyph = if ignored {
             palette.meta(icon.glyph)
         } else {
-            paint_rgb(color, icon.rgb, icon.glyph)
+            paint_rgb(color, palette.theme(), icon.rgb, icon.glyph)
         };
         let icon_text = format!("{icon_glyph} ");
         let label_text = if ignored {

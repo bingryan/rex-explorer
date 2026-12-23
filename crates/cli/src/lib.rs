@@ -1,3 +1,4 @@
+pub mod appearance;
 pub mod collect;
 pub mod commands;
 pub mod diff;

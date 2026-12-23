@@ -196,7 +196,8 @@ pub(crate) fn run_panel_with_client(
         }
     };
     let colorize = color.resolve(io::stdout().is_terminal());
-    let git_palette = crate::git_palette::Palette::detect(colorize);
+    let choice = crate::appearance::configured_choice();
+    let base_palette = crate::git_palette::Palette::detect(colorize);
     let mut side = side;
     // Rex's Kitty graphics support lets each window row show its real native
     // logo asset. Pipe/plain runs and other terminals keep the text glyphs.
@@ -249,7 +250,7 @@ pub(crate) fn run_panel_with_client(
                 0,
                 kitty_logos,
                 &crate::history::recent_history(20),
-                git_palette,
+                base_palette.with_theme(choice.initial_theme()),
             );
             crate::render::begin_synchronized(&mut out, synchronized)?;
             if kitty_logos {
@@ -318,8 +319,18 @@ pub(crate) fn run_panel_with_client(
                 let mut ready_branch_effects: Vec<BranchMenuEffect> = Vec::new();
                 let mut ready_stash_effects: Vec<StashMenuEffect> = Vec::new();
                 let mut menu_dialog = MenuDialogState::new();
+                let mut appearance_probe = crate::appearance::AppearanceProbe::new(choice);
                 if mouse.is_some() {
-                    crate::mouse::spawn_input_reader(stop.clone(), input_tx.clone());
+                    crate::mouse::spawn_input_reader(
+                        stop.clone(),
+                        input_tx.clone(),
+                        appearance_probe.pending_flag(),
+                    );
+                }
+                let mut git_palette = base_palette.with_theme(appearance_probe.theme());
+                if mouse.is_some() && appearance_probe.begin_query(std::time::Instant::now()) {
+                    let _ = out.write_all(crate::appearance::QUERY_BACKGROUND);
+                    let _ = out.flush();
                 }
                 // Transcript history is scanned off the render loop. The worker
                 // reuses its per-file cache and wakes the panel when fresh rows
@@ -810,6 +821,16 @@ pub(crate) fn run_panel_with_client(
                             }
                             crate::mouse::PanelInput::Focus(true) => {
                                 git_worker.status_now();
+                                if appearance_probe.begin_query(std::time::Instant::now()) {
+                                    let _ = out.write_all(crate::appearance::QUERY_BACKGROUND);
+                                    let _ = out.flush();
+                                }
+                            }
+                            crate::mouse::PanelInput::Background(rgb) => {
+                                if appearance_probe.on_background(rgb, std::time::Instant::now()) {
+                                    git_palette = base_palette.with_theme(appearance_probe.theme());
+                                    needs_redraw = true;
+                                }
                             }
                             crate::mouse::PanelInput::Focus(false)
                             | crate::mouse::PanelInput::Release => {}
@@ -1670,7 +1691,11 @@ pub(crate) fn run_panel_with_client(
                             break;
                         }
                         let step = (tick - elapsed).min(std::time::Duration::from_millis(250));
-                        match input_rx.recv_timeout(step) {
+                        match crate::appearance::recv_with_timeout(
+                            &input_rx,
+                            step,
+                            &mut appearance_probe,
+                        ) {
                             Ok(crate::mouse::PanelInput::Hover(click))
                             | Ok(crate::mouse::PanelInput::Drag(click)) => {
                                 let update =
