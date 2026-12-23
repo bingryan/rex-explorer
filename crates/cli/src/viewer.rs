@@ -1032,6 +1032,13 @@ pub fn run(path: &Path, root: Option<&Path>, diff: bool) -> anyhow::Result<()> {
     if interactive {
         crate::mouse::spawn_viewer_reader(scroll_stop.clone(), input_tx);
     }
+    let choice = crate::appearance::configured_choice();
+    let mut appearance_probe = crate::appearance::AppearanceProbe::new(choice);
+    if interactive && appearance_probe.begin_query(std::time::Instant::now()) {
+        let mut query_out = std::io::stdout();
+        let _ = query_out.write_all(crate::appearance::QUERY_BACKGROUND);
+        let _ = query_out.flush();
+    }
     let sock = socket_path(&block);
     let _ = std::fs::remove_file(&sock);
     let listener = std::os::unix::net::UnixListener::bind(&sock)
@@ -1086,24 +1093,55 @@ pub fn run(path: &Path, root: Option<&Path>, diff: bool) -> anyhow::Result<()> {
                     // Wake immediately for a wheel notch or quit key;
                     // otherwise poll again after a short pause so a socket
                     // request is not delayed.
-                    match input_rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                    match crate::appearance::recv_with_timeout(
+                        &input_rx,
+                        std::time::Duration::from_millis(50),
+                        &mut appearance_probe,
+                    ) {
                         Ok(crate::mouse::ViewerInput::Quit) => break 'serve,
                         Ok(crate::mouse::ViewerInput::Scroll(first)) => {
                             let rows = terminal_rows();
                             let mut moved = watched.scroll(rows, first);
+                            let mut appearance_changed = false;
                             loop {
                                 match input_rx.try_recv() {
                                     Ok(crate::mouse::ViewerInput::Scroll(more)) => {
                                         moved |= watched.scroll(rows, more);
                                     }
                                     Ok(crate::mouse::ViewerInput::Quit) => break 'serve,
+                                    Ok(crate::mouse::ViewerInput::Background(rgb)) => {
+                                        appearance_changed |= appearance_probe
+                                            .on_background(rgb, std::time::Instant::now());
+                                    }
+                                    Ok(crate::mouse::ViewerInput::Focus(true)) => {
+                                        if appearance_probe.begin_query(std::time::Instant::now()) {
+                                            let mut query_out = std::io::stdout();
+                                            let _ = query_out
+                                                .write_all(crate::appearance::QUERY_BACKGROUND);
+                                            let _ = query_out.flush();
+                                        }
+                                    }
+                                    Ok(crate::mouse::ViewerInput::Focus(false)) => {}
                                     Err(_) => break,
                                 }
                             }
-                            if moved {
+                            if moved || appearance_changed {
                                 paint_watched(&watched, interactive);
                             }
                         }
+                        Ok(crate::mouse::ViewerInput::Background(rgb)) => {
+                            if appearance_probe.on_background(rgb, std::time::Instant::now()) {
+                                paint_watched(&watched, interactive);
+                            }
+                        }
+                        Ok(crate::mouse::ViewerInput::Focus(true)) => {
+                            if appearance_probe.begin_query(std::time::Instant::now()) {
+                                let mut query_out = std::io::stdout();
+                                let _ = query_out.write_all(crate::appearance::QUERY_BACKGROUND);
+                                let _ = query_out.flush();
+                            }
+                        }
+                        Ok(crate::mouse::ViewerInput::Focus(false)) => {}
                         Err(_) => {}
                     }
                 } else {

@@ -140,11 +140,24 @@ pub fn author_lane_index(name: &str) -> usize {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Palette {
     depth: ColorDepth,
+    theme: crate::appearance::Theme,
 }
 
 impl Palette {
     pub const fn new(depth: ColorDepth) -> Self {
-        Self { depth }
+        Self {
+            depth,
+            theme: crate::appearance::Theme::DARK,
+        }
+    }
+
+    pub const fn with_theme(mut self, theme: crate::appearance::Theme) -> Self {
+        self.theme = theme;
+        self
+    }
+
+    pub const fn theme(self) -> crate::appearance::Theme {
+        self.theme
     }
 
     /// Legacy mapping for callers that only carry a `bool`: `true` keeps the
@@ -156,6 +169,7 @@ impl Palette {
             } else {
                 ColorDepth::None
             },
+            theme: crate::appearance::Theme::DARK,
         }
     }
 
@@ -163,6 +177,7 @@ impl Palette {
     pub fn detect(color: bool) -> Self {
         Self {
             depth: ColorDepth::detect(color),
+            theme: crate::appearance::Theme::DARK,
         }
     }
 

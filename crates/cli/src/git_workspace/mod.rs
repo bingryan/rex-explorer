@@ -438,13 +438,18 @@ impl Drop for RuntimeFilesGuard {
     }
 }
 
-fn paint(out: &mut impl Write, state: &GitWorkspaceState, sync: bool) -> std::io::Result<()> {
+fn paint(
+    out: &mut impl Write,
+    state: &GitWorkspaceState,
+    sync: bool,
+    theme: crate::appearance::Theme,
+) -> std::io::Result<()> {
     let (rows, cols) = crate::viewer::terminal_size().unwrap_or((24, 80));
     let frame = render::render_frame_with_palette(
         state,
         cols,
         rows,
-        crate::git_palette::Palette::detect(true),
+        crate::git_palette::Palette::detect(true).with_theme(theme),
     );
     crate::render::begin_synchronized(out, sync)?;
     out.write_all(frame.as_bytes())?;
@@ -2801,6 +2806,9 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
     let (input_tx, input_rx) = std::sync::mpsc::channel::<crate::mouse::PanelInput>();
     let input_drain = crate::mouse::spawn_input_reader_with_drain(stop.clone(), input_tx);
     let mut queued_inputs = std::collections::VecDeque::new();
+    let choice = crate::appearance::configured_choice();
+    let mut appearance_probe = crate::appearance::AppearanceProbe::new(choice);
+    let mut theme = appearance_probe.theme();
     // SAFETY: the handler only stores to an atomic.
     unsafe {
         libc::signal(libc::SIGWINCH, on_resize as *const () as libc::sighandler_t);
@@ -2818,8 +2826,12 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
 
     let mut out = std::io::stdout();
     let sync = crate::render::synchronized_output(true);
+    if appearance_probe.begin_query(Instant::now()) {
+        let _ = out.write_all(crate::appearance::QUERY_BACKGROUND);
+        let _ = out.flush();
+    }
     sync_state(own_block.as_deref(), &state);
-    paint(&mut out, &state, sync)?;
+    paint(&mut out, &state, sync, theme)?;
 
     'serve: loop {
         if TERMINATE.load(Ordering::Relaxed) {
@@ -3884,7 +3896,7 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
         }
         if query_redraw {
             sync_state(own_block.as_deref(), &state);
-            paint(&mut out, &state, sync)?;
+            paint(&mut out, &state, sync, theme)?;
         }
         loop {
             match layer_rx.try_recv() {
@@ -3930,7 +3942,7 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                                     Instant::now(),
                                 );
                                 sync_state(own_block.as_deref(), &state);
-                                paint(&mut out, &state, sync)?;
+                                paint(&mut out, &state, sync, theme)?;
                             }
                         }
                     }
@@ -3953,7 +3965,7 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                             state.window_id = Some(own.window_id.clone());
                         }
                         layers.on_view_changed(own, Instant::now());
-                        paint(&mut out, &state, sync)?;
+                        paint(&mut out, &state, sync, theme)?;
                     }
                     if view_read_pending {
                         view_read_pending = false;
@@ -4015,19 +4027,19 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                 }
             }
             sync_state(own_block.as_deref(), &state);
-            paint(&mut out, &state, sync)?;
+            paint(&mut out, &state, sync, theme)?;
         }
         while let Some(completion) = writer.try_recv() {
             let now = Instant::now();
             ops::finish_write(&mut state, completion, now);
             ops::start_pending_dialog(&mut state, &dialog_tx, &session, now);
             sync_state(own_block.as_deref(), &state);
-            paint(&mut out, &state, sync)?;
+            paint(&mut out, &state, sync, theme)?;
         }
         while let Some(notice) = clipboard.try_recv() {
             ops::show_notice(&mut state, true, notice.message, Instant::now());
             sync_state(own_block.as_deref(), &state);
-            paint(&mut out, &state, sync)?;
+            paint(&mut out, &state, sync, theme)?;
         }
         while let Some(result) = tab_worker.try_recv() {
             match result {
@@ -4040,7 +4052,7 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                 Err(error) => ops::show_notice(&mut state, false, error, Instant::now()),
             }
             sync_state(own_block.as_deref(), &state);
-            paint(&mut out, &state, sync)?;
+            paint(&mut out, &state, sync, theme)?;
         }
         state.op.expire_notice(Instant::now());
         let mut control_messages: Vec<socket::ControlMessage> = Vec::new();
@@ -4061,7 +4073,7 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                 socket::ControlRequest::Refresh => {
                     state.bump_generation();
                     sync_state(own_block.as_deref(), &state);
-                    paint(&mut out, &state, sync).map_err(|error| error.to_string())
+                    paint(&mut out, &state, sync, theme).map_err(|error| error.to_string())
                 }
                 socket::ControlRequest::Navigate(nav) => {
                     let sync_action = match &nav.target {
@@ -4085,7 +4097,7 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                         );
                     }
                     sync_state(own_block.as_deref(), &state);
-                    paint(&mut out, &state, sync).map_err(|error| error.to_string())
+                    paint(&mut out, &state, sync, theme).map_err(|error| error.to_string())
                 }
             };
             let _ = message.reply.send(result);
@@ -4099,7 +4111,7 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                     block_id: block.to_string(),
                 });
             }
-            paint(&mut out, &state, sync)?;
+            paint(&mut out, &state, sync, theme)?;
         }
         match next_input(&mut queued_inputs, &input_rx, Duration::from_millis(20)) {
             Ok(input) => {
@@ -4622,13 +4634,22 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                         false
                     }
                     input::Intent::Focus(true) => {
+                        let mut redraw = false;
+                        if appearance_probe.begin_query(Instant::now()) {
+                            let _ = out.write_all(crate::appearance::QUERY_BACKGROUND);
+                            let _ = out.flush();
+                        }
                         if layers.is_visible() && view_needs_status(&state) {
                             last_status_refresh = Instant::now();
                             state.bump_generation();
-                            true
-                        } else {
-                            false
+                            redraw = true;
                         }
+                        redraw
+                    }
+                    input::Intent::Background(rgb) => {
+                        let changed = appearance_probe.on_background(rgb, Instant::now());
+                        theme = appearance_probe.theme();
+                        changed
                     }
                     input::Intent::Back => state.back(),
                     input::Intent::RightClick(click) => {
@@ -4981,10 +5002,12 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                 };
                 if redraw {
                     sync_state(own_block.as_deref(), &state);
-                    paint(&mut out, &state, sync)?;
+                    paint(&mut out, &state, sync, theme)?;
                 }
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                appearance_probe.poll_timeout(Instant::now());
+            }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break 'serve,
         }
     }

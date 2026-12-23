@@ -62,6 +62,10 @@ pub enum Scroll {
 pub enum ViewerInput {
     Scroll(Scroll),
     Quit,
+    /// An OSC 11 reply carrying the terminal background RGB.
+    Background((u8, u8, u8)),
+    /// Terminal focus gained (`ESC[I`) or lost (`ESC[O`).
+    Focus(bool),
 }
 
 /// A key the focused panel recognizes. Kept small on purpose: navigation,
@@ -99,6 +103,8 @@ pub enum PanelInput {
     Release,
     /// Terminal focus gained (`ESC[I`) or lost (`ESC[O`).
     Focus(bool),
+    /// An OSC 11 reply carrying the terminal background RGB.
+    Background((u8, u8, u8)),
     Scroll(Scroll),
     Key(Key),
     /// A Rex event said the panel's data changed; redraw without waiting
@@ -208,6 +214,7 @@ enum RawEvent {
     Wheel(Scroll),
     Key(Key),
     Focus(bool),
+    Background((u8, u8, u8)),
 }
 
 impl SgrReader {
@@ -257,6 +264,43 @@ impl SgrReader {
                             }
                             i = end + 1;
                             continue;
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    // OSC sequence (OSC 11 background reply, other OSC):
+                    // consume through BEL or ST so it never leaks as keys.
+                    if bytes.get(i + 1) == Some(&b']') {
+                        let start = i + 2;
+                        let mut end = None;
+                        let mut k = start;
+                        while k < bytes.len() {
+                            if bytes[k] == 0x07 {
+                                end = Some((k, k + 1));
+                                break;
+                            }
+                            if bytes[k] == 0x1b {
+                                if k + 1 >= bytes.len() {
+                                    break;
+                                }
+                                if bytes[k + 1] == b'\\' {
+                                    end = Some((k, k + 2));
+                                    break;
+                                }
+                            }
+                            k += 1;
+                        }
+                        if let Some((payload_end, next)) = end {
+                            if let Some(rgb) =
+                                crate::appearance::parse_osc11(&bytes[start..payload_end])
+                            {
+                                out.push(RawEvent::Background(rgb));
+                            }
+                            i = next;
+                            continue;
+                        }
+                        if bytes.len() - i <= 128 {
+                            break;
                         }
                         i += 1;
                         continue;
@@ -353,7 +397,7 @@ impl SgrReader {
                 RawEvent::Move { x, y } => Some(SgrEvent::Move { x, y }),
                 RawEvent::Drag { x, y } => Some(SgrEvent::Drag { x, y }),
                 RawEvent::Wheel(scroll) => Some(SgrEvent::Wheel(scroll)),
-                RawEvent::Key(_) | RawEvent::Focus(_) => None,
+                RawEvent::Key(_) | RawEvent::Focus(_) | RawEvent::Background(_) => None,
             })
             .collect()
     }
@@ -412,6 +456,8 @@ impl SgrReader {
                 RawEvent::Key(Key::Char('q')) | RawEvent::Key(Key::Escape) => {
                     Some(ViewerInput::Quit)
                 }
+                RawEvent::Background(rgb) => Some(ViewerInput::Background(rgb)),
+                RawEvent::Focus(gained) => Some(ViewerInput::Focus(gained)),
                 _ => None,
             })
             .collect()
@@ -474,6 +520,7 @@ impl SgrReader {
                 RawEvent::Wheel(scroll) => PanelInput::Scroll(scroll),
                 RawEvent::Key(key) => PanelInput::Key(key),
                 RawEvent::Focus(gained) => PanelInput::Focus(gained),
+                RawEvent::Background(rgb) => PanelInput::Background(rgb),
             })
             .collect()
     }
@@ -1222,6 +1269,62 @@ mod tests {
         assert!(parser.feed_inputs(b"\x1b[").is_empty());
         assert!(!parser.has_lone_escape());
         assert_eq!(parser.feed_inputs(b"A"), vec![PanelInput::Key(Key::Up)]);
+    }
+
+    #[test]
+    fn osc11_replies_parse_as_background_and_never_leak_as_keys() {
+        // BEL-terminated 4-digit channels.
+        let mut parser = SgrReader::new();
+        assert_eq!(
+            parser.feed_inputs(b"\x1b]11;rgb:0a0a/0a0a/0a0a\x07"),
+            vec![PanelInput::Background((10, 10, 10))]
+        );
+        // ST-terminated, 1-digit channels.
+        let mut parser = SgrReader::new();
+        assert_eq!(
+            parser.feed_inputs(b"\x1b]11;rgb:f/f/f\x1b\\"),
+            vec![PanelInput::Background((255, 255, 255))]
+        );
+        // 2-digit channels.
+        let mut parser = SgrReader::new();
+        assert_eq!(
+            parser.feed_inputs(b"\x1b]11;rgb:fa/f8/f0\x07"),
+            vec![PanelInput::Background((250, 248, 240))]
+        );
+        // rgba: alpha is ignored.
+        let mut parser = SgrReader::new();
+        assert_eq!(
+            parser.feed_inputs(b"\x1b]11;rgba:fdf6/e3e3/ffff/ffff\x07"),
+            vec![PanelInput::Background((253, 227, 255))]
+        );
+        // A reply split across reads still parses, and nothing becomes a key.
+        let mut parser = SgrReader::new();
+        assert!(parser.feed_inputs(b"\x1b]11;rgb:ffff/ff").is_empty());
+        assert_eq!(
+            parser.feed_inputs(b"ff/ffff\x1b\\"),
+            vec![PanelInput::Background((255, 255, 255))]
+        );
+        // Garbage after a reply is parsed as the next input, not swallowed.
+        let mut parser = SgrReader::new();
+        assert_eq!(
+            parser.feed_inputs(b"\x1b]11;rgb:ffff/ffff/ffff\x07x"),
+            vec![
+                PanelInput::Background((255, 255, 255)),
+                PanelInput::Key(Key::Char('x')),
+            ]
+        );
+        // Malformed replies are consumed, never emitted as key events.
+        let mut parser = SgrReader::new();
+        assert_eq!(
+            parser.feed_inputs(b"\x1b]11;rgb:zz/00/00\x07a"),
+            vec![PanelInput::Key(Key::Char('a'))]
+        );
+        // The viewer reader also parses them and does not mistake them for q.
+        let mut parser = SgrReader::new();
+        assert_eq!(
+            parser.feed_viewer(b"\x1b]11;rgb:ffff/ffff/ffff\x07"),
+            vec![ViewerInput::Background((255, 255, 255))]
+        );
     }
 
     #[test]

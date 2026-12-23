@@ -33,6 +33,7 @@ pub enum Intent {
     Release,
     Hover(Click),
     Focus(bool),
+    Background((u8, u8, u8)),
     Wake,
     None,
 }
@@ -46,6 +47,7 @@ pub fn map_input(input: PanelInput) -> Intent {
         PanelInput::Drag(click) => Intent::Drag(click),
         PanelInput::Release => Intent::Release,
         PanelInput::Focus(gained) => Intent::Focus(gained),
+        PanelInput::Background(rgb) => Intent::Background(rgb),
         PanelInput::Scroll(Scroll::Up) => Intent::ScrollUp,
         PanelInput::Scroll(Scroll::Down) => Intent::ScrollDown,
         PanelInput::Wake | PanelInput::StructuralWake => Intent::Wake,
