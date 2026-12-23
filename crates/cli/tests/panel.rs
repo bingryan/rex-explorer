@@ -1601,9 +1601,10 @@ fn the_toolbar_marks_which_view_is_current() {
     let dir = tree_root();
     let files = files_model(dir.path().to_path_buf(), &[], None);
     let frame = panel::render_panel_frame(&files, true, 56, &Default::default());
-    // The file glyph is bright white (1;97) on the files view, terminal dim
-    // white (2;97), and utility icons dim white too; no reversed/filled box
-    // touches either view icon's padding.
+    // The file glyph is bold default fg (1;39) on the files view, terminal
+    // dim default fg (2;39), and utility icons dim too; default fg works on
+    // dark and light backgrounds. No reversed/filled box touches either view
+    // icon's padding.
     let (colored_terminal, colored_files) = {
         let spans = |action| {
             frame
@@ -1619,8 +1620,8 @@ fn the_toolbar_marks_which_view_is_current() {
         )
     };
     let first = frame.text.lines().next().unwrap();
-    let selected = "\u{1b}[1;97m";
-    let dim = "\u{1b}[2;97m";
+    let selected = "\u{1b}[1;39m";
+    let dim = "\u{1b}[2;39m";
     assert!(
         first.contains(&format!(" {selected}\u{f07b}\u{1b}[0m ")),
         "{first:?}"
