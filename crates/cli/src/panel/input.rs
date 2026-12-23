@@ -56,13 +56,18 @@ pub(crate) fn click_for_target(
 /// Put a quiet selection marker in the leftmost cell of the selected row.
 /// It replaces the leading space, so every column stays where it was and
 /// click hit rows remain valid.
-pub(crate) fn mark_selected_row(frame: &mut PanelFrame, row: usize, color: bool) {
+pub(crate) fn mark_selected_row(
+    frame: &mut PanelFrame,
+    row: usize,
+    color: bool,
+    theme: crate::appearance::Theme,
+) {
     let mut lines: Vec<String> = frame.text.split('\n').map(str::to_string).collect();
     if let Some(line) = lines.get_mut(row)
         && line.starts_with(' ')
     {
         let marker = if color {
-            paint(color, "1;36", "›")
+            super::render::paint_code(color, theme, "1;36", "›")
         } else {
             "›".to_string()
         };
