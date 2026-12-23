@@ -744,7 +744,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "rex-explorer-cli"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "anyhow",
  "base64",
@@ -772,7 +772,7 @@ dependencies = [
 
 [[package]]
 name = "rex-explorer-core"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "chrono",
  "dirs",
@@ -787,7 +787,7 @@ dependencies = [
 
 [[package]]
 name = "rex-explorer-official-plugins"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "chrono",
  "rex-explorer-cli",
@@ -805,7 +805,7 @@ dependencies = [
 
 [[package]]
 name = "rex-explorer-plugin-api"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -815,7 +815,7 @@ dependencies = [
 
 [[package]]
 name = "rex-explorer-plugin-runtime"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "libc",
  "rex-explorer-plugin-api",
@@ -829,7 +829,7 @@ dependencies = [
 
 [[package]]
 name = "rex-explorer-storage"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "chrono",
  "rex-explorer-core",
