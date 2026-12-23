@@ -151,10 +151,33 @@ fn env_override() -> Option<ThemeChoice> {
     }
 }
 
+/// Parse `general.theme`: `auto`/`dark`/`light`, with legacy `default`
+/// treated as `auto`. Returns the choice and whether the value was unknown.
+pub fn parse_theme(value: &str) -> (ThemeChoice, bool) {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "auto" | "default" => (ThemeChoice::Auto, false),
+        "dark" => (ThemeChoice::Dark, false),
+        "light" => (ThemeChoice::Light, false),
+        _ => (ThemeChoice::Auto, true),
+    }
+}
+
 /// The configured appearance choice. `REX_EXPLORER_APPEARANCE=dark|light`
-/// wins for tests; otherwise auto until config support is wired.
+/// wins for tests; otherwise `general.theme` from the user config, defaulting
+/// to auto. An unknown value warns once and falls back to auto.
 pub fn configured_choice() -> ThemeChoice {
-    env_override().unwrap_or(ThemeChoice::Auto)
+    if let Some(choice) = env_override() {
+        return choice;
+    }
+    let path = crate::data_dir().join("config.toml");
+    let Ok(config) = rex_explorer_core::config::GlobalConfig::load(&path) else {
+        return ThemeChoice::Auto;
+    };
+    let (choice, unknown) = parse_theme(&config.general.theme);
+    if unknown {
+        warn_unknown_theme(&config.general.theme);
+    }
+    choice
 }
 
 /// A render-time theme for pure render helpers: the env override when set,
@@ -279,6 +302,16 @@ mod tests {
         assert_eq!(parse_osc11(b"11;rgb:zz/00/00"), None);
         assert_eq!(parse_osc11(b"10;rgb:ffff/ffff/ffff"), None);
         assert_eq!(parse_osc11(b"11;rgb:ffff/ffff"), None);
+    }
+
+    #[test]
+    fn config_theme_values_parse_with_legacy_default_and_unknown_fallback() {
+        assert_eq!(parse_theme("auto"), (ThemeChoice::Auto, false));
+        assert_eq!(parse_theme("dark"), (ThemeChoice::Dark, false));
+        assert_eq!(parse_theme("light"), (ThemeChoice::Light, false));
+        assert_eq!(parse_theme("default"), (ThemeChoice::Auto, false));
+        assert_eq!(parse_theme(" LIGHT "), (ThemeChoice::Light, false));
+        assert_eq!(parse_theme("solarized"), (ThemeChoice::Auto, true));
     }
 
     #[test]
