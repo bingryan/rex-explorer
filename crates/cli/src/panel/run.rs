@@ -319,10 +319,14 @@ pub(crate) fn run_panel_with_client(
                 let mut ready_branch_effects: Vec<BranchMenuEffect> = Vec::new();
                 let mut ready_stash_effects: Vec<StashMenuEffect> = Vec::new();
                 let mut menu_dialog = MenuDialogState::new();
-                if mouse.is_some() {
-                    crate::mouse::spawn_input_reader(stop.clone(), input_tx.clone());
-                }
                 let mut appearance_probe = crate::appearance::AppearanceProbe::new(choice);
+                if mouse.is_some() {
+                    crate::mouse::spawn_input_reader(
+                        stop.clone(),
+                        input_tx.clone(),
+                        appearance_probe.pending_flag(),
+                    );
+                }
                 let mut git_palette = base_palette.with_theme(appearance_probe.theme());
                 if mouse.is_some() && appearance_probe.begin_query(std::time::Instant::now()) {
                     let _ = out.write_all(crate::appearance::QUERY_BACKGROUND);
@@ -457,7 +461,6 @@ pub(crate) fn run_panel_with_client(
                 );
                 let mut last_bg_view = view;
                 loop {
-                    appearance_probe.poll_timeout(std::time::Instant::now());
                     if TERMINATE.load(std::sync::atomic::Ordering::Relaxed) {
                         break;
                     }

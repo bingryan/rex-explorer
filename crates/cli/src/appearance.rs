@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// An 8-bit RGB triple.
@@ -345,16 +345,19 @@ pub fn theme_from_env() -> Option<Theme> {
 
 /// Tracks the current appearance and the in-flight OSC 11 query.
 ///
-/// `Auto` starts dark; a reply within [`QUERY_TIMEOUT`] may switch it to
-/// light. An unanswered query expires and keeps the current appearance.
-/// `begin_query` is called once at start and again on focus gain; each call
-/// that returns `true` means exactly one query must be written.
+/// `Auto` starts dark; any well-formed reply received while the query is
+/// pending switches the theme, however long the loop took to process it.
+/// The timeout only stops *waiting*: it clears pending (which also turns off
+/// the parser's OSC guard) and keeps the current appearance. `begin_query`
+/// is called once at start and again on focus gain; each call that returns
+/// `true` means exactly one query must be written.
 #[derive(Debug, Clone)]
 pub struct AppearanceProbe {
     choice: ThemeChoice,
     theme: Theme,
     pending: bool,
     deadline: Option<Instant>,
+    query_pending: Arc<AtomicBool>,
 }
 
 impl AppearanceProbe {
@@ -364,11 +367,17 @@ impl AppearanceProbe {
             theme: choice.initial_theme(),
             pending: false,
             deadline: None,
+            query_pending: Arc::new(AtomicBool::new(false)),
         }
     }
 
     pub fn theme(&self) -> Theme {
         self.theme
+    }
+
+    /// Shared flag the input parser checks before treating `ESC ]` as OSC.
+    pub fn pending_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.query_pending)
     }
 
     /// Start a query. Returns whether the caller must write
@@ -379,33 +388,34 @@ impl AppearanceProbe {
         }
         self.pending = true;
         self.deadline = Some(now + QUERY_TIMEOUT);
+        self.query_pending.store(true, Ordering::Relaxed);
         true
     }
 
-    /// Handle an OSC 11 reply. Returns `true` only when the appearance
-    /// actually changed (the caller redraws then).
-    pub fn on_background(&mut self, rgb: Rgb, now: Instant) -> bool {
+    /// Handle an OSC 11 reply. Returns `true` when the appearance or the
+    /// background RGB changed (the caller rebuilds palettes and redraws).
+    /// Any well-formed reply while pending is accepted, even if processing
+    /// happened after the wait timeout.
+    pub fn on_background(&mut self, rgb: Rgb, _now: Instant) -> bool {
         if self.choice != ThemeChoice::Auto || !self.pending {
-            return false;
-        }
-        if self.deadline.is_some_and(|deadline| now > deadline) {
-            self.pending = false;
-            self.deadline = None;
             return false;
         }
         self.pending = false;
         self.deadline = None;
+        self.query_pending.store(false, Ordering::Relaxed);
         let next = Theme::from_background(rgb);
-        let changed = next.appearance != self.theme.appearance;
+        let changed = next != self.theme;
         self.theme = next;
         changed
     }
 
-    /// Expire an unanswered query, keeping the current appearance.
+    /// Expire an unanswered query, keeping the current appearance and
+    /// turning off the parser's OSC guard.
     pub fn poll_timeout(&mut self, now: Instant) {
         if self.pending && self.deadline.is_some_and(|deadline| now >= deadline) {
             self.pending = false;
             self.deadline = None;
+            self.query_pending.store(false, Ordering::Relaxed);
         }
     }
 }
@@ -418,14 +428,33 @@ pub fn recv_with_timeout<T>(
     probe: &mut AppearanceProbe,
 ) -> Result<T, RecvTimeoutError> {
     let now = Instant::now();
-    probe.poll_timeout(now);
-    let wait = match (probe.pending, probe.deadline) {
-        (true, Some(deadline)) => timeout.min(deadline.saturating_duration_since(now)),
-        _ => timeout,
-    };
-    let result = rx.recv_timeout(wait);
-    probe.poll_timeout(Instant::now());
-    result
+    let mut wait = timeout;
+    if probe.pending {
+        let deadline = probe.deadline.unwrap_or(now);
+        if now >= deadline {
+            // The wait window elapsed, but do not expire a reply that is
+            // already queued: accept it and let the caller process it late.
+            match rx.try_recv() {
+                Ok(value) => return Ok(value),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    probe.poll_timeout(now);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    probe.poll_timeout(now);
+                    return Err(RecvTimeoutError::Disconnected);
+                }
+            }
+        } else {
+            wait = timeout.min(deadline.saturating_duration_since(now));
+        }
+    }
+    match rx.recv_timeout(wait) {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            probe.poll_timeout(Instant::now());
+            Err(error)
+        }
+    }
 }
 
 /// Warn once about an unknown `general.theme` value.
@@ -560,30 +589,60 @@ mod tests {
     }
 
     #[test]
-    fn probe_queries_once_and_redraws_only_on_appearance_change() {
+    fn probe_queries_once_and_redraws_on_appearance_or_background_change() {
         let now = Instant::now();
         let mut probe = AppearanceProbe::new(ThemeChoice::Auto);
         assert!(probe.begin_query(now), "initial query");
-        assert!(!probe.on_background((10, 10, 10), now), "same dark");
+        assert!(probe.on_background((10, 10, 10), now), "dark bg changed");
         assert!(
-            !probe.on_background((255, 255, 255), now),
+            !probe.on_background((10, 10, 10), now),
             "query already answered"
         );
 
-        // Focus gain emits exactly one query.
+        // Focus gain emits exactly one query; same RGB does not redraw.
         assert!(probe.begin_query(now + Duration::from_millis(10)));
-        assert!(probe.on_background((255, 255, 255), now + Duration::from_millis(20)));
-        assert_eq!(probe.theme().appearance(), Appearance::Light);
+        assert!(!probe.on_background((10, 10, 10), now + Duration::from_millis(20)));
 
+        // Same appearance, changed RGB redraws.
         assert!(probe.begin_query(now + Duration::from_millis(30)));
-        assert!(
-            !probe.on_background((250, 248, 240), now + Duration::from_millis(40)),
-            "same light appearance does not redraw"
-        );
+        assert!(probe.on_background((20, 20, 20), now + Duration::from_millis(40)));
 
+        // Light flip redraws; same white RGB does not.
         assert!(probe.begin_query(now + Duration::from_millis(50)));
-        assert!(probe.on_background((10, 10, 10), now + Duration::from_millis(60)));
+        assert!(probe.on_background((255, 255, 255), now + Duration::from_millis(60)));
+        assert_eq!(probe.theme().appearance(), Appearance::Light);
+        assert!(probe.begin_query(now + Duration::from_millis(70)));
+        assert!(!probe.on_background((255, 255, 255), now + Duration::from_millis(80)));
+
+        // Same light appearance, changed RGB redraws.
+        assert!(probe.begin_query(now + Duration::from_millis(90)));
+        assert!(probe.on_background((250, 248, 240), now + Duration::from_millis(100)));
+
+        assert!(probe.begin_query(now + Duration::from_millis(110)));
+        assert!(probe.on_background((10, 10, 10), now + Duration::from_millis(120)));
         assert_eq!(probe.theme().appearance(), Appearance::Dark);
+    }
+
+    #[test]
+    fn late_reply_while_pending_still_switches_to_light() {
+        let now = Instant::now();
+        let mut probe = AppearanceProbe::new(ThemeChoice::Auto);
+        assert!(probe.begin_query(now));
+        assert!(probe.on_background((255, 255, 255), now + Duration::from_secs(1)));
+        assert_eq!(probe.theme().appearance(), Appearance::Light);
+    }
+
+    #[test]
+    fn recv_does_not_expire_a_reply_already_received() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut probe = AppearanceProbe::new(ThemeChoice::Auto);
+        // Deadline already in the past, but the reply is queued.
+        assert!(probe.begin_query(Instant::now() - QUERY_TIMEOUT - Duration::from_secs(1)));
+        tx.send((255u8, 255u8, 255u8)).unwrap();
+        let received = recv_with_timeout(&rx, Duration::from_secs(1), &mut probe).unwrap();
+        assert_eq!(received, (255, 255, 255));
+        assert!(probe.on_background(received, Instant::now() + Duration::from_secs(1)));
+        assert_eq!(probe.theme().appearance(), Appearance::Light);
     }
 
     #[test]

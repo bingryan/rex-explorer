@@ -195,9 +195,34 @@ fn parse_sgr(payload: &[u8], final_byte: u8) -> Option<SgrEvent> {
 /// begin `ESC [ <` are dropped one at a time. A report split across two
 /// reads is kept in `pending` and completed by the next call, so a fast
 /// wheel burst never loses notches at read boundaries.
-#[derive(Default)]
 pub struct SgrReader {
     pending: Vec<u8>,
+    /// Shared with [`crate::appearance::AppearanceProbe`]: true only while an
+    /// OSC 11 query is in flight, so `ESC ]` is normal Alt+] input otherwise.
+    background_pending: Arc<AtomicBool>,
+}
+
+impl Default for SgrReader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// True while `after_bracket` could still be the payload of an OSC 11
+/// `rgb:`/`rgba:` reply: it must start with `11;` and only contain hex
+/// digits, `;`, `:`, `/`, and the lowercase `r`/`g`/`b` of `rgb`/`rgba`.
+fn osc_reply_prefix_allowed(after_bracket: &[u8]) -> bool {
+    const PREFIX: &[u8] = b"11;";
+    let checked = after_bracket.len().min(PREFIX.len());
+    if after_bracket[..checked] != PREFIX[..checked] {
+        return false;
+    }
+    after_bracket[checked..].iter().all(|byte| {
+        matches!(
+            *byte,
+            b'0'..=b'9' | b'a'..=b'f' | b'A'..=b'F' | b';' | b':' | b'/' | b'r' | b'g'
+        )
+    })
 }
 
 /// One parsed input before it is narrowed to clicks, scrolls, or panel
@@ -217,12 +242,73 @@ enum RawEvent {
     Background((u8, u8, u8)),
 }
 
+fn raw_to_panel(event: RawEvent) -> PanelInput {
+    match event {
+        RawEvent::LeftPress { x, y } => PanelInput::Click(Click {
+            row: y - 1,
+            col: x - 1,
+        }),
+        RawEvent::ShiftLeftPress { x, y } => PanelInput::ShiftClick(Click {
+            row: y - 1,
+            col: x - 1,
+        }),
+        RawEvent::Release => PanelInput::Release,
+        RawEvent::RightPress { x, y } => PanelInput::RightClick(Click {
+            row: y - 1,
+            col: x - 1,
+        }),
+        RawEvent::Move { x, y } => PanelInput::Hover(Click {
+            row: y - 1,
+            col: x - 1,
+        }),
+        RawEvent::Drag { x, y } => PanelInput::Drag(Click {
+            row: y - 1,
+            col: x - 1,
+        }),
+        RawEvent::Wheel(scroll) => PanelInput::Scroll(scroll),
+        RawEvent::Key(key) => PanelInput::Key(key),
+        RawEvent::Focus(gained) => PanelInput::Focus(gained),
+        RawEvent::Background(rgb) => PanelInput::Background(rgb),
+    }
+}
+
+fn raw_to_viewer(event: RawEvent) -> Option<ViewerInput> {
+    match event {
+        RawEvent::Wheel(scroll) => Some(ViewerInput::Scroll(scroll)),
+        RawEvent::Key(Key::Char('q')) | RawEvent::Key(Key::Escape) => Some(ViewerInput::Quit),
+        RawEvent::Background(rgb) => Some(ViewerInput::Background(rgb)),
+        RawEvent::Focus(gained) => Some(ViewerInput::Focus(gained)),
+        _ => None,
+    }
+}
+
 impl SgrReader {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_background_pending(Arc::new(AtomicBool::new(false)))
+    }
+
+    pub fn with_background_pending(background_pending: Arc<AtomicBool>) -> Self {
+        Self {
+            pending: Vec::new(),
+            background_pending,
+        }
+    }
+
+    /// Set the shared OSC-guard flag (tests and reader setup).
+    pub fn set_background_pending(&self, pending: bool) {
+        self.background_pending.store(pending, Ordering::Relaxed);
+    }
+
+    fn background_pending(&self) -> bool {
+        self.background_pending.load(Ordering::Relaxed)
     }
 
     fn parse_pending(&mut self) -> Vec<RawEvent> {
+        let allow_osc = self.background_pending();
+        self.parse_pending_inner(allow_osc)
+    }
+
+    fn parse_pending_inner(&mut self, allow_osc: bool) -> Vec<RawEvent> {
         let mut out = Vec::new();
         let mut i = 0usize;
         {
@@ -268,18 +354,22 @@ impl SgrReader {
                         i += 1;
                         continue;
                     }
-                    // OSC sequence (OSC 11 background reply, other OSC):
-                    // consume through BEL or ST so it never leaks as keys.
-                    if bytes.get(i + 1) == Some(&b']') {
+                    // OSC 11 background reply, only while a query is in
+                    // flight. Anything that cannot be part of `11;rgb:`/
+                    // `rgba:` aborts the scan and falls back to normal keys,
+                    // so Alt+] is never swallowed.
+                    if allow_osc && bytes.get(i + 1) == Some(&b']') {
                         let start = i + 2;
                         let mut end = None;
+                        let mut aborted = false;
                         let mut k = start;
                         while k < bytes.len() {
-                            if bytes[k] == 0x07 {
+                            let byte = bytes[k];
+                            if byte == 0x07 {
                                 end = Some((k, k + 1));
                                 break;
                             }
-                            if bytes[k] == 0x1b {
+                            if byte == 0x1b {
                                 if k + 1 >= bytes.len() {
                                     break;
                                 }
@@ -287,14 +377,26 @@ impl SgrReader {
                                     end = Some((k, k + 2));
                                     break;
                                 }
+                                aborted = true;
+                                break;
+                            }
+                            if !osc_reply_prefix_allowed(&bytes[start..=k]) {
+                                aborted = true;
+                                break;
                             }
                             k += 1;
+                        }
+                        if aborted {
+                            out.push(RawEvent::Key(Key::Escape));
+                            i += 1;
+                            continue;
                         }
                         if let Some((payload_end, next)) = end {
                             if let Some(rgb) =
                                 crate::appearance::parse_osc11(&bytes[start..payload_end])
                             {
                                 out.push(RawEvent::Background(rgb));
+                                self.background_pending.store(false, Ordering::Relaxed);
                             }
                             i = next;
                             continue;
@@ -302,6 +404,7 @@ impl SgrReader {
                         if bytes.len() - i <= 128 {
                             break;
                         }
+                        out.push(RawEvent::Key(Key::Escape));
                         i += 1;
                         continue;
                     }
@@ -385,6 +488,62 @@ impl SgrReader {
         out
     }
 
+    /// True when the pending bytes start with ESC and are either a lone
+    /// Escape or an incomplete, still-valid OSC 11 reply candidate. The
+    /// reader gives these the existing 40 ms lone-ESC timeout.
+    fn has_stalled_sequence(&self) -> bool {
+        if self.pending == [0x1b] {
+            return true;
+        }
+        if !self.background_pending()
+            || self.pending.len() < 2
+            || self.pending[0] != 0x1b
+            || self.pending[1] != b']'
+        {
+            return false;
+        }
+        let rest = &self.pending[2..];
+        let body = if rest.last() == Some(&0x1b) {
+            &rest[..rest.len() - 1]
+        } else {
+            rest
+        };
+        if body.contains(&0x1b) || body.contains(&0x07) {
+            return false;
+        }
+        osc_reply_prefix_allowed(body)
+    }
+
+    /// Abort a stalled lone ESC or partial OSC reply and emit what normal
+    /// key parsing would have produced. The query flag is left untouched.
+    fn take_stalled_inputs(&mut self) -> Vec<PanelInput> {
+        if self.pending == [0x1b] {
+            self.pending.clear();
+            return vec![PanelInput::Key(Key::Escape)];
+        }
+        if !self.has_stalled_sequence() {
+            return Vec::new();
+        }
+        self.parse_pending_inner(false)
+            .into_iter()
+            .map(raw_to_panel)
+            .collect()
+    }
+
+    fn take_stalled_viewer(&mut self) -> Vec<ViewerInput> {
+        if self.pending == [0x1b] {
+            self.pending.clear();
+            return vec![ViewerInput::Quit];
+        }
+        if !self.has_stalled_sequence() {
+            return Vec::new();
+        }
+        self.parse_pending_inner(false)
+            .into_iter()
+            .filter_map(raw_to_viewer)
+            .collect()
+    }
+
     fn feed(&mut self, bytes: &[u8]) -> Vec<SgrEvent> {
         self.pending.extend_from_slice(bytes);
         self.parse_pending()
@@ -446,83 +605,20 @@ impl SgrReader {
     /// Feed bytes from the tty and return viewer actions completed by this
     /// chunk. Plain `q` and Escape quit; mouse strings and CSI/SS3 sequences
     /// are parsed first so their leading ESC never counts as a quit. A lone
-    /// ESC stays pending until [`Self::flush_lone_escape`] resolves the
-    /// timeout.
+    /// ESC (or stalled partial OSC) stays pending until the reader's timeout
+    /// calls [`Self::take_stalled_viewer`].
     pub fn feed_viewer(&mut self, bytes: &[u8]) -> Vec<ViewerInput> {
         self.feed_raw(bytes)
             .into_iter()
-            .filter_map(|event| match event {
-                RawEvent::Wheel(scroll) => Some(ViewerInput::Scroll(scroll)),
-                RawEvent::Key(Key::Char('q')) | RawEvent::Key(Key::Escape) => {
-                    Some(ViewerInput::Quit)
-                }
-                RawEvent::Background(rgb) => Some(ViewerInput::Background(rgb)),
-                RawEvent::Focus(gained) => Some(ViewerInput::Focus(gained)),
-                _ => None,
-            })
+            .filter_map(raw_to_viewer)
             .collect()
-    }
-
-    /// True when the only pending byte is a lone ESC, which may be the start
-    /// of a split sequence or the Escape key itself. The reader waits a short
-    /// moment for a second byte before treating it as Escape.
-    fn has_lone_escape(&self) -> bool {
-        self.pending == [0x1b]
-    }
-
-    /// Emit the pending lone ESC as the Escape key and clear it.
-    fn take_lone_escape(&mut self) -> Option<PanelInput> {
-        if self.has_lone_escape() {
-            self.pending.clear();
-            Some(PanelInput::Key(Key::Escape))
-        } else {
-            None
-        }
-    }
-
-    /// Resolve a pending lone ESC as the viewer's quit key once the split-
-    /// sequence timeout has elapsed.
-    fn flush_lone_escape(&mut self) -> Option<ViewerInput> {
-        match self.take_lone_escape()? {
-            PanelInput::Key(Key::Escape) => Some(ViewerInput::Quit),
-            _ => None,
-        }
     }
 
     /// Feed bytes from the tty and return both left presses and wheel
     /// notches, in arrival order. Used by the panel, which takes clicks on
     /// its rows and the wheel on its scrollable workspace content.
     pub fn feed_inputs(&mut self, bytes: &[u8]) -> Vec<PanelInput> {
-        self.feed_raw(bytes)
-            .into_iter()
-            .map(|event| match event {
-                RawEvent::LeftPress { x, y } => PanelInput::Click(Click {
-                    row: y - 1,
-                    col: x - 1,
-                }),
-                RawEvent::ShiftLeftPress { x, y } => PanelInput::ShiftClick(Click {
-                    row: y - 1,
-                    col: x - 1,
-                }),
-                RawEvent::Release => PanelInput::Release,
-                RawEvent::RightPress { x, y } => PanelInput::RightClick(Click {
-                    row: y - 1,
-                    col: x - 1,
-                }),
-                RawEvent::Move { x, y } => PanelInput::Hover(Click {
-                    row: y - 1,
-                    col: x - 1,
-                }),
-                RawEvent::Drag { x, y } => PanelInput::Drag(Click {
-                    row: y - 1,
-                    col: x - 1,
-                }),
-                RawEvent::Wheel(scroll) => PanelInput::Scroll(scroll),
-                RawEvent::Key(key) => PanelInput::Key(key),
-                RawEvent::Focus(gained) => PanelInput::Focus(gained),
-                RawEvent::Background(rgb) => PanelInput::Background(rgb),
-            })
-            .collect()
+        self.feed_raw(bytes).into_iter().map(raw_to_panel).collect()
     }
 
     /// Every complete left-press in `bytes`, in order. Incomplete trailing
@@ -764,6 +860,7 @@ fn drain_tty_motion(parser: &mut SgrReader, sink: &std::sync::mpsc::Sender<Panel
 pub fn spawn_input_reader_with_drain(
     stop: Arc<AtomicBool>,
     sink: std::sync::mpsc::Sender<PanelInput>,
+    background_pending: Arc<AtomicBool>,
 ) -> InputDrainer {
     let (wake_rx, wake_tx) = UnixStream::pair().expect("input wake socket");
     let shared = Arc::new(InputDrainShared {
@@ -775,7 +872,7 @@ pub fn spawn_input_reader_with_drain(
     std::thread::spawn(move || {
         let mut buf = [0u8; 256];
         let mut wake_buf = [0u8; 64];
-        let mut parser = SgrReader::new();
+        let mut parser = SgrReader::with_background_pending(background_pending);
         while !stop.load(Ordering::Relaxed) {
             let requested = {
                 let phase = reader_shared
@@ -804,7 +901,11 @@ pub fn spawn_input_reader_with_drain(
             }
             // A lone ESC could be the Escape key or the first byte of a split
             // arrow/report sequence; give the rest 40 ms to arrive.
-            let timeout = if parser.has_lone_escape() { 40 } else { -1 };
+            let timeout = if parser.has_stalled_sequence() {
+                40
+            } else {
+                -1
+            };
             let mut fds = [
                 libc::pollfd {
                     fd: libc::STDIN_FILENO,
@@ -827,10 +928,10 @@ pub fn spawn_input_reader_with_drain(
                 break;
             }
             if ready == 0 {
-                if let Some(escape) = parser.take_lone_escape()
-                    && sink.send(escape).is_err()
-                {
-                    return;
+                for input in parser.take_stalled_inputs() {
+                    if sink.send(input).is_err() {
+                        return;
+                    }
                 }
                 continue;
             }
@@ -866,15 +967,19 @@ pub fn spawn_input_reader_with_drain(
 /// Spawn a thread that reads stdin and sends clicks and wheel notches
 /// through `sink`, for the panel's workspace content. Same reader loop as
 /// [`spawn_reader`], with one channel carrying both event kinds.
-pub fn spawn_input_reader(stop: Arc<AtomicBool>, sink: std::sync::mpsc::Sender<PanelInput>) {
+pub fn spawn_input_reader(
+    stop: Arc<AtomicBool>,
+    sink: std::sync::mpsc::Sender<PanelInput>,
+    background_pending: Arc<AtomicBool>,
+) {
     std::thread::spawn(move || {
         let mut buf = [0u8; 256];
-        let mut parser = SgrReader::new();
+        let mut parser = SgrReader::with_background_pending(background_pending);
         while !stop.load(Ordering::Relaxed) {
             // A lone ESC could be the Escape key or the first byte of a split
             // arrow/report sequence. Give the rest 40 ms to arrive, then emit
             // it instead of leaving it stuck until some unrelated key.
-            if parser.has_lone_escape() {
+            if parser.has_stalled_sequence() {
                 let mut pfd = libc::pollfd {
                     fd: libc::STDIN_FILENO,
                     events: libc::POLLIN,
@@ -884,10 +989,10 @@ pub fn spawn_input_reader(stop: Arc<AtomicBool>, sink: std::sync::mpsc::Sender<P
                 // writes its `revents`; `pfd` is a valid local for the call.
                 let ready = unsafe { libc::poll(&mut pfd, 1, 40) };
                 if ready == 0 {
-                    if let Some(escape) = parser.take_lone_escape()
-                        && sink.send(escape).is_err()
-                    {
-                        return;
+                    for input in parser.take_stalled_inputs() {
+                        if sink.send(input).is_err() {
+                            return;
+                        }
                     }
                     continue;
                 }
@@ -923,15 +1028,19 @@ pub fn spawn_input_reader(stop: Arc<AtomicBool>, sink: std::sync::mpsc::Sender<P
 /// requests through `sink`. A lone ESC gets the same 40 ms wait as the panel
 /// reader so Escape quits immediately while a split mouse report is still
 /// parsed as a report.
-pub fn spawn_viewer_reader(stop: Arc<AtomicBool>, sink: std::sync::mpsc::Sender<ViewerInput>) {
+pub fn spawn_viewer_reader(
+    stop: Arc<AtomicBool>,
+    sink: std::sync::mpsc::Sender<ViewerInput>,
+    background_pending: Arc<AtomicBool>,
+) {
     std::thread::spawn(move || {
         let mut buf = [0u8; 256];
-        let mut parser = SgrReader::new();
+        let mut parser = SgrReader::with_background_pending(background_pending);
         while !stop.load(Ordering::Relaxed) {
             // A lone ESC could be the Escape key or the first byte of a split
             // SGR report or CSI sequence. Give the rest 40 ms to arrive,
             // then treat it as the quit key.
-            if parser.has_lone_escape() {
+            if parser.has_stalled_sequence() {
                 let mut pfd = libc::pollfd {
                     fd: libc::STDIN_FILENO,
                     events: libc::POLLIN,
@@ -941,10 +1050,10 @@ pub fn spawn_viewer_reader(stop: Arc<AtomicBool>, sink: std::sync::mpsc::Sender<
                 // writes its `revents`; `pfd` is a valid local for the call.
                 let ready = unsafe { libc::poll(&mut pfd, 1, 40) };
                 if ready == 0 {
-                    if let Some(quit) = parser.flush_lone_escape()
-                        && sink.send(quit).is_err()
-                    {
-                        return;
+                    for input in parser.take_stalled_viewer() {
+                        if sink.send(input).is_err() {
+                            return;
+                        }
                     }
                     continue;
                 }
@@ -1103,9 +1212,9 @@ mod tests {
     fn viewer_resolves_a_lone_escape_as_quit_but_keeps_split_reports() {
         let mut parser = SgrReader::new();
         assert!(parser.feed_viewer(b"\x1b").is_empty());
-        assert!(parser.has_lone_escape());
-        assert_eq!(parser.flush_lone_escape(), Some(ViewerInput::Quit));
-        assert!(parser.flush_lone_escape().is_none());
+        assert!(parser.has_stalled_sequence());
+        assert_eq!(parser.take_stalled_viewer(), vec![ViewerInput::Quit]);
+        assert!(parser.take_stalled_viewer().is_empty());
 
         let mut split = SgrReader::new();
         assert!(split.feed_viewer(b"\x1b").is_empty());
@@ -1257,55 +1366,61 @@ mod tests {
     fn a_lone_escape_flushes_as_escape_without_waiting_for_another_key() {
         let mut parser = SgrReader::new();
         assert!(parser.feed_inputs(b"\x1b").is_empty());
-        assert!(parser.has_lone_escape());
+        assert!(parser.has_stalled_sequence());
         assert_eq!(
-            parser.take_lone_escape(),
-            Some(PanelInput::Key(Key::Escape))
+            parser.take_stalled_inputs(),
+            vec![PanelInput::Key(Key::Escape)]
         );
-        assert!(!parser.has_lone_escape());
-        assert_eq!(parser.take_lone_escape(), None);
+        assert!(!parser.has_stalled_sequence());
+        assert!(parser.take_stalled_inputs().is_empty());
         // A pending escape followed by a report byte is still a key + input,
         // and a split CSI sequence is never mistaken for a lone escape.
         assert!(parser.feed_inputs(b"\x1b[").is_empty());
-        assert!(!parser.has_lone_escape());
+        assert!(!parser.has_stalled_sequence());
         assert_eq!(parser.feed_inputs(b"A"), vec![PanelInput::Key(Key::Up)]);
     }
 
+    fn pending_parser() -> SgrReader {
+        let parser = SgrReader::new();
+        parser.set_background_pending(true);
+        parser
+    }
+
     #[test]
-    fn osc11_replies_parse_as_background_and_never_leak_as_keys() {
+    fn osc11_replies_parse_as_background_only_while_a_query_is_pending() {
         // BEL-terminated 4-digit channels.
-        let mut parser = SgrReader::new();
+        let mut parser = pending_parser();
         assert_eq!(
             parser.feed_inputs(b"\x1b]11;rgb:0a0a/0a0a/0a0a\x07"),
             vec![PanelInput::Background((10, 10, 10))]
         );
         // ST-terminated, 1-digit channels.
-        let mut parser = SgrReader::new();
+        let mut parser = pending_parser();
         assert_eq!(
             parser.feed_inputs(b"\x1b]11;rgb:f/f/f\x1b\\"),
             vec![PanelInput::Background((255, 255, 255))]
         );
         // 2-digit channels.
-        let mut parser = SgrReader::new();
+        let mut parser = pending_parser();
         assert_eq!(
             parser.feed_inputs(b"\x1b]11;rgb:fa/f8/f0\x07"),
             vec![PanelInput::Background((250, 248, 240))]
         );
         // rgba: alpha is ignored.
-        let mut parser = SgrReader::new();
+        let mut parser = pending_parser();
         assert_eq!(
             parser.feed_inputs(b"\x1b]11;rgba:fdf6/e3e3/ffff/ffff\x07"),
             vec![PanelInput::Background((253, 227, 255))]
         );
         // A reply split across reads still parses, and nothing becomes a key.
-        let mut parser = SgrReader::new();
+        let mut parser = pending_parser();
         assert!(parser.feed_inputs(b"\x1b]11;rgb:ffff/ff").is_empty());
         assert_eq!(
             parser.feed_inputs(b"ff/ffff\x1b\\"),
             vec![PanelInput::Background((255, 255, 255))]
         );
         // Garbage after a reply is parsed as the next input, not swallowed.
-        let mut parser = SgrReader::new();
+        let mut parser = pending_parser();
         assert_eq!(
             parser.feed_inputs(b"\x1b]11;rgb:ffff/ffff/ffff\x07x"),
             vec![
@@ -1313,17 +1428,135 @@ mod tests {
                 PanelInput::Key(Key::Char('x')),
             ]
         );
-        // Malformed replies are consumed, never emitted as key events.
-        let mut parser = SgrReader::new();
-        assert_eq!(
-            parser.feed_inputs(b"\x1b]11;rgb:zz/00/00\x07a"),
-            vec![PanelInput::Key(Key::Char('a'))]
-        );
         // The viewer reader also parses them and does not mistake them for q.
-        let mut parser = SgrReader::new();
+        let mut parser = pending_parser();
         assert_eq!(
             parser.feed_viewer(b"\x1b]11;rgb:ffff/ffff/ffff\x07"),
             vec![ViewerInput::Background((255, 255, 255))]
+        );
+    }
+
+    #[test]
+    fn alt_bracket_without_a_pending_query_does_not_swallow_input() {
+        let mut parser = SgrReader::new();
+        assert_eq!(
+            parser.feed_inputs(b"\x1b]"),
+            vec![
+                PanelInput::Key(Key::Escape),
+                PanelInput::Key(Key::Char(']')),
+            ]
+        );
+        assert_eq!(
+            parser.feed_inputs(b"jjk\r"),
+            vec![
+                PanelInput::Key(Key::Char('j')),
+                PanelInput::Key(Key::Char('j')),
+                PanelInput::Key(Key::Char('k')),
+                PanelInput::Key(Key::Enter),
+            ]
+        );
+    }
+
+    #[test]
+    fn alt_bracket_while_pending_aborts_on_non_reply_bytes() {
+        let mut parser = pending_parser();
+        assert_eq!(
+            parser.feed_inputs(b"\x1b]jjk\r"),
+            vec![
+                PanelInput::Key(Key::Escape),
+                PanelInput::Key(Key::Char(']')),
+                PanelInput::Key(Key::Char('j')),
+                PanelInput::Key(Key::Char('j')),
+                PanelInput::Key(Key::Char('k')),
+                PanelInput::Key(Key::Enter),
+            ]
+        );
+    }
+
+    #[test]
+    fn pending_query_parses_keys_around_a_split_reply_and_clears_after_reply() {
+        let mut parser = pending_parser();
+        assert_eq!(
+            parser.feed_inputs(b"j\x1b]11;rgb:ffff/ff"),
+            vec![PanelInput::Key(Key::Char('j'))]
+        );
+        assert_eq!(
+            parser.feed_inputs(b"ff/ffff\x07k"),
+            vec![
+                PanelInput::Background((255, 255, 255)),
+                PanelInput::Key(Key::Char('k')),
+            ]
+        );
+        // The reply cleared the pending flag, so ESC ] is normal input again.
+        assert_eq!(
+            parser.feed_inputs(b"\x1b]"),
+            vec![
+                PanelInput::Key(Key::Escape),
+                PanelInput::Key(Key::Char(']')),
+            ]
+        );
+    }
+
+    #[test]
+    fn pending_query_aborts_garbage_after_the_prefix() {
+        let mut parser = pending_parser();
+        assert_eq!(
+            parser.feed_inputs(b"\x1b]11;x"),
+            vec![
+                PanelInput::Key(Key::Escape),
+                PanelInput::Key(Key::Char(']')),
+                PanelInput::Key(Key::Char('1')),
+                PanelInput::Key(Key::Char('1')),
+                PanelInput::Key(Key::Char(';')),
+                PanelInput::Key(Key::Char('x')),
+            ]
+        );
+        // A malformed reply byte also falls back to keys instead of swallowing.
+        let mut parser = pending_parser();
+        assert_eq!(
+            parser.feed_inputs(b"\x1b]11;rgb:zz\x07a"),
+            vec![
+                PanelInput::Key(Key::Escape),
+                PanelInput::Key(Key::Char(']')),
+                PanelInput::Key(Key::Char('1')),
+                PanelInput::Key(Key::Char('1')),
+                PanelInput::Key(Key::Char(';')),
+                PanelInput::Key(Key::Char('r')),
+                PanelInput::Key(Key::Char('g')),
+                PanelInput::Key(Key::Char('b')),
+                PanelInput::Key(Key::Char(':')),
+                PanelInput::Key(Key::Char('z')),
+                PanelInput::Key(Key::Char('z')),
+                PanelInput::Key(Key::Char('a')),
+            ]
+        );
+    }
+
+    #[test]
+    fn stalled_partial_osc_falls_back_to_normal_keys_while_query_stays_pending() {
+        let mut parser = pending_parser();
+        assert!(parser.feed_inputs(b"\x1b]11;rgb:ff").is_empty());
+        assert!(parser.has_stalled_sequence());
+        assert_eq!(
+            parser.take_stalled_inputs(),
+            vec![
+                PanelInput::Key(Key::Escape),
+                PanelInput::Key(Key::Char(']')),
+                PanelInput::Key(Key::Char('1')),
+                PanelInput::Key(Key::Char('1')),
+                PanelInput::Key(Key::Char(';')),
+                PanelInput::Key(Key::Char('r')),
+                PanelInput::Key(Key::Char('g')),
+                PanelInput::Key(Key::Char('b')),
+                PanelInput::Key(Key::Char(':')),
+                PanelInput::Key(Key::Char('f')),
+                PanelInput::Key(Key::Char('f')),
+            ]
+        );
+        // The query is still pending, so a real reply still parses.
+        assert_eq!(
+            parser.feed_inputs(b"\x1b]11;rgb:ffff/ffff/ffff\x07"),
+            vec![PanelInput::Background((255, 255, 255))]
         );
     }
 

@@ -1130,11 +1130,15 @@ pub fn run(path: &Path, root: Option<&Path>, diff: bool) -> anyhow::Result<()> {
     let _echo_off = mouse.is_none().then(EchoOff::enable).flatten();
     let scroll_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (input_tx, input_rx) = std::sync::mpsc::channel::<crate::mouse::ViewerInput>();
-    if interactive {
-        crate::mouse::spawn_viewer_reader(scroll_stop.clone(), input_tx);
-    }
     let choice = crate::appearance::configured_choice();
     let mut appearance_probe = crate::appearance::AppearanceProbe::new(choice);
+    if interactive {
+        crate::mouse::spawn_viewer_reader(
+            scroll_stop.clone(),
+            input_tx,
+            appearance_probe.pending_flag(),
+        );
+    }
     let mut theme = appearance_probe.theme();
     if interactive && appearance_probe.begin_query(std::time::Instant::now()) {
         let mut query_out = std::io::stdout();

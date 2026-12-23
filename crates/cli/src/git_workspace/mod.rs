@@ -2804,10 +2804,14 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
     let _mouse = crate::mouse::MouseMode::enable()?;
     let stop = Arc::new(AtomicBool::new(false));
     let (input_tx, input_rx) = std::sync::mpsc::channel::<crate::mouse::PanelInput>();
-    let input_drain = crate::mouse::spawn_input_reader_with_drain(stop.clone(), input_tx);
-    let mut queued_inputs = std::collections::VecDeque::new();
     let choice = crate::appearance::configured_choice();
     let mut appearance_probe = crate::appearance::AppearanceProbe::new(choice);
+    let input_drain = crate::mouse::spawn_input_reader_with_drain(
+        stop.clone(),
+        input_tx,
+        appearance_probe.pending_flag(),
+    );
+    let mut queued_inputs = std::collections::VecDeque::new();
     let mut theme = appearance_probe.theme();
     // SAFETY: the handler only stores to an atomic.
     unsafe {
