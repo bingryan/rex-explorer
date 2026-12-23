@@ -1304,6 +1304,7 @@ fn paint_workspace_diff(
         limit,
         color,
         &marks,
+        palette.theme(),
     )
     .into_iter()
     .map(|line| crate::viewer::clip_line(&line, width))
@@ -1662,10 +1663,17 @@ fn compare_preview_rows(
     match &preview.file {
         Some(diff) => {
             let color = palette.depth() != ColorDepth::None;
-            crate::viewer::paint_diff_rows(&diff.header_path(), &diff.lines, 0, max_rows, color)
-                .into_iter()
-                .map(|line| crate::viewer::clip_line(&line, width))
-                .collect()
+            crate::viewer::paint_diff_rows(
+                &diff.header_path(),
+                &diff.lines,
+                0,
+                max_rows,
+                color,
+                palette.theme(),
+            )
+            .into_iter()
+            .map(|line| crate::viewer::clip_line(&line, width))
+            .collect()
         }
         None => vec![palette.dim(&truncate_plain("No diff to show", width))],
     }
@@ -2162,10 +2170,17 @@ fn branch_compare_preview_rows(
     match &preview.file {
         Some(diff) => {
             let color = palette.depth() != ColorDepth::None;
-            crate::viewer::paint_diff_rows(&diff.header_path(), &diff.lines, 0, max_rows, color)
-                .into_iter()
-                .map(|line| crate::viewer::clip_line(&line, width))
-                .collect()
+            crate::viewer::paint_diff_rows(
+                &diff.header_path(),
+                &diff.lines,
+                0,
+                max_rows,
+                color,
+                palette.theme(),
+            )
+            .into_iter()
+            .map(|line| crate::viewer::clip_line(&line, width))
+            .collect()
         }
         None => vec![palette.dim(&truncate_plain("No diff to show", width))],
     }
@@ -4029,6 +4044,7 @@ fn commit_body(
                 offset,
                 count,
                 color,
+                palette.theme(),
             );
             for (index, line) in painted.into_iter().enumerate() {
                 preview_cache.push((start + index, crate::viewer::clip_line(&line, width)));
@@ -4339,10 +4355,17 @@ fn history_preview_rows(
     match &preview.file {
         Some(diff) => {
             let color = palette.depth() != ColorDepth::None;
-            crate::viewer::paint_diff_rows(&diff.header_path(), &diff.lines, 0, max_rows, color)
-                .into_iter()
-                .map(|line| crate::viewer::clip_line(&line, width))
-                .collect()
+            crate::viewer::paint_diff_rows(
+                &diff.header_path(),
+                &diff.lines,
+                0,
+                max_rows,
+                color,
+                palette.theme(),
+            )
+            .into_iter()
+            .map(|line| crate::viewer::clip_line(&line, width))
+            .collect()
         }
         None => vec![palette.dim(&truncate_plain("No diff to show", width))],
     }
@@ -4537,8 +4560,14 @@ fn blob_body(state: &GitWorkspaceState, cols: usize, rows: usize, palette: Palet
                     _ => String::new(),
                 };
                 let color = palette.depth() != ColorDepth::None;
-                let painted =
-                    crate::viewer::highlight_lines(&rel, &lines, scroll, max_lines, color);
+                let painted = crate::viewer::highlight_lines(
+                    &rel,
+                    &lines,
+                    scroll,
+                    max_lines,
+                    color,
+                    palette.theme(),
+                );
                 for (offset, line) in painted.into_iter().enumerate() {
                     let number = scroll + offset + 1;
                     let gutter = palette.dim(&format!("{number:>4} "));
@@ -4852,7 +4881,14 @@ fn blame_body(
                 .map(|line| sanitize_terminal_line(&line.content))
                 .collect();
             let color = palette.depth() != ColorDepth::None;
-            let painted = crate::viewer::highlight_lines(&rel, &contents, scroll, max_lines, color);
+            let painted = crate::viewer::highlight_lines(
+                &rel,
+                &contents,
+                scroll,
+                max_lines,
+                color,
+                palette.theme(),
+            );
             let gutter_width = blame_gutter_width(state, cols);
             let code_width = width.saturating_sub(gutter_width + 2);
             for (offset, code) in painted.into_iter().enumerate() {
@@ -5244,6 +5280,7 @@ fn stash_body(
                 offset,
                 count,
                 color,
+                palette.theme(),
             );
             for (index, line) in painted.into_iter().enumerate() {
                 preview_cache.push((start + index, crate::viewer::clip_line(&line, width)));

@@ -322,6 +322,56 @@ fn by_name(name: &str) -> Option<Icon> {
     })
 }
 
+/// Every icon and window-logo mark RGB, for exhaustive adaptation tests.
+#[cfg(test)]
+pub(crate) fn all_icon_rgbs() -> Vec<(u8, u8, u8)> {
+    let mut all = vec![
+        FOLDER.rgb,
+        FOLDER_OPEN.rgb,
+        DEFAULT.rgb,
+        PY.rgb,
+        JAVA.rgb,
+        KT.rgb,
+        JS.rgb,
+        TS.rgb,
+        JSON.rgb,
+        MD.rgb,
+        HTML.rgb,
+        CSS.rgb,
+        GO.rgb,
+        RS.rgb,
+        C.rgb,
+        CPP.rgb,
+        SH.rgb,
+        CONF.rgb,
+        XML.rgb,
+        LOCK.rgb,
+        IMG.rgb,
+        PDF.rgb,
+        ZIP.rgb,
+        GIT.rgb,
+        DOCKER.rgb,
+        RB.rgb,
+        PHP.rgb,
+        LUA.rgb,
+        SQL.rgb,
+        SWIFT.rgb,
+        TXT.rgb,
+        CSV.rgb,
+        VIM.rgb,
+        SCALA.rgb,
+        CS.rgb,
+        BAZEL.rgb,
+        VUE.rgb,
+    ];
+    for logo in WindowLogo::ALL {
+        if let Some(mark) = logo.mark() {
+            all.push(mark.rgb);
+        }
+    }
+    all
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

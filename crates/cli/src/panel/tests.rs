@@ -18,6 +18,106 @@ fn blocks() -> HashMap<String, BlockRecord> {
     .unwrap()
 }
 
+/// Serializes tests that set `REX_EXPLORER_APPEARANCE`.
+static APPEARANCE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct AppearanceEnvGuard {
+    previous: Option<std::ffi::OsString>,
+}
+
+impl AppearanceEnvGuard {
+    fn set(value: Option<&str>) -> Self {
+        let previous = std::env::var_os("REX_EXPLORER_APPEARANCE");
+        unsafe {
+            match value {
+                Some(value) => std::env::set_var("REX_EXPLORER_APPEARANCE", value),
+                None => std::env::remove_var("REX_EXPLORER_APPEARANCE"),
+            }
+        }
+        Self { previous }
+    }
+}
+
+impl Drop for AppearanceEnvGuard {
+    fn drop(&mut self) {
+        unsafe {
+            match &self.previous {
+                Some(value) => std::env::set_var("REX_EXPLORER_APPEARANCE", value),
+                None => std::env::remove_var("REX_EXPLORER_APPEARANCE"),
+            }
+        }
+    }
+}
+
+fn sgr_uses_code(text: &str, code: &str) -> bool {
+    text.match_indices("\x1b[").any(|(start, _)| {
+        let rest = &text[start + 2..];
+        let Some(end) = rest.find('m') else {
+            return false;
+        };
+        rest[..end].split(';').any(|part| part == code)
+    })
+}
+
+#[test]
+fn light_appearance_snapshot_adapts_icons_and_has_no_bright_white() {
+    let _lock = APPEARANCE_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let model = PanelModel {
+        sessions: Some(Vec::new()),
+        projects: Vec::new(),
+        selected_name: None,
+        selected: None,
+        view: PanelView::Files,
+        files: FileTree {
+            root: Some(std::path::PathBuf::from("/tmp")),
+            rows: vec![FileRow {
+                rel: "app.js".to_string(),
+                path: std::path::PathBuf::from("/tmp/app.js"),
+                is_dir: false,
+                depth: 0,
+                open: false,
+                is_symlink: false,
+                executable: false,
+                size: Some(10),
+                dir_size: None,
+                ignored: false,
+            }],
+            ..FileTree::default()
+        },
+        git: GitHeader::default(),
+    };
+    let dark = {
+        let _guard = AppearanceEnvGuard::set(None);
+        render_panel_frame(&model, true, 72, &HashSet::new()).text
+    };
+    let light = {
+        let _guard = AppearanceEnvGuard::set(Some("light"));
+        render_panel_frame(&model, true, 72, &HashSet::new()).text
+    };
+    assert!(
+        dark.contains("\x1b[38;2;217;180;44m"),
+        "dark keeps the dark-tuned JS yellow: {dark}"
+    );
+    assert!(
+        !light.contains("\x1b[38;2;217;180;44m"),
+        "light adapts the JS yellow: {light}"
+    );
+    assert!(
+        !sgr_uses_code(&light, "97"),
+        "no bright white in light: {light}"
+    );
+    assert!(
+        light.contains("\x1b[1;39m"),
+        "toolbar uses default fg: {light}"
+    );
+    assert!(
+        sgr_uses_code(&dark, "39"),
+        "toolbar uses default fg in dark too: {dark}"
+    );
+}
+
 #[test]
 fn panel_side_roundtrips_through_the_session_file() {
     let dir = tempfile::tempdir().unwrap();

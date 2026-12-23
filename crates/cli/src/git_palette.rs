@@ -185,7 +185,12 @@ impl Palette {
         self.depth
     }
 
-    fn truecolor(rgb: (u8, u8, u8), bold: bool) -> String {
+    fn truecolor(self, rgb: (u8, u8, u8), bold: bool, text: bool) -> String {
+        let rgb = if text {
+            self.theme.text_rgb(rgb)
+        } else {
+            self.theme.icon_rgb(rgb)
+        };
         let (r, g, b) = rgb;
         if bold {
             format!("1;38;2;{r};{g};{b}")
@@ -200,50 +205,50 @@ impl Palette {
             Style::Bold => Some("1".to_string()),
             Style::Dim => Some("2".to_string()),
             Style::Meta => Some(match self.depth {
-                ColorDepth::TrueColor => Self::truecolor(META_RGB, false),
+                ColorDepth::TrueColor => self.truecolor(META_RGB, false, true),
                 _ => "2".to_string(),
             }),
             Style::Accent => Some(match self.depth {
-                ColorDepth::TrueColor => Self::truecolor(ACCENT_RGB, false),
+                ColorDepth::TrueColor => self.truecolor(ACCENT_RGB, false, true),
                 _ => "36".to_string(),
             }),
             Style::SelectedBar => Some(match self.depth {
-                ColorDepth::TrueColor => Self::truecolor(SELECTED_BAR_RGB, false),
+                ColorDepth::TrueColor => self.truecolor(SELECTED_BAR_RGB, false, false),
                 _ => "35".to_string(),
             }),
             Style::Lane(lane) => Some(match self.depth {
                 ColorDepth::TrueColor => {
                     let index = lane as usize % LANE_RGB.len();
-                    Self::truecolor(LANE_RGB[index], false)
+                    self.truecolor(LANE_RGB[index], false, false)
                 }
                 _ => LANE_ANSI[lane as usize % LANE_ANSI.len()].to_string(),
             }),
             Style::Branch { head } => Some(match self.depth {
-                ColorDepth::TrueColor => Self::truecolor(BRANCH_RGB, head),
+                ColorDepth::TrueColor => self.truecolor(BRANCH_RGB, head, true),
                 _ if head => "1;36".to_string(),
                 _ => "36".to_string(),
             }),
             Style::Remote => Some(match self.depth {
-                ColorDepth::TrueColor => Self::truecolor(REMOTE_RGB, false),
+                ColorDepth::TrueColor => self.truecolor(REMOTE_RGB, false, true),
                 _ => "2".to_string(),
             }),
             Style::Upstream => Some(match self.depth {
-                ColorDepth::TrueColor => Self::truecolor(REMOTE_RGB, false),
+                ColorDepth::TrueColor => self.truecolor(REMOTE_RGB, false, true),
                 _ => "35".to_string(),
             }),
             Style::Tag => Some(match self.depth {
-                ColorDepth::TrueColor => Self::truecolor(TAG_RGB, false),
+                ColorDepth::TrueColor => self.truecolor(TAG_RGB, false, true),
                 _ => "33".to_string(),
             }),
             Style::Author(name) => Some(match self.depth {
                 ColorDepth::TrueColor => {
                     let index = author_lane_index(name);
-                    Self::truecolor(LANE_RGB[index], false)
+                    self.truecolor(LANE_RGB[index], false, true)
                 }
                 _ => "2".to_string(),
             }),
             Style::Sha => Some(match self.depth {
-                ColorDepth::TrueColor => Self::truecolor(SHA_RGB, false),
+                ColorDepth::TrueColor => self.truecolor(SHA_RGB, false, true),
                 _ => "2".to_string(),
             }),
             Style::Change(kind) => {
@@ -258,23 +263,23 @@ impl Palette {
                     _ => (META_RGB, "2"),
                 };
                 Some(match self.depth {
-                    ColorDepth::TrueColor => Self::truecolor(rgb, true),
+                    ColorDepth::TrueColor => self.truecolor(rgb, true, true),
                     _ => format!("1;{ansi}"),
                 })
             }
             Style::Plus => Some(match self.depth {
-                ColorDepth::TrueColor => Self::truecolor(PLUS_RGB, false),
+                ColorDepth::TrueColor => self.truecolor(PLUS_RGB, false, true),
                 _ => "32".to_string(),
             }),
             Style::Minus => Some(match self.depth {
-                ColorDepth::TrueColor => Self::truecolor(MINUS_RGB, false),
+                ColorDepth::TrueColor => self.truecolor(MINUS_RGB, false, true),
                 _ => "31".to_string(),
             }),
             Style::Notice(kind) => Some(match self.depth {
                 ColorDepth::TrueColor => match kind {
-                    NoticeKind::Success => Self::truecolor(ADD_RGB, false),
-                    NoticeKind::Error => Self::truecolor(MINUS_RGB, false),
-                    NoticeKind::Waiting => Self::truecolor(MOD_RGB, false),
+                    NoticeKind::Success => self.truecolor(ADD_RGB, false, true),
+                    NoticeKind::Error => self.truecolor(MINUS_RGB, false, true),
+                    NoticeKind::Waiting => self.truecolor(MOD_RGB, false, true),
                 },
                 ColorDepth::Ansi16 => match kind {
                     NoticeKind::Success => "32".to_string(),
@@ -416,6 +421,25 @@ impl Palette {
         out.push('…');
         out
     }
+}
+
+/// Palette RGB tables for exhaustive adaptation tests.
+#[cfg(test)]
+pub(crate) fn all_lane_rgbs() -> Vec<(u8, u8, u8)> {
+    LANE_RGB.to_vec()
+}
+
+#[cfg(test)]
+pub(crate) fn all_decoration_rgbs() -> Vec<(u8, u8, u8)> {
+    vec![SELECTED_BAR_RGB]
+}
+
+#[cfg(test)]
+pub(crate) fn all_text_rgbs() -> Vec<(u8, u8, u8)> {
+    vec![
+        META_RGB, SHA_RGB, ACCENT_RGB, BRANCH_RGB, REMOTE_RGB, TAG_RGB, PLUS_RGB, MINUS_RGB,
+        ADD_RGB, MOD_RGB, REN_RGB,
+    ]
 }
 
 #[cfg(test)]

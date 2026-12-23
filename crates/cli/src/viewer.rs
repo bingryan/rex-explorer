@@ -17,6 +17,7 @@ use syntect::easy::HighlightLines;
 use syntect::highlighting::{FontStyle, ThemeSet};
 use syntect::parsing::{SyntaxDefinition, SyntaxReference, SyntaxSet};
 
+use crate::appearance::{Rgb, Theme};
 use crate::diff::{DiffKind, DiffLine, FileDiff, file_diff};
 use crate::panel::{ShownFile, read_shown_file};
 
@@ -100,6 +101,63 @@ pub fn shown_for(path: &Path, root: Option<&Path>) -> ShownFile {
 
 /// The escape sequence that clears the pane and moves home before a repaint.
 const CLEAR: &str = "\x1b[2J\x1b[H";
+
+/// Diff foreground colours (dark-tuned; adapted at render time in Light).
+const DIFF_ADD_RGB: Rgb = (126, 231, 135);
+const DIFF_REMOVE_RGB: Rgb = (248, 113, 113);
+/// Dark row tints.
+const DIFF_ADD_BG_DARK: Rgb = (24, 58, 35);
+const DIFF_REMOVE_BG_DARK: Rgb = (66, 30, 35);
+/// Light row tints: pale, never darkened.
+const DIFF_ADD_BG_LIGHT: Rgb = (230, 255, 236);
+const DIFF_REMOVE_BG_LIGHT: Rgb = (255, 235, 235);
+
+fn syntect_theme_name(theme: Theme) -> &'static str {
+    if theme.is_light() {
+        "InspiredGitHub"
+    } else {
+        "base16-ocean.dark"
+    }
+}
+
+fn highlighter<'a>(defaults: &'a HighlightDefaults, rel: &str, theme: Theme) -> HighlightLines<'a> {
+    let syntect_theme = defaults
+        .themes
+        .themes
+        .get(syntect_theme_name(theme))
+        .or_else(|| defaults.themes.themes.values().next())
+        .expect("syntect ships default themes");
+    HighlightLines::new(syntax_for(&defaults.syntaxes, rel), syntect_theme)
+}
+
+fn diff_tint(kind: DiffKind, theme: Theme) -> Option<Rgb> {
+    match kind {
+        DiffKind::Added => Some(if theme.is_light() {
+            DIFF_ADD_BG_LIGHT
+        } else {
+            DIFF_ADD_BG_DARK
+        }),
+        DiffKind::Removed => Some(if theme.is_light() {
+            DIFF_REMOVE_BG_LIGHT
+        } else {
+            DIFF_REMOVE_BG_DARK
+        }),
+        DiffKind::Context | DiffKind::HunkHeader | DiffKind::Summary => None,
+    }
+}
+
+fn diff_fg(kind: DiffKind, theme: Theme) -> Option<Rgb> {
+    match kind {
+        DiffKind::Added => Some(theme.text_rgb(DIFF_ADD_RGB)),
+        DiffKind::Removed => Some(theme.text_rgb(DIFF_REMOVE_RGB)),
+        DiffKind::Context | DiffKind::HunkHeader | DiffKind::Summary => None,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn all_diff_fg_rgbs() -> Vec<Rgb> {
+    vec![DIFF_ADD_RGB, DIFF_REMOVE_RGB]
+}
 
 /// syntect's bundled Sublime syntaxes and themes, loaded once per process:
 /// constructing the SyntaxSet is the expensive part, so it is shared by every
@@ -210,18 +268,11 @@ pub(crate) fn highlight_lines(
     offset: usize,
     limit: usize,
     color: bool,
+    theme: Theme,
 ) -> Vec<String> {
     let end = offset.saturating_add(limit).min(lines.len());
     let defaults = color.then(highlight_defaults);
-    let mut highlighter = defaults.map(|d| {
-        let theme = d
-            .themes
-            .themes
-            .get("base16-ocean.dark")
-            .or_else(|| d.themes.themes.values().next())
-            .expect("syntect ships default themes");
-        HighlightLines::new(syntax_for(&d.syntaxes, rel), theme)
-    });
+    let mut highlighter = defaults.map(|d| highlighter(d, rel, theme));
     let mut out = Vec::new();
     for (index, line) in lines.iter().take(end).enumerate() {
         let painted = match (defaults, highlighter.as_mut()) {
@@ -247,8 +298,9 @@ pub(crate) fn paint_diff_rows(
     offset: usize,
     limit: usize,
     color: bool,
+    theme: Theme,
 ) -> Vec<String> {
-    paint_diff_rows_inner(rel, lines, offset, limit, color, None)
+    paint_diff_rows_inner(rel, lines, offset, limit, color, None, theme)
 }
 
 /// Like [`paint_diff_rows`], reserving one gutter cell per row and applying
@@ -261,8 +313,9 @@ pub(crate) fn paint_diff_rows_marked(
     limit: usize,
     color: bool,
     marks: &[DiffRowMark],
+    theme: Theme,
 ) -> Vec<String> {
-    paint_diff_rows_inner(rel, lines, offset, limit, color, Some(marks))
+    paint_diff_rows_inner(rel, lines, offset, limit, color, Some(marks), theme)
 }
 
 fn paint_diff_rows_inner(
@@ -272,18 +325,11 @@ fn paint_diff_rows_inner(
     limit: usize,
     color: bool,
     marks: Option<&[DiffRowMark]>,
+    theme: Theme,
 ) -> Vec<String> {
     let end = offset.saturating_add(limit).min(lines.len());
     let defaults = color.then(highlight_defaults);
-    let mut highlighter = defaults.map(|d| {
-        let theme = d
-            .themes
-            .themes
-            .get("base16-ocean.dark")
-            .or_else(|| d.themes.themes.values().next())
-            .expect("syntect ships default themes");
-        HighlightLines::new(syntax_for(&d.syntaxes, rel), theme)
-    });
+    let mut highlighter = defaults.map(|d| highlighter(d, rel, theme));
     let dim = |s: &str| {
         if color {
             format!("\x1b[2m{s}\x1b[0m")
@@ -293,11 +339,7 @@ fn paint_diff_rows_inner(
     };
     let mut out = Vec::new();
     for (index, line) in lines.iter().take(end).enumerate() {
-        let tint = match line.kind {
-            DiffKind::Added => Some((24u8, 58u8, 35u8)),
-            DiffKind::Removed => Some((66u8, 30u8, 35u8)),
-            DiffKind::Context | DiffKind::HunkHeader | DiffKind::Summary => None,
-        };
+        let tint = diff_tint(line.kind, theme);
         let painted = match (defaults, highlighter.as_mut()) {
             (Some(defaults), Some(highlighter)) => {
                 highlighted_line_with_bg(highlighter, &defaults.syntaxes, &line.text, tint)
@@ -318,20 +360,23 @@ fn paint_diff_rows_inner(
             _ => ' ',
         };
         let painted_sign = if color {
-            match line.kind {
-                DiffKind::Added => "\x1b[38;2;126;231;135m+\x1b[0m".to_string(),
-                DiffKind::Removed => "\x1b[38;2;248;113;113m-\x1b[0m".to_string(),
-                DiffKind::Context | DiffKind::HunkHeader | DiffKind::Summary => " ".to_string(),
+            match diff_fg(line.kind, theme) {
+                Some((r, g, b)) if line.kind == DiffKind::Added => {
+                    format!("\x1b[38;2;{r};{g};{b}m+\x1b[0m")
+                }
+                Some((r, g, b)) if line.kind == DiffKind::Removed => {
+                    format!("\x1b[38;2;{r};{g};{b}m-\x1b[0m")
+                }
+                _ => " ".to_string(),
             }
         } else {
             sign.to_string()
         };
         let body = match painted {
             Some(painted) => painted,
-            None if color => match line.kind {
-                DiffKind::Added => format!("\x1b[38;2;126;231;135m{}\x1b[0m", line.text),
-                DiffKind::Removed => format!("\x1b[38;2;248;113;113m{}\x1b[0m", line.text),
-                DiffKind::Context | DiffKind::HunkHeader | DiffKind::Summary => line.text.clone(),
+            None if color => match diff_fg(line.kind, theme) {
+                Some((r, g, b)) => format!("\x1b[38;2;{r};{g};{b}m{}\x1b[0m", line.text),
+                None => line.text.clone(),
             },
             None => line.text.clone(),
         };
@@ -596,6 +641,26 @@ fn render_view(
     offset: usize,
     quit_hint: bool,
 ) -> String {
+    render_view_with_theme(
+        shown,
+        color,
+        rows,
+        cols,
+        offset,
+        quit_hint,
+        crate::appearance::theme_from_env().unwrap_or(Theme::DARK),
+    )
+}
+
+fn render_view_with_theme(
+    shown: &ShownFile,
+    color: bool,
+    rows: Option<usize>,
+    cols: Option<usize>,
+    offset: usize,
+    quit_hint: bool,
+    theme: Theme,
+) -> String {
     let dim = |s: &str| {
         if color {
             format!("\x1b[2m{s}\x1b[0m")
@@ -628,15 +693,7 @@ fn render_view(
         let offset = offset.min(max_offset(rows, count));
         let end = (offset + visible).min(count);
         let defaults = color.then(highlight_defaults);
-        let mut highlighter = defaults.map(|d| {
-            let theme = d
-                .themes
-                .themes
-                .get("base16-ocean.dark")
-                .or_else(|| d.themes.themes.values().next())
-                .expect("syntect ships default themes");
-            HighlightLines::new(syntax_for(&d.syntaxes, &shown.rel), theme)
-        });
+        let mut highlighter = defaults.map(|d| highlighter(d, &shown.rel, theme));
         // Feed syntect every line up to the viewport's end so multiline state
         // (strings, comments) on the first visible line stays right, but only
         // print the lines inside the viewport.
@@ -710,6 +767,7 @@ fn finish_frame(lines: &[String], rows: Option<usize>, cols: Option<usize>) -> S
 /// Paint the working-tree diff view: an old/new line-number gutter, `+`/`-`
 /// markers, and green/red truecolor rows. Read-only, same viewport and wheel
 /// scrolling as the file view.
+#[cfg(test)]
 fn render_diff_view(
     diff: &FileDiff,
     title_rel: &str,
@@ -718,6 +776,29 @@ fn render_diff_view(
     cols: Option<usize>,
     offset: usize,
     quit_hint: bool,
+) -> String {
+    render_diff_view_with_theme(
+        diff,
+        title_rel,
+        color,
+        rows,
+        cols,
+        offset,
+        quit_hint,
+        crate::appearance::theme_from_env().unwrap_or(Theme::DARK),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_diff_view_with_theme(
+    diff: &FileDiff,
+    title_rel: &str,
+    color: bool,
+    rows: Option<usize>,
+    cols: Option<usize>,
+    offset: usize,
+    quit_hint: bool,
+    theme: Theme,
 ) -> String {
     let dim = |s: &str| {
         if color {
@@ -740,24 +821,12 @@ fn render_diff_view(
     let offset = offset.min(max_offset(rows, count));
     let end = (offset + visible).min(count);
     let defaults = color.then(highlight_defaults);
-    let mut highlighter = defaults.map(|d| {
-        let theme = d
-            .themes
-            .themes
-            .get("base16-ocean.dark")
-            .or_else(|| d.themes.themes.values().next())
-            .expect("syntect ships default themes");
-        HighlightLines::new(syntax_for(&d.syntaxes, title_rel), theme)
-    });
+    let mut highlighter = defaults.map(|d| highlighter(d, title_rel, theme));
     // Feed syntect every line up to the viewport's end so multiline state
     // (strings, comments) on the first visible line stays right, but only
     // print the lines inside the viewport.
     for (index, line) in diff.lines.iter().take(end).enumerate() {
-        let tint = match line.kind {
-            DiffKind::Added => Some((24u8, 58u8, 35u8)),
-            DiffKind::Removed => Some((66u8, 30u8, 35u8)),
-            DiffKind::Context | DiffKind::HunkHeader | DiffKind::Summary => None,
-        };
+        let tint = diff_tint(line.kind, theme);
         let painted = match (defaults, highlighter.as_mut()) {
             (Some(defaults), Some(highlighter)) => {
                 highlighted_line_with_bg(highlighter, &defaults.syntaxes, &line.text, tint)
@@ -781,20 +850,23 @@ fn render_diff_view(
             _ => ' ',
         };
         let painted_sign = if color {
-            match line.kind {
-                DiffKind::Added => "\x1b[38;2;126;231;135m+\x1b[0m".to_string(),
-                DiffKind::Removed => "\x1b[38;2;248;113;113m-\x1b[0m".to_string(),
-                DiffKind::Context | DiffKind::HunkHeader | DiffKind::Summary => " ".to_string(),
+            match diff_fg(line.kind, theme) {
+                Some((r, g, b)) if line.kind == DiffKind::Added => {
+                    format!("\x1b[38;2;{r};{g};{b}m+\x1b[0m")
+                }
+                Some((r, g, b)) if line.kind == DiffKind::Removed => {
+                    format!("\x1b[38;2;{r};{g};{b}m-\x1b[0m")
+                }
+                _ => " ".to_string(),
             }
         } else {
             sign.to_string()
         };
         let body = match painted {
             Some(painted) => painted,
-            None if color => match line.kind {
-                DiffKind::Added => format!("\x1b[38;2;126;231;135m{}\x1b[0m", line.text),
-                DiffKind::Removed => format!("\x1b[38;2;248;113;113m{}\x1b[0m", line.text),
-                DiffKind::Context | DiffKind::HunkHeader | DiffKind::Summary => line.text.clone(),
+            None if color => match diff_fg(line.kind, theme) {
+                Some((r, g, b)) => format!("\x1b[38;2;{r};{g};{b}m{}\x1b[0m", line.text),
+                None => line.text.clone(),
             },
             None => line.text.clone(),
         };
@@ -962,23 +1034,25 @@ impl Drop for EchoOff {
 
 fn paint(request: &ViewRequest) {
     let watched = WatchedFile::open(request.clone());
-    paint_watched(&watched, false);
+    let theme = crate::appearance::configured_choice().initial_theme();
+    paint_watched(&watched, false, theme);
 }
 
-fn paint_watched(watched: &WatchedFile, quit_hint: bool) {
+fn paint_watched(watched: &WatchedFile, quit_hint: bool, theme: Theme) {
     // SAFETY: isatty only asks about the fd.
     let color = unsafe { libc::isatty(libc::STDOUT_FILENO) } == 1;
     let sync = crate::render::synchronized_output(color);
     let size = terminal_size();
     let rows = size.map(|(rows, _)| rows);
     let cols = size.map(|(_, cols)| cols);
-    let frame = render_watched(watched, color, rows, cols, quit_hint);
+    let frame = render_watched_with_theme(watched, color, rows, cols, quit_hint, theme);
     let mut out = std::io::stdout();
     let _ = crate::render::begin_synchronized(&mut out, sync);
     let _ = out.write_all(frame.as_bytes());
     let _ = crate::render::end_synchronized(&mut out, sync);
 }
 
+#[cfg(test)]
 fn render_watched(
     watched: &WatchedFile,
     color: bool,
@@ -986,10 +1060,28 @@ fn render_watched(
     cols: Option<usize>,
     quit_hint: bool,
 ) -> String {
+    render_watched_with_theme(
+        watched,
+        color,
+        rows,
+        cols,
+        quit_hint,
+        crate::appearance::theme_from_env().unwrap_or(Theme::DARK),
+    )
+}
+
+fn render_watched_with_theme(
+    watched: &WatchedFile,
+    color: bool,
+    rows: Option<usize>,
+    cols: Option<usize>,
+    quit_hint: bool,
+    theme: Theme,
+) -> String {
     if watched.show_diff
         && let Some(diff) = &watched.diff
     {
-        return render_diff_view(
+        return render_diff_view_with_theme(
             diff,
             &watched.shown.rel,
             color,
@@ -997,9 +1089,18 @@ fn render_watched(
             cols,
             watched.offset,
             quit_hint,
+            theme,
         );
     }
-    render_view(&watched.shown, color, rows, cols, watched.offset, quit_hint)
+    render_view_with_theme(
+        &watched.shown,
+        color,
+        rows,
+        cols,
+        watched.offset,
+        quit_hint,
+        theme,
+    )
 }
 
 /// Entry point for `rex-explorer view <PATH> --root <ROOT> [--diff]`.
@@ -1034,6 +1135,7 @@ pub fn run(path: &Path, root: Option<&Path>, diff: bool) -> anyhow::Result<()> {
     }
     let choice = crate::appearance::configured_choice();
     let mut appearance_probe = crate::appearance::AppearanceProbe::new(choice);
+    let mut theme = appearance_probe.theme();
     if interactive && appearance_probe.begin_query(std::time::Instant::now()) {
         let mut query_out = std::io::stdout();
         let _ = query_out.write_all(crate::appearance::QUERY_BACKGROUND);
@@ -1058,11 +1160,11 @@ pub fn run(path: &Path, root: Option<&Path>, diff: bool) -> anyhow::Result<()> {
     RESIZED.swap(false, std::sync::atomic::Ordering::Relaxed);
     let mut watched = WatchedFile::open(request);
     let mut last_stat = std::time::Instant::now();
-    paint_watched(&watched, interactive);
+    paint_watched(&watched, interactive, theme);
     'serve: loop {
         if RESIZED.swap(false, std::sync::atomic::Ordering::Relaxed) {
             watched.clamp(terminal_rows());
-            paint_watched(&watched, interactive);
+            paint_watched(&watched, interactive, theme);
         }
         match listener.accept() {
             Ok((mut stream, _)) => {
@@ -1076,7 +1178,7 @@ pub fn run(path: &Path, root: Option<&Path>, diff: bool) -> anyhow::Result<()> {
                     if let Some(next) = ViewRequest::from_json(&line) {
                         watched.switch(next);
                         last_stat = std::time::Instant::now();
-                        paint_watched(&watched, interactive);
+                        paint_watched(&watched, interactive, theme);
                     }
                     if stream.write_all(b"ok\n").is_err() {
                         break;
@@ -1125,13 +1227,17 @@ pub fn run(path: &Path, root: Option<&Path>, diff: bool) -> anyhow::Result<()> {
                                     Err(_) => break,
                                 }
                             }
+                            theme = appearance_probe.theme();
                             if moved || appearance_changed {
-                                paint_watched(&watched, interactive);
+                                paint_watched(&watched, interactive, theme);
                             }
                         }
                         Ok(crate::mouse::ViewerInput::Background(rgb)) => {
-                            if appearance_probe.on_background(rgb, std::time::Instant::now()) {
-                                paint_watched(&watched, interactive);
+                            let changed =
+                                appearance_probe.on_background(rgb, std::time::Instant::now());
+                            theme = appearance_probe.theme();
+                            if changed {
+                                paint_watched(&watched, interactive, theme);
                             }
                         }
                         Ok(crate::mouse::ViewerInput::Focus(true)) => {
@@ -1156,7 +1262,7 @@ pub fn run(path: &Path, root: Option<&Path>, diff: bool) -> anyhow::Result<()> {
         if last_stat.elapsed() >= WATCH_POLL {
             last_stat = std::time::Instant::now();
             if watched.poll(std::time::Instant::now(), terminal_rows()) {
-                paint_watched(&watched, interactive);
+                paint_watched(&watched, interactive, theme);
             }
         }
     }
@@ -1699,5 +1805,57 @@ mod tests {
         ));
         assert_eq!(watched.shown.lines, vec!["short".to_string()]);
         assert_eq!(watched.offset, 0);
+    }
+    #[test]
+    fn light_diff_uses_pale_tints_and_a_light_syntax_theme() {
+        let diff = crate::diff::diff_text(
+            "src/main.rs",
+            "fn main() {\n    let old = 1;\n}\n",
+            "fn main() {\n    let new = 2;\n}\n",
+        )
+        .expect("diff expected");
+        let dark = render_diff_view_with_theme(
+            &diff,
+            "src/main.rs",
+            true,
+            None,
+            None,
+            0,
+            false,
+            Theme::DARK,
+        );
+        let light = render_diff_view_with_theme(
+            &diff,
+            "src/main.rs",
+            true,
+            None,
+            None,
+            0,
+            false,
+            Theme::LIGHT_WHITE,
+        );
+        assert!(dark.contains("48;2;66;30;35"), "{dark}");
+        assert!(dark.contains("48;2;24;58;35"), "{dark}");
+        assert!(light.contains("48;2;255;235;235"), "{light}");
+        assert!(light.contains("48;2;230;255;236"), "{light}");
+        assert!(!light.contains("48;2;66;30;35"), "{light}");
+        assert!(!light.contains("48;2;24;58;35"), "{light}");
+        assert!(
+            !light.contains("38;2;248;113;113"),
+            "diff red must be adapted for text contrast: {light}"
+        );
+        fn colors(text: &str) -> std::collections::HashSet<&str> {
+            text.match_indices("38;2;")
+                .map(|(i, _)| {
+                    let rest = &text[i + 5..];
+                    &rest[..rest.find('m').unwrap_or(0)]
+                })
+                .collect()
+        }
+        assert_ne!(
+            colors(&dark),
+            colors(&light),
+            "light uses InspiredGitHub instead of base16-ocean.dark"
+        );
     }
 }

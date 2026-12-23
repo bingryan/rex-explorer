@@ -8,8 +8,10 @@
 //! never blocks the first paint: dark is drawn first and the reply swaps the
 //! appearance when it changes.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// An 8-bit RGB triple.
@@ -20,6 +22,10 @@ pub const QUERY_BACKGROUND: &[u8] = b"\x1b]11;?\x1b\\";
 
 /// How long an unanswered query waits before the current appearance is kept.
 pub const QUERY_TIMEOUT: Duration = Duration::from_millis(300);
+
+/// WCAG contrast thresholds: decorative icons/marks/lanes, and text.
+pub const ICON_CONTRAST: f64 = 3.0;
+pub const TEXT_CONTRAST: f64 = 4.5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Appearance {
@@ -63,6 +69,16 @@ impl Theme {
     pub const fn is_light(self) -> bool {
         matches!(self.appearance, Appearance::Light)
     }
+
+    /// Adapt an icon/mark/lane colour for this theme.
+    pub fn icon_rgb(self, rgb: Rgb) -> Rgb {
+        adapt(rgb, self.appearance, self.background)
+    }
+
+    /// Adapt a text-bearing colour for this theme.
+    pub fn text_rgb(self, rgb: Rgb) -> Rgb {
+        adapt_text(rgb, self.appearance, self.background)
+    }
 }
 
 /// How the user asked the appearance to be chosen.
@@ -90,13 +106,10 @@ impl ThemeChoice {
 pub fn parse_osc11(payload: &[u8]) -> Option<Rgb> {
     let text = std::str::from_utf8(payload).ok()?;
     let rest = text.strip_prefix("11;")?;
-    let (spec, alpha) = if let Some(spec) = rest.strip_prefix("rgb:") {
-        (spec, false)
-    } else if let Some(spec) = rest.strip_prefix("rgba:") {
-        (spec, true)
-    } else {
-        return None;
-    };
+    let (spec, alpha) = rest
+        .strip_prefix("rgb:")
+        .map(|spec| (spec, false))
+        .or_else(|| rest.strip_prefix("rgba:").map(|spec| (spec, true)))?;
     let mut parts = spec.split('/');
     let r = parse_channel(parts.next()?)?;
     let g = parse_channel(parts.next()?)?;
@@ -140,6 +153,150 @@ pub fn classify_background(rgb: Rgb) -> Appearance {
     } else {
         Appearance::Dark
     }
+}
+
+/// WCAG contrast ratio between two colours (1.0 to 21.0).
+pub fn contrast_ratio(a: Rgb, b: Rgb) -> f64 {
+    let la = relative_luminance(a);
+    let lb = relative_luminance(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Adapt a dark-tuned colour to the appearance: `Dark` is the identity.
+/// `Light` keeps the OKLCH hue and lowers lightness step-wise until the
+/// colour reaches [`ICON_CONTRAST`] against `background` (icons, marks,
+/// lanes). Results are cached per `(rgb, background)`.
+pub fn adapt(rgb: Rgb, appearance: Appearance, background: Rgb) -> Rgb {
+    adapt_with_contrast(rgb, appearance, background, ICON_CONTRAST)
+}
+
+/// Like [`adapt`], with the stricter [`TEXT_CONTRAST`] threshold for
+/// text-bearing colours (SHA, branch, tag, meta, diff +/-).
+pub fn adapt_text(rgb: Rgb, appearance: Appearance, background: Rgb) -> Rgb {
+    adapt_with_contrast(rgb, appearance, background, TEXT_CONTRAST)
+}
+
+type AdaptKey = (Rgb, Rgb, u64);
+type AdaptCache = Mutex<HashMap<AdaptKey, Rgb>>;
+
+fn adapt_cache() -> &'static AdaptCache {
+    static CACHE: OnceLock<AdaptCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn adapt_with_contrast(
+    rgb: Rgb,
+    appearance: Appearance,
+    background: Rgb,
+    min_contrast: f64,
+) -> Rgb {
+    if appearance == Appearance::Dark {
+        return rgb;
+    }
+    let key = (rgb, background, min_contrast.to_bits());
+    if let Ok(cache) = adapt_cache().lock()
+        && let Some(&adapted) = cache.get(&key)
+    {
+        return adapted;
+    }
+    let adapted = adapt_uncached(rgb, background, min_contrast);
+    if let Ok(mut cache) = adapt_cache().lock() {
+        cache.insert(key, adapted);
+    }
+    adapted
+}
+
+fn adapt_uncached(rgb: Rgb, background: Rgb, min_contrast: f64) -> Rgb {
+    if contrast_ratio(rgb, background) >= min_contrast {
+        return rgb;
+    }
+    let (lightness, chroma, hue) = rgb_to_oklch(rgb);
+    let mut candidate_lightness = lightness;
+    loop {
+        let candidate = oklch_to_rgb_gamut(candidate_lightness, chroma, hue);
+        if contrast_ratio(candidate, background) >= min_contrast {
+            return candidate;
+        }
+        if candidate_lightness <= 0.0 {
+            return candidate;
+        }
+        candidate_lightness = (candidate_lightness - 0.01).max(0.0);
+    }
+}
+
+/// sRGB (0-255) -> OKLCH `(L, C, h)`.
+fn rgb_to_oklch((r, g, b): Rgb) -> (f64, f64, f64) {
+    fn linear(channel: u8) -> f64 {
+        let value = f64::from(channel) / 255.0;
+        if value <= 0.04045 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    let r = linear(r);
+    let g = linear(g);
+    let b = linear(b);
+    let l = 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b;
+    let m = 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b;
+    let s = 0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b;
+    let l_ = l.cbrt();
+    let m_ = m.cbrt();
+    let s_ = s.cbrt();
+    let lightness = 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_;
+    let a = 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_;
+    let b = 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_;
+    let chroma = (a * a + b * b).sqrt();
+    let hue = if chroma < 1e-9 { 0.0 } else { b.atan2(a) };
+    (lightness, chroma, hue)
+}
+
+/// OKLCH -> sRGB when the colour is inside the sRGB gamut.
+fn oklab_to_rgb(lightness: f64, a: f64, b: f64) -> Option<Rgb> {
+    let l_ = lightness + 0.3963377774 * a + 0.2158037573 * b;
+    let m_ = lightness - 0.1055613458 * a - 0.0638541728 * b;
+    let s_ = lightness - 0.0894841775 * a - 1.2914855480 * b;
+    let l = l_ * l_ * l_;
+    let m = m_ * m_ * m_;
+    let s = s_ * s_ * s_;
+    let r = 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s;
+    let g = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s;
+    let b = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s;
+    let channel = |value: f64| -> Option<u8> {
+        if !value.is_finite() || value < -1e-4 || value > 1.0 + 1e-4 {
+            return None;
+        }
+        let value = value.clamp(0.0, 1.0);
+        let srgb = if value <= 0.0031308 {
+            12.92 * value
+        } else {
+            1.055 * value.powf(1.0 / 2.4) - 0.055
+        };
+        Some((srgb * 255.0).round() as u8)
+    };
+    Some((channel(r)?, channel(g)?, channel(b)?))
+}
+
+/// Convert OKLCH to sRGB, reducing chroma (never hue) until in gamut.
+fn oklch_to_rgb_gamut(lightness: f64, chroma: f64, hue: f64) -> Rgb {
+    let (sin_h, cos_h) = hue.sin_cos();
+    if let Some(rgb) = oklab_to_rgb(lightness, chroma * cos_h, chroma * sin_h) {
+        return rgb;
+    }
+    let mut low = 0.0;
+    let mut high = chroma;
+    let mut best = oklab_to_rgb(lightness, 0.0, 0.0).unwrap_or((0, 0, 0));
+    for _ in 0..24 {
+        let mid = (low + high) / 2.0;
+        if let Some(rgb) = oklab_to_rgb(lightness, mid * cos_h, mid * sin_h) {
+            best = rgb;
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    best
 }
 
 fn env_override() -> Option<ThemeChoice> {
@@ -302,6 +459,86 @@ mod tests {
         assert_eq!(parse_osc11(b"11;rgb:zz/00/00"), None);
         assert_eq!(parse_osc11(b"10;rgb:ffff/ffff/ffff"), None);
         assert_eq!(parse_osc11(b"11;rgb:ffff/ffff"), None);
+    }
+
+    fn all_tables() -> Vec<((u8, u8, u8), bool)> {
+        let mut all = Vec::new();
+        for rgb in crate::icons::all_icon_rgbs() {
+            all.push((rgb, false));
+        }
+        for rgb in crate::git_palette::all_lane_rgbs() {
+            all.push((rgb, false));
+        }
+        for rgb in crate::git_palette::all_decoration_rgbs() {
+            all.push((rgb, false));
+        }
+        for rgb in crate::git_palette::all_text_rgbs() {
+            all.push((rgb, true));
+        }
+        for rgb in crate::viewer::all_diff_fg_rgbs() {
+            all.push((rgb, true));
+        }
+        all
+    }
+
+    #[test]
+    fn dark_adaptation_is_identity_for_every_table_colour() {
+        for (rgb, text) in all_tables() {
+            assert_eq!(adapt(rgb, Appearance::Dark, (255, 255, 255)), rgb);
+            assert_eq!(adapt_text(rgb, Appearance::Dark, (253, 246, 227)), rgb);
+            assert_eq!(
+                adapt(rgb, Appearance::Dark, (255, 255, 255)),
+                if text {
+                    adapt_text(rgb, Appearance::Dark, (255, 255, 255))
+                } else {
+                    rgb
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn light_adaptation_meets_contrast_for_every_table_colour() {
+        for background in [(255, 255, 255), (253, 246, 227)] {
+            for (rgb, text) in all_tables() {
+                let (adapted, minimum) = if text {
+                    (
+                        adapt_text(rgb, Appearance::Light, background),
+                        TEXT_CONTRAST,
+                    )
+                } else {
+                    (adapt(rgb, Appearance::Light, background), ICON_CONTRAST)
+                };
+                let contrast = contrast_ratio(adapted, background);
+                assert!(
+                    contrast >= minimum,
+                    "{rgb:?} on {background:?} adapted to {adapted:?} contrast {contrast:.2} < {minimum}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn light_adaptation_keeps_hue_drift_small() {
+        for background in [(255, 255, 255), (253, 246, 227)] {
+            for (rgb, _) in all_tables() {
+                let (_, before_chroma, before_hue) = rgb_to_oklch(rgb);
+                let adapted = adapt_text(rgb, Appearance::Light, background);
+                let (_, after_chroma, after_hue) = rgb_to_oklch(adapted);
+                if before_chroma < 0.02 || after_chroma < 0.005 {
+                    continue;
+                }
+                let mut drift = (after_hue - before_hue).abs();
+                if drift > std::f64::consts::PI {
+                    drift = 2.0 * std::f64::consts::PI - drift;
+                }
+                assert!(
+                    drift < 0.12,
+                    "{rgb:?} -> {adapted:?} hue drift {:.3} rad",
+                    drift
+                );
+            }
+        }
     }
 
     #[test]
