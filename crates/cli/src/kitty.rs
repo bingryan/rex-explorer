@@ -174,6 +174,9 @@ fn encode_rgba(width: u32, height: u32, pixels: &[u8]) -> Vec<u8> {
         let mut encoder = png::Encoder::new(&mut out, width, height);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Best);
+        encoder.set_filter(png::FilterType::Paeth);
+        encoder.set_adaptive_filter(png::AdaptiveFilterType::Adaptive);
         let mut writer = encoder.write_header().expect("PNG header");
         writer.write_image_data(pixels).expect("PNG data");
     }
@@ -495,6 +498,18 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn light_upload_is_no_more_than_fifteen_percent_larger_than_dark() {
+        let dark = upload_commands(Theme::DARK);
+        let light = upload_commands(Theme::LIGHT_WHITE);
+        assert!(
+            light.len() * 100 <= dark.len() * 115,
+            "light upload {} bytes vs dark {} bytes",
+            light.len(),
+            dark.len()
+        );
     }
 
     #[test]
