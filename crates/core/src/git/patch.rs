@@ -10,14 +10,24 @@ use std::ffi::OsString;
 use std::path::Component;
 use std::path::Path;
 
-use super::diff::{MAX_DIFF_BYTES, reject_symlink_parents};
+use super::diff::{DiffPair, DiffSide, reject_symlink_parents};
 use super::error::GitError;
-use super::exec::GitCommand;
+use super::exec::{GitCommand, classify};
 use super::repo::{RepoPath, RepositoryContext};
 use super::status;
 
 /// User-visible error when the diff changed between render and action.
 pub const STALE_MESSAGE: &str = "file changed, refresh and try again";
+
+/// Cap for `git diff` text output. This is not the whole-file side cap:
+/// hunks carry only changed lines plus context, so a large file usually
+/// produces a small patch. Output is stopped at the cap and the trailing,
+/// partial hunk is dropped, so a view beyond the cap is still safe to show.
+pub const MAX_PATCH_BYTES: usize = 4 * 1024 * 1024;
+
+/// The empty tree of a SHA-1 repository. Rex does not support other object
+/// formats (`GitError::UnsupportedObjectFormat`), so this is the only one.
+const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 /// Which work-tree diff a patch comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,7 +69,7 @@ impl WholeFileReason {
             WholeFileReason::Submodule => "submodule — stage the whole file",
             WholeFileReason::Conflicted => "conflicted file — resolve it and stage the whole file",
             WholeFileReason::Untracked => "untracked file — stage the whole file",
-            WholeFileReason::Large => "diff larger than 64 KiB — stage the whole file",
+            WholeFileReason::Large => "diff larger than 4 MiB — stage the whole file",
             WholeFileReason::NoTextHunks => "no text hunks — stage the whole file",
         }
     }
@@ -139,7 +149,8 @@ pub struct LoadedPatch {
     pub parsed: ParsedDiff,
     /// FNV-1a hash of the exact `git diff` output.
     pub hash: String,
-    /// The command hit the 64 KiB cap; only whole-file actions are allowed.
+    /// The command hit the [`MAX_PATCH_BYTES`] cap; only whole-file actions
+    /// are allowed.
     pub truncated: bool,
 }
 
@@ -392,54 +403,204 @@ pub fn parse_diff(raw: &[u8]) -> Result<ParsedDiff, GitError> {
     })
 }
 
-/// Run the exact diff command for `source` and parse it. Outputs larger than
-/// the 64 KiB diff cap are reported as whole-file-only without parsing.
+/// Run the exact diff command for `source` and parse it. Output over
+/// [`MAX_PATCH_BYTES`] comes back truncated with the hunks that fit; hunk
+/// actions check that flag and fall back to whole-file actions, because a
+/// re-run would return the same clipped output.
 pub fn load_patch(
     root: &Path,
     source: PatchSource,
     path: &RepoPath,
 ) -> Result<LoadedPatch, GitError> {
-    let mut args: Vec<OsString> = vec![
-        OsString::from("-c"),
-        OsString::from("diff.suppressBlankEmpty=false"),
-        OsString::from("-c"),
-        OsString::from("diff.noprefix=false"),
-        OsString::from("-c"),
-        OsString::from("diff.mnemonicPrefix=false"),
-        OsString::from("diff"),
-        OsString::from("--no-color"),
-        OsString::from("--no-ext-diff"),
-        OsString::from("--no-textconv"),
-        OsString::from("--src-prefix=a/"),
-        OsString::from("--dst-prefix=b/"),
-        OsString::from("-U3"),
-    ];
+    let mut args: Vec<OsString> = patch_diff_args();
     if source == PatchSource::Staged {
         args.push(OsString::from("--cached"));
     }
     args.push(OsString::from("--"));
     args.push(path.as_path().as_os_str().to_os_string());
-    let out = GitCommand::new(root)
+    run_diff(root, args, false)
+}
+
+/// Run one `git diff` and parse it under the [`MAX_PATCH_BYTES`] cap.
+///
+/// `allow_dirty_exit` accepts exit code 1, which `--no-index` uses to report
+/// "differences found". A capped run is killed and cut back to its last
+/// complete hunk, so nothing half-parsed reaches the parser.
+fn run_diff(
+    root: &Path,
+    args: Vec<OsString>,
+    allow_dirty_exit: bool,
+) -> Result<LoadedPatch, GitError> {
+    let (code, out, stderr) = GitCommand::new(root)
         .args(args)
-        .max_stdout(MAX_DIFF_BYTES)
-        .run()?;
-    let hash = diff_hash(&out.stdout);
-    if out.truncated {
-        return Ok(LoadedPatch {
-            parsed: ParsedDiff {
-                whole_file: Some(WholeFileReason::Large),
-                ..ParsedDiff::default()
-            },
-            hash,
-            truncated: true,
-        });
+        .max_stdout(MAX_PATCH_BYTES)
+        .kill_on_cap(true)
+        .run_unchecked()?;
+    let accepted = matches!(code, Some(0)) || (allow_dirty_exit && code == Some(1));
+    if !out.truncated && !accepted {
+        return Err(classify(root, code, &stderr));
     }
-    let parsed = parse_diff(&out.stdout)?;
+    let truncated = out.truncated;
+    let hash = diff_hash(&out.stdout);
+    let bytes = if truncated {
+        complete_hunks(out.stdout)
+    } else {
+        out.stdout
+    };
+    let mut parsed = parse_diff(&bytes)?;
+    if truncated && parsed.hunks.last().is_some_and(|hunk| !hunk_complete(hunk)) {
+        parsed.hunks.pop();
+    }
+    if truncated && parsed.hunks.is_empty() {
+        // Every hunk was clipped away: say the diff itself is too large, not
+        // that the file has no text changes.
+        parsed.whole_file = Some(WholeFileReason::Large);
+    }
     Ok(LoadedPatch {
         parsed,
         hash,
-        truncated: false,
+        truncated,
     })
+}
+
+/// Whether every body line a hunk header promises actually arrived.
+fn hunk_complete(hunk: &Hunk) -> bool {
+    let old = hunk
+        .lines
+        .iter()
+        .filter(|line| matches!(line.origin, ' ' | '-'))
+        .count();
+    let new = hunk
+        .lines
+        .iter()
+        .filter(|line| matches!(line.origin, ' ' | '+'))
+        .count();
+    old == hunk.old_count as usize && new == hunk.new_count as usize
+}
+
+/// The configuration every diff command in this module runs with: hunk
+/// context, stable prefixes, and no external diff or text conversion.
+fn patch_diff_args() -> Vec<OsString> {
+    [
+        "-c",
+        "diff.suppressBlankEmpty=false",
+        "-c",
+        "diff.noprefix=false",
+        "-c",
+        "diff.mnemonicPrefix=false",
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "-U3",
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect()
+}
+
+/// Load a diff for any [`DiffPair`] through `git diff` itself instead of
+/// comparing two whole-file sides. This is how a file too large for the
+/// 64 KiB side cap still gets a real diff: only changed lines plus three
+/// lines of context come back, so the output is small even when both sides
+/// are megabytes.
+///
+/// Revisions are diffed as trees with `--no-renames`, so an added or removed
+/// path reports its own file rather than a rename pair the caller never
+/// asked about. Output over [`MAX_PATCH_BYTES`] is cut back to the last
+/// complete hunk and reported as `truncated`.
+///
+/// A work-tree pair with a rename cannot be diffed as two trees (the new path
+/// is not in the index), so the old side is named as a blob `<rev>:<old>` and
+/// compared with the new path on disk. That form fails when the old path is
+/// absent from the revision, which surfaces as a git error.
+pub fn load_pair_patch(
+    root: &Path,
+    pair: &DiffPair,
+    path: &RepoPath,
+    old_path: Option<&RepoPath>,
+) -> Result<LoadedPatch, GitError> {
+    let renamed = old_path.filter(|old| *old != path);
+    let old_side = renamed.unwrap_or(path);
+    let mut args = patch_diff_args();
+    let unsupported = || parse_error("unsupported diff pair");
+    let old_rev = || rev_old_name(&pair.old).ok_or_else(unsupported);
+    let push_paths = |args: &mut Vec<OsString>| {
+        args.push(OsString::from("--"));
+        if renamed.is_some() {
+            args.push(old_side.as_path().as_os_str().to_os_string());
+        }
+        args.push(path.as_path().as_os_str().to_os_string());
+    };
+    match &pair.new {
+        DiffSide::Index => {
+            args.push(OsString::from("--cached"));
+            if renamed.is_none() {
+                args.push(OsString::from("--no-renames"));
+            }
+            args.push(OsString::from(old_rev()?));
+            push_paths(&mut args);
+        }
+        DiffSide::WorkTree => match &pair.old {
+            DiffSide::Index => push_paths(&mut args),
+            DiffSide::Empty => {
+                // An untracked file has no tree entry to name, so `--no-index`
+                // against /dev/null is the only way to let git write the diff.
+                args = patch_diff_args();
+                args.push(OsString::from("--no-index"));
+                args.push(OsString::from("--"));
+                args.push(OsString::from("/dev/null"));
+                args.push(path.as_path().as_os_str().to_os_string());
+            }
+            DiffSide::Rev(_) if renamed.is_some() => {
+                // The new path is not in the index, so two-tree syntax cannot
+                // name it. A blob on the old side can: `<rev>:<old path>`.
+                args.push(OsString::from(format!(
+                    "{}:{}",
+                    old_rev()?,
+                    old_side.as_path().display()
+                )));
+                args.push(OsString::from("--"));
+                args.push(path.as_path().as_os_str().to_os_string());
+            }
+            DiffSide::Rev(_) => {
+                args.push(OsString::from(old_rev()?));
+                push_paths(&mut args);
+            }
+            DiffSide::WorkTree => return Err(parse_error("unsupported diff pair")),
+        },
+        DiffSide::Rev(new) => {
+            if renamed.is_none() {
+                args.push(OsString::from("--no-renames"));
+            }
+            args.push(OsString::from(old_rev()?));
+            args.push(OsString::from(new.as_str()));
+            push_paths(&mut args);
+        }
+        DiffSide::Empty => return Err(parse_error("unsupported diff pair")),
+    }
+    run_diff(root, args, true)
+}
+
+/// Revision name for the old side of a pair. `Index` and `WorkTree` are
+/// named by the command's own flags, not as revisions.
+fn rev_old_name(side: &DiffSide) -> Option<&str> {
+    match side {
+        DiffSide::Empty => Some(EMPTY_TREE),
+        DiffSide::Rev(oid) => Some(oid.as_str()),
+        DiffSide::Index | DiffSide::WorkTree => None,
+    }
+}
+
+/// Cut truncated diff output back to its last complete line, so a cap that
+/// landed mid-hunk cannot feed the parser half a hunk.
+fn complete_hunks(bytes: Vec<u8>) -> Vec<u8> {
+    match bytes.iter().rposition(|byte| *byte == b'\n') {
+        Some(end) => bytes[..=end].to_vec(),
+        None => Vec::new(),
+    }
 }
 
 /// Direction a built patch is applied in.

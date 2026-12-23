@@ -712,7 +712,9 @@ fn kill_group(child: &mut std::process::Child, pid: u32) {
     let _ = child.kill();
 }
 
-fn classify(repo: &Path, code: Option<i32>, stderr: &str) -> GitError {
+/// Map a non-zero exit to a typed error. Shared with callers that run a
+/// command unchecked because some exit codes are expected results.
+pub(crate) fn classify(repo: &Path, code: Option<i32>, stderr: &str) -> GitError {
     let sanitized = sanitize_remote_urls(stderr);
     let lower = sanitized.to_ascii_lowercase();
     if lower.contains("not a git repository") {

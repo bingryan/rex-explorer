@@ -576,16 +576,20 @@ pub struct DiffPair { pub old: DiffSide, pub new: DiffSide }
   working tree side keeps the existing `File::take(MAX_FILE_BYTES)` read.
 - Hunk folding is added as an option: `context: Option<usize>`. Tab2 keeps
   `None` (whole file, current behavior). The Git workspace uses `Some(3)`.
-- Binary or over-limit files produce a `DiffSummary` row ("binary file",
-  "file larger than 64 KiB — not shown") instead of text.
+- Binary files produce a `DiffSummary` row ("binary file") instead of text.
+  A side over the 64 KiB read cap is diffed with `git diff` for that pair
+  (`load_pair_patch`), so a large file still shows its hunks; only output
+  over the 4 MiB patch cap is truncated, with a visible note.
 - Renames: the pair carries `old_path` and `new_path`, and the header shows
   `old → new`.
 - Workspace work-tree pairs (Unstaged/Staged) render from git's own patch
   (`git diff --no-color --no-ext-diff -U3 [--cached] -- <path>`) parsed into
-  hunks with exact headers; `similar` remains for revision pairs, Tab2,
-  untracked/conflicted previews, and the hunk-less summary fallbacks.
-  Binary/mode-only/rename/submodule/conflicted/untracked/over-64 KiB files
-  are whole-file only with a visible reason.
+  hunks with exact headers. Revision pairs render from `git diff` too
+  (`load_pair_patch`) whenever a side exceeds the whole-file read cap, and
+  fall back to `similar` otherwise; Tab2 and untracked/conflicted previews
+  keep `similar` with the hunk-less summary fallbacks.
+  Binary/mode-only/rename/submodule/conflicted/untracked files, and diffs
+  over the 4 MiB patch cap, are whole-file only with a visible reason.
 - Tab2's existing callers move to `DiffPair { Rev(HEAD), WorkTree }` with
   no behavior change. Regression tests pin this.
 
@@ -919,8 +923,8 @@ file), detached HEAD, unborn branch, missing upstream, shallow clone,
 missing git binary (`REX_EXPLORER_GIT_BIN=/nonexistent`), timeout (fake git
 script that sleeps; process group killed — assert no child survives),
 `index.lock` present → `LockHeld`, staged / unstaged / untracked / renamed /
-deleted / binary / >64 KiB files, paths with spaces and non-ASCII,
-filenames starting with `-`.
+deleted / binary / >64 KiB files (diffed through `git diff`), paths with
+spaces and non-ASCII, filenames starting with `-`.
 
 ### Graph
 
@@ -1165,8 +1169,8 @@ git workflow.
   is the supported equivalent.) Patch bytes never touch a temporary file.
 - **Whole-file only**: binary, mode-only, rename/copy ("stage the whole
   file"), submodules (`160000` index mode or `Subproject commit`), conflicted
-  files, untracked files, and diffs over the 64 KiB cap; each renders a
-  reason instead of hunk links. `apply_selection` re-checks status/patch
+  files, untracked files, and diffs over the 4 MiB patch cap; each renders
+  a reason instead of hunk links. `apply_selection` re-checks status/patch
   under the lock as a second guard.
 - **Workspace**: `FileDiffView`/`DiffPreview` carry an optional `PatchView`
   (parsed patch, row-to-line map, hash, selection/cursor/anchor, keep-hunk).

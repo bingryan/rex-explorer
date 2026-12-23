@@ -107,7 +107,7 @@ Actions: **Stage**, **Unstage**, **Discard…**, **Commit…**, **Amend…**,
   each hunk header carries `Stage hunk · Discard hunk…` (Unstaged) or
   `Unstage hunk` (Staged) links.
 - Files that cannot be patched by hunk (binary, mode-only, rename/copy,
-  submodule, conflicted, untracked, or diff over 64 KiB) show a whole-file
+  submodule, conflicted, untracked, or a diff over 4 MiB) show a whole-file
   reason next to the actions and no hunk links.
 - Commit is enabled when something is staged: an input dialog asks for the
   message, then a confirmation shows the staged count and subject. When
@@ -154,7 +154,15 @@ Line selection in File Diff:
 - Whole-file only (no hunk links, with the reason shown): binary, mode-only,
   rename/copy ("stage the whole file"), submodules, conflicted files,
   untracked files (use Stage for the whole file), and diffs larger than the
-  64 KiB cap.
+  4 MiB patch cap.
+- Large files still show a real diff. Whole-file comparison reads each side
+  up to 64 KiB; when either side exceeds that, the rows come from `git diff`
+  instead, which returns only the changed lines plus three lines of context.
+  Views without actions (Commit Detail, History, Stash, Compare, Branch
+  Compare) always render those hunks. The patch command itself is capped at
+  4 MiB: hunks that arrived are shown, a note marks the truncation, and line
+  actions stay disabled because a re-run would return the same clipped
+  output.
 
 ### Commit Graph
 
@@ -563,7 +571,7 @@ as a Lua error and the Rust caller treats the failed call as "no".
   aborts with `file changed, refresh and try again` if the file's diff
   differs from what was rendered. Whole-file-only reasons (binary,
   mode-only, rename/copy, submodule, conflicted, untracked, diff over
-  64 KiB) are shown next to the actions instead of hunk links.
+  4 MiB) are shown next to the actions instead of hunk links.
 - **No forward navigation**: Back restores selection and scroll from a
   stack capped at 50; there is no Back-forward pair.
 - **Branch pickers are local unless stated**: Merge into current and Rebase
