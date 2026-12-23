@@ -24,6 +24,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::appearance::{OSC_GRACE, OscGuard};
+
 /// `DECSET` with `1006` (SGR coordinates), `1004` (focus events), and
 /// `1000`/`1002`/`1003` (mouse tracking), plus `?25l` hiding the terminal
 /// cursor: a live panel is painted output, not a prompt, and the visible
@@ -197,9 +199,12 @@ fn parse_sgr(payload: &[u8], final_byte: u8) -> Option<SgrEvent> {
 /// wheel burst never loses notches at read boundaries.
 pub struct SgrReader {
     pending: Vec<u8>,
-    /// Shared with [`crate::appearance::AppearanceProbe`]: true only while an
-    /// OSC 11 query is in flight, so `ESC ]` is normal Alt+] input otherwise.
-    background_pending: Arc<AtomicBool>,
+    /// Shared with [`crate::appearance::AppearanceProbe`]: accepts an OSC 11
+    /// reply for the 5 s grace window after a query is written.
+    guard: Arc<OscGuard>,
+    /// Fallback grace deadline for a committed `ESC ]11;` reply when no
+    /// query is active (complete replies are still consumed).
+    committed_deadline: Option<Instant>,
 }
 
 impl Default for SgrReader {
@@ -211,18 +216,11 @@ impl Default for SgrReader {
 /// True while `after_bracket` could still be the payload of an OSC 11
 /// `rgb:`/`rgba:` reply: it must start with `11;` and only contain hex
 /// digits, `;`, `:`, `/`, and the lowercase `r`/`g`/`b` of `rgb`/`rgba`.
-fn osc_reply_prefix_allowed(after_bracket: &[u8]) -> bool {
-    const PREFIX: &[u8] = b"11;";
-    let checked = after_bracket.len().min(PREFIX.len());
-    if after_bracket[..checked] != PREFIX[..checked] {
-        return false;
-    }
-    after_bracket[checked..].iter().all(|byte| {
-        matches!(
-            *byte,
-            b'0'..=b'9' | b'a'..=b'f' | b'A'..=b'F' | b';' | b':' | b'/' | b'r' | b'g'
-        )
-    })
+fn osc_reply_allowed_byte(byte: u8) -> bool {
+    matches!(
+        byte,
+        b'0'..=b'9' | b'a'..=b'f' | b'A'..=b'F' | b';' | b':' | b'/' | b'r' | b'g'
+    )
 }
 
 /// One parsed input before it is narrowed to clicks, scrolls, or panel
@@ -284,28 +282,41 @@ fn raw_to_viewer(event: RawEvent) -> Option<ViewerInput> {
 
 impl SgrReader {
     pub fn new() -> Self {
-        Self::with_background_pending(Arc::new(AtomicBool::new(false)))
+        Self::with_guard(Arc::new(OscGuard::new()))
     }
 
-    pub fn with_background_pending(background_pending: Arc<AtomicBool>) -> Self {
+    pub fn with_guard(guard: Arc<OscGuard>) -> Self {
         Self {
             pending: Vec::new(),
-            background_pending,
+            guard,
+            committed_deadline: None,
         }
     }
 
-    /// Set the shared OSC-guard flag (tests and reader setup).
-    pub fn set_background_pending(&self, pending: bool) {
-        self.background_pending.store(pending, Ordering::Relaxed);
+    /// Start or clear the OSC 11 grace window (tests and reader setup).
+    pub fn set_background_pending(&mut self, pending: bool) {
+        if pending {
+            self.guard.begin(Instant::now());
+        } else {
+            self.guard.clear();
+        }
     }
 
-    fn background_pending(&self) -> bool {
-        self.background_pending.load(Ordering::Relaxed)
+    fn is_committed_osc_prefix(&self) -> bool {
+        self.pending.len() >= 5 && &self.pending[..5] == b"\x1b]11;"
+    }
+
+    fn committed_deadline(&self, now: Instant) -> Option<Instant> {
+        match (self.guard.deadline(now), self.committed_deadline) {
+            (Some(guard), Some(local)) => Some(guard.min(local)),
+            (Some(guard), None) => Some(guard),
+            (None, Some(local)) => Some(local),
+            (None, None) => None,
+        }
     }
 
     fn parse_pending(&mut self) -> Vec<RawEvent> {
-        let allow_osc = self.background_pending();
-        self.parse_pending_inner(allow_osc)
+        self.parse_pending_inner(true)
     }
 
     fn parse_pending_inner(&mut self, allow_osc: bool) -> Vec<RawEvent> {
@@ -354,15 +365,33 @@ impl SgrReader {
                         i += 1;
                         continue;
                     }
-                    // OSC 11 background reply, only while a query is in
-                    // flight. Anything that cannot be part of `11;rgb:`/
-                    // `rgba:` aborts the scan and falls back to normal keys,
-                    // so Alt+] is never swallowed.
+                    // OSC 11 reply. A committed `ESC ]11;` candidate is
+                    // consumed through BEL/ST even without a pending query,
+                    // so late or split replies never leak as keys. Before
+                    // the prefix matches, a bare `ESC ]` keeps F1 behavior:
+                    // Alt+] works immediately and aborts on non-prefix bytes.
                     if allow_osc && bytes.get(i + 1) == Some(&b']') {
+                        const PREFIX: &[u8] = b"11;";
+                        let after = &bytes[i + 2..];
+                        let matched = after.len().min(PREFIX.len());
+                        let prefix_matches = after[..matched] == PREFIX[..matched];
+                        let committed =
+                            after.len() >= PREFIX.len() && &after[..PREFIX.len()] == PREFIX;
+                        if !committed {
+                            let accepting = self.guard.is_accepting(Instant::now());
+                            if !prefix_matches || !accepting {
+                                out.push(RawEvent::Key(Key::Escape));
+                                i += 1;
+                                continue;
+                            }
+                            if after.len() < PREFIX.len() {
+                                break;
+                            }
+                        }
                         let start = i + 2;
                         let mut end = None;
-                        let mut aborted = false;
-                        let mut k = start;
+                        let mut valid = true;
+                        let mut k = i + 2 + PREFIX.len();
                         while k < bytes.len() {
                             let byte = bytes[k];
                             if byte == 0x07 {
@@ -377,36 +406,37 @@ impl SgrReader {
                                     end = Some((k, k + 2));
                                     break;
                                 }
-                                aborted = true;
-                                break;
+                                valid = false;
+                                k += 1;
+                                continue;
                             }
-                            if !osc_reply_prefix_allowed(&bytes[start..=k]) {
-                                aborted = true;
-                                break;
+                            if !osc_reply_allowed_byte(byte) {
+                                valid = false;
                             }
                             k += 1;
                         }
-                        if aborted {
-                            out.push(RawEvent::Key(Key::Escape));
-                            i += 1;
-                            continue;
-                        }
                         if let Some((payload_end, next)) = end {
-                            if let Some(rgb) =
-                                crate::appearance::parse_osc11(&bytes[start..payload_end])
-                            {
-                                out.push(RawEvent::Background(rgb));
-                                self.background_pending.store(false, Ordering::Relaxed);
+                            let payload = &bytes[start..payload_end];
+                            if valid && let Some(rgb) = crate::appearance::parse_osc11(payload) {
+                                if self.guard.is_accepting(Instant::now()) {
+                                    out.push(RawEvent::Background(rgb));
+                                }
+                                self.guard.clear();
                             }
+                            self.committed_deadline = None;
                             i = next;
                             continue;
                         }
-                        if bytes.len() - i <= 128 {
+                        if bytes.len() - i > 128 {
+                            // Cap: drop the whole candidate, never emit it.
+                            self.committed_deadline = None;
+                            i = bytes.len();
                             break;
                         }
-                        out.push(RawEvent::Key(Key::Escape));
-                        i += 1;
-                        continue;
+                        if self.committed_deadline.is_none() {
+                            self.committed_deadline = Some(Instant::now() + OSC_GRACE);
+                        }
+                        break;
                     }
                     // CSI / SS3 key sequence (arrows, page keys).
                     if bytes.get(i + 1) == Some(&b'[') || bytes.get(i + 1) == Some(&b'O') {
@@ -488,57 +518,83 @@ impl SgrReader {
         out
     }
 
-    /// True when the pending bytes start with ESC and are either a lone
-    /// Escape or an incomplete, still-valid OSC 11 reply candidate. The
-    /// reader gives these the existing 40 ms lone-ESC timeout.
+    /// True when the pending bytes are a lone ESC or an uncommitted OSC
+    /// prefix (`ESC ]`, `ESC ]1`, `ESC ]11` while accepting). These keep the
+    /// existing 40 ms fallback; a committed `ESC ]11;` partial does not.
     fn has_stalled_sequence(&self) -> bool {
         if self.pending == [0x1b] {
             return true;
         }
-        if !self.background_pending()
-            || self.pending.len() < 2
-            || self.pending[0] != 0x1b
-            || self.pending[1] != b']'
-        {
+        if self.pending.len() < 2 || self.pending[0] != 0x1b || self.pending[1] != b']' {
             return false;
         }
-        let rest = &self.pending[2..];
-        let body = if rest.last() == Some(&0x1b) {
-            &rest[..rest.len() - 1]
-        } else {
-            rest
-        };
-        if body.contains(&0x1b) || body.contains(&0x07) {
+        if self.is_committed_osc_prefix() {
             return false;
         }
-        osc_reply_prefix_allowed(body)
+        if !self.guard.is_accepting(Instant::now()) {
+            return false;
+        }
+        let after = &self.pending[2..];
+        let checked = after.len().min(3);
+        after[..checked] == b"11;"[..checked]
     }
 
-    /// Abort a stalled lone ESC or partial OSC reply and emit what normal
-    /// key parsing would have produced. The query flag is left untouched.
-    fn take_stalled_inputs(&mut self) -> Vec<PanelInput> {
-        if self.pending == [0x1b] {
-            self.pending.clear();
-            return vec![PanelInput::Key(Key::Escape)];
+    /// How long the reader should wait before calling [`Self::expire_stalled`]:
+    /// 40 ms for a lone ESC or uncommitted OSC prefix, the grace deadline
+    /// for a committed `ESC ]11;` partial, `None` when nothing is pending.
+    fn poll_timeout(&self, now: Instant) -> Option<Duration> {
+        if self.pending.is_empty() {
+            return None;
         }
-        if !self.has_stalled_sequence() {
+        if self.is_committed_osc_prefix() {
+            let deadline = self.committed_deadline(now).unwrap_or(now);
+            return Some(deadline.saturating_duration_since(now));
+        }
+        if self.has_stalled_sequence() {
+            return Some(Duration::from_millis(40));
+        }
+        None
+    }
+
+    /// Resolve a pending partial after its wait elapsed. A committed OSC 11
+    /// partial is dropped silently on expiry; a lone ESC or uncommitted OSC
+    /// prefix falls back to normal key parsing.
+    fn expire_stalled(&mut self, now: Instant) -> Vec<RawEvent> {
+        if self.pending.is_empty() {
             return Vec::new();
         }
-        self.parse_pending_inner(false)
+        if self.is_committed_osc_prefix() {
+            if self
+                .committed_deadline(now)
+                .is_none_or(|deadline| now >= deadline)
+            {
+                self.pending.clear();
+                self.committed_deadline = None;
+            }
+            return Vec::new();
+        }
+        if self.pending == [0x1b] {
+            self.pending.clear();
+            return vec![RawEvent::Key(Key::Escape)];
+        }
+        if self.has_stalled_sequence() {
+            return self.parse_pending_inner(false);
+        }
+        Vec::new()
+    }
+
+    /// Abort a stalled lone ESC or uncommitted partial and emit normal keys.
+    #[cfg(test)]
+    fn take_stalled_inputs(&mut self) -> Vec<PanelInput> {
+        self.expire_stalled(Instant::now())
             .into_iter()
             .map(raw_to_panel)
             .collect()
     }
 
+    #[cfg(test)]
     fn take_stalled_viewer(&mut self) -> Vec<ViewerInput> {
-        if self.pending == [0x1b] {
-            self.pending.clear();
-            return vec![ViewerInput::Quit];
-        }
-        if !self.has_stalled_sequence() {
-            return Vec::new();
-        }
-        self.parse_pending_inner(false)
+        self.expire_stalled(Instant::now())
             .into_iter()
             .filter_map(raw_to_viewer)
             .collect()
@@ -860,7 +916,7 @@ fn drain_tty_motion(parser: &mut SgrReader, sink: &std::sync::mpsc::Sender<Panel
 pub fn spawn_input_reader_with_drain(
     stop: Arc<AtomicBool>,
     sink: std::sync::mpsc::Sender<PanelInput>,
-    background_pending: Arc<AtomicBool>,
+    guard: Arc<OscGuard>,
 ) -> InputDrainer {
     let (wake_rx, wake_tx) = UnixStream::pair().expect("input wake socket");
     let shared = Arc::new(InputDrainShared {
@@ -872,7 +928,7 @@ pub fn spawn_input_reader_with_drain(
     std::thread::spawn(move || {
         let mut buf = [0u8; 256];
         let mut wake_buf = [0u8; 64];
-        let mut parser = SgrReader::with_background_pending(background_pending);
+        let mut parser = SgrReader::with_guard(guard);
         while !stop.load(Ordering::Relaxed) {
             let requested = {
                 let phase = reader_shared
@@ -899,13 +955,12 @@ pub fn spawn_input_reader_with_drain(
                 }
                 continue;
             }
-            // A lone ESC could be the Escape key or the first byte of a split
-            // arrow/report sequence; give the rest 40 ms to arrive.
-            let timeout = if parser.has_stalled_sequence() {
-                40
-            } else {
-                -1
-            };
+            // A lone ESC or uncommitted OSC prefix gets 40 ms; a committed
+            // OSC 11 partial waits for the grace deadline.
+            let timeout = parser
+                .poll_timeout(Instant::now())
+                .map(|wait| wait.as_millis().min(i32::MAX as u128) as i32)
+                .unwrap_or(-1);
             let mut fds = [
                 libc::pollfd {
                     fd: libc::STDIN_FILENO,
@@ -928,8 +983,8 @@ pub fn spawn_input_reader_with_drain(
                 break;
             }
             if ready == 0 {
-                for input in parser.take_stalled_inputs() {
-                    if sink.send(input).is_err() {
+                for event in parser.expire_stalled(Instant::now()) {
+                    if sink.send(raw_to_panel(event)).is_err() {
                         return;
                     }
                 }
@@ -970,16 +1025,15 @@ pub fn spawn_input_reader_with_drain(
 pub fn spawn_input_reader(
     stop: Arc<AtomicBool>,
     sink: std::sync::mpsc::Sender<PanelInput>,
-    background_pending: Arc<AtomicBool>,
+    guard: Arc<OscGuard>,
 ) {
     std::thread::spawn(move || {
         let mut buf = [0u8; 256];
-        let mut parser = SgrReader::with_background_pending(background_pending);
+        let mut parser = SgrReader::with_guard(guard);
         while !stop.load(Ordering::Relaxed) {
-            // A lone ESC could be the Escape key or the first byte of a split
-            // arrow/report sequence. Give the rest 40 ms to arrive, then emit
-            // it instead of leaving it stuck until some unrelated key.
-            if parser.has_stalled_sequence() {
+            // A lone ESC or uncommitted OSC prefix gets 40 ms; a committed
+            // OSC 11 partial waits for the grace deadline.
+            if let Some(wait) = parser.poll_timeout(Instant::now()) {
                 let mut pfd = libc::pollfd {
                     fd: libc::STDIN_FILENO,
                     events: libc::POLLIN,
@@ -987,10 +1041,11 @@ pub fn spawn_input_reader(
                 };
                 // SAFETY: `poll` only reads the one descriptor in `pfd` and
                 // writes its `revents`; `pfd` is a valid local for the call.
-                let ready = unsafe { libc::poll(&mut pfd, 1, 40) };
+                let timeout = wait.as_millis().min(i32::MAX as u128) as i32;
+                let ready = unsafe { libc::poll(&mut pfd, 1, timeout) };
                 if ready == 0 {
-                    for input in parser.take_stalled_inputs() {
-                        if sink.send(input).is_err() {
+                    for event in parser.expire_stalled(Instant::now()) {
+                        if sink.send(raw_to_panel(event)).is_err() {
                             return;
                         }
                     }
@@ -1031,16 +1086,15 @@ pub fn spawn_input_reader(
 pub fn spawn_viewer_reader(
     stop: Arc<AtomicBool>,
     sink: std::sync::mpsc::Sender<ViewerInput>,
-    background_pending: Arc<AtomicBool>,
+    guard: Arc<OscGuard>,
 ) {
     std::thread::spawn(move || {
         let mut buf = [0u8; 256];
-        let mut parser = SgrReader::with_background_pending(background_pending);
+        let mut parser = SgrReader::with_guard(guard);
         while !stop.load(Ordering::Relaxed) {
-            // A lone ESC could be the Escape key or the first byte of a split
-            // SGR report or CSI sequence. Give the rest 40 ms to arrive,
-            // then treat it as the quit key.
-            if parser.has_stalled_sequence() {
+            // A lone ESC or uncommitted OSC prefix gets 40 ms; a committed
+            // OSC 11 partial waits for the grace deadline.
+            if let Some(wait) = parser.poll_timeout(Instant::now()) {
                 let mut pfd = libc::pollfd {
                     fd: libc::STDIN_FILENO,
                     events: libc::POLLIN,
@@ -1048,10 +1102,13 @@ pub fn spawn_viewer_reader(
                 };
                 // SAFETY: `poll` only reads the one descriptor in `pfd` and
                 // writes its `revents`; `pfd` is a valid local for the call.
-                let ready = unsafe { libc::poll(&mut pfd, 1, 40) };
+                let timeout = wait.as_millis().min(i32::MAX as u128) as i32;
+                let ready = unsafe { libc::poll(&mut pfd, 1, timeout) };
                 if ready == 0 {
-                    for input in parser.take_stalled_viewer() {
-                        if sink.send(input).is_err() {
+                    for event in parser.expire_stalled(Instant::now()) {
+                        if let Some(input) = raw_to_viewer(event)
+                            && sink.send(input).is_err()
+                        {
                             return;
                         }
                     }
@@ -1381,7 +1438,7 @@ mod tests {
     }
 
     fn pending_parser() -> SgrReader {
-        let parser = SgrReader::new();
+        let mut parser = SgrReader::new();
         parser.set_background_pending(true);
         parser
     }
@@ -1498,65 +1555,108 @@ mod tests {
     }
 
     #[test]
-    fn pending_query_aborts_garbage_after_the_prefix() {
-        let mut parser = pending_parser();
-        assert_eq!(
-            parser.feed_inputs(b"\x1b]11;x"),
-            vec![
-                PanelInput::Key(Key::Escape),
-                PanelInput::Key(Key::Char(']')),
-                PanelInput::Key(Key::Char('1')),
-                PanelInput::Key(Key::Char('1')),
-                PanelInput::Key(Key::Char(';')),
-                PanelInput::Key(Key::Char('x')),
-            ]
+    fn complete_osc11_replies_are_consumed_even_without_a_pending_query() {
+        let mut parser = SgrReader::new();
+        assert!(
+            parser
+                .feed_inputs(b"\x1b]11;rgb:dddd/cccc/ffff\x1b\\")
+                .is_empty()
         );
-        // A malformed reply byte also falls back to keys instead of swallowing.
-        let mut parser = pending_parser();
         assert_eq!(
-            parser.feed_inputs(b"\x1b]11;rgb:zz\x07a"),
-            vec![
-                PanelInput::Key(Key::Escape),
-                PanelInput::Key(Key::Char(']')),
-                PanelInput::Key(Key::Char('1')),
-                PanelInput::Key(Key::Char('1')),
-                PanelInput::Key(Key::Char(';')),
-                PanelInput::Key(Key::Char('r')),
-                PanelInput::Key(Key::Char('g')),
-                PanelInput::Key(Key::Char('b')),
-                PanelInput::Key(Key::Char(':')),
-                PanelInput::Key(Key::Char('z')),
-                PanelInput::Key(Key::Char('z')),
-                PanelInput::Key(Key::Char('a')),
-            ]
+            parser.feed_inputs(b"\x1b]11;rgb:dddd/cccc/ffff\x07j"),
+            vec![PanelInput::Key(Key::Char('j'))]
+        );
+        let mut parser = SgrReader::new();
+        assert!(
+            parser
+                .feed_viewer(b"\x1b]11;rgb:dddd/cccc/ffff\x1b\\")
+                .is_empty()
         );
     }
 
     #[test]
-    fn stalled_partial_osc_falls_back_to_normal_keys_while_query_stays_pending() {
+    fn garbage_after_osc11_prefix_is_dropped_and_following_keys_delivered() {
+        let mut parser = pending_parser();
+        assert_eq!(
+            parser.feed_inputs(b"\x1b]11;garbage\x07j"),
+            vec![PanelInput::Key(Key::Char('j'))]
+        );
+        let mut parser = pending_parser();
+        assert_eq!(
+            parser.feed_inputs(b"\x1b]11;not-a-reply\x07j"),
+            vec![PanelInput::Key(Key::Char('j'))]
+        );
+    }
+
+    #[test]
+    fn committed_osc11_partial_is_held_across_a_200ms_gap() {
+        let mut parser = pending_parser();
+        assert!(parser.feed_inputs(b"\x1b]11;rgb:ffff/ff").is_empty());
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            parser.feed_inputs(b"ff/ffff\x1b\\"),
+            vec![PanelInput::Background((255, 255, 255))]
+        );
+
+        // Even with the flag cleared, a committed split reply is held and
+        // consumed (dropped), never emitted as keys.
+        let mut parser = SgrReader::new();
+        assert!(parser.feed_inputs(b"\x1b]11;rgb:ffff/ff").is_empty());
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(parser.feed_inputs(b"ff/ffff\x07").is_empty());
+    }
+
+    #[test]
+    fn committed_osc11_partial_expires_silently_not_as_keys() {
         let mut parser = pending_parser();
         assert!(parser.feed_inputs(b"\x1b]11;rgb:ff").is_empty());
-        assert!(parser.has_stalled_sequence());
+        assert!(parser.poll_timeout(Instant::now()).is_some());
+        assert!(
+            parser
+                .expire_stalled(Instant::now() + Duration::from_secs(6))
+                .is_empty()
+        );
+        assert_eq!(
+            parser.feed_inputs(b"j"),
+            vec![PanelInput::Key(Key::Char('j'))]
+        );
+    }
+
+    #[test]
+    fn bare_osc_start_keeps_the_40ms_fallback_and_alt_bracket_works() {
+        let mut parser = pending_parser();
+        assert!(parser.feed_inputs(b"\x1b]").is_empty());
+        assert!(parser.poll_timeout(Instant::now()).is_some());
         assert_eq!(
             parser.take_stalled_inputs(),
             vec![
                 PanelInput::Key(Key::Escape),
                 PanelInput::Key(Key::Char(']')),
-                PanelInput::Key(Key::Char('1')),
-                PanelInput::Key(Key::Char('1')),
-                PanelInput::Key(Key::Char(';')),
-                PanelInput::Key(Key::Char('r')),
-                PanelInput::Key(Key::Char('g')),
-                PanelInput::Key(Key::Char('b')),
-                PanelInput::Key(Key::Char(':')),
-                PanelInput::Key(Key::Char('f')),
-                PanelInput::Key(Key::Char('f')),
             ]
         );
         // The query is still pending, so a real reply still parses.
         assert_eq!(
             parser.feed_inputs(b"\x1b]11;rgb:ffff/ffff/ffff\x07"),
             vec![PanelInput::Background((255, 255, 255))]
+        );
+    }
+
+    #[test]
+    fn stalled_committed_partial_is_dropped_not_emitted() {
+        let mut parser = pending_parser();
+        assert!(parser.feed_inputs(b"\x1b]11;rgb:ff").is_empty());
+        assert!(!parser.has_stalled_sequence());
+        assert!(parser.poll_timeout(Instant::now()).is_some());
+        assert!(
+            parser
+                .expire_stalled(Instant::now() + Duration::from_secs(6))
+                .is_empty()
+        );
+        // After the grace window, a complete reply is consumed (dropped) and
+        // following keys are delivered, never emitted as keys themselves.
+        assert_eq!(
+            parser.feed_inputs(b"\x1b]11;rgb:ffff/ffff/ffff\x07j"),
+            vec![PanelInput::Key(Key::Char('j'))]
         );
     }
 

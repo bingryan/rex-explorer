@@ -2838,6 +2838,7 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
     paint(&mut out, &state, sync, theme)?;
 
     'serve: loop {
+        appearance_probe.poll_timeout(Instant::now());
         if TERMINATE.load(Ordering::Relaxed) {
             break 'serve;
         }

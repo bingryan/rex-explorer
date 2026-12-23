@@ -23,6 +23,11 @@ pub const QUERY_BACKGROUND: &[u8] = b"\x1b]11;?\x1b\\";
 /// How long an unanswered query waits before the current appearance is kept.
 pub const QUERY_TIMEOUT: Duration = Duration::from_millis(300);
 
+/// How long after a query the input parser still accepts an OSC 11 reply.
+/// The 300 ms wait timeout only lets the UI stay dark; a late reply within
+/// this window still applies.
+pub const OSC_GRACE: Duration = Duration::from_secs(5);
+
 /// WCAG contrast thresholds: decorative icons/marks/lanes, and text.
 pub const ICON_CONTRAST: f64 = 3.0;
 pub const TEXT_CONTRAST: f64 = 4.5;
@@ -343,6 +348,74 @@ pub fn theme_from_env() -> Option<Theme> {
     env_override().map(|choice| choice.initial_theme())
 }
 
+/// Shared state between the appearance probe and the input parser: whether
+/// an OSC 11 reply may still arrive, and the end of the 5 s grace window.
+#[derive(Debug, Default)]
+pub struct OscGuard {
+    accepting: AtomicBool,
+    grace_deadline: Mutex<Option<Instant>>,
+}
+
+impl OscGuard {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn begin(&self, now: Instant) {
+        let mut deadline = self
+            .grace_deadline
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        *deadline = Some(now + OSC_GRACE);
+        self.accepting.store(true, Ordering::Relaxed);
+    }
+
+    pub fn clear(&self) {
+        self.accepting.store(false, Ordering::Relaxed);
+        let mut deadline = self
+            .grace_deadline
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        *deadline = None;
+    }
+
+    /// True while a reply may arrive, clearing the guard once past the
+    /// grace deadline.
+    pub fn is_accepting(&self, now: Instant) -> bool {
+        if !self.accepting.load(Ordering::Relaxed) {
+            return false;
+        }
+        let mut deadline = self
+            .grace_deadline
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        match *deadline {
+            Some(end) if now <= end => true,
+            Some(_) | None => {
+                *deadline = None;
+                self.accepting.store(false, Ordering::Relaxed);
+                false
+            }
+        }
+    }
+
+    /// The current grace deadline, if the guard is active.
+    pub fn deadline(&self, now: Instant) -> Option<Instant> {
+        if self.is_accepting(now) {
+            *self
+                .grace_deadline
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+        } else {
+            None
+        }
+    }
+
+    pub fn expire(&self, now: Instant) {
+        let _ = self.is_accepting(now);
+    }
+}
+
 /// Tracks the current appearance and the in-flight OSC 11 query.
 ///
 /// `Auto` starts dark; any well-formed reply received while the query is
@@ -357,7 +430,8 @@ pub struct AppearanceProbe {
     theme: Theme,
     pending: bool,
     deadline: Option<Instant>,
-    query_pending: Arc<AtomicBool>,
+    grace_deadline: Option<Instant>,
+    guard: Arc<OscGuard>,
 }
 
 impl AppearanceProbe {
@@ -367,7 +441,8 @@ impl AppearanceProbe {
             theme: choice.initial_theme(),
             pending: false,
             deadline: None,
-            query_pending: Arc::new(AtomicBool::new(false)),
+            grace_deadline: None,
+            guard: Arc::new(OscGuard::new()),
         }
     }
 
@@ -375,9 +450,15 @@ impl AppearanceProbe {
         self.theme
     }
 
-    /// Shared flag the input parser checks before treating `ESC ]` as OSC.
-    pub fn pending_flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.query_pending)
+    /// Shared guard the input parser consults for OSC 11 replies.
+    pub fn pending_flag(&self) -> Arc<OscGuard> {
+        Arc::clone(&self.guard)
+    }
+
+    /// True while a reply for the last query would still be accepted.
+    pub fn is_accepting(&self) -> bool {
+        self.grace_deadline
+            .is_some_and(|deadline| Instant::now() <= deadline)
     }
 
     /// Start a query. Returns whether the caller must write
@@ -388,34 +469,43 @@ impl AppearanceProbe {
         }
         self.pending = true;
         self.deadline = Some(now + QUERY_TIMEOUT);
-        self.query_pending.store(true, Ordering::Relaxed);
+        self.grace_deadline = Some(now + OSC_GRACE);
+        self.guard.begin(now);
         true
     }
 
     /// Handle an OSC 11 reply. Returns `true` when the appearance or the
     /// background RGB changed (the caller rebuilds palettes and redraws).
-    /// Any well-formed reply while pending is accepted, even if processing
-    /// happened after the wait timeout.
-    pub fn on_background(&mut self, rgb: Rgb, _now: Instant) -> bool {
-        if self.choice != ThemeChoice::Auto || !self.pending {
+    /// Any well-formed reply within the grace window is accepted, even if
+    /// the 300 ms wait timeout already let the UI stay dark.
+    pub fn on_background(&mut self, rgb: Rgb, now: Instant) -> bool {
+        let accepting = self.grace_deadline.is_some_and(|deadline| now <= deadline);
+        if self.choice != ThemeChoice::Auto || !accepting {
             return false;
         }
         self.pending = false;
         self.deadline = None;
-        self.query_pending.store(false, Ordering::Relaxed);
+        self.grace_deadline = None;
+        self.guard.clear();
         let next = Theme::from_background(rgb);
         let changed = next != self.theme;
         self.theme = next;
         changed
     }
 
-    /// Expire an unanswered query, keeping the current appearance and
-    /// turning off the parser's OSC guard.
+    /// Stop waiting once the 300 ms timeout elapses, keeping the current
+    /// appearance. The parser's grace window stays open until [`OSC_GRACE`]
+    /// expires, then the guard is cleared.
     pub fn poll_timeout(&mut self, now: Instant) {
         if self.pending && self.deadline.is_some_and(|deadline| now >= deadline) {
             self.pending = false;
             self.deadline = None;
-            self.query_pending.store(false, Ordering::Relaxed);
+        }
+        if self.grace_deadline.is_some_and(|deadline| now >= deadline) {
+            self.grace_deadline = None;
+            self.guard.clear();
+        } else {
+            self.guard.expire(now);
         }
     }
 }
@@ -657,10 +747,30 @@ mod tests {
         let mut probe = AppearanceProbe::new(ThemeChoice::Auto);
         assert!(probe.begin_query(now));
         probe.poll_timeout(now + QUERY_TIMEOUT + Duration::from_millis(1));
-        assert!(!probe.on_background(
+        // The wait timeout leaves the grace window open, so a late reply
+        // still switches.
+        assert!(probe.on_background(
             (255, 255, 255),
             now + QUERY_TIMEOUT + Duration::from_millis(2)
         ));
-        assert_eq!(probe.theme().appearance(), Appearance::Dark);
+        assert_eq!(probe.theme().appearance(), Appearance::Light);
+    }
+
+    #[test]
+    fn grace_window_keeps_accepting_until_five_seconds_then_clears() {
+        let now = Instant::now();
+        let mut probe = AppearanceProbe::new(ThemeChoice::Auto);
+        assert!(probe.begin_query(now));
+        probe.poll_timeout(now + QUERY_TIMEOUT + Duration::from_millis(1));
+        assert!(probe.is_accepting());
+        assert!(probe.on_background((255, 255, 255), now + Duration::from_millis(500)));
+        assert_eq!(probe.theme().appearance(), Appearance::Light);
+        assert!(!probe.is_accepting());
+
+        assert!(probe.begin_query(now));
+        assert!(probe.is_accepting());
+        probe.poll_timeout(now + OSC_GRACE + Duration::from_millis(1));
+        assert!(!probe.is_accepting());
+        assert!(!probe.on_background((10, 10, 10), now + OSC_GRACE + Duration::from_millis(2)));
     }
 }
