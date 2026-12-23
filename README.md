@@ -155,6 +155,11 @@ everything else is configured through the CLI and Rex pickers at runtime.
     opens a native Rex menu for open, files view, favorites, rename, and remove registration.
   - **USAGE** — a dim, informational numeric table at the bottom of Tab1: today's summary and
     per-agent tokens plus recorded real cost (magpie-enhanced); no click targets.
+- **Light backgrounds**: the panel, Git workspace, and viewer detect the terminal background with
+  OSC 11 (re-querying on focus) and adapt their truecolor icons, Git palette, diff colours, and
+  syntect theme for light terminals. Set `general.theme` to `"auto"` (default), `"dark"`, or
+  `"light"` in the config file; `REX_EXPLORER_APPEARANCE=dark|light` overrides it. Piped and
+  one-shot output never queries. See [docs/right-sidebar.md](docs/right-sidebar.md#configuration).
 - **Files view** (`Tab2`): file tree that scrolls inside the pane (fixed toolbar and path header,
   wheel and PageUp/PageDown move the viewport), plus a line-numbered viewer with mouse-wheel
   scrolling, `q`/Esc close (with a dim `q or esc to close` footer hint in live Rex panes), and
