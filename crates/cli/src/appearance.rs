@@ -190,7 +190,10 @@ fn adapt_cache() -> &'static AdaptCache {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn adapt_with_contrast(
+/// Like [`adapt`], with a caller-chosen minimum contrast. Used by image
+/// recolouring, where bright icons need [`ICON_CONTRAST`] and dim variants a
+/// lower floor.
+pub fn adapt_with_contrast(
     rgb: Rgb,
     appearance: Appearance,
     background: Rgb,

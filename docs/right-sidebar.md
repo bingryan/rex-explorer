@@ -620,11 +620,13 @@ place. It borrows the native sidebar toolbar's proportions in terminal cells:
 one leading margin column, a 3-column button slot per action (` space + glyph
 + space`), a 1-column gap between slots (4-column ≈32 pt center pitch), and a
 blank spacer row below (the header occupies two terminal rows, about the
-native top-button height). All toolbar icons use neutral white like the
-native window logos in `SPACES`/`HISTORY`: the selected view is bright
-white (`1;97`), the other view and utility actions (plus, menu, refresh) are
-dim white (`2;97`). In Rex, the icons render from bundled white 2x1 PNGs via
-Kitty graphics placeholders, matching the native logo size; terminals
+native top-button height). All toolbar icons use the terminal foreground like
+the window logos in `SPACES`/`HISTORY`: the selected view is bold
+(`1;39`), the other view and utility actions (plus, menu, refresh) are dim
+(`2;39`). In Rex, the icons render from bundled 2x1 PNGs via Kitty graphics
+placeholders, matching the native logo size; dark appearances upload the
+original white PNGs, light appearances upload recoloured copies tinted for
+the background, and theme changes retransmit them immediately. Terminals
 without Kitty graphics fall back to 1-cell glyphs in the same 3-column slots.
 The padding columns stay uncoloured — there is no reversed or filled box
 around the selected icon (it read as a hover highlight). The glyphs are
@@ -653,10 +655,9 @@ file tree's rows are the one exception (see below).
 ### The three views
 
 The content area has three views, and the first three icons pick between them.
-The current view's icon is bright white while the other view and utility
-icons are dim white, matching the native white logos used in
-`SPACES`/`HISTORY`; the 3-column slot's padding stays uncoloured (no
-filled/reversed hover box).
+The current view's icon is bold foreground while the other view and utility
+icons are dim, matching the logos used in `SPACES`/`HISTORY`; the 3-column
+slot's padding stays uncoloured (no filled/reversed hover box).
 
 - **Workspace Explorer (Tab1, default):** the toolbar shows the terminal
   glyph as its existing action semantics (`ViewTerminal`), but the view is
@@ -1017,11 +1018,15 @@ each RGB keeps its OKLCH hue and is darkened step-wise until it reaches WCAG
 contrast ≥ 3.0 against the background for icons, window marks, and Git lanes,
 or ≥ 4.5 for text-bearing colours (SHA, branch, tag, meta text, diff
 `+`/`-`). Diff row backgrounds switch to pale tints, bright-white toolbar
-emphasis uses the default foreground with bold instead of ANSI `97`, and
-syntect switches to its bundled `InspiredGitHub` theme. The
+emphasis uses the default foreground with bold instead of ANSI `97`, Tab1's
+direct ANSI colours map to contrast-adapted truecolor, and syntect switches to
+its bundled `InspiredGitHub` theme. Kitty PNG toolbar icons and agent window
+logos are recoloured with a dark tint on light backgrounds (alpha preserved,
+contrast ≥ 3:1 for bright images and ≥ 2:1 for dim variants) and retransmitted
+when the appearance changes; dark uploads the original bytes. The
 `REX_EXPLORER_APPEARANCE=dark|light` environment variable overrides the config
 for tests and scripts. One-shot and piped output never sends the query.
-Agent Kitty PNG logos and Rex's own chrome are outside this setting.
+Rex's own chrome is outside this setting.
 
 `setup` options (the action passes them through): `command` (the CLI
 binary, as before), `panel` (default `true`; `false` opens new sessions as

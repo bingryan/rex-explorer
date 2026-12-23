@@ -2642,7 +2642,10 @@ fn every_logo_has_a_png_and_unique_kitty_id() {
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"), "{logo:?}");
     }
     assert!(panel::WindowLogo::Terminal.kitty_id().is_none());
-    assert!(kitty::upload_commands().contains("a=p,U=1,q=2,i="));
+    assert!(
+        kitty::upload_commands(rex_explorer_cli::appearance::Theme::DARK)
+            .contains("a=p,U=1,q=2,i=")
+    );
 }
 
 #[test]

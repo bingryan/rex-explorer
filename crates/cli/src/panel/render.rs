@@ -29,6 +29,72 @@ pub(crate) fn paint_rgb(active: bool, theme: Theme, rgb: (u8, u8, u8), text: &st
     }
 }
 
+/// Dark-tuned RGB for the ANSI colours Tab1 paints directly. Light palettes
+/// often render 32/33/36 too pale against white, so light appearances paint
+/// these through the theme's contrast adapter; dark keeps the compact ANSI
+/// code.
+const ANSI_RED: (u8, u8, u8) = (240, 98, 98);
+const ANSI_GREEN: (u8, u8, u8) = (98, 209, 128);
+const ANSI_YELLOW: (u8, u8, u8) = (232, 182, 80);
+const ANSI_MAGENTA: (u8, u8, u8) = (171, 125, 255);
+const ANSI_CYAN: (u8, u8, u8) = (64, 200, 220);
+const ANSI_WHITE: (u8, u8, u8) = (229, 229, 229);
+
+fn ansi_theme_rgb(code: &str) -> Option<((u8, u8, u8), bool)> {
+    let mut bold = false;
+    let mut rgb = None;
+    for part in code.split(';') {
+        match part {
+            "1" => bold = true,
+            "31" => rgb = Some(ANSI_RED),
+            "32" => rgb = Some(ANSI_GREEN),
+            "33" => rgb = Some(ANSI_YELLOW),
+            "35" => rgb = Some(ANSI_MAGENTA),
+            "36" => rgb = Some(ANSI_CYAN),
+            "37" => rgb = Some(ANSI_WHITE),
+            _ => {}
+        }
+    }
+    rgb.map(|rgb| (rgb, bold))
+}
+
+fn sgr_truecolor(bold: bool, (r, g, b): (u8, u8, u8), text: &str) -> String {
+    if bold {
+        format!("\x1b[1;38;2;{r};{g};{b}m{text}\x1b[0m")
+    } else {
+        format!("\x1b[38;2;{r};{g};{b}m{text}\x1b[0m")
+    }
+}
+
+/// Paint text with an ANSI SGR code: identity in dark, themed truecolor in
+/// light for the palette colours that would wash out on white.
+pub(crate) fn paint_code(color: bool, theme: Theme, code: &str, text: &str) -> String {
+    let text = sanitize_terminal_text(text);
+    if !color {
+        return text;
+    }
+    if theme.is_light()
+        && let Some((rgb, bold)) = ansi_theme_rgb(code)
+    {
+        return sgr_truecolor(bold, theme.text_rgb(rgb), &text);
+    }
+    paint(true, code, &text)
+}
+
+/// Like [`paint_code`] but adapts with the icon contrast floor.
+pub(crate) fn paint_code_icon(color: bool, theme: Theme, code: &str, text: &str) -> String {
+    let text = sanitize_terminal_text(text);
+    if !color {
+        return text;
+    }
+    if theme.is_light()
+        && let Some((rgb, bold)) = ansi_theme_rgb(code)
+    {
+        return sgr_truecolor(bold, theme.icon_rgb(rgb), &text);
+    }
+    paint(true, code, &text)
+}
+
 /// What a clickable panel row does. Rows the renderer does not list here are
 /// inert: a click that lands on one is a no-op, never a guess.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -316,6 +382,7 @@ pub(crate) fn with_meta(color: bool, left: String, meta: &str, width: usize) -> 
 /// (for example amber for a modified count).
 pub(crate) fn with_meta_code(
     color: bool,
+    theme: Theme,
     left: String,
     meta: &str,
     meta_code: &str,
@@ -332,7 +399,7 @@ pub(crate) fn with_meta_code(
     }
     let mut out = left;
     out.push_str(&" ".repeat(width - left_len - meta_len));
-    out.push_str(&paint(color, meta_code, &meta));
+    out.push_str(&paint_code(color, theme, meta_code, &meta));
     out
 }
 
@@ -790,16 +857,24 @@ pub(crate) fn render_panel_frame_with_logos_and_status(
     // Tab3 still shows a failed open/action notice as a visible line.
     let footer = if matches!(model.view, PanelView::Git | PanelView::Files) {
         match status {
-            Some(message) if model.view == PanelView::Git && !message.trim().is_empty() => Some(
-                paint(color, "31", &cut_to(&format!(" ! {message}"), rule_width)),
-            ),
+            Some(message) if model.view == PanelView::Git && !message.trim().is_empty() => {
+                Some(paint_code(
+                    color,
+                    theme,
+                    "31",
+                    &cut_to(&format!(" ! {message}"), rule_width),
+                ))
+            }
             _ => None,
         }
     } else {
         Some(match status {
-            Some(message) if !message.trim().is_empty() => {
-                paint(color, "31", &cut_to(&format!(" ! {message}"), rule_width))
-            }
+            Some(message) if !message.trim().is_empty() => paint_code(
+                color,
+                theme,
+                "31",
+                &cut_to(&format!(" ! {message}"), rule_width),
+            ),
             _ => shortcut_hint_line(color, rule_width),
         })
     };
@@ -999,7 +1074,7 @@ pub(crate) fn logo_prefix(
 ) -> (String, usize) {
     let text_logo = match logo.mark() {
         Some(mark) => paint_rgb(color, theme, mark.rgb, mark.glyph),
-        None => paint(color, "36", WINDOW_LOGO),
+        None => paint_code_icon(color, theme, "36", WINDOW_LOGO),
     };
     let kitty_logo = kitty_logos
         .then(|| logo.kitty_id().map(crate::kitty::placeholder))
@@ -1032,7 +1107,12 @@ pub(crate) fn render_spaces(
     if sessions.is_empty() {
         lines.push(paint(color, "2", &cut_to("  No active sessions", width)));
         let action_row = lines.len();
-        lines.push(paint(color, "36", &cut_to("  + New session", width)));
+        lines.push(paint_code(
+            color,
+            theme,
+            "36",
+            &cut_to("  + New session", width),
+        ));
         hits.push(HitRow::whole_row(
             action_row,
             PanelTarget::Toolbar {
@@ -1064,7 +1144,7 @@ pub(crate) fn render_spaces(
             row.push_str(&label);
         }
         let row = if here_reserve > 0 {
-            with_meta_code(color, row, here, "36", width)
+            with_meta_code(color, theme, row, here, "36", width)
         } else {
             row
         };
@@ -1137,7 +1217,7 @@ pub(crate) fn render_spaces(
                 nested.push_str(&label);
             }
             nested.push(' ');
-            nested.push_str(&paint(color, code, dot));
+            nested.push_str(&paint_code(color, theme, code, dot));
             hits.push(HitRow::whole_row(
                 lines.len(),
                 PanelTarget::Switch {
@@ -1364,7 +1444,7 @@ impl<'a> AgentRenderer<'a> {
             .join(" ");
         let meta_painted = meta_parts
             .iter()
-            .map(|(text, code)| paint(color, code, text))
+            .map(|(text, code)| paint_code(color, self.theme, code, text))
             .collect::<Vec<_>>()
             .join(" ");
         let meta_len = crate::render::visible_len(&meta_plain);
@@ -1771,7 +1851,7 @@ pub(crate) fn workspace_content(
                 row.push_str(&label);
             }
             let row = if reserve > 0 {
-                with_meta_code(color, row, &meta, "33", width)
+                with_meta_code(color, theme, row, &meta, "33", width)
             } else {
                 row
             };
@@ -1860,10 +1940,10 @@ pub(crate) fn workspace_content(
                 nested.push_str(&name_part);
                 if let Some((branch, branch_code)) = branch_part {
                     nested.push(' ');
-                    nested.push_str(&paint(color, branch_code, &branch));
+                    nested.push_str(&paint_code(color, theme, branch_code, &branch));
                 }
                 let nested = if reserve > 0 {
-                    with_meta_code(color, nested, &meta, "33", width)
+                    with_meta_code(color, theme, nested, &meta, "33", width)
                 } else {
                     nested
                 };
@@ -2983,7 +3063,12 @@ pub(crate) fn render_files(
         header.push(paint(color, "2", "  ◂ back"));
         header_hits.push(HitRow::whole_row(header.len() - 1, PanelTarget::FileBack));
         if let Some(error) = &shown.error {
-            content.push(paint(color, "33", &format!("  {error}")));
+            content.push(paint_code(
+                color,
+                palette.theme(),
+                "33",
+                &format!("  {error}"),
+            ));
             return;
         }
         for (index, line) in shown.lines.iter().enumerate() {
@@ -3005,8 +3090,9 @@ pub(crate) fn render_files(
     if let Some(error) = &tree.error
         && tree.rows.is_empty()
     {
-        content.push(paint(
+        content.push(paint_code(
             color,
+            palette.theme(),
             "33",
             &cut_to(&format!("  {error}"), rule_width),
         ));
@@ -3068,7 +3154,7 @@ pub(crate) fn render_files(
         let label_text = if ignored {
             palette.meta(&label)
         } else if row.is_dir {
-            paint(color, "36", &label)
+            paint_code(color, palette.theme(), "36", &label)
         } else {
             label
         };
@@ -3077,7 +3163,7 @@ pub(crate) fn render_files(
         } else if ignored {
             palette.meta(suffix)
         } else {
-            paint(color, "33", suffix)
+            paint_code(color, palette.theme(), "33", suffix)
         };
         let mut text = format!("{indent}{icon_text}{label_text}{suffix_text}");
         if show_row_size {

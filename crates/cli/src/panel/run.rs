@@ -197,6 +197,7 @@ pub(crate) fn run_panel_with_client(
     };
     let colorize = color.resolve(io::stdout().is_terminal());
     let choice = crate::appearance::configured_choice();
+    let initial_theme = choice.initial_theme();
     let base_palette = crate::git_palette::Palette::detect(colorize);
     let mut side = side;
     // Rex's Kitty graphics support lets each window row show its real native
@@ -250,11 +251,11 @@ pub(crate) fn run_panel_with_client(
                 0,
                 kitty_logos,
                 &crate::history::recent_history(20),
-                base_palette.with_theme(choice.initial_theme()),
+                base_palette.with_theme(initial_theme),
             );
             crate::render::begin_synchronized(&mut out, synchronized)?;
             if kitty_logos {
-                write!(out, "{}", crate::kitty::upload_commands())?;
+                out.write_all(crate::kitty::upload_commands(initial_theme).as_bytes())?;
             }
             writeln!(out, "{}", frame.text)?;
             crate::render::end_synchronized(&mut out, synchronized)?;
@@ -417,12 +418,11 @@ pub(crate) fn run_panel_with_client(
                 // The fallback cadence: every full refresh interval, same
                 // worst-case guarantee the per-tick version gave.
                 let ensure_every = std::time::Duration::from_secs(secs.max(1));
-                // Last pane geometry the images were uploaded for, and the number
-                // of painted frames since that upload. Initialized at the period so
-                // the first frame always uploads even if `terminal_size()` returns
-                // None.
-                let mut kitty_size: Option<(usize, usize)> = None;
-                let mut kitty_ticks_since_upload = crate::kitty::PERIOD_TICKS;
+                // Last pane geometry and theme the images were uploaded for,
+                // plus the number of painted frames since that upload. Starts at
+                // the period so the first frame always uploads even if
+                // `terminal_size()` returns None.
+                let mut kitty_upload = crate::kitty::UploadState::new();
                 // One leader per Rex session polls the live session list; the
                 // other panels read its snapshot (written after every poll).
                 let mut session_refresh = SessionRefresh::new();
@@ -1636,19 +1636,13 @@ pub(crate) fn run_panel_with_client(
                             .iter()
                             .find(|(_, _, row_target)| row_target == target)
                     {
-                        mark_selected_row(&mut frame, *row, colorize);
+                        mark_selected_row(&mut frame, *row, colorize, git_palette.theme());
                     }
                     last_hits = frame.hits.clone();
                     crate::render::begin_synchronized(&mut out, synchronized)?;
-                    let size_changed = pane_size != kitty_size;
-                    if kitty_logos
-                        && crate::kitty::should_reupload(size_changed, kitty_ticks_since_upload)
-                    {
-                        write!(out, "{}", crate::kitty::upload_commands())?;
-                        kitty_size = pane_size;
-                        kitty_ticks_since_upload = 0;
-                    } else if kitty_logos {
-                        kitty_ticks_since_upload = kitty_ticks_since_upload.saturating_add(1);
+                    let theme = git_palette.theme();
+                    if kitty_logos && kitty_upload.should_upload(pane_size, theme) {
+                        out.write_all(crate::kitty::upload_commands(theme).as_bytes())?;
                     }
                     match paint_plan(prev_lines, 0, rule_width) {
                         PaintPlan::Fresh => {

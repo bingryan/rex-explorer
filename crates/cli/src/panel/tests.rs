@@ -119,6 +119,78 @@ fn light_appearance_snapshot_adapts_icons_and_has_no_bright_white() {
 }
 
 #[test]
+fn light_tab1_snapshot_has_no_white_payload_ids_or_white_sgr() {
+    let model = PanelModel {
+        sessions: Some(vec![PanelSession {
+            label: "alpha".to_string(),
+            session_id: "session:a".to_string(),
+            current: true,
+            tabs: vec![PanelTab {
+                label: "Window 1".to_string(),
+                title: Some("shell".to_string()),
+                window_id: "window:1".to_string(),
+                active: true,
+                status: Some("blocked".to_string()),
+                logo: WindowLogo::Terminal,
+                first_seen: None,
+                blocks: Vec::new(),
+            }],
+        }]),
+        projects: vec![PanelProject {
+            name: "sandx".to_string(),
+            favorite: false,
+            available: true,
+            open: None,
+            repos: vec![PanelRepo {
+                name: "control-api".to_string(),
+                branch: Some("main".to_string()),
+                dirty: Some(2),
+                exists: true,
+            }],
+        }],
+        selected_name: Some("sandx".to_string()),
+        selected: None,
+        view: PanelView::Terminal,
+        files: FileTree::default(),
+        git: GitHeader::default(),
+    };
+    let palette = crate::git_palette::Palette::from_enabled(true)
+        .with_theme(crate::appearance::Theme::LIGHT_WHITE);
+    for kitty_logos in [true, false] {
+        let frame = render_panel_frame_with_logos(
+            &model,
+            true,
+            72,
+            None,
+            &HashSet::new(),
+            &HashMap::new(),
+            0,
+            kitty_logos,
+            &crate::history::HistoryFeed::default(),
+            palette,
+        );
+        assert!(
+            !sgr_uses_code(&frame.text, "97"),
+            "no bright white in light (kitty={kitty_logos}): {}",
+            frame.text
+        );
+        assert!(
+            !sgr_uses_code(&frame.text, "37"),
+            "no white ANSI in light (kitty={kitty_logos}): {}",
+            frame.text
+        );
+        if kitty_logos {
+            assert!(frame.text.contains(crate::kitty::PLACEHOLDER));
+            assert!(
+                !frame.text.contains("38;2;255;255;255"),
+                "no white image payload id in light: {}",
+                frame.text
+            );
+        }
+    }
+}
+
+#[test]
 fn panel_side_roundtrips_through_the_session_file() {
     let dir = tempfile::tempdir().unwrap();
     assert_eq!(read_panel_side(dir.path(), Some("session:x")), None);
@@ -1333,7 +1405,7 @@ fn selected_row_marker_replaces_only_the_leading_space() {
         hits: Vec::new(),
         max_scroll: 0,
     };
-    mark_selected_row(&mut frame, 0, false);
+    mark_selected_row(&mut frame, 0, false, crate::appearance::Theme::DARK);
     assert_eq!(frame.text, "› alpha\n  beta");
     assert_eq!(
         crate::render::visible_len(frame.text.lines().next().unwrap()),
