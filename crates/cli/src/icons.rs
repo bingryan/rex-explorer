@@ -384,6 +384,17 @@ mod tests {
     }
 
     #[test]
+    fn window_logo_marks_only_exist_for_verified_brands() {
+        let claude = WindowLogo::from_program("claude")
+            .mark()
+            .expect("claude mark");
+        assert_eq!(claude.glyph, "\u{273b}");
+        let omp = WindowLogo::from_program("omp").mark().expect("omp mark");
+        assert_eq!(omp.glyph, "\u{03c0}");
+        assert!(WindowLogo::from_program("codex").mark().is_none());
+    }
+
+    #[test]
     fn window_logos_have_agent_names_for_text_rows() {
         assert_eq!(WindowLogo::ClaudeCode.label(), Some("Claude Code"));
         assert_eq!(WindowLogo::Codex.label(), Some("Codex"));

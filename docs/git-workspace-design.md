@@ -1462,8 +1462,10 @@ caches the agent snapshot per `(common git dir, generation)` with a 2 s TTL
 and filters rows by the workspace repository's common git dir (clones stay
 isolated, worktrees share rows); worktree maps and lookups are canonical,
 and DB failures log once at warn while the UI stays silent. Commit
-Graph/Detail show `<agent>` (solid live, dim `(closed)` otherwise) and an
-`Agent` line with the agent, short session id, and live/closed state.
+Graph/Detail show the agent's brand glyph and name in its brand colour when
+the agent has a verified mark (name only otherwise; solid live, dim
+`(closed)` otherwise) and an `Agent` line with the same mark, short session
+id, and live/closed state.
 Worktrees rows show `agent · status` when exactly one live pane matches and
 offer `Open agent session…`. `ViewState::SessionChanges { session_id,
 agent, live, base_oid, worktree_path, selected, scroll }` compares the
