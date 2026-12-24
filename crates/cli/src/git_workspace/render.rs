@@ -3502,14 +3502,14 @@ fn graph_row_content(
     row: &rex_explorer_core::git::graph::GraphRow,
     cols: usize,
     palette: Palette,
-) -> (String, bool) {
+) -> (String, bool, Option<(usize, usize)>) {
     let width = content_width(cols);
     let (prefix, prefix_len) = graph_prefix(state, row, palette);
     let Some(index) = row.commit else {
-        return (prefix, false);
+        return (prefix, false, None);
     };
     let Some(commit) = state.graph.commits.get(index) else {
-        return (prefix, false);
+        return (prefix, false, None);
     };
     let selected = matches!(
         &state.view,
@@ -3535,10 +3535,8 @@ fn graph_row_content(
     let right_reserve = if right_len > 0 { right_len + 2 } else { 0 };
     let refs_sep = usize::from(refs_len > 0);
     let agent_link = state.agent.commits.get(&commit.id);
-    let agent_badge = agent_link.map(agent_badge_text);
-    let badge_reserve = agent_badge
-        .as_ref()
-        .map(|badge| 1 + chars_len(badge))
+    let badge_reserve = agent_link
+        .map(|link| 1 + agent_badge_width(link))
         .unwrap_or(0);
     let subject_budget = width
         .saturating_sub(prefix_len + refs_len + refs_sep + right_reserve + badge_reserve)
@@ -3559,13 +3557,16 @@ fn graph_row_content(
     }
     line.push_str(&subject_styled);
     let mut line_len = prefix_len + refs_len + refs_sep + chars_len(&subject_text);
+    let mut badge_span = None;
     if let Some(link) = agent_link {
         let available = width.saturating_sub(line_len + 1);
         let (badge, badge_len) = agent_badge_painted(link, available, palette);
         if badge_len > 0 {
             line.push(' ');
+            let start = line_len + 1;
             line.push_str(&badge);
-            line_len += 1 + badge_len;
+            line_len = start + badge_len;
+            badge_span = Some((start, line_len));
         }
     }
     if right_len > 0 && line_len + 2 + right_len <= width {
@@ -3576,7 +3577,7 @@ fn graph_row_content(
         line.push_str(&palette.meta("  "));
         line.push_str(&palette.sha(&sha));
     }
-    (line, selected)
+    (line, selected, badge_span)
 }
 
 fn graph_ref_chip_at(
@@ -3644,20 +3645,13 @@ fn agent_badge_glyph(agent: &str) -> Option<Icon> {
     WindowLogo::from_program(agent).mark()
 }
 
-/// Badge text for one commit attribution: `<glyph> <agent>` when the agent
-/// has a verified brand mark (otherwise `<agent>`), suffixed `(closed)` when
-/// its session is no longer live.
-pub fn agent_badge_text(link: &CommitAgentLink) -> String {
+/// Visible width of the untruncated badge for `link`.
+fn agent_badge_width(link: &CommitAgentLink) -> usize {
     let agent = sanitize_terminal_line(&link.agent);
-    let badge = match agent_badge_glyph(&link.agent) {
-        Some(mark) if chars_len(mark.glyph) == 1 => format!("{} {agent}", mark.glyph),
-        _ => agent,
-    };
-    if link.live {
-        badge
-    } else {
-        format!("{badge} (closed)")
-    }
+    let glyph_len = agent_badge_glyph(&link.agent)
+        .filter(|mark| chars_len(mark.glyph) == 1)
+        .map_or(0, |mark| chars_len(mark.glyph) + 1);
+    glyph_len + chars_len(&agent) + if link.live { 0 } else { chars_len(" (closed)") }
 }
 
 /// Painted agent badge fitted to at most `max_cells` visible characters:
@@ -3676,7 +3670,7 @@ fn agent_badge_painted(
     let closed = if link.live { "" } else { " (closed)" };
     let mark = agent_badge_glyph(&link.agent).filter(|mark| chars_len(mark.glyph) == 1);
     let glyph_len = mark.map_or(0, |mark| chars_len(mark.glyph) + 1);
-    let full_len = glyph_len + chars_len(&agent) + chars_len(closed);
+    let full_len = agent_badge_width(link);
     let mut out = String::new();
     let mut used = 0usize;
     if full_len <= max_cells
@@ -3741,12 +3735,11 @@ pub fn graph_agent_at(
     let commit_index = graph_row.commit?;
     let commit = state.graph.commits.get(commit_index)?;
     let link = state.agent.commits.get(&commit.id)?;
-    let badge = agent_badge_text(link);
-    let plain = graph_row_content(state, graph_row, cols, Palette::new(ColorDepth::None)).0;
-    let position = plain.rfind(&badge)?;
-    let before = chars_len(&plain[..position]);
-    let start = pad_len(cols) + before;
-    let end = start + chars_len(&badge);
+    let (_, _, badge_span) =
+        graph_row_content(state, graph_row, cols, Palette::new(ColorDepth::None));
+    let (start, end) = badge_span?;
+    let start = pad_len(cols) + start;
+    let end = pad_len(cols) + end;
     (col >= start && col < end).then(|| link.clone())
 }
 
@@ -4042,7 +4035,7 @@ fn graph_body(
                 .rows
                 .get(index)
                 .map(|row| {
-                    let (content, selected) = graph_row_content(state, row, cols, palette);
+                    let (content, selected, _) = graph_row_content(state, row, cols, palette);
                     (crate::viewer::clip_line(&content, width), selected)
                 })
                 .unwrap_or_default();
@@ -10059,6 +10052,10 @@ mod agent_ui_tests {
             .unwrap()
     }
 
+    fn badge_plain(link: &CommitAgentLink) -> String {
+        agent_badge_painted(link, 100, Palette::new(ColorDepth::None)).0
+    }
+
     /// RGB of the SGR sequence immediately preceding `text` in `row`.
     fn sgr_rgb_before(row: &str, text: &str) -> (u8, u8, u8) {
         let index = row.find(text).unwrap();
@@ -10075,16 +10072,13 @@ mod agent_ui_tests {
     }
 
     #[test]
-    fn badge_text_has_brand_glyph_and_marks_closed_sessions() {
-        assert_eq!(agent_badge_text(&link("claude", true)), "✻ claude");
+    fn badge_paint_has_brand_glyph_and_marks_closed_sessions() {
+        assert_eq!(badge_plain(&link("claude", true)), "✻ claude");
+        assert_eq!(badge_plain(&link("claude", false)), "✻ claude (closed)");
+        assert_eq!(badge_plain(&link("omp", true)), "π omp");
+        assert_eq!(badge_plain(&link("omp", false)), "π omp (closed)");
         assert_eq!(
-            agent_badge_text(&link("claude", false)),
-            "✻ claude (closed)"
-        );
-        assert_eq!(agent_badge_text(&link("omp", true)), "π omp");
-        assert_eq!(agent_badge_text(&link("omp", false)), "π omp (closed)");
-        assert_eq!(
-            agent_badge_text(&CommitAgentLink {
+            badge_plain(&CommitAgentLink {
                 agent: "omp\n\x1b[31m".to_string(),
                 live: true,
                 ..link("omp", true)
@@ -10094,9 +10088,9 @@ mod agent_ui_tests {
     }
 
     #[test]
-    fn badge_text_without_a_mark_is_name_only() {
-        assert_eq!(agent_badge_text(&link("codex", true)), "codex");
-        assert_eq!(agent_badge_text(&link("codex", false)), "codex (closed)");
+    fn badge_paint_without_a_mark_is_name_only() {
+        assert_eq!(badge_plain(&link("codex", true)), "codex");
+        assert_eq!(badge_plain(&link("codex", false)), "codex (closed)");
     }
 
     #[test]
@@ -10235,6 +10229,46 @@ mod agent_ui_tests {
                 "row exceeds 24 cells: {line:?}"
             );
         }
+    }
+
+    #[test]
+    fn graph_narrow_badge_is_clickable_from_its_leftmost_column() {
+        let state = graph_state("claude", true);
+        let frame = render_frame(&state, 24, 24, false);
+        let row = rows(&frame)
+            .into_iter()
+            .find(|line| line.contains("claude"))
+            .unwrap();
+        let leftmost = row.find('✻').unwrap_or_else(|| row.find("claude").unwrap());
+        let col = row[..leftmost].chars().count();
+        assert_eq!(
+            graph_agent_at(&state, 24, 24, GRAPH_LIST_START, col).map(|l| l.session_id),
+            Some("session-01a2a309-981d".to_string()),
+            "leftmost badge column {col} in {row:?}"
+        );
+    }
+
+    #[test]
+    fn graph_badge_span_survives_dropped_glyph_and_ignores_subject() {
+        let state = graph_state("claude", true);
+        let frame = render_frame(&state, 14, 24, false);
+        let row = rows(&frame)
+            .into_iter()
+            .find(|line| line.contains("claude"))
+            .unwrap();
+        assert!(!row.contains('✻'), "glyph dropped at 14 cols: {row:?}");
+        let name_col = row[..row.find("claude").unwrap()].chars().count();
+        assert_eq!(
+            graph_agent_at(&state, 14, 24, GRAPH_LIST_START, name_col).map(|l| l.session_id),
+            Some("session-01a2a309-981d".to_string()),
+            "badge span starts at column {name_col} in {row:?}"
+        );
+        let subject_col = row[..row.find('…').unwrap()].chars().count();
+        assert_eq!(
+            graph_agent_at(&state, 14, 24, GRAPH_LIST_START, subject_col),
+            None,
+            "subject column {subject_col} is outside the badge span in {row:?}"
+        );
     }
 
     #[test]
