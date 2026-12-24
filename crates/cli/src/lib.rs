@@ -1,3 +1,5 @@
+pub mod agent_cmd;
+pub mod agent_sync;
 pub mod appearance;
 pub mod collect;
 pub mod commands;

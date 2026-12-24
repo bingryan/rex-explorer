@@ -877,6 +877,31 @@ interactive and have no CLI JSON command or write surface.
 Failure exits non-zero with empty stdout and a readable stderr; a window
 never gets a second workspace layer.
 
+## agent
+
+`rex-explorer agent <panes|commits|attribution|sync>` — transcript-derived
+agent Git attribution. All commands are read/own-data only: nothing is
+written into a user repository, and attribution is never inferred from a
+commit's author or email.
+
+- `agent panes` — observed panes, live and closed:
+  `{ "panes": [{ block_id, session_id, agent, cwd, worktree_path,
+  repo_root, status, first_seen, last_seen, closed_at }] }`.
+- `agent commits --repo <path>` — transcript-witnessed commits for the
+  worktree root of `<path>`:
+  `{ "repo": "<root>", "commits": [{ repo_root, sha, agent, session_id,
+  block_id, cwd, branch, recorded_at }] }`. `block_id` is `null` until the
+  witness is linked to a pane.
+- `agent attribution --repo <path> <sha>` — one commit's attribution and
+  its pane:
+  `{ "repo": "<root>", "sha": "<oid>", "attribution": { … } | null,
+  "pane": { … } | null }`.
+- `agent sync` — scans the local agent transcripts once (Claude Code, omp,
+  Codex, droid; incremental byte offsets per process), records witnesses in
+  SQLite, resolves them against known panes, and prunes hourly:
+  `{ "witnesses": N, "attributed": M, "written": true|false, "pruned":
+  true|false }`.
+
 ## Non-JSON commands
 
 These stay text-only by design:

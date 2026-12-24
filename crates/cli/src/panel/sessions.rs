@@ -796,6 +796,7 @@ pub(crate) fn tabs_for(
                     block.title = detected.title;
                     block.cwd = detected.cwd;
                     block.history_agent = detected.history_agent;
+                    block.session_id = detected.session_id;
                 }
                 if let Some(block) = focused {
                     if let Some(entry) = tab
@@ -927,6 +928,7 @@ pub(crate) fn parse_tabs_with_geometry(
                 parent_block_id,
                 history_agent: None,
                 cwd: None,
+                session_id: None,
             })
             .collect();
         tabs.push(PanelTab {
@@ -1072,6 +1074,7 @@ pub(crate) struct DetectedBlock {
     pub title: Option<String>,
     pub cwd: Option<String>,
     pub history_agent: Option<String>,
+    pub session_id: Option<String>,
 }
 
 /// Detect a block's program logo, status, title, history agent key and cwd.
@@ -1107,12 +1110,17 @@ pub(crate) fn detect_block(session_id: &str, block_id: &str) -> DetectedBlock {
     let cwd = history_agent
         .as_ref()
         .and_then(|_| process.as_ref().and_then(|info| info.cwd.as_ref()).cloned());
+    let transcript_session_id = history_agent
+        .as_deref()
+        .zip(cwd.as_deref())
+        .and_then(|(agent, cwd)| crate::history::pane_session_id_for(agent, cwd));
     DetectedBlock {
         logo,
         status,
         title,
         cwd,
         history_agent,
+        session_id: transcript_session_id,
     }
 }
 

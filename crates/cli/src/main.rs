@@ -3,7 +3,8 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
 use rex_explorer_cli::{
-    Format, PluginCommands, RepoCommands, collect, commands, git_cmd, plugin_cmd, rex_bridge,
+    Format, PluginCommands, RepoCommands, agent_cmd, collect, commands, git_cmd, plugin_cmd,
+    rex_bridge,
 };
 use rex_explorer_core::config::GlobalConfig;
 use rex_explorer_core::registry::Registry;
@@ -106,6 +107,11 @@ enum Commands {
     Git {
         #[command(subcommand)]
         cmd: git_cmd::GitCommands,
+    },
+    /// Transcript-derived agent Git attribution (JSON contract)
+    Agent {
+        #[command(subcommand)]
+        cmd: agent_cmd::AgentCommands,
     },
     /// Open or reuse the Git workspace layer for a session
     GitWorkspaceOpen {
@@ -527,6 +533,9 @@ fn main() -> Result<()> {
         Some(Commands::Git { cmd }) => {
             return git_cmd::run(cmd, format);
         }
+        Some(Commands::Agent { cmd }) => {
+            return agent_cmd::run(cmd, format);
+        }
         Some(Commands::Config { cmd }) => {
             print_config(cmd)?;
             return Ok(());
@@ -566,6 +575,9 @@ fn main() -> Result<()> {
     }
 
     match command.unwrap_or(Commands::List { facts: false }) {
+        Commands::Agent { .. } => {
+            unreachable!("agent commands are dispatched before registry loading")
+        }
         Commands::List { facts } => {
             registry.refresh_availability()?;
             let projects = commands::list(&registry)?;

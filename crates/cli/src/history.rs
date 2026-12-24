@@ -10,7 +10,8 @@
 //! is copied or modified.
 
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader, Read as _};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read as _, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -1745,6 +1746,330 @@ pub fn now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// Transcript commit witnesses (agent-aware Git, spec §12)
+// ---------------------------------------------------------------------------
+
+/// Per-pass byte cap for one transcript file in the witness scanner.
+pub const TRANSCRIPT_SCAN_CAP: usize = 4 * 1024 * 1024;
+
+/// One `[<branch> <sha>]` commit result found in an agent transcript.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranscriptCommit {
+    pub agent: String,
+    pub session_id: String,
+    pub cwd: Option<String>,
+    pub sha: String,
+    pub branch: Option<String>,
+    pub transcript: PathBuf,
+    pub recorded_at: u64,
+}
+
+#[derive(Debug)]
+struct TranscriptCursor {
+    agent: AgentKind,
+    offset: u64,
+    skip_line: bool,
+    cwd: Option<String>,
+    session_id: Option<String>,
+}
+
+/// Per-process incremental scan state (byte offset and head facts per file).
+#[derive(Debug, Default)]
+pub struct TranscriptScanState {
+    files: HashMap<PathBuf, TranscriptCursor>,
+}
+
+/// Commits found in one pass plus whether files still have unread bytes.
+#[derive(Debug, Default)]
+pub struct TranscriptScanOutcome {
+    pub commits: Vec<TranscriptCommit>,
+    pub more: bool,
+}
+
+fn transcript_files(roots: &HistoryRoots) -> Vec<(PathBuf, AgentKind, u64, u64)> {
+    let mut raw: Vec<FileCandidate> = Vec::new();
+    collect_files(
+        &roots.claude_projects,
+        &mut raw,
+        &|name| name.ends_with(".jsonl") && !name.ends_with(".part"),
+        AgentKind::Claude,
+    );
+    for folder in ["sessions", "archived_sessions"] {
+        collect_files(
+            &roots.codex_home.join(folder),
+            &mut raw,
+            &|name| name.starts_with("rollout-") && name.ends_with(".jsonl"),
+            AgentKind::Codex,
+        );
+    }
+    collect_files(
+        &roots.droid_sessions,
+        &mut raw,
+        &|name| name.ends_with(".jsonl"),
+        AgentKind::Droid,
+    );
+    collect_files(
+        &roots.omp_home.join("agent").join("sessions"),
+        &mut raw,
+        &|name| name.ends_with(".jsonl"),
+        AgentKind::Omp,
+    );
+    let mut files: Vec<(PathBuf, AgentKind, u64, u64)> = raw
+        .into_iter()
+        .filter_map(|(path, agent, modified, size)| {
+            AgentKind::from_key(&agent).map(|kind| (path, kind, modified, size))
+        })
+        .collect();
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files
+}
+
+fn agent_transcript_files(roots: &HistoryRoots, kind: AgentKind) -> Vec<(PathBuf, u64, u64)> {
+    let mut files: Vec<(PathBuf, u64, u64)> = transcript_files(roots)
+        .into_iter()
+        .filter(|(_, agent, _, _)| *agent == kind)
+        .map(|(path, _, modified, size)| (path, modified, size))
+        .collect();
+    files.sort_by_key(|(_, modified, _)| std::cmp::Reverse(*modified));
+    files
+}
+
+fn transcript_session_id(agent: AgentKind, path: &Path) -> String {
+    let stem = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    match agent {
+        AgentKind::Codex => codex_session_id(&stem),
+        _ => stem,
+    }
+}
+
+fn transcript_line_facts(
+    agent: AgentKind,
+    value: &serde_json::Value,
+    cwd: &mut Option<String>,
+    session_id: &mut Option<String>,
+) {
+    if cwd.is_none()
+        && let Some(dir) = value
+            .get("cwd")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|dir| !dir.is_empty())
+    {
+        *cwd = Some(dir.to_string());
+    }
+    if agent == AgentKind::Codex
+        && value.get("type").and_then(|v| v.as_str()) == Some("session_meta")
+        && let Some(payload) = value.get("payload")
+    {
+        if cwd.is_none()
+            && let Some(dir) = payload
+                .get("cwd")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|dir| !dir.is_empty())
+        {
+            *cwd = Some(dir.to_string());
+        }
+        if let Some(id) = payload
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            *session_id = Some(id.to_string());
+        }
+    }
+}
+
+fn collect_json_strings(value: &serde_json::Value, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::String(text) => out.push(text.clone()),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_json_strings(item, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for item in map.values() {
+                collect_json_strings(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Scan transcript files from their stored offsets, one capped pass per
+/// file. Malformed lines are skipped; a file that shrank restarts from zero.
+pub fn scan_transcript_commits(
+    roots: &HistoryRoots,
+    state: &mut TranscriptScanState,
+) -> TranscriptScanOutcome {
+    let files = transcript_files(roots);
+    let live_paths: HashSet<PathBuf> = files.iter().map(|file| file.0.clone()).collect();
+    state.files.retain(|path, _| live_paths.contains(path));
+    let mut outcome = TranscriptScanOutcome::default();
+    for (path, agent, modified, size) in files {
+        let cursor = state
+            .files
+            .entry(path.clone())
+            .or_insert_with(|| TranscriptCursor {
+                agent,
+                offset: 0,
+                skip_line: false,
+                cwd: None,
+                session_id: Some(transcript_session_id(agent, &path)),
+            });
+        if cursor.agent != agent {
+            cursor.agent = agent;
+            cursor.offset = 0;
+            cursor.skip_line = false;
+            cursor.cwd = None;
+            cursor.session_id = Some(transcript_session_id(agent, &path));
+        }
+        if size < cursor.offset {
+            cursor.offset = 0;
+            cursor.skip_line = false;
+            cursor.cwd = None;
+            cursor.session_id = Some(transcript_session_id(agent, &path));
+        }
+        if cursor.offset >= size {
+            continue;
+        }
+        let Ok(mut file) = File::open(&path) else {
+            continue;
+        };
+        loop {
+            if file.seek(SeekFrom::Start(cursor.offset)).is_err() {
+                break;
+            }
+            let mut chunk = vec![0u8; TRANSCRIPT_SCAN_CAP];
+            let mut read_total = 0usize;
+            while read_total < TRANSCRIPT_SCAN_CAP {
+                match file.read(&mut chunk[read_total..]) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => read_total += n,
+                }
+            }
+            if read_total == 0 {
+                break;
+            }
+            if cursor.skip_line {
+                if let Some(pos) = chunk[..read_total].iter().position(|byte| *byte == b'\n') {
+                    cursor.offset += (pos + 1) as u64;
+                    cursor.skip_line = false;
+                    if cursor.offset < size {
+                        continue;
+                    }
+                } else {
+                    cursor.offset += read_total as u64;
+                    outcome.more = cursor.offset < size;
+                }
+                break;
+            }
+            let Some(complete) = chunk[..read_total]
+                .iter()
+                .rposition(|byte| *byte == b'\n')
+                .map(|index| index + 1)
+            else {
+                if read_total == TRANSCRIPT_SCAN_CAP {
+                    cursor.offset += read_total as u64;
+                    cursor.skip_line = true;
+                    outcome.more = cursor.offset < size;
+                }
+                break;
+            };
+            let modified_secs = modified / 1_000_000_000;
+            for raw_line in chunk[..complete].split(|byte| *byte == b'\n') {
+                if raw_line.is_empty() {
+                    continue;
+                }
+                let line = String::from_utf8_lossy(raw_line);
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                    continue;
+                };
+                transcript_line_facts(agent, &value, &mut cursor.cwd, &mut cursor.session_id);
+                let mut strings = Vec::new();
+                collect_json_strings(&value, &mut strings);
+                for text in strings {
+                    for (branch, sha) in rex_explorer_core::agent::parse_commit_lines(&text) {
+                        outcome.commits.push(TranscriptCommit {
+                            agent: agent.as_str().to_string(),
+                            session_id: cursor.session_id.clone().unwrap_or_default(),
+                            cwd: cursor.cwd.clone(),
+                            sha,
+                            branch: branch.clone(),
+                            transcript: path.clone(),
+                            recorded_at: modified_secs,
+                        });
+                    }
+                }
+            }
+            cursor.offset += complete as u64;
+            if cursor.offset < size {
+                outcome.more = true;
+            }
+            break;
+        }
+    }
+    outcome
+}
+
+fn transcript_head_facts(agent: AgentKind, path: &Path) -> (Option<String>, String) {
+    let mut cwd = None;
+    let initial_session = transcript_session_id(agent, path);
+    let mut session_id = Some(initial_session.clone());
+    if agent == AgentKind::Omp {
+        let head = read_omp_head(path);
+        return (head.cwd, initial_session);
+    }
+    let Ok(file) = File::open(path) else {
+        return (cwd, initial_session);
+    };
+    let mut reader = BufReader::new(file.take(HEAD_BYTES as u64));
+    let mut line = String::new();
+    for _ in 0..HEAD_LINES {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        transcript_line_facts(agent, &value, &mut cwd, &mut session_id);
+        if cwd.is_some() {
+            break;
+        }
+    }
+    (cwd, session_id.unwrap_or(initial_session))
+}
+
+/// Newest transcript session id for a live pane with `(agent, cwd)`,
+/// matching the same agent+cwd pairing `live_session_detail` uses.
+pub(crate) fn pane_session_id_for(agent: &str, cwd: &str) -> Option<String> {
+    let kind = AgentKind::from_key(agent)?;
+    let roots = HistoryRoots::default_roots();
+    for (path, _, _) in agent_transcript_files(&roots, kind).into_iter().take(200) {
+        let (head_cwd, session_id) = transcript_head_facts(kind, &path);
+        if head_cwd.as_deref() == Some(cwd) {
+            return Some(session_id);
+        }
+    }
+    None
 }
 
 #[cfg(test)]

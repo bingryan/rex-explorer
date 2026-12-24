@@ -3445,6 +3445,7 @@ fn agent_block(
         first_seen: None,
         parent_block_id: parent.map(str::to_string),
         history_agent: None,
+        session_id: None,
         cwd: None,
     }
 }
