@@ -32,6 +32,7 @@ fn commit(repo: &str, sha: &str, agent: &str, session: &str, at: i64) -> AgentCo
         cwd: repo.to_string(),
         branch: Some("main".to_string()),
         recorded_at: at,
+        line_ordinal: 0,
     }
 }
 
@@ -275,4 +276,31 @@ fn meta_round_trips() {
     assert_eq!(repo.meta_get("last_prune").unwrap().as_deref(), Some("123"));
     repo.meta_set("last_prune", "456").unwrap();
     assert_eq!(repo.meta_get("last_prune").unwrap().as_deref(), Some("456"));
+}
+
+#[test]
+fn session_commits_order_by_line_ordinal_not_mtime_or_sha() {
+    let (_dir, path) = temp_db();
+    let mut db = Database::open(&path).unwrap();
+    db.migrate().unwrap();
+    let mut first = commit("/repo", "aaaa1111", "claude", "sess-a", 100);
+    first.line_ordinal = 20;
+    let mut second = commit("/repo", "ffff2222", "claude", "sess-a", 200);
+    second.line_ordinal = 10;
+    // A later mtime and a lexicographically smaller sha must not beat the
+    // chronological line ordinal.
+    let mut third = commit("/repo", "00003333", "claude", "sess-a", 300);
+    third.line_ordinal = 30;
+    let repo = db.agent_repo();
+    repo.record_commit(&first).unwrap();
+    repo.record_commit(&second).unwrap();
+    repo.record_commit(&third).unwrap();
+    let rows = repo.commits_for_session("sess-a").unwrap();
+    assert_eq!(
+        rows.iter().map(|row| row.sha.as_str()).collect::<Vec<_>>(),
+        vec!["ffff2222", "aaaa1111", "00003333"]
+    );
+    assert_eq!(rows[0].line_ordinal, 10);
+    assert_eq!(rows[1].line_ordinal, 20);
+    assert_eq!(rows[2].line_ordinal, 30);
 }

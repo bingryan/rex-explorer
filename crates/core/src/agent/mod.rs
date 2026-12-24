@@ -26,6 +26,9 @@ pub struct CommitWitness {
     pub sha: Oid,
     pub branch: Option<String>,
     pub recorded_at: u64,
+    /// Byte offset of the transcript line that produced this witness;
+    /// monotonic within one transcript file.
+    pub line_ordinal: u64,
 }
 
 /// One known agent pane (live or closed) used for witness attribution.
@@ -192,6 +195,7 @@ mod tests {
             sha,
             branch: Some("main".to_string()),
             recorded_at: 100,
+            line_ordinal: 0,
         }
     }
 

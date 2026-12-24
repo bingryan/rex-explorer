@@ -55,6 +55,7 @@ struct WitnessKey {
     branch: Option<String>,
     cwd: PathBuf,
     worktree_path: PathBuf,
+    line_ordinal: u64,
 }
 
 impl WitnessKey {
@@ -67,6 +68,7 @@ impl WitnessKey {
             branch: witness.branch.clone(),
             cwd: witness.cwd.clone(),
             worktree_path: witness.worktree_path.clone(),
+            line_ordinal: witness.line_ordinal,
         }
     }
 }
@@ -144,6 +146,7 @@ fn resolve_commit(
         sha,
         branch: raw.branch.clone(),
         recorded_at: raw.recorded_at,
+        line_ordinal: raw.line_ordinal,
     })
 }
 
@@ -194,6 +197,7 @@ fn compute_fingerprint(state: &AgentSyncState, panes: Option<&[ObservedPane]>) -
             &a.branch,
             &a.cwd,
             &a.worktree_path,
+            a.line_ordinal,
         )
             .cmp(&(
                 &b.agent,
@@ -203,6 +207,7 @@ fn compute_fingerprint(state: &AgentSyncState, panes: Option<&[ObservedPane]>) -
                 &b.branch,
                 &b.cwd,
                 &b.worktree_path,
+                b.line_ordinal,
             ))
     });
     for key in witnesses {
@@ -213,6 +218,7 @@ fn compute_fingerprint(state: &AgentSyncState, panes: Option<&[ObservedPane]>) -
         hash_feed(&mut hash, key.branch.as_deref().unwrap_or("").as_bytes());
         hash_feed(&mut hash, key.cwd.to_string_lossy().as_bytes());
         hash_feed(&mut hash, key.worktree_path.to_string_lossy().as_bytes());
+        hash_feed(&mut hash, &key.line_ordinal.to_le_bytes());
     }
     if let Some(panes) = panes {
         let mut sorted: Vec<&ObservedPane> = panes.iter().collect();
@@ -257,6 +263,7 @@ fn witness_commit(witness: &CommitWitness) -> AgentCommit {
         cwd: witness.cwd.to_string_lossy().into_owned(),
         branch: witness.branch.clone(),
         recorded_at: witness.recorded_at.min(i64::MAX as u64) as i64,
+        line_ordinal: witness.line_ordinal.min(i64::MAX as u64) as i64,
     }
 }
 
@@ -314,7 +321,13 @@ pub fn sync_transcripts(
                             witness.agent == pane.agent
                                 && witness.worktree_path.to_string_lossy() == pane.worktree_path
                         })
-                        .max_by_key(|witness| witness.recorded_at)
+                        .max_by_key(|witness| {
+                            (
+                                witness.recorded_at,
+                                witness.line_ordinal,
+                                witness.session_id.clone(),
+                            )
+                        })
                         .map(|witness| witness.session_id.clone());
                 }
             }
@@ -384,6 +397,7 @@ pub fn sync_transcripts(
                     sha: oid.clone(),
                     branch: row.branch.clone(),
                     recorded_at: row.recorded_at.max(0) as u64,
+                    line_ordinal: row.line_ordinal.max(0) as u64,
                 });
             }
             if let Some(attribution) = attribution_for(&oid, &witnesses, &links) {
@@ -882,5 +896,59 @@ mod tests {
                 .commits
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn chronological_ordinal_beats_reversed_sha_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = roots(dir.path());
+        let repo = dir.path().join("repo");
+        git_init(&repo);
+        git(&repo, &["config", "user.email", "a@b"]);
+        git(&repo, &["config", "user.name", "A"]);
+        let sha_a = commit(&repo, "first");
+        let sha_b = commit(&repo, "second");
+        assert_ne!(sha_a, sha_b);
+        // Line order is chronological; pick the larger sha first so SHA
+        // ordering would disagree with it.
+        let (c1, c2) = if sha_a > sha_b {
+            (sha_a, sha_b)
+        } else {
+            (sha_b, sha_a)
+        };
+        let cwd = repo.display().to_string();
+        let path = dir.path().join("claude/proj/sess-ord.jsonl");
+        write(
+            &path,
+            &format!(
+                "{{\"type\":\"user\",\"cwd\":\"{cwd}\",\"message\":{{\"content\":[{{\"type\":\"tool_result\",\"content\":\"[main {}] first\\n\"}}]}}}}\n{{\"type\":\"user\",\"cwd\":\"{cwd}\",\"message\":{{\"content\":[{{\"type\":\"tool_result\",\"content\":\"[main {}] second\\n\"}}]}}}}\n",
+                &c1[..7],
+                &c2[..7]
+            ),
+        );
+        let db_path = dir.path().join("data/database.sqlite");
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let mut db = Database::open(&db_path).unwrap();
+        db.migrate().unwrap();
+        let location = locate_worktree(&repo).unwrap();
+        let observed = vec![ObservedPane {
+            block_id: "block-ord".to_string(),
+            session_id: Some("sess-ord".to_string()),
+            agent: "claude".to_string(),
+            cwd: Some(cwd.clone()),
+            worktree_path: location.root.display().to_string(),
+            repo_root: location.common_dir.display().to_string(),
+            status: Some("working".to_string()),
+        }];
+        let mut state = AgentSyncState::new();
+        sync_transcripts(&db, &roots, &mut state, Some(&observed), 1_000_000).unwrap();
+        let rows = db.agent_repo().commits_for_session("sess-ord").unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0].sha, c1,
+            "chronologically first commit must be earliest"
+        );
+        assert_eq!(rows[1].sha, c2);
+        assert!(rows[0].line_ordinal < rows[1].line_ordinal);
     }
 }

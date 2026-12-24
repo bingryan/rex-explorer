@@ -9909,6 +9909,7 @@ mod agent_repo_identity_tests {
                 cwd: worktree.to_string(),
                 branch: Some("main".to_string()),
                 recorded_at: 1,
+                line_ordinal: 0,
             })
             .unwrap();
     }

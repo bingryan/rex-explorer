@@ -16,6 +16,9 @@ pub struct AgentCommit {
     pub cwd: String,
     pub branch: Option<String>,
     pub recorded_at: i64,
+    /// Byte offset of the transcript line; chronological order within a
+    /// transcript. `recorded_at` (file mtime) is only for retention pruning.
+    pub line_ordinal: i64,
 }
 
 /// One observed agent pane (live or closed).
@@ -36,7 +39,7 @@ pub struct AgentPane {
 const PANE_COLUMNS: &str = "block_id, session_id, agent, cwd, worktree_path, repo_root, status, \
                             first_seen, last_seen, closed_at";
 const COMMIT_COLUMNS: &str =
-    "repo_root, sha, agent, session_id, block_id, cwd, branch, recorded_at";
+    "repo_root, sha, agent, session_id, block_id, cwd, branch, recorded_at, line_ordinal";
 
 pub struct AgentRepo<'a> {
     conn: &'a Connection,
@@ -129,14 +132,16 @@ impl<'a> AgentRepo<'a> {
     pub fn record_commit(&self, commit: &AgentCommit) -> Result<()> {
         self.conn.execute(
             "INSERT INTO agent_commits (
-                repo_root, sha, agent, session_id, block_id, cwd, branch, recorded_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                repo_root, sha, agent, session_id, block_id, cwd, branch, recorded_at,
+                line_ordinal
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(repo_root, sha) DO UPDATE SET
                 agent = excluded.agent,
                 session_id = excluded.session_id,
                 cwd = excluded.cwd,
                 branch = excluded.branch,
                 recorded_at = excluded.recorded_at,
+                line_ordinal = excluded.line_ordinal,
                 block_id = COALESCE(agent_commits.block_id, excluded.block_id)",
             params![
                 commit.repo_root,
@@ -147,6 +152,7 @@ impl<'a> AgentRepo<'a> {
                 commit.cwd,
                 commit.branch,
                 commit.recorded_at,
+                commit.line_ordinal,
             ],
         )?;
         Ok(())
@@ -183,7 +189,7 @@ impl<'a> AgentRepo<'a> {
         let mut stmt = self.conn.prepare(&format!(
             "SELECT {COMMIT_COLUMNS} FROM agent_commits
              WHERE session_id = ?1
-             ORDER BY recorded_at ASC, sha"
+             ORDER BY line_ordinal ASC, recorded_at ASC, sha"
         ))?;
         let rows = stmt
             .query_map(params![session_id], row_to_commit)?
@@ -299,5 +305,6 @@ fn row_to_commit(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentCommit> {
         cwd: row.get(5)?,
         branch: row.get(6)?,
         recorded_at: row.get(7)?,
+        line_ordinal: row.get(8)?,
     })
 }

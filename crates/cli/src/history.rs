@@ -1775,6 +1775,8 @@ pub struct TranscriptCommit {
     pub branch: Option<String>,
     pub transcript: PathBuf,
     pub recorded_at: u64,
+    /// Byte offset of the transcript line that produced this witness.
+    pub line_ordinal: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -2181,6 +2183,7 @@ pub fn scan_transcript_commits_with_budget(
             let line_end = line_offset + rel_end;
             let raw_line = &chunk[line_offset..line_end];
             let line_len = raw_line.len();
+            let line_ordinal = cursor.offset + line_offset as u64;
             line_offset = line_end + 1;
             if line_len == 0 || line_len > MAX_LINE_BYTES {
                 continue;
@@ -2221,6 +2224,7 @@ pub fn scan_transcript_commits_with_budget(
                         branch: branch.clone(),
                         transcript: path.clone(),
                         recorded_at: modified_secs,
+                        line_ordinal,
                     });
                 }
             }

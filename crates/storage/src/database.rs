@@ -197,6 +197,7 @@ pub(crate) mod migrations {
             cwd TEXT NOT NULL,
             branch TEXT,
             recorded_at INTEGER NOT NULL,
+            line_ordinal INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (repo_root, sha)
         );
         CREATE INDEX idx_agent_commits_block ON agent_commits(block_id);
