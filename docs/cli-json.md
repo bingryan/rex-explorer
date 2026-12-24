@@ -910,11 +910,14 @@ commit's author or email.
   chunk read) or 64 passes and reporting `remaining: true` if work is left.
   `witnesses` counts commits discovered in this call (not accumulated rows);
   `scanned_bytes` counts transcript bytes read by the call. It records
-  witnesses in SQLite, resolves them against known panes, and prunes hourly:
+  witnesses in SQLite, resolves them against known panes on every call, and
+  prunes hourly:
   `{ "witnesses": N, "attributed": M, "written": true|false, "pruned":
-  true|false, "remaining": true|false, "scanned_bytes": B }`. `written`
-  compares against a fingerprint persisted in `agent_meta`, so a repeated
-  call after completion reports `written: false`.
+  true|false, "remaining": true|false, "scanned_bytes": B }`. `written` is
+  true when the fingerprint persisted in `agent_meta` changed (new
+  witnesses, panes, or pane state) or when resolution filled at least one
+  previously NULL `block_id`; a repeated call with nothing new reports
+  `written: false`.
 - `agent sync --until-done` — repeats whole `agent sync` calls (not just
   passes) until caught up or a 5 minute outer wall-clock budget is spent,
   and prints the same JSON fields with the final `remaining`.
