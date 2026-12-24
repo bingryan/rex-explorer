@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -1726,12 +1727,26 @@ fn run_read_job(job: ReadJob) -> ReadResult {
     }
 }
 
+static AGENT_DB_WARNED: AtomicBool = AtomicBool::new(false);
+
+fn warn_agent_db_once(context: &str, error: &dyn std::fmt::Display) {
+    if !AGENT_DB_WARNED.swap(true, Ordering::Relaxed) {
+        tracing::warn!("agent attribution unavailable ({context}): {error}");
+    }
+}
+
 fn db_file() -> Option<rex_explorer_storage::Database> {
     let path = crate::data_dir().join("database.sqlite");
     if !path.exists() {
         return None;
     }
-    rex_explorer_storage::Database::open(&path).ok()
+    match rex_explorer_storage::Database::open(&path) {
+        Ok(db) => Some(db),
+        Err(error) => {
+            warn_agent_db_once("database open", &error);
+            None
+        }
+    }
 }
 
 /// Common git directory identity of the workspace repository.
@@ -1765,8 +1780,12 @@ fn load_agent_snapshot_from(
     };
     let wanted_repo = workspace_repo_id(repo_root);
     let repo = db.agent_repo();
-    let Ok(panes) = repo.all_panes() else {
-        return (HashMap::new(), HashMap::new());
+    let panes = match repo.all_panes() {
+        Ok(panes) => panes,
+        Err(error) => {
+            warn_agent_db_once("all_panes", &error);
+            return (HashMap::new(), HashMap::new());
+        }
     };
     let mut by_block: HashMap<String, rex_explorer_storage::AgentPane> = HashMap::new();
     let mut live_by_worktree: HashMap<String, Vec<&rex_explorer_storage::AgentPane>> =
@@ -1799,8 +1818,12 @@ fn load_agent_snapshot_from(
         );
     }
     let mut commits = HashMap::new();
-    let Ok(rows) = repo.all_commits() else {
-        return (commits, worktrees);
+    let rows = match repo.all_commits() {
+        Ok(rows) => rows,
+        Err(error) => {
+            warn_agent_db_once("all_commits", &error);
+            return (commits, worktrees);
+        }
     };
     for row in rows {
         let row_repo =
@@ -1882,10 +1905,13 @@ fn load_session_changes(
         .map(|location| canonical_string(&location.common_dir))
         .unwrap_or_else(|| root_str.clone());
     if let Some(db) = &db_opt {
-        let panes = db
-            .agent_repo()
-            .all_panes()
-            .map_err(|error| error.to_string())?;
+        let panes = match db.agent_repo().all_panes() {
+            Ok(panes) => panes,
+            Err(error) => {
+                warn_agent_db_once("session panes", &error);
+                Vec::new()
+            }
+        };
         if let Some(block) = block_id
             && let Some(pane) = panes.iter().find(|pane| pane.block_id == block)
         {
@@ -1908,7 +1934,15 @@ fn load_session_changes(
     }
     let earliest = db_opt
         .as_ref()
-        .and_then(|db| db.agent_repo().commits_for_session(&session_id).ok())
+        .and_then(
+            |db| match db.agent_repo().commits_for_session(&session_id) {
+                Ok(rows) => Some(rows),
+                Err(error) => {
+                    warn_agent_db_once("commits_for_session", &error);
+                    None
+                }
+            },
+        )
         .and_then(|rows| {
             rows.into_iter().find(|row| {
                 canonical_string(Path::new(&row.repo_root)) == repo_id

@@ -111,6 +111,7 @@ pub struct SyncOutcome {
 }
 
 fn resolve_oid(root: &Path, raw: &str) -> Option<Oid> {
+    let raw = raw.trim().to_ascii_lowercase();
     let spec = format!("{raw}^{{commit}}");
     let out = GitCommand::read(root, ["rev-parse", "--verify", "--quiet", spec.as_str()])
         .timeout(TIMEOUT_PROBE)
@@ -119,7 +120,13 @@ fn resolve_oid(root: &Path, raw: &str) -> Option<Oid> {
     if out.truncated {
         return None;
     }
-    Oid::new(String::from_utf8_lossy(&out.stdout).trim()).ok()
+    let oid = Oid::new(String::from_utf8_lossy(&out.stdout).trim()).ok()?;
+    // `rev-parse` resolves refs before abbreviated object names; a branch or
+    // tag named like a short sha must not steal the witness.
+    if !oid.as_str().starts_with(&raw) {
+        return None;
+    }
+    Some(oid)
 }
 
 fn resolve_commit(
@@ -950,5 +957,29 @@ mod tests {
         );
         assert_eq!(rows[1].sha, c2);
         assert!(rows[0].line_ordinal < rows[1].line_ordinal);
+    }
+
+    #[test]
+    fn resolve_oid_rejects_branch_named_after_another_short_sha() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        git_init(&repo);
+        git(&repo, &["config", "user.email", "a@b"]);
+        git(&repo, &["config", "user.name", "A"]);
+        let first = commit(&repo, "first");
+        let second = commit(&repo, "second");
+        let short_second = &second[..7];
+        git(&repo, &["branch", short_second, &first[..12]]);
+        let root = locate_worktree(&repo).unwrap().root;
+        assert_eq!(resolve_oid(&root, short_second), None);
+        assert_eq!(
+            resolve_oid(&root, &first[..7]).map(|oid| oid.as_str().to_string()),
+            Some(first)
+        );
+        assert_eq!(
+            resolve_oid(&root, &second[..7]).map(|oid| oid.as_str().to_string()),
+            None,
+            "a branch with the second commit's short name steals rev-parse"
+        );
     }
 }

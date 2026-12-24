@@ -2135,7 +2135,11 @@ impl GitWorkspaceState {
 
     /// The single live pane in a worktree, when loaded.
     pub fn worktree_agent(&self, path: &Path) -> Option<&WorktreeAgentLink> {
-        self.agent.worktrees.get(path)
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        self.agent
+            .worktrees
+            .get(&canonical)
+            .or_else(|| self.agent.worktrees.get(path))
     }
 
     /// Summary counts and line stats for the Session Changes view.
@@ -3430,5 +3434,58 @@ mod blame_state_tests {
                 ..
             }
         ));
+    }
+}
+
+#[cfg(test)]
+mod worktree_agent_canonical_tests {
+    use super::*;
+
+    fn repo_ctx() -> RepositoryContext {
+        RepositoryContext {
+            root: PathBuf::from("/tmp/myrepo"),
+            git_dir: PathBuf::from("/tmp/myrepo/.git"),
+            head: Head::Branch("main".to_string()),
+            upstream: None,
+        }
+    }
+
+    #[test]
+    fn worktree_lookup_canonicalizes_case_variant_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let canonical = std::fs::canonicalize(dir.path()).unwrap();
+        let Some(name) = canonical.file_name().and_then(|name| name.to_str()) else {
+            return;
+        };
+        let Some(first_ascii) = name.chars().find(|ch| ch.is_ascii_alphabetic()) else {
+            return;
+        };
+        let flipped = if first_ascii.is_ascii_lowercase() {
+            first_ascii.to_ascii_uppercase()
+        } else {
+            first_ascii.to_ascii_lowercase()
+        };
+        let mut variant_name = name.to_string();
+        variant_name = variant_name.replacen(first_ascii, &flipped.to_string(), 1);
+        let variant = canonical.with_file_name(variant_name);
+        if std::fs::canonicalize(&variant).ok() != Some(canonical.clone()) {
+            // Case-sensitive filesystem: the variant is a different path, so
+            // there is nothing to test.
+            return;
+        }
+        let mut state = GitWorkspaceState::new(repo_ctx());
+        let link = WorktreeAgentLink {
+            block_id: "block:01a2".to_string(),
+            agent: "claude".to_string(),
+            session_id: Some("session-01a2".to_string()),
+            status: Some("working".to_string()),
+            worktree_path: canonical.clone(),
+        };
+        state
+            .agent
+            .worktrees
+            .insert(canonical.clone(), link.clone());
+        assert_eq!(state.worktree_agent(&variant), Some(&link));
+        assert_eq!(state.worktree_agent(&canonical), Some(&link));
     }
 }
