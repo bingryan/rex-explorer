@@ -1124,17 +1124,17 @@ test("setup without rex.bind registers actions but skips the shortcut", function
   local M = reload()
   M.setup({})
   eq(#calls.bindings, 0, "no binding without rex.bind")
-  eq(#calls.actions, 22, "actions still registered")
+  eq(#calls.actions, 23, "actions still registered")
   eq(M.degraded, false, "not degraded by the missing binding")
 end)
 
 test("setup registers the V3 action catalog", function()
   local M, calls = load_actions()
-  eq(#calls.actions, 22, "twenty-two actions registered")
+  eq(#calls.actions, 23, "twenty-three actions registered")
   local names = {}
   for i, a in ipairs(calls.actions) do names[i] = a.name end
   eq(table.concat(names, ","),
-    "explorer_open,explorer_open_repo,explorer_new,explorer_add_repo,explorer_remove,explorer_rename,explorer_favorite,explorer_panel,explorer_panel_select,explorer_panel_menu,explorer_status,explorer_file_open,explorer_layout,explorer_discover,explorer_refresh,explorer_session_switch,explorer_session_new,explorer_git_open,explorer_git_confirm,explorer_git_input,explorer_git_pick,explorer_pick",
+    "explorer_open,explorer_open_repo,explorer_new,explorer_add_repo,explorer_remove,explorer_rename,explorer_favorite,explorer_panel,explorer_panel_select,explorer_panel_menu,explorer_status,explorer_file_open,explorer_layout,explorer_discover,explorer_refresh,explorer_session_switch,explorer_session_new,explorer_git_open,explorer_git_session_changes,explorer_git_confirm,explorer_git_input,explorer_git_pick,explorer_pick",
     "the V3 action names")
   eq(calls.actions[1].title, "Projects: Open…", "open title")
   eq(calls.actions[2].title, "Projects: Open Repository…", "open repo title")
@@ -1157,23 +1157,24 @@ test("setup registers the V3 action catalog", function()
   eq(calls.actions[17].title, "Projects: New Session…", "session new title")
   eq(calls.actions[18].title, "Git: Open Workspace", "git open title")
   eq(calls.actions[18].args.view, "string?", "git open declares its optional view")
-  eq(calls.actions[19].title, "Git: Confirm", "git confirm title")
-  eq(calls.actions[19].args.title, "string", "confirm title arg")
-  eq(calls.actions[19].args.detail, "string?", "confirm detail arg")
-  eq(calls.actions[19].args.confirm, "string", "confirm label arg")
-  eq(calls.actions[19].args.danger, "boolean?", "confirm danger arg")
-  eq(calls.actions[20].title, "Git: Input", "git input title")
-  eq(calls.actions[20].args.title, "string", "input title arg")
-  eq(calls.actions[20].args.placeholder, "string?", "input placeholder arg")
-  eq(calls.actions[20].args.value, "string?", "input value arg")
-  eq(calls.actions[21].title, "Git: Pick", "git pick title")
-  eq(calls.actions[21].args.title, "string", "pick title arg")
-  eq(calls.actions[21].args.detail, "string?", "pick detail arg")
-  eq(calls.actions[21].args.options, "string", "pick options arg")
-  eq(calls.actions[22].title, "Sidebar: Pick", "generic pick title")
-  eq(calls.actions[22].args.title, "string", "generic pick title arg")
-  eq(calls.actions[22].args.placeholder, "string?", "generic pick placeholder arg")
-  eq(calls.actions[22].args.items, "string", "generic pick items arg")
+  eq(calls.actions[19].title, "Git: Session Changes", "git session changes title")
+  eq(calls.actions[20].title, "Git: Confirm", "git confirm title")
+  eq(calls.actions[20].args.title, "string", "confirm title arg")
+  eq(calls.actions[20].args.detail, "string?", "confirm detail arg")
+  eq(calls.actions[20].args.confirm, "string", "confirm label arg")
+  eq(calls.actions[20].args.danger, "boolean?", "confirm danger arg")
+  eq(calls.actions[21].title, "Git: Input", "git input title")
+  eq(calls.actions[21].args.title, "string", "input title arg")
+  eq(calls.actions[21].args.placeholder, "string?", "input placeholder arg")
+  eq(calls.actions[21].args.value, "string?", "input value arg")
+  eq(calls.actions[22].title, "Git: Pick", "git pick title")
+  eq(calls.actions[22].args.title, "string", "pick title arg")
+  eq(calls.actions[22].args.detail, "string?", "pick detail arg")
+  eq(calls.actions[22].args.options, "string", "pick options arg")
+  eq(calls.actions[23].title, "Sidebar: Pick", "generic pick title")
+  eq(calls.actions[23].args.title, "string", "generic pick title arg")
+  eq(calls.actions[23].args.placeholder, "string?", "generic pick placeholder arg")
+  eq(calls.actions[23].args.items, "string", "generic pick items arg")
   eq(calls.actions[1].args.project_id, "string?", "open declares its optional project id")
   eq(calls.actions[2].args.project_id, "string?", "open repo declares its optional project id")
   eq(calls.actions[2].args.repo, "string?", "open repo declares its optional repository")
@@ -3048,7 +3049,7 @@ test("setup: plugin actions are registered in the palette", function()
       end
     end,
   })
-  eq(#calls.actions, 24, "twenty-two built-ins plus two plugin actions")
+  eq(#calls.actions, 25, "twenty-three built-ins plus two plugin actions")
 
   local by_name = {}
   for _, a in ipairs(calls.actions) do by_name[a.name] = a end
@@ -3073,13 +3074,13 @@ test("setup: a failing action listing never blocks the built-in catalog", functi
       end
     end,
   })
-  eq(#calls.actions, 22, "the built-in catalog still registers")
+  eq(#calls.actions, 23, "the built-in catalog still registers")
   check(M.plugin_actions_error ~= nil, "the reason is kept for inspection")
 end)
 
 test("setup: no plugin actions is the normal case", function()
   local M, calls = load_actions()  -- the default router answers []
-  eq(#calls.actions, 22, "only the built-in catalog")
+  eq(#calls.actions, 23, "only the built-in catalog")
   eq(M.plugin_actions_error, nil, "an empty list is not an error")
 end)
 
@@ -3096,7 +3097,7 @@ test("setup: load context uses rex.exec when rex.exec.session has no session", f
     if table.concat(argv, " "):find("'plugin' 'actions'", 1, true) then return listed end
   end
   M.setup({})
-  eq(#calls.actions, 23, "built-ins plus the plugin action")
+  eq(#calls.actions, 24, "built-ins plus the plugin action")
   eq(session_calls, 0, "rex.exec.session not called at load")
   eq(#calls.exec_calls, 1, "plain rex.exec used at load")
   eq(M.plugin_actions_error, nil, "no error recorded")
@@ -3160,7 +3161,7 @@ test("setup: plugin actions retry lazily on the first action when load has no ex
   M.setup({})
   _G.rex.exec = real_exec
   eq(session_calls, 0, "rex.exec.session not called at load")
-  eq(#calls.actions, 22, "built-ins registered")
+  eq(#calls.actions, 23, "built-ins registered")
   eq(M.plugin_actions_pending, true, "plugin listing pending")
   check(M.plugin_actions_error ~= nil, "load failure reason kept")
   calls.exec_for = function(argv)
@@ -3174,7 +3175,7 @@ test("setup: plugin actions retry lazily on the first action when load has no ex
   eq(res.ok, true, "the action ran")
   eq(M.plugin_actions_pending, false, "pending cleared")
   eq(M.plugin_actions_error, nil, "error cleared after successful retry")
-  eq(#calls.actions, 23, "plugin action registered from the action context")
+  eq(#calls.actions, 24, "plugin action registered from the action context")
 end)
 
 test("setup: a failed lazy plugin registration is kept, not raised", function()

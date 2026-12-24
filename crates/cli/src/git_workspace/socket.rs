@@ -235,6 +235,9 @@ pub enum NavigateTarget {
         sha: Oid,
         action: Option<StashAction>,
     },
+    SessionChanges {
+        block_id: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -357,6 +360,17 @@ pub fn parse_request(line: &str) -> Result<ControlRequest, String> {
                     NavigateTarget::CheckoutBranch {
                         branch: branch.to_string(),
                         oid,
+                    }
+                }
+                "session_changes" | "session-changes" => {
+                    let block = target_object
+                        .get("block")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|block| !block.is_empty())
+                        .ok_or_else(|| "session_changes target requires block".to_string())?;
+                    NavigateTarget::SessionChanges {
+                        block_id: block.to_string(),
                     }
                 }
                 "worktrees" => {
@@ -815,6 +829,19 @@ pub fn state_json(state: &GitWorkspaceState) -> Value {
             "stash",
             Some(sha.as_str().to_string()),
             selected.as_ref().map(|(_, path)| path.display_lossy()),
+            None,
+        ),
+        ViewState::SessionChanges {
+            session_id,
+            selected,
+            ..
+        } => (
+            "session_changes",
+            Some(session_id.clone()),
+            selected
+                .as_ref()
+                .or_else(|| state.selected_session_file().map(|c| &c.path))
+                .map(|path| path.display_lossy()),
             None,
         ),
     };

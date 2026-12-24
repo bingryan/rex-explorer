@@ -431,6 +431,10 @@ pub(crate) fn session_leader_lock_path(session_id: &str) -> Option<std::path::Pa
 pub(crate) struct SessionRefresh {
     leader: Option<crate::lock::LockGuard>,
     last_generation: Option<u64>,
+    /// Background writer for transcript witnesses and observed panes.
+    agent_writer: crate::agent_sync::AgentWriter,
+    /// Bounded TTL cache for (agent, cwd) -> transcript session id.
+    pane_sessions: crate::history::PaneSessionCache,
 }
 
 impl SessionRefresh {
@@ -438,6 +442,8 @@ impl SessionRefresh {
         Self {
             leader: None,
             last_generation: None,
+            agent_writer: crate::agent_sync::AgentWriter::spawn(),
+            pane_sessions: crate::history::PaneSessionCache::new(),
         }
     }
 
@@ -475,7 +481,8 @@ impl SessionRefresh {
         self.ensure_leader(sid);
         if self.is_leader() {
             let mut geometry = HashMap::new();
-            let mut live = list_sessions_with_geometry(Some(sid), &mut geometry);
+            let mut live =
+                list_sessions_with_geometry(Some(sid), &mut geometry, &mut self.pane_sessions);
             let previous_snapshot = read_session_snapshot_struct(data_dir, sid);
             let previous_sessions = previous_snapshot
                 .as_ref()
@@ -488,6 +495,9 @@ impl SessionRefresh {
                 lineage = lineage_from_geometry(previous_lineage, &geometry);
             }
             let _ = write_session_snapshot_with_lineage(data_dir, sid, live.clone(), lineage);
+            if let Some(rows) = &live {
+                self.agent_writer.submit(data_dir, rows.clone());
+            }
             live
         } else {
             let before = cache_generation(data_dir, sid);
@@ -698,7 +708,8 @@ pub fn write_selection(
 /// a piped `panel` run outside Rex would start a server just to ask.
 pub fn list_sessions(current: Option<&str>) -> Option<Vec<PanelSession>> {
     let mut geometry = HashMap::new();
-    let mut sessions = list_sessions_with_geometry(current, &mut geometry)?;
+    let mut cache = crate::history::PaneSessionCache::new();
+    let mut sessions = list_sessions_with_geometry(current, &mut geometry, &mut cache)?;
     // Direct callers (columns, one-shot snapshot) have no previous poll to
     // compare against, but the tiled layout still exposes split provenance:
     // a newer block beside an older sibling came from that sibling.
@@ -709,6 +720,7 @@ pub fn list_sessions(current: Option<&str>) -> Option<Vec<PanelSession>> {
 pub(crate) fn list_sessions_with_geometry(
     current: Option<&str>,
     geometry: &mut HashMap<String, SessionGeometry>,
+    cache: &mut crate::history::PaneSessionCache,
 ) -> Option<Vec<PanelSession>> {
     let program = resolve_rex_bin();
     let out = std::process::Command::new(&program)
@@ -718,7 +730,12 @@ pub(crate) fn list_sessions_with_geometry(
     if !out.status.success() {
         return None;
     }
-    parse_sessions_with_geometry(&String::from_utf8_lossy(&out.stdout), current, geometry)
+    parse_sessions_with_geometry(
+        &String::from_utf8_lossy(&out.stdout),
+        current,
+        geometry,
+        cache,
+    )
 }
 
 /// Parse `rex ls --json`: `{"sessions":[{"session_id":"…","label":"…"}]}`.
@@ -727,13 +744,15 @@ pub(crate) fn list_sessions_with_geometry(
 /// in, the same way `rex ls` itself names an unlabelled session.
 pub fn parse_sessions(json: &str, current: Option<&str>) -> Option<Vec<PanelSession>> {
     let mut geometry = HashMap::new();
-    parse_sessions_with_geometry(json, current, &mut geometry)
+    let mut cache = crate::history::PaneSessionCache::new();
+    parse_sessions_with_geometry(json, current, &mut geometry, &mut cache)
 }
 
 pub(crate) fn parse_sessions_with_geometry(
     json: &str,
     current: Option<&str>,
     geometry: &mut HashMap<String, SessionGeometry>,
+    cache: &mut crate::history::PaneSessionCache,
 ) -> Option<Vec<PanelSession>> {
     let value: serde_json::Value = serde_json::from_str(json).ok()?;
     let rows = value.get("sessions")?.as_array()?;
@@ -748,7 +767,7 @@ pub(crate) fn parse_sessions_with_geometry(
             .unwrap_or_else(|| short_session_id(&session_id));
         sessions.push(PanelSession {
             current: current.is_some_and(|c| c == session_id),
-            tabs: tabs_for(&session_id, geometry),
+            tabs: tabs_for(&session_id, geometry, cache),
             label,
             session_id,
         });
@@ -763,6 +782,7 @@ pub(crate) fn parse_sessions_with_geometry(
 pub(crate) fn tabs_for(
     session_id: &str,
     geometry: &mut HashMap<String, SessionGeometry>,
+    cache: &mut crate::history::PaneSessionCache,
 ) -> Vec<PanelTab> {
     let program = resolve_rex_bin();
     let out = std::process::Command::new(&program)
@@ -790,12 +810,13 @@ pub(crate) fn tabs_for(
                     if is_chrome_label(Some(&block.label)) {
                         continue;
                     }
-                    let detected = detect_block(session_id, &block.block_id);
+                    let detected = detect_block(session_id, &block.block_id, cache);
                     block.logo = detected.logo;
                     block.status = detected.status;
                     block.title = detected.title;
                     block.cwd = detected.cwd;
                     block.history_agent = detected.history_agent;
+                    block.session_id = detected.session_id;
                 }
                 if let Some(block) = focused {
                     if let Some(entry) = tab
@@ -820,7 +841,7 @@ pub(crate) fn tabs_for(
                         // focused block directly so the tab keeps its state.
                         // A tab-only fallback has no block row to carry cwd or
                         // history_agent, so it renders no sub-row.
-                        let detected = detect_block(session_id, &block);
+                        let detected = detect_block(session_id, &block, cache);
                         tab.logo = detected.logo;
                         tab.status = detected.status;
                         tab.title = detected.title;
@@ -927,6 +948,7 @@ pub(crate) fn parse_tabs_with_geometry(
                 parent_block_id,
                 history_agent: None,
                 cwd: None,
+                session_id: None,
             })
             .collect();
         tabs.push(PanelTab {
@@ -1072,6 +1094,7 @@ pub(crate) struct DetectedBlock {
     pub title: Option<String>,
     pub cwd: Option<String>,
     pub history_agent: Option<String>,
+    pub session_id: Option<String>,
 }
 
 /// Detect a block's program logo, status, title, history agent key and cwd.
@@ -1079,7 +1102,11 @@ pub(crate) struct DetectedBlock {
 /// even though the OS foreground process is `bun`; the foreground process is
 /// the fallback. The process reply supplies cwd via `parse_process_cwd` only
 /// for history-backed agents. Best effort: failed lookups degrade to None.
-pub(crate) fn detect_block(session_id: &str, block_id: &str) -> DetectedBlock {
+pub(crate) fn detect_block(
+    session_id: &str,
+    block_id: &str,
+    cache: &mut crate::history::PaneSessionCache,
+) -> DetectedBlock {
     let rex = resolve_rex_bin();
     let title = block_title(&rex, session_id, block_id);
     let info = block_program_status(&rex, session_id, block_id);
@@ -1107,12 +1134,17 @@ pub(crate) fn detect_block(session_id: &str, block_id: &str) -> DetectedBlock {
     let cwd = history_agent
         .as_ref()
         .and_then(|_| process.as_ref().and_then(|info| info.cwd.as_ref()).cloned());
+    let transcript_session_id = history_agent
+        .as_deref()
+        .zip(cwd.as_deref())
+        .and_then(|(agent, cwd)| cache.lookup(agent, cwd));
     DetectedBlock {
         logo,
         status,
         title,
         cwd,
         history_agent,
+        session_id: transcript_session_id,
     }
 }
 

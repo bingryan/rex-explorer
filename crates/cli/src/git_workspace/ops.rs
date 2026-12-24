@@ -5,9 +5,11 @@
 //! directory; a held lock fails visibly with
 //! [`LOCK_HELD_MESSAGE`] instead of racing another window.
 
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -29,7 +31,9 @@ use rex_explorer_core::git::patch::{
     LineRef, PatchOp, PatchSource, WholeFileReason, apply_mode_change, apply_selection,
 };
 use rex_explorer_core::git::refs::{GitRef, refs};
-use rex_explorer_core::git::repo::{Head, Oid, RepoPath, RepositoryContext, discover, is_shallow};
+use rex_explorer_core::git::repo::{
+    Head, Oid, RepoPath, RepositoryContext, discover, is_shallow, locate_worktree,
+};
 use rex_explorer_core::git::stash::{
     self, StashApplyOutcome, StashCreateKind, StashDetail, StashPopOutcome, StashRef,
 };
@@ -48,7 +52,8 @@ use crate::diff::PatchView;
 use super::socket;
 use super::stash_action::StashAction;
 use super::state::{
-    ChangesSide, GitWorkspaceState, GraphSearch, ViewState, WorktreeRow, short_oid,
+    ChangesSide, CommitAgentLink, GitWorkspaceState, GraphSearch, ViewState, WorktreeAgentLink,
+    WorktreeRow, short_oid,
 };
 use crate::lock;
 use crate::rex_do::{kill_dialog_child, read_pipe, rex_do_json, why_set};
@@ -1103,6 +1108,23 @@ pub enum ReadJob {
         repo: RepositoryContext,
         index: usize,
     },
+    AgentSnapshot {
+        generation: u64,
+        repo_root: PathBuf,
+    },
+    SessionChanges {
+        generation: u64,
+        block_id: Option<String>,
+        session_id: String,
+        agent: String,
+        worktree_path: PathBuf,
+    },
+    SessionDiff {
+        generation: u64,
+        worktree_path: PathBuf,
+        base: Oid,
+        path: RepoPath,
+    },
 }
 
 /// Result of one background read.
@@ -1199,7 +1221,42 @@ pub enum ReadResult {
         index: usize,
         result: Result<StashDetail, String>,
     },
+    AgentSnapshot {
+        generation: u64,
+        repo_root: PathBuf,
+        commits: HashMap<Oid, CommitAgentLink>,
+        worktrees: HashMap<PathBuf, WorktreeAgentLink>,
+    },
+    SessionChanges {
+        generation: u64,
+        block_id: Option<String>,
+        result: Result<SessionChangesData, String>,
+    },
+    SessionDiff {
+        generation: u64,
+        worktree_path: PathBuf,
+        base: Oid,
+        path: RepoPath,
+        result: Result<crate::diff::DiffLoad, String>,
+    },
 }
+
+/// Resolved data for opening the Session Changes view.
+#[derive(Debug, Clone)]
+pub struct SessionChangesData {
+    pub session_id: String,
+    pub agent: String,
+    pub live: bool,
+    pub worktree_path: PathBuf,
+    pub base: Option<Oid>,
+    pub from_first_commit: bool,
+    pub no_tracked: bool,
+    pub files: Vec<FileChange>,
+    pub pair: Option<DiffPair>,
+}
+
+/// Git's empty tree object id; used as Session Changes base for a root commit.
+pub(crate) const EMPTY_TREE_OID: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 fn worktree_head_time(path: &Path, oid: Option<&str>) -> i64 {
     let Some(oid) = oid else { return 0 };
@@ -1620,7 +1677,342 @@ fn run_read_job(job: ReadJob) -> ReadResult {
                 result,
             }
         }
+        ReadJob::AgentSnapshot {
+            generation,
+            repo_root,
+        } => {
+            let (commits, worktrees) = load_agent_snapshot(&repo_root);
+            ReadResult::AgentSnapshot {
+                generation,
+                repo_root,
+                commits,
+                worktrees,
+            }
+        }
+        ReadJob::SessionChanges {
+            generation,
+            block_id,
+            session_id,
+            agent,
+            worktree_path,
+        } => {
+            let result =
+                load_session_changes(block_id.as_deref(), &session_id, &agent, &worktree_path)
+                    .map_err(|error| error.to_string());
+            ReadResult::SessionChanges {
+                generation,
+                block_id,
+                result,
+            }
+        }
+        ReadJob::SessionDiff {
+            generation,
+            worktree_path,
+            base,
+            path,
+        } => {
+            let result = (|| -> Result<crate::diff::DiffLoad, String> {
+                let ctx = discover(&worktree_path).map_err(|error| error.to_string())?;
+                let pair = DiffPair {
+                    old: DiffSide::Rev(base.clone()),
+                    new: DiffSide::WorkTree,
+                };
+                crate::diff::load_revision_diff(&ctx.root, &pair, &path, None, Some(3))
+                    .map_err(|error| error.to_string())
+            })();
+            ReadResult::SessionDiff {
+                generation,
+                worktree_path,
+                base,
+                path,
+                result,
+            }
+        }
     }
+}
+
+static AGENT_DB_WARNED: AtomicBool = AtomicBool::new(false);
+
+fn warn_agent_db_once(context: &str, error: &dyn std::fmt::Display) {
+    if !AGENT_DB_WARNED.swap(true, Ordering::Relaxed) {
+        tracing::warn!("agent attribution unavailable ({context}): {error}");
+    }
+}
+
+fn db_file() -> Option<rex_explorer_storage::Database> {
+    let path = crate::data_dir().join("database.sqlite");
+    if !path.exists() {
+        return None;
+    }
+    match rex_explorer_storage::Database::open(&path) {
+        Ok(db) => Some(db),
+        Err(error) => {
+            warn_agent_db_once("database open", &error);
+            None
+        }
+    }
+}
+
+/// Common git directory identity of the workspace repository.
+pub(crate) fn workspace_repo_id(repo_root: &Path) -> PathBuf {
+    locate_worktree(repo_root)
+        .map(|location| location.common_dir)
+        .unwrap_or_else(|| {
+            std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf())
+        })
+}
+
+fn load_agent_snapshot(
+    repo_root: &Path,
+) -> (
+    HashMap<Oid, CommitAgentLink>,
+    HashMap<PathBuf, WorktreeAgentLink>,
+) {
+    let db = db_file();
+    load_agent_snapshot_from(db.as_ref(), repo_root)
+}
+
+fn load_agent_snapshot_from(
+    db: Option<&rex_explorer_storage::Database>,
+    repo_root: &Path,
+) -> (
+    HashMap<Oid, CommitAgentLink>,
+    HashMap<PathBuf, WorktreeAgentLink>,
+) {
+    let Some(db) = db else {
+        return (HashMap::new(), HashMap::new());
+    };
+    let wanted_repo = workspace_repo_id(repo_root);
+    let repo = db.agent_repo();
+    let panes = match repo.all_panes() {
+        Ok(panes) => panes,
+        Err(error) => {
+            warn_agent_db_once("all_panes", &error);
+            return (HashMap::new(), HashMap::new());
+        }
+    };
+    let mut by_block: HashMap<String, rex_explorer_storage::AgentPane> = HashMap::new();
+    let mut live_by_worktree: HashMap<String, Vec<&rex_explorer_storage::AgentPane>> =
+        HashMap::new();
+    for pane in &panes {
+        by_block.insert(pane.block_id.clone(), pane.clone());
+        if pane.closed_at.is_none() {
+            live_by_worktree
+                .entry(pane.worktree_path.clone())
+                .or_default()
+                .push(pane);
+        }
+    }
+    let mut worktrees = HashMap::new();
+    for (path, listed) in live_by_worktree {
+        if listed.len() != 1 {
+            continue;
+        }
+        let pane = listed[0];
+        let canonical_path = std::fs::canonicalize(&path).unwrap_or_else(|_| PathBuf::from(&path));
+        worktrees.insert(
+            canonical_path,
+            WorktreeAgentLink {
+                block_id: pane.block_id.clone(),
+                agent: pane.agent.clone(),
+                session_id: pane.session_id.clone(),
+                status: pane.status.clone(),
+                worktree_path: PathBuf::from(&pane.worktree_path),
+            },
+        );
+    }
+    let mut commits = HashMap::new();
+    let rows = match repo.all_commits() {
+        Ok(rows) => rows,
+        Err(error) => {
+            warn_agent_db_once("all_commits", &error);
+            return (commits, worktrees);
+        }
+    };
+    for row in rows {
+        let row_repo =
+            std::fs::canonicalize(&row.repo_root).unwrap_or_else(|_| PathBuf::from(&row.repo_root));
+        if row_repo != wanted_repo {
+            continue;
+        }
+        let Ok(oid) = Oid::new(&row.sha) else {
+            continue;
+        };
+        let pane = row
+            .block_id
+            .as_deref()
+            .and_then(|block| by_block.get(block));
+        commits.insert(
+            oid,
+            CommitAgentLink {
+                block_id: row.block_id.clone(),
+                agent: row.agent.clone(),
+                session_id: row.session_id.clone(),
+                live: pane.is_some_and(|pane| pane.closed_at.is_none()),
+                status: pane.and_then(|pane| pane.status.clone()),
+                worktree_path: pane
+                    .map(|pane| PathBuf::from(&pane.worktree_path))
+                    .unwrap_or_else(|| PathBuf::from(&row.repo_root)),
+            },
+        );
+    }
+    (commits, worktrees)
+}
+
+fn canonical_string(path: &Path) -> String {
+    std::fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn load_session_changes(
+    block_id: Option<&str>,
+    session_id: &str,
+    agent: &str,
+    worktree_path: &Path,
+) -> Result<SessionChangesData, String> {
+    let db = db_file();
+    load_session_changes_from(db.as_ref(), block_id, session_id, agent, worktree_path)
+}
+
+fn load_session_changes_from(
+    db_opt: Option<&rex_explorer_storage::Database>,
+    block_id: Option<&str>,
+    session_id: &str,
+    agent: &str,
+    worktree_path: &Path,
+) -> Result<SessionChangesData, String> {
+    let mut session_id = session_id.to_string();
+    let mut agent = agent.to_string();
+    let mut worktree_path = worktree_path.to_path_buf();
+    let mut live = false;
+    if session_id.is_empty() || agent.is_empty() || worktree_path.as_os_str().is_empty() {
+        let db = db_opt.ok_or_else(|| "agent database unavailable".to_string())?;
+        let block = block_id.ok_or_else(|| "no agent block for this view".to_string())?;
+        let pane = db
+            .agent_repo()
+            .pane_for_block(block)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("no recorded agent pane for {block}"))?;
+        if session_id.is_empty() {
+            session_id = pane.session_id.clone().unwrap_or_default();
+        }
+        if agent.is_empty() {
+            agent = pane.agent.clone();
+        }
+        if worktree_path.as_os_str().is_empty() {
+            worktree_path = PathBuf::from(&pane.worktree_path);
+        }
+        live = pane.closed_at.is_none();
+    }
+    if session_id.is_empty() {
+        return Err("no transcript session recorded for this pane".to_string());
+    }
+    if worktree_path.as_os_str().is_empty() {
+        return Err("no worktree recorded for this session".to_string());
+    }
+    let root_str = canonical_string(&worktree_path);
+    let repo_id = locate_worktree(&worktree_path)
+        .map(|location| canonical_string(&location.common_dir))
+        .unwrap_or_else(|| root_str.clone());
+    if let Some(db) = db_opt {
+        let panes = match db.agent_repo().all_panes() {
+            Ok(panes) => panes,
+            Err(error) => {
+                warn_agent_db_once("session panes", &error);
+                Vec::new()
+            }
+        };
+        if let Some(block) = block_id
+            && let Some(pane) = panes.iter().find(|pane| pane.block_id == block)
+        {
+            live = pane.closed_at.is_none();
+        }
+        if !live {
+            live = panes.iter().any(|pane| {
+                pane.session_id.as_deref() == Some(session_id.as_str())
+                    && canonical_string(Path::new(&pane.worktree_path)) == root_str
+                    && pane.closed_at.is_none()
+            });
+        }
+        if agent.is_empty()
+            && let Some(pane) = panes
+                .iter()
+                .find(|pane| pane.session_id.as_deref() == Some(session_id.as_str()))
+        {
+            agent = pane.agent.clone();
+        }
+    }
+    let earliest = db_opt
+        .and_then(
+            |db| match db.agent_repo().commits_for_session(&session_id) {
+                Ok(rows) => Some(rows),
+                Err(error) => {
+                    warn_agent_db_once("commits_for_session", &error);
+                    None
+                }
+            },
+        )
+        .and_then(|rows| {
+            rows.into_iter().find(|row| {
+                canonical_string(Path::new(&row.repo_root)) == repo_id
+                    && locate_worktree(Path::new(&row.cwd))
+                        .is_some_and(|location| canonical_string(&location.root) == root_str)
+            })
+        });
+    let Some(earliest) = earliest else {
+        return Ok(SessionChangesData {
+            session_id,
+            agent,
+            live,
+            worktree_path,
+            base: None,
+            from_first_commit: false,
+            no_tracked: true,
+            files: Vec::new(),
+            pair: None,
+        });
+    };
+    let spec = format!("{}^", earliest.sha);
+    let parent = GitCommand::read(
+        &worktree_path,
+        ["rev-parse", "--verify", "--quiet", spec.as_str()],
+    )
+    .timeout(TIMEOUT_PROBE)
+    .run_unchecked()
+    .map_err(|error| error.to_string())?;
+    let (base, from_first_commit) = if parent.0 == Some(0) {
+        (
+            Oid::new(String::from_utf8_lossy(&parent.1.stdout).trim())
+                .map_err(|error| error.to_string())?,
+            false,
+        )
+    } else {
+        // Root commit: diff against git's empty tree.
+        (
+            Oid::new(EMPTY_TREE_OID).map_err(|error| error.to_string())?,
+            true,
+        )
+    };
+    let ctx = discover(&worktree_path).map_err(|error| error.to_string())?;
+    let files =
+        compare_changes(&ctx, &base, CompareTarget::WorkTree).map_err(|error| error.to_string())?;
+    let pair = DiffPair {
+        old: DiffSide::Rev(base.clone()),
+        new: DiffSide::WorkTree,
+    };
+    Ok(SessionChangesData {
+        session_id,
+        agent,
+        live,
+        worktree_path: ctx.root,
+        base: Some(base),
+        from_first_commit,
+        no_tracked: false,
+        files,
+        pair: Some(pair),
+    })
 }
 
 /// Resolve HEAD's commit id, or `None` on an unborn branch.
@@ -9508,5 +9900,192 @@ esac
             state.op.last_result
         );
         assert_eq!(git_stdout(&ctx.root, &["stash", "list"]).lines().count(), 1);
+    }
+}
+
+#[cfg(test)]
+mod agent_repo_identity_tests {
+    use super::*;
+    use rex_explorer_storage::{AgentCommit, AgentPane, Database};
+
+    fn run_git(cwd: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(["-C", &cwd.display().to_string()])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn init_repo(path: &Path) -> String {
+        std::fs::create_dir_all(path).unwrap();
+        let status = Command::new("git")
+            .args(["init", "-q"])
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        run_git(path, &["config", "user.email", "a@b"]);
+        run_git(path, &["config", "user.name", "A"]);
+        std::fs::write(path.join("f.txt"), "one\n").unwrap();
+        run_git(path, &["add", "f.txt"]);
+        run_git(path, &["commit", "-qm", "first"]);
+        run_git(path, &["rev-parse", "HEAD"])
+    }
+
+    fn insert_attribution(db: &Database, repo_root: &str, worktree: &str, sha: &str, block: &str) {
+        let handle = db.agent_repo();
+        handle
+            .upsert_pane(&AgentPane {
+                block_id: block.to_string(),
+                session_id: Some(format!("s-{block}")),
+                agent: "claude".to_string(),
+                cwd: Some(worktree.to_string()),
+                worktree_path: worktree.to_string(),
+                repo_root: repo_root.to_string(),
+                status: Some("working".to_string()),
+                first_seen: 1,
+                last_seen: 1,
+                closed_at: None,
+            })
+            .unwrap();
+        handle
+            .record_commit(&AgentCommit {
+                repo_root: repo_root.to_string(),
+                sha: sha.to_string(),
+                agent: "claude".to_string(),
+                session_id: format!("s-{block}"),
+                block_id: Some(block.to_string()),
+                cwd: worktree.to_string(),
+                branch: Some("main".to_string()),
+                recorded_at: 1,
+                line_ordinal: 0,
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn clones_do_not_share_badges_but_worktrees_share_repo_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let clone_a = dir.path().join("a");
+        let sha = init_repo(&clone_a);
+        let clone_b = dir.path().join("b");
+        assert!(
+            Command::new("git")
+                .arg("clone")
+                .arg("-q")
+                .arg(&clone_a)
+                .arg(&clone_b)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let a_loc = locate_worktree(&clone_a).unwrap();
+        let b_loc = locate_worktree(&clone_b).unwrap();
+        assert_ne!(a_loc.common_dir, b_loc.common_dir);
+
+        let db_path = dir.path().join("db.sqlite");
+        let mut db = Database::open(&db_path).unwrap();
+        db.migrate().unwrap();
+        insert_attribution(
+            &db,
+            &a_loc.common_dir.to_string_lossy(),
+            &a_loc.root.to_string_lossy(),
+            &sha,
+            "block-a",
+        );
+        insert_attribution(
+            &db,
+            &b_loc.common_dir.to_string_lossy(),
+            &b_loc.root.to_string_lossy(),
+            &sha,
+            "block-b",
+        );
+
+        let oid = Oid::new(&sha).unwrap();
+        let (commits_a, _) = load_agent_snapshot_from(Some(&db), &clone_a);
+        let (commits_b, _) = load_agent_snapshot_from(Some(&db), &clone_b);
+        assert_eq!(
+            commits_a
+                .get(&oid)
+                .and_then(|link| link.block_id.as_deref()),
+            Some("block-a")
+        );
+        assert_eq!(
+            commits_b
+                .get(&oid)
+                .and_then(|link| link.block_id.as_deref()),
+            Some("block-b")
+        );
+
+        // A linked worktree of clone A shares clone A's repository rows.
+        let linked = dir.path().join("a-wt");
+        assert!(
+            Command::new("git")
+                .args(["-C", &clone_a.display().to_string()])
+                .args(["worktree", "add", "-q", "-b", "topic"])
+                .arg(&linked)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let linked_loc = locate_worktree(&linked).unwrap();
+        assert_eq!(linked_loc.common_dir, a_loc.common_dir);
+        let (commits_linked, _) = load_agent_snapshot_from(Some(&db), &linked);
+        assert_eq!(
+            commits_linked
+                .get(&oid)
+                .and_then(|link| link.block_id.as_deref()),
+            Some("block-a")
+        );
+        let (commits_other, _) = load_agent_snapshot_from(Some(&db), &clone_b);
+        assert_eq!(
+            commits_other
+                .get(&oid)
+                .and_then(|link| link.block_id.as_deref()),
+            Some("block-b")
+        );
+    }
+
+    #[test]
+    fn root_commit_session_changes_uses_empty_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let sha = init_repo(&repo);
+        let location = locate_worktree(&repo).unwrap();
+        let db_path = dir.path().join("db.sqlite");
+        let mut db = Database::open(&db_path).unwrap();
+        db.migrate().unwrap();
+        insert_attribution(
+            &db,
+            &location.common_dir.to_string_lossy(),
+            &location.root.to_string_lossy(),
+            &sha,
+            "block-root",
+        );
+        let data = load_session_changes_from(
+            Some(&db),
+            Some("block-root"),
+            "s-block-root",
+            "claude",
+            &location.root,
+        )
+        .unwrap();
+        assert!(data.from_first_commit);
+        assert_eq!(
+            data.base.as_ref().map(|oid| oid.as_str()),
+            Some(EMPTY_TREE_OID)
+        );
+        assert!(!data.no_tracked);
+        assert!(
+            data.files
+                .iter()
+                .any(|change| change.path.to_string() == "f.txt")
+        );
     }
 }

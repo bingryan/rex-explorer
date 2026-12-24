@@ -329,6 +329,7 @@ fn first_seen_survives_polls_and_starts_at_now_for_new_tabs() {
                 first_seen,
                 parent_block_id: None,
                 history_agent: None,
+                session_id: None,
                 cwd: None,
             }],
         }],
@@ -593,6 +594,7 @@ fn agent_tree_uses_rounded_branches_and_dim_guides() {
         first_seen: Some(100),
         parent_block_id: parent.map(str::to_string),
         history_agent: None,
+        session_id: None,
         cwd: None,
     };
     let model = PanelModel {
@@ -658,6 +660,7 @@ fn live_block(
         first_seen: Some(unix_now_secs()),
         parent_block_id: parent.map(str::to_string),
         history_agent: Some(history_agent.to_string()),
+        session_id: None,
         cwd: cwd.map(str::to_string),
     }
 }
@@ -1432,6 +1435,7 @@ fn test_block(block_id: &str, parent: Option<&str>) -> PanelBlock {
         first_seen: None,
         parent_block_id: parent.map(str::to_string),
         history_agent: None,
+        session_id: None,
         cwd: None,
     }
 }

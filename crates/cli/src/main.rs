@@ -3,7 +3,8 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
 use rex_explorer_cli::{
-    Format, PluginCommands, RepoCommands, collect, commands, git_cmd, plugin_cmd, rex_bridge,
+    Format, PluginCommands, RepoCommands, agent_cmd, collect, commands, git_cmd, plugin_cmd,
+    rex_bridge,
 };
 use rex_explorer_core::config::GlobalConfig;
 use rex_explorer_core::registry::Registry;
@@ -107,6 +108,11 @@ enum Commands {
         #[command(subcommand)]
         cmd: git_cmd::GitCommands,
     },
+    /// Transcript-derived agent Git attribution (JSON contract)
+    Agent {
+        #[command(subcommand)]
+        cmd: agent_cmd::AgentCommands,
+    },
     /// Open or reuse the Git workspace layer for a session
     GitWorkspaceOpen {
         /// Rex session to open the workspace in
@@ -136,6 +142,9 @@ enum Commands {
         /// Branch to check out with `--view checkout`
         #[arg(long, allow_hyphen_values = true)]
         branch: Option<String>,
+        /// Agent block whose session changes to show (`--view session-changes`)
+        #[arg(long)]
+        block: Option<String>,
     },
     /// Internal: interactive Git workspace pane (renders to a tty)
     #[command(hide = true)]
@@ -167,6 +176,9 @@ enum Commands {
         /// Branch to check out with `--view checkout`
         #[arg(long, allow_hyphen_values = true)]
         branch: Option<String>,
+        /// Agent block whose session changes to show (`--view session-changes`)
+        #[arg(long)]
+        block: Option<String>,
     },
     /// Removed in V3.2: rex-explorer is headless (error exit if invoked)
     Tui,
@@ -480,6 +492,7 @@ fn main() -> Result<()> {
             worktree,
             worktree_action,
             branch,
+            block,
         }) => {
             return rex_explorer_cli::git_workspace::open::run(
                 &session,
@@ -494,6 +507,7 @@ fn main() -> Result<()> {
                         action: worktree_action,
                     },
                     branch: branch.as_deref(),
+                    block: block.as_deref(),
                 },
             );
         }
@@ -507,6 +521,7 @@ fn main() -> Result<()> {
             worktree,
             worktree_action,
             branch,
+            block,
         }) => {
             return rex_explorer_cli::git_workspace::run(
                 session,
@@ -521,11 +536,15 @@ fn main() -> Result<()> {
                         action: worktree_action,
                     },
                     branch: branch.as_deref(),
+                    block: block.as_deref(),
                 },
             );
         }
         Some(Commands::Git { cmd }) => {
             return git_cmd::run(cmd, format);
+        }
+        Some(Commands::Agent { cmd }) => {
+            return agent_cmd::run(cmd, format);
         }
         Some(Commands::Config { cmd }) => {
             print_config(cmd)?;
@@ -566,6 +585,9 @@ fn main() -> Result<()> {
     }
 
     match command.unwrap_or(Commands::List { facts: false }) {
+        Commands::Agent { .. } => {
+            unreachable!("agent commands are dispatched before registry loading")
+        }
         Commands::List { facts } => {
             registry.refresh_availability()?;
             let projects = commands::list(&registry)?;

@@ -9,10 +9,11 @@
 //! directory and metadata; usage is read from each source's own store. Nothing
 //! is copied or modified.
 
-use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader, Read as _};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read as _, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::Local;
 use serde::{Deserialize, Serialize};
@@ -1747,6 +1748,695 @@ pub fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+// ---------------------------------------------------------------------------
+// Transcript commit witnesses (agent-aware Git, spec §12)
+// ---------------------------------------------------------------------------
+
+/// Per-pass byte cap for one transcript file in the witness scanner.
+pub const TRANSCRIPT_SCAN_CAP: usize = 4 * 1024 * 1024;
+/// Global read budget for one transcript scan call.
+pub const SCAN_BUDGET_BYTES: usize = 256 * 1024 * 1024;
+/// Only transcripts modified within this many seconds are scanned; matches
+/// the 90-day commit retention window.
+pub const TRANSCRIPT_MAX_AGE_SECS: i64 = 90 * 24 * 60 * 60;
+/// Lines longer than this are never JSON-parsed.
+pub const MAX_LINE_BYTES: usize = 1024 * 1024;
+/// How many bytes at the start of a file may be parsed to find its cwd and
+/// session id before the commit prefilter takes over.
+const FACTSCAN_BYTES: usize = 64 * 1024;
+
+/// One `[<branch> <sha>]` commit result found in an agent transcript.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranscriptCommit {
+    pub agent: String,
+    pub session_id: String,
+    pub cwd: Option<String>,
+    pub sha: String,
+    pub branch: Option<String>,
+    pub transcript: PathBuf,
+    pub recorded_at: u64,
+    /// Byte offset of the transcript line that produced this witness.
+    pub line_ordinal: u64,
+}
+
+#[derive(Debug, Clone)]
+struct TranscriptCursor {
+    agent: AgentKind,
+    offset: u64,
+    skip_line: bool,
+    cwd: Option<String>,
+    session_id: Option<String>,
+    factscan_bytes: usize,
+    factscan_done: bool,
+}
+
+/// Per-process incremental scan state (byte offset and head facts per file).
+#[derive(Debug, Default)]
+pub struct TranscriptScanState {
+    files: HashMap<PathBuf, TranscriptCursor>,
+    parsed_lines: usize,
+    #[cfg(test)]
+    file_reads: HashMap<PathBuf, usize>,
+}
+
+impl TranscriptScanState {
+    /// Whether no file cursors have been recorded yet.
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    /// Number of lines JSON-parsed since this state was created.
+    pub fn parsed_lines(&self) -> usize {
+        self.parsed_lines
+    }
+
+    #[cfg(test)]
+    pub(crate) fn file_bytes_read(&self, path: &Path) -> usize {
+        self.file_reads.get(path).copied().unwrap_or(0)
+    }
+
+    /// Serialize cursors for `agent_meta` persistence across CLI runs.
+    pub fn to_json(&self) -> String {
+        #[derive(Serialize)]
+        struct Record<'a> {
+            path: &'a Path,
+            agent: &'static str,
+            offset: u64,
+            skip_line: bool,
+            cwd: Option<&'a str>,
+            session_id: Option<&'a str>,
+            factscan_bytes: usize,
+            factscan_done: bool,
+        }
+        #[derive(Serialize)]
+        struct StateRecord<'a> {
+            files: Vec<Record<'a>>,
+        }
+        let mut files: Vec<Record<'_>> = self
+            .files
+            .iter()
+            .map(|(path, cursor)| Record {
+                path,
+                agent: cursor.agent.as_str(),
+                offset: cursor.offset,
+                skip_line: cursor.skip_line,
+                cwd: cursor.cwd.as_deref(),
+                session_id: cursor.session_id.as_deref(),
+                factscan_bytes: cursor.factscan_bytes,
+                factscan_done: cursor.factscan_done,
+            })
+            .collect();
+        files.sort_by(|a, b| a.path.cmp(b.path));
+        serde_json::to_string(&StateRecord { files }).unwrap_or_default()
+    }
+
+    /// Restore cursors persisted by [`Self::to_json`].
+    pub fn from_json(raw: &str) -> Option<Self> {
+        #[derive(Deserialize)]
+        struct Record {
+            path: PathBuf,
+            agent: String,
+            offset: u64,
+            skip_line: bool,
+            cwd: Option<String>,
+            session_id: Option<String>,
+            #[serde(default)]
+            factscan_bytes: usize,
+            #[serde(default)]
+            factscan_done: bool,
+        }
+        #[derive(Deserialize)]
+        struct StateRecord {
+            files: Vec<Record>,
+        }
+        let record: StateRecord = serde_json::from_str(raw).ok()?;
+        let mut state = Self::default();
+        for entry in record.files {
+            let Some(agent) = AgentKind::from_key(&entry.agent) else {
+                continue;
+            };
+            state.files.insert(
+                entry.path,
+                TranscriptCursor {
+                    agent,
+                    offset: entry.offset,
+                    skip_line: entry.skip_line,
+                    cwd: entry.cwd,
+                    session_id: entry.session_id,
+                    factscan_bytes: entry.factscan_bytes,
+                    factscan_done: entry.factscan_done,
+                },
+            );
+        }
+        Some(state)
+    }
+}
+
+/// Commits found in one pass plus whether files still have unread bytes.
+#[derive(Debug, Default)]
+pub struct TranscriptScanOutcome {
+    pub commits: Vec<TranscriptCommit>,
+    pub more: bool,
+    pub bytes_read: usize,
+}
+
+fn transcript_files_for_kind(
+    roots: &HistoryRoots,
+    kind: AgentKind,
+) -> Vec<(PathBuf, AgentKind, u64, u64)> {
+    let mut raw: Vec<FileCandidate> = Vec::new();
+    match kind {
+        AgentKind::Claude => collect_files(
+            &roots.claude_projects,
+            &mut raw,
+            &|name| name.ends_with(".jsonl") && !name.ends_with(".part"),
+            AgentKind::Claude,
+        ),
+        AgentKind::Codex => {
+            for folder in ["sessions", "archived_sessions"] {
+                collect_files(
+                    &roots.codex_home.join(folder),
+                    &mut raw,
+                    &|name| name.starts_with("rollout-") && name.ends_with(".jsonl"),
+                    AgentKind::Codex,
+                );
+            }
+        }
+        AgentKind::Droid => collect_files(
+            &roots.droid_sessions,
+            &mut raw,
+            &|name| name.ends_with(".jsonl"),
+            AgentKind::Droid,
+        ),
+        AgentKind::Omp => collect_files(
+            &roots.omp_home.join("agent").join("sessions"),
+            &mut raw,
+            &|name| name.ends_with(".jsonl"),
+            AgentKind::Omp,
+        ),
+        // SQLite/summary-backed agents have no JSONL transcript source to walk.
+        AgentKind::Goose | AgentKind::Grok | AgentKind::OpenCode | AgentKind::Cline => {}
+    }
+    raw.into_iter()
+        .filter_map(|(path, agent, modified, size)| {
+            AgentKind::from_key(&agent).map(|kind| (path, kind, modified, size))
+        })
+        .collect()
+}
+
+fn transcript_files(roots: &HistoryRoots) -> Vec<(PathBuf, AgentKind, u64, u64)> {
+    let mut files = Vec::new();
+    for kind in [
+        AgentKind::Claude,
+        AgentKind::Codex,
+        AgentKind::Droid,
+        AgentKind::Omp,
+    ] {
+        files.extend(transcript_files_for_kind(roots, kind));
+    }
+    // Newest modified first so recent transcripts win under a bounded budget.
+    files.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    files
+}
+
+fn agent_transcript_files(roots: &HistoryRoots, kind: AgentKind) -> Vec<(PathBuf, u64, u64)> {
+    let mut files: Vec<(PathBuf, u64, u64)> = transcript_files_for_kind(roots, kind)
+        .into_iter()
+        .map(|(path, _, modified, size)| (path, modified, size))
+        .collect();
+    files.sort_by_key(|(_, modified, _)| std::cmp::Reverse(*modified));
+    files
+}
+
+fn transcript_session_id(agent: AgentKind, path: &Path) -> String {
+    let stem = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    match agent {
+        AgentKind::Codex => codex_session_id(&stem),
+        _ => stem,
+    }
+}
+
+fn transcript_line_facts(
+    agent: AgentKind,
+    value: &serde_json::Value,
+    cwd: &mut Option<String>,
+    session_id: &mut Option<String>,
+) {
+    if cwd.is_none()
+        && let Some(dir) = value
+            .get("cwd")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|dir| !dir.is_empty())
+    {
+        *cwd = Some(dir.to_string());
+    }
+    if agent == AgentKind::Codex
+        && value.get("type").and_then(|v| v.as_str()) == Some("session_meta")
+        && let Some(payload) = value.get("payload")
+    {
+        if cwd.is_none()
+            && let Some(dir) = payload
+                .get("cwd")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|dir| !dir.is_empty())
+        {
+            *cwd = Some(dir.to_string());
+        }
+        if let Some(id) = payload
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            *session_id = Some(id.to_string());
+        }
+    }
+}
+
+fn collect_json_strings(value: &serde_json::Value, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::String(text) => out.push(text.clone()),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_json_strings(item, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for item in map.values() {
+                collect_json_strings(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Cheap byte-level prefilter: a git commit line has `[` early and a `] `
+/// pair; anything else cannot contain one.
+fn looks_like_commit_line(line: &[u8]) -> bool {
+    if line.len() < 4 {
+        return false;
+    }
+    if !line.windows(2).any(|pair| pair == b"] ") {
+        return false;
+    }
+    let head = &line[..line.len().min(64)];
+    if head.contains(&b'[') {
+        return true;
+    }
+    // JSON-encoded tool output starts a string with `"[` or puts a later
+    // line after `\n[`, which may sit past the first 64 bytes after a long
+    // cwd or session id.
+    line.windows(2).any(|pair| pair == b"\"[" || pair == b"\\n")
+        && (line.windows(2).any(|pair| pair == b"\"[")
+            || line.windows(3).any(|triple| triple == b"\\n["))
+}
+
+/// Scan transcript files from their stored offsets, newest modified first,
+/// with a global read budget and a cheap prefilter before JSON parsing.
+pub fn scan_transcript_commits(
+    roots: &HistoryRoots,
+    state: &mut TranscriptScanState,
+) -> TranscriptScanOutcome {
+    scan_transcript_commits_with_budget(roots, state, SCAN_BUDGET_BYTES)
+}
+
+/// Limits for one transcript scan pass: total bytes read and an optional
+/// wall-clock deadline checked inside the file loop.
+#[derive(Debug, Clone, Copy)]
+pub struct ScanLimits {
+    pub max_bytes: usize,
+    pub deadline: Option<std::time::Instant>,
+}
+
+impl ScanLimits {
+    pub fn bytes(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            deadline: None,
+        }
+    }
+
+    fn expired(&self) -> bool {
+        self.deadline
+            .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+    }
+}
+
+/// Like [`scan_transcript_commits`] with an explicit global read budget in
+/// bytes. When the budget stops the pass, offsets keep unread data for the
+/// next call.
+pub fn scan_transcript_commits_with_budget(
+    roots: &HistoryRoots,
+    state: &mut TranscriptScanState,
+    budget_bytes: usize,
+) -> TranscriptScanOutcome {
+    scan_transcript_commits_with_limits(roots, state, ScanLimits::bytes(budget_bytes))
+}
+
+/// Like [`scan_transcript_commits_with_budget`] with a byte budget and an
+/// optional wall-clock deadline. Whichever limit fires first ends the pass
+/// with `more: true`; offsets keep unread data for the next call.
+pub fn scan_transcript_commits_with_limits(
+    roots: &HistoryRoots,
+    state: &mut TranscriptScanState,
+    limits: ScanLimits,
+) -> TranscriptScanOutcome {
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0);
+    let files: Vec<(PathBuf, AgentKind, u64, u64)> = transcript_files(roots)
+        .into_iter()
+        .filter(|(_, _, modified, _)| {
+            let modified_secs = (*modified / 1_000_000_000) as i64;
+            now_secs.saturating_sub(modified_secs) <= TRANSCRIPT_MAX_AGE_SECS
+        })
+        .collect();
+    let live_paths: HashSet<PathBuf> = files.iter().map(|file| file.0.clone()).collect();
+    state.files.retain(|path, _| live_paths.contains(path));
+    let mut outcome = TranscriptScanOutcome::default();
+    let mut remaining = limits.max_bytes;
+    'files: for (path, agent, modified, size) in files {
+        let cursor = state
+            .files
+            .entry(path.clone())
+            .or_insert_with(|| TranscriptCursor {
+                agent,
+                offset: 0,
+                skip_line: false,
+                cwd: None,
+                session_id: Some(transcript_session_id(agent, &path)),
+                factscan_bytes: 0,
+                factscan_done: false,
+            });
+        if cursor.agent != agent {
+            cursor.agent = agent;
+            cursor.offset = 0;
+            cursor.skip_line = false;
+            cursor.cwd = None;
+            cursor.session_id = Some(transcript_session_id(agent, &path));
+            cursor.factscan_bytes = 0;
+            cursor.factscan_done = false;
+        }
+        if size < cursor.offset {
+            cursor.offset = 0;
+            cursor.skip_line = false;
+            cursor.cwd = None;
+            cursor.session_id = Some(transcript_session_id(agent, &path));
+            cursor.factscan_bytes = 0;
+            cursor.factscan_done = false;
+        }
+        if cursor.offset >= size {
+            continue;
+        }
+        if remaining == 0 {
+            outcome.more = true;
+            break;
+        }
+        if limits.expired() {
+            outcome.more = true;
+            break;
+        }
+        let Ok(mut file) = File::open(&path) else {
+            continue;
+        };
+        if file.seek(SeekFrom::Start(cursor.offset)).is_err() {
+            continue;
+        }
+        let read_cap = TRANSCRIPT_SCAN_CAP.min(remaining);
+        if read_cap == 0 {
+            outcome.more = true;
+            break;
+        }
+        if limits.expired() {
+            outcome.more = true;
+            break;
+        }
+        let mut chunk = vec![0u8; read_cap];
+        let mut read_total = 0usize;
+        let mut expired = false;
+        while read_total < read_cap {
+            if limits.expired() {
+                expired = true;
+                break;
+            }
+            match file.read(&mut chunk[read_total..]) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => read_total += n,
+            }
+        }
+        if expired {
+            if read_total > 0 {
+                outcome.bytes_read += read_total;
+                #[cfg(test)]
+                {
+                    *state.file_reads.entry(path.clone()).or_default() += read_total;
+                }
+            }
+            outcome.more = true;
+            break 'files;
+        }
+        if read_total == 0 {
+            continue;
+        }
+        remaining -= read_total;
+        outcome.bytes_read += read_total;
+        #[cfg(test)]
+        {
+            *state.file_reads.entry(path.clone()).or_default() += read_total;
+        }
+        if cursor.skip_line {
+            if let Some(pos) = chunk[..read_total].iter().position(|byte| *byte == b'\n') {
+                cursor.offset += (pos + 1) as u64;
+                cursor.skip_line = false;
+            } else {
+                cursor.offset += read_total as u64;
+                cursor.skip_line = true;
+            }
+            if cursor.offset < size {
+                outcome.more = true;
+            }
+            continue;
+        }
+        let Some(complete) = chunk[..read_total]
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map(|index| index + 1)
+        else {
+            if read_total == TRANSCRIPT_SCAN_CAP {
+                cursor.offset += read_total as u64;
+                cursor.skip_line = true;
+                if cursor.offset < size {
+                    outcome.more = true;
+                }
+            } else if remaining == 0 {
+                outcome.more = true;
+            }
+            continue;
+        };
+        let modified_secs = modified / 1_000_000_000;
+        let mut line_offset = 0usize;
+        while line_offset < complete {
+            let Some(rel_end) = chunk[line_offset..complete]
+                .iter()
+                .position(|byte| *byte == b'\n')
+            else {
+                break;
+            };
+            let line_end = line_offset + rel_end;
+            let raw_line = &chunk[line_offset..line_end];
+            let line_len = raw_line.len();
+            let line_ordinal = cursor.offset + line_offset as u64;
+            line_offset = line_end + 1;
+            if line_len == 0 || line_len > MAX_LINE_BYTES {
+                continue;
+            }
+            let looks_commit = looks_like_commit_line(raw_line);
+            if cursor.cwd.is_none() && cursor.factscan_bytes >= FACTSCAN_BYTES {
+                cursor.factscan_done = true;
+            }
+            let parse_for_facts = cursor.cwd.is_none() && !cursor.factscan_done;
+            if !parse_for_facts && !looks_commit {
+                continue;
+            }
+            if parse_for_facts {
+                cursor.factscan_bytes += line_len;
+            }
+            let line = String::from_utf8_lossy(raw_line);
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            state.parsed_lines += 1;
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                continue;
+            };
+            transcript_line_facts(agent, &value, &mut cursor.cwd, &mut cursor.session_id);
+            if !looks_commit {
+                continue;
+            }
+            let mut strings = Vec::new();
+            collect_json_strings(&value, &mut strings);
+            for text in strings {
+                for (branch, sha) in rex_explorer_core::agent::parse_commit_lines(&text) {
+                    outcome.commits.push(TranscriptCommit {
+                        agent: agent.as_str().to_string(),
+                        session_id: cursor.session_id.clone().unwrap_or_default(),
+                        cwd: cursor.cwd.clone(),
+                        sha,
+                        branch: branch.clone(),
+                        transcript: path.clone(),
+                        recorded_at: modified_secs,
+                        line_ordinal,
+                    });
+                }
+            }
+        }
+        cursor.offset += complete as u64;
+        if cursor.offset < size {
+            outcome.more = true;
+        }
+    }
+    outcome
+}
+
+fn transcript_head_facts(agent: AgentKind, path: &Path) -> (Option<String>, String) {
+    let mut cwd = None;
+    let initial_session = transcript_session_id(agent, path);
+    let mut session_id = Some(initial_session.clone());
+    if agent == AgentKind::Omp {
+        let head = read_omp_head(path);
+        return (head.cwd, initial_session);
+    }
+    let Ok(file) = File::open(path) else {
+        return (cwd, initial_session);
+    };
+    let mut reader = BufReader::new(file.take(HEAD_BYTES as u64));
+    let mut line = String::new();
+    for _ in 0..HEAD_LINES {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        transcript_line_facts(agent, &value, &mut cwd, &mut session_id);
+        if cwd.is_some() {
+            break;
+        }
+    }
+    (cwd, session_id.unwrap_or(initial_session))
+}
+
+/// How long one `(agent, cwd) -> session id` lookup stays cached.
+pub const PANE_SESSION_TTL: Duration = Duration::from_secs(120);
+/// Upper bound for the cached pane lookups.
+pub const PANE_SESSION_CACHE_MAX: usize = 256;
+
+#[derive(Debug)]
+struct PaneSessionEntry {
+    value: Option<String>,
+    checked_at: Instant,
+}
+
+/// Bounded, TTL-cached `(agent, cwd) -> transcript session id` lookup owned
+/// by the panel's session refresh (never a process-global static).
+#[derive(Debug, Default)]
+pub struct PaneSessionCache {
+    entries: HashMap<(String, String), PaneSessionEntry>,
+    order: VecDeque<(String, String)>,
+    #[cfg(test)]
+    lookups: usize,
+}
+
+impl PaneSessionCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Look up a pane's transcript session id using the default transcript
+    /// roots, caching hits and misses for [`PANE_SESSION_TTL`].
+    pub fn lookup(&mut self, agent: &str, cwd: &str) -> Option<String> {
+        let roots = HistoryRoots::default_roots();
+        self.lookup_in(&roots, agent, cwd)
+    }
+
+    pub(crate) fn lookup_in(
+        &mut self,
+        roots: &HistoryRoots,
+        agent: &str,
+        cwd: &str,
+    ) -> Option<String> {
+        let key = (agent.to_string(), cwd.to_string());
+        if let Some(entry) = self.entries.get(&key) {
+            if entry.checked_at.elapsed() < PANE_SESSION_TTL {
+                return entry.value.clone();
+            }
+            self.entries.remove(&key);
+            self.order.retain(|existing| existing != &key);
+        }
+        #[cfg(test)]
+        {
+            self.lookups += 1;
+        }
+        let value = pane_session_id_in(roots, agent, cwd);
+        self.entries.insert(
+            key.clone(),
+            PaneSessionEntry {
+                value: value.clone(),
+                checked_at: Instant::now(),
+            },
+        );
+        self.order.push_back(key);
+        while self.order.len() > PANE_SESSION_CACHE_MAX {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            }
+        }
+        value
+    }
+
+    #[cfg(test)]
+    fn lookup_count(&self) -> usize {
+        self.lookups
+    }
+}
+
+fn has_transcript_source(kind: AgentKind) -> bool {
+    matches!(
+        kind,
+        AgentKind::Claude | AgentKind::Codex | AgentKind::Droid | AgentKind::Omp
+    )
+}
+
+/// Newest transcript session id for a live pane with `(agent, cwd)`,
+/// matching the same agent+cwd pairing `live_session_detail` uses. Only
+/// walks the transcript root of the wanted agent kind.
+fn pane_session_id_in(roots: &HistoryRoots, agent: &str, cwd: &str) -> Option<String> {
+    let kind = AgentKind::from_key(agent)?;
+    if !has_transcript_source(kind) {
+        return None;
+    }
+    for (path, _, _) in agent_transcript_files(roots, kind).into_iter().take(200) {
+        let (head_cwd, session_id) = transcript_head_facts(kind, &path);
+        if head_cwd.as_deref() == Some(cwd) {
+            return Some(session_id);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3316,5 +4006,67 @@ mod tests {
         assert_eq!(history_agent_for_program("cline"), Some("cline"));
         assert_eq!(history_agent_for_program("gemini"), None);
         assert_eq!(history_agent_for_program("zsh"), None);
+    }
+}
+
+#[cfg(test)]
+mod pane_session_cache_tests {
+    use super::*;
+
+    fn roots(dir: &Path) -> HistoryRoots {
+        HistoryRoots::new(
+            dir.join("claude"),
+            dir.join("codex"),
+            dir.join("omp"),
+            dir.join("goose.db"),
+            dir.join("grok"),
+            dir.join("droid"),
+            dir.join("opencode.db"),
+            dir.join("cline.db"),
+            dir.join("usage.jsonl"),
+        )
+    }
+
+    #[test]
+    fn two_consecutive_lookups_walk_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = roots(dir.path());
+        let path = dir.path().join("claude/proj/sess-a.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            "{\"type\":\"user\",\"cwd\":\"/tmp/repo\",\"message\":{\"content\":\"hi\"}}\n",
+        )
+        .unwrap();
+        let mut cache = PaneSessionCache::new();
+        assert_eq!(
+            cache.lookup_in(&roots, "claude", "/tmp/repo"),
+            Some("sess-a".to_string())
+        );
+        assert_eq!(cache.lookup_count(), 1);
+        assert_eq!(
+            cache.lookup_in(&roots, "claude", "/tmp/repo"),
+            Some("sess-a".to_string())
+        );
+        assert_eq!(cache.lookup_count(), 1);
+    }
+
+    #[test]
+    fn agents_without_transcript_sources_skip_the_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = roots(dir.path());
+        assert!(!has_transcript_source(AgentKind::Goose));
+        assert!(!has_transcript_source(AgentKind::Grok));
+        assert!(!has_transcript_source(AgentKind::OpenCode));
+        assert!(!has_transcript_source(AgentKind::Cline));
+        assert!(has_transcript_source(AgentKind::Claude));
+        assert!(has_transcript_source(AgentKind::Codex));
+        assert!(has_transcript_source(AgentKind::Omp));
+        assert!(has_transcript_source(AgentKind::Droid));
+        let mut cache = PaneSessionCache::new();
+        assert_eq!(cache.lookup_in(&roots, "goose", "/tmp/repo"), None);
+        assert_eq!(cache.lookup_count(), 1);
+        assert_eq!(cache.lookup_in(&roots, "goose", "/tmp/repo"), None);
+        assert_eq!(cache.lookup_count(), 1);
     }
 }

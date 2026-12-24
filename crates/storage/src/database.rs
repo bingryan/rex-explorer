@@ -2,6 +2,7 @@ use std::path::Path;
 
 use rusqlite::Connection;
 
+use crate::agent_repo;
 use crate::contribution_repo;
 use crate::error::Result;
 use crate::plugin_repo;
@@ -54,6 +55,30 @@ impl Database {
             tx.commit()?;
             tracing::info!(version = v, "applied migration");
         }
+        self.reconcile_v5_schema()?;
+        Ok(())
+    }
+
+    /// Reconcile v5-introduced table shapes for databases that recorded v5
+    /// from an earlier in-place revision of the migration text and would
+    /// otherwise skip the append-only entry forever.
+    fn reconcile_v5_schema(&mut self) -> Result<()> {
+        let applied: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version >= 5)",
+            [],
+            |row| row.get(0),
+        )?;
+        if !applied {
+            return Ok(());
+        }
+        const V5_COLUMNS: &[(&str, &str, &str)] = &[(
+            "agent_commits",
+            "line_ordinal",
+            "ALTER TABLE agent_commits ADD COLUMN line_ordinal INTEGER NOT NULL DEFAULT 0",
+        )];
+        for (table, column, ddl) in V5_COLUMNS {
+            ensure_column(&mut self.conn, table, column, ddl)?;
+        }
         Ok(())
     }
 
@@ -91,6 +116,44 @@ impl Database {
     pub fn session_repo(&self) -> session_repo::SessionRepo<'_> {
         session_repo::SessionRepo::new(&self.conn)
     }
+
+    pub fn agent_repo(&self) -> agent_repo::AgentRepo<'_> {
+        agent_repo::AgentRepo::new(&self.conn)
+    }
+}
+
+fn table_has_column(conn: &rusqlite::Connection, table: &str, column: &str) -> Result<bool> {
+    // `table` and `column` are compile-time schema identifiers, never user
+    // input; PRAGMA does not accept bound parameters.
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Add `column` to `table` when an already-applied migration predates it.
+/// The probe and DDL run in their own transaction and are idempotent.
+fn ensure_column(
+    conn: &mut rusqlite::Connection,
+    table: &str,
+    column: &str,
+    ddl: &str,
+) -> Result<()> {
+    if table_has_column(conn, table, column)? {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+    if !table_has_column(&tx, table, column)? {
+        tx.execute_batch(ddl)?;
+        tracing::info!(table, column, "reconciled applied schema shape");
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 pub(crate) mod migrations {
@@ -180,6 +243,41 @@ pub(crate) mod migrations {
         );
         CREATE INDEX idx_project_repositories_project ON project_repositories(project_id);
         CREATE INDEX idx_sessions_project ON sessions(project_id);
+        "#,
+        // v5: transcript-derived agent witnesses, observed panes, and meta
+        r#"
+        CREATE TABLE agent_commits (
+            repo_root TEXT NOT NULL,
+            sha TEXT NOT NULL,
+            agent TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            block_id TEXT,
+            cwd TEXT NOT NULL,
+            branch TEXT,
+            recorded_at INTEGER NOT NULL,
+            line_ordinal INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (repo_root, sha)
+        );
+        CREATE INDEX idx_agent_commits_block ON agent_commits(block_id);
+        CREATE INDEX idx_agent_commits_session ON agent_commits(session_id);
+        CREATE INDEX idx_agent_commits_recorded ON agent_commits(recorded_at);
+        CREATE TABLE agent_panes (
+            block_id TEXT PRIMARY KEY,
+            session_id TEXT,
+            agent TEXT NOT NULL,
+            cwd TEXT,
+            worktree_path TEXT NOT NULL,
+            repo_root TEXT NOT NULL,
+            status TEXT,
+            first_seen INTEGER NOT NULL,
+            last_seen INTEGER NOT NULL,
+            closed_at INTEGER
+        );
+        CREATE INDEX idx_agent_panes_worktree ON agent_panes(worktree_path);
+        CREATE TABLE agent_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
         "#,
     ];
 }

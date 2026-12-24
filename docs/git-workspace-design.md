@@ -1418,3 +1418,59 @@ Implemented on top of the workspace pane and Tab3 stash rows.
   show the Continue/Abort banner; they show a red notice and the Changes
   Conflicted group instead. Ignored files are never stashed (`-a` is not
   offered), and `--staged` is hidden below git 2.35.
+
+
+## 25. Agent-aware Git (follow-up 7)
+
+Spec §12. Attribution is transcript-only: no git hook is installed, nothing
+is written into a user repository, and no commit author or email is used.
+
+**Core (`crates/core/src/agent/`)** — `parse_commit_lines` extracts git's
+own `[<branch> <sha>]` result lines (including `(root-commit)` and
+`[detached HEAD <sha>]`, rejecting bare hex first tokens and prose), and
+`attribution_for` links a `CommitWitness` to the single matching pane
+(agent + session id + worktree): zero or two live panes yield `None`, closed
+panes keep attribution, and witnesses from another worktree never match.
+`CommitWitness` carries `line_ordinal` (transcript line byte offset).
+`core::git::repo::locate_worktree` resolves a cwd to its worktree and
+common git dir without spawning git.
+
+**Storage (migration v5)** — `agent_commits` (including `line_ordinal`),
+`agent_panes`, `agent_meta` over `storage::AgentRepo`: `record_commit` never
+overwrites a resolved `block_id`, `resolve_pane` fills it once,
+`commits_for_session` orders by `line_ordinal` (chronological, not SHA or
+mtime), and `prune` keeps 90 days of commits, 7 days of closed panes, and
+caps commits at 5,000.
+
+**Scan and writer** — `history::scan_transcript_commits` reuses the existing
+transcript file discovery (Claude Code, omp, Codex, droid), newest-modified
+first, 90-day age filter, 256 MiB global read budget per call
+(`SCAN_BUDGET_BYTES`), 4 MiB per file per pass, byte prefilter (no JSON
+parse for lines without `] `/encoded `[` or longer than 1 MiB), and
+persisted per-file offsets in `agent_meta`. `agent_sync` verifies resolved
+oids start with the witnessed text, stores `locate_worktree.common_dir` as
+`repo_root` and the worktree root as `worktree_path`, keeps at most 5,000
+in-memory witnesses, and skips writes when the witness+pane fingerprint is
+unchanged; the panel leader submits snapshots to its background
+`AgentWriter` thread, which also prunes hourly. `agent panes`, `agent
+commits`, `agent attribution`, and `agent sync` expose the same data.
+
+**UI** — `PanelBlock.session_id` carries the matched transcript session for
+each live pane; `(agent, cwd)` lookups are kind-aware, cached in
+`SessionRefresh` with a 120 s TTL and 256 entries. The workspace worker
+caches the agent snapshot per `(common git dir, generation)` with a 2 s TTL
+and filters rows by the workspace repository's common git dir (clones stay
+isolated, worktrees share rows); worktree maps and lookups are canonical,
+and DB failures log once at warn while the UI stays silent. Commit
+Graph/Detail show `<agent>` (solid live, dim `(closed)` otherwise) and an
+`Agent` line with the agent, short session id, and live/closed state.
+Worktrees rows show `agent · status` when exactly one live pane matches and
+offer `Open agent session…`. `ViewState::SessionChanges { session_id,
+agent, live, base_oid, worktree_path, selected, scroll }` compares the
+parent of the earliest chronologically attributed commit against the
+worktree's working tree with the Compare components, read-only; a root
+commit uses the empty tree with `from the first commit` in the header, and
+no attributed commits says `no tracked commits for this session`. The
+palette/CLI block id is cleared when the view is left. Entry points: Commit
+Detail badge/line, Worktrees action, and the
+`explorer_git_session_changes` palette action.

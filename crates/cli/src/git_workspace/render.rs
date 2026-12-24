@@ -22,8 +22,8 @@ use crate::render::sanitize_terminal_line;
 use crate::viewer::DiffRowMark;
 
 use super::state::{
-    ChangeRow, ChangesDisplayRow, ChangesSide, CompareTab, GitWorkspaceState, Side, ViewState,
-    WorktreeRow,
+    ChangeRow, ChangesDisplayRow, ChangesSide, CommitAgentLink, CompareTab, GitWorkspaceState,
+    Side, ViewState, WorktreeAgentLink, WorktreeRow,
 };
 
 pub const ICON: char = '\u{e702}';
@@ -53,7 +53,13 @@ pub const COMMIT_SECONDARY_ACTIONS_ROW: usize = 4;
 pub const COMMIT_SUBJECT_ROW: usize = 5;
 pub const COMMIT_META_ROW: usize = 6;
 pub const COMMIT_REFS_ROW: usize = 7;
-pub const COMMIT_CONTENT_START: usize = 8;
+pub const COMMIT_AGENT_ROW: usize = 8;
+pub const COMMIT_CONTENT_START: usize = 9;
+/// Fixed rows of the Session Changes view (same shape as Compare).
+pub const SESSION_HEADER_ROW: usize = 3;
+pub const SESSION_ACTIONS_ROW: usize = 4;
+pub const SESSION_ERROR_ROW: usize = 5;
+pub const SESSION_LIST_START: usize = 6;
 /// Fixed rows of the Compare view.
 pub const BANNER_ROW: usize = 2;
 pub const COMPARE_HEADER_ROW: usize = 3;
@@ -141,6 +147,12 @@ pub enum CompareAction {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionAction {
+    OpenDiff,
+    Back,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HistoryAction {
     OpenCommit,
     ViewFile,
@@ -187,6 +199,7 @@ pub enum WorktreesAction {
     NewWorktree,
     Remove,
     Prune,
+    OpenAgentSession,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -591,6 +604,7 @@ fn footer_content(state: &GitWorkspaceState, cols: usize, palette: Palette) -> S
         ViewState::Changes { .. } => action_hints(&changes_action_list(state)),
         ViewState::FileDiff { .. } => file_diff_footer_hint(state),
         ViewState::Compare { .. } => "Enter diff · b back · r refresh · q close".to_string(),
+        ViewState::SessionChanges { .. } => "Enter diff · b back · r refresh · q close".to_string(),
         ViewState::Graph { .. } => GRAPH_FOOTER_HINT.to_string(),
         ViewState::Commit { .. } => COMMIT_FOOTER_HINT.to_string(),
         ViewState::Worktrees { .. } => worktrees_hints(&worktrees_action_list(state)),
@@ -1778,6 +1792,347 @@ fn compare_body(
     out
 }
 
+fn session_action_list(state: &GitWorkspaceState) -> Vec<(SessionAction, &'static str, bool)> {
+    vec![
+        (
+            SessionAction::OpenDiff,
+            "Open diff",
+            state.selected_session_file().is_some(),
+        ),
+        (SessionAction::Back, "Back", true),
+    ]
+}
+
+fn session_actions_layout(
+    state: &GitWorkspaceState,
+    cols: usize,
+    palette: Palette,
+) -> (String, Vec<(SessionAction, usize, usize)>) {
+    let width = content_width(cols);
+    let pad = pad_len(cols);
+    let max_col = pad + width;
+    let mut content = String::new();
+    let mut spans = Vec::new();
+    let mut col = pad;
+    let actions = session_action_list(state);
+    let total = actions.len();
+    for (index, (action, label, enabled)) in actions.iter().enumerate() {
+        let len = chars_len(label);
+        let sep_len = if index + 1 < total { 3 } else { 0 };
+        if col + len + sep_len > max_col {
+            break;
+        }
+        spans.push((*action, col, col + len));
+        if *enabled {
+            content.push_str(&palette.accent(label));
+        } else {
+            content.push_str(&palette.dim(label));
+        }
+        col += len;
+        if index + 1 < total {
+            content.push_str(&palette.dim(" · "));
+            col += 3;
+        }
+    }
+    (content, spans)
+}
+
+pub fn session_action_at(
+    state: &GitWorkspaceState,
+    cols: usize,
+    row: usize,
+    col: usize,
+) -> Option<SessionAction> {
+    if row != SESSION_ACTIONS_ROW {
+        return None;
+    }
+    let (_, spans) = session_actions_layout(state, cols, Palette::new(ColorDepth::None));
+    spans
+        .into_iter()
+        .find(|(action, start, end)| {
+            col >= *start
+                && col < *end
+                && session_action_list(state)
+                    .iter()
+                    .any(|(candidate, _, enabled)| candidate == action && *enabled)
+        })
+        .map(|(action, _, _)| action)
+}
+
+fn short_session_id(session_id: &str) -> String {
+    let session_id = session_id.trim();
+    if session_id.is_empty() {
+        "?".to_string()
+    } else {
+        session_id.chars().take(12).collect()
+    }
+}
+
+fn session_header_content(state: &GitWorkspaceState, cols: usize, palette: Palette) -> String {
+    let width = content_width(cols);
+    let (view_agent, view_session, view_base) = match &state.view {
+        ViewState::SessionChanges {
+            agent,
+            session_id,
+            base_oid,
+            ..
+        } => (agent.clone(), session_id.clone(), base_oid.clone()),
+        _ => (String::new(), String::new(), None),
+    };
+    let agent = state
+        .session
+        .agent
+        .clone()
+        .filter(|value| !value.is_empty())
+        .unwrap_or(view_agent);
+    let session = state
+        .session
+        .session_id
+        .clone()
+        .filter(|value| !value.is_empty())
+        .unwrap_or(view_session);
+    let base = state.session.base.clone().or(view_base);
+    let from_first_commit = state.session.from_first_commit;
+    let mut out = String::new();
+    let mut used = 0usize;
+    push_fitted(
+        palette,
+        &mut out,
+        &mut used,
+        width,
+        "Session Changes",
+        Style::Bold,
+    );
+    push_fitted(palette, &mut out, &mut used, width, " · ", Style::Meta);
+    push_fitted(
+        palette,
+        &mut out,
+        &mut used,
+        width,
+        &sanitize_terminal_line(&agent),
+        Style::Default,
+    );
+    push_fitted(palette, &mut out, &mut used, width, " · ", Style::Meta);
+    push_fitted(
+        palette,
+        &mut out,
+        &mut used,
+        width,
+        &sanitize_terminal_line(&short_session_id(&session)),
+        Style::Meta,
+    );
+    if from_first_commit {
+        push_fitted(palette, &mut out, &mut used, width, " · ", Style::Meta);
+        push_fitted(
+            palette,
+            &mut out,
+            &mut used,
+            width,
+            "from the first commit",
+            Style::Meta,
+        );
+    } else if let Some(base) = base {
+        push_fitted(palette, &mut out, &mut used, width, " · ", Style::Meta);
+        push_fitted(
+            palette,
+            &mut out,
+            &mut used,
+            width,
+            &short_sha(&base),
+            Style::Sha,
+        );
+        push_fitted(
+            palette,
+            &mut out,
+            &mut used,
+            width,
+            "..HEAD",
+            Style::Branch { head: true },
+        );
+    }
+    out
+}
+
+pub fn session_list_height(rows: usize) -> usize {
+    compare_list_height(rows)
+}
+
+fn session_scroll(state: &GitWorkspaceState) -> usize {
+    match &state.view {
+        ViewState::SessionChanges { scroll, .. } => *scroll,
+        _ => 0,
+    }
+}
+
+pub fn session_row_at(state: &GitWorkspaceState, rows: usize, row: usize) -> Option<RepoPath> {
+    if row < SESSION_LIST_START {
+        return None;
+    }
+    let height = session_list_height(rows);
+    let offset = row - SESSION_LIST_START;
+    if offset >= height {
+        return None;
+    }
+    let index = session_scroll(state) + offset;
+    state
+        .session
+        .files
+        .as_ref()?
+        .get(index)
+        .map(|change| change.path.clone())
+}
+
+fn session_preview_rows(
+    state: &GitWorkspaceState,
+    width: usize,
+    max_rows: usize,
+    palette: Palette,
+) -> Vec<String> {
+    if max_rows == 0 {
+        return Vec::new();
+    }
+    if state.selected_session_file().is_none() {
+        return vec![palette.dim(&truncate_plain("Select a file to preview its diff", width))];
+    }
+    let preview = &state.session.preview;
+    if preview.loading {
+        return vec![palette.dim(&truncate_plain("Loading diff…", width))];
+    }
+    if let Some(error) = &preview.error {
+        let text = sanitize_terminal_line(error);
+        return vec![palette.notice(NoticeKind::Error, &truncate_plain(&text, width))];
+    }
+    match &preview.file {
+        Some(diff) => {
+            let color = palette.depth() != ColorDepth::None;
+            crate::viewer::paint_diff_rows(
+                &diff.header_path(),
+                &diff.lines,
+                0,
+                max_rows,
+                color,
+                palette.theme(),
+            )
+            .into_iter()
+            .map(|line| crate::viewer::clip_line(&line, width))
+            .collect()
+        }
+        None => vec![palette.dim(&truncate_plain("No diff to show", width))],
+    }
+}
+
+fn session_body(
+    state: &GitWorkspaceState,
+    cols: usize,
+    rows: usize,
+    palette: Palette,
+) -> Vec<String> {
+    let rows = rows.max(1);
+    let body_rows = if rows >= 2 { rows - 1 } else { rows };
+    let target = body_rows.saturating_sub(SESSION_HEADER_ROW);
+    if target == 0 {
+        return Vec::new();
+    }
+    let width = content_width(cols);
+    let mut out: Vec<String> = Vec::with_capacity(target);
+    out.push(session_header_content(state, cols, palette));
+    let (actions, _) = session_actions_layout(state, cols, palette);
+    out.push(actions);
+    let error_row = state
+        .session
+        .error
+        .as_ref()
+        .map(|error| {
+            let text = sanitize_terminal_line(error);
+            palette.notice(
+                NoticeKind::Error,
+                &truncate_plain(&format!("error: {text}"), width),
+            )
+        })
+        .unwrap_or_default();
+    out.push(error_row);
+    if state.session.no_tracked {
+        if out.len() < target {
+            out.push(palette.dim(&truncate_plain(
+                "no tracked commits for this session",
+                width,
+            )));
+        }
+        while out.len() < target {
+            out.push(String::new());
+        }
+        out.truncate(target);
+        return out;
+    }
+    let list_height = session_list_height(rows);
+    let selected = state.selected_session_file().map(|change| &change.path);
+    let scroll = session_scroll(state);
+    match &state.session.files {
+        None => {
+            let message = if state.session.error.is_some() {
+                String::new()
+            } else {
+                palette.dim(&truncate_plain("Loading session changes…", width))
+            };
+            if out.len() < target {
+                out.push(message);
+            }
+        }
+        Some(files) if files.is_empty() => {
+            if out.len() < target {
+                out.push(palette.dim(&truncate_plain("No changes", width)));
+            }
+        }
+        Some(files) => {
+            for offset in 0..list_height {
+                if out.len() >= target {
+                    break;
+                }
+                let content = files
+                    .get(scroll + offset)
+                    .map(|change| {
+                        compare_row_content(change, selected == Some(&change.path), palette)
+                    })
+                    .unwrap_or_default();
+                out.push(content);
+            }
+        }
+    }
+    if out.len() < target {
+        out.push(String::new());
+    }
+    if out.len() < target {
+        let heading = match state.selected_session_file() {
+            Some(change) => {
+                let mut out = String::new();
+                out.push_str(&palette.meta("Diff · "));
+                out.push_str(&palette.meta(&sanitize_terminal_line(&commit_change_path(change))));
+                if let Some(diff) = &state.session.preview.file {
+                    out.push_str(&palette.meta(" · "));
+                    out.push_str(&palette.plus(&format!("+{}", diff.additions)));
+                    out.push(' ');
+                    out.push_str(&palette.minus(&format!("−{}", diff.deletions)));
+                }
+                out
+            }
+            None => String::new(),
+        };
+        out.push(heading);
+    }
+    let max_preview = target.saturating_sub(out.len());
+    if max_preview > 0 {
+        let lines = session_preview_rows(state, width, max_preview, palette);
+        for index in 0..max_preview {
+            out.push(lines.get(index).cloned().unwrap_or_default());
+        }
+    }
+    while out.len() < target {
+        out.push(String::new());
+    }
+    out.truncate(target);
+    out
+}
+
 fn branch_compare_header_layout(
     state: &GitWorkspaceState,
     cols: usize,
@@ -2368,13 +2723,21 @@ fn worktrees_action_list(state: &GitWorkspaceState) -> Vec<(WorktreesAction, &'s
         .rows
         .iter()
         .any(|row| row.prunable.is_some());
-    vec![
+    let mut actions = vec![
         (WorktreesAction::Switch, "Switch", switchable),
         (WorktreesAction::OpenInNewTab, "Open in new tab", openable),
         (WorktreesAction::NewWorktree, "New worktree…", true),
         (WorktreesAction::Remove, "Remove…", removable),
         (WorktreesAction::Prune, "Prune", prunable),
-    ]
+    ];
+    if selected.is_some_and(|row| state.worktree_agent(&row.path).is_some()) {
+        actions.push((
+            WorktreesAction::OpenAgentSession,
+            "Open agent session…",
+            true,
+        ));
+    }
+    actions
 }
 
 fn worktrees_hints(actions: &[(WorktreesAction, &'static str, bool)]) -> String {
@@ -2387,6 +2750,7 @@ fn worktrees_hints(actions: &[(WorktreesAction, &'static str, bool)]) -> String 
             WorktreesAction::NewWorktree => "n new worktree",
             WorktreesAction::Remove => "d remove",
             WorktreesAction::Prune => "p prune",
+            WorktreesAction::OpenAgentSession => "a agent",
         })
         .collect();
     parts.push("r refresh");
@@ -2496,6 +2860,7 @@ fn worktree_row_content(
     selected: bool,
     palette: Palette,
     cols: usize,
+    agent: Option<&WorktreeAgentLink>,
 ) -> String {
     let width = content_width(cols);
     let mut out = String::new();
@@ -2545,6 +2910,19 @@ fn worktree_row_content(
                 head: row.is_current,
             },
         );
+    }
+    if let Some(link) = agent {
+        let agent = sanitize_terminal_line(&link.agent);
+        let text = match link
+            .status
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(status) => format!("  {agent} · {}", sanitize_terminal_line(status)),
+            None => format!("  {agent}"),
+        };
+        push_fitted(palette, &mut out, &mut used, width, &text, Style::Dim);
     }
     push_fitted(palette, &mut out, &mut used, width, "  ", Style::Meta);
     push_fitted(
@@ -2643,7 +3021,13 @@ fn worktrees_body(
         };
         let is_selected = selected.as_ref() == Some(&row.path);
         out.push((
-            worktree_row_content(row, is_selected, palette, cols),
+            worktree_row_content(
+                row,
+                is_selected,
+                palette,
+                cols,
+                state.worktree_agent(&row.path),
+            ),
             is_selected,
         ));
     }
@@ -3136,8 +3520,14 @@ fn graph_row_content(
     let right_len = chars_len(&right_plain);
     let right_reserve = if right_len > 0 { right_len + 2 } else { 0 };
     let refs_sep = usize::from(refs_len > 0);
+    let agent_link = state.agent.commits.get(&commit.id);
+    let agent_badge = agent_link.map(agent_badge_text);
+    let badge_reserve = agent_badge
+        .as_ref()
+        .map(|badge| 1 + chars_len(badge))
+        .unwrap_or(0);
     let subject_budget = width
-        .saturating_sub(prefix_len + refs_len + refs_sep + right_reserve)
+        .saturating_sub(prefix_len + refs_len + refs_sep + right_reserve + badge_reserve)
         .max(1);
     let subject_plain = sanitize_terminal_line(&commit.subject);
     let subject_text = truncate_plain(&subject_plain, subject_budget);
@@ -3154,7 +3544,15 @@ fn graph_row_content(
         line.push(' ');
     }
     line.push_str(&subject_styled);
-    let line_len = prefix_len + refs_len + refs_sep + chars_len(&subject_text);
+    if let Some((badge, live)) = agent_badge.as_ref().zip(agent_link.map(|link| link.live)) {
+        line.push(' ');
+        if live {
+            line.push_str(&palette.bold(badge));
+        } else {
+            line.push_str(&palette.dim(badge));
+        }
+    }
+    let line_len = prefix_len + refs_len + refs_sep + chars_len(&subject_text) + badge_reserve;
     if right_len > 0 && line_len + 2 + right_len <= width {
         line.push_str(&" ".repeat(width - line_len - right_len));
         line.push_str(&palette.author(&author, &author_display));
@@ -3223,6 +3621,50 @@ pub fn graph_any_ref_at(
     col: usize,
 ) -> Option<GitRef> {
     graph_ref_chip_at(state, cols, rows, row, col, false)
+}
+
+/// Badge text for one commit attribution: `<agent>`, suffixed `(closed)`
+/// when its session is no longer live.
+pub fn agent_badge_text(link: &CommitAgentLink) -> String {
+    let agent = sanitize_terminal_line(&link.agent);
+    if link.live {
+        agent
+    } else {
+        format!("{agent} (closed)")
+    }
+}
+
+/// Commit whose agent badge is under `(row, col)` in the Graph list.
+pub fn graph_agent_at(
+    state: &GitWorkspaceState,
+    cols: usize,
+    rows: usize,
+    row: usize,
+    col: usize,
+) -> Option<CommitAgentLink> {
+    if row < GRAPH_LIST_START {
+        return None;
+    }
+    let height = graph_list_height(rows);
+    let offset = row - GRAPH_LIST_START;
+    if offset >= height {
+        return None;
+    }
+    let top = match &state.view {
+        ViewState::Graph { top, .. } => *top,
+        _ => 0,
+    };
+    let graph_row = state.graph.rows.get(top + offset)?;
+    let commit_index = graph_row.commit?;
+    let commit = state.graph.commits.get(commit_index)?;
+    let link = state.agent.commits.get(&commit.id)?;
+    let badge = agent_badge_text(link);
+    let plain = graph_row_content(state, graph_row, cols, Palette::new(ColorDepth::None)).0;
+    let position = plain.rfind(&badge)?;
+    let before = chars_len(&plain[..position]);
+    let start = pad_len(cols) + before;
+    let end = start + chars_len(&badge);
+    (col >= start && col < end).then(|| link.clone())
 }
 
 fn graph_action_list(state: &GitWorkspaceState) -> Vec<(GraphAction, &'static str, bool)> {
@@ -3984,6 +4426,12 @@ fn commit_body(
             push_fitted(palette, &mut meta, &mut used, width, &date, Style::Meta);
             push_fitted(palette, &mut meta, &mut used, width, " · ", Style::Meta);
             push_fitted(palette, &mut meta, &mut used, width, &sha, Style::Sha);
+            if let Some(link) = state.agent.commits.get(&detail.commit.id) {
+                let badge = agent_badge_text(link);
+                push_fitted(palette, &mut meta, &mut used, width, "  ", Style::Meta);
+                let style = if link.live { Style::Bold } else { Style::Dim };
+                push_fitted(palette, &mut meta, &mut used, width, &badge, style);
+            }
             meta
         }
         None => match &state.commit.error {
@@ -4006,6 +4454,14 @@ fn commit_body(
         _ => String::new(),
     };
     out.push(refs_line);
+    let agent_line = match detail {
+        Some(detail) => match state.agent.commits.get(&detail.commit.id) {
+            Some(link) => commit_agent_line(link, width, palette),
+            None => String::new(),
+        },
+        None => String::new(),
+    };
+    out.push(agent_line);
 
     let Some(detail) = detail else {
         if !state.commit.loading && target > out.len() {
@@ -4115,6 +4571,30 @@ fn commit_body(
     }
     out.truncate(target);
     out
+}
+
+fn commit_agent_line(link: &CommitAgentLink, width: usize, palette: Palette) -> String {
+    let agent = sanitize_terminal_line(&link.agent);
+    let session = short_session_id(&sanitize_terminal_line(&link.session_id));
+    let state_word = if link.live { "live" } else { "closed" };
+    let mut out = String::new();
+    let mut used = 0usize;
+    push_fitted(palette, &mut out, &mut used, width, "Agent  ", Style::Meta);
+    push_fitted(palette, &mut out, &mut used, width, &agent, Style::Default);
+    push_fitted(palette, &mut out, &mut used, width, " · ", Style::Meta);
+    push_fitted(palette, &mut out, &mut used, width, &session, Style::Meta);
+    push_fitted(palette, &mut out, &mut used, width, " · ", Style::Meta);
+    push_fitted(palette, &mut out, &mut used, width, state_word, Style::Meta);
+    out
+}
+
+/// Agent attribution for the commit detail badge/Agent line under `row`.
+pub fn commit_agent_at(state: &GitWorkspaceState, row: usize) -> Option<CommitAgentLink> {
+    if row != COMMIT_AGENT_ROW && row != COMMIT_META_ROW {
+        return None;
+    }
+    let detail = state.commit.detail.as_ref()?;
+    state.commit_agent(&detail.commit.id).cloned()
 }
 
 fn history_action_list(state: &GitWorkspaceState) -> Vec<(HistoryAction, &'static str, bool)> {
@@ -5452,6 +5932,16 @@ pub fn render_frame_with_palette(
         }
     } else if matches!(state.view, ViewState::Stash { .. }) {
         for content in stash_body(state, cols, rows, palette) {
+            if body.len() >= body_rows {
+                break;
+            }
+            body.push(finish_row(&content, cols));
+        }
+        while body.len() < body_rows {
+            body.push(finish_row("", cols));
+        }
+    } else if matches!(state.view, ViewState::SessionChanges { .. }) {
+        for content in session_body(state, cols, rows, palette) {
             if body.len() >= body_rows {
                 break;
             }
@@ -9336,5 +9826,395 @@ mod blame_view_tests {
             commit_action_at(&detail, 100, COMMIT_ACTIONS_ROW, col),
             Some(CommitAction::NewBranch)
         );
+    }
+}
+
+#[cfg(test)]
+mod agent_ui_tests {
+    use super::*;
+    use crate::git_workspace::ChangesFilter;
+    use crate::git_workspace::state::{
+        AgentUiState, CommitAgentLink, SessionChangesState, WorktreeAgentLink,
+    };
+    use rex_explorer_core::git::commit::{CommitDetail, CommitPage, GitCommit};
+    use rex_explorer_core::git::diff::{DiffPair, DiffSide};
+    use rex_explorer_core::git::graph::{GraphCell, GraphRow};
+    use rex_explorer_core::git::repo::{Head, Oid, RepositoryContext};
+    use rex_explorer_core::git::status::{ChangeKind, FileChange};
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::str::FromStr;
+
+    fn oid(ch: char) -> Oid {
+        Oid::from_str(&ch.to_string().repeat(40)).unwrap()
+    }
+
+    fn repo() -> RepositoryContext {
+        RepositoryContext {
+            root: PathBuf::from("/tmp/myrepo"),
+            git_dir: PathBuf::from("/tmp/myrepo/.git"),
+            head: Head::Branch("main".to_string()),
+            upstream: None,
+        }
+    }
+
+    fn state() -> GitWorkspaceState {
+        GitWorkspaceState::with_view(
+            repo(),
+            ViewState::Changes {
+                filter: ChangesFilter::All,
+                selected: None,
+                scroll: 0,
+            },
+        )
+    }
+
+    fn link(agent: &str, live: bool) -> CommitAgentLink {
+        CommitAgentLink {
+            block_id: Some("block:01a2a309".to_string()),
+            agent: agent.to_string(),
+            session_id: "session-01a2a309-981d".to_string(),
+            live,
+            status: Some("working".to_string()),
+            worktree_path: PathBuf::from("/tmp/myrepo"),
+        }
+    }
+
+    fn commit(ch: char, subject: &str) -> GitCommit {
+        GitCommit {
+            id: oid(ch),
+            parents: Vec::new(),
+            author_name: "Ada".to_string(),
+            author_email: None,
+            author_time: 1_704_067_200,
+            subject: subject.to_string(),
+            body: None,
+        }
+    }
+
+    fn rows(frame: &str) -> Vec<String> {
+        frame
+            .strip_prefix(CLEAR)
+            .unwrap_or(frame)
+            .split("\r\n")
+            .map(|line| line.trim_end_matches("\x1b[K").to_string())
+            .collect()
+    }
+
+    #[test]
+    fn badge_text_is_agent_only_and_marks_closed_sessions() {
+        assert_eq!(agent_badge_text(&link("claude", true)), "claude");
+        assert_eq!(agent_badge_text(&link("claude", false)), "claude (closed)");
+        assert_eq!(
+            agent_badge_text(&CommitAgentLink {
+                agent: "omp\n\x1b[31m".to_string(),
+                live: true,
+                ..link("omp", true)
+            }),
+            "omp[31m"
+        );
+    }
+
+    #[test]
+    fn graph_shows_agent_badge_only_when_attributed_and_hit_tests_it() {
+        let mut state = state();
+        let id = oid('a');
+        state.graph.apply_page(
+            0,
+            0,
+            CommitPage {
+                commits: vec![commit('a', "subject one")],
+                refs: Vec::new(),
+                head: Some(id.clone()),
+                has_more: false,
+            },
+            false,
+        );
+        state.graph.rows = vec![GraphRow {
+            cells: vec![GraphCell {
+                glyph: '●',
+                lane: 0,
+                right: None,
+            }],
+            commit: Some(0),
+        }];
+        state.graph.max_cells = 1;
+        state.view = ViewState::Graph {
+            selected: Some(id.clone()),
+            top: 0,
+        };
+        let plain = render_frame(&state, 100, 24, false);
+        assert!(
+            !plain.contains("claude (closed)"),
+            "unattributed has no badge"
+        );
+        assert!(!plain.contains("claude"), "unattributed has no badge");
+        assert_eq!(graph_agent_at(&state, 100, 24, GRAPH_LIST_START, 0), None);
+
+        state.agent = AgentUiState {
+            repo_root: Some(state.repo.root.clone()),
+            generation: Some(0),
+            loaded_at: None,
+            commits: HashMap::from([(id.clone(), link("claude", true))]),
+            worktrees: HashMap::new(),
+        };
+        let frame = render_frame(&state, 100, 24, false);
+        let row = rows(&frame)
+            .into_iter()
+            .find(|line| line.contains("subject one"))
+            .unwrap();
+        assert!(row.contains("claude"), "{row:?}");
+        assert!(!row.contains("(closed)"), "{row:?}");
+        let col = row[..row.find("claude").unwrap()].chars().count();
+        assert_eq!(
+            graph_agent_at(&state, 100, 24, GRAPH_LIST_START, col).map(|l| l.session_id),
+            Some("session-01a2a309-981d".to_string())
+        );
+
+        state.agent.commits.insert(id, link("claude", false));
+        let frame = render_frame(&state, 100, 24, false);
+        let row = rows(&frame)
+            .into_iter()
+            .find(|line| line.contains("subject one"))
+            .unwrap();
+        assert!(row.contains("claude (closed)"), "{row:?}");
+    }
+
+    #[test]
+    fn commit_detail_shows_agent_line_with_session_and_live_state() {
+        let mut state = state();
+        let id = oid('c');
+        state.view = ViewState::Commit {
+            id: id.clone(),
+            selected_file: None,
+            scroll: 0,
+        };
+        state.commit.detail = Some(CommitDetail {
+            commit: commit('c', "Commit subject"),
+            files: Vec::new(),
+        });
+        let plain = render_frame(&state, 100, 24, false);
+        assert!(
+            !plain.contains("Agent  "),
+            "unattributed renders no agent line"
+        );
+        assert_eq!(commit_agent_at(&state, COMMIT_AGENT_ROW), None);
+
+        state.agent = AgentUiState {
+            repo_root: Some(state.repo.root.clone()),
+            generation: Some(0),
+            loaded_at: None,
+            commits: HashMap::from([(id.clone(), link("claude", true))]),
+            worktrees: HashMap::new(),
+        };
+        let frame = render_frame(&state, 100, 24, false);
+        let row = rows(&frame)[COMMIT_AGENT_ROW].clone();
+        assert!(row.contains("Agent  claude"), "{row:?}");
+        assert!(row.contains("session-01a"), "short session: {row:?}");
+        assert!(row.contains("live"), "state word: {row:?}");
+        assert!(rows(&frame)[COMMIT_META_ROW].contains("claude"));
+        assert_eq!(
+            commit_agent_at(&state, COMMIT_AGENT_ROW).map(|l| l.session_id),
+            Some("session-01a2a309-981d".to_string())
+        );
+
+        state.agent.commits.insert(id, link("claude", false));
+        let frame = render_frame(&state, 100, 24, false);
+        let row = rows(&frame)[COMMIT_AGENT_ROW].clone();
+        assert!(row.contains("closed"), "{row:?}");
+        assert!(rows(&frame)[COMMIT_META_ROW].contains("claude (closed)"));
+    }
+
+    #[test]
+    fn worktrees_row_shows_agent_status_and_opens_agent_session() {
+        let mut state = state();
+        let path = PathBuf::from("/tmp/myrepo");
+        let row = WorktreeRow {
+            path: path.clone(),
+            name: "myrepo".to_string(),
+            parent: Some("tmp".to_string()),
+            head: Some("a".repeat(40)),
+            branch: Some("main".to_string()),
+            detached: false,
+            bare: false,
+            locked: None,
+            prunable: None,
+            is_main: true,
+            is_current: true,
+            dirty_count: 0,
+            ahead: Some(0),
+            behind: Some(0),
+            missing: false,
+            summary_error: false,
+            head_time: 10,
+        };
+        state.worktrees.rows = vec![row];
+        state.view = ViewState::Worktrees {
+            selected: Some(path.clone()),
+            scroll: 0,
+        };
+        let frame = render_frame(&state, 100, 16, false);
+        assert!(!frame.contains("Open agent session…"));
+        assert!(!frame.contains("claude · working"));
+
+        state.agent.worktrees.insert(
+            path,
+            WorktreeAgentLink {
+                block_id: "block:01a2".to_string(),
+                agent: "claude".to_string(),
+                session_id: Some("session-01a2".to_string()),
+                status: Some("working".to_string()),
+                worktree_path: PathBuf::from("/tmp/myrepo"),
+            },
+        );
+        let frame = render_frame(&state, 100, 16, false);
+        let lines = rows(&frame);
+        let actions = &lines[WORKTREES_ACTIONS_ROW];
+        assert!(actions.contains("Open agent session…"), "{actions:?}");
+        let col = actions[..actions.find("Open agent session…").unwrap()]
+            .chars()
+            .count();
+        assert_eq!(
+            worktrees_action_at(&state, 100, WORKTREES_ACTIONS_ROW, col),
+            Some(WorktreesAction::OpenAgentSession)
+        );
+        let row_line = lines
+            .iter()
+            .find(|line| line.contains("/tmp/myrepo"))
+            .unwrap();
+        assert!(row_line.contains("claude · working"), "{row_line:?}");
+        assert!(row_line.find("claude").unwrap() < row_line.find("/tmp/myrepo").unwrap());
+    }
+
+    #[test]
+    fn session_changes_renders_header_base_and_no_tracked_state() {
+        let mut state = state();
+        let base = oid('b');
+        let change = FileChange {
+            path: RepoPath::new("src/lib.rs").unwrap(),
+            old_path: None,
+            kind: ChangeKind::Modified,
+            additions: Some(2),
+            deletions: Some(1),
+            binary: false,
+        };
+        state.session = SessionChangesState {
+            session_id: Some("session-01a2a309".to_string()),
+            agent: Some("claude".to_string()),
+            live: true,
+            worktree_path: Some(PathBuf::from("/tmp/myrepo")),
+            base: Some(base.clone()),
+            from_first_commit: false,
+            no_tracked: false,
+            files: Some(vec![change.clone()]),
+            pair: Some(DiffPair {
+                old: DiffSide::Rev(base),
+                new: DiffSide::WorkTree,
+            }),
+            loading: false,
+            error: None,
+            generation: Some(0),
+            preview: crate::git_workspace::state::DiffPreview::default(),
+        };
+        state.view = ViewState::SessionChanges {
+            session_id: "session-01a2a309".to_string(),
+            agent: "claude".to_string(),
+            live: true,
+            base_oid: Some(oid('b')),
+            worktree_path: PathBuf::from("/tmp/myrepo"),
+            selected: Some(change.path.clone()),
+            scroll: 0,
+        };
+        let frame = render_frame(&state, 100, 24, false);
+        let lines = rows(&frame);
+        assert!(
+            lines[1].contains("Session Changes"),
+            "title: {:?}",
+            lines[1]
+        );
+        let header = &lines[SESSION_HEADER_ROW];
+        assert!(
+            header.contains("Session Changes · claude · session-01a2"),
+            "{header:?}"
+        );
+        assert!(header.contains("bbbbbbb..HEAD"), "{header:?}");
+        assert!(lines.iter().any(|line| line.contains("src/lib.rs")));
+        let actions = &lines[SESSION_ACTIONS_ROW];
+        assert!(actions.contains("Open diff"), "{actions:?}");
+        assert!(actions.contains("Back"), "{actions:?}");
+        assert_eq!(
+            session_row_at(&state, 24, SESSION_LIST_START),
+            Some(change.path.clone())
+        );
+        assert!(!actions.contains("Stage"), "{actions:?}");
+
+        // No attributed commit yet: the header drops the range and the body
+        // says there are no tracked commits.
+        state.session.no_tracked = true;
+        state.session.files = Some(Vec::new());
+        state.session.pair = None;
+        state.session.base = None;
+        state.view = ViewState::SessionChanges {
+            session_id: "session-01a2a309".to_string(),
+            agent: "claude".to_string(),
+            live: false,
+            base_oid: None,
+            worktree_path: PathBuf::from("/tmp/myrepo"),
+            selected: None,
+            scroll: 0,
+        };
+        let frame = render_frame(&state, 100, 24, false);
+        let plain = rows(&frame).join("\n");
+        assert!(
+            plain.contains("no tracked commits for this session"),
+            "{plain}"
+        );
+        assert!(!plain.contains("..HEAD"), "{plain}");
+    }
+
+    #[test]
+    fn first_commit_header_says_from_the_first_commit() {
+        let mut state = state();
+        let empty = oid('e');
+        let change = FileChange {
+            path: RepoPath::new("f.txt").unwrap(),
+            old_path: None,
+            kind: ChangeKind::Added,
+            additions: Some(1),
+            deletions: Some(0),
+            binary: false,
+        };
+        state.session = SessionChangesState {
+            session_id: Some("session-root".to_string()),
+            agent: Some("claude".to_string()),
+            live: true,
+            worktree_path: Some(PathBuf::from("/tmp/myrepo")),
+            base: Some(empty.clone()),
+            from_first_commit: true,
+            no_tracked: false,
+            files: Some(vec![change.clone()]),
+            pair: Some(DiffPair {
+                old: DiffSide::Rev(empty.clone()),
+                new: DiffSide::WorkTree,
+            }),
+            loading: false,
+            error: None,
+            generation: Some(0),
+            preview: crate::git_workspace::state::DiffPreview::default(),
+        };
+        state.view = ViewState::SessionChanges {
+            session_id: "session-root".to_string(),
+            agent: "claude".to_string(),
+            live: true,
+            base_oid: Some(empty),
+            worktree_path: PathBuf::from("/tmp/myrepo"),
+            selected: Some(change.path.clone()),
+            scroll: 0,
+        };
+        let frame = render_frame(&state, 100, 24, false);
+        let header = &rows(&frame)[SESSION_HEADER_ROW];
+        assert!(header.contains("from the first commit"), "{header:?}");
+        assert!(!header.contains("..HEAD"), "{header:?}");
+        assert!(rows(&frame).iter().any(|line| line.contains("f.txt")));
     }
 }

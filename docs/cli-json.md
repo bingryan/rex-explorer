@@ -849,7 +849,7 @@ On failure the five commands exit non-zero with empty stdout and stderr
 
 ## git-workspace-open
 
-`rex-explorer git-workspace-open --session <id> --repo <path> [--view changes|file-diff|graph|commit|worktrees|checkout] [--sha <oid>] [--file <path>] [--side staged|unstaged] [--worktree <path>] [--worktree-action remove] [--branch <name>] [--format json]`
+`rex-explorer git-workspace-open --session <id> --repo <path> [--view changes|file-diff|graph|commit|worktrees|checkout|session-changes] [--sha <oid>] [--file <path>] [--side staged|unstaged] [--worktree <path>] [--worktree-action remove] [--branch <name>] [--block <block-id>] [--format json]`
 — find the active window's floating layer labelled `rex-explorer git`,
 restore and focus it, and send a `navigate` request over its control socket;
 when no such layer exists, create it with `session.new_layer` running
@@ -858,7 +858,8 @@ prints JSON (`--format` is accepted as a global flag). `--view file-diff`
 requires `--file`; `--view commit` requires `--sha`; `--view checkout`
 requires `--branch` and routes a branch-checkout confirmation to the pane;
 `--worktree-action remove` requires `--view worktrees` and starts the
-worktree-remove confirmation for `--worktree` (an absolute path). The pane's
+worktree-remove confirmation for `--worktree` (an absolute path);
+`--view session-changes` requires `--block`. The pane's
 own view also supports commit actions (compare with HEAD/working tree,
 revert, cherry-pick, checkout), amend, sync (fetch/pull/push), worktree
 add/remove/prune, and the in-progress operation banner; these are
@@ -876,6 +877,47 @@ interactive and have no CLI JSON command or write surface.
 
 Failure exits non-zero with empty stdout and a readable stderr; a window
 never gets a second workspace layer.
+
+## agent
+
+`rex-explorer agent <panes|commits|attribution|sync>` — transcript-derived
+agent Git attribution. All commands are read/own-data only: nothing is
+written into a user repository, and attribution is never inferred from a
+commit's author or email.
+
+- `agent panes` — observed panes, live and closed:
+  `{ "panes": [{ block_id, session_id, agent, cwd, worktree_path,
+  repo_root, status, first_seen, last_seen, closed_at }] }`.
+- `agent commits --repo <path>` — transcript-witnessed commits for the
+  repository (common git dir) containing `<path>`:
+  `{ "repo": "<root>", "commits": [{ repo_root, sha, agent, session_id,
+  block_id, cwd, branch, recorded_at, line_ordinal }] }`. `block_id` is
+  `null` until the witness is linked to a pane; `repo_root` is the common
+  git dir so linked worktrees share rows while separate clones stay
+  isolated; `line_ordinal` is the chronological transcript-line byte offset.
+- `agent attribution --repo <path> <sha>` — one commit's attribution and
+  its pane:
+  `{ "repo": "<root>", "sha": "<oid>", "attribution": { … } | null,
+  "pane": { … } | null }`.
+- `agent sync` — scans agent transcripts newest-modified first (Claude
+  Code, omp, Codex, droid; only files modified in the last 90 days), with a
+  256 MiB global read budget **per call** shared across passes (so
+  `scanned_bytes` never exceeds 268435456), 4 MiB per file per pass, and a
+  cheap byte prefilter before JSON parsing. Offsets persist in `agent_meta`,
+  so repeated calls make progress until caught up. Each call loops bounded
+  passes until the scan reports no remaining work, stopping at a 10 s
+  wall-clock deadline (checked inside the scan loop, before each file and
+  chunk read) or 64 passes and reporting `remaining: true` if work is left.
+  `witnesses` counts commits discovered in this call (not accumulated rows);
+  `scanned_bytes` counts transcript bytes read by the call. It records
+  witnesses in SQLite, resolves them against known panes, and prunes hourly:
+  `{ "witnesses": N, "attributed": M, "written": true|false, "pruned":
+  true|false, "remaining": true|false, "scanned_bytes": B }`. `written`
+  compares against a fingerprint persisted in `agent_meta`, so a repeated
+  call after completion reports `written: false`.
+- `agent sync --until-done` — repeats whole `agent sync` calls (not just
+  passes) until caught up or a 5 minute outer wall-clock budget is spent,
+  and prints the same JSON fields with the final `remaining`.
 
 ## Non-JSON commands
 

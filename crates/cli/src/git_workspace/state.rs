@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::hash::Hash;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use rex_explorer_core::git::blame::{Blame, BlameLine};
@@ -168,6 +168,15 @@ pub enum ViewState {
         selected: Option<(StashPart, RepoPath)>,
         scroll: usize,
     },
+    SessionChanges {
+        session_id: String,
+        agent: String,
+        live: bool,
+        base_oid: Option<Oid>,
+        worktree_path: PathBuf,
+        selected: Option<RepoPath>,
+        scroll: usize,
+    },
 }
 
 /// Which tab of the Branch Compare view is showing.
@@ -234,6 +243,7 @@ impl ViewState {
             ViewState::BranchCompare { .. } => "Branch Compare",
             ViewState::Blame { .. } => "Blame",
             ViewState::Stash { .. } => "Stash Detail",
+            ViewState::SessionChanges { .. } => "Session Changes",
         }
     }
 
@@ -267,6 +277,18 @@ impl ViewState {
                 None => format!("{} (working tree)", path.display_lossy()),
             },
             ViewState::Stash { index, .. } => format!("stash@{{{index}}}"),
+            ViewState::SessionChanges {
+                agent,
+                session_id,
+                worktree_path,
+                ..
+            } => {
+                if agent.is_empty() && session_id.is_empty() {
+                    worktree_path.display().to_string()
+                } else {
+                    format!("{agent} · {session_id}")
+                }
+            }
         }
     }
 }
@@ -557,6 +579,56 @@ pub struct CompareState {
     pub preview: DiffPreview,
 }
 
+/// Session Changes view query state: compare base against the worktree.
+#[derive(Debug, Clone, Default)]
+pub struct SessionChangesState {
+    pub session_id: Option<String>,
+    pub agent: Option<String>,
+    pub live: bool,
+    pub worktree_path: Option<PathBuf>,
+    pub base: Option<Oid>,
+    pub from_first_commit: bool,
+    pub no_tracked: bool,
+    pub files: Option<Vec<FileChange>>,
+    pub pair: Option<DiffPair>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub generation: Option<u64>,
+    pub preview: DiffPreview,
+}
+
+/// One commit's verified attribution enriched with pane metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitAgentLink {
+    pub block_id: Option<String>,
+    pub agent: String,
+    pub session_id: String,
+    pub live: bool,
+    pub status: Option<String>,
+    pub worktree_path: PathBuf,
+}
+
+/// The single live pane observed in one worktree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeAgentLink {
+    pub block_id: String,
+    pub agent: String,
+    pub session_id: Option<String>,
+    pub status: Option<String>,
+    pub worktree_path: PathBuf,
+}
+
+/// Agent attribution/observation cache for the workspace pane. Loaded on
+/// the reader thread and refreshed with a 2 s TTL per generation.
+#[derive(Debug, Clone, Default)]
+pub struct AgentUiState {
+    pub repo_root: Option<PathBuf>,
+    pub generation: Option<u64>,
+    pub loaded_at: Option<Instant>,
+    pub commits: HashMap<Oid, CommitAgentLink>,
+    pub worktrees: HashMap<PathBuf, WorktreeAgentLink>,
+}
+
 /// Commit Graph query state: pages stitched incrementally with one carried
 /// [`GraphBuilder`], plus refs/HEAD for decorations.
 #[derive(Debug, Clone, Default)]
@@ -779,6 +851,12 @@ pub struct GitWorkspaceState {
     pub stash: StashState,
     /// Pending stash action routed from the sidebar.
     pub pending_stash_action: Option<PendingStashAction>,
+    /// Session Changes view data.
+    pub session: SessionChangesState,
+    /// Agent attribution and worktree pane cache.
+    pub agent: AgentUiState,
+    /// Block id passed by the palette/CLI to resolve a Session Changes view.
+    pub pending_session_block: Option<String>,
 }
 
 impl GitWorkspaceState {
@@ -817,6 +895,9 @@ impl GitWorkspaceState {
             blame_cache: LruCache::new(CACHE_CAPACITY),
             stash: StashState::default(),
             pending_stash_action: None,
+            session: SessionChangesState::default(),
+            agent: AgentUiState::default(),
+            pending_session_block: None,
         }
     }
 
@@ -828,6 +909,15 @@ impl GitWorkspaceState {
         }
         self.back.push(self.view.clone());
         self.view = next;
+        self.clear_pending_session_block_if_left();
+    }
+
+    /// Clear the palette/CLI block id once the Session Changes view is left
+    /// so returning later cannot resolve against a stale pane.
+    pub fn clear_pending_session_block_if_left(&mut self) {
+        if !matches!(self.view, ViewState::SessionChanges { .. }) {
+            self.pending_session_block = None;
+        }
     }
 
     /// Sidebar navigation: replace the top of the Back stack with the current
@@ -840,6 +930,7 @@ impl GitWorkspaceState {
             self.back.push(self.view.clone());
         }
         self.view = next;
+        self.clear_pending_session_block_if_left();
     }
 
     /// Go back one view. Returns false when the stack is empty.
@@ -847,6 +938,7 @@ impl GitWorkspaceState {
         match self.back.pop() {
             Some(previous) => {
                 self.view = previous;
+                self.clear_pending_session_block_if_left();
                 true
             }
             None => false,
@@ -885,6 +977,9 @@ impl GitWorkspaceState {
         self.blame = BlameState::default();
         self.stash = StashState::default();
         self.pending_stash_action = None;
+        self.session = SessionChangesState::default();
+        self.agent = AgentUiState::default();
+        self.pending_session_block = None;
     }
 
     pub fn bump_generation(&mut self) -> u64 {
@@ -954,7 +1049,8 @@ impl GitWorkspaceState {
             | ViewState::Blob { scroll, .. }
             | ViewState::BranchCompare { scroll, .. }
             | ViewState::Blame { scroll, .. }
-            | ViewState::Stash { scroll, .. } => apply(scroll, delta),
+            | ViewState::Stash { scroll, .. }
+            | ViewState::SessionChanges { scroll, .. } => apply(scroll, delta),
             ViewState::Graph { top, .. } => apply(top, delta),
         }
     }
@@ -2042,6 +2138,127 @@ impl GitWorkspaceState {
                     .find(|change| &change.path == path)
                     .and_then(|change| change.old_path.clone())
             })
+    }
+
+    /// Commit attribution enriched with pane metadata, when loaded.
+    pub fn commit_agent(&self, oid: &Oid) -> Option<&CommitAgentLink> {
+        self.agent.commits.get(oid)
+    }
+
+    /// The single live pane in a worktree, when loaded.
+    pub fn worktree_agent(&self, path: &Path) -> Option<&WorktreeAgentLink> {
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        self.agent
+            .worktrees
+            .get(&canonical)
+            .or_else(|| self.agent.worktrees.get(path))
+    }
+
+    /// Summary counts and line stats for the Session Changes view.
+    pub fn session_summary(&self) -> (usize, u32, u32) {
+        let Some(files) = &self.session.files else {
+            return (0, 0, 0);
+        };
+        let (mut additions, mut deletions) = (0u32, 0u32);
+        for change in files {
+            additions = additions.saturating_add(change.additions.unwrap_or(0));
+            deletions = deletions.saturating_add(change.deletions.unwrap_or(0));
+        }
+        (files.len(), additions, deletions)
+    }
+
+    pub fn selected_session_file(&self) -> Option<&FileChange> {
+        let ViewState::SessionChanges { selected, .. } = &self.view else {
+            return None;
+        };
+        let files = self.session.files.as_ref()?;
+        match selected {
+            Some(path) => files.iter().find(|change| &change.path == path),
+            None => files.first(),
+        }
+    }
+
+    /// Revision pair and selected file for the Session Changes view.
+    pub fn session_diff_target(&self) -> Option<(DiffPair, RepoPath, Option<RepoPath>)> {
+        let pair = self.session.pair.clone()?;
+        let change = self.selected_session_file()?;
+        Some((pair, change.path.clone(), change.old_path.clone()))
+    }
+
+    /// Default the Session Changes selection to the first file.
+    pub fn resolve_session_selection(&mut self) {
+        let Some(files) = &self.session.files else {
+            return;
+        };
+        let first = files.first().map(|change| change.path.clone());
+        if let ViewState::SessionChanges { selected, .. } = &mut self.view {
+            let still_exists = selected
+                .as_ref()
+                .is_some_and(|path| files.iter().any(|change| &change.path == path));
+            if !still_exists {
+                *selected = first;
+            }
+        }
+    }
+
+    /// Move the Session Changes file selection by `delta` rows.
+    pub fn move_session_selection(&mut self, delta: isize) -> bool {
+        let Some(files) = &self.session.files else {
+            return false;
+        };
+        if files.is_empty() {
+            return false;
+        }
+        let ViewState::SessionChanges { selected, .. } = &self.view else {
+            return false;
+        };
+        let current = selected
+            .as_ref()
+            .and_then(|path| files.iter().position(|change| &change.path == path));
+        let next = match current {
+            Some(index) if delta < 0 => index.saturating_sub(delta.unsigned_abs()),
+            Some(index) if delta > 0 => (index + delta as usize).min(files.len() - 1),
+            Some(index) => index,
+            None => 0,
+        };
+        let next_path = files[next].path.clone();
+        let ViewState::SessionChanges { selected, .. } = &mut self.view else {
+            return false;
+        };
+        if selected.as_ref() == Some(&next_path) {
+            return false;
+        }
+        *selected = Some(next_path);
+        true
+    }
+
+    /// Keep the selected Session Changes row inside the visible list.
+    pub fn reveal_selected_session(&mut self, list_height: usize) {
+        if list_height == 0 {
+            return;
+        }
+        let ViewState::SessionChanges {
+            selected, scroll, ..
+        } = &mut self.view
+        else {
+            return;
+        };
+        let Some(path) = selected.clone() else {
+            return;
+        };
+        let Some(index) = self
+            .session
+            .files
+            .as_ref()
+            .and_then(|files| files.iter().position(|change| change.path == path))
+        else {
+            return;
+        };
+        if index < *scroll {
+            *scroll = index;
+        } else if index >= *scroll + list_height {
+            *scroll = index + 1 - list_height;
+        }
     }
 
     /// Move the Commit Detail file selection by `delta` rows.
@@ -3229,5 +3446,58 @@ mod blame_state_tests {
                 ..
             }
         ));
+    }
+}
+
+#[cfg(test)]
+mod worktree_agent_canonical_tests {
+    use super::*;
+
+    fn repo_ctx() -> RepositoryContext {
+        RepositoryContext {
+            root: PathBuf::from("/tmp/myrepo"),
+            git_dir: PathBuf::from("/tmp/myrepo/.git"),
+            head: Head::Branch("main".to_string()),
+            upstream: None,
+        }
+    }
+
+    #[test]
+    fn worktree_lookup_canonicalizes_case_variant_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let canonical = std::fs::canonicalize(dir.path()).unwrap();
+        let Some(name) = canonical.file_name().and_then(|name| name.to_str()) else {
+            return;
+        };
+        let Some(first_ascii) = name.chars().find(|ch| ch.is_ascii_alphabetic()) else {
+            return;
+        };
+        let flipped = if first_ascii.is_ascii_lowercase() {
+            first_ascii.to_ascii_uppercase()
+        } else {
+            first_ascii.to_ascii_lowercase()
+        };
+        let mut variant_name = name.to_string();
+        variant_name = variant_name.replacen(first_ascii, &flipped.to_string(), 1);
+        let variant = canonical.with_file_name(variant_name);
+        if std::fs::canonicalize(&variant).ok() != Some(canonical.clone()) {
+            // Case-sensitive filesystem: the variant is a different path, so
+            // there is nothing to test.
+            return;
+        }
+        let mut state = GitWorkspaceState::new(repo_ctx());
+        let link = WorktreeAgentLink {
+            block_id: "block:01a2".to_string(),
+            agent: "claude".to_string(),
+            session_id: Some("session-01a2".to_string()),
+            status: Some("working".to_string()),
+            worktree_path: canonical.clone(),
+        };
+        state
+            .agent
+            .worktrees
+            .insert(canonical.clone(), link.clone());
+        assert_eq!(state.worktree_agent(&variant), Some(&link));
+        assert_eq!(state.worktree_agent(&canonical), Some(&link));
     }
 }

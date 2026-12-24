@@ -66,6 +66,11 @@ All of these are read-only and safe to run for inspection:
 - `rex-explorer git worktrees --repo <path> --format json` — worktrees with
   per-worktree dirty and upstream summaries.
 
+`Agent-aware Git (transcript attribution, never from commit author; no
+repository writes): `rex-explorer agent panes`, `agent commits --repo
+<path>`, `agent attribution --repo <path> <sha>`, `agent sync` (JSON
+contract in `docs/cli-json.md`).
+
 `rex-explorer git-workspace-open --session <id> --repo <path> [--view
 changes|file-diff|graph|commit|worktrees|checkout] [--sha <oid>] [--file <path>]
 [--side staged|unstaged] [--worktree <path>] [--worktree-action remove]

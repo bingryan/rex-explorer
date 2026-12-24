@@ -68,6 +68,9 @@ pub struct PanelBlock {
     /// Working directory resolved on the scan thread for a history-backed agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    /// Transcript session id matched for this pane's agent and cwd.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
 }
 
 /// One tab (a Rex window) nested under its session.

@@ -183,13 +183,19 @@ The footer reports `loading more…`, `end of history`, or `shallow history`.
 | Click a remote/tag chip | Not a checkout target |
 
 The header carries `Open details · Compare… · Copy SHA · New branch here… ·
-Fetch · Pull · Push · Fetch all` as width allows.
+Fetch · Pull · Push · Fetch all` as width allows. An attributed commit
+shows a `<agent>` badge after the subject: solid while the session is live,
+dim with `(closed)` once it is not; unattributed commits show nothing.
+Clicking the badge opens Session Changes.
 
 ### Commit Detail
 
 Subject, author/date/SHA, refs, parents as links, body, changed files with
 stats (merge commits diff against the first parent with a `changes vs first
-parent` note), and a read-only diff preview of the selected file.
+parent` note), and a read-only diff preview of the selected file. An
+attributed commit also carries a `<agent>` badge after the SHA and an
+`Agent` line with the agent, the short transcript session id, and
+`live`/`closed`; clicking either opens Session Changes.
 
 Actions:
 
@@ -245,6 +251,23 @@ header `Stash…`.
 Lists the file changes for `<commit>..HEAD` or `<commit>..working tree` with
 a diff preview. `Enter` or `Open diff` opens the selected file in the
 read-only File Diff view; `b` goes back.
+
+### Session Changes
+
+Read-only compare of one transcript-attributed session's first commit
+parent against that worktree's working tree, using the same file list and
+diff preview components as Compare. The header reads
+`Session Changes · <agent> · <short session> · <short base>..HEAD`; a root
+commit diffs against git's empty tree and says `from the first commit`.
+The base is the parent of the chronologically earliest commit attributed to
+that session in that worktree (ordered by transcript line ordinal, not
+SHA); when the session has no attributed commit yet the body says
+`no tracked commits for this session`. `Enter` / `Open diff` opens the
+selected file in the read-only File Diff view; `b` / `Back` returns.
+
+Entry points: clicking the agent badge or Agent line in Commit Graph /
+Commit Detail, `Open agent session…` in the Worktrees view, and the palette
+action `explorer_git_session_changes` ("Git: Session Changes").
 
 ### File History
 
@@ -340,11 +363,15 @@ the per-repository lock; the sidebar menus only route an action to the pane.
 ### Worktrees
 
 Lists every worktree (current marked, branch or detached short SHA, path,
-dirty count, upstream arrows, locked/prunable tags).
+dirty count, upstream arrows, locked/prunable tags). When a row's path
+equals a live observed panes worktree_path exactly one pane, the row shows
+a dim `agent · status` suffix after the branch and offers
+`Open agent session…` (`a`).
 
 | Key / action | Effect |
 |---|---|
 | `Enter` / `Switch` | Switch the workspace to that worktree (Changes view) |
+| `a` / `Open agent session…` | Open Session Changes for that worktree's live agent session (only when exactly one pane is linked) |
 | `t` / `Open in new tab` | `rex window new` in the same session |
 | `n` / `New worktree…` | Branch input → path input (prefilled `<repo-parent>/<repo-name>-<branch-slug>`, `~` expanded) → confirmation; creates a new branch worktree, then switches to it and offers `Open in new tab (t)` |
 | `d` / `Remove…` | Danger confirmation (names ignored entries when present); keeps the branch; never `--force` |
@@ -513,14 +540,71 @@ Open or reuse the floating workspace layer (always prints JSON with
 `layer_id`, `block_id`, `created`):
 
 ```sh
-rex-explorer git-workspace-open --session <id> --repo <path> [--view changes|file-diff|graph|commit|worktrees|checkout] [--sha <oid>] [--file <path>] [--side staged|unstaged] [--worktree <path>] [--worktree-action remove|new] [--branch <name>]
+rex-explorer git-workspace-open --session <id> --repo <path> [--view changes|file-diff|graph|commit|worktrees|checkout|session-changes] [--sha <oid>] [--file <path>] [--side staged|unstaged] [--worktree <path>] [--worktree-action remove|new] [--branch <name>] [--block <block-id>]
 ```
 
 `--view file-diff` requires `--file`; `--view commit` requires `--sha`;
 `--view checkout` requires `--branch` and routes a branch-checkout
-confirmation; `--worktree-action` requires `--view worktrees`, with
-`remove` requiring `--worktree` (an absolute path) and `new` taking no
-`--worktree`. There is no CLI write surface for Git.
+confirmation; `--view session-changes` requires `--block`; `--worktree-action`
+requires `--view worktrees`, with `remove` requiring `--worktree` (an
+absolute path) and `new` taking no `--worktree`. There is no CLI write
+surface for Git.
+
+Agent-aware Git commands:
+
+```sh
+rex-explorer agent sync
+rex-explorer agent panes [--format json]
+rex-explorer agent commits --repo <path> [--format json]
+rex-explorer agent attribution --repo <path> <sha> [--format json]
+```
+
+## Agent-aware Git
+
+Attribution comes exclusively from the agent's own transcript outside the
+repository. **No hook is installed, nothing is written into the user's
+repository, and no commit author or email is ever used.**
+
+- **Transcript witness**: a coding agent prints git's own commit result
+  (`[<branch> <7-40 hex>] subject`, including `(root-commit)` and
+  `[detached HEAD <sha>]`) into its transcript. The scanner reads only the
+  transcript files the history scan already touches (Claude Code, omp,
+  Codex, droid), newest-modified first, and only files modified within the
+  last 90 days. One scan call has a 256 MiB global read budget and reads at
+  most 4 MiB per file per pass; offsets persist in `agent_meta` (and in
+  memory for the panel writer), so repeated calls resume until caught up.
+  Lines without `] ` or JSON-encoded `[` are skipped by a byte prefilter
+  before JSON parsing, lines over 1 MiB are never parsed, and malformed
+  lines are skipped. Each witness records `(agent, session_id, cwd, sha,
+  branch, line_ordinal)`; the abbreviated sha and cwd are resolved with
+  bounded git commands, and the resolved oid must start with the witnessed
+  text (a ref named like a short sha cannot steal it).
+- **Pane link**: the live pane records its transcript `session_id` next to
+  the existing `history_agent` and `cwd`. The `(agent, cwd)` lookup walks
+  only that agent kind's root (agents without a transcript source walk
+  nothing) and is cached in `SessionRefresh` with a 120 s TTL and 256
+  entries. A witness attributes only when exactly one pane matches the same
+  agent, session id, and worktree; two live panes for one session attribute
+  to neither. Closed panes keep their attribution and show as not live.
+- **Writer**: the panel leader's poll path (never the render thread) scans
+  and writes witnesses and panes in its own background thread. Only the
+  **panel leader** records panes, so a second panel in the same session
+  stays a reader and records nothing; `agent panes` can be empty while a
+  panel runs elsewhere. Writes are
+  skipped when the witness+pane fingerprint is unchanged; in-memory
+  witnesses are capped at 5,000; pruning runs at most hourly (commits older
+  than 90 days, closed panes older than 7 days, commits capped at the
+  newest 5,000). Errors are logged and swallowed.
+- **Repository identity**: rows are keyed by the repository's common git
+  dir (`locate_worktree(...).common_dir`), not the worktree root. Two
+  clones with the same sha never share badges; linked worktrees share their
+  repository's rows. Worktree lookup keys and lookups are canonicalized.
+- **Workspace reads**: the workspace process reads the database only in its
+  existing worker/refresh path, cached with a 2 s TTL keyed by
+  `(repo_root, generation)`. A missing or unreadable database degrades to
+  no badges, never an error banner; open/query failures are logged once per
+  process at warn. The palette/CLI block id for Session Changes is cleared
+  when the view is left.
 
 ## Agent-facing UI actions
 
@@ -536,6 +620,9 @@ their palette titles are explicit):
   `options` as a JSON list of `{ id, title }`.
 - `explorer_pick` ("Sidebar: Pick") — generic picker for Tab1/Tab3 native
   menus.
+- `explorer_git_session_changes` ("Git: Session Changes") — opens the Git
+  workspace on the focused pane's agent session changes (`--view
+  session-changes --block <block>`).
 
 All return cancellation/errors as data (`{ confirmed = false, why = … }`,
 `{ text = nil, why = … }`, `{ id = nil, why = … }`); a Rex UI error escapes
