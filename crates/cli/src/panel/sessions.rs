@@ -431,6 +431,8 @@ pub(crate) fn session_leader_lock_path(session_id: &str) -> Option<std::path::Pa
 pub(crate) struct SessionRefresh {
     leader: Option<crate::lock::LockGuard>,
     last_generation: Option<u64>,
+    /// Background writer for transcript witnesses and observed panes.
+    agent_writer: crate::agent_sync::AgentWriter,
 }
 
 impl SessionRefresh {
@@ -438,6 +440,7 @@ impl SessionRefresh {
         Self {
             leader: None,
             last_generation: None,
+            agent_writer: crate::agent_sync::AgentWriter::spawn(),
         }
     }
 
@@ -488,6 +491,9 @@ impl SessionRefresh {
                 lineage = lineage_from_geometry(previous_lineage, &geometry);
             }
             let _ = write_session_snapshot_with_lineage(data_dir, sid, live.clone(), lineage);
+            if let Some(rows) = &live {
+                self.agent_writer.submit(data_dir, rows.clone());
+            }
             live
         } else {
             let before = cache_generation(data_dir, sid);

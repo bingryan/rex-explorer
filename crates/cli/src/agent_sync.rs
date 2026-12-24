@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
@@ -15,6 +16,7 @@ use rex_explorer_core::git::repo::{Oid, locate_worktree};
 use rex_explorer_storage::{AgentCommit, AgentPane, Database};
 
 use crate::history::{HistoryRoots, TranscriptScanState, scan_transcript_commits};
+use crate::panel::PanelSession;
 
 /// `agent_meta` key holding the last prune time (unix seconds).
 pub const LAST_PRUNE_KEY: &str = "last_prune";
@@ -279,11 +281,33 @@ pub fn sync_transcripts(
     max_passes: usize,
 ) -> Result<SyncOutcome> {
     scan_new_witnesses(state, roots, max_passes);
-    let fingerprint = compute_fingerprint(state, panes);
+    let adjusted: Vec<ObservedPane>;
+    let panes_ref: Option<&[ObservedPane]> = match panes {
+        Some(list) => {
+            let mut collected = list.to_vec();
+            for pane in &mut collected {
+                if pane.session_id.is_none() {
+                    pane.session_id = state
+                        .witnesses
+                        .values()
+                        .filter(|witness| {
+                            witness.agent == pane.agent
+                                && witness.worktree_path.to_string_lossy() == pane.worktree_path
+                        })
+                        .max_by_key(|witness| witness.recorded_at)
+                        .map(|witness| witness.session_id.clone());
+                }
+            }
+            adjusted = collected;
+            Some(adjusted.as_slice())
+        }
+        None => None,
+    };
+    let fingerprint = compute_fingerprint(state, panes_ref);
     let mut written = false;
     if state.fingerprint != Some(fingerprint) {
         let repo = db.agent_repo();
-        if let Some(observed) = panes {
+        if let Some(observed) = panes_ref {
             let mut seen: HashSet<&str> = HashSet::new();
             for pane in observed {
                 seen.insert(pane.block_id.as_str());
@@ -381,6 +405,92 @@ pub fn time_label(seconds: i64) -> String {
 // Silence an unused-import lint when only one alias is used.
 const _: fn(&Oid, &[CommitWitness], &[PaneLink]) -> Option<rex_explorer_core::agent::Attribution> =
     _resolve;
+
+fn observed_panes_from_sessions(sessions: &[PanelSession]) -> Vec<ObservedPane> {
+    let mut panes = Vec::new();
+    for session in sessions {
+        for tab in &session.tabs {
+            for block in &tab.blocks {
+                let Some(agent) = block
+                    .history_agent
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|agent| !agent.is_empty())
+                else {
+                    continue;
+                };
+                let Some(cwd) = block
+                    .cwd
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|cwd| !cwd.is_empty())
+                else {
+                    continue;
+                };
+                let Some(location) = locate_worktree(Path::new(cwd)) else {
+                    continue;
+                };
+                let root = location.root.to_string_lossy().into_owned();
+                panes.push(ObservedPane {
+                    block_id: block.block_id.clone(),
+                    session_id: block.session_id.clone(),
+                    agent: agent.to_string(),
+                    cwd: Some(cwd.to_string()),
+                    worktree_path: root.clone(),
+                    repo_root: root,
+                    status: block.status.clone(),
+                });
+            }
+        }
+    }
+    panes
+}
+
+/// Background writer owned by the panel leader; never runs on the render
+/// thread. Errors are logged and swallowed so tracking cannot break the
+/// panel.
+pub(crate) struct AgentWriter {
+    tx: SyncSender<Option<(PathBuf, Vec<PanelSession>)>>,
+}
+
+impl AgentWriter {
+    pub(crate) fn spawn() -> Self {
+        let (tx, rx) = sync_channel::<Option<(PathBuf, Vec<PanelSession>)>>(1);
+        let _ = std::thread::Builder::new()
+            .name("agent-sync".to_string())
+            .spawn(move || {
+                let roots = HistoryRoots::default_roots();
+                let mut state = AgentSyncState::new();
+                while let Ok(Some((data_dir, sessions))) = rx.recv() {
+                    let panes = observed_panes_from_sessions(&sessions);
+                    let result: Result<()> = (|| {
+                        let db_path = data_dir.join("database.sqlite");
+                        let mut db = Database::open(&db_path)?;
+                        db.migrate()?;
+                        let now = now_secs();
+                        sync_transcripts(&db, &roots, &mut state, Some(&panes), now, 1)?;
+                        Ok(())
+                    })();
+                    if let Err(error) = result {
+                        tracing::warn!("agent transcript writer failed: {error:#}");
+                    }
+                }
+            });
+        Self { tx }
+    }
+
+    /// Queue the leader's live session snapshot; when the writer is busy the
+    /// intermediate snapshot is dropped and the next poll resubmits.
+    pub(crate) fn submit(&self, data_dir: &Path, sessions: Vec<PanelSession>) {
+        let _ = self.tx.try_send(Some((data_dir.to_path_buf(), sessions)));
+    }
+}
+
+impl Drop for AgentWriter {
+    fn drop(&mut self) {
+        let _ = self.tx.try_send(None);
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -561,6 +671,13 @@ mod tests {
         let again = sync_transcripts(&db, &roots, &mut state, Some(&observed), now + 1, 8).unwrap();
         assert!(!again.written);
         assert_eq!(again.attributed, 1);
+
+        // A pane status change changes the pane fingerprint and rewrites.
+        let mut changed = observed.clone();
+        changed[0].status = Some("idle".to_string());
+        let status_write =
+            sync_transcripts(&db, &roots, &mut state, Some(&changed), now + 3, 8).unwrap();
+        assert!(status_write.written);
 
         // A fresh state (new CLI run) is stable: same attribution, no move.
         let mut fresh = AgentSyncState::new();
