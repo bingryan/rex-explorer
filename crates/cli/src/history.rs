@@ -9,11 +9,11 @@
 //! directory and metadata; usage is read from each source's own store. Nothing
 //! is copied or modified.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read as _, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::Local;
 use serde::{Deserialize, Serialize};
@@ -2267,12 +2267,96 @@ fn transcript_head_facts(agent: AgentKind, path: &Path) -> (Option<String>, Stri
     (cwd, session_id.unwrap_or(initial_session))
 }
 
+/// How long one `(agent, cwd) -> session id` lookup stays cached.
+pub const PANE_SESSION_TTL: Duration = Duration::from_secs(120);
+/// Upper bound for the cached pane lookups.
+pub const PANE_SESSION_CACHE_MAX: usize = 256;
+
+#[derive(Debug)]
+struct PaneSessionEntry {
+    value: Option<String>,
+    checked_at: Instant,
+}
+
+/// Bounded, TTL-cached `(agent, cwd) -> transcript session id` lookup owned
+/// by the panel's session refresh (never a process-global static).
+#[derive(Debug, Default)]
+pub struct PaneSessionCache {
+    entries: HashMap<(String, String), PaneSessionEntry>,
+    order: VecDeque<(String, String)>,
+    #[cfg(test)]
+    lookups: usize,
+}
+
+impl PaneSessionCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Look up a pane's transcript session id using the default transcript
+    /// roots, caching hits and misses for [`PANE_SESSION_TTL`].
+    pub fn lookup(&mut self, agent: &str, cwd: &str) -> Option<String> {
+        let roots = HistoryRoots::default_roots();
+        self.lookup_in(&roots, agent, cwd)
+    }
+
+    pub(crate) fn lookup_in(
+        &mut self,
+        roots: &HistoryRoots,
+        agent: &str,
+        cwd: &str,
+    ) -> Option<String> {
+        let key = (agent.to_string(), cwd.to_string());
+        if let Some(entry) = self.entries.get(&key) {
+            if entry.checked_at.elapsed() < PANE_SESSION_TTL {
+                return entry.value.clone();
+            }
+            self.entries.remove(&key);
+            self.order.retain(|existing| existing != &key);
+        }
+        #[cfg(test)]
+        {
+            self.lookups += 1;
+        }
+        let value = pane_session_id_in(roots, agent, cwd);
+        self.entries.insert(
+            key.clone(),
+            PaneSessionEntry {
+                value: value.clone(),
+                checked_at: Instant::now(),
+            },
+        );
+        self.order.push_back(key);
+        while self.order.len() > PANE_SESSION_CACHE_MAX {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            }
+        }
+        value
+    }
+
+    #[cfg(test)]
+    fn lookup_count(&self) -> usize {
+        self.lookups
+    }
+}
+
+fn has_transcript_source(kind: AgentKind) -> bool {
+    matches!(
+        kind,
+        AgentKind::Claude | AgentKind::Codex | AgentKind::Droid | AgentKind::Omp
+    )
+}
+
 /// Newest transcript session id for a live pane with `(agent, cwd)`,
-/// matching the same agent+cwd pairing `live_session_detail` uses.
-pub(crate) fn pane_session_id_for(agent: &str, cwd: &str) -> Option<String> {
+/// matching the same agent+cwd pairing `live_session_detail` uses. Only
+/// walks the transcript root of the wanted agent kind.
+fn pane_session_id_in(roots: &HistoryRoots, agent: &str, cwd: &str) -> Option<String> {
     let kind = AgentKind::from_key(agent)?;
-    let roots = HistoryRoots::default_roots();
-    for (path, _, _) in agent_transcript_files(&roots, kind).into_iter().take(200) {
+    if !has_transcript_source(kind) {
+        return None;
+    }
+    for (path, _, _) in agent_transcript_files(roots, kind).into_iter().take(200) {
         let (head_cwd, session_id) = transcript_head_facts(kind, &path);
         if head_cwd.as_deref() == Some(cwd) {
             return Some(session_id);
@@ -3850,5 +3934,67 @@ mod tests {
         assert_eq!(history_agent_for_program("cline"), Some("cline"));
         assert_eq!(history_agent_for_program("gemini"), None);
         assert_eq!(history_agent_for_program("zsh"), None);
+    }
+}
+
+#[cfg(test)]
+mod pane_session_cache_tests {
+    use super::*;
+
+    fn roots(dir: &Path) -> HistoryRoots {
+        HistoryRoots::new(
+            dir.join("claude"),
+            dir.join("codex"),
+            dir.join("omp"),
+            dir.join("goose.db"),
+            dir.join("grok"),
+            dir.join("droid"),
+            dir.join("opencode.db"),
+            dir.join("cline.db"),
+            dir.join("usage.jsonl"),
+        )
+    }
+
+    #[test]
+    fn two_consecutive_lookups_walk_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = roots(dir.path());
+        let path = dir.path().join("claude/proj/sess-a.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            "{\"type\":\"user\",\"cwd\":\"/tmp/repo\",\"message\":{\"content\":\"hi\"}}\n",
+        )
+        .unwrap();
+        let mut cache = PaneSessionCache::new();
+        assert_eq!(
+            cache.lookup_in(&roots, "claude", "/tmp/repo"),
+            Some("sess-a".to_string())
+        );
+        assert_eq!(cache.lookup_count(), 1);
+        assert_eq!(
+            cache.lookup_in(&roots, "claude", "/tmp/repo"),
+            Some("sess-a".to_string())
+        );
+        assert_eq!(cache.lookup_count(), 1);
+    }
+
+    #[test]
+    fn agents_without_transcript_sources_skip_the_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = roots(dir.path());
+        assert!(!has_transcript_source(AgentKind::Goose));
+        assert!(!has_transcript_source(AgentKind::Grok));
+        assert!(!has_transcript_source(AgentKind::OpenCode));
+        assert!(!has_transcript_source(AgentKind::Cline));
+        assert!(has_transcript_source(AgentKind::Claude));
+        assert!(has_transcript_source(AgentKind::Codex));
+        assert!(has_transcript_source(AgentKind::Omp));
+        assert!(has_transcript_source(AgentKind::Droid));
+        let mut cache = PaneSessionCache::new();
+        assert_eq!(cache.lookup_in(&roots, "goose", "/tmp/repo"), None);
+        assert_eq!(cache.lookup_count(), 1);
+        assert_eq!(cache.lookup_in(&roots, "goose", "/tmp/repo"), None);
+        assert_eq!(cache.lookup_count(), 1);
     }
 }
