@@ -577,7 +577,10 @@ repository, and no commit author or email is ever used.**
   memory for the panel writer), so repeated calls resume until caught up.
   Lines without `] ` or JSON-encoded `[` are skipped by a byte prefilter
   before JSON parsing, lines over 1 MiB are never parsed, and malformed
-  lines are skipped. Each witness records `(agent, session_id, cwd, sha,
+  lines are skipped. Only tool-result output is scanned as a witness,
+  through an explicit per-agent extractor over each agent's tool-output
+  JSON shapes; prose, reasoning, and tool inputs (including files written or
+  edited) are never witnesses. Each witness records `(agent, session_id, cwd, sha,
   branch, line_ordinal)`; the abbreviated sha and cwd are resolved with
   bounded git commands, and the resolved oid must start with the witnessed
   text (a ref named like a short sha cannot steal it).

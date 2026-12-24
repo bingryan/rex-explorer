@@ -2018,20 +2018,189 @@ fn transcript_line_facts(
     }
 }
 
-fn collect_json_strings(value: &serde_json::Value, out: &mut Vec<String>) {
-    match value {
-        serde_json::Value::String(text) => out.push(text.clone()),
-        serde_json::Value::Array(items) => {
-            for item in items {
-                collect_json_strings(item, out);
+/// Strings from one transcript line that are tool-result output for `agent`.
+/// Prose, reasoning, and tool inputs are never included: a false witness is
+/// worse than skipping an unknown shape.
+fn tool_output_texts(agent: AgentKind, value: &serde_json::Value) -> Vec<String> {
+    let mut out = Vec::new();
+    match agent {
+        AgentKind::Claude => claude_tool_output(value, &mut out),
+        AgentKind::Omp => omp_tool_output(value, &mut out),
+        AgentKind::Codex => codex_tool_output(value, &mut out),
+        AgentKind::Droid => droid_tool_output(value, &mut out),
+        AgentKind::Goose | AgentKind::Grok | AgentKind::OpenCode | AgentKind::Cline => {}
+    }
+    out
+}
+
+fn claude_tool_output(value: &serde_json::Value, out: &mut Vec<String>) {
+    match value.get("toolUseResult") {
+        Some(serde_json::Value::String(text)) => out.push(text.clone()),
+        Some(serde_json::Value::Object(map)) => {
+            for key in ["stdout", "stderr"] {
+                if let Some(text) = map.get(key).and_then(|field| field.as_str()) {
+                    out.push(text.to_string());
+                }
             }
-        }
-        serde_json::Value::Object(map) => {
-            for item in map.values() {
-                collect_json_strings(item, out);
+            // A Write/Edit result echoes the file body and edit strings in
+            // `toolUseResult`; those are tool input, never output.
+            let file_echo = ["filePath", "file", "oldString", "newString", "originalFile"]
+                .iter()
+                .any(|key| map.contains_key(*key))
+                || map.get("type").and_then(|field| field.as_str()) == Some("create");
+            if !file_echo {
+                for key in ["content", "result"] {
+                    if let Some(text) = map.get(key).and_then(|field| field.as_str()) {
+                        out.push(text.to_string());
+                    }
+                }
             }
         }
         _ => {}
+    }
+    let Some(parts) = value
+        .get("message")
+        .and_then(|message| message.get("content"))
+        .and_then(|content| content.as_array())
+    else {
+        return;
+    };
+    for part in parts {
+        if part.get("type").and_then(|kind| kind.as_str()) != Some("tool_result") {
+            continue;
+        }
+        match part.get("content") {
+            Some(serde_json::Value::String(text)) => out.push(text.clone()),
+            Some(serde_json::Value::Array(items)) => {
+                for item in items {
+                    if item.get("type").and_then(|kind| kind.as_str()) == Some("text")
+                        && let Some(text) = item.get("text").and_then(|field| field.as_str())
+                    {
+                        out.push(text.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn omp_tool_output(value: &serde_json::Value, out: &mut Vec<String>) {
+    if let Some(message) = value.get("message") {
+        if message.get("role").and_then(|role| role.as_str()) == Some("toolResult")
+            && let Some(parts) = message
+                .get("content")
+                .and_then(|content| content.as_array())
+        {
+            for part in parts {
+                if let Some(text) = part.get("text").and_then(|field| field.as_str()) {
+                    out.push(text.to_string());
+                }
+            }
+        }
+        if let Some(details) = message.get("details") {
+            if let Some(cells) = details.get("cells").and_then(|cells| cells.as_array()) {
+                for cell in cells {
+                    if let Some(text) = cell.get("output").and_then(|field| field.as_str()) {
+                        out.push(text.to_string());
+                    }
+                }
+            }
+            if let Some(jobs) = details.get("jobs").and_then(|jobs| jobs.as_array()) {
+                for job in jobs {
+                    if let Some(text) = job.get("resultText").and_then(|field| field.as_str()) {
+                        out.push(text.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if let Some(result) = value.get("data").and_then(|data| data.get("result")) {
+        if let Some(parts) = result.get("content").and_then(|content| content.as_array()) {
+            for part in parts {
+                if let Some(text) = part.get("text").and_then(|field| field.as_str()) {
+                    out.push(text.to_string());
+                }
+            }
+        }
+        if let Some(cells) = result
+            .get("details")
+            .and_then(|details| details.get("cells"))
+            .and_then(|cells| cells.as_array())
+        {
+            for cell in cells {
+                if let Some(text) = cell.get("output").and_then(|field| field.as_str()) {
+                    out.push(text.to_string());
+                }
+            }
+        }
+    }
+}
+
+fn codex_tool_output(value: &serde_json::Value, out: &mut Vec<String>) {
+    let Some(kind) = value.get("type").and_then(|kind| kind.as_str()) else {
+        return;
+    };
+    let Some(payload) = value.get("payload") else {
+        return;
+    };
+    match kind {
+        "response_item" => {
+            if payload.get("type").and_then(|kind| kind.as_str()) == Some("function_call_output") {
+                match payload.get("output") {
+                    Some(serde_json::Value::String(text)) => out.push(text.clone()),
+                    Some(serde_json::Value::Array(items)) => {
+                        for item in items {
+                            if let Some(text) = item.get("text").and_then(|field| field.as_str()) {
+                                out.push(text.to_string());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "event_msg" => {
+            if payload.get("type").and_then(|kind| kind.as_str()) == Some("item_completed")
+                && let Some(item) = payload.get("item")
+                && item.get("type").and_then(|kind| kind.as_str()) == Some("CommandExecution")
+            {
+                for key in ["stdout", "aggregated_output", "formatted_output"] {
+                    if let Some(text) = item.get(key).and_then(|field| field.as_str()) {
+                        out.push(text.to_string());
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn droid_tool_output(value: &serde_json::Value, out: &mut Vec<String>) {
+    let Some(parts) = value
+        .get("message")
+        .and_then(|message| message.get("content"))
+        .and_then(|content| content.as_array())
+    else {
+        return;
+    };
+    for part in parts {
+        if part.get("type").and_then(|kind| kind.as_str()) != Some("tool_result") {
+            continue;
+        }
+        match part.get("content") {
+            Some(serde_json::Value::String(text)) => out.push(text.clone()),
+            Some(serde_json::Value::Array(items)) => {
+                for item in items {
+                    if item.get("type").and_then(|kind| kind.as_str()) == Some("text")
+                        && let Some(text) = item.get("text").and_then(|field| field.as_str())
+                    {
+                        out.push(text.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -2280,9 +2449,7 @@ pub fn scan_transcript_commits_with_limits(
             if !looks_commit {
                 continue;
             }
-            let mut strings = Vec::new();
-            collect_json_strings(&value, &mut strings);
-            for text in strings {
+            for text in tool_output_texts(agent, &value) {
                 for (branch, sha) in rex_explorer_core::agent::parse_commit_lines(&text) {
                     outcome.commits.push(TranscriptCommit {
                         agent: agent.as_str().to_string(),
@@ -4006,6 +4173,241 @@ mod tests {
         assert_eq!(history_agent_for_program("cline"), Some("cline"));
         assert_eq!(history_agent_for_program("gemini"), None);
         assert_eq!(history_agent_for_program("zsh"), None);
+    }
+
+    fn scan_transcript_lines(
+        agent: AgentKind,
+        relative_path: &str,
+        lines: &[serde_json::Value],
+    ) -> Vec<TranscriptCommit> {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join("claude");
+        let codex = dir.path().join("codex");
+        let roots = roots_for(dir.path(), &claude, &codex);
+        let path = match agent {
+            AgentKind::Claude => roots.claude_projects.join(relative_path),
+            AgentKind::Codex => roots.codex_home.join(relative_path),
+            AgentKind::Omp => roots
+                .omp_home
+                .join("agent")
+                .join("sessions")
+                .join(relative_path),
+            AgentKind::Droid => roots.droid_sessions.join(relative_path),
+            other => panic!("no transcript fixture root for {other:?}"),
+        };
+        let mut contents = String::new();
+        for line in lines {
+            contents.push_str(&serde_json::to_string(line).unwrap());
+            contents.push('\n');
+        }
+        write(&path, &contents);
+        let mut state = TranscriptScanState::default();
+        scan_transcript_commits(&roots, &mut state).commits
+    }
+
+    #[test]
+    fn claude_tool_result_output_witnesses_commit() {
+        let commits = scan_transcript_lines(
+            AgentKind::Claude,
+            "proj/session.jsonl",
+            &[serde_json::json!({
+                "type": "user",
+                "cwd": "/work/repo",
+                "message": {"content": [{
+                    "type": "tool_result",
+                    "content": "[main abc1234] first\n"
+                }]}
+            })],
+        );
+        assert_eq!(commits.len(), 1, "{commits:?}");
+        assert_eq!(commits[0].sha, "abc1234");
+    }
+
+    #[test]
+    fn claude_thinking_text_never_witnesses_commit() {
+        let commits = scan_transcript_lines(
+            AgentKind::Claude,
+            "proj/session.jsonl",
+            &[
+                serde_json::json!({
+                    "type": "assistant",
+                    "cwd": "/work/repo",
+                    "message": {"content": [{
+                        "type": "thinking",
+                        "thinking": "[main abc1234] first"
+                    }]}
+                }),
+                serde_json::json!({
+                    "type": "assistant",
+                    "cwd": "/work/repo",
+                    "message": {"content": [{
+                        "type": "text",
+                        "text": "[main abc1234] first"
+                    }]}
+                }),
+            ],
+        );
+        assert!(commits.is_empty(), "{commits:?}");
+    }
+
+    #[test]
+    fn claude_tool_use_input_never_witnesses_commit() {
+        let commits = scan_transcript_lines(
+            AgentKind::Claude,
+            "proj/session.jsonl",
+            &[
+                serde_json::json!({
+                    "type": "assistant",
+                    "cwd": "/work/repo",
+                    "message": {"content": [{
+                        "type": "tool_use",
+                        "name": "Write",
+                        "input": {
+                            "file_path": "/work/repo/draft.md",
+                            "content": "[main abc1234] first\n"
+                        }
+                    }]}
+                }),
+                serde_json::json!({
+                    "type": "user",
+                    "cwd": "/work/repo",
+                    "toolUseResult": {
+                        "type": "create",
+                        "filePath": "/work/repo/draft.md",
+                        "content": "[main abc1234] first\n",
+                        "originalFile": null,
+                        "structuredPatch": [],
+                        "userModified": false
+                    },
+                    "message": {"content": [{
+                        "type": "tool_result",
+                        "content": "File created successfully"
+                    }]}
+                }),
+            ],
+        );
+        assert!(commits.is_empty(), "{commits:?}");
+    }
+
+    #[test]
+    fn claude_tool_use_result_stdout_witnesses_commit() {
+        let commits = scan_transcript_lines(
+            AgentKind::Claude,
+            "proj/session.jsonl",
+            &[serde_json::json!({
+                "type": "user",
+                "cwd": "/work/repo",
+                "toolUseResult": {
+                    "stdout": "On branch main\n[main abc1234] first\n",
+                    "stderr": "",
+                    "interrupted": false,
+                    "isImage": false,
+                    "noOutputExpected": false
+                },
+                "message": {"content": [{
+                    "type": "tool_result",
+                    "content": "On branch main"
+                }]}
+            })],
+        );
+        assert_eq!(commits.len(), 1, "{commits:?}");
+        assert_eq!(commits[0].sha, "abc1234");
+    }
+
+    #[test]
+    fn omp_tool_result_output_witnesses_commit_and_assistant_text_does_not() {
+        let commits = scan_transcript_lines(
+            AgentKind::Omp,
+            "proj/session.jsonl",
+            &[
+                serde_json::json!({
+                    "message": {
+                        "role": "toolResult",
+                        "content": [{"type": "text", "text": "[main abc1234] first"}]
+                    }
+                }),
+                serde_json::json!({
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "[main abc1234] first"}]
+                    }
+                }),
+                serde_json::json!({
+                    "message": {
+                        "role": "toolResult",
+                        "details": {"cells": [{"output": "[main abc1234] first"}]}
+                    }
+                }),
+            ],
+        );
+        assert_eq!(commits.len(), 2, "{commits:?}");
+        assert!(commits.iter().all(|commit| commit.sha == "abc1234"));
+    }
+
+    #[test]
+    fn codex_function_call_output_witnesses_and_other_payload_output_does_not() {
+        let commits = scan_transcript_lines(
+            AgentKind::Codex,
+            "sessions/rollout-fixture.jsonl",
+            &[
+                serde_json::json!({
+                    "type": "response_item",
+                    "payload": {
+                        "type": "function_call_output",
+                        "output": "[main abc1234] first\n"
+                    }
+                }),
+                serde_json::json!({
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "output": "[main abc1234] first\n"
+                    }
+                }),
+                serde_json::json!({
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "item_completed",
+                        "item": {
+                            "type": "CommandExecution",
+                            "stdout": "[main abc1234] first\n",
+                            "aggregated_output": "",
+                            "formatted_output": ""
+                        }
+                    }
+                }),
+            ],
+        );
+        assert_eq!(commits.len(), 2, "{commits:?}");
+        assert!(commits.iter().all(|commit| commit.sha == "abc1234"));
+    }
+
+    #[test]
+    fn droid_tool_result_output_witnesses_commit_and_reasoning_does_not() {
+        let commits = scan_transcript_lines(
+            AgentKind::Droid,
+            "proj/session.jsonl",
+            &[
+                serde_json::json!({
+                    "message": {
+                        "role": "tool",
+                        "content": [{
+                            "type": "tool_result",
+                            "content": "[main abc1234] first"
+                        }]
+                    }
+                }),
+                serde_json::json!({
+                    "message": {
+                        "role": "assistant",
+                        "chatCompletionReasoningContent": "[main abc1234] first",
+                        "content": [{"type": "text", "text": "[main abc1234] first"}]
+                    }
+                }),
+            ],
+        );
+        assert_eq!(commits.len(), 1, "{commits:?}");
+        assert_eq!(commits[0].sha, "abc1234");
     }
 }
 
