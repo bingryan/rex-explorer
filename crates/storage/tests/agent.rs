@@ -140,29 +140,47 @@ fn pane_upsert_preserves_first_seen_and_reopens_closed_panes() {
 }
 
 #[test]
-fn record_commit_refreshes_metadata_and_resolve_pane_fills_once() {
+fn first_witness_wins_and_block_id_fills_once() {
     let (_dir, path) = temp_db();
     let mut db = Database::open(&path).unwrap();
     db.migrate().unwrap();
     let repo = db.agent_repo();
     repo.record_commit(&commit("/repo", "sha1", "claude", "s1", 10))
         .unwrap();
-    assert!(repo.resolve_pane("/repo", "sha1", "block-a").unwrap());
-    assert!(!repo.resolve_pane("/repo", "sha1", "block-b").unwrap());
-    assert!(!repo.resolve_pane("/repo", "missing", "block-a").unwrap());
+    let mut second = commit("/repo", "sha1", "omp", "s2", 20);
+    second.branch = Some("feature".to_string());
+    second.block_id = Some("block-b".to_string());
+    repo.record_commit(&second).unwrap();
     let stored = repo.attribution("/repo", "sha1").unwrap().unwrap();
-    assert_eq!(stored.block_id.as_deref(), Some("block-a"));
+    assert_eq!(stored.agent, "claude");
+    assert_eq!(stored.session_id, "s1");
+    assert_eq!(stored.branch.as_deref(), Some("main"));
+    assert_eq!(stored.recorded_at, 10);
+    assert_eq!(stored.block_id.as_deref(), Some("block-b"));
 
-    // Refreshing agent/session/branch never rewrites the resolved pane,
-    // even when another live pane is offered as the new row's block id.
-    let mut refreshed = commit("/repo", "sha1", "claude", "s1", 20);
-    refreshed.branch = Some("feature".to_string());
-    refreshed.block_id = Some("block-b".to_string());
-    repo.record_commit(&refreshed).unwrap();
+    assert!(!repo.resolve_pane("/repo", "sha1", "block-a").unwrap());
+    assert!(!repo.resolve_pane("/repo", "sha1", "block-c").unwrap());
+    assert!(!repo.resolve_pane("/repo", "missing", "block-a").unwrap());
+    let mut third = commit("/repo", "sha1", "codex", "s3", 30);
+    third.block_id = Some("block-c".to_string());
+    repo.record_commit(&third).unwrap();
     let stored = repo.attribution("/repo", "sha1").unwrap().unwrap();
+    assert_eq!(stored.agent, "claude");
+    assert_eq!(stored.session_id, "s1");
+    assert_eq!(stored.block_id.as_deref(), Some("block-b"));
+
+    // resolve_pane fills an unattributed row once and is never rewritten.
+    repo.record_commit(&commit("/repo", "sha3", "omp", "s3", 50))
+        .unwrap();
+    assert!(repo.resolve_pane("/repo", "sha3", "block-a").unwrap());
+    assert!(!repo.resolve_pane("/repo", "sha3", "block-c").unwrap());
+    let mut later = commit("/repo", "sha3", "codex", "s4", 60);
+    later.block_id = Some("block-c".to_string());
+    repo.record_commit(&later).unwrap();
+    let stored = repo.attribution("/repo", "sha3").unwrap().unwrap();
+    assert_eq!(stored.agent, "omp");
+    assert_eq!(stored.session_id, "s3");
     assert_eq!(stored.block_id.as_deref(), Some("block-a"));
-    assert_eq!(stored.branch.as_deref(), Some("feature"));
-    assert_eq!(stored.recorded_at, 20);
 
     // A row recorded with a new block_id already resolved keeps that id.
     let mut fresh = commit("/repo", "sha2", "omp", "s2", 30);
@@ -179,6 +197,88 @@ fn record_commit_refreshes_metadata_and_resolve_pane_fills_once() {
             .as_deref(),
         Some("block-new")
     );
+}
+
+#[test]
+fn upsert_pane_inserts_new_block() {
+    let (_dir, path) = temp_db();
+    let mut db = Database::open(&path).unwrap();
+    db.migrate().unwrap();
+    let repo = db.agent_repo();
+    repo.upsert_pane(&pane("block-a", "sess-a", "/repo", 10))
+        .unwrap();
+    let stored = repo.pane_for_block("block-a").unwrap().unwrap();
+    assert_eq!(stored.session_id.as_deref(), Some("sess-a"));
+    assert_eq!(stored.first_seen, 10);
+}
+
+#[test]
+fn upsert_pane_same_session_leaves_attribution_untouched() {
+    let (_dir, path) = temp_db();
+    let mut db = Database::open(&path).unwrap();
+    db.migrate().unwrap();
+    let repo = db.agent_repo();
+    repo.upsert_pane(&pane("block-a", "sess-a", "/repo", 10))
+        .unwrap();
+    repo.record_commit(&commit("/repo", "sha1", "claude", "sess-a", 10))
+        .unwrap();
+    assert!(repo.resolve_pane("/repo", "sha1", "block-a").unwrap());
+    let mut same = pane("block-a", "sess-a", "/repo", 20);
+    same.status = Some("idle".to_string());
+    repo.upsert_pane(&same).unwrap();
+    let stored = repo.attribution("/repo", "sha1").unwrap().unwrap();
+    assert_eq!(stored.block_id.as_deref(), Some("block-a"));
+    assert_eq!(stored.session_id, "sess-a");
+}
+
+#[test]
+fn upsert_pane_changed_session_clears_old_block_attribution() {
+    let (_dir, path) = temp_db();
+    let mut db = Database::open(&path).unwrap();
+    db.migrate().unwrap();
+    let repo = db.agent_repo();
+    repo.upsert_pane(&pane("block-a", "sess-old", "/repo", 10))
+        .unwrap();
+    repo.record_commit(&commit("/repo", "sha1", "claude", "sess-old", 10))
+        .unwrap();
+    assert!(repo.resolve_pane("/repo", "sha1", "block-a").unwrap());
+    repo.upsert_pane(&pane("block-a", "sess-new", "/repo", 20))
+        .unwrap();
+    let stored = repo.attribution("/repo", "sha1").unwrap().unwrap();
+    assert_eq!(stored.block_id, None);
+    assert_eq!(stored.session_id, "sess-old");
+    let current = repo.pane_for_block("block-a").unwrap().unwrap();
+    assert_eq!(current.session_id.as_deref(), Some("sess-new"));
+}
+
+#[test]
+fn upsert_pane_reuse_leaves_other_blocks_attributed() {
+    let (_dir, path) = temp_db();
+    let mut db = Database::open(&path).unwrap();
+    db.migrate().unwrap();
+    let repo = db.agent_repo();
+    repo.upsert_pane(&pane("block-a", "sess-a", "/repo", 10))
+        .unwrap();
+    repo.upsert_pane(&pane("block-b", "sess-b", "/repo", 10))
+        .unwrap();
+    repo.record_commit(&commit("/repo", "sha-a", "claude", "sess-a", 10))
+        .unwrap();
+    repo.record_commit(&commit("/repo", "sha-b", "claude", "sess-b", 10))
+        .unwrap();
+    assert!(repo.resolve_pane("/repo", "sha-a", "block-a").unwrap());
+    assert!(repo.resolve_pane("/repo", "sha-b", "block-b").unwrap());
+    repo.upsert_pane(&pane("block-a", "sess-a2", "/repo", 20))
+        .unwrap();
+    assert_eq!(
+        repo.attribution("/repo", "sha-a")
+            .unwrap()
+            .unwrap()
+            .block_id,
+        None
+    );
+    let other = repo.attribution("/repo", "sha-b").unwrap().unwrap();
+    assert_eq!(other.block_id.as_deref(), Some("block-b"));
+    assert_eq!(other.session_id, "sess-b");
 }
 
 #[test]
@@ -354,11 +454,11 @@ fn reconciles_intermediate_v5_database_without_line_ordinal() {
         assert_eq!(rows[0].sha, "abcd1234");
         assert_eq!(rows[0].line_ordinal, 0);
         assert_eq!(db.agent_repo().all_commits().unwrap().len(), 1);
-        // A commit without line_ordinal can be refreshed after the fix.
+        // First witness wins: re-recording the row keeps the migrated value.
         let mut row = commit("/repo", "abcd1234", "claude", "sess-a", 200);
         row.line_ordinal = 7;
         db.agent_repo().record_commit(&row).unwrap();
-        assert_eq!(db.agent_repo().all_commits().unwrap()[0].line_ordinal, 7);
+        assert_eq!(db.agent_repo().all_commits().unwrap()[0].line_ordinal, 0);
     }
     {
         let conn = Connection::open(&path).unwrap();
@@ -375,6 +475,6 @@ fn reconciles_intermediate_v5_database_without_line_ordinal() {
         db.migrate().unwrap();
         let rows = db.agent_repo().all_commits().unwrap();
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].line_ordinal, 7);
+        assert_eq!(rows[0].line_ordinal, 0);
     }
 }

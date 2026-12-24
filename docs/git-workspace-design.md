@@ -1436,11 +1436,16 @@ panes keep attribution, and witnesses from another worktree never match.
 common git dir without spawning git.
 
 **Storage (migration v5)** — `agent_commits` (including `line_ordinal`),
-`agent_panes`, `agent_meta` over `storage::AgentRepo`: `record_commit` never
-overwrites a resolved `block_id`, `resolve_pane` fills it once,
+`agent_panes`, `agent_meta` over `storage::AgentRepo`: `record_commit` is
+first-witness-wins (keeps the existing agent/session/cwd/branch/recorded_at
+and only fills a NULL `block_id`), `resolve_pane` fills `block_id` once,
+`upsert_pane` clears `block_id` for that block's old-session commits in the
+same transaction when a reused block changes session,
 `commits_for_session` orders by `line_ordinal` (chronological, not SHA or
 mtime), and `prune` keeps 90 days of commits, 7 days of closed panes, and
-caps commits at 5,000.
+caps commits at 5,000. `agent_sync` sorts pending witnesses by
+`(recorded_at, line_ordinal, agent, session_id)` before recording so "first"
+means earliest in the transcript, not HashSet iteration order.
 
 **Scan and writer** — `history::scan_transcript_commits` reuses the existing
 transcript file discovery (Claude Code, omp, Codex, droid), newest-modified
@@ -1456,8 +1461,11 @@ unchanged; the panel leader submits snapshots to its background
 commits`, `agent attribution`, and `agent sync` expose the same data.
 
 **UI** — `PanelBlock.session_id` carries the matched transcript session for
-each live pane; `(agent, cwd)` lookups are kind-aware, cached in
-`SessionRefresh` with a 120 s TTL and 256 entries. The workspace worker
+each live pane; `(agent, cwd)` candidate lists are kind-aware, cached in
+`SessionRefresh` with a 120 s TTL and 256 entries. Resolution prefers a
+transcript whose session id tail matches the block's own id (omp embeds the
+block UUID prefix after the last `_`); if several panes still map to one
+session, the matching pane keeps it and the others get none. The workspace worker
 caches the agent snapshot per `(common git dir, generation)` with a 2 s TTL
 and filters rows by the workspace repository's common git dir (clones stay
 isolated, worktrees share rows); worktree maps and lookups are canonical,

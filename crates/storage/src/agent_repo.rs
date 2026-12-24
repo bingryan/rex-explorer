@@ -51,9 +51,20 @@ impl<'a> AgentRepo<'a> {
     }
 
     /// Insert or refresh a pane. `first_seen` is preserved; a reappearing
-    /// pane is reopened (`closed_at = NULL`).
+    /// pane is reopened (`closed_at = NULL`). When an existing block changes
+    /// session, commits attributed to that block under the old session lose
+    /// their `block_id` in the same transaction so they re-resolve against
+    /// the new owner or stay unattributed.
     pub fn upsert_pane(&self, pane: &AgentPane) -> Result<()> {
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        let previous_session: Option<Option<String>> = tx
+            .query_row(
+                "SELECT session_id FROM agent_panes WHERE block_id = ?1",
+                params![pane.block_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        tx.execute(
             "INSERT INTO agent_panes (
                 block_id, session_id, agent, cwd, worktree_path, repo_root, status,
                 first_seen, last_seen, closed_at
@@ -79,6 +90,16 @@ impl<'a> AgentRepo<'a> {
                 pane.last_seen,
             ],
         )?;
+        if let Some(old_session) = previous_session
+            && old_session != pane.session_id
+        {
+            tx.execute(
+                "UPDATE agent_commits SET block_id = NULL
+                 WHERE block_id = ?1 AND session_id IS NOT ?2",
+                params![pane.block_id, pane.session_id],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -127,8 +148,9 @@ impl<'a> AgentRepo<'a> {
         Ok(rows)
     }
 
-    /// Insert or refresh a witnessed commit. A resolved `block_id` is never
-    /// overwritten (fill it once through [`Self::resolve_pane`]).
+    /// Insert or refresh a witnessed commit. The first witness wins: an
+    /// existing row keeps its agent/session/cwd/branch/recorded_at and only
+    /// fills `block_id` when it is still NULL.
     pub fn record_commit(&self, commit: &AgentCommit) -> Result<()> {
         self.conn.execute(
             "INSERT INTO agent_commits (
@@ -136,12 +158,6 @@ impl<'a> AgentRepo<'a> {
                 line_ordinal
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(repo_root, sha) DO UPDATE SET
-                agent = excluded.agent,
-                session_id = excluded.session_id,
-                cwd = excluded.cwd,
-                branch = excluded.branch,
-                recorded_at = excluded.recorded_at,
-                line_ordinal = excluded.line_ordinal,
                 block_id = COALESCE(agent_commits.block_id, excluded.block_id)",
             params![
                 commit.repo_root,

@@ -767,12 +767,47 @@ pub(crate) fn parse_sessions_with_geometry(
             .unwrap_or_else(|| short_session_id(&session_id));
         sessions.push(PanelSession {
             current: current.is_some_and(|c| c == session_id),
-            tabs: tabs_for(&session_id, geometry, cache),
+            tabs: tabs_for(&session_id, geometry),
             label,
             session_id,
         });
     }
+    resolve_block_sessions(&mut sessions, cache);
     Some(sessions)
+}
+
+/// Fill each agent block's transcript session id from one batch resolution,
+/// so panes sharing an `(agent, cwd)` never claim the same session.
+fn resolve_block_sessions(
+    sessions: &mut [PanelSession],
+    cache: &mut crate::history::PaneSessionCache,
+) {
+    let mut queries = Vec::new();
+    let mut slots = Vec::new();
+    for (session_index, session) in sessions.iter().enumerate() {
+        for (tab_index, tab) in session.tabs.iter().enumerate() {
+            for (block_index, block) in tab.blocks.iter().enumerate() {
+                if is_chrome_label(Some(&block.label)) {
+                    continue;
+                }
+                if let (Some(agent), Some(cwd)) = (&block.history_agent, &block.cwd) {
+                    queries.push(crate::history::PaneSessionQuery {
+                        agent: agent.clone(),
+                        cwd: cwd.clone(),
+                        block_id: block.block_id.clone(),
+                    });
+                    slots.push((session_index, tab_index, block_index));
+                }
+            }
+        }
+    }
+    if queries.is_empty() {
+        return;
+    }
+    let resolved = cache.resolve(&queries);
+    for (slot, session_id) in slots.into_iter().zip(resolved) {
+        sessions[slot.0].tabs[slot.1].blocks[slot.2].session_id = session_id;
+    }
 }
 
 /// The tabs of one session, or an empty list when `rex window ls` cannot be
@@ -782,7 +817,6 @@ pub(crate) fn parse_sessions_with_geometry(
 pub(crate) fn tabs_for(
     session_id: &str,
     geometry: &mut HashMap<String, SessionGeometry>,
-    cache: &mut crate::history::PaneSessionCache,
 ) -> Vec<PanelTab> {
     let program = resolve_rex_bin();
     let out = std::process::Command::new(&program)
@@ -810,13 +844,12 @@ pub(crate) fn tabs_for(
                     if is_chrome_label(Some(&block.label)) {
                         continue;
                     }
-                    let detected = detect_block(session_id, &block.block_id, cache);
+                    let detected = detect_block(session_id, &block.block_id);
                     block.logo = detected.logo;
                     block.status = detected.status;
                     block.title = detected.title;
                     block.cwd = detected.cwd;
                     block.history_agent = detected.history_agent;
-                    block.session_id = detected.session_id;
                 }
                 if let Some(block) = focused {
                     if let Some(entry) = tab
@@ -841,7 +874,7 @@ pub(crate) fn tabs_for(
                         // focused block directly so the tab keeps its state.
                         // A tab-only fallback has no block row to carry cwd or
                         // history_agent, so it renders no sub-row.
-                        let detected = detect_block(session_id, &block, cache);
+                        let detected = detect_block(session_id, &block);
                         tab.logo = detected.logo;
                         tab.status = detected.status;
                         tab.title = detected.title;
@@ -1094,7 +1127,6 @@ pub(crate) struct DetectedBlock {
     pub title: Option<String>,
     pub cwd: Option<String>,
     pub history_agent: Option<String>,
-    pub session_id: Option<String>,
 }
 
 /// Detect a block's program logo, status, title, history agent key and cwd.
@@ -1102,11 +1134,7 @@ pub(crate) struct DetectedBlock {
 /// even though the OS foreground process is `bun`; the foreground process is
 /// the fallback. The process reply supplies cwd via `parse_process_cwd` only
 /// for history-backed agents. Best effort: failed lookups degrade to None.
-pub(crate) fn detect_block(
-    session_id: &str,
-    block_id: &str,
-    cache: &mut crate::history::PaneSessionCache,
-) -> DetectedBlock {
+pub(crate) fn detect_block(session_id: &str, block_id: &str) -> DetectedBlock {
     let rex = resolve_rex_bin();
     let title = block_title(&rex, session_id, block_id);
     let info = block_program_status(&rex, session_id, block_id);
@@ -1134,17 +1162,12 @@ pub(crate) fn detect_block(
     let cwd = history_agent
         .as_ref()
         .and_then(|_| process.as_ref().and_then(|info| info.cwd.as_ref()).cloned());
-    let transcript_session_id = history_agent
-        .as_deref()
-        .zip(cwd.as_deref())
-        .and_then(|(agent, cwd)| cache.lookup(agent, cwd));
     DetectedBlock {
         logo,
         status,
         title,
         cwd,
         history_agent,
-        session_id: transcript_session_id,
     }
 }
 
