@@ -22,7 +22,7 @@ use rex_explorer_core::git::exec::CancelToken;
 use rex_explorer_core::git::history::FileHistoryPage;
 use rex_explorer_core::git::in_progress::detect as detect_in_progress;
 use rex_explorer_core::git::patch::{LineRef, PatchOp, PatchSource};
-use rex_explorer_core::git::repo::{Head, Oid, RepoPath, RepoStamp, discover};
+use rex_explorer_core::git::repo::{Head, Oid, RepoPath, RepoStamp, RepositoryContext, discover};
 use rex_explorer_core::git::sync::{self, PullStrategy};
 
 pub mod branch_action;
@@ -47,6 +47,7 @@ fn view_needs_status(state: &GitWorkspaceState) -> bool {
         ViewState::FileDiff { pair, .. } => GitWorkspaceState::side_for_pair(pair).is_some(),
         ViewState::Compare { target, .. } => matches!(target, CompareTarget::WorkTree),
         ViewState::Worktrees { .. } => true,
+        ViewState::SessionChanges { .. } => true,
         _ => false,
     }
 }
@@ -82,6 +83,7 @@ pub enum OpenView {
     Commit,
     Worktrees,
     Checkout,
+    SessionChanges,
 }
 
 /// Which side of the changes a `--file` selection targets.
@@ -141,6 +143,7 @@ pub struct OpenOptions<'a> {
     pub side: OpenSide,
     pub worktree: WorktreeOpen<'a>,
     pub branch: Option<&'a str>,
+    pub block: Option<&'a str>,
 }
 
 impl OpenSide {
@@ -167,6 +170,7 @@ fn initial_view(
     file: Option<&str>,
     side: OpenSide,
     worktree: Option<&Path>,
+    block: Option<&str>,
 ) -> Result<ViewState> {
     match view {
         OpenView::Changes => {
@@ -210,6 +214,22 @@ fn initial_view(
             Ok(ViewState::Commit {
                 id: Oid::new(sha)?,
                 selected_file: None,
+                scroll: 0,
+            })
+        }
+        OpenView::SessionChanges => {
+            let block_id = block
+                .map(str::trim)
+                .filter(|block| !block.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("--view session-changes requires --block"))?;
+            let _ = block_id;
+            Ok(ViewState::SessionChanges {
+                session_id: String::new(),
+                agent: String::new(),
+                live: false,
+                base_oid: None,
+                worktree_path: PathBuf::new(),
+                selected: None,
                 scroll: 0,
             })
         }
@@ -272,6 +292,15 @@ fn view_for_target(target: &socket::NavigateTarget) -> ViewState {
         socket::NavigateTarget::Stash { index, sha, .. } => ViewState::Stash {
             index: *index,
             sha: sha.clone(),
+            selected: None,
+            scroll: 0,
+        },
+        socket::NavigateTarget::SessionChanges { .. } => ViewState::SessionChanges {
+            session_id: String::new(),
+            agent: String::new(),
+            live: false,
+            base_oid: None,
+            worktree_path: PathBuf::new(),
             selected: None,
             scroll: 0,
         },
@@ -356,6 +385,9 @@ fn apply_navigate(
         _ => None,
     };
     let target_view = view_for_target(&nav.target);
+    if let socket::NavigateTarget::SessionChanges { block_id } = &nav.target {
+        state.pending_session_block = Some(block_id.clone());
+    }
     if state.repo.root == nav.repo.root {
         state.navigate(target_view);
     } else {
@@ -883,7 +915,10 @@ fn apply_diff_result(
     owner: DiffOwner,
     result: Result<crate::diff::DiffLoad, String>,
 ) -> bool {
-    if generation != state.generation || repo_root != state.repo.root {
+    let allowed_root = repo_root == state.repo.root
+        || (owner == DiffOwner::FileDiff
+            && state.session.worktree_path.as_deref() == Some(repo_root));
+    if generation != state.generation || !allowed_root {
         return false;
     }
     match owner {
@@ -1104,9 +1139,22 @@ fn current_diff_target(state: &GitWorkspaceState) -> Option<(DiffKey, ops::ReadJ
                 context: Some(3),
                 owner: DiffOwner::FileDiff,
             };
+            let repo = if pair.new == DiffSide::WorkTree
+                && state.session.pair.as_ref() == Some(pair)
+                && let Some(session_root) = &state.session.worktree_path
+            {
+                RepositoryContext {
+                    root: session_root.clone(),
+                    git_dir: session_root.join(".git"),
+                    head: state.repo.head.clone(),
+                    upstream: None,
+                }
+            } else {
+                state.repo.clone()
+            };
             let job = ops::ReadJob::Diff {
                 generation: state.generation,
-                repo: state.repo.clone(),
+                repo,
                 pair: pair.clone(),
                 path: path.clone(),
                 old_path,
@@ -2014,6 +2062,26 @@ fn perform_worktrees_action(
             let _ = ops::start_dialog(state, dialog_tx, session, job, now);
             true
         }
+        render::WorktreesAction::OpenAgentSession => {
+            let Some(row) = state.selected_worktree().cloned() else {
+                return false;
+            };
+            let Some(link) = state.worktree_agent(&row.path).cloned() else {
+                return false;
+            };
+            state.session = state::SessionChangesState::default();
+            state.pending_session_block = Some(link.block_id);
+            state.push_view(ViewState::SessionChanges {
+                session_id: link.session_id.unwrap_or_default(),
+                agent: link.agent,
+                live: true,
+                base_oid: None,
+                worktree_path: link.worktree_path,
+                selected: None,
+                scroll: 0,
+            });
+            true
+        }
         render::WorktreesAction::Prune => {
             let prunable = state
                 .worktrees
@@ -2620,6 +2688,41 @@ fn perform_compare_action(state: &mut GitWorkspaceState, action: render::Compare
     }
 }
 
+fn open_session_changes_from_link(
+    state: &mut GitWorkspaceState,
+    link: &state::CommitAgentLink,
+) -> bool {
+    state.session = state::SessionChangesState::default();
+    state.pending_session_block = link.block_id.clone();
+    state.push_view(ViewState::SessionChanges {
+        session_id: link.session_id.clone(),
+        agent: link.agent.clone(),
+        live: link.live,
+        base_oid: None,
+        worktree_path: link.worktree_path.clone(),
+        selected: None,
+        scroll: 0,
+    });
+    true
+}
+
+fn perform_session_action(state: &mut GitWorkspaceState, action: render::SessionAction) -> bool {
+    match action {
+        render::SessionAction::OpenDiff => {
+            let Some((pair, path, _)) = state.session_diff_target() else {
+                return false;
+            };
+            state.push_view(ViewState::FileDiff {
+                pair,
+                path,
+                scroll: 0,
+            });
+            true
+        }
+        render::SessionAction::Back => state.back(),
+    }
+}
+
 fn perform_banner_action(
     state: &mut GitWorkspaceState,
     writer: &ops::GitWriter,
@@ -2682,6 +2785,7 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
         side,
         worktree,
         branch,
+        block,
     } = options;
     if session.trim().is_empty() {
         bail!("git-workspace requires --session");
@@ -2691,8 +2795,14 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
     }
     validate_worktree_options(view, worktree)?;
     let repo_ctx = discover(repo).context("discovering the repository")?;
-    let initial = initial_view(view, sha, file, side, worktree.path)?;
+    let initial = initial_view(view, sha, file, side, worktree.path, block)?;
     let mut state = GitWorkspaceState::with_view(repo_ctx, initial);
+    if view == OpenView::SessionChanges {
+        state.pending_session_block = block
+            .map(str::trim)
+            .filter(|block| !block.is_empty())
+            .map(str::to_string);
+    }
     if view == OpenView::Checkout {
         let branch = branch
             .map(str::trim)
@@ -2783,6 +2893,9 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
     let mut submitted_blame: Option<(u64, Option<Oid>, RepoPath)> = None;
     let mut blame_cancel: Option<CancelToken> = None;
     let mut submitted_stash: Option<(u64, usize)> = None;
+    let mut submitted_agent: Option<(u64, PathBuf)> = None;
+    let mut submitted_session: Option<(u64, Option<String>, String)> = None;
+    let mut submitted_session_diff: Option<(u64, Oid, RepoPath)> = None;
     let mut queued_navigates: Vec<socket::ControlMessage> = Vec::new();
     let mut last_needs_changes = false;
     let mut view_read_in_flight = false;
@@ -2866,6 +2979,86 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
             state.bump_generation();
         }
         let mut query_redraw = false;
+        // Agent attribution/worktree cache: refresh per generation with a 2 s TTL.
+        let agent_key = (state.generation, state.repo.root.clone());
+        let agent_stale = state.agent.generation != Some(state.generation)
+            || state.agent.repo_root.as_ref() != Some(&state.repo.root)
+            || state
+                .agent
+                .loaded_at
+                .is_none_or(|loaded| loaded.elapsed() >= Duration::from_secs(2));
+        if agent_stale
+            && submitted_agent.as_ref() != Some(&agent_key)
+            && reader.submit(ops::ReadJob::AgentSnapshot {
+                generation: state.generation,
+                repo_root: state.repo.root.clone(),
+            })
+        {
+            submitted_agent = Some(agent_key);
+        }
+        if let ViewState::SessionChanges {
+            session_id,
+            agent,
+            worktree_path,
+            live,
+            base_oid,
+            ..
+        } = &state.view
+        {
+            let session_id = session_id.clone();
+            let agent = agent.clone();
+            let worktree_path = worktree_path.clone();
+            let live = *live;
+            let base_oid = base_oid.clone();
+            let block_id = state.pending_session_block.clone();
+            let needs_query = state.session.generation != Some(state.generation)
+                || state.session.session_id.as_deref() != Some(session_id.as_str())
+                || state.session.agent.as_deref() != Some(agent.as_str())
+                || state.session.worktree_path.as_ref() != Some(&worktree_path)
+                || state.session.base != base_oid;
+            let key = (state.generation, block_id.clone(), session_id.clone());
+            if needs_query && submitted_session.as_ref() != Some(&key) {
+                state.session = state::SessionChangesState {
+                    session_id: Some(session_id.clone()),
+                    agent: Some(agent.clone()),
+                    live,
+                    worktree_path: Some(worktree_path.clone()),
+                    base: base_oid.clone(),
+                    loading: true,
+                    generation: Some(state.generation),
+                    ..Default::default()
+                };
+                if reader.submit(ops::ReadJob::SessionChanges {
+                    generation: state.generation,
+                    block_id: block_id.clone(),
+                    session_id,
+                    agent,
+                    worktree_path,
+                }) {
+                    submitted_session = Some(key);
+                }
+                query_redraw = true;
+            }
+            if let (Some((_, path, _)), Some(base)) =
+                (state.session_diff_target(), state.session.base.clone())
+                && state.session.preview.path.as_ref() != Some(&path)
+            {
+                let key = (state.generation, base.clone(), path.clone());
+                if submitted_session_diff.as_ref() != Some(&key)
+                    && let Some(worktree) = state.session.worktree_path.clone()
+                    && reader.submit(ops::ReadJob::SessionDiff {
+                        generation: state.generation,
+                        worktree_path: worktree,
+                        base,
+                        path,
+                    })
+                {
+                    submitted_session_diff = Some(key);
+                    state.session.preview.loading = true;
+                    state.session.preview.error = None;
+                }
+            }
+        }
         if matches!(state.view, ViewState::Commit { .. }) {
             let target_id = match &state.view {
                 ViewState::Commit { id, .. } => Some(id.clone()),
@@ -3542,6 +3735,130 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                             query_redraw = true;
                         }
                     }
+                }
+                ops::ReadResult::AgentSnapshot {
+                    generation,
+                    repo_root,
+                    commits,
+                    worktrees,
+                } => {
+                    if submitted_agent
+                        .as_ref()
+                        .is_some_and(|(g, root)| *g == generation && root == &repo_root)
+                    {
+                        submitted_agent = None;
+                    }
+                    if generation != state.generation || repo_root != state.repo.root {
+                        continue;
+                    }
+                    state.agent = state::AgentUiState {
+                        repo_root: Some(repo_root),
+                        generation: Some(generation),
+                        loaded_at: Some(Instant::now()),
+                        commits,
+                        worktrees,
+                    };
+                    query_redraw = true;
+                }
+                ops::ReadResult::SessionChanges {
+                    generation,
+                    block_id,
+                    result,
+                } => {
+                    if submitted_session
+                        .as_ref()
+                        .is_some_and(|(g, block, _)| *g == generation && block == &block_id)
+                    {
+                        submitted_session = None;
+                    }
+                    if generation != state.generation {
+                        continue;
+                    }
+                    if !matches!(&state.view, ViewState::SessionChanges { .. }) {
+                        continue;
+                    }
+                    match result {
+                        Ok(data) => {
+                            state.session.session_id = Some(data.session_id.clone());
+                            state.session.agent = Some(data.agent.clone());
+                            state.session.live = data.live;
+                            state.session.worktree_path = Some(data.worktree_path.clone());
+                            state.session.base = data.base.clone();
+                            state.session.no_tracked = data.no_tracked;
+                            state.session.files = Some(data.files);
+                            state.session.pair = data.pair;
+                            state.session.loading = false;
+                            state.session.error = None;
+                            state.session.generation = Some(generation);
+                            state.session.preview = state::DiffPreview::default();
+                            if let ViewState::SessionChanges {
+                                session_id,
+                                agent,
+                                live,
+                                base_oid,
+                                worktree_path,
+                                ..
+                            } = &mut state.view
+                            {
+                                *session_id = data.session_id;
+                                *agent = data.agent;
+                                *live = data.live;
+                                *base_oid = data.base;
+                                *worktree_path = data.worktree_path;
+                            }
+                            state.resolve_session_selection();
+                            query_redraw = true;
+                        }
+                        Err(error) => {
+                            state.session.loading = false;
+                            state.session.error = Some(error);
+                            state.session.generation = Some(generation);
+                            query_redraw = true;
+                        }
+                    }
+                }
+                ops::ReadResult::SessionDiff {
+                    generation,
+                    worktree_path,
+                    base,
+                    path,
+                    result,
+                } => {
+                    if submitted_session_diff
+                        .as_ref()
+                        .is_some_and(|(g, b, p)| *g == generation && b == &base && p == &path)
+                    {
+                        submitted_session_diff = None;
+                    }
+                    if generation != state.generation {
+                        continue;
+                    }
+                    if state.session.base.as_ref() != Some(&base) {
+                        continue;
+                    }
+                    if !matches!(&state.view, ViewState::SessionChanges { .. }) {
+                        continue;
+                    }
+                    if state.session.worktree_path.as_ref() != Some(&worktree_path) {
+                        continue;
+                    }
+                    if state
+                        .session_diff_target()
+                        .is_none_or(|(_, target_path, _)| target_path != path)
+                    {
+                        continue;
+                    }
+                    state.session.preview.loading = false;
+                    state.session.preview.side = None;
+                    state.session.preview.path = Some(path);
+                    match result {
+                        Ok(load) => {
+                            state.session.preview.file = load.file;
+                            state.session.preview.error = None;
+                        }
+                        Err(error) => state.session.preview.error = Some(error),
+                    }
+                    query_redraw = true;
                 }
                 ops::ReadResult::Blame {
                     generation,
@@ -4358,6 +4675,20 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                                 *selected = Some(path);
                                 redraw = true;
                             }
+                        } else if matches!(state.view, ViewState::SessionChanges { .. }) {
+                            if let Some(action) =
+                                render::session_action_at(&state, cols, click.row, click.col)
+                            {
+                                redraw = perform_session_action(&mut state, action);
+                            } else if let Some(path) =
+                                render::session_row_at(&state, rows, click.row)
+                                && let ViewState::SessionChanges { selected, .. } = &mut state.view
+                                && selected.as_ref() != Some(&path)
+                            {
+                                *selected = Some(path);
+                                state.session.preview = state::DiffPreview::default();
+                                redraw = true;
+                            }
                         } else if matches!(state.view, ViewState::Graph { .. }) {
                             if let Some(action) =
                                 render::graph_sync_action_at(&state, cols, click.row, click.col)
@@ -4409,6 +4740,10 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                                     }
                                     other => perform_graph_action(&mut state, other, &clipboard),
                                 };
+                            } else if let Some(link) =
+                                render::graph_agent_at(&state, cols, rows, click.row, click.col)
+                            {
+                                redraw = open_session_changes_from_link(&mut state, &link);
                             } else if let Some(git_ref) =
                                 render::graph_ref_at(&state, cols, rows, click.row, click.col)
                             {
@@ -4446,6 +4781,8 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                                     ),
                                     other => perform_commit_action(&mut state, other, &clipboard),
                                 };
+                            } else if let Some(link) = render::commit_agent_at(&state, click.row) {
+                                redraw = open_session_changes_from_link(&mut state, &link);
                             } else if let Some(path) =
                                 render::commit_file_at(&state, cols, rows, click.row)
                                 && let ViewState::Commit { selected_file, .. } = &mut state.view
@@ -4689,6 +5026,13 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                             let changed = state.move_compare_selection(delta);
                             state.reveal_selected_compare(render::compare_list_height(rows));
                             changed
+                        } else if matches!(state.view, ViewState::SessionChanges { .. }) {
+                            let changed = state.move_session_selection(delta);
+                            if changed {
+                                state.session.preview = state::DiffPreview::default();
+                            }
+                            state.reveal_selected_session(render::session_list_height(rows));
+                            changed
                         } else if matches!(state.view, ViewState::Worktrees { .. }) {
                             let changed = state.move_worktree_selection(delta);
                             state.reveal_selected_worktree(render::worktrees_list_height(rows));
@@ -4768,6 +5112,8 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                             )
                         } else if matches!(state.view, ViewState::Compare { .. }) {
                             perform_compare_action(&mut state, render::CompareAction::OpenDiff)
+                        } else if matches!(state.view, ViewState::SessionChanges { .. }) {
+                            perform_session_action(&mut state, render::SessionAction::OpenDiff)
                         } else if matches!(state.view, ViewState::Worktrees { .. }) {
                             perform_worktrees_action(
                                 &mut state,
@@ -4987,6 +5333,16 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                                 .patch
                                 .as_mut()
                                 .is_some_and(|patch| patch.select_hunk_at_cursor())
+                        } else if matches!(state.view, ViewState::Worktrees { .. }) {
+                            perform_worktrees_action(
+                                &mut state,
+                                &writer,
+                                &dialog_tx,
+                                &session,
+                                &tab_worker,
+                                render::WorktreesAction::OpenAgentSession,
+                                Instant::now(),
+                            )
                         } else {
                             false
                         }
@@ -6974,5 +7330,56 @@ mod blame_mod_tests {
         assert!(matches!(&state.view, ViewState::History { scroll: 2, .. }));
         assert!(state.back());
         assert!(matches!(&state.view, ViewState::Changes { .. }));
+    }
+}
+
+#[cfg(test)]
+mod agent_workspace_tests {
+    use super::*;
+    use crate::git_workspace::state::CommitAgentLink;
+
+    fn repo_ctx() -> RepositoryContext {
+        RepositoryContext {
+            root: PathBuf::from("/tmp/myrepo"),
+            git_dir: PathBuf::from("/tmp/myrepo/.git"),
+            head: Head::Branch("main".to_string()),
+            upstream: None,
+        }
+    }
+
+    #[test]
+    fn session_changes_navigate_target_maps_to_the_view() {
+        let view = view_for_target(&socket::NavigateTarget::SessionChanges {
+            block_id: "block:01a2".to_string(),
+        });
+        match view {
+            ViewState::SessionChanges { session_id, .. } => assert!(session_id.is_empty()),
+            other => panic!("unexpected view: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn agent_link_opens_session_changes_and_back_returns() {
+        let mut state = GitWorkspaceState::new(repo_ctx());
+        let link = CommitAgentLink {
+            block_id: Some("block:01a2a309-981d-768f".to_string()),
+            agent: "claude".to_string(),
+            session_id: "session-01a2a309".to_string(),
+            live: true,
+            status: Some("working".to_string()),
+            worktree_path: PathBuf::from("/tmp/myrepo"),
+        };
+        assert!(open_session_changes_from_link(&mut state, &link));
+        assert!(matches!(
+            &state.view,
+            ViewState::SessionChanges { session_id, agent, live, .. }
+                if session_id == "session-01a2a309" && agent == "claude" && *live
+        ));
+        assert_eq!(state.back.len(), 1);
+        assert!(perform_session_action(
+            &mut state,
+            render::SessionAction::Back
+        ));
+        assert!(matches!(state.view, ViewState::Changes { .. }));
     }
 }

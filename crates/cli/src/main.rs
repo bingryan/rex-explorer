@@ -142,6 +142,9 @@ enum Commands {
         /// Branch to check out with `--view checkout`
         #[arg(long, allow_hyphen_values = true)]
         branch: Option<String>,
+        /// Agent block whose session changes to show (`--view session-changes`)
+        #[arg(long)]
+        block: Option<String>,
     },
     /// Internal: interactive Git workspace pane (renders to a tty)
     #[command(hide = true)]
@@ -173,6 +176,9 @@ enum Commands {
         /// Branch to check out with `--view checkout`
         #[arg(long, allow_hyphen_values = true)]
         branch: Option<String>,
+        /// Agent block whose session changes to show (`--view session-changes`)
+        #[arg(long)]
+        block: Option<String>,
     },
     /// Removed in V3.2: rex-explorer is headless (error exit if invoked)
     Tui,
@@ -486,6 +492,7 @@ fn main() -> Result<()> {
             worktree,
             worktree_action,
             branch,
+            block,
         }) => {
             return rex_explorer_cli::git_workspace::open::run(
                 &session,
@@ -500,6 +507,7 @@ fn main() -> Result<()> {
                         action: worktree_action,
                     },
                     branch: branch.as_deref(),
+                    block: block.as_deref(),
                 },
             );
         }
@@ -513,6 +521,7 @@ fn main() -> Result<()> {
             worktree,
             worktree_action,
             branch,
+            block,
         }) => {
             return rex_explorer_cli::git_workspace::run(
                 session,
@@ -527,6 +536,7 @@ fn main() -> Result<()> {
                         action: worktree_action,
                     },
                     branch: branch.as_deref(),
+                    block: block.as_deref(),
                 },
             );
         }

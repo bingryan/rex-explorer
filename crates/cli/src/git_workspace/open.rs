@@ -120,6 +120,7 @@ fn target_json(options: OpenOptions<'_>) -> Result<(Value, Option<Oid>, Option<R
         side,
         worktree,
         branch,
+        block,
     } = options;
     let validated_sha = sha.map(Oid::new).transpose()?;
     let validated_file = file.map(RepoPath::new).transpose()?;
@@ -175,6 +176,13 @@ fn target_json(options: OpenOptions<'_>) -> Result<(Value, Option<Oid>, Option<R
                 target["sha"] = json!(sha.as_str());
             }
             target
+        }
+        OpenView::SessionChanges => {
+            let block = block
+                .map(str::trim)
+                .filter(|block| !block.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("--view session-changes requires --block"))?;
+            json!({ "kind": "session_changes", "block": block })
         }
     };
     Ok((target, validated_sha, validated_file))
@@ -251,6 +259,7 @@ pub fn open(
             side,
             worktree: WorktreeOpen::default(),
             branch: None,
+            block: None,
         },
         None,
         None,
@@ -270,6 +279,7 @@ pub fn open_sync(session: &str, repo: &Path, action: SyncAction) -> Result<OpenO
             side: OpenSide::Unstaged,
             worktree: WorktreeOpen::default(),
             branch: None,
+            block: None,
         },
         Some(action),
         None,
@@ -293,6 +303,7 @@ pub fn open_checkout_branch(
             side: OpenSide::Unstaged,
             worktree: WorktreeOpen::default(),
             branch: Some(branch),
+            block: None,
         },
         None,
         None,
@@ -315,6 +326,7 @@ pub fn open_worktree_remove(session: &str, repo: &Path, path: &Path) -> Result<O
                 action: Some(OpenWorktreeAction::Remove),
             },
             branch: None,
+            block: None,
         },
         None,
         None,
@@ -336,6 +348,7 @@ pub fn open_new_worktree(session: &str, repo: &Path) -> Result<OpenOutput> {
                 action: Some(OpenWorktreeAction::New),
             },
             branch: None,
+            block: None,
         },
         None,
         None,
@@ -365,6 +378,7 @@ pub fn open_branch_compare(
             side: OpenSide::Unstaged,
             worktree: WorktreeOpen::default(),
             branch: None,
+            block: None,
         },
         None,
         Some(json!({
@@ -388,6 +402,7 @@ pub fn open_stash(session: &str, repo: &Path, index: usize, sha: &str) -> Result
             side: OpenSide::Unstaged,
             worktree: WorktreeOpen::default(),
             branch: None,
+            block: None,
         },
         None,
         Some(json!({
@@ -418,6 +433,7 @@ pub fn open_stash_action(
             side: OpenSide::Unstaged,
             worktree: WorktreeOpen::default(),
             branch: None,
+            block: None,
         },
         None,
         Some(action.target_json(index, &sha)),
@@ -437,6 +453,7 @@ pub fn open_branch_action(session: &str, repo: &Path, action: BranchAction) -> R
             side: OpenSide::Unstaged,
             worktree: WorktreeOpen::default(),
             branch: None,
+            block: None,
         },
         None,
         Some(action.target_json()),
@@ -455,6 +472,7 @@ fn open_internal(
         side,
         worktree,
         branch,
+        block,
         ..
     } = options;
     if session.trim().is_empty() {
@@ -533,6 +551,7 @@ fn open_internal(
             OpenView::Commit => "commit",
             OpenView::Worktrees => "worktrees",
             OpenView::Checkout => "checkout",
+            OpenView::SessionChanges => "session-changes",
         }
         .to_string(),
         "--side".to_string(),
@@ -557,6 +576,10 @@ fn open_internal(
     if let Some(branch) = branch {
         command.push("--branch".to_string());
         command.push(branch.to_string());
+    }
+    if let Some(block) = block {
+        command.push("--block".to_string());
+        command.push(block.to_string());
     }
     let mut options = json!({
         "shell": "none",

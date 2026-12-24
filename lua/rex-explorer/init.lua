@@ -981,6 +981,52 @@ function M.open_git(ctx, args, opts)
   }
 end
 
+--- `explorer_git_session_changes`: open the Git workspace on the focused
+--- pane's agent session changes. Uses the focused pane's block id so the
+--- workspace can resolve the pane's base commit and worktree from storage.
+function M.open_git_session_changes(ctx, args, opts)
+  ctx, args, opts = ctx or {}, args or {}, opts or {}
+  if type(ctx.session_id) ~= "string" or ctx.session_id == "" then
+    return cli.fail("explorer_git_session_changes needs a Rex session; run it from a Rex window")
+  end
+  local block = ctx.block_id
+  if type(block) ~= "string" or block == "" then
+    return cli.fail("explorer_git_session_changes needs the focused pane block")
+  end
+  local repo, why = pane_cwd(ctx)
+  if repo == nil then
+    return cli.fail("can't find the focused terminal's directory: " .. tostring(why))
+  end
+  local argv = {
+    "git-workspace-open",
+    "--session", tostring(ctx.session_id),
+    "--repo", repo,
+    "--view", "session-changes",
+    "--block", block,
+    "--format", "json",
+  }
+  local opened, err = cli.run(argv, run_opts(opts))
+  if opened == nil then return cli.fail(err) end
+  if type(opened) ~= "table" or type(opened.layer_id) ~= "string"
+    or type(opened.block_id) ~= "string" then
+    return cli.fail({
+      kind = "decode",
+      detail = "the rex-explorer CLI did not return a git workspace layer",
+    })
+  end
+  cli.confirm("Git workspace " .. (opened.created and "opened" or "shown"))
+  return {
+    ok = true,
+    layer_id = opened.layer_id,
+    block_id = opened.block_id,
+    created = opened.created == true,
+    repo = repo,
+    session_id = ctx.session_id,
+    view = "session-changes",
+    agent_block = block,
+  }
+end
+
 --- `explorer_git_confirm`: UI-only confirmation dialog for the Git
 --- workspace (design §11.1). Argument/availability errors return
 --- `{ confirmed = false, why = ... }`. Errors raised by `rex.ui.pick`
@@ -1899,6 +1945,18 @@ function M.setup(opts)
     args = { view = "string?", sha = "string?", file = "string?", side = "string?" },
     run = function(ctx, args)
       local ok, result = pcall(M.open_git, ctx, args, opts)
+      if not ok then return cli.fail(tostring(result)) end
+      return result
+    end,
+  })
+  action({
+    name = "explorer_git_session_changes",
+    title = "Git: Session Changes",
+    description = "Open the Git workspace on the focused pane's agent session changes",
+    keywords = "git session agent changes diff rex-explorer",
+    category = opts.category,
+    run = function(ctx, args)
+      local ok, result = pcall(M.open_git_session_changes, ctx, args, opts)
       if not ok then return cli.fail(tostring(result)) end
       return result
     end,
