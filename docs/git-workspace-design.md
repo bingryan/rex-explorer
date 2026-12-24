@@ -1467,8 +1467,11 @@ isolated, worktrees share rows); worktree maps and lookups are canonical,
 and DB failures log once at warn while the UI stays silent. Commit
 Graph/Detail show the agent's brand glyph and name in its brand colour when
 the agent has a verified mark (name only otherwise; solid live, dim
-`(closed)` otherwise) and an `Agent` line with the same mark, short session
-id, and live/closed state.
+`(closed)` otherwise), followed by an 8-character shape-based session label
+(omp `ts_id` keeps the part after the last `_`, so two sessions from the same
+day stay distinct); under width pressure the glyph drops first, then the
+session label, then `(closed)`, with the name last. An `Agent` line shows the
+same mark, session label, and live/closed state.
 Worktrees rows show `agent · status` when exactly one live pane matches and
 offer `Open agent session…`. `ViewState::SessionChanges { session_id,
 agent, live, base_oid, worktree_path, selected, scroll }` compares the

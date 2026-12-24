@@ -1873,13 +1873,31 @@ pub fn session_action_at(
         .map(|(action, _, _)| action)
 }
 
-fn short_session_id(session_id: &str) -> String {
+/// Short, distinguishing 8-character label for a transcript session id.
+///
+/// omp ids are prefixed by a timestamp with the real id after the last `_`
+/// (`2026-12-24T11-06-08-125Z_01a2a7ba-d17d-...`); file-backed ids use a
+/// path separator. Take the part after the last `_`, `/` or `\` first, then
+/// the first 8 characters. UUID-shaped ids have no separator and keep their
+/// first 8 characters (`eb9ebac9-8eda-...` → `eb9ebac9`).
+fn session_label(session_id: &str) -> String {
     let session_id = session_id.trim();
     if session_id.is_empty() {
-        "?".to_string()
-    } else {
-        session_id.chars().take(12).collect()
+        return "?".to_string();
     }
+    let remainder = match session_id.rfind('_') {
+        Some(index) => &session_id[index + 1..],
+        None => match session_id.rfind(['/', '\\']) {
+            Some(index) => &session_id[index + 1..],
+            None => session_id,
+        },
+    };
+    let remainder = if remainder.is_empty() {
+        session_id
+    } else {
+        remainder
+    };
+    remainder.chars().take(8).collect()
 }
 
 fn session_header_content(state: &GitWorkspaceState, cols: usize, palette: Palette) -> String {
@@ -1932,7 +1950,7 @@ fn session_header_content(state: &GitWorkspaceState, cols: usize, palette: Palet
         &mut out,
         &mut used,
         width,
-        &sanitize_terminal_line(&short_session_id(&session)),
+        &sanitize_terminal_line(&session_label(&session)),
         Style::Meta,
     );
     if from_first_commit {
@@ -3645,19 +3663,36 @@ fn agent_badge_glyph(agent: &str) -> Option<Icon> {
     WindowLogo::from_program(agent).mark()
 }
 
+/// Session label for the badge; empty when the link carries no session id so
+/// no trailing separator is painted.
+fn agent_badge_session(link: &CommitAgentLink) -> String {
+    if link.session_id.trim().is_empty() {
+        String::new()
+    } else {
+        session_label(&sanitize_terminal_line(&link.session_id))
+    }
+}
+
 /// Visible width of the untruncated badge for `link`.
 fn agent_badge_width(link: &CommitAgentLink) -> usize {
     let agent = sanitize_terminal_line(&link.agent);
     let glyph_len = agent_badge_glyph(&link.agent)
         .filter(|mark| chars_len(mark.glyph) == 1)
         .map_or(0, |mark| chars_len(mark.glyph) + 1);
-    glyph_len + chars_len(&agent) + if link.live { 0 } else { chars_len(" (closed)") }
+    let session = agent_badge_session(link);
+    let session_len = if session.is_empty() {
+        0
+    } else {
+        chars_len(&session) + 1
+    };
+    glyph_len + chars_len(&agent) + session_len + if link.live { 0 } else { chars_len(" (closed)") }
 }
 
 /// Painted agent badge fitted to at most `max_cells` visible characters:
 /// the brand glyph in its icon colour, the agent name in the brand colour
-/// (bold live, dim closed), and `(closed)` dim. The glyph is dropped before
-/// the name when space is tight, and the tail is dropped before the name.
+/// (bold live, dim closed), the session label dim, and `(closed)` dim. The
+/// drop order under width pressure is glyph, then session label, then
+/// `(closed)`, with the agent name last.
 fn agent_badge_painted(
     link: &CommitAgentLink,
     max_cells: usize,
@@ -3667,10 +3702,18 @@ fn agent_badge_painted(
         return (String::new(), 0);
     }
     let agent = sanitize_terminal_line(&link.agent);
+    let session = agent_badge_session(link);
     let closed = if link.live { "" } else { " (closed)" };
     let mark = agent_badge_glyph(&link.agent).filter(|mark| chars_len(mark.glyph) == 1);
     let glyph_len = mark.map_or(0, |mark| chars_len(mark.glyph) + 1);
     let full_len = agent_badge_width(link);
+    let name_len = chars_len(&agent);
+    let session_len = if session.is_empty() {
+        0
+    } else {
+        1 + chars_len(&session)
+    };
+    let closed_len = chars_len(closed);
     let mut out = String::new();
     let mut used = 0usize;
     if full_len <= max_cells
@@ -3685,15 +3728,14 @@ fn agent_badge_painted(
         return (out, used);
     }
     let name_owned;
-    let name: &str = if chars_len(&agent) <= remaining {
+    let name: &str = if name_len <= remaining {
         &agent
     } else {
         name_owned = truncate_plain(&agent, remaining);
         &name_owned
     };
-    let closed_fits = !closed.is_empty()
-        && chars_len(&agent) <= remaining
-        && chars_len(&agent) + chars_len(closed) <= remaining;
+    let closed_fits = closed_len > 0 && name_len + closed_len <= remaining;
+    let session_fits = !session.is_empty() && name_len + closed_len + session_len <= remaining;
     if !name.is_empty() {
         let painted = match mark {
             Some(mark) if link.live => palette.icon_bold(mark.rgb, name),
@@ -3704,9 +3746,14 @@ fn agent_badge_painted(
         out.push_str(&painted);
         used += chars_len(name);
     }
+    if session_fits {
+        out.push(' ');
+        out.push_str(&palette.meta(&session));
+        used += session_len;
+    }
     if closed_fits {
         out.push_str(&palette.dim(closed));
-        used += chars_len(closed);
+        used += closed_len;
     }
     (out, used)
 }
@@ -4653,7 +4700,7 @@ fn commit_body(
 
 fn commit_agent_line(link: &CommitAgentLink, width: usize, palette: Palette) -> String {
     let agent = sanitize_terminal_line(&link.agent);
-    let session = short_session_id(&sanitize_terminal_line(&link.session_id));
+    let session = session_label(&sanitize_terminal_line(&link.session_id));
     let state_word = if link.live { "live" } else { "closed" };
     let mut out = String::new();
     let mut used = 0usize;
@@ -9979,7 +10026,7 @@ mod agent_ui_tests {
         CommitAgentLink {
             block_id: Some("block:01a2a309".to_string()),
             agent: agent.to_string(),
-            session_id: "session-01a2a309-981d".to_string(),
+            session_id: "eb9ebac9-8eda-4e3d-9b12-7c4e5f6a7b8c".to_string(),
             live,
             status: Some("working".to_string()),
             worktree_path: PathBuf::from("/tmp/myrepo"),
@@ -10073,24 +10120,137 @@ mod agent_ui_tests {
 
     #[test]
     fn badge_paint_has_brand_glyph_and_marks_closed_sessions() {
-        assert_eq!(badge_plain(&link("claude", true)), "✻ claude");
-        assert_eq!(badge_plain(&link("claude", false)), "✻ claude (closed)");
-        assert_eq!(badge_plain(&link("omp", true)), "π omp");
-        assert_eq!(badge_plain(&link("omp", false)), "π omp (closed)");
+        assert_eq!(badge_plain(&link("claude", true)), "✻ claude eb9ebac9");
+        assert_eq!(
+            badge_plain(&link("claude", false)),
+            "✻ claude eb9ebac9 (closed)"
+        );
+        assert_eq!(badge_plain(&link("omp", true)), "π omp eb9ebac9");
+        assert_eq!(badge_plain(&link("omp", false)), "π omp eb9ebac9 (closed)");
         assert_eq!(
             badge_plain(&CommitAgentLink {
                 agent: "omp\n\x1b[31m".to_string(),
                 live: true,
                 ..link("omp", true)
             }),
-            "omp[31m"
+            "omp[31m eb9ebac9"
         );
     }
 
     #[test]
     fn badge_paint_without_a_mark_is_name_only() {
-        assert_eq!(badge_plain(&link("codex", true)), "codex");
-        assert_eq!(badge_plain(&link("codex", false)), "codex (closed)");
+        assert_eq!(badge_plain(&link("codex", true)), "codex eb9ebac9");
+        assert_eq!(
+            badge_plain(&link("codex", false)),
+            "codex eb9ebac9 (closed)"
+        );
+    }
+
+    fn link_with_session(agent: &str, live: bool, session_id: &str) -> CommitAgentLink {
+        CommitAgentLink {
+            session_id: session_id.to_string(),
+            ..link(agent, live)
+        }
+    }
+
+    #[test]
+    fn session_label_uses_shape_and_keeps_short_ids() {
+        assert_eq!(
+            session_label("eb9ebac9-8eda-4e3d-9b12-7c4e5f6a7b8c"),
+            "eb9ebac9"
+        );
+        assert_eq!(
+            session_label("2026-12-24T11-06-08-125Z_01a2a7ba-d17d-7432-b49c-7a0f2fb5c85d"),
+            "01a2a7ba"
+        );
+        assert_eq!(session_label("short"), "short");
+        assert_eq!(session_label(""), "?");
+        assert_eq!(session_label("   "), "?");
+        assert_eq!(session_label("/tmp/sessions/abcdef0123456789"), "abcdef01");
+        assert_eq!(session_label("a_b_01a2a7ba-d17d"), "01a2a7ba");
+    }
+
+    #[test]
+    fn session_label_distinguishes_two_omp_sessions_from_different_days() {
+        let first = session_label("2026-12-24T11-06-08-125Z_01a2a7ba-d17d-7432-b49c-7a0f2fb5c85d");
+        let second = session_label("2026-12-25T09-30-00-000Z_01a2a7bb-2222-7432-b49c-7a0f2fb5c85d");
+        assert_eq!(first, "01a2a7ba");
+        assert_eq!(second, "01a2a7bb");
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn badge_paint_shows_session_label_and_skips_empty_ids() {
+        let session = "eb9ebac9-8eda-4e3d-9b12-7c4e5f6a7b8c";
+        assert_eq!(
+            badge_plain(&link_with_session("claude", true, session)),
+            "✻ claude eb9ebac9"
+        );
+        assert_eq!(
+            badge_plain(&link_with_session("claude", false, session)),
+            "✻ claude eb9ebac9 (closed)"
+        );
+        let empty = link_with_session("claude", true, "");
+        assert_eq!(badge_plain(&empty), "✻ claude");
+        assert!(!badge_plain(&empty).contains("  "));
+        assert!(!badge_plain(&empty).ends_with(' '));
+        assert_eq!(
+            badge_plain(&link_with_session("claude", false, "   ")),
+            "✻ claude (closed)"
+        );
+    }
+
+    #[test]
+    fn graph_row_shows_agent_session_label() {
+        let state = graph_state("claude", true);
+        let row = graph_row_containing(&state, 100, "subject one");
+        assert!(row.contains("✻ claude eb9ebac9"), "{row:?}");
+    }
+
+    #[test]
+    fn graph_narrow_row_drops_session_label_before_agent_name() {
+        let state = graph_state("claude", true);
+        let frame = render_frame(&state, 24, 10, false);
+        for line in rows(&frame) {
+            assert!(
+                crate::render::visible_len(&line) <= 24,
+                "row exceeds 24 cells: {line:?}"
+            );
+        }
+        let frame = render_frame(&state, 22, 24, false);
+        let row = rows(&frame)
+            .into_iter()
+            .find(|line| line.contains("claude"))
+            .unwrap();
+        assert!(
+            crate::render::visible_len(&row) <= 22,
+            "row exceeds 22 cells: {row:?}"
+        );
+        assert!(row.contains("claude"), "agent name survives: {row:?}");
+        assert!(!row.contains("eb9ebac9"), "session label dropped: {row:?}");
+    }
+
+    #[test]
+    fn graph_badge_hit_test_covers_only_painted_text_after_session_dropped() {
+        let state = graph_state("claude", true);
+        let frame = render_frame(&state, 22, 24, false);
+        let row = rows(&frame)
+            .into_iter()
+            .find(|line| line.contains("claude"))
+            .unwrap();
+        assert!(!row.contains("eb9ebac9"), "session label dropped: {row:?}");
+        let name_col = row[..row.find("claude").unwrap()].chars().count();
+        assert_eq!(
+            graph_agent_at(&state, 22, 24, GRAPH_LIST_START, name_col).map(|l| l.session_id),
+            Some("eb9ebac9-8eda-4e3d-9b12-7c4e5f6a7b8c".to_string()),
+            "leftmost painted badge column {name_col} in {row:?}"
+        );
+        let end_col = name_col + "claude".chars().count();
+        assert_eq!(
+            graph_agent_at(&state, 22, 24, GRAPH_LIST_START, end_col),
+            None,
+            "column {end_col} is right of the painted badge in {row:?}"
+        );
     }
 
     #[test]
@@ -10146,7 +10306,7 @@ mod agent_ui_tests {
         let col = row[..row.find("claude").unwrap()].chars().count();
         assert_eq!(
             graph_agent_at(&state, 100, 24, GRAPH_LIST_START, col).map(|l| l.session_id),
-            Some("session-01a2a309-981d".to_string())
+            Some("eb9ebac9-8eda-4e3d-9b12-7c4e5f6a7b8c".to_string())
         );
 
         state.agent.commits.insert(id, link("claude", false));
@@ -10155,7 +10315,7 @@ mod agent_ui_tests {
             .into_iter()
             .find(|line| line.contains("subject one"))
             .unwrap();
-        assert!(row.contains("claude (closed)"), "{row:?}");
+        assert!(row.contains("claude eb9ebac9 (closed)"), "{row:?}");
     }
 
     #[test]
@@ -10168,7 +10328,7 @@ mod agent_ui_tests {
         for col in [glyph_col, name_col] {
             assert_eq!(
                 graph_agent_at(&state, 100, 24, GRAPH_LIST_START, col).map(|l| l.session_id),
-                Some("session-01a2a309-981d".to_string()),
+                Some("eb9ebac9-8eda-4e3d-9b12-7c4e5f6a7b8c".to_string()),
                 "badge hit test at column {col}"
             );
         }
@@ -10243,7 +10403,7 @@ mod agent_ui_tests {
         let col = row[..leftmost].chars().count();
         assert_eq!(
             graph_agent_at(&state, 24, 24, GRAPH_LIST_START, col).map(|l| l.session_id),
-            Some("session-01a2a309-981d".to_string()),
+            Some("eb9ebac9-8eda-4e3d-9b12-7c4e5f6a7b8c".to_string()),
             "leftmost badge column {col} in {row:?}"
         );
     }
@@ -10260,7 +10420,7 @@ mod agent_ui_tests {
         let name_col = row[..row.find("claude").unwrap()].chars().count();
         assert_eq!(
             graph_agent_at(&state, 14, 24, GRAPH_LIST_START, name_col).map(|l| l.session_id),
-            Some("session-01a2a309-981d".to_string()),
+            Some("eb9ebac9-8eda-4e3d-9b12-7c4e5f6a7b8c".to_string()),
             "badge span starts at column {name_col} in {row:?}"
         );
         let subject_col = row[..row.find('…').unwrap()].chars().count();
@@ -10319,7 +10479,7 @@ mod agent_ui_tests {
         let frame = render_frame(&state, 100, 24, false);
         let row = rows(&frame)[COMMIT_AGENT_ROW].clone();
         assert!(row.contains("Agent  ✻ claude"), "{row:?}");
-        assert!(row.contains("session-01a"), "short session: {row:?}");
+        assert!(row.contains("eb9ebac9"), "short session: {row:?}");
         assert!(row.contains("live"), "state word: {row:?}");
         let meta = rows(&frame)[COMMIT_META_ROW].clone();
         assert!(meta.contains('✻'), "{meta:?}");
@@ -10333,7 +10493,7 @@ mod agent_ui_tests {
         );
         assert_eq!(
             commit_agent_at(&state, COMMIT_AGENT_ROW).map(|l| l.session_id),
-            Some("session-01a2a309-981d".to_string())
+            Some("eb9ebac9-8eda-4e3d-9b12-7c4e5f6a7b8c".to_string())
         );
 
         state.agent.commits.insert(id, link("claude", false));
@@ -10419,7 +10579,7 @@ mod agent_ui_tests {
             binary: false,
         };
         state.session = SessionChangesState {
-            session_id: Some("session-01a2a309".to_string()),
+            session_id: Some("eb9ebac9-8eda-4e3d-9b12-7c4e5f6a7b8c".to_string()),
             agent: Some("claude".to_string()),
             live: true,
             worktree_path: Some(PathBuf::from("/tmp/myrepo")),
@@ -10437,7 +10597,7 @@ mod agent_ui_tests {
             preview: crate::git_workspace::state::DiffPreview::default(),
         };
         state.view = ViewState::SessionChanges {
-            session_id: "session-01a2a309".to_string(),
+            session_id: "eb9ebac9-8eda-4e3d-9b12-7c4e5f6a7b8c".to_string(),
             agent: "claude".to_string(),
             live: true,
             base_oid: Some(oid('b')),
@@ -10454,7 +10614,7 @@ mod agent_ui_tests {
         );
         let header = &lines[SESSION_HEADER_ROW];
         assert!(
-            header.contains("Session Changes · claude · session-01a2"),
+            header.contains("Session Changes · claude · eb9ebac9"),
             "{header:?}"
         );
         assert!(header.contains("bbbbbbb..HEAD"), "{header:?}");
@@ -10475,7 +10635,7 @@ mod agent_ui_tests {
         state.session.pair = None;
         state.session.base = None;
         state.view = ViewState::SessionChanges {
-            session_id: "session-01a2a309".to_string(),
+            session_id: "eb9ebac9-8eda-4e3d-9b12-7c4e5f6a7b8c".to_string(),
             agent: "claude".to_string(),
             live: false,
             base_oid: None,
