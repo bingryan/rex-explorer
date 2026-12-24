@@ -304,6 +304,46 @@ impl Palette {
         format!("\x1b[{code}m{text}\x1b[0m")
     }
 
+    fn icon_code(self, icon_rgb: (u8, u8, u8), bold: bool, dim: bool) -> Option<String> {
+        match self.depth {
+            ColorDepth::None => None,
+            ColorDepth::TrueColor => Some(match (bold, dim) {
+                (true, _) => self.truecolor(icon_rgb, true, false),
+                (_, true) => format!("2;{}", self.truecolor(icon_rgb, false, false)),
+                _ => self.truecolor(icon_rgb, false, false),
+            }),
+            ColorDepth::Ansi16 => Some(match (bold, dim) {
+                (true, _) => "1;36".to_string(),
+                (_, true) => "2;36".to_string(),
+                _ => "36".to_string(),
+            }),
+        }
+    }
+
+    fn paint_icon(self, icon_rgb: (u8, u8, u8), bold: bool, dim: bool, text: &str) -> String {
+        let text = sanitize_terminal_text(text);
+        let Some(code) = self.icon_code(icon_rgb, bold, dim) else {
+            return text;
+        };
+        format!("\x1b[{code}m{text}\x1b[0m")
+    }
+
+    /// Paint a brand mark in its icon colour, adapted for the theme. For
+    /// brand marks only; semantic roles keep using [`Style`].
+    pub fn icon(self, icon_rgb: (u8, u8, u8), text: &str) -> String {
+        self.paint_icon(icon_rgb, false, false, text)
+    }
+
+    /// Brand mark colour with bold emphasis (a live session's agent name).
+    pub fn icon_bold(self, icon_rgb: (u8, u8, u8), text: &str) -> String {
+        self.paint_icon(icon_rgb, true, false, text)
+    }
+
+    /// Brand mark colour with dim emphasis (a closed session's agent name).
+    pub fn icon_dim(self, icon_rgb: (u8, u8, u8), text: &str) -> String {
+        self.paint_icon(icon_rgb, false, true, text)
+    }
+
     pub fn bold(self, text: &str) -> String {
         self.paint(Style::Bold, text)
     }

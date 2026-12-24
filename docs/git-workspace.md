@@ -184,18 +184,20 @@ The footer reports `loading more…`, `end of history`, or `shallow history`.
 
 The header carries `Open details · Compare… · Copy SHA · New branch here… ·
 Fetch · Pull · Push · Fetch all` as width allows. An attributed commit
-shows a `<agent>` badge after the subject: solid while the session is live,
-dim with `(closed)` once it is not; unattributed commits show nothing.
-Clicking the badge opens Session Changes.
+shows an agent badge after the subject: the agent's brand glyph and name in
+its brand colour when the agent has a verified mark (name only otherwise),
+bold while the session is live, dim with `(closed)` once it is not;
+unattributed commits show nothing. Clicking the badge opens Session Changes.
 
 ### Commit Detail
 
 Subject, author/date/SHA, refs, parents as links, body, changed files with
 stats (merge commits diff against the first parent with a `changes vs first
 parent` note), and a read-only diff preview of the selected file. An
-attributed commit also carries a `<agent>` badge after the SHA and an
-`Agent` line with the agent, the short transcript session id, and
-`live`/`closed`; clicking either opens Session Changes.
+attributed commit also carries an agent badge after the SHA and an `Agent`
+line with the agent's brand glyph and name (when the agent has a verified
+mark), the short transcript session id, and `live`/`closed`; clicking either
+opens Session Changes.
 
 Actions:
 

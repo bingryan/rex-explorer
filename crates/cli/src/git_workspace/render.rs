@@ -18,6 +18,7 @@ use rex_explorer_core::git::status::FileChange;
 
 use crate::diff::{FileDiff, PatchRow, PatchView};
 use crate::git_palette::{ColorDepth, NoticeKind, Palette, Style};
+use crate::icons::{Icon, WindowLogo};
 use crate::render::sanitize_terminal_line;
 use crate::viewer::DiffRowMark;
 
@@ -317,6 +318,19 @@ fn push_fitted(
     text: &str,
     style: Style<'_>,
 ) {
+    push_fitted_painted(out, used, width, text, |fitted| {
+        palette.paint(style, fitted)
+    });
+}
+
+/// Like [`push_fitted`], with a caller-supplied painter for brand colours.
+fn push_fitted_painted(
+    out: &mut String,
+    used: &mut usize,
+    width: usize,
+    text: &str,
+    paint: impl FnOnce(&str) -> String,
+) {
     let remaining = width.saturating_sub(*used);
     if remaining == 0 {
         return;
@@ -326,7 +340,7 @@ fn push_fitted(
         return;
     }
     *used += chars_len(&fitted);
-    out.push_str(&palette.paint(style, &fitted));
+    out.push_str(&paint(&fitted));
 }
 
 fn pad_len(cols: usize) -> usize {
@@ -3544,12 +3558,34 @@ fn graph_row_content(
         line.push(' ');
     }
     line.push_str(&subject_styled);
-    if let Some((badge, live)) = agent_badge.as_ref().zip(agent_link.map(|link| link.live)) {
+    if let Some(link) = agent_link
+        && let Some(badge) = agent_badge.as_deref()
+    {
         line.push(' ');
-        if live {
-            line.push_str(&palette.bold(badge));
-        } else {
-            line.push_str(&palette.dim(badge));
+        match agent_badge_glyph(&link.agent).filter(|mark| chars_len(mark.glyph) == 1) {
+            Some(mark) => {
+                let rest = badge
+                    .strip_prefix(mark.glyph)
+                    .and_then(|rest| rest.strip_prefix(' '))
+                    .unwrap_or(badge);
+                let name = if link.live {
+                    rest
+                } else {
+                    rest.strip_suffix(" (closed)").unwrap_or(rest)
+                };
+                line.push_str(&palette.icon(mark.rgb, mark.glyph));
+                line.push(' ');
+                if link.live {
+                    line.push_str(&palette.icon_bold(mark.rgb, name));
+                } else {
+                    line.push_str(&palette.icon_dim(mark.rgb, name));
+                }
+                if !link.live {
+                    line.push_str(&palette.dim(" (closed)"));
+                }
+            }
+            None if link.live => line.push_str(&palette.bold(badge)),
+            None => line.push_str(&palette.dim(badge)),
         }
     }
     let line_len = prefix_len + refs_len + refs_sep + chars_len(&subject_text) + badge_reserve;
@@ -3623,14 +3659,25 @@ pub fn graph_any_ref_at(
     graph_ref_chip_at(state, cols, rows, row, col, false)
 }
 
-/// Badge text for one commit attribution: `<agent>`, suffixed `(closed)`
-/// when its session is no longer live.
+/// The single-cell brand glyph for an agent, when `icons.rs` has a verified
+/// mark for it. Brands without a real mark return `None`.
+fn agent_badge_glyph(agent: &str) -> Option<Icon> {
+    WindowLogo::from_program(agent).mark()
+}
+
+/// Badge text for one commit attribution: `<glyph> <agent>` when the agent
+/// has a verified brand mark (otherwise `<agent>`), suffixed `(closed)` when
+/// its session is no longer live.
 pub fn agent_badge_text(link: &CommitAgentLink) -> String {
     let agent = sanitize_terminal_line(&link.agent);
+    let badge = match agent_badge_glyph(&link.agent) {
+        Some(mark) if chars_len(mark.glyph) == 1 => format!("{} {agent}", mark.glyph),
+        _ => agent,
+    };
     if link.live {
-        agent
+        badge
     } else {
-        format!("{agent} (closed)")
+        format!("{badge} (closed)")
     }
 }
 
@@ -4580,7 +4627,35 @@ fn commit_agent_line(link: &CommitAgentLink, width: usize, palette: Palette) -> 
     let mut out = String::new();
     let mut used = 0usize;
     push_fitted(palette, &mut out, &mut used, width, "Agent  ", Style::Meta);
-    push_fitted(palette, &mut out, &mut used, width, &agent, Style::Default);
+    match agent_badge_glyph(&link.agent).filter(|mark| chars_len(mark.glyph) == 1) {
+        Some(mark) => {
+            let glyph_len = chars_len(mark.glyph);
+            let remaining = width.saturating_sub(used);
+            // Keep at least one cell for the name before spending width on
+            // the glyph + separator.
+            if remaining > glyph_len + 1 {
+                out.push_str(&palette.icon(mark.rgb, mark.glyph));
+                out.push(' ');
+                used += glyph_len + 1;
+            }
+            push_fitted_painted(&mut out, &mut used, width, &agent, |text| {
+                if link.live {
+                    palette.icon_bold(mark.rgb, text)
+                } else {
+                    palette.icon_dim(mark.rgb, text)
+                }
+            });
+        }
+        None => {
+            push_fitted_painted(&mut out, &mut used, width, &agent, |text| {
+                if link.live {
+                    palette.bold(text)
+                } else {
+                    palette.dim(text)
+                }
+            });
+        }
+    }
     push_fitted(palette, &mut out, &mut used, width, " · ", Style::Meta);
     push_fitted(palette, &mut out, &mut used, width, &session, Style::Meta);
     push_fitted(palette, &mut out, &mut used, width, " · ", Style::Meta);
@@ -9901,10 +9976,60 @@ mod agent_ui_tests {
             .collect()
     }
 
+    fn graph_state(agent: &str, live: bool) -> GitWorkspaceState {
+        let mut state = state();
+        let id = oid('a');
+        state.graph.apply_page(
+            0,
+            0,
+            CommitPage {
+                commits: vec![commit('a', "subject one")],
+                refs: Vec::new(),
+                head: Some(id.clone()),
+                has_more: false,
+            },
+            false,
+        );
+        state.graph.rows = vec![GraphRow {
+            cells: vec![GraphCell {
+                glyph: '●',
+                lane: 0,
+                right: None,
+            }],
+            commit: Some(0),
+        }];
+        state.graph.max_cells = 1;
+        state.view = ViewState::Graph {
+            selected: Some(id.clone()),
+            top: 0,
+        };
+        state.agent = AgentUiState {
+            repo_root: Some(state.repo.root.clone()),
+            generation: Some(0),
+            loaded_at: None,
+            commits: HashMap::from([(id, link(agent, live))]),
+            worktrees: HashMap::new(),
+        };
+        state
+    }
+
+    fn graph_row_containing(state: &GitWorkspaceState, cols: usize, needle: &str) -> String {
+        let frame = render_frame(state, cols, 24, false);
+        rows(&frame)
+            .into_iter()
+            .find(|line| line.contains(needle))
+            .unwrap()
+    }
+
     #[test]
-    fn badge_text_is_agent_only_and_marks_closed_sessions() {
-        assert_eq!(agent_badge_text(&link("claude", true)), "claude");
-        assert_eq!(agent_badge_text(&link("claude", false)), "claude (closed)");
+    fn badge_text_has_brand_glyph_and_marks_closed_sessions() {
+        assert_eq!(agent_badge_text(&link("claude", true)), "✻ claude");
+        assert_eq!(
+            agent_badge_text(&link("claude", false)),
+            "✻ claude (closed)"
+        );
+        assert_eq!(agent_badge_text(&link("omp", true)), "π omp");
+        assert_eq!(agent_badge_text(&link("omp", false)), "π omp (closed)");
         assert_eq!(
             agent_badge_text(&CommitAgentLink {
                 agent: "omp\n\x1b[31m".to_string(),
@@ -9913,6 +10038,12 @@ mod agent_ui_tests {
             }),
             "omp[31m"
         );
+    }
+
+    #[test]
+    fn badge_text_without_a_mark_is_name_only() {
+        assert_eq!(agent_badge_text(&link("codex", true)), "codex");
+        assert_eq!(agent_badge_text(&link("codex", false)), "codex (closed)");
     }
 
     #[test]
@@ -9981,6 +10112,62 @@ mod agent_ui_tests {
     }
 
     #[test]
+    fn graph_badge_shows_glyph_and_hit_tests_both_glyph_and_name() {
+        let state = graph_state("claude", true);
+        let row = graph_row_containing(&state, 100, "subject one");
+        assert!(row.contains("✻ claude"), "{row:?}");
+        let glyph_col = row[..row.find('✻').unwrap()].chars().count();
+        let name_col = row[..row.find("claude").unwrap()].chars().count();
+        for col in [glyph_col, name_col] {
+            assert_eq!(
+                graph_agent_at(&state, 100, 24, GRAPH_LIST_START, col).map(|l| l.session_id),
+                Some("session-01a2a309-981d".to_string()),
+                "badge hit test at column {col}"
+            );
+        }
+    }
+
+    #[test]
+    fn graph_badge_uses_brand_rgb_only_when_color_is_enabled() {
+        let state = graph_state("claude", true);
+        let frame = render_frame_with_palette(&state, 100, 24, Palette::new(ColorDepth::TrueColor));
+        let row = rows(&frame)
+            .into_iter()
+            .find(|line| line.contains("subject one"))
+            .unwrap();
+        let mark = WindowLogo::ClaudeCode.mark().unwrap();
+        let (r, g, b) = mark.rgb;
+        let expected = format!("38;2;{r};{g};{b}");
+        assert!(row.contains(&expected), "brand SGR {expected} in {row:?}");
+        assert!(row.contains('✻'), "glyph in {row:?}");
+        assert!(row.contains("claude"), "name in {row:?}");
+
+        let plain = graph_row_containing(&state, 100, "subject one");
+        assert!(
+            !plain.contains('\x1b'),
+            "ColorDepth::None emits no SGR: {plain:?}"
+        );
+    }
+
+    #[test]
+    fn graph_badge_fits_sixty_columns_with_name_visible() {
+        let state = graph_state("claude", true);
+        let frame = render_frame(&state, 60, 24, false);
+        let lines = rows(&frame);
+        for line in &lines {
+            assert!(
+                crate::render::visible_len(line) <= 60,
+                "row exceeds 60 cells: {line:?}"
+            );
+        }
+        let row = lines
+            .iter()
+            .find(|line| line.contains("subject one"))
+            .unwrap();
+        assert!(row.contains("claude"), "agent name survives: {row:?}");
+    }
+
+    #[test]
     fn commit_detail_shows_agent_line_with_session_and_live_state() {
         let mut state = state();
         let id = oid('c');
@@ -10009,7 +10196,7 @@ mod agent_ui_tests {
         };
         let frame = render_frame(&state, 100, 24, false);
         let row = rows(&frame)[COMMIT_AGENT_ROW].clone();
-        assert!(row.contains("Agent  claude"), "{row:?}");
+        assert!(row.contains("Agent  ✻ claude"), "{row:?}");
         assert!(row.contains("session-01a"), "short session: {row:?}");
         assert!(row.contains("live"), "state word: {row:?}");
         assert!(rows(&frame)[COMMIT_META_ROW].contains("claude"));
