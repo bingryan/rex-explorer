@@ -2,7 +2,7 @@
 //! agent-aware Git. No hook, no repository writes: attribution comes only
 //! from transcripts the agents already write outside the repository.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -20,6 +20,10 @@ use crate::panel::PanelSession;
 
 /// `agent_meta` key holding the last prune time (unix seconds).
 pub const LAST_PRUNE_KEY: &str = "last_prune";
+/// `agent_meta` key holding the persisted transcript cursor state.
+pub const SCAN_STATE_KEY: &str = "transcript_scan_state";
+/// Cap for in-memory witnessed commits, mirroring the DB cap.
+pub const MAX_MEMORY_WITNESSES: usize = 5000;
 /// Minimum seconds between prunes.
 pub const PRUNE_INTERVAL_SECS: i64 = 3600;
 
@@ -74,8 +78,10 @@ pub struct AgentSyncState {
     scan: TranscriptScanState,
     resolved: HashMap<(PathBuf, String), Option<Oid>>,
     witnesses: HashMap<WitnessKey, CommitWitness>,
+    witness_order: VecDeque<WitnessKey>,
     pending: HashSet<WitnessKey>,
     fingerprint: Option<u64>,
+    saved_scan: Option<String>,
 }
 
 impl AgentSyncState {
@@ -141,27 +147,26 @@ fn resolve_commit(
     })
 }
 
-fn scan_new_witnesses(
-    state: &mut AgentSyncState,
-    roots: &HistoryRoots,
-    max_passes: usize,
-) -> usize {
+fn scan_new_witnesses(state: &mut AgentSyncState, roots: &HistoryRoots) -> usize {
+    let outcome = scan_transcript_commits(roots, &mut state.scan);
     let mut added = 0usize;
-    for _ in 0..max_passes.max(1) {
-        let outcome = scan_transcript_commits(roots, &mut state.scan);
-        for raw in &outcome.commits {
-            let Some(witness) = resolve_commit(raw, &mut state.resolved) else {
-                continue;
-            };
-            let key = WitnessKey::from_witness(&witness);
-            if !state.witnesses.contains_key(&key) {
-                state.witnesses.insert(key.clone(), witness);
-                state.pending.insert(key);
-                added += 1;
-            }
+    for raw in &outcome.commits {
+        let Some(witness) = resolve_commit(raw, &mut state.resolved) else {
+            continue;
+        };
+        let key = WitnessKey::from_witness(&witness);
+        if state.witnesses.contains_key(&key) {
+            continue;
         }
-        if !outcome.more {
-            break;
+        state.witnesses.insert(key.clone(), witness);
+        state.witness_order.push_back(key.clone());
+        state.pending.insert(key);
+        added += 1;
+        while state.witness_order.len() > MAX_MEMORY_WITNESSES {
+            if let Some(oldest) = state.witness_order.pop_front() {
+                state.witnesses.remove(&oldest);
+                state.pending.remove(&oldest);
+            }
         }
     }
     added
@@ -278,9 +283,24 @@ pub fn sync_transcripts(
     state: &mut AgentSyncState,
     panes: Option<&[ObservedPane]>,
     now: i64,
-    max_passes: usize,
 ) -> Result<SyncOutcome> {
-    scan_new_witnesses(state, roots, max_passes);
+    let repo = db.agent_repo();
+    if state.scan.is_empty()
+        && let Some(raw) = repo.meta_get(SCAN_STATE_KEY)?
+        && let Some(restored) = TranscriptScanState::from_json(&raw)
+    {
+        state.scan = restored;
+        state.saved_scan = Some(raw);
+    }
+    let scan_before = state.scan.to_json();
+    scan_new_witnesses(state, roots);
+    let scan_after = state.scan.to_json();
+    if !state.scan.is_empty()
+        && (state.saved_scan.as_deref() != Some(scan_after.as_str()) || scan_after != scan_before)
+    {
+        repo.meta_set(SCAN_STATE_KEY, &scan_after)?;
+        state.saved_scan = Some(scan_after);
+    }
     let adjusted: Vec<ObservedPane>;
     let panes_ref: Option<&[ObservedPane]> = match panes {
         Some(list) => {
@@ -387,7 +407,7 @@ pub fn sync_transcripts(
 pub fn sync_default(db: &Database, now: i64) -> Result<SyncOutcome> {
     let roots = HistoryRoots::default_roots();
     let mut state = AgentSyncState::new();
-    sync_transcripts(db, &roots, &mut state, None, now, 128)
+    sync_transcripts(db, &roots, &mut state, None, now)
 }
 
 /// Current unix seconds.
@@ -469,7 +489,7 @@ impl AgentWriter {
                         let mut db = Database::open(&db_path)?;
                         db.migrate()?;
                         let now = now_secs();
-                        sync_transcripts(&db, &roots, &mut state, Some(&panes), now, 1)?;
+                        sync_transcripts(&db, &roots, &mut state, Some(&panes), now)?;
                         Ok(())
                     })();
                     if let Err(error) = result {
@@ -496,6 +516,7 @@ impl Drop for AgentWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::history::scan_transcript_commits_with_budget;
 
     fn write(path: &Path, content: &str) {
         if let Some(parent) = path.parent() {
@@ -657,7 +678,7 @@ mod tests {
         }];
         let now = 1_000_000_000i64;
         let mut state = AgentSyncState::new();
-        let first = sync_transcripts(&db, &roots, &mut state, Some(&observed), now, 8).unwrap();
+        let first = sync_transcripts(&db, &roots, &mut state, Some(&observed), now).unwrap();
         assert!(first.written);
         assert_eq!(first.witnesses, 1);
         assert_eq!(first.attributed, 1);
@@ -670,7 +691,7 @@ mod tests {
         assert_eq!(row.session_id, "sess-a");
 
         // Same transcript and panes: fingerprint unchanged, no write.
-        let again = sync_transcripts(&db, &roots, &mut state, Some(&observed), now + 1, 8).unwrap();
+        let again = sync_transcripts(&db, &roots, &mut state, Some(&observed), now + 1).unwrap();
         assert!(!again.written);
         assert_eq!(again.attributed, 1);
 
@@ -678,13 +699,17 @@ mod tests {
         let mut changed = observed.clone();
         changed[0].status = Some("idle".to_string());
         let status_write =
-            sync_transcripts(&db, &roots, &mut state, Some(&changed), now + 3, 8).unwrap();
+            sync_transcripts(&db, &roots, &mut state, Some(&changed), now + 3).unwrap();
         assert!(status_write.written);
 
         // A fresh state (new CLI run) is stable: same attribution, no move.
         let mut fresh = AgentSyncState::new();
-        let rerun = sync_transcripts(&db, &roots, &mut fresh, Some(&observed), now + 2, 8).unwrap();
+        let rerun = sync_transcripts(&db, &roots, &mut fresh, Some(&observed), now + 2).unwrap();
         assert!(rerun.written);
+        assert_eq!(
+            rerun.witnesses, 0,
+            "persisted offsets skip already-scanned lines"
+        );
         let row = db
             .agent_repo()
             .attribution(&observed[0].repo_root, &sha)
@@ -712,7 +737,150 @@ mod tests {
             ),
         );
         let mut state = AgentSyncState::new();
-        assert_eq!(scan_new_witnesses(&mut state, &roots, 8), 1);
-        assert_eq!(scan_new_witnesses(&mut state, &roots, 8), 0);
+        assert_eq!(scan_new_witnesses(&mut state, &roots), 1);
+        assert_eq!(scan_new_witnesses(&mut state, &roots), 0);
+    }
+
+    fn one_line(cwd: &str, short: &str) -> String {
+        format!(
+            "{{\"type\":\"user\",\"cwd\":\"{cwd}\",\"message\":{{\"content\":[{{\"type\":\"tool_result\",\"content\":\"[main {short}] subject\\n\"}}]}}}}\n"
+        )
+    }
+
+    #[test]
+    fn scan_budget_reads_newest_first_and_resumes() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = roots(dir.path());
+        let repo = dir.path().join("repo");
+        git_init(&repo);
+        git(&repo, &["config", "user.email", "a@b"]);
+        git(&repo, &["config", "user.name", "A"]);
+        let sha = commit(&repo, "one");
+        let short = &sha[..7];
+        let cwd = repo.display().to_string();
+        let line = one_line(&cwd, short);
+        let older = dir.path().join("claude/proj/older.jsonl");
+        let newer = dir.path().join("claude/proj/newer.jsonl");
+        write(&older, &line);
+        write(&newer, &line);
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&older)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        let budget = line.len() + 16;
+        let mut state = TranscriptScanState::default();
+        let first = scan_transcript_commits_with_budget(&roots, &mut state, budget);
+        assert!(first.bytes_read <= budget);
+        assert!(first.more);
+        assert_eq!(first.commits.len(), 1);
+        assert_eq!(
+            first.commits[0].transcript.file_name().unwrap(),
+            "newer.jsonl"
+        );
+        let second = scan_transcript_commits_with_budget(&roots, &mut state, line.len() * 2);
+        assert!(second.bytes_read <= line.len() * 2);
+        assert_eq!(second.commits.len(), 1);
+        assert_eq!(
+            second.commits[0].transcript.file_name().unwrap(),
+            "older.jsonl"
+        );
+    }
+
+    #[test]
+    fn seven_megabyte_transcript_scans_in_bounded_passes() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = roots(dir.path());
+        let repo = dir.path().join("repo");
+        git_init(&repo);
+        git(&repo, &["config", "user.email", "a@b"]);
+        git(&repo, &["config", "user.name", "A"]);
+        let sha = commit(&repo, "one");
+        let cwd = repo.display().to_string();
+        let path = dir.path().join("claude/proj/big.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        {
+            use std::io::Write as _;
+            let mut file = std::fs::File::create(&path).unwrap();
+            let filler = "x".repeat(180);
+            let mut written = 0usize;
+            let target = 7 * 1024 * 1024;
+            while written < target {
+                let line = format!(
+                    "{{\"type\":\"user\",\"cwd\":\"{cwd}\",\"message\":{{\"content\":\"{filler}\"}}}}\n"
+                );
+                file.write_all(line.as_bytes()).unwrap();
+                written += line.len();
+            }
+            file.write_all(one_line(&cwd, &sha[..7]).as_bytes())
+                .unwrap();
+        }
+        let mut state = TranscriptScanState::default();
+        let started = std::time::Instant::now();
+        let first = scan_transcript_commits(&roots, &mut state);
+        assert!(first.bytes_read <= crate::history::TRANSCRIPT_SCAN_CAP);
+        assert!(first.commits.is_empty());
+        assert!(first.more);
+        let second = scan_transcript_commits(&roots, &mut state);
+        assert_eq!(second.commits.len(), 1);
+        assert_eq!(second.commits[0].sha, &sha[..7]);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "7MB scan took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn irrelevant_lines_skip_json_parsing() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = roots(dir.path());
+        let path = dir.path().join("claude/proj/noisy.jsonl");
+        let mut body = String::new();
+        body.push_str(
+            "{\"type\":\"user\",\"cwd\":\"/tmp/repo\",\"message\":{\"content\":\"start\"}}\n",
+        );
+        for index in 0..500 {
+            body.push_str(&format!(
+                "{{\"type\":\"user\",\"message\":{{\"content\":\"filler line {index}\"}}}}\n"
+            ));
+        }
+        write(&path, &body);
+        let mut state = TranscriptScanState::default();
+        let outcome = scan_transcript_commits(&roots, &mut state);
+        assert!(outcome.commits.is_empty());
+        assert!(
+            state.parsed_lines() <= 2,
+            "parsed {} lines",
+            state.parsed_lines()
+        );
+    }
+
+    #[test]
+    fn transcripts_older_than_ninety_days_are_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = roots(dir.path());
+        let repo = dir.path().join("repo");
+        git_init(&repo);
+        git(&repo, &["config", "user.email", "a@b"]);
+        git(&repo, &["config", "user.name", "A"]);
+        let sha = commit(&repo, "one");
+        let path = dir.path().join("claude/proj/old.jsonl");
+        write(&path, &one_line(&repo.display().to_string(), &sha[..7]));
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(100 * 24 * 3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let mut state = TranscriptScanState::default();
+        assert!(
+            scan_transcript_commits(&roots, &mut state)
+                .commits
+                .is_empty()
+        );
     }
 }

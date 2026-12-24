@@ -1754,6 +1754,16 @@ pub fn now_secs() -> u64 {
 
 /// Per-pass byte cap for one transcript file in the witness scanner.
 pub const TRANSCRIPT_SCAN_CAP: usize = 4 * 1024 * 1024;
+/// Global read budget for one transcript scan call.
+pub const SCAN_BUDGET_BYTES: usize = 256 * 1024 * 1024;
+/// Only transcripts modified within this many seconds are scanned; matches
+/// the 90-day commit retention window.
+pub const TRANSCRIPT_MAX_AGE_SECS: i64 = 90 * 24 * 60 * 60;
+/// Lines longer than this are never JSON-parsed.
+pub const MAX_LINE_BYTES: usize = 1024 * 1024;
+/// How many bytes at the start of a file may be parsed to find its cwd and
+/// session id before the commit prefilter takes over.
+const FACTSCAN_BYTES: usize = 64 * 1024;
 
 /// One `[<branch> <sha>]` commit result found in an agent transcript.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1767,19 +1777,110 @@ pub struct TranscriptCommit {
     pub recorded_at: u64,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct TranscriptCursor {
     agent: AgentKind,
     offset: u64,
     skip_line: bool,
     cwd: Option<String>,
     session_id: Option<String>,
+    factscan_bytes: usize,
+    factscan_done: bool,
 }
 
 /// Per-process incremental scan state (byte offset and head facts per file).
 #[derive(Debug, Default)]
 pub struct TranscriptScanState {
     files: HashMap<PathBuf, TranscriptCursor>,
+    parsed_lines: usize,
+}
+
+impl TranscriptScanState {
+    /// Whether no file cursors have been recorded yet.
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    /// Number of lines JSON-parsed since this state was created.
+    pub fn parsed_lines(&self) -> usize {
+        self.parsed_lines
+    }
+
+    /// Serialize cursors for `agent_meta` persistence across CLI runs.
+    pub fn to_json(&self) -> String {
+        #[derive(Serialize)]
+        struct Record<'a> {
+            path: &'a Path,
+            agent: &'static str,
+            offset: u64,
+            skip_line: bool,
+            cwd: Option<&'a str>,
+            session_id: Option<&'a str>,
+            factscan_bytes: usize,
+            factscan_done: bool,
+        }
+        #[derive(Serialize)]
+        struct StateRecord<'a> {
+            files: Vec<Record<'a>>,
+        }
+        let mut files: Vec<Record<'_>> = self
+            .files
+            .iter()
+            .map(|(path, cursor)| Record {
+                path,
+                agent: cursor.agent.as_str(),
+                offset: cursor.offset,
+                skip_line: cursor.skip_line,
+                cwd: cursor.cwd.as_deref(),
+                session_id: cursor.session_id.as_deref(),
+                factscan_bytes: cursor.factscan_bytes,
+                factscan_done: cursor.factscan_done,
+            })
+            .collect();
+        files.sort_by(|a, b| a.path.cmp(b.path));
+        serde_json::to_string(&StateRecord { files }).unwrap_or_default()
+    }
+
+    /// Restore cursors persisted by [`Self::to_json`].
+    pub fn from_json(raw: &str) -> Option<Self> {
+        #[derive(Deserialize)]
+        struct Record {
+            path: PathBuf,
+            agent: String,
+            offset: u64,
+            skip_line: bool,
+            cwd: Option<String>,
+            session_id: Option<String>,
+            #[serde(default)]
+            factscan_bytes: usize,
+            #[serde(default)]
+            factscan_done: bool,
+        }
+        #[derive(Deserialize)]
+        struct StateRecord {
+            files: Vec<Record>,
+        }
+        let record: StateRecord = serde_json::from_str(raw).ok()?;
+        let mut state = Self::default();
+        for entry in record.files {
+            let Some(agent) = AgentKind::from_key(&entry.agent) else {
+                continue;
+            };
+            state.files.insert(
+                entry.path,
+                TranscriptCursor {
+                    agent,
+                    offset: entry.offset,
+                    skip_line: entry.skip_line,
+                    cwd: entry.cwd,
+                    session_id: entry.session_id,
+                    factscan_bytes: entry.factscan_bytes,
+                    factscan_done: entry.factscan_done,
+                },
+            );
+        }
+        Some(state)
+    }
 }
 
 /// Commits found in one pass plus whether files still have unread bytes.
@@ -1787,50 +1888,71 @@ pub struct TranscriptScanState {
 pub struct TranscriptScanOutcome {
     pub commits: Vec<TranscriptCommit>,
     pub more: bool,
+    pub bytes_read: usize,
 }
 
-fn transcript_files(roots: &HistoryRoots) -> Vec<(PathBuf, AgentKind, u64, u64)> {
+fn transcript_files_for_kind(
+    roots: &HistoryRoots,
+    kind: AgentKind,
+) -> Vec<(PathBuf, AgentKind, u64, u64)> {
     let mut raw: Vec<FileCandidate> = Vec::new();
-    collect_files(
-        &roots.claude_projects,
-        &mut raw,
-        &|name| name.ends_with(".jsonl") && !name.ends_with(".part"),
-        AgentKind::Claude,
-    );
-    for folder in ["sessions", "archived_sessions"] {
-        collect_files(
-            &roots.codex_home.join(folder),
+    match kind {
+        AgentKind::Claude => collect_files(
+            &roots.claude_projects,
             &mut raw,
-            &|name| name.starts_with("rollout-") && name.ends_with(".jsonl"),
-            AgentKind::Codex,
-        );
+            &|name| name.ends_with(".jsonl") && !name.ends_with(".part"),
+            AgentKind::Claude,
+        ),
+        AgentKind::Codex => {
+            for folder in ["sessions", "archived_sessions"] {
+                collect_files(
+                    &roots.codex_home.join(folder),
+                    &mut raw,
+                    &|name| name.starts_with("rollout-") && name.ends_with(".jsonl"),
+                    AgentKind::Codex,
+                );
+            }
+        }
+        AgentKind::Droid => collect_files(
+            &roots.droid_sessions,
+            &mut raw,
+            &|name| name.ends_with(".jsonl"),
+            AgentKind::Droid,
+        ),
+        AgentKind::Omp => collect_files(
+            &roots.omp_home.join("agent").join("sessions"),
+            &mut raw,
+            &|name| name.ends_with(".jsonl"),
+            AgentKind::Omp,
+        ),
+        // SQLite/summary-backed agents have no JSONL transcript source to walk.
+        AgentKind::Goose | AgentKind::Grok | AgentKind::OpenCode | AgentKind::Cline => {}
     }
-    collect_files(
-        &roots.droid_sessions,
-        &mut raw,
-        &|name| name.ends_with(".jsonl"),
-        AgentKind::Droid,
-    );
-    collect_files(
-        &roots.omp_home.join("agent").join("sessions"),
-        &mut raw,
-        &|name| name.ends_with(".jsonl"),
-        AgentKind::Omp,
-    );
-    let mut files: Vec<(PathBuf, AgentKind, u64, u64)> = raw
-        .into_iter()
+    raw.into_iter()
         .filter_map(|(path, agent, modified, size)| {
             AgentKind::from_key(&agent).map(|kind| (path, kind, modified, size))
         })
-        .collect();
-    files.sort_by(|a, b| a.0.cmp(&b.0));
+        .collect()
+}
+
+fn transcript_files(roots: &HistoryRoots) -> Vec<(PathBuf, AgentKind, u64, u64)> {
+    let mut files = Vec::new();
+    for kind in [
+        AgentKind::Claude,
+        AgentKind::Codex,
+        AgentKind::Droid,
+        AgentKind::Omp,
+    ] {
+        files.extend(transcript_files_for_kind(roots, kind));
+    }
+    // Newest modified first so recent transcripts win under a bounded budget.
+    files.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
     files
 }
 
 fn agent_transcript_files(roots: &HistoryRoots, kind: AgentKind) -> Vec<(PathBuf, u64, u64)> {
-    let mut files: Vec<(PathBuf, u64, u64)> = transcript_files(roots)
+    let mut files: Vec<(PathBuf, u64, u64)> = transcript_files_for_kind(roots, kind)
         .into_iter()
-        .filter(|(_, agent, _, _)| *agent == kind)
         .map(|(path, _, modified, size)| (path, modified, size))
         .collect();
     files.sort_by_key(|(_, modified, _)| std::cmp::Reverse(*modified));
@@ -1904,17 +2026,64 @@ fn collect_json_strings(value: &serde_json::Value, out: &mut Vec<String>) {
     }
 }
 
-/// Scan transcript files from their stored offsets, one capped pass per
-/// file. Malformed lines are skipped; a file that shrank restarts from zero.
+/// Cheap byte-level prefilter: a git commit line has `[` early and a `] `
+/// pair; anything else cannot contain one.
+fn looks_like_commit_line(line: &[u8]) -> bool {
+    if line.len() < 4 {
+        return false;
+    }
+    if !line.windows(2).any(|pair| pair == b"] ") {
+        return false;
+    }
+    let head = &line[..line.len().min(64)];
+    if head.contains(&b'[') {
+        return true;
+    }
+    // JSON-encoded tool output starts a string with `"[` or puts a later
+    // line after `\n[`, which may sit past the first 64 bytes after a long
+    // cwd or session id.
+    line.windows(2).any(|pair| pair == b"\"[" || pair == b"\\n")
+        && (line.windows(2).any(|pair| pair == b"\"[")
+            || line.windows(3).any(|triple| triple == b"\\n["))
+}
+
+/// Scan transcript files from their stored offsets, newest modified first,
+/// with a global read budget and a cheap prefilter before JSON parsing.
 pub fn scan_transcript_commits(
     roots: &HistoryRoots,
     state: &mut TranscriptScanState,
 ) -> TranscriptScanOutcome {
-    let files = transcript_files(roots);
+    scan_transcript_commits_with_budget(roots, state, SCAN_BUDGET_BYTES)
+}
+
+/// Like [`scan_transcript_commits`] with an explicit global read budget in
+/// bytes. When the budget stops the pass, offsets keep unread data for the
+/// next call.
+pub fn scan_transcript_commits_with_budget(
+    roots: &HistoryRoots,
+    state: &mut TranscriptScanState,
+    budget_bytes: usize,
+) -> TranscriptScanOutcome {
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0);
+    let files: Vec<(PathBuf, AgentKind, u64, u64)> = transcript_files(roots)
+        .into_iter()
+        .filter(|(_, _, modified, _)| {
+            let modified_secs = (*modified / 1_000_000_000) as i64;
+            now_secs.saturating_sub(modified_secs) <= TRANSCRIPT_MAX_AGE_SECS
+        })
+        .collect();
     let live_paths: HashSet<PathBuf> = files.iter().map(|file| file.0.clone()).collect();
     state.files.retain(|path, _| live_paths.contains(path));
     let mut outcome = TranscriptScanOutcome::default();
+    let mut remaining = budget_bytes;
     for (path, agent, modified, size) in files {
+        if remaining == 0 {
+            outcome.more = true;
+            break;
+        }
         let cursor = state
             .files
             .entry(path.clone())
@@ -1924,6 +2093,8 @@ pub fn scan_transcript_commits(
                 skip_line: false,
                 cwd: None,
                 session_id: Some(transcript_session_id(agent, &path)),
+                factscan_bytes: 0,
+                factscan_done: false,
             });
         if cursor.agent != agent {
             cursor.agent = agent;
@@ -1931,12 +2102,16 @@ pub fn scan_transcript_commits(
             cursor.skip_line = false;
             cursor.cwd = None;
             cursor.session_id = Some(transcript_session_id(agent, &path));
+            cursor.factscan_bytes = 0;
+            cursor.factscan_done = false;
         }
         if size < cursor.offset {
             cursor.offset = 0;
             cursor.skip_line = false;
             cursor.cwd = None;
             cursor.session_id = Some(transcript_session_id(agent, &path));
+            cursor.factscan_bytes = 0;
+            cursor.factscan_done = false;
         }
         if cursor.offset >= size {
             continue;
@@ -1944,81 +2119,115 @@ pub fn scan_transcript_commits(
         let Ok(mut file) = File::open(&path) else {
             continue;
         };
-        loop {
-            if file.seek(SeekFrom::Start(cursor.offset)).is_err() {
-                break;
+        if file.seek(SeekFrom::Start(cursor.offset)).is_err() {
+            continue;
+        }
+        let read_cap = TRANSCRIPT_SCAN_CAP.min(remaining);
+        if read_cap == 0 {
+            outcome.more = true;
+            break;
+        }
+        let mut chunk = vec![0u8; read_cap];
+        let mut read_total = 0usize;
+        while read_total < read_cap {
+            match file.read(&mut chunk[read_total..]) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => read_total += n,
             }
-            let mut chunk = vec![0u8; TRANSCRIPT_SCAN_CAP];
-            let mut read_total = 0usize;
-            while read_total < TRANSCRIPT_SCAN_CAP {
-                match file.read(&mut chunk[read_total..]) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => read_total += n,
-                }
+        }
+        if read_total == 0 {
+            continue;
+        }
+        remaining -= read_total;
+        outcome.bytes_read += read_total;
+        if cursor.skip_line {
+            if let Some(pos) = chunk[..read_total].iter().position(|byte| *byte == b'\n') {
+                cursor.offset += (pos + 1) as u64;
+                cursor.skip_line = false;
+            } else {
+                cursor.offset += read_total as u64;
+                cursor.skip_line = true;
             }
-            if read_total == 0 {
-                break;
-            }
-            if cursor.skip_line {
-                if let Some(pos) = chunk[..read_total].iter().position(|byte| *byte == b'\n') {
-                    cursor.offset += (pos + 1) as u64;
-                    cursor.skip_line = false;
-                    if cursor.offset < size {
-                        continue;
-                    }
-                } else {
-                    cursor.offset += read_total as u64;
-                    outcome.more = cursor.offset < size;
-                }
-                break;
-            }
-            let Some(complete) = chunk[..read_total]
-                .iter()
-                .rposition(|byte| *byte == b'\n')
-                .map(|index| index + 1)
-            else {
-                if read_total == TRANSCRIPT_SCAN_CAP {
-                    cursor.offset += read_total as u64;
-                    cursor.skip_line = true;
-                    outcome.more = cursor.offset < size;
-                }
-                break;
-            };
-            let modified_secs = modified / 1_000_000_000;
-            for raw_line in chunk[..complete].split(|byte| *byte == b'\n') {
-                if raw_line.is_empty() {
-                    continue;
-                }
-                let line = String::from_utf8_lossy(raw_line);
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-                    continue;
-                };
-                transcript_line_facts(agent, &value, &mut cursor.cwd, &mut cursor.session_id);
-                let mut strings = Vec::new();
-                collect_json_strings(&value, &mut strings);
-                for text in strings {
-                    for (branch, sha) in rex_explorer_core::agent::parse_commit_lines(&text) {
-                        outcome.commits.push(TranscriptCommit {
-                            agent: agent.as_str().to_string(),
-                            session_id: cursor.session_id.clone().unwrap_or_default(),
-                            cwd: cursor.cwd.clone(),
-                            sha,
-                            branch: branch.clone(),
-                            transcript: path.clone(),
-                            recorded_at: modified_secs,
-                        });
-                    }
-                }
-            }
-            cursor.offset += complete as u64;
             if cursor.offset < size {
                 outcome.more = true;
             }
-            break;
+            continue;
+        }
+        let Some(complete) = chunk[..read_total]
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map(|index| index + 1)
+        else {
+            if read_total == TRANSCRIPT_SCAN_CAP {
+                cursor.offset += read_total as u64;
+                cursor.skip_line = true;
+                if cursor.offset < size {
+                    outcome.more = true;
+                }
+            } else if remaining == 0 {
+                outcome.more = true;
+            }
+            continue;
+        };
+        let modified_secs = modified / 1_000_000_000;
+        let mut line_offset = 0usize;
+        while line_offset < complete {
+            let Some(rel_end) = chunk[line_offset..complete]
+                .iter()
+                .position(|byte| *byte == b'\n')
+            else {
+                break;
+            };
+            let line_end = line_offset + rel_end;
+            let raw_line = &chunk[line_offset..line_end];
+            let line_len = raw_line.len();
+            line_offset = line_end + 1;
+            if line_len == 0 || line_len > MAX_LINE_BYTES {
+                continue;
+            }
+            let looks_commit = looks_like_commit_line(raw_line);
+            if cursor.cwd.is_none() && cursor.factscan_bytes >= FACTSCAN_BYTES {
+                cursor.factscan_done = true;
+            }
+            let parse_for_facts = cursor.cwd.is_none() && !cursor.factscan_done;
+            if !parse_for_facts && !looks_commit {
+                continue;
+            }
+            if parse_for_facts {
+                cursor.factscan_bytes += line_len;
+            }
+            let line = String::from_utf8_lossy(raw_line);
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            state.parsed_lines += 1;
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                continue;
+            };
+            transcript_line_facts(agent, &value, &mut cursor.cwd, &mut cursor.session_id);
+            if !looks_commit {
+                continue;
+            }
+            let mut strings = Vec::new();
+            collect_json_strings(&value, &mut strings);
+            for text in strings {
+                for (branch, sha) in rex_explorer_core::agent::parse_commit_lines(&text) {
+                    outcome.commits.push(TranscriptCommit {
+                        agent: agent.as_str().to_string(),
+                        session_id: cursor.session_id.clone().unwrap_or_default(),
+                        cwd: cursor.cwd.clone(),
+                        sha,
+                        branch: branch.clone(),
+                        transcript: path.clone(),
+                        recorded_at: modified_secs,
+                    });
+                }
+            }
+        }
+        cursor.offset += complete as u64;
+        if cursor.offset < size {
+            outcome.more = true;
         }
     }
     outcome
