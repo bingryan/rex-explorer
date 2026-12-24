@@ -1447,7 +1447,10 @@ transcript file discovery (Claude Code, omp, Codex, droid), newest-modified
 first, 90-day age filter, 256 MiB global read budget per call
 (`SCAN_BUDGET_BYTES`), 4 MiB per file per pass, byte prefilter (no JSON
 parse for lines without `] `/encoded `[` or longer than 1 MiB), and
-persisted per-file offsets in `agent_meta`. `agent_sync` verifies resolved
+persisted per-file offsets in `agent_meta`. Only tool-result output is
+parsed, through an explicit per-agent extractor over each agent's
+tool-output JSON shapes; prose, reasoning, and tool inputs (including files
+written or edited) are never witnesses. `agent_sync` verifies resolved
 oids start with the witnessed text, stores `locate_worktree.common_dir` as
 `repo_root` and the worktree root as `worktree_path`, keeps at most 5,000
 in-memory witnesses, and skips writes when the witness+pane fingerprint is

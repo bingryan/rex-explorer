@@ -903,7 +903,10 @@ commit's author or email.
   Code, omp, Codex, droid; only files modified in the last 90 days), with a
   256 MiB global read budget **per call** shared across passes (so
   `scanned_bytes` never exceeds 268435456), 4 MiB per file per pass, and a
-  cheap byte prefilter before JSON parsing. Offsets persist in `agent_meta`,
+  cheap byte prefilter before JSON parsing. Only tool-result output is
+  parsed, through an explicit per-agent tool-output extractor over each
+  agent's JSON shapes; prose, reasoning, and tool inputs (including files
+  written or edited) are never witnesses. Offsets persist in `agent_meta`,
   so repeated calls make progress until caught up. Each call loops bounded
   passes until the scan reports no remaining work, stopping at a 10 s
   wall-clock deadline (checked inside the scan loop, before each file and
