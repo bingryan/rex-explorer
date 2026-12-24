@@ -1249,10 +1249,14 @@ pub struct SessionChangesData {
     pub live: bool,
     pub worktree_path: PathBuf,
     pub base: Option<Oid>,
+    pub from_first_commit: bool,
     pub no_tracked: bool,
     pub files: Vec<FileChange>,
     pub pair: Option<DiffPair>,
 }
+
+/// Git's empty tree object id; used as Session Changes base for a root commit.
+pub(crate) const EMPTY_TREE_OID: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 fn worktree_head_time(path: &Path, oid: Option<&str>) -> i64 {
     let Some(oid) = oid else { return 0 };
@@ -1868,15 +1872,23 @@ fn load_session_changes(
     agent: &str,
     worktree_path: &Path,
 ) -> Result<SessionChangesData, String> {
+    let db = db_file();
+    load_session_changes_from(db.as_ref(), block_id, session_id, agent, worktree_path)
+}
+
+fn load_session_changes_from(
+    db_opt: Option<&rex_explorer_storage::Database>,
+    block_id: Option<&str>,
+    session_id: &str,
+    agent: &str,
+    worktree_path: &Path,
+) -> Result<SessionChangesData, String> {
     let mut session_id = session_id.to_string();
     let mut agent = agent.to_string();
     let mut worktree_path = worktree_path.to_path_buf();
     let mut live = false;
-    let db_opt = db_file();
     if session_id.is_empty() || agent.is_empty() || worktree_path.as_os_str().is_empty() {
-        let db = db_opt
-            .as_ref()
-            .ok_or_else(|| "agent database unavailable".to_string())?;
+        let db = db_opt.ok_or_else(|| "agent database unavailable".to_string())?;
         let block = block_id.ok_or_else(|| "no agent block for this view".to_string())?;
         let pane = db
             .agent_repo()
@@ -1904,7 +1916,7 @@ fn load_session_changes(
     let repo_id = locate_worktree(&worktree_path)
         .map(|location| canonical_string(&location.common_dir))
         .unwrap_or_else(|| root_str.clone());
-    if let Some(db) = &db_opt {
+    if let Some(db) = db_opt {
         let panes = match db.agent_repo().all_panes() {
             Ok(panes) => panes,
             Err(error) => {
@@ -1933,7 +1945,6 @@ fn load_session_changes(
         }
     }
     let earliest = db_opt
-        .as_ref()
         .and_then(
             |db| match db.agent_repo().commits_for_session(&session_id) {
                 Ok(rows) => Some(rows),
@@ -1957,6 +1968,7 @@ fn load_session_changes(
             live,
             worktree_path,
             base: None,
+            from_first_commit: false,
             no_tracked: true,
             files: Vec::new(),
             pair: None,
@@ -1970,11 +1982,19 @@ fn load_session_changes(
     .timeout(TIMEOUT_PROBE)
     .run_unchecked()
     .map_err(|error| error.to_string())?;
-    if parent.0 != Some(0) {
-        return Err("no base commit for this session".to_string());
-    }
-    let base = Oid::new(String::from_utf8_lossy(&parent.1.stdout).trim())
-        .map_err(|error| error.to_string())?;
+    let (base, from_first_commit) = if parent.0 == Some(0) {
+        (
+            Oid::new(String::from_utf8_lossy(&parent.1.stdout).trim())
+                .map_err(|error| error.to_string())?,
+            false,
+        )
+    } else {
+        // Root commit: diff against git's empty tree.
+        (
+            Oid::new(EMPTY_TREE_OID).map_err(|error| error.to_string())?,
+            true,
+        )
+    };
     let ctx = discover(&worktree_path).map_err(|error| error.to_string())?;
     let files =
         compare_changes(&ctx, &base, CompareTarget::WorkTree).map_err(|error| error.to_string())?;
@@ -1988,6 +2008,7 @@ fn load_session_changes(
         live,
         worktree_path: ctx.root,
         base: Some(base),
+        from_first_commit,
         no_tracked: false,
         files,
         pair: Some(pair),
@@ -10028,6 +10049,43 @@ mod agent_repo_identity_tests {
                 .get(&oid)
                 .and_then(|link| link.block_id.as_deref()),
             Some("block-b")
+        );
+    }
+
+    #[test]
+    fn root_commit_session_changes_uses_empty_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let sha = init_repo(&repo);
+        let location = locate_worktree(&repo).unwrap();
+        let db_path = dir.path().join("db.sqlite");
+        let mut db = Database::open(&db_path).unwrap();
+        db.migrate().unwrap();
+        insert_attribution(
+            &db,
+            &location.common_dir.to_string_lossy(),
+            &location.root.to_string_lossy(),
+            &sha,
+            "block-root",
+        );
+        let data = load_session_changes_from(
+            Some(&db),
+            Some("block-root"),
+            "s-block-root",
+            "claude",
+            &location.root,
+        )
+        .unwrap();
+        assert!(data.from_first_commit);
+        assert_eq!(
+            data.base.as_ref().map(|oid| oid.as_str()),
+            Some(EMPTY_TREE_OID)
+        );
+        assert!(!data.no_tracked);
+        assert!(
+            data.files
+                .iter()
+                .any(|change| change.path.to_string() == "f.txt")
         );
     }
 }

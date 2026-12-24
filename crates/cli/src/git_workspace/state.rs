@@ -587,6 +587,7 @@ pub struct SessionChangesState {
     pub live: bool,
     pub worktree_path: Option<PathBuf>,
     pub base: Option<Oid>,
+    pub from_first_commit: bool,
     pub no_tracked: bool,
     pub files: Option<Vec<FileChange>>,
     pub pair: Option<DiffPair>,
@@ -908,6 +909,15 @@ impl GitWorkspaceState {
         }
         self.back.push(self.view.clone());
         self.view = next;
+        self.clear_pending_session_block_if_left();
+    }
+
+    /// Clear the palette/CLI block id once the Session Changes view is left
+    /// so returning later cannot resolve against a stale pane.
+    pub fn clear_pending_session_block_if_left(&mut self) {
+        if !matches!(self.view, ViewState::SessionChanges { .. }) {
+            self.pending_session_block = None;
+        }
     }
 
     /// Sidebar navigation: replace the top of the Back stack with the current
@@ -920,6 +930,7 @@ impl GitWorkspaceState {
             self.back.push(self.view.clone());
         }
         self.view = next;
+        self.clear_pending_session_block_if_left();
     }
 
     /// Go back one view. Returns false when the stack is empty.
@@ -927,6 +938,7 @@ impl GitWorkspaceState {
         match self.back.pop() {
             Some(previous) => {
                 self.view = previous;
+                self.clear_pending_session_block_if_left();
                 true
             }
             None => false,

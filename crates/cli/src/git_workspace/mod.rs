@@ -2979,6 +2979,7 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
             state.bump_generation();
         }
         let mut query_redraw = false;
+        state.clear_pending_session_block_if_left();
         // Agent attribution/worktree cache: refresh per generation with a 2 s TTL.
         let agent_repo_id = ops::workspace_repo_id(&state.repo.root);
         let agent_key = (state.generation, agent_repo_id.clone());
@@ -3787,6 +3788,7 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                             state.session.live = data.live;
                             state.session.worktree_path = Some(data.worktree_path.clone());
                             state.session.base = data.base.clone();
+                            state.session.from_first_commit = data.from_first_commit;
                             state.session.no_tracked = data.no_tracked;
                             state.session.files = Some(data.files);
                             state.session.pair = data.pair;
@@ -7379,10 +7381,12 @@ mod agent_workspace_tests {
                 if session_id == "session-01a2a309" && agent == "claude" && *live
         ));
         assert_eq!(state.back.len(), 1);
+        assert!(state.pending_session_block.is_some());
         assert!(perform_session_action(
             &mut state,
             render::SessionAction::Back
         ));
         assert!(matches!(state.view, ViewState::Changes { .. }));
+        assert_eq!(state.pending_session_block, None);
     }
 }

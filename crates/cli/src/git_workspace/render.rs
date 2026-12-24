@@ -1892,6 +1892,7 @@ fn session_header_content(state: &GitWorkspaceState, cols: usize, palette: Palet
         .filter(|value| !value.is_empty())
         .unwrap_or(view_session);
     let base = state.session.base.clone().or(view_base);
+    let from_first_commit = state.session.from_first_commit;
     let mut out = String::new();
     let mut used = 0usize;
     push_fitted(
@@ -1920,7 +1921,17 @@ fn session_header_content(state: &GitWorkspaceState, cols: usize, palette: Palet
         &sanitize_terminal_line(&short_session_id(&session)),
         Style::Meta,
     );
-    if let Some(base) = base {
+    if from_first_commit {
+        push_fitted(palette, &mut out, &mut used, width, " · ", Style::Meta);
+        push_fitted(
+            palette,
+            &mut out,
+            &mut used,
+            width,
+            "from the first commit",
+            Style::Meta,
+        );
+    } else if let Some(base) = base {
         push_fitted(palette, &mut out, &mut used, width, " · ", Style::Meta);
         push_fitted(
             palette,
@@ -10093,6 +10104,7 @@ mod agent_ui_tests {
             live: true,
             worktree_path: Some(PathBuf::from("/tmp/myrepo")),
             base: Some(base.clone()),
+            from_first_commit: false,
             no_tracked: false,
             files: Some(vec![change.clone()]),
             pair: Some(DiffPair {
@@ -10158,5 +10170,51 @@ mod agent_ui_tests {
             "{plain}"
         );
         assert!(!plain.contains("..HEAD"), "{plain}");
+    }
+
+    #[test]
+    fn first_commit_header_says_from_the_first_commit() {
+        let mut state = state();
+        let empty = oid('e');
+        let change = FileChange {
+            path: RepoPath::new("f.txt").unwrap(),
+            old_path: None,
+            kind: ChangeKind::Added,
+            additions: Some(1),
+            deletions: Some(0),
+            binary: false,
+        };
+        state.session = SessionChangesState {
+            session_id: Some("session-root".to_string()),
+            agent: Some("claude".to_string()),
+            live: true,
+            worktree_path: Some(PathBuf::from("/tmp/myrepo")),
+            base: Some(empty.clone()),
+            from_first_commit: true,
+            no_tracked: false,
+            files: Some(vec![change.clone()]),
+            pair: Some(DiffPair {
+                old: DiffSide::Rev(empty.clone()),
+                new: DiffSide::WorkTree,
+            }),
+            loading: false,
+            error: None,
+            generation: Some(0),
+            preview: crate::git_workspace::state::DiffPreview::default(),
+        };
+        state.view = ViewState::SessionChanges {
+            session_id: "session-root".to_string(),
+            agent: "claude".to_string(),
+            live: true,
+            base_oid: Some(empty),
+            worktree_path: PathBuf::from("/tmp/myrepo"),
+            selected: Some(change.path.clone()),
+            scroll: 0,
+        };
+        let frame = render_frame(&state, 100, 24, false);
+        let header = &rows(&frame)[SESSION_HEADER_ROW];
+        assert!(header.contains("from the first commit"), "{header:?}");
+        assert!(!header.contains("..HEAD"), "{header:?}");
+        assert!(rows(&frame).iter().any(|line| line.contains("f.txt")));
     }
 }
