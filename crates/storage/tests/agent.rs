@@ -304,3 +304,77 @@ fn session_commits_order_by_line_ordinal_not_mtime_or_sha() {
     assert_eq!(rows[1].line_ordinal, 20);
     assert_eq!(rows[2].line_ordinal, 30);
 }
+
+#[test]
+fn reconciles_intermediate_v5_database_without_line_ordinal() {
+    let (_dir, path) = temp_db();
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+             INSERT INTO schema_migrations (version, applied_at) VALUES
+                (1, '2026-01-01T00:00:00Z'), (2, '2026-01-01T00:00:00Z'),
+                (3, '2026-01-01T00:00:00Z'), (4, '2026-01-01T00:00:00Z'),
+                (5, '2026-01-01T00:00:00Z');
+             CREATE TABLE agent_commits (
+                repo_root TEXT NOT NULL,
+                sha TEXT NOT NULL,
+                agent TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                block_id TEXT,
+                cwd TEXT NOT NULL,
+                branch TEXT,
+                recorded_at INTEGER NOT NULL,
+                PRIMARY KEY (repo_root, sha)
+             );
+             CREATE TABLE agent_panes (
+                block_id TEXT PRIMARY KEY,
+                session_id TEXT,
+                agent TEXT NOT NULL,
+                cwd TEXT,
+                worktree_path TEXT NOT NULL,
+                repo_root TEXT NOT NULL,
+                status TEXT,
+                first_seen INTEGER NOT NULL,
+                last_seen INTEGER NOT NULL,
+                closed_at INTEGER
+             );
+             CREATE TABLE agent_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO agent_commits
+                (repo_root, sha, agent, session_id, block_id, cwd, branch, recorded_at)
+                VALUES ('/repo', 'abcd1234', 'claude', 'sess-a', NULL, '/repo', 'main', 100);",
+        )
+        .unwrap();
+    }
+    {
+        let mut db = Database::open(&path).unwrap();
+        db.migrate().unwrap();
+        let rows = db.agent_repo().commits_for_repo("/repo").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].sha, "abcd1234");
+        assert_eq!(rows[0].line_ordinal, 0);
+        assert_eq!(db.agent_repo().all_commits().unwrap().len(), 1);
+        // A commit without line_ordinal can be refreshed after the fix.
+        let mut row = commit("/repo", "abcd1234", "claude", "sess-a", 200);
+        row.line_ordinal = 7;
+        db.agent_repo().record_commit(&row).unwrap();
+        assert_eq!(db.agent_repo().all_commits().unwrap()[0].line_ordinal, 7);
+    }
+    {
+        let conn = Connection::open(&path).unwrap();
+        let mut stmt = conn.prepare("PRAGMA table_info(agent_commits)").unwrap();
+        let has_column = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .any(|name| name.unwrap() == "line_ordinal");
+        assert!(has_column);
+    }
+    {
+        // Second migrate is a no-op.
+        let mut db = Database::open(&path).unwrap();
+        db.migrate().unwrap();
+        let rows = db.agent_repo().all_commits().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].line_ordinal, 7);
+    }
+}

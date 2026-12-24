@@ -55,6 +55,30 @@ impl Database {
             tx.commit()?;
             tracing::info!(version = v, "applied migration");
         }
+        self.reconcile_v5_schema()?;
+        Ok(())
+    }
+
+    /// Reconcile v5-introduced table shapes for databases that recorded v5
+    /// from an earlier in-place revision of the migration text and would
+    /// otherwise skip the append-only entry forever.
+    fn reconcile_v5_schema(&mut self) -> Result<()> {
+        let applied: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version >= 5)",
+            [],
+            |row| row.get(0),
+        )?;
+        if !applied {
+            return Ok(());
+        }
+        const V5_COLUMNS: &[(&str, &str, &str)] = &[(
+            "agent_commits",
+            "line_ordinal",
+            "ALTER TABLE agent_commits ADD COLUMN line_ordinal INTEGER NOT NULL DEFAULT 0",
+        )];
+        for (table, column, ddl) in V5_COLUMNS {
+            ensure_column(&mut self.conn, table, column, ddl)?;
+        }
         Ok(())
     }
 
@@ -96,6 +120,40 @@ impl Database {
     pub fn agent_repo(&self) -> agent_repo::AgentRepo<'_> {
         agent_repo::AgentRepo::new(&self.conn)
     }
+}
+
+fn table_has_column(conn: &rusqlite::Connection, table: &str, column: &str) -> Result<bool> {
+    // `table` and `column` are compile-time schema identifiers, never user
+    // input; PRAGMA does not accept bound parameters.
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Add `column` to `table` when an already-applied migration predates it.
+/// The probe and DDL run in their own transaction and are idempotent.
+fn ensure_column(
+    conn: &mut rusqlite::Connection,
+    table: &str,
+    column: &str,
+    ddl: &str,
+) -> Result<()> {
+    if table_has_column(conn, table, column)? {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+    if !table_has_column(&tx, table, column)? {
+        tx.execute_batch(ddl)?;
+        tracing::info!(table, column, "reconciled applied schema shape");
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 pub(crate) mod migrations {
