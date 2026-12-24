@@ -827,6 +827,8 @@ impl Drop for AgentWriter {
 mod tests {
     use super::*;
     use crate::history::{scan_transcript_commits, scan_transcript_commits_with_budget};
+    use crate::icons::WindowLogo;
+    use crate::panel::{PanelBlock, PanelSession, PanelTab};
 
     fn write(path: &Path, content: &str) {
         if let Some(parent) = path.parent() {
@@ -1620,5 +1622,206 @@ mod tests {
         .unwrap();
         assert!(!again.written);
         assert!(!again.remaining);
+    }
+
+    fn panel_block(
+        block_id: &str,
+        history_agent: Option<&str>,
+        cwd: Option<&str>,
+        session_id: Option<&str>,
+        status: Option<&str>,
+    ) -> PanelBlock {
+        PanelBlock {
+            block_id: block_id.to_string(),
+            label: "shell".to_string(),
+            title: None,
+            status: status.map(str::to_string),
+            logo: WindowLogo::Terminal,
+            first_seen: None,
+            parent_block_id: None,
+            history_agent: history_agent.map(str::to_string),
+            cwd: cwd.map(str::to_string),
+            session_id: session_id.map(str::to_string),
+        }
+    }
+
+    fn panel_session(label: &str, blocks: Vec<PanelBlock>) -> PanelSession {
+        PanelSession {
+            label: label.to_string(),
+            session_id: format!("session-{label}"),
+            current: false,
+            tabs: vec![PanelTab {
+                label: "tab".to_string(),
+                title: None,
+                window_id: format!("window-{label}"),
+                active: true,
+                status: None,
+                logo: WindowLogo::Terminal,
+                first_seen: None,
+                blocks,
+            }],
+        }
+    }
+
+    fn init_test_repo(path: &Path) {
+        git_init(path);
+        git(path, &["config", "user.email", "a@b"]);
+        git(path, &["config", "user.name", "A"]);
+        commit(path, "first");
+    }
+
+    #[test]
+    fn observed_pane_from_attributed_block_uses_worktree_and_common_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        init_test_repo(&repo);
+        let location = locate_worktree(&repo).unwrap();
+        let cwd = repo.display().to_string();
+        let sessions = vec![panel_session(
+            "one",
+            vec![panel_block(
+                "block-a",
+                Some("claude"),
+                Some(&cwd),
+                Some("sess-a"),
+                Some("working"),
+            )],
+        )];
+        let panes = observed_panes_from_sessions(&sessions);
+        assert_eq!(panes.len(), 1);
+        let pane = &panes[0];
+        assert_eq!(pane.block_id, "block-a");
+        assert_eq!(pane.agent, "claude");
+        assert_eq!(pane.session_id.as_deref(), Some("sess-a"));
+        assert_eq!(pane.cwd.as_deref(), Some(cwd.as_str()));
+        assert_eq!(pane.worktree_path, location.root.to_string_lossy());
+        assert_eq!(pane.repo_root, location.common_dir.to_string_lossy());
+        assert_eq!(pane.status.as_deref(), Some("working"));
+    }
+
+    #[test]
+    fn observed_pane_in_linked_worktree_shares_repository_common_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        init_test_repo(&repo);
+        let linked = dir.path().join("linked");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "topic",
+                &linked.display().to_string(),
+            ],
+        );
+        let main = locate_worktree(&repo).unwrap();
+        let linked_location = locate_worktree(&linked).unwrap();
+        assert_eq!(linked_location.common_dir, main.common_dir);
+        assert_ne!(linked_location.root, main.root);
+        let cwd = linked.display().to_string();
+        let sessions = vec![panel_session(
+            "linked",
+            vec![panel_block(
+                "block-linked",
+                Some("claude"),
+                Some(&cwd),
+                Some("sess-linked"),
+                None,
+            )],
+        )];
+        let panes = observed_panes_from_sessions(&sessions);
+        assert_eq!(panes.len(), 1);
+        assert_eq!(
+            panes[0].worktree_path,
+            linked_location.root.to_string_lossy()
+        );
+        assert_eq!(panes[0].repo_root, main.common_dir.to_string_lossy());
+    }
+
+    #[test]
+    fn observed_panes_skip_missing_agent_cwd_and_non_git_cwds() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        init_test_repo(&repo);
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let repo_cwd = repo.display().to_string();
+        let outside_cwd = outside.display().to_string();
+        let sessions = vec![panel_session(
+            "skip",
+            vec![
+                panel_block("no-agent", None, Some(&repo_cwd), Some("s1"), None),
+                panel_block("no-cwd", Some("claude"), None, Some("s2"), None),
+                panel_block("empty-cwd", Some("claude"), Some("  "), Some("s3"), None),
+                panel_block(
+                    "non-git",
+                    Some("claude"),
+                    Some(&outside_cwd),
+                    Some("s4"),
+                    None,
+                ),
+            ],
+        )];
+        assert!(observed_panes_from_sessions(&sessions).is_empty());
+    }
+
+    #[test]
+    fn observed_pane_without_session_id_is_still_emitted() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        init_test_repo(&repo);
+        let location = locate_worktree(&repo).unwrap();
+        let cwd = repo.display().to_string();
+        let sessions = vec![panel_session(
+            "nosession",
+            vec![panel_block(
+                "block-no-session",
+                Some("codex"),
+                Some(&cwd),
+                None,
+                Some("idle"),
+            )],
+        )];
+        let panes = observed_panes_from_sessions(&sessions);
+        assert_eq!(panes.len(), 1);
+        assert_eq!(panes[0].block_id, "block-no-session");
+        assert_eq!(panes[0].agent, "codex");
+        assert_eq!(panes[0].session_id, None);
+        assert_eq!(panes[0].worktree_path, location.root.to_string_lossy());
+    }
+
+    #[test]
+    fn observed_panes_span_sessions_and_ignore_shell_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        init_test_repo(&repo);
+        let cwd = repo.display().to_string();
+        let sessions = vec![
+            panel_session(
+                "alpha",
+                vec![
+                    panel_block("block-alpha", Some("claude"), Some(&cwd), Some("sa"), None),
+                    panel_block("shell-a", None, None, None, None),
+                ],
+            ),
+            panel_session(
+                "beta",
+                vec![
+                    panel_block("shell-b", Some("  "), Some(&cwd), None, None),
+                    panel_block("block-beta", Some("omp"), Some(&cwd), Some("sb"), None),
+                ],
+            ),
+        ];
+        let panes = observed_panes_from_sessions(&sessions);
+        assert_eq!(panes.len(), 2);
+        assert_eq!(
+            panes
+                .iter()
+                .map(|pane| (pane.block_id.as_str(), pane.agent.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("block-alpha", "claude"), ("block-beta", "omp")]
+        );
     }
 }

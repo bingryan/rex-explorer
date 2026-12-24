@@ -587,7 +587,10 @@ repository, and no commit author or email is ever used.**
   agent, session id, and worktree; two live panes for one session attribute
   to neither. Closed panes keep their attribution and show as not live.
 - **Writer**: the panel leader's poll path (never the render thread) scans
-  and writes witnesses and panes in its own background thread. Writes are
+  and writes witnesses and panes in its own background thread. Only the
+  **panel leader** records panes, so a second panel in the same session
+  stays a reader and records nothing; `agent panes` can be empty while a
+  panel runs elsewhere. Writes are
   skipped when the witness+pane fingerprint is unchanged; in-memory
   witnesses are capped at 5,000; pruning runs at most hourly (commits older
   than 90 days, closed panes older than 7 days, commits capped at the
