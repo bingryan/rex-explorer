@@ -2980,9 +2980,10 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
         }
         let mut query_redraw = false;
         // Agent attribution/worktree cache: refresh per generation with a 2 s TTL.
-        let agent_key = (state.generation, state.repo.root.clone());
+        let agent_repo_id = ops::workspace_repo_id(&state.repo.root);
+        let agent_key = (state.generation, agent_repo_id.clone());
         let agent_stale = state.agent.generation != Some(state.generation)
-            || state.agent.repo_root.as_ref() != Some(&state.repo.root)
+            || state.agent.repo_root.as_ref() != Some(&agent_repo_id)
             || state
                 .agent
                 .loaded_at
@@ -2991,7 +2992,7 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
             && submitted_agent.as_ref() != Some(&agent_key)
             && reader.submit(ops::ReadJob::AgentSnapshot {
                 generation: state.generation,
-                repo_root: state.repo.root.clone(),
+                repo_root: agent_repo_id.clone(),
             })
         {
             submitted_agent = Some(agent_key);
@@ -3748,7 +3749,9 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                     {
                         submitted_agent = None;
                     }
-                    if generation != state.generation || repo_root != state.repo.root {
+                    if generation != state.generation
+                        || repo_root != ops::workspace_repo_id(&state.repo.root)
+                    {
                         continue;
                     }
                     state.agent = state::AgentUiState {

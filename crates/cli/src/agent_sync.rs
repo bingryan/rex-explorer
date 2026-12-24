@@ -123,18 +123,18 @@ fn resolve_commit(
         return None;
     }
     let location = locate_worktree(Path::new(cwd))?;
-    let root = location.root;
-    let cache_key = (root.clone(), raw.sha.clone());
+    let worktree_root = location.root;
+    let cache_key = (worktree_root.clone(), raw.sha.clone());
     let sha = cache
         .entry(cache_key)
-        .or_insert_with(|| resolve_oid(&root, &raw.sha))
+        .or_insert_with(|| resolve_oid(&worktree_root, &raw.sha))
         .clone()?;
     Some(CommitWitness {
         agent: raw.agent.clone(),
         session_id: raw.session_id.clone(),
         cwd: PathBuf::from(cwd),
-        repo_root: root.clone(),
-        worktree_path: root,
+        repo_root: location.common_dir,
+        worktree_path: worktree_root,
         sha,
         branch: raw.branch.clone(),
         recorded_at: raw.recorded_at,
@@ -430,14 +430,15 @@ fn observed_panes_from_sessions(sessions: &[PanelSession]) -> Vec<ObservedPane> 
                 let Some(location) = locate_worktree(Path::new(cwd)) else {
                     continue;
                 };
-                let root = location.root.to_string_lossy().into_owned();
+                let worktree_path = location.root.to_string_lossy().into_owned();
+                let repo_root = location.common_dir.to_string_lossy().into_owned();
                 panes.push(ObservedPane {
                     block_id: block.block_id.clone(),
                     session_id: block.session_id.clone(),
                     agent: agent.to_string(),
                     cwd: Some(cwd.to_string()),
-                    worktree_path: root.clone(),
-                    repo_root: root,
+                    worktree_path,
+                    repo_root,
                     status: block.status.clone(),
                 });
             }
@@ -644,13 +645,14 @@ mod tests {
         std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
         let mut db = Database::open(&db_path).unwrap();
         db.migrate().unwrap();
+        let location = locate_worktree(&repo).unwrap();
         let observed = vec![ObservedPane {
             block_id: "block-a".to_string(),
             session_id: Some("sess-a".to_string()),
             agent: "claude".to_string(),
             cwd: Some(cwd.clone()),
-            worktree_path: std::fs::canonicalize(&repo).unwrap().display().to_string(),
-            repo_root: std::fs::canonicalize(&repo).unwrap().display().to_string(),
+            worktree_path: location.root.display().to_string(),
+            repo_root: location.common_dir.display().to_string(),
             status: Some("working".to_string()),
         }];
         let now = 1_000_000_000i64;

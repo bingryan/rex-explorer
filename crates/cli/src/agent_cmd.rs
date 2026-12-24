@@ -9,7 +9,7 @@ use clap::Subcommand;
 use serde_json::{Value, json};
 
 use rex_explorer_core::git::GitError;
-use rex_explorer_core::git::repo::{Oid, discover};
+use rex_explorer_core::git::repo::{Oid, discover, locate_worktree};
 use rex_explorer_storage::{AgentPane, Database};
 
 use crate::{Format, agent_sync, output};
@@ -44,6 +44,15 @@ fn canonical_root(repo: &Path, what: &str) -> Result<String> {
     let ctx = discover(repo).map_err(|err| git_error(what, err))?;
     let root = std::fs::canonicalize(&ctx.root).unwrap_or(ctx.root);
     Ok(root.to_string_lossy().into_owned())
+}
+
+/// The storage repository identity: the common git dir of the work tree.
+fn repo_identity(repo: &Path, what: &str) -> Result<(String, String)> {
+    let root = canonical_root(repo, what)?;
+    let common = locate_worktree(Path::new(&root))
+        .map(|location| location.common_dir)
+        .unwrap_or_else(|| PathBuf::from(&root));
+    Ok((root, common.to_string_lossy().into_owned()))
 }
 
 fn open_db() -> Result<Database> {
@@ -109,9 +118,9 @@ pub fn run(cmd: AgentCommands, format: Format) -> Result<()> {
             }
         }
         AgentCommands::Commits { repo } => {
-            let root = canonical_root(&repo, "commits")?;
+            let (root, repo_id) = repo_identity(&repo, "commits")?;
             let db = open_db()?;
-            let rows = db.agent_repo().commits_for_repo(&root)?;
+            let rows = db.agent_repo().commits_for_repo(&repo_id)?;
             match format {
                 Format::Json => output::print_json(&json!({
                     "repo": root,
@@ -133,10 +142,10 @@ pub fn run(cmd: AgentCommands, format: Format) -> Result<()> {
         }
         AgentCommands::Attribution { repo, sha } => {
             let oid = Oid::new(&sha).map_err(|err| git_error("attribution", err))?;
-            let root = canonical_root(&repo, "attribution")?;
+            let (root, repo_id) = repo_identity(&repo, "attribution")?;
             let db = open_db()?;
             let handle = db.agent_repo();
-            let row = handle.attribution(&root, oid.as_str())?;
+            let row = handle.attribution(&repo_id, oid.as_str())?;
             let pane = match &row {
                 Some(row) => match row.block_id.as_deref() {
                     Some(block_id) => handle.pane_for_block(block_id)?,
