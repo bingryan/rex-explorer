@@ -849,7 +849,7 @@ On failure the five commands exit non-zero with empty stdout and stderr
 
 ## git-workspace-open
 
-`rex-explorer git-workspace-open --session <id> --repo <path> [--view changes|file-diff|graph|commit|worktrees|checkout] [--sha <oid>] [--file <path>] [--side staged|unstaged] [--worktree <path>] [--worktree-action remove] [--branch <name>] [--format json]`
+`rex-explorer git-workspace-open --session <id> --repo <path> [--view changes|file-diff|graph|commit|worktrees|checkout|session-changes] [--sha <oid>] [--file <path>] [--side staged|unstaged] [--worktree <path>] [--worktree-action remove] [--branch <name>] [--block <block-id>] [--format json]`
 — find the active window's floating layer labelled `rex-explorer git`,
 restore and focus it, and send a `navigate` request over its control socket;
 when no such layer exists, create it with `session.new_layer` running
@@ -858,7 +858,8 @@ prints JSON (`--format` is accepted as a global flag). `--view file-diff`
 requires `--file`; `--view commit` requires `--sha`; `--view checkout`
 requires `--branch` and routes a branch-checkout confirmation to the pane;
 `--worktree-action remove` requires `--view worktrees` and starts the
-worktree-remove confirmation for `--worktree` (an absolute path). The pane's
+worktree-remove confirmation for `--worktree` (an absolute path);
+`--view session-changes` requires `--block`. The pane's
 own view also supports commit actions (compare with HEAD/working tree,
 revert, cherry-pick, checkout), amend, sync (fetch/pull/push), worktree
 add/remove/prune, and the in-progress operation banner; these are

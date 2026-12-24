@@ -1418,3 +1418,46 @@ Implemented on top of the workspace pane and Tab3 stash rows.
   show the Continue/Abort banner; they show a red notice and the Changes
   Conflicted group instead. Ignored files are never stashed (`-a` is not
   offered), and `--staged` is hidden below git 2.35.
+
+
+## 25. Agent-aware Git (follow-up 7)
+
+Spec §12. Attribution is transcript-only: no git hook is installed, nothing
+is written into a user repository, and no commit author or email is used.
+
+**Core (`crates/core/src/agent/`)** — `parse_commit_lines` extracts git's
+own `[<branch> <sha>]` result lines (including `(root-commit)` and
+`[detached HEAD <sha>]`, rejecting bare hex first tokens and prose), and
+`attribution_for` links a `CommitWitness` to the single matching pane
+(agent + session id + worktree): zero or two live panes yield `None`, closed
+panes keep attribution, and witnesses from another worktree never match.
+`core::git::repo::locate_worktree` resolves a cwd to its worktree without
+spawning git.
+
+**Storage (migration v5)** — `agent_commits`, `agent_panes`, `agent_meta`
+over `storage::AgentRepo`: `record_commit` never overwrites a resolved
+`block_id`, `resolve_pane` fills it once, `prune` keeps 90 days of
+commits, 7 days of closed panes, and caps commits at 5,000.
+
+**Scan and writer** — `history::scan_transcript_commits` reuses the existing
+transcript file discovery (Claude Code, omp, Codex, droid), skips malformed
+lines, tracks per-file byte offsets, and drains at most 4 MiB per file per
+pass. `agent_sync` resolves abbreviations/cwd with bounded `GitCommand`
+calls, persists witnesses and panes, and skips writes when the
+witness+pane fingerprint is unchanged; the panel leader submits snapshots to
+its background `AgentWriter` thread, which also prunes hourly. `agent panes`,
+`agent commits`, `agent attribution`, and `agent sync` expose the same data.
+
+**UI** — `PanelBlock.session_id` carries the matched transcript session for
+each live pane. The workspace worker caches the agent snapshot per
+`(repo_root, generation)` with a 2 s TTL. Commit Graph/Detail show `<agent>`
+(solid live, dim `(closed)` otherwise) and an `Agent` line with the agent,
+short session id, and live/closed state. Worktrees rows show
+`agent · status` when exactly one live pane matches and offer
+`Open agent session…`. `ViewState::SessionChanges { session_id, agent,
+live, base_oid, worktree_path, selected, scroll }` compares the parent of
+the earliest commit attributed to that session in that worktree against the
+worktree's working tree with the Compare components, read-only, or says
+`no tracked commits for this session`. Entry points: Commit Detail
+badge/line, Worktrees action, and the `explorer_git_session_changes` palette
+action.
