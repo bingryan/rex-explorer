@@ -61,7 +61,8 @@ pub use patch::{
 };
 pub use refs::{GitRef, GitStash, RefKind};
 pub use repo::{
-    Head, Oid, RepoPath, RepoStamp, RepositoryContext, Upstream, decorations, discover,
+    Head, Oid, RepoPath, RepoStamp, RepositoryContext, Upstream, WorktreeLocation, decorations,
+    discover, locate_worktree,
 };
 pub use stash::{
     StashApplyOutcome, StashCreateKind, StashDetail, StashPart, StashPopOutcome, StashRef,

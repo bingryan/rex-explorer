@@ -431,6 +431,47 @@ pub(super) fn common_dir(git_dir: &Path) -> PathBuf {
     }
 }
 
+/// Process-free worktree location for `path` (a file or directory inside a
+/// work tree, or the work tree root itself).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeLocation {
+    pub root: PathBuf,
+    pub git_dir: PathBuf,
+    pub common_dir: PathBuf,
+}
+
+fn canonical_or_normalized(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Resolve `path` to its worktree root, git dir, and common dir without
+/// spawning a process. Returns `None` for non-repository paths and bare
+/// repositories.
+pub fn locate_worktree(path: &Path) -> Option<WorktreeLocation> {
+    let start = canonical_or_normalized(path);
+    let start = if start.is_file() {
+        start.parent()?.to_path_buf()
+    } else {
+        start
+    };
+    for ancestor in start.ancestors() {
+        let entry = ancestor.join(".git");
+        if entry.is_dir() || entry.is_file() {
+            let git_dir = canonical_or_normalized(&resolve_git_dir(ancestor)?);
+            let common_dir = canonical_or_normalized(&common_dir(&git_dir));
+            return Some(WorktreeLocation {
+                root: ancestor.to_path_buf(),
+                git_dir,
+                common_dir,
+            });
+        }
+        if ancestor.join("HEAD").is_file() && ancestor.join("objects").is_dir() {
+            return None;
+        }
+    }
+    None
+}
+
 fn refs_fingerprint(refs_dir: &Path) -> Option<(SystemTime, u64)> {
     let meta = std::fs::metadata(refs_dir).ok()?;
     let mut max_time = meta.modified().ok();
