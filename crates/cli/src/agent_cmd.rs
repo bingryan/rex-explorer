@@ -32,8 +32,12 @@ pub enum AgentCommands {
         /// 40-hex commit object id
         sha: String,
     },
-    /// Scan agent transcripts once and sync witnesses into the database
-    Sync,
+    /// Scan agent transcripts and sync witnesses into the database
+    Sync {
+        /// Keep looping sync calls until caught up (5 minute budget)
+        #[arg(long)]
+        until_done: bool,
+    },
 }
 
 fn git_error(what: &str, err: GitError) -> anyhow::Error {
@@ -179,9 +183,14 @@ pub fn run(cmd: AgentCommands, format: Format) -> Result<()> {
                 },
             }
         }
-        AgentCommands::Sync => {
+        AgentCommands::Sync { until_done } => {
             let db = open_db()?;
-            let outcome = agent_sync::sync_default(&db, agent_sync::now_secs())?;
+            let now = agent_sync::now_secs();
+            let outcome = if until_done {
+                agent_sync::sync_until_caught_up(&db, now)?
+            } else {
+                agent_sync::sync_default(&db, now)?
+            };
             match format {
                 Format::Json => output::print_json(&json!({
                     "witnesses": outcome.witnesses,

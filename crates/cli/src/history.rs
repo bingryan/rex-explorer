@@ -2065,6 +2065,28 @@ pub fn scan_transcript_commits(
     scan_transcript_commits_with_budget(roots, state, SCAN_BUDGET_BYTES)
 }
 
+/// Limits for one transcript scan pass: total bytes read and an optional
+/// wall-clock deadline checked inside the file loop.
+#[derive(Debug, Clone, Copy)]
+pub struct ScanLimits {
+    pub max_bytes: usize,
+    pub deadline: Option<std::time::Instant>,
+}
+
+impl ScanLimits {
+    pub fn bytes(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            deadline: None,
+        }
+    }
+
+    fn expired(&self) -> bool {
+        self.deadline
+            .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+    }
+}
+
 /// Like [`scan_transcript_commits`] with an explicit global read budget in
 /// bytes. When the budget stops the pass, offsets keep unread data for the
 /// next call.
@@ -2072,6 +2094,17 @@ pub fn scan_transcript_commits_with_budget(
     roots: &HistoryRoots,
     state: &mut TranscriptScanState,
     budget_bytes: usize,
+) -> TranscriptScanOutcome {
+    scan_transcript_commits_with_limits(roots, state, ScanLimits::bytes(budget_bytes))
+}
+
+/// Like [`scan_transcript_commits_with_budget`] with a byte budget and an
+/// optional wall-clock deadline. Whichever limit fires first ends the pass
+/// with `more: true`; offsets keep unread data for the next call.
+pub fn scan_transcript_commits_with_limits(
+    roots: &HistoryRoots,
+    state: &mut TranscriptScanState,
+    limits: ScanLimits,
 ) -> TranscriptScanOutcome {
     let now_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2087,12 +2120,8 @@ pub fn scan_transcript_commits_with_budget(
     let live_paths: HashSet<PathBuf> = files.iter().map(|file| file.0.clone()).collect();
     state.files.retain(|path, _| live_paths.contains(path));
     let mut outcome = TranscriptScanOutcome::default();
-    let mut remaining = budget_bytes;
-    for (path, agent, modified, size) in files {
-        if remaining == 0 {
-            outcome.more = true;
-            break;
-        }
+    let mut remaining = limits.max_bytes;
+    'files: for (path, agent, modified, size) in files {
         let cursor = state
             .files
             .entry(path.clone())
@@ -2125,6 +2154,14 @@ pub fn scan_transcript_commits_with_budget(
         if cursor.offset >= size {
             continue;
         }
+        if remaining == 0 {
+            outcome.more = true;
+            break;
+        }
+        if limits.expired() {
+            outcome.more = true;
+            break;
+        }
         let Ok(mut file) = File::open(&path) else {
             continue;
         };
@@ -2136,13 +2173,33 @@ pub fn scan_transcript_commits_with_budget(
             outcome.more = true;
             break;
         }
+        if limits.expired() {
+            outcome.more = true;
+            break;
+        }
         let mut chunk = vec![0u8; read_cap];
         let mut read_total = 0usize;
+        let mut expired = false;
         while read_total < read_cap {
+            if limits.expired() {
+                expired = true;
+                break;
+            }
             match file.read(&mut chunk[read_total..]) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => read_total += n,
             }
+        }
+        if expired {
+            if read_total > 0 {
+                outcome.bytes_read += read_total;
+                #[cfg(test)]
+                {
+                    *state.file_reads.entry(path.clone()).or_default() += read_total;
+                }
+            }
+            outcome.more = true;
+            break 'files;
         }
         if read_total == 0 {
             continue;

@@ -901,19 +901,23 @@ commit's author or email.
   "pane": { … } | null }`.
 - `agent sync` — scans agent transcripts newest-modified first (Claude
   Code, omp, Codex, droid; only files modified in the last 90 days), with a
-  256 MiB global read budget per pass, 4 MiB per file per pass, and a cheap
-  byte prefilter before JSON parsing. Offsets persist in `agent_meta`, so
-  repeated calls make progress until caught up. Each call loops bounded
+  256 MiB global read budget **per call** shared across passes (so
+  `scanned_bytes` never exceeds 268435456), 4 MiB per file per pass, and a
+  cheap byte prefilter before JSON parsing. Offsets persist in `agent_meta`,
+  so repeated calls make progress until caught up. Each call loops bounded
   passes until the scan reports no remaining work, stopping at a 10 s
-  wall-clock deadline or 64 passes and reporting `remaining: true` if work
-  is left. `witnesses` counts commits discovered in this call (not
-  accumulated rows); `scanned_bytes` counts transcript bytes read by the
-  call. It records witnesses in SQLite, resolves them against known panes,
-  and prunes hourly:
+  wall-clock deadline (checked inside the scan loop, before each file and
+  chunk read) or 64 passes and reporting `remaining: true` if work is left.
+  `witnesses` counts commits discovered in this call (not accumulated rows);
+  `scanned_bytes` counts transcript bytes read by the call. It records
+  witnesses in SQLite, resolves them against known panes, and prunes hourly:
   `{ "witnesses": N, "attributed": M, "written": true|false, "pruned":
   true|false, "remaining": true|false, "scanned_bytes": B }`. `written`
   compares against a fingerprint persisted in `agent_meta`, so a repeated
   call after completion reports `written: false`.
+- `agent sync --until-done` — repeats whole `agent sync` calls (not just
+  passes) until caught up or a 5 minute outer wall-clock budget is spent,
+  and prints the same JSON fields with the final `remaining`.
 
 ## Non-JSON commands
 

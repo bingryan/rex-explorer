@@ -15,7 +15,9 @@ use rex_explorer_core::git::exec::{GitCommand, TIMEOUT_PROBE};
 use rex_explorer_core::git::repo::{Oid, locate_worktree};
 use rex_explorer_storage::{AgentCommit, AgentPane, Database};
 
-use crate::history::{HistoryRoots, TranscriptScanState, scan_transcript_commits_with_budget};
+use crate::history::{
+    HistoryRoots, ScanLimits, TranscriptScanState, scan_transcript_commits_with_limits,
+};
 use crate::panel::PanelSession;
 
 /// `agent_meta` key holding the last prune time (unix seconds).
@@ -174,9 +176,9 @@ struct ScanStep {
 fn scan_new_witnesses(
     state: &mut AgentSyncState,
     roots: &HistoryRoots,
-    budget_bytes: usize,
+    limits: ScanLimits,
 ) -> ScanStep {
-    let outcome = scan_transcript_commits_with_budget(roots, &mut state.scan, budget_bytes);
+    let outcome = scan_transcript_commits_with_limits(roots, &mut state.scan, limits);
     let mut added = 0usize;
     for raw in &outcome.commits {
         let Some(witness) = resolve_commit(raw, &mut state.resolved) else {
@@ -348,16 +350,17 @@ pub fn sync_transcripts(
     panes: Option<&[ObservedPane]>,
     now: i64,
 ) -> Result<SyncOutcome> {
-    sync_transcripts_with_budget(
+    sync_transcripts_with_limits(
         db,
         roots,
         state,
         panes,
         now,
-        crate::history::SCAN_BUDGET_BYTES,
+        ScanLimits::bytes(crate::history::SCAN_BUDGET_BYTES),
     )
 }
 
+#[cfg(test)]
 fn sync_transcripts_with_budget(
     db: &Database,
     roots: &HistoryRoots,
@@ -365,6 +368,24 @@ fn sync_transcripts_with_budget(
     panes: Option<&[ObservedPane]>,
     now: i64,
     budget_bytes: usize,
+) -> Result<SyncOutcome> {
+    sync_transcripts_with_limits(
+        db,
+        roots,
+        state,
+        panes,
+        now,
+        ScanLimits::bytes(budget_bytes),
+    )
+}
+
+fn sync_transcripts_with_limits(
+    db: &Database,
+    roots: &HistoryRoots,
+    state: &mut AgentSyncState,
+    panes: Option<&[ObservedPane]>,
+    now: i64,
+    limits: ScanLimits,
 ) -> Result<SyncOutcome> {
     let repo = db.agent_repo();
     if state.scan.is_empty()
@@ -381,7 +402,7 @@ fn sync_transcripts_with_budget(
         state.fingerprint = Some(saved);
     }
     let scan_before = state.scan.to_json();
-    let step = scan_new_witnesses(state, roots, budget_bytes);
+    let step = scan_new_witnesses(state, roots, limits);
     let scan_after = state.scan.to_json();
     if !state.scan.is_empty()
         && (state.saved_scan.as_deref() != Some(scan_after.as_str()) || scan_after != scan_before)
@@ -584,19 +605,100 @@ fn sync_until_done_with_budget(
     max_passes: usize,
     budget_bytes: usize,
 ) -> Result<SyncOutcome> {
-    let started = std::time::Instant::now();
+    let deadline = std::time::Instant::now()
+        .checked_add(max_duration)
+        .unwrap_or_else(std::time::Instant::now);
     let mut total = SyncOutcome::default();
     let mut passes = 0usize;
+    let mut used_bytes = 0usize;
     loop {
-        let outcome = sync_transcripts_with_budget(db, roots, state, None, now, budget_bytes)?;
+        let remaining_budget = budget_bytes.saturating_sub(used_bytes);
+        let outcome = sync_transcripts_with_limits(
+            db,
+            roots,
+            state,
+            None,
+            now,
+            ScanLimits {
+                max_bytes: remaining_budget,
+                deadline: Some(deadline),
+            },
+        )?;
+        used_bytes = used_bytes.saturating_add(outcome.scanned_bytes);
         total.written |= outcome.written;
         total.witnesses += outcome.witnesses;
         total.attributed = outcome.attributed;
         total.pruned |= outcome.pruned;
         total.remaining = outcome.remaining;
-        total.scanned_bytes += outcome.scanned_bytes;
+        total.scanned_bytes = used_bytes;
         passes += 1;
-        if !outcome.remaining || passes >= max_passes || started.elapsed() >= max_duration {
+        if !outcome.remaining
+            || used_bytes >= budget_bytes
+            || passes >= max_passes
+            || std::time::Instant::now() >= deadline
+        {
+            break;
+        }
+    }
+    Ok(total)
+}
+
+/// Wall-clock budget for `agent sync --until-done`.
+pub const UNTIL_DONE_BUDGET: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Loop whole `agent sync` calls until caught up, bounded by a 5 minute
+/// outer wall-clock budget. Each call keeps its own 10 s / 256 MiB limits.
+pub fn sync_until_caught_up(db: &Database, now: i64) -> Result<SyncOutcome> {
+    let roots = HistoryRoots::default_roots();
+    let mut state = AgentSyncState::new();
+    sync_outer(
+        db,
+        &roots,
+        &mut state,
+        now,
+        UNTIL_DONE_BUDGET,
+        64,
+        std::time::Duration::from_secs(10),
+        64,
+        crate::history::SCAN_BUDGET_BYTES,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_outer(
+    db: &Database,
+    roots: &HistoryRoots,
+    state: &mut AgentSyncState,
+    now: i64,
+    outer_budget: std::time::Duration,
+    max_calls: usize,
+    call_duration: std::time::Duration,
+    call_passes: usize,
+    call_budget: usize,
+) -> Result<SyncOutcome> {
+    let started = std::time::Instant::now();
+    let mut total = SyncOutcome::default();
+    let mut calls = 0usize;
+    loop {
+        let remaining_outer = outer_budget.saturating_sub(started.elapsed());
+        let call_deadline = call_duration.min(remaining_outer);
+        let call = sync_until_done_with_budget(
+            db,
+            roots,
+            state,
+            now,
+            call_deadline,
+            call_passes,
+            call_budget,
+        )?;
+        total.written |= call.written;
+        total.witnesses += call.witnesses;
+        total.attributed = call.attributed;
+        total.pruned |= call.pruned;
+        total.remaining = call.remaining;
+        total.scanned_bytes += call.scanned_bytes;
+        calls += 1;
+        if !call.remaining || calls >= max_calls || started.elapsed() >= outer_budget {
             break;
         }
     }
@@ -950,11 +1052,21 @@ mod tests {
         );
         let mut state = AgentSyncState::new();
         assert_eq!(
-            scan_new_witnesses(&mut state, &roots, crate::history::SCAN_BUDGET_BYTES).added,
+            scan_new_witnesses(
+                &mut state,
+                &roots,
+                ScanLimits::bytes(crate::history::SCAN_BUDGET_BYTES),
+            )
+            .added,
             1
         );
         assert_eq!(
-            scan_new_witnesses(&mut state, &roots, crate::history::SCAN_BUDGET_BYTES).added,
+            scan_new_witnesses(
+                &mut state,
+                &roots,
+                ScanLimits::bytes(crate::history::SCAN_BUDGET_BYTES),
+            )
+            .added,
             0
         );
     }
@@ -1292,6 +1404,7 @@ mod tests {
         )
         .unwrap();
         assert!(one_pass.remaining, "one pass must leave work remaining");
+        let generous = lines.iter().map(String::len).sum::<usize>() + 1024;
         let deadlined = sync_until_done_with_budget(
             &db,
             &roots,
@@ -1299,10 +1412,11 @@ mod tests {
             1_000_000,
             std::time::Duration::ZERO,
             64,
-            budget,
+            generous,
         )
         .unwrap();
-        assert!(deadlined.remaining, "zero deadline stops after one pass");
+        assert!(deadlined.remaining, "zero deadline stops early");
+        assert_eq!(deadlined.scanned_bytes, 0);
         let finished = sync_until_done_with_budget(
             &db,
             &roots,
@@ -1310,7 +1424,7 @@ mod tests {
             1_000_000,
             std::time::Duration::from_secs(10),
             64,
-            budget,
+            generous,
         )
         .unwrap();
         assert!(!finished.remaining);
@@ -1363,5 +1477,148 @@ mod tests {
             "round-2 partial bytes plus the exact next line only"
         );
         assert_eq!(db.agent_repo().all_commits().unwrap().len(), 2);
+    }
+
+    fn sparse_sized(path: &std::path::Path, size: u64) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let file = std::fs::File::create(path).unwrap();
+        file.set_len(size).unwrap();
+    }
+
+    #[test]
+    fn deadline_inside_pass_stops_early_and_next_call_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = roots(dir.path());
+        let db_path = dir.path().join("data/database.sqlite");
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let mut db = Database::open(&db_path).unwrap();
+        db.migrate().unwrap();
+        let file_size = crate::history::TRANSCRIPT_SCAN_CAP as u64;
+        for index in 0..16 {
+            sparse_sized(
+                &dir.path().join(format!("claude/proj/wide-{index}.jsonl")),
+                file_size,
+            );
+        }
+        let mut state = AgentSyncState::new();
+        let first = sync_until_done_with_budget(
+            &db,
+            &roots,
+            &mut state,
+            1_000_000,
+            std::time::Duration::from_millis(1),
+            64,
+            crate::history::SCAN_BUDGET_BYTES,
+        )
+        .unwrap();
+        assert!(
+            first.remaining,
+            "deadline must stop before the corpus drains"
+        );
+        assert!(
+            first.scanned_bytes < crate::history::SCAN_BUDGET_BYTES / 4,
+            "read {} bytes with a 1ms deadline",
+            first.scanned_bytes
+        );
+        assert!(first.scanned_bytes < 16 * file_size as usize);
+        let second = sync_until_done_with_budget(
+            &db,
+            &roots,
+            &mut state,
+            1_000_000,
+            std::time::Duration::from_secs(30),
+            64,
+            crate::history::SCAN_BUDGET_BYTES,
+        )
+        .unwrap();
+        assert!(!second.remaining);
+        assert!(second.scanned_bytes <= crate::history::SCAN_BUDGET_BYTES);
+    }
+
+    #[test]
+    fn production_call_budget_caps_scanned_bytes_across_passes() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = roots(dir.path());
+        let db_path = dir.path().join("data/database.sqlite");
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let mut db = Database::open(&db_path).unwrap();
+        db.migrate().unwrap();
+        let huge = dir.path().join("claude/proj/huge.jsonl");
+        sparse_sized(
+            &huge,
+            crate::history::SCAN_BUDGET_BYTES as u64 + crate::history::TRANSCRIPT_SCAN_CAP as u64,
+        );
+        let mut state = AgentSyncState::new();
+        let outcome = sync_until_done_with_budget(
+            &db,
+            &roots,
+            &mut state,
+            1_000_000,
+            std::time::Duration::from_secs(60),
+            64,
+            crate::history::SCAN_BUDGET_BYTES,
+        )
+        .unwrap();
+        assert!(outcome.scanned_bytes <= crate::history::SCAN_BUDGET_BYTES);
+        assert_eq!(outcome.scanned_bytes, crate::history::SCAN_BUDGET_BYTES);
+        assert!(outcome.remaining);
+    }
+
+    #[test]
+    fn outer_until_done_drains_corpus_needing_multiple_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = roots(dir.path());
+        let repo = dir.path().join("repo");
+        git_init(&repo);
+        git(&repo, &["config", "user.email", "a@b"]);
+        git(&repo, &["config", "user.name", "A"]);
+        let cwd = repo.display().to_string();
+        let mut lines = Vec::new();
+        for index in 0..4 {
+            let sha = commit(&repo, &format!("outer {index}"));
+            lines.push(commit_file_line(&cwd, &sha[..7]));
+        }
+        for (index, line) in lines.iter().enumerate() {
+            write(
+                &dir.path().join(format!("claude/proj/o-{index}.jsonl")),
+                line,
+            );
+        }
+        let db_path = dir.path().join("data/database.sqlite");
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let mut db = Database::open(&db_path).unwrap();
+        db.migrate().unwrap();
+        let mut state = AgentSyncState::new();
+        let call_budget = lines[0].len();
+        let outcome = sync_outer(
+            &db,
+            &roots,
+            &mut state,
+            1_000_000,
+            std::time::Duration::from_secs(10),
+            64,
+            std::time::Duration::from_secs(10),
+            64,
+            call_budget,
+        )
+        .unwrap();
+        assert!(!outcome.remaining);
+        assert_eq!(outcome.witnesses, 4);
+        assert_eq!(db.agent_repo().all_commits().unwrap().len(), 4);
+        let mut fresh = AgentSyncState::new();
+        let again = sync_outer(
+            &db,
+            &roots,
+            &mut fresh,
+            1_000_000,
+            std::time::Duration::from_secs(10),
+            64,
+            std::time::Duration::from_secs(10),
+            64,
+            call_budget,
+        )
+        .unwrap();
+        assert!(!again.written);
+        assert!(!again.remaining);
     }
 }
