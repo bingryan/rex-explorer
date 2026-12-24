@@ -1,0 +1,278 @@
+use rex_explorer_storage::{AgentCommit, AgentPane, Database};
+use rusqlite::Connection;
+
+fn temp_db() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("database.sqlite");
+    (dir, path)
+}
+
+fn pane(block: &str, session: &str, worktree: &str, ts: i64) -> AgentPane {
+    AgentPane {
+        block_id: block.to_string(),
+        session_id: Some(session.to_string()),
+        agent: "claude".to_string(),
+        cwd: Some(worktree.to_string()),
+        worktree_path: worktree.to_string(),
+        repo_root: worktree.to_string(),
+        status: Some("working".to_string()),
+        first_seen: ts,
+        last_seen: ts,
+        closed_at: None,
+    }
+}
+
+fn commit(repo: &str, sha: &str, agent: &str, session: &str, at: i64) -> AgentCommit {
+    AgentCommit {
+        repo_root: repo.to_string(),
+        sha: sha.to_string(),
+        agent: agent.to_string(),
+        session_id: session.to_string(),
+        block_id: None,
+        cwd: repo.to_string(),
+        branch: Some("main".to_string()),
+        recorded_at: at,
+    }
+}
+
+#[test]
+fn migration_v5_is_append_only_and_preserves_v4_rows() {
+    let (_dir, path) = temp_db();
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+             CREATE TABLE projects (
+                id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT,
+                root_path TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL, last_opened_at TEXT,
+                favorite INTEGER NOT NULL DEFAULT 0,
+                available INTEGER NOT NULL DEFAULT 1,
+                metadata TEXT NOT NULL DEFAULT '{}'
+             );
+             CREATE TABLE favorites (project_id TEXT PRIMARY KEY, created_at TEXT NOT NULL);
+             CREATE TABLE repositories (
+                id TEXT PRIMARY KEY, root_path TEXT NOT NULL UNIQUE,
+                remote_url TEXT, default_branch TEXT,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+             );
+             CREATE TABLE project_repositories (
+                project_id TEXT NOT NULL, repository_id TEXT NOT NULL,
+                PRIMARY KEY (project_id, repository_id)
+             );
+             CREATE TABLE sessions (
+                id TEXT PRIMARY KEY, project_id TEXT NOT NULL, name TEXT NOT NULL,
+                kind TEXT NOT NULL, external_id TEXT,
+                active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+             );
+             INSERT INTO schema_migrations (version, applied_at) VALUES
+                (1, '2026-01-01T00:00:00Z'), (2, '2026-01-01T00:00:00Z'),
+                (3, '2026-01-01T00:00:00Z'), (4, '2026-01-01T00:00:00Z');
+             INSERT INTO projects (id, name, root_path, created_at, updated_at)
+                VALUES ('p1', 'Project', '/tmp/project', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+             INSERT INTO repositories (id, root_path, created_at, updated_at)
+                VALUES ('r1', '/tmp/project', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+             INSERT INTO project_repositories (project_id, repository_id) VALUES ('p1', 'r1');
+             INSERT INTO sessions (id, project_id, name, kind, created_at, updated_at)
+                VALUES ('s1', 'p1', 'Session', 'rex', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
+        )
+        .unwrap();
+    }
+    {
+        let mut db = Database::open(&path).unwrap();
+        db.migrate().unwrap();
+        db.agent_repo()
+            .upsert_pane(&pane("block-a", "sess-a", "/repo", 10))
+            .unwrap();
+        assert!(db.agent_repo().pane_for_block("block-a").unwrap().is_some());
+    }
+    {
+        let conn = Connection::open(&path).unwrap();
+        let max: i64 = conn
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(max, 5);
+        let project: String = conn
+            .query_row("SELECT name FROM projects WHERE id = 'p1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(project, "Project");
+        let session: String = conn
+            .query_row("SELECT id FROM sessions WHERE id = 's1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(session, "s1");
+    }
+}
+
+#[test]
+fn pane_upsert_preserves_first_seen_and_reopens_closed_panes() {
+    let (_dir, path) = temp_db();
+    let mut db = Database::open(&path).unwrap();
+    db.migrate().unwrap();
+    let repo = db.agent_repo();
+    repo.upsert_pane(&pane("block-a", "sess-a", "/repo", 100))
+        .unwrap();
+    let mut updated = pane("block-a", "sess-a", "/repo", 200);
+    updated.status = Some("idle".to_string());
+    updated.last_seen = 250;
+    repo.upsert_pane(&updated).unwrap();
+    let stored = repo.pane_for_block("block-a").unwrap().unwrap();
+    assert_eq!(stored.first_seen, 100);
+    assert_eq!(stored.last_seen, 250);
+    assert_eq!(stored.status.as_deref(), Some("idle"));
+    assert_eq!(stored.closed_at, None);
+
+    repo.mark_closed("block-a", 300).unwrap();
+    assert!(repo.panes_for_worktree("/repo").unwrap().is_empty());
+    assert_eq!(repo.all_panes().unwrap().len(), 1);
+    let mut reopened = pane("block-a", "sess-a", "/repo", 400);
+    reopened.last_seen = 400;
+    repo.upsert_pane(&reopened).unwrap();
+    let stored = repo.pane_for_block("block-a").unwrap().unwrap();
+    assert_eq!(stored.closed_at, None);
+    assert_eq!(stored.first_seen, 100);
+    assert_eq!(repo.panes_for_worktree("/repo").unwrap().len(), 1);
+}
+
+#[test]
+fn record_commit_refreshes_metadata_and_resolve_pane_fills_once() {
+    let (_dir, path) = temp_db();
+    let mut db = Database::open(&path).unwrap();
+    db.migrate().unwrap();
+    let repo = db.agent_repo();
+    repo.record_commit(&commit("/repo", "sha1", "claude", "s1", 10))
+        .unwrap();
+    assert!(repo.resolve_pane("/repo", "sha1", "block-a").unwrap());
+    assert!(!repo.resolve_pane("/repo", "sha1", "block-b").unwrap());
+    assert!(!repo.resolve_pane("/repo", "missing", "block-a").unwrap());
+    let stored = repo.attribution("/repo", "sha1").unwrap().unwrap();
+    assert_eq!(stored.block_id.as_deref(), Some("block-a"));
+
+    // Refreshing agent/session/branch never rewrites the resolved pane,
+    // even when another live pane is offered as the new row's block id.
+    let mut refreshed = commit("/repo", "sha1", "claude", "s1", 20);
+    refreshed.branch = Some("feature".to_string());
+    refreshed.block_id = Some("block-b".to_string());
+    repo.record_commit(&refreshed).unwrap();
+    let stored = repo.attribution("/repo", "sha1").unwrap().unwrap();
+    assert_eq!(stored.block_id.as_deref(), Some("block-a"));
+    assert_eq!(stored.branch.as_deref(), Some("feature"));
+    assert_eq!(stored.recorded_at, 20);
+
+    // A row recorded with a new block_id already resolved keeps that id.
+    let mut fresh = commit("/repo", "sha2", "omp", "s2", 30);
+    fresh.block_id = Some("block-new".to_string());
+    repo.record_commit(&fresh).unwrap();
+    let mut rerun = commit("/repo", "sha2", "omp", "s2", 40);
+    rerun.block_id = Some("block-other".to_string());
+    repo.record_commit(&rerun).unwrap();
+    assert_eq!(
+        repo.attribution("/repo", "sha2")
+            .unwrap()
+            .unwrap()
+            .block_id
+            .as_deref(),
+        Some("block-new")
+    );
+}
+
+#[test]
+fn commits_for_session_and_block_are_ordered() {
+    let (_dir, path) = temp_db();
+    let mut db = Database::open(&path).unwrap();
+    db.migrate().unwrap();
+    let repo = db.agent_repo();
+    repo.record_commit(&commit("/repo", "sha1", "claude", "s1", 10))
+        .unwrap();
+    repo.record_commit(&commit("/repo", "sha2", "claude", "s1", 20))
+        .unwrap();
+    repo.record_commit(&commit("/repo", "sha3", "omp", "s2", 30))
+        .unwrap();
+    let session: Vec<String> = repo
+        .commits_for_session("s1")
+        .unwrap()
+        .into_iter()
+        .map(|row| row.sha)
+        .collect();
+    assert_eq!(session, vec!["sha1", "sha2"]);
+    repo.resolve_pane("/repo", "sha1", "block-a").unwrap();
+    repo.resolve_pane("/repo", "sha3", "block-a").unwrap();
+    let block: Vec<String> = repo
+        .commits_for_block("block-a")
+        .unwrap()
+        .into_iter()
+        .map(|row| row.sha)
+        .collect();
+    assert_eq!(block, vec!["sha3", "sha1"]);
+    assert_eq!(repo.commits_for_repo("/repo").unwrap().len(), 3);
+    assert_eq!(repo.all_commits().unwrap().len(), 3);
+}
+
+#[test]
+fn prune_drops_only_expired_rows_and_caps_commits_at_5000() {
+    let (_dir, path) = temp_db();
+    let mut db = Database::open(&path).unwrap();
+    db.migrate().unwrap();
+    let repo = db.agent_repo();
+    let now = 1_000_000_000i64;
+    let day = 86_400i64;
+    repo.record_commit(&commit("/repo", "old", "claude", "s1", now - 91 * day))
+        .unwrap();
+    repo.record_commit(&commit("/repo", "recent", "claude", "s1", now - 10 * day))
+        .unwrap();
+    repo.upsert_pane(&pane("block-old", "s-old", "/repo", now - 9 * day))
+        .unwrap();
+    repo.mark_closed("block-old", now - 8 * day).unwrap();
+    repo.upsert_pane(&pane("block-new", "s-new", "/repo", now - 2 * day))
+        .unwrap();
+    repo.mark_closed("block-new", now - day).unwrap();
+    repo.upsert_pane(&pane("block-live", "s-live", "/repo", now - 30 * day))
+        .unwrap();
+    repo.prune(now).unwrap();
+    assert!(repo.attribution("/repo", "old").unwrap().is_none());
+    assert!(repo.attribution("/repo", "recent").unwrap().is_some());
+    assert!(repo.pane_for_block("block-old").unwrap().is_none());
+    assert!(repo.pane_for_block("block-new").unwrap().is_some());
+    assert!(repo.pane_for_block("block-live").unwrap().is_some());
+
+    for index in 0..5005u32 {
+        repo.record_commit(&commit(
+            "/cap",
+            &format!("{index:040x}"),
+            "claude",
+            "s-cap",
+            now - 100 + i64::from(index),
+        ))
+        .unwrap();
+    }
+    repo.prune(now).unwrap();
+    let rows = repo.commits_for_repo("/cap").unwrap();
+    assert_eq!(rows.len(), 5000);
+    assert!(
+        repo.attribution("/cap", &format!("{:040x}", 0))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        repo.attribution("/cap", &format!("{:040x}", 5004))
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn meta_round_trips() {
+    let (_dir, path) = temp_db();
+    let mut db = Database::open(&path).unwrap();
+    db.migrate().unwrap();
+    let repo = db.agent_repo();
+    assert_eq!(repo.meta_get("last_prune").unwrap(), None);
+    repo.meta_set("last_prune", "123").unwrap();
+    assert_eq!(repo.meta_get("last_prune").unwrap().as_deref(), Some("123"));
+    repo.meta_set("last_prune", "456").unwrap();
+    assert_eq!(repo.meta_get("last_prune").unwrap().as_deref(), Some("456"));
+}
