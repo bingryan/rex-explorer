@@ -15,13 +15,15 @@ use rex_explorer_core::git::exec::{GitCommand, TIMEOUT_PROBE};
 use rex_explorer_core::git::repo::{Oid, locate_worktree};
 use rex_explorer_storage::{AgentCommit, AgentPane, Database};
 
-use crate::history::{HistoryRoots, TranscriptScanState, scan_transcript_commits};
+use crate::history::{HistoryRoots, TranscriptScanState, scan_transcript_commits_with_budget};
 use crate::panel::PanelSession;
 
 /// `agent_meta` key holding the last prune time (unix seconds).
 pub const LAST_PRUNE_KEY: &str = "last_prune";
 /// `agent_meta` key holding the persisted transcript cursor state.
 pub const SCAN_STATE_KEY: &str = "transcript_scan_state";
+/// `agent_meta` key holding the persisted sync fingerprint.
+pub const FINGERPRINT_KEY: &str = "agent_sync_fingerprint";
 /// Cap for in-memory witnessed commits, mirroring the DB cap.
 pub const MAX_MEMORY_WITNESSES: usize = 5000;
 /// Minimum seconds between prunes.
@@ -100,14 +102,20 @@ impl AgentSyncState {
     }
 }
 
-/// Outcome of one sync pass.
+/// Outcome of one sync call (possibly several internal scan passes bounded
+/// by the CLI deadline/pass cap).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SyncOutcome {
     /// The DB was written (fingerprint changed).
     pub written: bool,
+    /// Commit witnesses discovered in this call (not accumulated rows).
     pub witnesses: usize,
     pub attributed: usize,
     pub pruned: bool,
+    /// The scanner still has unread transcript work after this call.
+    pub remaining: bool,
+    /// Bytes read from transcript files during this call.
+    pub scanned_bytes: usize,
 }
 
 fn resolve_oid(root: &Path, raw: &str) -> Option<Oid> {
@@ -157,8 +165,18 @@ fn resolve_commit(
     })
 }
 
-fn scan_new_witnesses(state: &mut AgentSyncState, roots: &HistoryRoots) -> usize {
-    let outcome = scan_transcript_commits(roots, &mut state.scan);
+struct ScanStep {
+    added: usize,
+    more: bool,
+    bytes_read: usize,
+}
+
+fn scan_new_witnesses(
+    state: &mut AgentSyncState,
+    roots: &HistoryRoots,
+    budget_bytes: usize,
+) -> ScanStep {
+    let outcome = scan_transcript_commits_with_budget(roots, &mut state.scan, budget_bytes);
     let mut added = 0usize;
     for raw in &outcome.commits {
         let Some(witness) = resolve_commit(raw, &mut state.resolved) else {
@@ -179,7 +197,11 @@ fn scan_new_witnesses(state: &mut AgentSyncState, roots: &HistoryRoots) -> usize
             }
         }
     }
-    added
+    ScanStep {
+        added,
+        more: outcome.more,
+        bytes_read: outcome.bytes_read,
+    }
 }
 
 fn hash_feed(hash: &mut u64, bytes: &[u8]) {
@@ -191,57 +213,85 @@ fn hash_feed(hash: &mut u64, bytes: &[u8]) {
     *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
 }
 
-fn compute_fingerprint(state: &AgentSyncState, panes: Option<&[ObservedPane]>) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    hash_feed(&mut hash, if panes.is_some() { b"panel" } else { b"cli" });
-    let mut witnesses: Vec<&WitnessKey> = state.witnesses.keys().collect();
-    witnesses.sort_by(|a, b| {
-        (
-            &a.agent,
-            &a.session_id,
-            &a.repo_root,
-            a.sha.as_str(),
-            &a.branch,
-            &a.cwd,
-            &a.worktree_path,
-            a.line_ordinal,
-        )
-            .cmp(&(
-                &b.agent,
-                &b.session_id,
-                &b.repo_root,
-                b.sha.as_str(),
-                &b.branch,
-                &b.cwd,
-                &b.worktree_path,
-                b.line_ordinal,
-            ))
-    });
-    for key in witnesses {
-        hash_feed(&mut hash, key.agent.as_bytes());
-        hash_feed(&mut hash, key.session_id.as_bytes());
-        hash_feed(&mut hash, key.repo_root.to_string_lossy().as_bytes());
-        hash_feed(&mut hash, key.sha.as_str().as_bytes());
-        hash_feed(&mut hash, key.branch.as_deref().unwrap_or("").as_bytes());
-        hash_feed(&mut hash, key.cwd.to_string_lossy().as_bytes());
-        hash_feed(&mut hash, key.worktree_path.to_string_lossy().as_bytes());
-        hash_feed(&mut hash, &key.line_ordinal.to_le_bytes());
-    }
-    if let Some(panes) = panes {
-        let mut sorted: Vec<&ObservedPane> = panes.iter().collect();
-        sorted.sort_by(|a, b| a.block_id.cmp(&b.block_id));
-        for pane in sorted {
-            hash_feed(&mut hash, pane.block_id.as_bytes());
-            hash_feed(
-                &mut hash,
-                pane.session_id.as_deref().unwrap_or("").as_bytes(),
-            );
-            hash_feed(&mut hash, pane.agent.as_bytes());
-            hash_feed(&mut hash, pane.cwd.as_deref().unwrap_or("").as_bytes());
-            hash_feed(&mut hash, pane.worktree_path.as_bytes());
-            hash_feed(&mut hash, pane.repo_root.as_bytes());
-            hash_feed(&mut hash, pane.status.as_deref().unwrap_or("").as_bytes());
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct CommitFp {
+    repo_root: String,
+    sha: String,
+    agent: String,
+    session_id: String,
+    cwd: String,
+    branch: Option<String>,
+    recorded_at: i64,
+    line_ordinal: i64,
+}
+
+impl CommitFp {
+    fn from_row(row: &AgentCommit) -> Self {
+        Self {
+            repo_root: row.repo_root.clone(),
+            sha: row.sha.clone(),
+            agent: row.agent.clone(),
+            session_id: row.session_id.clone(),
+            cwd: row.cwd.clone(),
+            branch: row.branch.clone(),
+            recorded_at: row.recorded_at,
+            line_ordinal: row.line_ordinal,
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct PaneFp {
+    block_id: String,
+    session_id: Option<String>,
+    agent: String,
+    cwd: Option<String>,
+    worktree_path: String,
+    repo_root: String,
+    status: Option<String>,
+    closed: bool,
+}
+
+impl PaneFp {
+    fn from_pane(pane: &AgentPane, closed: bool) -> Self {
+        Self {
+            block_id: pane.block_id.clone(),
+            session_id: pane.session_id.clone(),
+            agent: pane.agent.clone(),
+            cwd: pane.cwd.clone(),
+            worktree_path: pane.worktree_path.clone(),
+            repo_root: pane.repo_root.clone(),
+            status: pane.status.clone(),
+            closed,
+        }
+    }
+}
+
+fn compute_fingerprint(commits: &[CommitFp], panes: &[PaneFp], panel: bool) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    hash_feed(&mut hash, if panel { b"panel" } else { b"cli" });
+    for commit in commits {
+        hash_feed(&mut hash, commit.repo_root.as_bytes());
+        hash_feed(&mut hash, commit.sha.as_bytes());
+        hash_feed(&mut hash, commit.agent.as_bytes());
+        hash_feed(&mut hash, commit.session_id.as_bytes());
+        hash_feed(&mut hash, commit.cwd.as_bytes());
+        hash_feed(&mut hash, commit.branch.as_deref().unwrap_or("").as_bytes());
+        hash_feed(&mut hash, &commit.recorded_at.to_le_bytes());
+        hash_feed(&mut hash, &commit.line_ordinal.to_le_bytes());
+    }
+    for pane in panes {
+        hash_feed(&mut hash, pane.block_id.as_bytes());
+        hash_feed(
+            &mut hash,
+            pane.session_id.as_deref().unwrap_or("").as_bytes(),
+        );
+        hash_feed(&mut hash, pane.agent.as_bytes());
+        hash_feed(&mut hash, pane.cwd.as_deref().unwrap_or("").as_bytes());
+        hash_feed(&mut hash, pane.worktree_path.as_bytes());
+        hash_feed(&mut hash, pane.repo_root.as_bytes());
+        hash_feed(&mut hash, pane.status.as_deref().unwrap_or("").as_bytes());
+        hash_feed(&mut hash, if pane.closed { b"closed" } else { b"live" });
     }
     hash
 }
@@ -288,15 +338,33 @@ pub fn prune_if_due(db: &Database, now: i64) -> Result<bool> {
     Ok(true)
 }
 
-/// Scan transcripts (up to `max_passes` per file), record observed panes,
-/// insert new witnesses, resolve unattributed rows against known panes, and
-/// prune hourly. Writes only when the witness/pane fingerprint changed.
+/// Scan transcripts (one bounded scan pass), record observed panes, insert
+/// new witnesses, resolve unattributed rows against known panes, and prune
+/// hourly. Writes only when the persisted witness/pane fingerprint changed.
 pub fn sync_transcripts(
     db: &Database,
     roots: &HistoryRoots,
     state: &mut AgentSyncState,
     panes: Option<&[ObservedPane]>,
     now: i64,
+) -> Result<SyncOutcome> {
+    sync_transcripts_with_budget(
+        db,
+        roots,
+        state,
+        panes,
+        now,
+        crate::history::SCAN_BUDGET_BYTES,
+    )
+}
+
+fn sync_transcripts_with_budget(
+    db: &Database,
+    roots: &HistoryRoots,
+    state: &mut AgentSyncState,
+    panes: Option<&[ObservedPane]>,
+    now: i64,
+    budget_bytes: usize,
 ) -> Result<SyncOutcome> {
     let repo = db.agent_repo();
     if state.scan.is_empty()
@@ -306,8 +374,14 @@ pub fn sync_transcripts(
         state.scan = restored;
         state.saved_scan = Some(raw);
     }
+    if state.fingerprint.is_none()
+        && let Some(raw) = repo.meta_get(FINGERPRINT_KEY)?
+        && let Ok(saved) = raw.parse::<u64>()
+    {
+        state.fingerprint = Some(saved);
+    }
     let scan_before = state.scan.to_json();
-    scan_new_witnesses(state, roots);
+    let step = scan_new_witnesses(state, roots, budget_bytes);
     let scan_after = state.scan.to_json();
     if !state.scan.is_empty()
         && (state.saved_scan.as_deref() != Some(scan_after.as_str()) || scan_after != scan_before)
@@ -343,10 +417,62 @@ pub fn sync_transcripts(
         }
         None => None,
     };
-    let fingerprint = compute_fingerprint(state, panes_ref);
+    let pruned = prune_if_due(db, now)?;
+    let db_rows = repo.all_commits()?;
+    let db_panes = repo.all_panes()?;
+    let mut commit_map: HashMap<(String, String), CommitFp> = db_rows
+        .iter()
+        .map(|row| {
+            (
+                (row.repo_root.clone(), row.sha.clone()),
+                CommitFp::from_row(row),
+            )
+        })
+        .collect();
+    for key in &state.pending {
+        if let Some(witness) = state.witnesses.get(key) {
+            let row = witness_commit(witness);
+            commit_map.insert(
+                (row.repo_root.clone(), row.sha.clone()),
+                CommitFp::from_row(&row),
+            );
+        }
+    }
+    let mut commit_fps: Vec<CommitFp> = commit_map.into_values().collect();
+    commit_fps.sort();
+    let mut pane_fps: Vec<PaneFp> = match panes_ref {
+        Some(observed) => {
+            let observed_ids: HashSet<&str> =
+                observed.iter().map(|pane| pane.block_id.as_str()).collect();
+            let mut fps: Vec<PaneFp> = observed
+                .iter()
+                .map(|pane| PaneFp {
+                    block_id: pane.block_id.clone(),
+                    session_id: pane.session_id.clone(),
+                    agent: pane.agent.clone(),
+                    cwd: pane.cwd.clone(),
+                    worktree_path: pane.worktree_path.clone(),
+                    repo_root: pane.repo_root.clone(),
+                    status: pane.status.clone(),
+                    closed: false,
+                })
+                .collect();
+            for existing in &db_panes {
+                if !observed_ids.contains(existing.block_id.as_str()) {
+                    fps.push(PaneFp::from_pane(existing, true));
+                }
+            }
+            fps
+        }
+        None => db_panes
+            .iter()
+            .map(|pane| PaneFp::from_pane(pane, pane.closed_at.is_some()))
+            .collect(),
+    };
+    pane_fps.sort();
+    let fingerprint = compute_fingerprint(&commit_fps, &pane_fps, panes_ref.is_some());
     let mut written = false;
     if state.fingerprint != Some(fingerprint) {
-        let repo = db.agent_repo();
         if let Some(observed) = panes_ref {
             let mut seen: HashSet<&str> = HashSet::new();
             for pane in observed {
@@ -364,7 +490,7 @@ pub fn sync_transcripts(
                     closed_at: None,
                 })?;
             }
-            for existing in repo.all_panes()? {
+            for existing in &db_panes {
                 if existing.closed_at.is_none() && !seen.contains(existing.block_id.as_str()) {
                     repo.mark_closed(&existing.block_id, now)?;
                 }
@@ -412,23 +538,84 @@ pub fn sync_transcripts(
             }
         }
         state.fingerprint = Some(fingerprint);
+        repo.meta_set(FINGERPRINT_KEY, &fingerprint.to_string())?;
         written = true;
+    } else {
+        state.pending.clear();
     }
-    let pruned = prune_if_due(db, now)?;
     let rows = db.agent_repo().all_commits()?;
     Ok(SyncOutcome {
         written,
-        witnesses: state.witnesses.len(),
+        witnesses: step.added,
         attributed: rows.iter().filter(|row| row.block_id.is_some()).count(),
         pruned,
+        remaining: step.more,
+        scanned_bytes: step.bytes_read,
     })
 }
 
-/// One-shot sync into the database with default transcript roots.
+/// Keep calling bounded sync passes until the scan reports no more work,
+/// bounded by a wall-clock deadline and a pass cap.
+pub fn sync_until_done(
+    db: &Database,
+    roots: &HistoryRoots,
+    state: &mut AgentSyncState,
+    now: i64,
+    max_duration: std::time::Duration,
+    max_passes: usize,
+) -> Result<SyncOutcome> {
+    sync_until_done_with_budget(
+        db,
+        roots,
+        state,
+        now,
+        max_duration,
+        max_passes,
+        crate::history::SCAN_BUDGET_BYTES,
+    )
+}
+
+fn sync_until_done_with_budget(
+    db: &Database,
+    roots: &HistoryRoots,
+    state: &mut AgentSyncState,
+    now: i64,
+    max_duration: std::time::Duration,
+    max_passes: usize,
+    budget_bytes: usize,
+) -> Result<SyncOutcome> {
+    let started = std::time::Instant::now();
+    let mut total = SyncOutcome::default();
+    let mut passes = 0usize;
+    loop {
+        let outcome = sync_transcripts_with_budget(db, roots, state, None, now, budget_bytes)?;
+        total.written |= outcome.written;
+        total.witnesses += outcome.witnesses;
+        total.attributed = outcome.attributed;
+        total.pruned |= outcome.pruned;
+        total.remaining = outcome.remaining;
+        total.scanned_bytes += outcome.scanned_bytes;
+        passes += 1;
+        if !outcome.remaining || passes >= max_passes || started.elapsed() >= max_duration {
+            break;
+        }
+    }
+    Ok(total)
+}
+
+/// One-shot sync into the database with default transcript roots, looping
+/// bounded passes until caught up or the 10 s / 64-pass limit.
 pub fn sync_default(db: &Database, now: i64) -> Result<SyncOutcome> {
     let roots = HistoryRoots::default_roots();
     let mut state = AgentSyncState::new();
-    sync_transcripts(db, &roots, &mut state, None, now)
+    sync_until_done(
+        db,
+        &roots,
+        &mut state,
+        now,
+        std::time::Duration::from_secs(10),
+        64,
+    )
 }
 
 /// Current unix seconds.
@@ -537,7 +724,7 @@ impl Drop for AgentWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::history::scan_transcript_commits_with_budget;
+    use crate::history::{scan_transcript_commits, scan_transcript_commits_with_budget};
 
     fn write(path: &Path, content: &str) {
         if let Some(parent) = path.parent() {
@@ -725,8 +912,12 @@ mod tests {
 
         // A fresh state (new CLI run) is stable: same attribution, no move.
         let mut fresh = AgentSyncState::new();
-        let rerun = sync_transcripts(&db, &roots, &mut fresh, Some(&observed), now + 2).unwrap();
-        assert!(rerun.written);
+        let rerun = sync_transcripts(&db, &roots, &mut fresh, Some(&changed), now + 2).unwrap();
+        assert!(
+            !rerun.written,
+            "persisted fingerprint skips an unchanged rerun"
+        );
+        assert!(!rerun.remaining);
         assert_eq!(
             rerun.witnesses, 0,
             "persisted offsets skip already-scanned lines"
@@ -758,8 +949,14 @@ mod tests {
             ),
         );
         let mut state = AgentSyncState::new();
-        assert_eq!(scan_new_witnesses(&mut state, &roots), 1);
-        assert_eq!(scan_new_witnesses(&mut state, &roots), 0);
+        assert_eq!(
+            scan_new_witnesses(&mut state, &roots, crate::history::SCAN_BUDGET_BYTES).added,
+            1
+        );
+        assert_eq!(
+            scan_new_witnesses(&mut state, &roots, crate::history::SCAN_BUDGET_BYTES).added,
+            0
+        );
     }
 
     fn one_line(cwd: &str, short: &str) -> String {
@@ -981,5 +1178,190 @@ mod tests {
             None,
             "a branch with the second commit's short name steals rev-parse"
         );
+    }
+
+    fn commit_file_line(cwd: &str, short: &str) -> String {
+        format!(
+            "{{\"type\":\"user\",\"cwd\":\"{cwd}\",\"message\":{{\"content\":[{{\"type\":\"tool_result\",\"content\":\"[main {short}] subject\\n\"}}]}}}}\n"
+        )
+    }
+
+    #[test]
+    fn repeated_bounded_sync_calls_converge_across_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = roots(dir.path());
+        let repo = dir.path().join("repo");
+        git_init(&repo);
+        git(&repo, &["config", "user.email", "a@b"]);
+        git(&repo, &["config", "user.name", "A"]);
+        let cwd = repo.display().to_string();
+        let mut lines = Vec::new();
+        for index in 0..4 {
+            let sha = commit(&repo, &format!("commit {index}"));
+            lines.push(commit_file_line(&cwd, &sha[..7]));
+        }
+        for (index, line) in lines.iter().enumerate() {
+            let path = dir.path().join(format!("claude/proj/file-{index}.jsonl"));
+            write(&path, line);
+        }
+        let line_len = lines[0].len();
+        let budget = line_len + 16;
+        assert!(line_len * 4 > budget);
+        let db_path = dir.path().join("data/database.sqlite");
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let mut db = Database::open(&db_path).unwrap();
+        db.migrate().unwrap();
+        let mut state = AgentSyncState::new();
+        let mut calls = 0usize;
+        let mut saw_remaining = false;
+        loop {
+            calls += 1;
+            assert!(calls <= 16, "sync did not converge");
+            let outcome =
+                sync_transcripts_with_budget(&db, &roots, &mut state, None, 1_000_000, budget)
+                    .unwrap();
+            assert!(outcome.scanned_bytes <= budget);
+            saw_remaining |= outcome.remaining;
+            if !outcome.remaining {
+                break;
+            }
+        }
+        assert!(saw_remaining);
+        assert!(calls > 1);
+        let rows_before = db.agent_repo().all_commits().unwrap();
+        assert_eq!(rows_before.len(), 4);
+        let done =
+            sync_transcripts_with_budget(&db, &roots, &mut state, None, 1_000_000, budget).unwrap();
+        assert!(!done.written);
+        assert_eq!(done.witnesses, 0);
+        assert!(!done.remaining);
+        // A fresh process state over the same database is also stable.
+        let mut fresh = AgentSyncState::new();
+        let fresh_done = sync_until_done_with_budget(
+            &db,
+            &roots,
+            &mut fresh,
+            1_000_000,
+            std::time::Duration::from_secs(10),
+            64,
+            budget,
+        )
+        .unwrap();
+        assert!(!fresh_done.written);
+        assert_eq!(fresh_done.witnesses, 0);
+        assert!(!fresh_done.remaining);
+        let rows_after = db.agent_repo().all_commits().unwrap();
+        assert_eq!(rows_after.len(), rows_before.len());
+    }
+
+    #[test]
+    fn sync_until_done_honors_pass_cap_and_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = roots(dir.path());
+        let repo = dir.path().join("repo");
+        git_init(&repo);
+        git(&repo, &["config", "user.email", "a@b"]);
+        git(&repo, &["config", "user.name", "A"]);
+        let cwd = repo.display().to_string();
+        let mut lines = Vec::new();
+        for index in 0..3 {
+            let sha = commit(&repo, &format!("c{index}"));
+            lines.push(commit_file_line(&cwd, &sha[..7]));
+        }
+        for (index, line) in lines.iter().enumerate() {
+            write(
+                &dir.path().join(format!("claude/proj/p-{index}.jsonl")),
+                line,
+            );
+        }
+        let budget = lines[0].len() + 8;
+        let db_path = dir.path().join("data/database.sqlite");
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let mut db = Database::open(&db_path).unwrap();
+        db.migrate().unwrap();
+
+        let mut state = AgentSyncState::new();
+        let one_pass = sync_until_done_with_budget(
+            &db,
+            &roots,
+            &mut state,
+            1_000_000,
+            std::time::Duration::from_secs(10),
+            1,
+            budget,
+        )
+        .unwrap();
+        assert!(one_pass.remaining, "one pass must leave work remaining");
+        let deadlined = sync_until_done_with_budget(
+            &db,
+            &roots,
+            &mut state,
+            1_000_000,
+            std::time::Duration::ZERO,
+            64,
+            budget,
+        )
+        .unwrap();
+        assert!(deadlined.remaining, "zero deadline stops after one pass");
+        let finished = sync_until_done_with_budget(
+            &db,
+            &roots,
+            &mut state,
+            1_000_000,
+            std::time::Duration::from_secs(10),
+            64,
+            budget,
+        )
+        .unwrap();
+        assert!(!finished.remaining);
+        assert_eq!(db.agent_repo().all_commits().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn budget_expiry_mid_file_resumes_at_next_line_without_rereading() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = roots(dir.path());
+        let repo = dir.path().join("repo");
+        git_init(&repo);
+        git(&repo, &["config", "user.email", "a@b"]);
+        git(&repo, &["config", "user.name", "A"]);
+        let cwd = repo.display().to_string();
+        let first = commit(&repo, "first");
+        let second = commit(&repo, "second");
+        let line1 = commit_file_line(&cwd, &first[..7]);
+        let line2 = commit_file_line(&cwd, &second[..7]);
+        let path = dir.path().join("claude/proj/boundary.jsonl");
+        write(&path, &format!("{line1}{line2}"));
+        let db_path = dir.path().join("data/database.sqlite");
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let mut db = Database::open(&db_path).unwrap();
+        db.migrate().unwrap();
+        let mut state = AgentSyncState::new();
+        let budget = line1.len() + 10;
+        let first_call =
+            sync_transcripts_with_budget(&db, &roots, &mut state, None, 1_000_000, budget).unwrap();
+        assert_eq!(first_call.witnesses, 1);
+        assert!(first_call.remaining);
+        assert_eq!(first_call.scanned_bytes, budget);
+        assert_eq!(state.scan.file_bytes_read(&path), budget);
+        assert_eq!(db.agent_repo().all_commits().unwrap().len(), 1);
+
+        let second_budget = line2.len() + 32;
+        let second_call =
+            sync_transcripts_with_budget(&db, &roots, &mut state, None, 1_000_001, second_budget)
+                .unwrap();
+        assert_eq!(second_call.witnesses, 1);
+        assert!(!second_call.remaining);
+        assert_eq!(
+            second_call.scanned_bytes,
+            line2.len(),
+            "must resume at the next line, not re-read the file"
+        );
+        assert_eq!(
+            state.scan.file_bytes_read(&path),
+            budget + line2.len(),
+            "round-2 partial bytes plus the exact next line only"
+        );
+        assert_eq!(db.agent_repo().all_commits().unwrap().len(), 2);
     }
 }

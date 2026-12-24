@@ -1795,6 +1795,8 @@ struct TranscriptCursor {
 pub struct TranscriptScanState {
     files: HashMap<PathBuf, TranscriptCursor>,
     parsed_lines: usize,
+    #[cfg(test)]
+    file_reads: HashMap<PathBuf, usize>,
 }
 
 impl TranscriptScanState {
@@ -1806,6 +1808,11 @@ impl TranscriptScanState {
     /// Number of lines JSON-parsed since this state was created.
     pub fn parsed_lines(&self) -> usize {
         self.parsed_lines
+    }
+
+    #[cfg(test)]
+    pub(crate) fn file_bytes_read(&self, path: &Path) -> usize {
+        self.file_reads.get(path).copied().unwrap_or(0)
     }
 
     /// Serialize cursors for `agent_meta` persistence across CLI runs.
@@ -2142,6 +2149,10 @@ pub fn scan_transcript_commits_with_budget(
         }
         remaining -= read_total;
         outcome.bytes_read += read_total;
+        #[cfg(test)]
+        {
+            *state.file_reads.entry(path.clone()).or_default() += read_total;
+        }
         if cursor.skip_line {
             if let Some(pos) = chunk[..read_total].iter().position(|byte| *byte == b'\n') {
                 cursor.offset += (pos + 1) as u64;

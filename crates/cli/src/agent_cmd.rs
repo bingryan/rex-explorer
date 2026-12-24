@@ -188,9 +188,11 @@ pub fn run(cmd: AgentCommands, format: Format) -> Result<()> {
                     "attributed": outcome.attributed,
                     "written": outcome.written,
                     "pruned": outcome.pruned,
+                    "remaining": outcome.remaining,
+                    "scanned_bytes": outcome.scanned_bytes,
                 }))?,
                 Format::Table => println!(
-                    "{} witness(es), {} attributed, {}{}",
+                    "{} witness(es) discovered, {} attributed, {}, {} bytes scanned{}{}",
                     outcome.witnesses,
                     outcome.attributed,
                     if outcome.written {
@@ -198,7 +200,13 @@ pub fn run(cmd: AgentCommands, format: Format) -> Result<()> {
                     } else {
                         "unchanged"
                     },
+                    outcome.scanned_bytes,
                     if outcome.pruned { ", pruned" } else { "" },
+                    if outcome.remaining {
+                        ", more remaining"
+                    } else {
+                        ""
+                    },
                 ),
             }
         }
