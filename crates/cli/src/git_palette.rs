@@ -304,13 +304,19 @@ impl Palette {
         format!("\x1b[{code}m{text}\x1b[0m")
     }
 
-    fn icon_code(self, icon_rgb: (u8, u8, u8), bold: bool, dim: bool) -> Option<String> {
+    fn icon_code(
+        self,
+        icon_rgb: (u8, u8, u8),
+        bold: bool,
+        dim: bool,
+        is_text: bool,
+    ) -> Option<String> {
         match self.depth {
             ColorDepth::None => None,
             ColorDepth::TrueColor => Some(match (bold, dim) {
-                (true, _) => self.truecolor(icon_rgb, true, false),
-                (_, true) => format!("2;{}", self.truecolor(icon_rgb, false, false)),
-                _ => self.truecolor(icon_rgb, false, false),
+                (true, _) => self.truecolor(icon_rgb, true, is_text),
+                (_, true) => format!("2;{}", self.truecolor(icon_rgb, false, is_text)),
+                _ => self.truecolor(icon_rgb, false, is_text),
             }),
             ColorDepth::Ansi16 => Some(match (bold, dim) {
                 (true, _) => "1;36".to_string(),
@@ -320,9 +326,16 @@ impl Palette {
         }
     }
 
-    fn paint_icon(self, icon_rgb: (u8, u8, u8), bold: bool, dim: bool, text: &str) -> String {
+    fn paint_icon(
+        self,
+        icon_rgb: (u8, u8, u8),
+        bold: bool,
+        dim: bool,
+        is_text: bool,
+        text: &str,
+    ) -> String {
         let text = sanitize_terminal_text(text);
-        let Some(code) = self.icon_code(icon_rgb, bold, dim) else {
+        let Some(code) = self.icon_code(icon_rgb, bold, dim, is_text) else {
             return text;
         };
         format!("\x1b[{code}m{text}\x1b[0m")
@@ -331,17 +344,19 @@ impl Palette {
     /// Paint a brand mark in its icon colour, adapted for the theme. For
     /// brand marks only; semantic roles keep using [`Style`].
     pub fn icon(self, icon_rgb: (u8, u8, u8), text: &str) -> String {
-        self.paint_icon(icon_rgb, false, false, text)
+        self.paint_icon(icon_rgb, false, false, false, text)
     }
 
-    /// Brand mark colour with bold emphasis (a live session's agent name).
+    /// Agent-name brand colour with bold emphasis (live session). Text uses
+    /// the stricter text contrast floor, not the icon floor.
     pub fn icon_bold(self, icon_rgb: (u8, u8, u8), text: &str) -> String {
-        self.paint_icon(icon_rgb, true, false, text)
+        self.paint_icon(icon_rgb, true, false, true, text)
     }
 
-    /// Brand mark colour with dim emphasis (a closed session's agent name).
+    /// Agent-name brand colour with dim emphasis (closed session). Text uses
+    /// the stricter text contrast floor, not the icon floor.
     pub fn icon_dim(self, icon_rgb: (u8, u8, u8), text: &str) -> String {
-        self.paint_icon(icon_rgb, false, true, text)
+        self.paint_icon(icon_rgb, false, true, true, text)
     }
 
     pub fn bold(self, text: &str) -> String {

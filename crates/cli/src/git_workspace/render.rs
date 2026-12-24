@@ -3558,37 +3558,16 @@ fn graph_row_content(
         line.push(' ');
     }
     line.push_str(&subject_styled);
-    if let Some(link) = agent_link
-        && let Some(badge) = agent_badge.as_deref()
-    {
-        line.push(' ');
-        match agent_badge_glyph(&link.agent).filter(|mark| chars_len(mark.glyph) == 1) {
-            Some(mark) => {
-                let rest = badge
-                    .strip_prefix(mark.glyph)
-                    .and_then(|rest| rest.strip_prefix(' '))
-                    .unwrap_or(badge);
-                let name = if link.live {
-                    rest
-                } else {
-                    rest.strip_suffix(" (closed)").unwrap_or(rest)
-                };
-                line.push_str(&palette.icon(mark.rgb, mark.glyph));
-                line.push(' ');
-                if link.live {
-                    line.push_str(&palette.icon_bold(mark.rgb, name));
-                } else {
-                    line.push_str(&palette.icon_dim(mark.rgb, name));
-                }
-                if !link.live {
-                    line.push_str(&palette.dim(" (closed)"));
-                }
-            }
-            None if link.live => line.push_str(&palette.bold(badge)),
-            None => line.push_str(&palette.dim(badge)),
+    let mut line_len = prefix_len + refs_len + refs_sep + chars_len(&subject_text);
+    if let Some(link) = agent_link {
+        let available = width.saturating_sub(line_len + 1);
+        let (badge, badge_len) = agent_badge_painted(link, available, palette);
+        if badge_len > 0 {
+            line.push(' ');
+            line.push_str(&badge);
+            line_len += 1 + badge_len;
         }
     }
-    let line_len = prefix_len + refs_len + refs_sep + chars_len(&subject_text) + badge_reserve;
     if right_len > 0 && line_len + 2 + right_len <= width {
         line.push_str(&" ".repeat(width - line_len - right_len));
         line.push_str(&palette.author(&author, &author_display));
@@ -3679,6 +3658,63 @@ pub fn agent_badge_text(link: &CommitAgentLink) -> String {
     } else {
         format!("{badge} (closed)")
     }
+}
+
+/// Painted agent badge fitted to at most `max_cells` visible characters:
+/// the brand glyph in its icon colour, the agent name in the brand colour
+/// (bold live, dim closed), and `(closed)` dim. The glyph is dropped before
+/// the name when space is tight, and the tail is dropped before the name.
+fn agent_badge_painted(
+    link: &CommitAgentLink,
+    max_cells: usize,
+    palette: Palette,
+) -> (String, usize) {
+    if max_cells == 0 {
+        return (String::new(), 0);
+    }
+    let agent = sanitize_terminal_line(&link.agent);
+    let closed = if link.live { "" } else { " (closed)" };
+    let mark = agent_badge_glyph(&link.agent).filter(|mark| chars_len(mark.glyph) == 1);
+    let glyph_len = mark.map_or(0, |mark| chars_len(mark.glyph) + 1);
+    let full_len = glyph_len + chars_len(&agent) + chars_len(closed);
+    let mut out = String::new();
+    let mut used = 0usize;
+    if full_len <= max_cells
+        && let Some(mark) = mark
+    {
+        out.push_str(&palette.icon(mark.rgb, mark.glyph));
+        out.push(' ');
+        used += glyph_len;
+    }
+    let remaining = max_cells.saturating_sub(used);
+    if remaining == 0 {
+        return (out, used);
+    }
+    let name_owned;
+    let name: &str = if chars_len(&agent) <= remaining {
+        &agent
+    } else {
+        name_owned = truncate_plain(&agent, remaining);
+        &name_owned
+    };
+    let closed_fits = !closed.is_empty()
+        && chars_len(&agent) <= remaining
+        && chars_len(&agent) + chars_len(closed) <= remaining;
+    if !name.is_empty() {
+        let painted = match mark {
+            Some(mark) if link.live => palette.icon_bold(mark.rgb, name),
+            Some(mark) => palette.icon_dim(mark.rgb, name),
+            None if link.live => palette.bold(name),
+            None => palette.dim(name),
+        };
+        out.push_str(&painted);
+        used += chars_len(name);
+    }
+    if closed_fits {
+        out.push_str(&palette.dim(closed));
+        used += chars_len(closed);
+    }
+    (out, used)
 }
 
 /// Commit whose agent badge is under `(row, col)` in the Graph list.
@@ -4474,10 +4510,12 @@ fn commit_body(
             push_fitted(palette, &mut meta, &mut used, width, " · ", Style::Meta);
             push_fitted(palette, &mut meta, &mut used, width, &sha, Style::Sha);
             if let Some(link) = state.agent.commits.get(&detail.commit.id) {
-                let badge = agent_badge_text(link);
                 push_fitted(palette, &mut meta, &mut used, width, "  ", Style::Meta);
-                let style = if link.live { Style::Bold } else { Style::Dim };
-                push_fitted(palette, &mut meta, &mut used, width, &badge, style);
+                let remaining = width.saturating_sub(used);
+                let (badge, badge_len) = agent_badge_painted(link, remaining, palette);
+                if badge_len > 0 {
+                    meta.push_str(&badge);
+                }
             }
             meta
         }
@@ -10021,6 +10059,21 @@ mod agent_ui_tests {
             .unwrap()
     }
 
+    /// RGB of the SGR sequence immediately preceding `text` in `row`.
+    fn sgr_rgb_before(row: &str, text: &str) -> (u8, u8, u8) {
+        let index = row.find(text).unwrap();
+        let before = &row[..index];
+        let start = before.rfind("\x1b[").unwrap() + 2;
+        let code = &before[start..before[start..].find('m').unwrap() + start];
+        let rgb = code.rsplit("38;2;").next().unwrap();
+        let mut parts = rgb.split(';').map(|part| part.parse::<u8>().unwrap());
+        (
+            parts.next().unwrap(),
+            parts.next().unwrap(),
+            parts.next().unwrap(),
+        )
+    }
+
     #[test]
     fn badge_text_has_brand_glyph_and_marks_closed_sessions() {
         assert_eq!(agent_badge_text(&link("claude", true)), "✻ claude");
@@ -10150,6 +10203,41 @@ mod agent_ui_tests {
     }
 
     #[test]
+    fn graph_badge_name_uses_text_contrast_on_light_theme() {
+        use crate::appearance::{TEXT_CONTRAST, Theme, contrast_ratio};
+
+        let state = graph_state("claude", true);
+        let palette = Palette::new(ColorDepth::TrueColor).with_theme(Theme::LIGHT_WHITE);
+        let frame = render_frame_with_palette(&state, 100, 24, palette);
+        let row = rows(&frame)
+            .into_iter()
+            .find(|line| line.contains("claude"))
+            .unwrap();
+        let glyph_rgb = sgr_rgb_before(&row, "✻");
+        let name_rgb = sgr_rgb_before(&row, "claude");
+        assert_ne!(
+            name_rgb, glyph_rgb,
+            "name uses text contrast, glyph uses icon contrast: {row:?}"
+        );
+        assert!(
+            contrast_ratio(name_rgb, (255, 255, 255)) >= TEXT_CONTRAST,
+            "name {name_rgb:?} must reach {TEXT_CONTRAST}:1 on white: {row:?}"
+        );
+    }
+
+    #[test]
+    fn graph_badge_fits_twenty_four_columns() {
+        let state = graph_state("claude", true);
+        let frame = render_frame(&state, 24, 10, false);
+        for line in rows(&frame) {
+            assert!(
+                crate::render::visible_len(&line) <= 24,
+                "row exceeds 24 cells: {line:?}"
+            );
+        }
+    }
+
+    #[test]
     fn graph_badge_fits_sixty_columns_with_name_visible() {
         let state = graph_state("claude", true);
         let frame = render_frame(&state, 60, 24, false);
@@ -10199,7 +10287,16 @@ mod agent_ui_tests {
         assert!(row.contains("Agent  ✻ claude"), "{row:?}");
         assert!(row.contains("session-01a"), "short session: {row:?}");
         assert!(row.contains("live"), "state word: {row:?}");
-        assert!(rows(&frame)[COMMIT_META_ROW].contains("claude"));
+        let meta = rows(&frame)[COMMIT_META_ROW].clone();
+        assert!(meta.contains('✻'), "{meta:?}");
+        assert!(meta.contains("claude"), "{meta:?}");
+        let frame = render_frame_with_palette(&state, 100, 24, Palette::new(ColorDepth::TrueColor));
+        let meta = rows(&frame)[COMMIT_META_ROW].clone();
+        let (r, g, b) = WindowLogo::ClaudeCode.mark().unwrap().rgb;
+        assert!(
+            meta.contains(&format!("38;2;{r};{g};{b}")),
+            "meta badge uses brand colour: {meta:?}"
+        );
         assert_eq!(
             commit_agent_at(&state, COMMIT_AGENT_ROW).map(|l| l.session_id),
             Some("session-01a2a309-981d".to_string())
@@ -10209,7 +10306,9 @@ mod agent_ui_tests {
         let frame = render_frame(&state, 100, 24, false);
         let row = rows(&frame)[COMMIT_AGENT_ROW].clone();
         assert!(row.contains("closed"), "{row:?}");
-        assert!(rows(&frame)[COMMIT_META_ROW].contains("claude (closed)"));
+        let meta = rows(&frame)[COMMIT_META_ROW].clone();
+        assert!(meta.contains("claude"), "{meta:?}");
+        assert!(meta.contains("(closed)"), "{meta:?}");
     }
 
     #[test]
