@@ -108,7 +108,7 @@ impl AgentSyncState {
 /// by the CLI deadline/pass cap).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SyncOutcome {
-    /// The DB was written (fingerprint changed).
+    /// The DB was written (fingerprint changed or attribution filled rows).
     pub written: bool,
     /// Commit witnesses discovered in this call (not accumulated rows).
     pub witnesses: usize,
@@ -342,7 +342,8 @@ pub fn prune_if_due(db: &Database, now: i64) -> Result<bool> {
 
 /// Scan transcripts (one bounded scan pass), record observed panes, insert
 /// new witnesses, resolve unattributed rows against known panes, and prune
-/// hourly. Writes only when the persisted witness/pane fingerprint changed.
+/// hourly. Writes when the persisted witness/pane fingerprint changed or
+/// resolution filled at least one row.
 pub fn sync_transcripts(
     db: &Database,
     roots: &HistoryRoots,
@@ -523,46 +524,58 @@ fn sync_transcripts_with_limits(
                 repo.record_commit(&witness_commit(witness))?;
             }
         }
-        let links = pane_links(db)?;
-        let unresolved = repo
-            .all_commits()?
-            .into_iter()
-            .filter(|row| row.block_id.is_none())
-            .collect::<Vec<_>>();
-        for row in unresolved {
-            let Some(oid) = Oid::new(&row.sha).ok() else {
-                continue;
-            };
-            let mut witnesses: Vec<CommitWitness> = state
-                .witnesses
-                .values()
-                .filter(|witness| {
-                    witness.sha == oid && witness.repo_root.to_string_lossy() == row.repo_root
-                })
-                .cloned()
-                .collect();
-            if witnesses.is_empty() {
-                witnesses.push(CommitWitness {
-                    agent: row.agent.clone(),
-                    session_id: row.session_id.clone(),
-                    cwd: PathBuf::from(&row.cwd),
-                    repo_root: PathBuf::from(&row.repo_root),
-                    worktree_path: PathBuf::from(&row.repo_root),
-                    sha: oid.clone(),
-                    branch: row.branch.clone(),
-                    recorded_at: row.recorded_at.max(0) as u64,
-                    line_ordinal: row.line_ordinal.max(0) as u64,
-                });
-            }
-            if let Some(attribution) = attribution_for(&oid, &witnesses, &links) {
-                repo.resolve_pane(&row.repo_root, &row.sha, &attribution.block_id)?;
-            }
-        }
         state.fingerprint = Some(fingerprint);
         repo.meta_set(FINGERPRINT_KEY, &fingerprint.to_string())?;
         written = true;
     } else {
         state.pending.clear();
+    }
+    let links = pane_links(db)?;
+    let unresolved = repo
+        .all_commits()?
+        .into_iter()
+        .filter(|row| row.block_id.is_none())
+        .collect::<Vec<_>>();
+    let mut resolved_any = false;
+    for row in unresolved {
+        let Some(oid) = Oid::new(&row.sha).ok() else {
+            continue;
+        };
+        let mut witnesses: Vec<CommitWitness> = state
+            .witnesses
+            .values()
+            .filter(|witness| {
+                witness.sha == oid && witness.repo_root.to_string_lossy() == row.repo_root
+            })
+            .cloned()
+            .collect();
+        if witnesses.is_empty() {
+            let cwd = Path::new(&row.cwd);
+            let worktree_path = locate_worktree(cwd)
+                .map(|location| location.root)
+                .unwrap_or_else(|| PathBuf::from(&row.cwd));
+            witnesses.push(CommitWitness {
+                agent: row.agent.clone(),
+                session_id: row.session_id.clone(),
+                cwd: PathBuf::from(&row.cwd),
+                repo_root: PathBuf::from(&row.repo_root),
+                worktree_path,
+                sha: oid.clone(),
+                branch: row.branch.clone(),
+                recorded_at: row.recorded_at.max(0) as u64,
+                line_ordinal: row.line_ordinal.max(0) as u64,
+            });
+        }
+        if let Some(attribution) = attribution_for(&oid, &witnesses, &links)
+            && repo.resolve_pane(&row.repo_root, &row.sha, &attribution.block_id)?
+        {
+            resolved_any = true;
+        }
+    }
+    if resolved_any {
+        written = true;
+        state.fingerprint = Some(fingerprint);
+        repo.meta_set(FINGERPRINT_KEY, &fingerprint.to_string())?;
     }
     let rows = db.agent_repo().all_commits()?;
     Ok(SyncOutcome {
@@ -890,6 +903,92 @@ mod tests {
         assert!(status.success());
     }
 
+    fn open_test_db(dir: &Path) -> Database {
+        let db_path = dir.join("data/database.sqlite");
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let mut db = Database::open(&db_path).unwrap();
+        db.migrate().unwrap();
+        db
+    }
+
+    fn observed_pane_for(block_id: &str, session_id: &str, repo: &Path) -> ObservedPane {
+        let location = locate_worktree(repo).unwrap();
+        ObservedPane {
+            block_id: block_id.to_string(),
+            session_id: Some(session_id.to_string()),
+            agent: "claude".to_string(),
+            cwd: Some(repo.display().to_string()),
+            worktree_path: location.root.display().to_string(),
+            repo_root: location.common_dir.display().to_string(),
+            status: Some("working".to_string()),
+        }
+    }
+
+    fn write_claude_witness(dir: &Path, name: &str, cwd: &str, sha: &str) {
+        let short = &sha[..7];
+        let path = dir.join("claude/proj").join(name);
+        write(
+            &path,
+            &format!(
+                "{{\"type\":\"user\",\"cwd\":\"{cwd}\",\"message\":{{\"content\":[{{\"type\":\"tool_result\",\"content\":\"[main {short}] first\\n\"}}]}}}}\n"
+            ),
+        );
+    }
+
+    fn test_repo(dir: &Path) -> (PathBuf, String) {
+        let repo = dir.join("repo");
+        git_init(&repo);
+        git(&repo, &["config", "user.email", "a@b"]);
+        git(&repo, &["config", "user.name", "A"]);
+        let sha = commit(&repo, "first");
+        (repo, sha)
+    }
+
+    /// Seed a stored pane and an unattributed row whose fingerprint matches
+    /// the persisted one, as left behind by a prior quiet sync.
+    fn seed_attributable_row(dir: &Path) -> (Database, String, String, i64) {
+        let (repo, sha) = test_repo(dir);
+        let location = locate_worktree(&repo).unwrap();
+        let now = 1_700_000_000i64;
+        let cwd = repo.display().to_string();
+        let repo_root = location.common_dir.display().to_string();
+        let pane = AgentPane {
+            block_id: "block-a".to_string(),
+            session_id: Some("sess-a".to_string()),
+            agent: "claude".to_string(),
+            cwd: Some(cwd.clone()),
+            worktree_path: location.root.display().to_string(),
+            repo_root: repo_root.clone(),
+            status: Some("working".to_string()),
+            first_seen: now,
+            last_seen: now,
+            closed_at: None,
+        };
+        let row = AgentCommit {
+            repo_root: repo_root.clone(),
+            sha: sha.clone(),
+            agent: "claude".to_string(),
+            session_id: "sess-a".to_string(),
+            block_id: None,
+            cwd,
+            branch: Some("main".to_string()),
+            recorded_at: now,
+            line_ordinal: 0,
+        };
+        let db = open_test_db(dir);
+        db.agent_repo().upsert_pane(&pane).unwrap();
+        db.agent_repo().record_commit(&row).unwrap();
+        let fingerprint = compute_fingerprint(
+            &[CommitFp::from_row(&row)],
+            &[PaneFp::from_pane(&pane, false)],
+            false,
+        );
+        db.agent_repo()
+            .meta_set(FINGERPRINT_KEY, &fingerprint.to_string())
+            .unwrap();
+        (db, repo_root, sha, now)
+    }
+
     #[test]
     fn scans_claude_omp_and_codex_transcript_fixtures() {
         let dir = tempfile::tempdir().unwrap();
@@ -1032,6 +1131,190 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(row.block_id.as_deref(), Some("block-a"));
+    }
+
+    #[test]
+    fn backfill_resolves_stored_row_against_matching_pane() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = roots(dir.path());
+        let (repo, sha) = test_repo(dir.path());
+        let cwd = repo.display().to_string();
+        write_claude_witness(dir.path(), "sess-a.jsonl", &cwd, &sha);
+        let location = locate_worktree(&repo).unwrap();
+        let repo_root = location.common_dir.display().to_string();
+        let db = open_test_db(dir.path());
+        let now = 1_000_000_000i64;
+
+        let mut witness_state = AgentSyncState::new();
+        let seen = sync_transcripts(&db, &roots, &mut witness_state, None, now).unwrap();
+        assert!(seen.written);
+        assert_eq!(seen.witnesses, 1);
+        assert_eq!(seen.attributed, 0);
+        let stored = db
+            .agent_repo()
+            .attribution(&repo_root, &sha)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.block_id, None);
+
+        let observed = vec![observed_pane_for("block-a", "sess-a", &repo)];
+        let mut fresh = AgentSyncState::new();
+        let backfilled =
+            sync_transcripts(&db, &roots, &mut fresh, Some(&observed), now + 1).unwrap();
+        assert!(backfilled.written);
+        assert_eq!(backfilled.witnesses, 0);
+        assert_eq!(backfilled.attributed, 1);
+        let stored = db
+            .agent_repo()
+            .attribution(&repo_root, &sha)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.block_id.as_deref(), Some("block-a"));
+    }
+
+    #[test]
+    fn quiet_call_attributes_unresolved_row_and_reports_written_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = roots(dir.path());
+        let (db, repo_root, sha, now) = seed_attributable_row(dir.path());
+        let mut state = AgentSyncState::new();
+        let outcome = sync_transcripts(&db, &roots, &mut state, None, now).unwrap();
+        assert!(outcome.written);
+        assert_eq!(outcome.attributed, 1);
+        assert_eq!(outcome.scanned_bytes, 0);
+        let stored = db
+            .agent_repo()
+            .attribution(&repo_root, &sha)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.block_id.as_deref(), Some("block-a"));
+    }
+
+    #[test]
+    fn steady_state_after_resolution_reports_not_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = roots(dir.path());
+        let (db, repo_root, sha, now) = seed_attributable_row(dir.path());
+        let mut state = AgentSyncState::new();
+        let resolved = sync_transcripts(&db, &roots, &mut state, None, now).unwrap();
+        assert!(resolved.written);
+        assert_eq!(resolved.attributed, 1);
+        let steady = sync_transcripts(&db, &roots, &mut state, None, now + 1).unwrap();
+        assert!(!steady.written);
+        assert_eq!(steady.attributed, 1);
+        assert_eq!(steady.witnesses, 0);
+        assert_eq!(steady.scanned_bytes, 0);
+        let stored = db
+            .agent_repo()
+            .attribution(&repo_root, &sha)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.block_id.as_deref(), Some("block-a"));
+    }
+
+    #[test]
+    fn no_matching_pane_leaves_row_unattributed() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = roots(dir.path());
+        let (repo, sha) = test_repo(dir.path());
+        let cwd = repo.display().to_string();
+        write_claude_witness(dir.path(), "sess-a.jsonl", &cwd, &sha);
+        let location = locate_worktree(&repo).unwrap();
+        let repo_root = location.common_dir.display().to_string();
+        let db = open_test_db(dir.path());
+        let now = 1_000_000_000i64;
+
+        let mut state = AgentSyncState::new();
+        let seen = sync_transcripts(&db, &roots, &mut state, None, now).unwrap();
+        assert!(seen.written);
+        assert_eq!(seen.witnesses, 1);
+        assert_eq!(seen.attributed, 0);
+        let stored = db
+            .agent_repo()
+            .attribution(&repo_root, &sha)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.block_id, None);
+
+        let mut quiet_state = AgentSyncState::new();
+        let quiet = sync_transcripts(&db, &roots, &mut quiet_state, None, now + 1).unwrap();
+        assert!(!quiet.written);
+        assert_eq!(quiet.attributed, 0);
+        let stored = db
+            .agent_repo()
+            .attribution(&repo_root, &sha)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.block_id, None);
+
+        let observed = vec![observed_pane_for("block-a", "sess-a", &repo)];
+        let mut backfill_state = AgentSyncState::new();
+        let backfilled =
+            sync_transcripts(&db, &roots, &mut backfill_state, Some(&observed), now + 2).unwrap();
+        assert!(backfilled.written);
+        assert_eq!(backfilled.attributed, 1);
+        let stored = db
+            .agent_repo()
+            .attribution(&repo_root, &sha)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.block_id.as_deref(), Some("block-a"));
+    }
+
+    #[test]
+    fn pane_in_linked_worktree_never_attributes_main_worktree_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = roots(dir.path());
+        let (repo, sha) = test_repo(dir.path());
+        let linked = dir.path().join("linked");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "topic",
+                &linked.display().to_string(),
+            ],
+        );
+        let main_location = locate_worktree(&repo).unwrap();
+        let repo_root = main_location.common_dir.display().to_string();
+        let cwd = repo.display().to_string();
+        write_claude_witness(dir.path(), "sess-a.jsonl", &cwd, &sha);
+        let db = open_test_db(dir.path());
+        let now = 1_000_000_000i64;
+
+        let mut witness_state = AgentSyncState::new();
+        let seen = sync_transcripts(&db, &roots, &mut witness_state, None, now).unwrap();
+        assert!(seen.written);
+        assert_eq!(seen.attributed, 0);
+
+        let linked_pane = vec![observed_pane_for("block-linked", "sess-a", &linked)];
+        let mut linked_state = AgentSyncState::new();
+        let linked_sync =
+            sync_transcripts(&db, &roots, &mut linked_state, Some(&linked_pane), now + 1).unwrap();
+        assert!(linked_sync.written);
+        assert_eq!(linked_sync.attributed, 0);
+        let stored = db
+            .agent_repo()
+            .attribution(&repo_root, &sha)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.block_id, None);
+
+        let main_pane = vec![observed_pane_for("block-main", "sess-a", &repo)];
+        let mut main_state = AgentSyncState::new();
+        let main_sync =
+            sync_transcripts(&db, &roots, &mut main_state, Some(&main_pane), now + 2).unwrap();
+        assert!(main_sync.written);
+        assert_eq!(main_sync.attributed, 1);
+        let stored = db
+            .agent_repo()
+            .attribution(&repo_root, &sha)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.block_id.as_deref(), Some("block-main"));
     }
 
     #[test]
