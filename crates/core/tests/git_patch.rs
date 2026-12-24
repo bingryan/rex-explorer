@@ -2,11 +2,12 @@ mod git_fixtures;
 
 use git_fixtures::*;
 use rex_explorer_core::git::GIT_BIN_ENV;
+use rex_explorer_core::git::diff::{DiffPair, DiffSide};
 use rex_explorer_core::git::patch::{
-    LineRef, PatchDirection, PatchOp, PatchSource, STALE_MESSAGE, WholeFileReason,
-    apply_mode_change, apply_selection, build_patch, load_patch, parse_diff,
+    LineRef, LoadedPatch, PatchDirection, PatchOp, PatchSource, STALE_MESSAGE, WholeFileReason,
+    apply_mode_change, apply_selection, build_patch, load_pair_patch, load_patch, parse_diff,
 };
-use rex_explorer_core::git::repo::{RepoPath, discover};
+use rex_explorer_core::git::repo::{Oid, RepoPath, discover};
 use rex_explorer_core::git::status::{ChangeKind, status};
 use std::path::Path;
 use std::process::Command;
@@ -547,9 +548,10 @@ fn whole_file_reasons_for_binary_mode_rename_submodule_and_large() {
     let parsed = parse_diff(synthetic).unwrap();
     assert_eq!(parsed.whole_file, Some(WholeFileReason::Submodule));
 
-    // Large diff over the 64 KiB cap.
-    let big_old = format!("{}\n", "a".repeat(70_000));
-    let big_new = format!("{}\n", "b".repeat(70_000));
+    // Diff over the 4 MiB patch cap: the single whole-file hunk cannot be
+    // completed, so it is dropped and only whole-file actions remain.
+    let big_old = "a\n".repeat(2_200_000);
+    let big_new = "b\n".repeat(2_200_000);
     std::fs::write(root.join("big.txt"), &big_old).unwrap();
     git_ok(&root, &["add", "big.txt"]);
     commit_at(&root, "big", 1_704_067_380);
@@ -1280,4 +1282,270 @@ fn blank_context_lines_parse_and_stage_with_suppress_blank_empty() {
     let selected = changed_lines_for_hunk(&patch.parsed, 0);
     apply_selection(&ctx, &path("f.txt"), PatchOp::Stage, &selected, &patch.hash).unwrap();
     assert_eq!(index_content(&root, "f.txt"), work);
+}
+
+fn rev(root: &Path, name: &str) -> Oid {
+    Oid::new(git_ok(root, &["rev-parse", name]).trim()).expect("valid oid")
+}
+
+fn pair(old: DiffSide, new: DiffSide) -> DiffPair {
+    DiffPair { old, new }
+}
+
+fn changed_text(patch: &LoadedPatch) -> Vec<String> {
+    patch
+        .parsed
+        .hunks
+        .iter()
+        .flat_map(|hunk| hunk.lines.iter())
+        .filter(|line| line.is_change())
+        .map(|line| format!("{}{}", line.origin, line.text_lossy()))
+        .collect()
+}
+
+#[test]
+fn pair_patch_diffs_every_side_combination() {
+    let _iso = isolate();
+    if !require_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_repo(&root);
+    commit_file(&root, "a.txt", "one\ntwo\n", "init", 1_704_067_200);
+    let head = rev(&root, "HEAD");
+    let file = path("a.txt");
+
+    // Rev vs work tree, without a rename.
+    std::fs::write(root.join("a.txt"), "one\nTWO\n").unwrap();
+    let worktree = load_pair_patch(
+        &root,
+        &pair(DiffSide::Rev(head.clone()), DiffSide::WorkTree),
+        &file,
+        None,
+    )
+    .unwrap();
+    assert!(!worktree.truncated);
+    assert_eq!(changed_text(&worktree), ["-two", "+TWO"]);
+
+    // Index vs work tree.
+    git_ok(&root, &["add", "a.txt"]);
+    std::fs::write(root.join("a.txt"), "one\nTHREE\n").unwrap();
+    let index_vs_worktree = load_pair_patch(
+        &root,
+        &pair(DiffSide::Index, DiffSide::WorkTree),
+        &file,
+        None,
+    )
+    .unwrap();
+    assert_eq!(changed_text(&index_vs_worktree), ["-TWO", "+THREE"]);
+
+    // Rev vs index (`--cached`).
+    let staged = load_pair_patch(
+        &root,
+        &pair(DiffSide::Rev(head.clone()), DiffSide::Index),
+        &file,
+        None,
+    )
+    .unwrap();
+    assert_eq!(changed_text(&staged), ["-two", "+TWO"]);
+
+    // Rev vs rev over two commits.
+    commit_file(&root, "b.txt", "x\ny\n", "b", 1_704_067_260);
+    let first = rev(&root, "HEAD");
+    std::fs::write(root.join("b.txt"), "x\n").unwrap();
+    git_ok(&root, &["add", "b.txt"]);
+    commit_at(&root, "b changed", 1_704_067_320);
+    let second = rev(&root, "HEAD");
+    assert_ne!(first, second);
+    let tree_to_tree = load_pair_patch(
+        &root,
+        &pair(DiffSide::Rev(first), DiffSide::Rev(second)),
+        &path("b.txt"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(changed_text(&tree_to_tree), ["-y"]);
+
+    // Empty vs rev reads a whole file as additions.
+    let added = load_pair_patch(
+        &root,
+        &pair(DiffSide::Empty, DiffSide::Rev(head)),
+        &path("a.txt"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(changed_text(&added), ["+one", "+two"]);
+
+    // Empty vs index (a staged new file) uses the empty tree.
+    std::fs::write(root.join("fresh.txt"), "hello\n").unwrap();
+    git_ok(&root, &["add", "fresh.txt"]);
+    let new_file = load_pair_patch(
+        &root,
+        &pair(DiffSide::Empty, DiffSide::Index),
+        &path("fresh.txt"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(changed_text(&new_file), ["+hello"]);
+
+    // Empty vs work tree (untracked) needs `--no-index`, which exits 1 when
+    // the file differs. That exit code must not be treated as a failure.
+    std::fs::write(root.join("loose.txt"), "loose\n").unwrap();
+    let untracked = load_pair_patch(
+        &root,
+        &pair(DiffSide::Empty, DiffSide::WorkTree),
+        &path("loose.txt"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(changed_text(&untracked), ["+loose"]);
+}
+
+#[test]
+fn pair_patch_handles_renames_on_both_sides_of_a_revision_pair() {
+    let _iso = isolate();
+    if !require_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_repo(&root);
+    commit_file(&root, "old.txt", "one\ntwo\n", "init", 1_704_067_200);
+    let base = rev(&root, "HEAD");
+    git_ok(&root, &["mv", "old.txt", "new.txt"]);
+    std::fs::write(root.join("new.txt"), "one\ntwo\nthree\n").unwrap();
+    let old_path = path("old.txt");
+    let new_path = path("new.txt");
+
+    // Staged rename: both paths must reach git so it can pair them.
+    git_ok(&root, &["add", "-A"]);
+    let staged = load_pair_patch(
+        &root,
+        &pair(DiffSide::Rev(base.clone()), DiffSide::Index),
+        &new_path,
+        Some(&old_path),
+    )
+    .unwrap();
+    assert_eq!(changed_text(&staged), ["+three"]);
+
+    // Unstaged rename (new path not in the index) is diffed as a blob.
+    git_ok(&root, &["reset", "-q"]);
+    git_ok(&root, &["checkout", "-q", "--", "old.txt"]);
+    let unstaged = load_pair_patch(
+        &root,
+        &pair(DiffSide::Rev(base.clone()), DiffSide::WorkTree),
+        &new_path,
+        Some(&old_path),
+    )
+    .unwrap();
+    assert_eq!(changed_text(&unstaged), ["+three"]);
+
+    // Committed rename shows the same lines through two trees.
+    git_ok(&root, &["rm", "-q", "old.txt"]);
+    git_ok(&root, &["add", "-A"]);
+    commit_at(&root, "rename", 1_704_067_260);
+    let head = rev(&root, "HEAD");
+    let committed = load_pair_patch(
+        &root,
+        &pair(DiffSide::Rev(base), DiffSide::Rev(head)),
+        &new_path,
+        Some(&old_path),
+    )
+    .unwrap();
+    assert_eq!(changed_text(&committed), ["+three"]);
+}
+
+#[test]
+fn pair_patch_diffs_a_file_over_the_whole_file_cap() {
+    let _iso = isolate();
+    if !require_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_repo(&root);
+    let base: String = (1..=12_000).map(|n| format!("line {n}\n")).collect();
+    commit_file(&root, "big.txt", &base, "init", 1_704_067_200);
+    let head = rev(&root, "HEAD");
+    let changed = base.replace("line 6000\n", "line 6000 changed\n");
+    std::fs::write(root.join("big.txt"), &changed).unwrap();
+    let file = path("big.txt");
+    let side = rex_explorer_core::git::diff::load_side(&root, &DiffSide::WorkTree, &file).unwrap();
+    assert!(side.truncated, "fixture must exceed the whole-file cap");
+
+    let patch = load_pair_patch(
+        &root,
+        &pair(DiffSide::Rev(head.clone()), DiffSide::WorkTree),
+        &file,
+        None,
+    )
+    .unwrap();
+    assert!(!patch.truncated);
+    assert_eq!(patch.parsed.hunks.len(), 1);
+    assert_eq!(changed_text(&patch), ["-line 6000", "+line 6000 changed"]);
+    assert_eq!(
+        patch.parsed.hunks[0].lines.len(),
+        8,
+        "one change plus three context lines each side"
+    );
+
+    // Staged side of the same file goes through `--cached`.
+    git_ok(&root, &["add", "big.txt"]);
+    let staged = load_pair_patch(
+        &root,
+        &pair(DiffSide::Rev(head), DiffSide::Index),
+        &file,
+        None,
+    )
+    .unwrap();
+    assert_eq!(changed_text(&staged).len(), 2);
+}
+
+#[test]
+fn pair_patch_truncation_drops_the_partial_hunk() {
+    let _iso = isolate();
+    if !require_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_repo(&root);
+    // Two far-apart changed regions in a big enough file to overflow 4 MiB of
+    // diff text: each region is one huge line.
+    let filler = "x\n".repeat(10_000);
+    let old = format!(
+        "{filler}{}\n{filler}{}\n",
+        "a".repeat(2_500_000),
+        "b".repeat(2_500_000)
+    );
+    let new = format!(
+        "{filler}{}\n{filler}{}\n",
+        "A".repeat(2_500_000),
+        "B".repeat(2_500_000)
+    );
+    std::fs::write(root.join("huge.txt"), old).unwrap();
+    git_ok(&root, &["add", "huge.txt"]);
+    commit_at(&root, "huge", 1_704_067_200);
+    let head = rev(&root, "HEAD");
+    std::fs::write(root.join("huge.txt"), new).unwrap();
+
+    let patch = load_pair_patch(
+        &root,
+        &pair(DiffSide::Rev(head), DiffSide::WorkTree),
+        &path("huge.txt"),
+        None,
+    )
+    .unwrap();
+    assert!(patch.truncated, "output must hit the patch cap");
+    for hunk in &patch.parsed.hunks {
+        assert!(
+            hunk.lines
+                .iter()
+                .filter(|l| matches!(l.origin, ' ' | '-'))
+                .count()
+                == hunk.old_count as usize,
+            "truncated hunk must be dropped, not shown half-parsed"
+        );
+    }
 }

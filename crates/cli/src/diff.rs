@@ -17,7 +17,7 @@ pub use rex_explorer_core::git::diff::{DiffPair, DiffSide};
 use rex_explorer_core::git::diff::{load_side, load_side_with_timeout};
 use rex_explorer_core::git::exec::GitCommand;
 use rex_explorer_core::git::patch::{
-    LineRef, LoadedPatch, ParsedDiff, PatchSource, WholeFileReason, load_patch,
+    LineRef, LoadedPatch, ParsedDiff, PatchSource, WholeFileReason, load_pair_patch, load_patch,
 };
 use rex_explorer_core::git::repo::{Oid, RepoPath};
 
@@ -313,6 +313,7 @@ fn build_patch_diff(
     old_rel: Option<String>,
 ) -> (Option<FileDiff>, PatchView) {
     let hash = loaded.hash;
+    let truncated = loaded.truncated;
     let mut parsed = loaded.parsed;
     if old_rel.is_some() {
         parsed.whole_file = Some(WholeFileReason::RenameOrCopy);
@@ -323,6 +324,55 @@ fn build_patch_diff(
         let patch = PatchView::new(source, hash, Some(reason), parsed, Vec::new(), Vec::new());
         return (Some(file), patch);
     }
+    let HunkRows {
+        mut lines,
+        mut rows,
+        changed,
+        additions,
+        deletions,
+    } = hunk_rows(&parsed);
+    if truncated {
+        // Output stopped at the patch cap. The hunks that arrived are real,
+        // so show them, but a line action would re-read the same clipped
+        // output: keep the selection inert and say why.
+        lines.push(summary_row(WholeFileReason::Large.message()));
+        rows.push(PatchRow::Other);
+    }
+    let note = truncated.then_some(WholeFileReason::Large);
+    let patch = PatchView::new(source, hash, note, parsed, rows, changed);
+    if lines.is_empty() {
+        return (None, patch);
+    }
+    let file = FileDiff {
+        rel: rel.to_string(),
+        old_rel,
+        lines,
+        additions,
+        deletions,
+    };
+    (Some(file), patch)
+}
+
+fn summary_row(text: &str) -> DiffLine {
+    DiffLine {
+        kind: DiffKind::Summary,
+        old_no: None,
+        new_no: None,
+        text: text.to_string(),
+    }
+}
+
+/// Display rows built from parsed git hunks. Shared by the patch view and by
+/// read-only revision views, which have no action state.
+struct HunkRows {
+    lines: Vec<DiffLine>,
+    rows: Vec<PatchRow>,
+    changed: Vec<LineRef>,
+    additions: usize,
+    deletions: usize,
+}
+
+fn hunk_rows(parsed: &ParsedDiff) -> HunkRows {
     let mut lines = Vec::new();
     let mut rows = Vec::new();
     let mut changed = Vec::new();
@@ -421,19 +471,13 @@ fn build_patch_diff(
             }
         }
     }
-    if lines.is_empty() {
-        let patch = PatchView::new(source, hash, None, parsed, rows, changed);
-        return (None, patch);
-    }
-    let file = FileDiff {
-        rel: rel.to_string(),
-        old_rel,
+    HunkRows {
         lines,
+        rows,
+        changed,
         additions,
         deletions,
-    };
-    let patch = PatchView::new(source, hash, None, parsed, rows, changed);
-    (Some(file), patch)
+    }
 }
 
 /// Load a tracked work-tree diff from git and build both the display rows and
@@ -466,7 +510,7 @@ pub fn load_placeholder_diff(
     source: PatchSource,
     reason: WholeFileReason,
 ) -> Result<DiffLoad, GitError> {
-    let file = diff_pair(root, pair, path, old_path, context)?;
+    let file = pair_file_diff(root, pair, path, old_path, context)?;
     Ok(DiffLoad {
         file,
         patch: Some(PatchView::placeholder(source, reason)),
@@ -481,8 +525,99 @@ pub fn load_revision_diff(
     old_path: Option<&RepoPath>,
     context: Option<usize>,
 ) -> Result<DiffLoad, GitError> {
-    let file = diff_pair(root, pair, path, old_path, context)?;
+    let file = pair_file_diff(root, pair, path, old_path, context)?;
     Ok(DiffLoad { file, patch: None })
+}
+
+/// Rows for a pair: whole-file via `similar`, unless a side hit the 64 KiB
+/// read cap. A file too large to load whole still gets a real diff, because
+/// `git diff` returns only the changed lines plus three lines of context.
+fn pair_file_diff(
+    root: &Path,
+    pair: &DiffPair,
+    path: &RepoPath,
+    old_path: Option<&RepoPath>,
+    context: Option<usize>,
+) -> Result<Option<FileDiff>, GitError> {
+    let loaded = diff_pair_sides(root, pair, path, old_path, context)?;
+    if !loaded.truncated {
+        return Ok(loaded.file);
+    }
+    // A pair git cannot name (for example a rename whose old path is gone)
+    // must not turn the whole view into an error: fall back to the summary.
+    let loaded = match load_pair_patch(root, pair, path, old_path) {
+        Ok(patch) => Some(patch),
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                path = %path.display_lossy(),
+                pair = ?pair,
+                "pair diff unavailable; showing a summary row"
+            );
+            None
+        }
+    };
+    let diff = loaded.and_then(|patch| read_only_file_diff(patch, path, old_path));
+    Ok(Some(diff.unwrap_or_else(|| {
+        summary_diff(
+            path.display_lossy(),
+            old_path
+                .filter(|old| *old != path)
+                .map(|old| old.display_lossy()),
+            OVERSIZE_SUMMARY,
+        )
+    })))
+}
+
+const OVERSIZE_SUMMARY: &str = "file larger than 64 KiB — not shown";
+
+/// Rows for a read-only view built from parsed git hunks. Real hunks win over
+/// a whole-file header flag: a rename or mode change that also edits text
+/// still shows its lines. Without any hunk, one summary row explains why, and
+/// no output at all means the sides are identical.
+fn read_only_file_diff(
+    loaded: LoadedPatch,
+    path: &RepoPath,
+    old_path: Option<&RepoPath>,
+) -> Option<FileDiff> {
+    let LoadedPatch {
+        parsed, truncated, ..
+    } = loaded;
+    let rel = path.display_lossy();
+    let old_rel = old_path
+        .filter(|old| *old != path)
+        .map(|old| old.display_lossy());
+    let mut rows = hunk_rows(&parsed);
+    if truncated {
+        rows.lines.push(summary_row(READ_ONLY_TRUNCATED));
+    }
+    if rows.lines.is_empty() {
+        let reason = parsed.whole_file?;
+        return Some(summary_diff(rel, old_rel, read_only_summary(reason)));
+    }
+    Some(FileDiff {
+        rel,
+        old_rel,
+        lines: rows.lines,
+        additions: rows.additions,
+        deletions: rows.deletions,
+    })
+}
+
+const READ_ONLY_TRUNCATED: &str = "diff larger than 4 MiB — earlier hunks only";
+
+/// Reason text for views without staging actions.
+fn read_only_summary(reason: WholeFileReason) -> &'static str {
+    match reason {
+        WholeFileReason::Binary => "binary file",
+        WholeFileReason::Large => READ_ONLY_TRUNCATED,
+        WholeFileReason::ModeOnly => "mode change only",
+        WholeFileReason::RenameOrCopy => "rename/copy — no content change",
+        WholeFileReason::Submodule => "submodule",
+        WholeFileReason::Conflicted => "conflicted file",
+        WholeFileReason::Untracked => "untracked file",
+        WholeFileReason::NoTextHunks => "no text changes",
+    }
 }
 
 fn looks_binary(bytes: &[u8]) -> bool {
@@ -618,8 +753,9 @@ fn summary_diff(rel: String, old_rel: Option<String>, text: &str) -> FileDiff {
 }
 
 /// Diff one file between a [`DiffPair`]'s sides. Returns `Ok(None)` when the
-/// two sides are identical. Binary and over-limit files return a single
-/// summary row. `old_path` carries the previous path for renames.
+/// two sides are identical. Binary files return a single summary row. A side
+/// over the 64 KiB read cap is diffed with `git diff` instead (see
+/// [`pair_file_diff`]). `old_path` carries the previous path for renames.
 pub fn diff_pair(
     root: &Path,
     pair: &DiffPair,
@@ -627,6 +763,23 @@ pub fn diff_pair(
     old_path: Option<&RepoPath>,
     context: Option<usize>,
 ) -> Result<Option<FileDiff>, GitError> {
+    pair_file_diff(root, pair, path, old_path, context)
+}
+
+struct SideDiff {
+    file: Option<FileDiff>,
+    /// At least one side hit the 64 KiB read cap, so the whole-file compare
+    /// could not decide whether the sides differ.
+    truncated: bool,
+}
+
+fn diff_pair_sides(
+    root: &Path,
+    pair: &DiffPair,
+    path: &RepoPath,
+    old_path: Option<&RepoPath>,
+    context: Option<usize>,
+) -> Result<SideDiff, GitError> {
     let old_side_path = old_path.unwrap_or(path);
     let old = load_side(root, &pair.old, old_side_path)?;
     let new = load_side(root, &pair.new, path)?;
@@ -635,17 +788,22 @@ pub fn diff_pair(
         .filter(|old| *old != path)
         .map(|old| old.display_lossy());
     if looks_binary(&old.bytes) || looks_binary(&new.bytes) {
-        return Ok(Some(summary_diff(rel, old_rel, "binary file")));
+        return Ok(SideDiff {
+            file: Some(summary_diff(rel, old_rel, "binary file")),
+            truncated: false,
+        });
     }
     if old.truncated || new.truncated {
-        return Ok(Some(summary_diff(
-            rel,
-            old_rel,
-            "file larger than 64 KiB — not shown",
-        )));
+        return Ok(SideDiff {
+            file: None,
+            truncated: true,
+        });
     }
     if old.bytes == new.bytes {
-        return Ok(None);
+        return Ok(SideDiff {
+            file: None,
+            truncated: false,
+        });
     }
     let old_text = String::from_utf8_lossy(&old.bytes);
     let new_text = String::from_utf8_lossy(&new.bytes);
@@ -653,7 +811,10 @@ pub fn diff_pair(
     if let Some(diff) = diff.as_mut() {
         diff.old_rel = old_rel;
     }
-    Ok(diff)
+    Ok(SideDiff {
+        file: diff,
+        truncated: false,
+    })
 }
 
 /// Legacy Tab2 entry point: diff the file at `path` against its HEAD blob
@@ -1290,5 +1451,263 @@ mod tests {
         );
         patch.set_cursor_hunk(0);
         assert_eq!(patch.cursor, Some(LineRef { hunk: 0, line: 1 }));
+    }
+}
+
+#[cfg(test)]
+mod over_cap_tests {
+    use super::*;
+
+    fn git_ok() -> bool {
+        std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    fn run_git(root: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.email=t@example.com", "-c", "user.name=T"])
+            .current_dir(root)
+            .args(args)
+            .output()
+            .expect("git must run");
+        assert!(out.status.success(), "git {args:?} failed: {out:?}");
+    }
+
+    fn rev(root: &Path, name: &str) -> Oid {
+        let out = std::process::Command::new("git")
+            .current_dir(root)
+            .args(["rev-parse", name])
+            .output()
+            .unwrap();
+        Oid::new(String::from_utf8_lossy(&out.stdout).trim()).unwrap()
+    }
+
+    fn numbered(count: usize) -> String {
+        (1..=count).map(|n| format!("line {n}\n")).collect()
+    }
+
+    const CHANGED: &str = "line 6000";
+
+    fn has_line(file: &FileDiff, kind: DiffKind, text: &str) -> bool {
+        file.lines
+            .iter()
+            .any(|line| line.kind == kind && line.text == text)
+    }
+
+    #[test]
+    fn revision_diff_shows_hunks_for_a_file_over_the_read_cap() {
+        if !git_ok() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        run_git(root, &["init"]);
+        let base = numbered(12_000);
+        std::fs::write(root.join("big.txt"), &base).unwrap();
+        run_git(root, &["add", "."]);
+        run_git(root, &["commit", "-m", "base"]);
+        let first = rev(root, "HEAD");
+        std::fs::write(
+            root.join("big.txt"),
+            base.replace(CHANGED, "line 6000 edited"),
+        )
+        .unwrap();
+        run_git(root, &["add", "."]);
+        run_git(root, &["commit", "-m", "edit"]);
+        let second = rev(root, "HEAD");
+        let path = RepoPath::new("big.txt").unwrap();
+
+        let load = load_revision_diff(
+            root,
+            &DiffPair {
+                old: DiffSide::Rev(first),
+                new: DiffSide::Rev(second),
+            },
+            &path,
+            None,
+            None,
+        )
+        .unwrap();
+        let file = load.file.expect("a real diff, not a summary");
+        let text: Vec<_> = file.lines.iter().map(|line| line.text.as_str()).collect();
+        assert!(has_line(&file, DiffKind::Removed, "line 6000"), "{text:?}");
+        assert!(
+            has_line(&file, DiffKind::Added, "line 6000 edited"),
+            "{text:?}"
+        );
+        assert!(
+            !text.iter().any(|line| line.contains("not shown")),
+            "{text:?}"
+        );
+        assert!(load.patch.is_none(), "revision views carry no patch state");
+    }
+
+    #[test]
+    fn over_cap_work_tree_file_keeps_hunk_actions_when_they_fit() {
+        if !git_ok() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        run_git(root, &["init"]);
+        let base = numbered(12_000);
+        std::fs::write(root.join("big.txt"), &base).unwrap();
+        run_git(root, &["add", "."]);
+        run_git(root, &["commit", "-m", "base"]);
+        std::fs::write(
+            root.join("big.txt"),
+            base.replace(CHANGED, "line 6000 edited"),
+        )
+        .unwrap();
+        let path = RepoPath::new("big.txt").unwrap();
+
+        let load = load_patch_diff(root, PatchSource::Unstaged, &path, None).unwrap();
+        let file = load.file.expect("diff rows");
+        let text: Vec<_> = file.lines.iter().map(|line| line.text.as_str()).collect();
+        assert!(has_line(&file, DiffKind::Removed, "line 6000"), "{text:?}");
+        assert!(
+            has_line(&file, DiffKind::Added, "line 6000 edited"),
+            "{text:?}"
+        );
+        let patch = load.patch.expect("patch view");
+        assert_eq!(
+            patch.whole_file, None,
+            "a diff that fits stays line-actionable"
+        );
+        assert!(patch.has_hunks());
+    }
+
+    #[test]
+    fn over_cap_pair_git_cannot_name_falls_back_to_a_summary_row() {
+        if !git_ok() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        run_git(root, &["init"]);
+        run_git(root, &["commit", "-q", "--allow-empty", "-m", "empty"]);
+        let head = rev(root, "HEAD");
+        std::fs::write(root.join("moved.txt"), numbered(12_000)).unwrap();
+        let path = RepoPath::new("moved.txt").unwrap();
+        let old_path = RepoPath::new("gone.txt").unwrap();
+
+        // The old path never existed in HEAD, so the blob form git needs for
+        // an over-cap rename fails. The view must still render one row.
+        let load = load_revision_diff(
+            root,
+            &DiffPair {
+                old: DiffSide::Rev(head),
+                new: DiffSide::WorkTree,
+            },
+            &path,
+            Some(&old_path),
+            None,
+        )
+        .unwrap();
+        let file = load.file.expect("summary row, not an error");
+        assert_eq!(file.lines.len(), 1);
+        assert_eq!(file.lines[0].kind, DiffKind::Summary);
+        assert_eq!(file.lines[0].text, OVERSIZE_SUMMARY);
+        assert_eq!(file.old_rel.as_deref(), Some("gone.txt"));
+    }
+
+    #[test]
+    fn untracked_over_cap_file_still_shows_its_content() {
+        if !git_ok() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        run_git(root, &["init"]);
+        run_git(root, &["commit", "-q", "--allow-empty", "-m", "empty"]);
+        let base = numbered(12_000);
+        std::fs::write(root.join("loose.txt"), &base).unwrap();
+        let path = RepoPath::new("loose.txt").unwrap();
+        let load = load_placeholder_diff(
+            root,
+            &DiffPair {
+                old: DiffSide::Empty,
+                new: DiffSide::WorkTree,
+            },
+            &path,
+            None,
+            Some(3),
+            PatchSource::Unstaged,
+            WholeFileReason::Untracked,
+        )
+        .unwrap();
+        let file = load.file.expect("rows for an untracked file");
+        assert_eq!(file.additions, 12_000);
+        assert_eq!(file.deletions, 0);
+        assert!(
+            file.lines.iter().any(|line| line.text == "line 6000"),
+            "content beyond the whole-file cap still renders"
+        );
+        let patch = load.patch.unwrap();
+        assert_eq!(patch.whole_file, Some(WholeFileReason::Untracked));
+        assert!(!patch.has_hunks());
+    }
+}
+
+#[cfg(test)]
+mod truncated_patch_tests {
+    use super::*;
+    use rex_explorer_core::git::patch::parse_diff;
+
+    fn loaded(raw: &[u8], truncated: bool) -> LoadedPatch {
+        LoadedPatch {
+            parsed: parse_diff(raw).unwrap(),
+            hash: "hash".into(),
+            truncated,
+        }
+    }
+
+    const TWO_HUNKS: &[u8] = b"diff --git a/f b/f\nindex 1..2 100644\n--- a/f\n+++ b/f\n@@ -1,2 +1,2 @@\n a\n-b\n+B\n@@ -10,2 +10,2 @@\n-x\n+X\n y\n";
+
+    #[test]
+    fn truncated_patch_keeps_hunks_shows_a_note_and_disables_line_actions() {
+        let (file, patch) = build_patch_diff(
+            PatchSource::Unstaged,
+            loaded(TWO_HUNKS, true),
+            "f.txt",
+            None,
+        );
+        let file = file.expect("rows");
+        assert_eq!(file.additions, 2);
+        assert_eq!(file.deletions, 2);
+        assert_eq!(file.lines.len(), patch.rows.len(), "rows stay 1:1");
+        assert_eq!(file.lines.last().unwrap().kind, DiffKind::Summary);
+        assert_eq!(
+            file.lines.last().unwrap().text,
+            WholeFileReason::Large.message()
+        );
+        assert_eq!(patch.whole_file, Some(WholeFileReason::Large));
+        assert!(!patch.has_hunks(), "line actions must be disabled");
+    }
+
+    #[test]
+    fn truncated_revision_view_appends_the_truncation_note() {
+        let path = RepoPath::new("f.txt").unwrap();
+        let file = read_only_file_diff(loaded(TWO_HUNKS, true), &path, None).expect("rows");
+        assert_eq!(file.lines.last().unwrap().kind, DiffKind::Summary);
+        assert!(file.lines.last().unwrap().text.contains("4 MiB"));
+        assert!(
+            file.lines.iter().any(|line| line.text == "B"),
+            "hunks that arrived still render"
+        );
+    }
+
+    #[test]
+    fn truncated_output_without_hunks_reports_the_cap_not_a_missing_diff() {
+        let raw = b"diff --git a/f b/f\nindex 1..2 100644\n--- a/f\n+++ b/f\n";
+        let mut patch = loaded(raw, true);
+        patch.parsed.whole_file = Some(WholeFileReason::Large);
+        let path = RepoPath::new("f.txt").unwrap();
+        let file = read_only_file_diff(patch, &path, None).expect("summary");
+        assert_eq!(file.lines.len(), 1);
+        assert!(file.lines[0].text.contains("4 MiB"), "{:?}", file.lines[0]);
     }
 }
