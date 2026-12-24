@@ -87,6 +87,7 @@ fn commit_json(row: &rex_explorer_storage::AgentCommit) -> Value {
         "cwd": row.cwd,
         "branch": row.branch,
         "recorded_at": row.recorded_at,
+        "line_ordinal": row.line_ordinal,
     })
 }
 

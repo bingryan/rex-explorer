@@ -257,9 +257,11 @@ read-only File Diff view; `b` goes back.
 Read-only compare of one transcript-attributed session's first commit
 parent against that worktree's working tree, using the same file list and
 diff preview components as Compare. The header reads
-`Session Changes · <agent> · <short session> · <short base>..HEAD`. The
-base is the parent of the earliest commit attributed to that session in
-that worktree; when the session has no attributed commit yet the body says
+`Session Changes · <agent> · <short session> · <short base>..HEAD`; a root
+commit diffs against git's empty tree and says `from the first commit`.
+The base is the parent of the chronologically earliest commit attributed to
+that session in that worktree (ordered by transcript line ordinal, not
+SHA); when the session has no attributed commit yet the body says
 `no tracked commits for this session`. `Enter` / `Open diff` opens the
 selected file in the read-only File Diff view; `b` / `Back` returns.
 
@@ -567,24 +569,39 @@ repository, and no commit author or email is ever used.**
   (`[<branch> <7-40 hex>] subject`, including `(root-commit)` and
   `[detached HEAD <sha>]`) into its transcript. The scanner reads only the
   transcript files the history scan already touches (Claude Code, omp,
-  Codex, droid), skips malformed lines, and keeps per-file byte offsets in
-  the current process, capped at 4 MiB per file per pass. It extracts
-  `(agent, session_id, cwd, sha, branch)` and resolves the abbreviated sha
-  and cwd to a worktree with bounded git commands.
+  Codex, droid), newest-modified first, and only files modified within the
+  last 90 days. One scan call has a 256 MiB global read budget and reads at
+  most 4 MiB per file per pass; offsets persist in `agent_meta` (and in
+  memory for the panel writer), so repeated calls resume until caught up.
+  Lines without `] ` or JSON-encoded `[` are skipped by a byte prefilter
+  before JSON parsing, lines over 1 MiB are never parsed, and malformed
+  lines are skipped. Each witness records `(agent, session_id, cwd, sha,
+  branch, line_ordinal)`; the abbreviated sha and cwd are resolved with
+  bounded git commands, and the resolved oid must start with the witnessed
+  text (a ref named like a short sha cannot steal it).
 - **Pane link**: the live pane records its transcript `session_id` next to
-  the existing `history_agent` and `cwd`. A witness attributes only when
-  exactly one pane matches the same agent, session id, and worktree; two
-  live panes for one session attribute to neither. Closed panes keep their
-  attribution and show as not live.
+  the existing `history_agent` and `cwd`. The `(agent, cwd)` lookup walks
+  only that agent kind's root (agents without a transcript source walk
+  nothing) and is cached in `SessionRefresh` with a 120 s TTL and 256
+  entries. A witness attributes only when exactly one pane matches the same
+  agent, session id, and worktree; two live panes for one session attribute
+  to neither. Closed panes keep their attribution and show as not live.
 - **Writer**: the panel leader's poll path (never the render thread) scans
   and writes witnesses and panes in its own background thread. Writes are
-  skipped when the witness+pane fingerprint is unchanged; pruning runs at
-  most hourly (commits older than 90 days, closed panes older than 7 days,
-  commits capped at the newest 5,000). Errors are logged and swallowed.
+  skipped when the witness+pane fingerprint is unchanged; in-memory
+  witnesses are capped at 5,000; pruning runs at most hourly (commits older
+  than 90 days, closed panes older than 7 days, commits capped at the
+  newest 5,000). Errors are logged and swallowed.
+- **Repository identity**: rows are keyed by the repository's common git
+  dir (`locate_worktree(...).common_dir`), not the worktree root. Two
+  clones with the same sha never share badges; linked worktrees share their
+  repository's rows. Worktree lookup keys and lookups are canonicalized.
 - **Workspace reads**: the workspace process reads the database only in its
   existing worker/refresh path, cached with a 2 s TTL keyed by
   `(repo_root, generation)`. A missing or unreadable database degrades to
-  no badges, never an error banner.
+  no badges, never an error banner; open/query failures are logged once per
+  process at warn. The palette/CLI block id for Session Changes is cleared
+  when the view is left.
 
 ## Agent-facing UI actions
 

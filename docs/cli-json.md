@@ -889,16 +889,21 @@ commit's author or email.
   `{ "panes": [{ block_id, session_id, agent, cwd, worktree_path,
   repo_root, status, first_seen, last_seen, closed_at }] }`.
 - `agent commits --repo <path>` — transcript-witnessed commits for the
-  worktree root of `<path>`:
+  repository (common git dir) containing `<path>`:
   `{ "repo": "<root>", "commits": [{ repo_root, sha, agent, session_id,
-  block_id, cwd, branch, recorded_at }] }`. `block_id` is `null` until the
-  witness is linked to a pane.
+  block_id, cwd, branch, recorded_at, line_ordinal }] }`. `block_id` is
+  `null` until the witness is linked to a pane; `repo_root` is the common
+  git dir so linked worktrees share rows while separate clones stay
+  isolated; `line_ordinal` is the chronological transcript-line byte offset.
 - `agent attribution --repo <path> <sha>` — one commit's attribution and
   its pane:
   `{ "repo": "<root>", "sha": "<oid>", "attribution": { … } | null,
   "pane": { … } | null }`.
-- `agent sync` — scans the local agent transcripts once (Claude Code, omp,
-  Codex, droid; incremental byte offsets per process), records witnesses in
+- `agent sync` — scans agent transcripts newest-modified first (Claude
+  Code, omp, Codex, droid; only files modified in the last 90 days), with a
+  256 MiB global read budget per call, 4 MiB per file per pass, and a cheap
+  byte prefilter before JSON parsing. Offsets persist in `agent_meta`, so
+  repeated calls make progress until caught up. It records witnesses in
   SQLite, resolves them against known panes, and prunes hourly:
   `{ "witnesses": N, "attributed": M, "written": true|false, "pruned":
   true|false }`.
