@@ -2511,13 +2511,21 @@ pub const PANE_SESSION_TTL: Duration = Duration::from_secs(120);
 /// Upper bound for the cached pane lookups.
 pub const PANE_SESSION_CACHE_MAX: usize = 256;
 
+/// One pane asking for its transcript session id.
+#[derive(Debug, Clone)]
+pub(crate) struct PaneSessionQuery {
+    pub agent: String,
+    pub cwd: String,
+    pub block_id: String,
+}
+
 #[derive(Debug)]
 struct PaneSessionEntry {
-    value: Option<String>,
+    values: Vec<String>,
     checked_at: Instant,
 }
 
-/// Bounded, TTL-cached `(agent, cwd) -> transcript session id` lookup owned
+/// Bounded, TTL-cached `(agent, cwd) -> transcript session ids` lookup owned
 /// by the panel's session refresh (never a process-global static).
 #[derive(Debug, Default)]
 pub struct PaneSessionCache {
@@ -2532,23 +2540,85 @@ impl PaneSessionCache {
         Self::default()
     }
 
-    /// Look up a pane's transcript session id using the default transcript
-    /// roots, caching hits and misses for [`PANE_SESSION_TTL`].
-    pub fn lookup(&mut self, agent: &str, cwd: &str) -> Option<String> {
+    /// Resolve session ids for one poll's panes using the default transcript
+    /// roots, caching transcript walks per `(agent, cwd)` for
+    /// [`PANE_SESSION_TTL`].
+    pub(crate) fn resolve(&mut self, queries: &[PaneSessionQuery]) -> Vec<Option<String>> {
         let roots = HistoryRoots::default_roots();
-        self.lookup_in(&roots, agent, cwd)
+        self.resolve_in(&roots, queries)
     }
 
+    #[cfg(test)]
     pub(crate) fn lookup_in(
         &mut self,
         roots: &HistoryRoots,
         agent: &str,
         cwd: &str,
+        block_id: &str,
     ) -> Option<String> {
+        let queries = [PaneSessionQuery {
+            agent: agent.to_string(),
+            cwd: cwd.to_string(),
+            block_id: block_id.to_string(),
+        }];
+        self.resolve_in(roots, &queries).pop().flatten()
+    }
+
+    /// Resolve transcript session ids for a batch of panes. A session whose
+    /// id tail matches a pane's block id belongs to that pane; panes left
+    /// over fall back to the newest session for their `(agent, cwd)` only
+    /// when no other pane already claimed it — otherwise they get `None`
+    /// rather than sharing one session.
+    pub(crate) fn resolve_in(
+        &mut self,
+        roots: &HistoryRoots,
+        queries: &[PaneSessionQuery],
+    ) -> Vec<Option<String>> {
+        let mut resolved = vec![None; queries.len()];
+        let mut groups: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
+        for (index, query) in queries.iter().enumerate() {
+            groups
+                .entry((query.agent.as_str(), query.cwd.as_str()))
+                .or_default()
+                .push(index);
+        }
+        let mut ordered: Vec<((&str, &str), Vec<usize>)> = groups.into_iter().collect();
+        ordered.sort_by(|left, right| left.0.cmp(&right.0));
+        for ((agent, cwd), mut indices) in ordered {
+            let candidates = self.candidates_in(roots, agent, cwd);
+            indices.sort_by(|left, right| queries[*left].block_id.cmp(&queries[*right].block_id));
+            let mut claimed: HashSet<String> = HashSet::new();
+            let mut unmatched = Vec::new();
+            for index in indices {
+                let block_id = queries[index].block_id.as_str();
+                let matched = candidates
+                    .iter()
+                    .find(|session| session_belongs_to_block(session, block_id));
+                match matched {
+                    Some(session) => {
+                        if claimed.insert(session.clone()) {
+                            resolved[index] = Some(session.clone());
+                        }
+                    }
+                    None => unmatched.push(index),
+                }
+            }
+            for index in unmatched {
+                if let Some(newest) = candidates.first()
+                    && claimed.insert(newest.clone())
+                {
+                    resolved[index] = Some(newest.clone());
+                }
+            }
+        }
+        resolved
+    }
+
+    fn candidates_in(&mut self, roots: &HistoryRoots, agent: &str, cwd: &str) -> Vec<String> {
         let key = (agent.to_string(), cwd.to_string());
         if let Some(entry) = self.entries.get(&key) {
             if entry.checked_at.elapsed() < PANE_SESSION_TTL {
-                return entry.value.clone();
+                return entry.values.clone();
             }
             self.entries.remove(&key);
             self.order.retain(|existing| existing != &key);
@@ -2557,11 +2627,11 @@ impl PaneSessionCache {
         {
             self.lookups += 1;
         }
-        let value = pane_session_id_in(roots, agent, cwd);
+        let values = pane_session_ids_in(roots, agent, cwd);
         self.entries.insert(
             key.clone(),
             PaneSessionEntry {
-                value: value.clone(),
+                values: values.clone(),
                 checked_at: Instant::now(),
             },
         );
@@ -2571,7 +2641,7 @@ impl PaneSessionCache {
                 self.entries.remove(&oldest);
             }
         }
-        value
+        values
     }
 
     #[cfg(test)]
@@ -2587,21 +2657,39 @@ fn has_transcript_source(kind: AgentKind) -> bool {
     )
 }
 
-/// Newest transcript session id for a live pane with `(agent, cwd)`,
-/// matching the same agent+cwd pairing `live_session_detail` uses. Only
-/// walks the transcript root of the wanted agent kind.
-fn pane_session_id_in(roots: &HistoryRoots, agent: &str, cwd: &str) -> Option<String> {
-    let kind = AgentKind::from_key(agent)?;
-    if !has_transcript_source(kind) {
-        return None;
+/// Whether a transcript session id was created by `block_id`: omp ids end
+/// with the block UUID's leading 8 hex chars after the last `_`.
+pub(crate) fn session_belongs_to_block(session_id: &str, block_id: &str) -> bool {
+    let normalized = block_id.strip_prefix("block:").unwrap_or(block_id).trim();
+    let prefix: String = normalized.chars().take(8).collect();
+    if prefix.len() != 8 || !prefix.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return false;
     }
+    let prefix = prefix.to_ascii_lowercase();
+    let Some((_, tail)) = session_id.rsplit_once('_') else {
+        return false;
+    };
+    tail.to_ascii_lowercase().starts_with(&prefix)
+}
+
+/// Transcript session ids for a live pane with `(agent, cwd)`, newest
+/// modified first, matching the same agent+cwd pairing `live_session_detail`
+/// uses. Only walks the transcript root of the wanted agent kind.
+fn pane_session_ids_in(roots: &HistoryRoots, agent: &str, cwd: &str) -> Vec<String> {
+    let Some(kind) = AgentKind::from_key(agent) else {
+        return Vec::new();
+    };
+    if !has_transcript_source(kind) {
+        return Vec::new();
+    }
+    let mut sessions = Vec::new();
     for (path, _, _) in agent_transcript_files(roots, kind).into_iter().take(200) {
         let (head_cwd, session_id) = transcript_head_facts(kind, &path);
-        if head_cwd.as_deref() == Some(cwd) {
-            return Some(session_id);
+        if head_cwd.as_deref() == Some(cwd) && !sessions.contains(&session_id) {
+            sessions.push(session_id);
         }
     }
-    None
+    sessions
 }
 
 #[cfg(test)]
@@ -4415,6 +4503,13 @@ mod tests {
 mod pane_session_cache_tests {
     use super::*;
 
+    fn write(path: &Path, contents: &str) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, contents).unwrap();
+    }
+
     fn roots(dir: &Path) -> HistoryRoots {
         HistoryRoots::new(
             dir.join("claude"),
@@ -4442,12 +4537,12 @@ mod pane_session_cache_tests {
         .unwrap();
         let mut cache = PaneSessionCache::new();
         assert_eq!(
-            cache.lookup_in(&roots, "claude", "/tmp/repo"),
+            cache.lookup_in(&roots, "claude", "/tmp/repo", "block-a"),
             Some("sess-a".to_string())
         );
         assert_eq!(cache.lookup_count(), 1);
         assert_eq!(
-            cache.lookup_in(&roots, "claude", "/tmp/repo"),
+            cache.lookup_in(&roots, "claude", "/tmp/repo", "block-a"),
             Some("sess-a".to_string())
         );
         assert_eq!(cache.lookup_count(), 1);
@@ -4466,9 +4561,107 @@ mod pane_session_cache_tests {
         assert!(has_transcript_source(AgentKind::Omp));
         assert!(has_transcript_source(AgentKind::Droid));
         let mut cache = PaneSessionCache::new();
-        assert_eq!(cache.lookup_in(&roots, "goose", "/tmp/repo"), None);
+        assert_eq!(
+            cache.lookup_in(&roots, "goose", "/tmp/repo", "block-a"),
+            None
+        );
         assert_eq!(cache.lookup_count(), 1);
-        assert_eq!(cache.lookup_in(&roots, "goose", "/tmp/repo"), None);
+        assert_eq!(
+            cache.lookup_in(&roots, "goose", "/tmp/repo", "block-a"),
+            None
+        );
         assert_eq!(cache.lookup_count(), 1);
+    }
+
+    #[test]
+    fn session_belongs_to_block_matches_omp_ids() {
+        assert!(session_belongs_to_block(
+            "2026-12-24T11-06-08-125Z_01a2a7ba-d17d-7432-b49c-7a0f2fb5c85d",
+            "block:01a2a7ba-cc98-760a-ab3f-126f7bf27129"
+        ));
+        assert!(!session_belongs_to_block(
+            "2026-12-24T11-06-08-125Z_01a2a7ba-d17d-7432-b49c-7a0f2fb5c85d",
+            "block:01a2a784-e450-7887-abdd-2b5494746e21"
+        ));
+        assert!(!session_belongs_to_block("sess-a", "block-a"));
+        assert!(!session_belongs_to_block("sess_a", "block-a"));
+        assert!(!session_belongs_to_block(
+            "2026..._xyz",
+            "block:nothex-1234"
+        ));
+    }
+
+    #[test]
+    fn tail_match_wins_and_other_panes_do_not_claim_the_same_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = roots(dir.path());
+        let cwd = "/tmp/repo";
+        let sessions = roots.omp_home.join("agent").join("sessions");
+        for name in [
+            "2026-12-24T11-06-08-125Z_01a2a7ba-d17d-7432-b49c-7a0f2fb5c85d.jsonl",
+            "2026-12-24T11-00-00-000Z_01a2a784-e450-7887-abdd-2b5494746e21.jsonl",
+        ] {
+            write(
+                &sessions.join(name),
+                &format!("{{\"type\":\"session\",\"cwd\":\"{cwd}\"}}\n"),
+            );
+        }
+        let mut cache = PaneSessionCache::new();
+        let queries = vec![
+            PaneSessionQuery {
+                agent: "omp".to_string(),
+                cwd: cwd.to_string(),
+                block_id: "block:01a2a7ba-cc98-760a-ab3f-126f7bf27129".to_string(),
+            },
+            PaneSessionQuery {
+                agent: "omp".to_string(),
+                cwd: cwd.to_string(),
+                block_id: "block:01a2a784-e450-7887-abdd-2b5494746e21".to_string(),
+            },
+            PaneSessionQuery {
+                agent: "omp".to_string(),
+                cwd: cwd.to_string(),
+                block_id: "block:01a2ffff-0000-7000-8000-000000000000".to_string(),
+            },
+        ];
+        let resolved = cache.resolve_in(&roots, &queries);
+        assert_eq!(
+            resolved[0].as_deref(),
+            Some("2026-12-24T11-06-08-125Z_01a2a7ba-d17d-7432-b49c-7a0f2fb5c85d")
+        );
+        assert_eq!(
+            resolved[1].as_deref(),
+            Some("2026-12-24T11-00-00-000Z_01a2a784-e450-7887-abdd-2b5494746e21")
+        );
+        assert_eq!(resolved[2], None);
+    }
+
+    #[test]
+    fn two_panes_without_tail_matches_share_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = roots(dir.path());
+        let path = dir.path().join("claude/proj/sess-a.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            "{\"type\":\"user\",\"cwd\":\"/tmp/repo\",\"message\":{\"content\":\"hi\"}}\n",
+        )
+        .unwrap();
+        let mut cache = PaneSessionCache::new();
+        let queries = vec![
+            PaneSessionQuery {
+                agent: "claude".to_string(),
+                cwd: "/tmp/repo".to_string(),
+                block_id: "block-first".to_string(),
+            },
+            PaneSessionQuery {
+                agent: "claude".to_string(),
+                cwd: "/tmp/repo".to_string(),
+                block_id: "block-second".to_string(),
+            },
+        ];
+        let resolved = cache.resolve_in(&roots, &queries);
+        assert_eq!(resolved[0].as_deref(), Some("sess-a"));
+        assert_eq!(resolved[1], None);
     }
 }

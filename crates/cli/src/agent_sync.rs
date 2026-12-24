@@ -518,11 +518,27 @@ fn sync_transcripts_with_limits(
                 }
             }
         }
-        let pending: Vec<WitnessKey> = state.pending.drain().collect();
-        for key in pending {
-            if let Some(witness) = state.witnesses.get(&key) {
-                repo.record_commit(&witness_commit(witness))?;
-            }
+        let mut pending: Vec<CommitWitness> = state
+            .pending
+            .drain()
+            .filter_map(|key| state.witnesses.get(&key).cloned())
+            .collect();
+        pending.sort_by(|left, right| {
+            (
+                left.recorded_at,
+                left.line_ordinal,
+                left.agent.as_str(),
+                left.session_id.as_str(),
+            )
+                .cmp(&(
+                    right.recorded_at,
+                    right.line_ordinal,
+                    right.agent.as_str(),
+                    right.session_id.as_str(),
+                ))
+        });
+        for witness in &pending {
+            repo.record_commit(&witness_commit(witness))?;
         }
         state.fingerprint = Some(fingerprint);
         repo.meta_set(FINGERPRINT_KEY, &fingerprint.to_string())?;
@@ -1131,6 +1147,89 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(row.block_id.as_deref(), Some("block-a"));
+    }
+
+    #[test]
+    fn repeated_syncs_keep_the_first_witness_without_flipping() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = roots(dir.path());
+        let (repo, sha) = test_repo(dir.path());
+        let cwd = repo.display().to_string();
+        let location = locate_worktree(&repo).unwrap();
+        let repo_root = location.common_dir.display().to_string();
+        let db = open_test_db(dir.path());
+        let now = 1_700_000_000i64;
+
+        write_claude_witness(dir.path(), "sess-a.jsonl", &cwd, &sha);
+        let mut first_state = AgentSyncState::new();
+        let first = sync_transcripts(&db, &roots, &mut first_state, None, now).unwrap();
+        assert!(first.written);
+        assert_eq!(first.witnesses, 1);
+        let first_row = db
+            .agent_repo()
+            .attribution(&repo_root, &sha)
+            .unwrap()
+            .unwrap();
+        assert_eq!(first_row.session_id, "sess-a");
+
+        // A second session later witnesses the same commit; the stored row
+        // must stay with the first witness instead of flipping.
+        write_claude_witness(dir.path(), "sess-b.jsonl", &cwd, &sha);
+        let mut second_state = AgentSyncState::new();
+        let second = sync_transcripts(&db, &roots, &mut second_state, None, now + 10).unwrap();
+        assert!(second.written);
+        assert_eq!(second.witnesses, 1);
+        let second_row = db
+            .agent_repo()
+            .attribution(&repo_root, &sha)
+            .unwrap()
+            .unwrap();
+        assert_eq!(second_row, first_row);
+    }
+
+    #[test]
+    fn pending_witnesses_record_earliest_transcript_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = roots(dir.path());
+        let (repo, sha) = test_repo(dir.path());
+        let cwd = repo.display().to_string();
+        let location = locate_worktree(&repo).unwrap();
+        let repo_root = location.common_dir.display().to_string();
+        let db = open_test_db(dir.path());
+        let now = 1_700_000_000i64;
+
+        let older = dir.path().join("claude/proj/sess-old.jsonl");
+        let newer = dir.path().join("claude/proj/sess-new.jsonl");
+        let line = format!(
+            "{{\"type\":\"user\",\"cwd\":\"{cwd}\",\"message\":{{\"content\":[{{\"type\":\"tool_result\",\"content\":\"[main {}] first\\n\"}}]}}}}\n",
+            &sha[..7]
+        );
+        write(&older, &line);
+        write(&newer, &line);
+        let recent = std::time::SystemTime::now();
+        std::fs::File::options()
+            .write(true)
+            .open(&older)
+            .unwrap()
+            .set_modified(recent - std::time::Duration::from_secs(2 * 86_400))
+            .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&newer)
+            .unwrap()
+            .set_modified(recent - std::time::Duration::from_secs(86_400))
+            .unwrap();
+
+        let mut state = AgentSyncState::new();
+        let outcome = sync_transcripts(&db, &roots, &mut state, None, now).unwrap();
+        assert!(outcome.written);
+        assert_eq!(outcome.witnesses, 2);
+        let row = db
+            .agent_repo()
+            .attribution(&repo_root, &sha)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.session_id, "sess-old");
     }
 
     #[test]

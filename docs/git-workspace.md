@@ -591,9 +591,14 @@ repository, and no commit author or email is ever used.**
   the existing `history_agent` and `cwd`. The `(agent, cwd)` lookup walks
   only that agent kind's root (agents without a transcript source walk
   nothing) and is cached in `SessionRefresh` with a 120 s TTL and 256
-  entries. A witness attributes only when exactly one pane matches the same
-  agent, session id, and worktree; two live panes for one session attribute
-  to neither. Closed panes keep their attribution and show as not live.
+  entries. A transcript whose session id tail matches the block's own id
+  wins over the newest session for `(agent, cwd)`; when several panes still
+  map to one session, only one claims it and the rest get none. A witness
+  attributes only when exactly one pane matches the same agent, session id,
+  and worktree; two live panes for one session attribute to neither.
+  Closed panes keep their attribution and show as not live. Stored
+  witnesses are first-witness-wins, and reusing a pane block for a new
+  session clears its old-session commit links.
 - **Writer**: the panel leader's poll path (never the render thread) scans
   and writes witnesses and panes in its own background thread. Only the
   **panel leader** records panes, so a second panel in the same session

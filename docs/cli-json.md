@@ -895,6 +895,12 @@ commit's author or email.
   `null` until the witness is linked to a pane; `repo_root` is the common
   git dir so linked worktrees share rows while separate clones stay
   isolated; `line_ordinal` is the chronological transcript-line byte offset.
+  Attribution is first-witness-wins: a later witness for the same
+  `(repo_root, sha)` keeps the stored `agent`, `session_id`, `cwd`,
+  `branch`, `recorded_at`, and `line_ordinal`, and only fills `block_id`
+  when it is `null`. Reusing a pane block for a new transcript session
+  clears `block_id` on commits attributed to that block under the old
+  session, so they re-resolve against current panes or stay unattributed.
 - `agent attribution --repo <path> <sha>` — one commit's attribution and
   its pane:
   `{ "repo": "<root>", "sha": "<oid>", "attribution": { … } | null,
@@ -912,9 +918,11 @@ commit's author or email.
   wall-clock deadline (checked inside the scan loop, before each file and
   chunk read) or 64 passes and reporting `remaining: true` if work is left.
   `witnesses` counts commits discovered in this call (not accumulated rows);
-  `scanned_bytes` counts transcript bytes read by the call. It records
-  witnesses in SQLite, resolves them against known panes on every call, and
-  prunes hourly:
+  `scanned_bytes` counts transcript bytes read by the call. Pending
+  witnesses are recorded deterministically in `(recorded_at,
+  line_ordinal, agent, session_id)` order so the earliest transcript
+  witness wins. It records witnesses in SQLite, resolves them against
+  known panes on every call, and prunes hourly:
   `{ "witnesses": N, "attributed": M, "written": true|false, "pruned":
   true|false, "remaining": true|false, "scanned_bytes": B }`. `written` is
   true when the fingerprint persisted in `agent_meta` changed (new
