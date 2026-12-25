@@ -517,7 +517,8 @@ mod tests {
         assert_eq!(lines.len(), dash + 4, "nothing after the verbatim argv");
         assert!(lines.contains(&"-b") && lines.contains(&"panel-block"));
         assert!(lines.contains(&"--split") && lines.contains(&"left"));
-        assert!(lines.contains(&"My pane"));
+        assert!(lines.contains(&"--label=My pane"), "{lines:?}");
+        assert!(lines.contains(&"--shell=none"), "{lines:?}");
         assert!(
             !logged.contains("should-not-run;"),
             "argv is not shell-interpreted"

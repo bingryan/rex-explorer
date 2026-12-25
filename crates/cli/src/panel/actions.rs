@@ -304,8 +304,8 @@ pub(crate) fn run_tab_argv(
         "-s".into(),
         session.into(),
         "--json".into(),
-        "--label".into(),
-        label.into(),
+        "--shell=none".into(),
+        format!("--label={label}").into(),
     ];
     if let Some(cwd) = cwd {
         args.push("--cwd".into());
@@ -1121,11 +1121,20 @@ mod tests {
                 "-s",
                 "session-1",
                 "--json",
-                "--label"
+                "--shell=none"
             ]
         );
         assert!(args.contains(&"--cwd".to_string()));
         assert!(args.contains(&"/tmp/repo".to_string()));
-        assert!(args.contains(&"My pane".to_string()));
+        assert!(args.contains(&"--label=My pane".to_string()));
+
+        // A label starting with '-' stays a value, never a flag.
+        let args = run_tab_argv("session-1", None, "-danger", &argv);
+        let args: Vec<String> = args
+            .into_iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.contains(&"--label=-danger".to_string()));
+        assert!(!args.iter().any(|arg| arg == "-danger"));
     }
 }

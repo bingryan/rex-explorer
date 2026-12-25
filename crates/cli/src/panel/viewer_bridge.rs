@@ -441,10 +441,9 @@ fn launch_run_block(launch: &PaneLaunch<'_>) -> Option<String> {
         "run",
         "--json",
         "--focus=false",
-        "--label",
-        launch.label,
         "--shell=none",
     ]);
+    command.arg(format!("--label={}", launch.label));
     if let Some(anchor) = launch.anchor {
         command.args(["-b", anchor]);
     }
