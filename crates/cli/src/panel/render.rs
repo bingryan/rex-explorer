@@ -190,6 +190,12 @@ pub enum PanelTarget {
         index: usize,
         sha: String,
     },
+    /// Right-click/menu target for a Tab3 tag row.
+    TagMenu {
+        repo: std::path::PathBuf,
+        name: String,
+        oid: String,
+    },
     /// Clicking a Tab3 WORKTREES row switches the workspace to that worktree.
     OpenGitWorktree { repo: std::path::PathBuf },
     /// Clicking the Tab3 WORKTREES heading opens the workspace Worktrees view.
@@ -3023,13 +3029,20 @@ pub(crate) fn render_git(
                         format!("  {}  {}", palette.tag(&name), palette.sha(&short))
                     };
                     lines.push(line);
-                    hits.push(HitRow::whole_row(
-                        row_index,
-                        PanelTarget::OpenGitCommit {
+                    hits.push(
+                        HitRow::whole_row(
+                            row_index,
+                            PanelTarget::OpenGitCommit {
+                                repo: info.root.clone(),
+                                oid: tag.oid.clone(),
+                            },
+                        )
+                        .with_menu_target(Some(PanelTarget::TagMenu {
                             repo: info.root.clone(),
+                            name: tag.name.clone(),
                             oid: tag.oid.clone(),
-                        },
-                    ));
+                        })),
+                    );
                 }
                 if tags_expanded && info.tags.len() > 2 {
                     render_git_more_row(

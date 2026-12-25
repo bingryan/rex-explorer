@@ -24,6 +24,7 @@ use rex_explorer_core::git::history::FileHistoryPage;
 use rex_explorer_core::git::in_progress::detect as detect_in_progress;
 use rex_explorer_core::git::patch::{LineRef, PatchOp, PatchSource};
 use rex_explorer_core::git::reflog::{ReflogEntry, ReflogPage};
+use rex_explorer_core::git::refs::RefKind;
 use rex_explorer_core::git::repo::{Head, Oid, RepoPath, RepoStamp, RepositoryContext, discover};
 use rex_explorer_core::git::sync::{self, PullStrategy};
 
@@ -38,6 +39,7 @@ pub mod reset_action;
 pub mod socket;
 pub mod stash_action;
 pub mod state;
+pub mod tag_action;
 
 use state::{ChangesFilter, GitWorkspaceState, Side, ViewState};
 
@@ -312,6 +314,11 @@ fn view_for_target(target: &socket::NavigateTarget) -> ViewState {
             selected: None,
             scroll: 0,
         },
+        socket::NavigateTarget::Tag { target, .. } => ViewState::Commit {
+            id: target.clone(),
+            selected_file: None,
+            scroll: 0,
+        },
         socket::NavigateTarget::SessionChanges { .. } => ViewState::SessionChanges {
             session_id: String::new(),
             agent: String::new(),
@@ -401,6 +408,18 @@ fn apply_navigate(
         }),
         _ => None,
     };
+    let pending_tag_action = match &nav.target {
+        socket::NavigateTarget::Tag {
+            name,
+            target,
+            action,
+        } => Some(state::PendingTagAction {
+            name: name.clone(),
+            target: target.clone(),
+            action: *action,
+        }),
+        _ => None,
+    };
     let target_view = view_for_target(&nav.target);
     if let socket::NavigateTarget::SessionChanges { block_id } = &nav.target {
         state.pending_session_block = Some(block_id.clone());
@@ -424,6 +443,7 @@ fn apply_navigate(
     state.pending_checkout = pending_checkout;
     state.pending_branch_action = pending_branch_action;
     state.pending_stash_action = pending_stash_action;
+    state.pending_tag_action = pending_tag_action;
     if let Some(path) = pending {
         let generation = state.bump_generation();
         state.pending_file_diff = Some(state::PendingFileDiff { path, generation });
@@ -2541,6 +2561,22 @@ fn open_commit_menu(
         repo: state.repo.clone(),
         oid,
         subject,
+    };
+    let _ = ops::start_dialog(state, dialog_tx, session, job, now);
+    true
+}
+
+/// Open the tag action menu (push / delete / copy) for a tag chip.
+fn open_tag_menu(
+    state: &mut GitWorkspaceState,
+    dialog_tx: &std::sync::mpsc::Sender<ops::DialogOutcome>,
+    session: &str,
+    name: &str,
+    now: Instant,
+) -> bool {
+    let job = ops::DialogJob::TagMenu {
+        repo: state.repo.clone(),
+        name: name.to_string(),
     };
     let _ = ops::start_dialog(state, dialog_tx, session, job, now);
     true
@@ -4833,6 +4869,20 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
             let _ = ops::start_dialog(&mut state, &dialog_tx, &session, job, Instant::now());
             query_redraw = true;
         }
+        if let Some(pending) = state.pending_tag_action.clone()
+            && !state.op.dialog_open
+            && !state.op.running
+        {
+            state.pending_tag_action = None;
+            let job = ops::DialogJob::TagAction {
+                repo: state.repo.clone(),
+                name: pending.name,
+                target: pending.target,
+                action: pending.action,
+            };
+            let _ = ops::start_dialog(&mut state, &dialog_tx, &session, job, Instant::now());
+            query_redraw = true;
+        }
         clear_pending_worktree_outside_worktrees(&state, &mut pending_worktree);
         if !state.op.dialog_open
             && !state.op.running
@@ -5030,6 +5080,12 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                             &mut state, &dialog_tx, &session, &clipboard, &entry, action, now,
                         );
                     }
+                }
+                ops::DialogOutcome::CopyTagName { name } => {
+                    state.op.dialog_open = false;
+                    state.op.last_result = None;
+                    state.op.result_at = None;
+                    clipboard.submit_named(name.clone(), name);
                 }
                 other => {
                     ops::finish_dialog_with_session(&mut state, other, &writer, &session, now);
@@ -5446,6 +5502,16 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                                 render::graph_agent_at(&state, cols, rows, click.row, click.col)
                             {
                                 redraw = open_session_changes_from_link(&mut state, &link);
+                            } else if let Some(tag) =
+                                render::graph_tag_at(&state, cols, rows, click.row, click.col)
+                            {
+                                redraw = open_tag_menu(
+                                    &mut state,
+                                    &dialog_tx,
+                                    &session,
+                                    &tag.name,
+                                    Instant::now(),
+                                );
                             } else if let Some(git_ref) =
                                 render::graph_ref_at(&state, cols, rows, click.row, click.col)
                             {
@@ -5486,6 +5552,16 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                                 };
                             } else if let Some(link) = render::commit_agent_at(&state, click.row) {
                                 redraw = open_session_changes_from_link(&mut state, &link);
+                            } else if let Some(tag) =
+                                render::commit_tag_at(&state, cols, click.row, click.col)
+                            {
+                                redraw = open_tag_menu(
+                                    &mut state,
+                                    &dialog_tx,
+                                    &session,
+                                    &tag.name,
+                                    Instant::now(),
+                                );
                             } else if let Some(path) =
                                 render::commit_file_at(&state, cols, rows, click.row)
                                 && let ViewState::Commit { selected_file, .. } = &mut state.view
@@ -5744,7 +5820,21 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                             if let Some(git_ref) =
                                 render::graph_any_ref_at(&state, cols, rows, click.row, click.col)
                             {
-                                open_branch_compare(&mut state, git_ref.name, "HEAD".to_string())
+                                if git_ref.kind == RefKind::Tag {
+                                    open_tag_menu(
+                                        &mut state,
+                                        &dialog_tx,
+                                        &session,
+                                        &git_ref.name,
+                                        Instant::now(),
+                                    )
+                                } else {
+                                    open_branch_compare(
+                                        &mut state,
+                                        git_ref.name,
+                                        "HEAD".to_string(),
+                                    )
+                                }
                             } else if let Some(oid) = render::graph_row_at(&state, rows, click.row)
                             {
                                 if let ViewState::Graph { selected, .. } = &mut state.view {
@@ -5753,6 +5843,20 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                                 open_commit_menu(&mut state, &dialog_tx, &session, Instant::now())
                             } else {
                                 false
+                            }
+                        } else if matches!(state.view, ViewState::Commit { .. }) {
+                            if let Some(tag) =
+                                render::commit_tag_at(&state, cols, click.row, click.col)
+                            {
+                                open_tag_menu(
+                                    &mut state,
+                                    &dialog_tx,
+                                    &session,
+                                    &tag.name,
+                                    Instant::now(),
+                                )
+                            } else {
+                                open_commit_menu(&mut state, &dialog_tx, &session, Instant::now())
                             }
                         } else {
                             let clicked_conflict = match &state.view {
@@ -6098,7 +6202,9 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                     input::Intent::ConflictMenu => {
                         if matches!(state.view, ViewState::Reflog { .. }) {
                             open_reflog_menu(&mut state, &dialog_tx, &session, Instant::now())
-                        } else if matches!(state.view, ViewState::Graph { .. }) {
+                        } else if matches!(state.view, ViewState::Graph { .. })
+                            || matches!(state.view, ViewState::Commit { .. })
+                        {
                             open_commit_menu(&mut state, &dialog_tx, &session, Instant::now())
                         } else {
                             open_conflict_menu(&mut state, &dialog_tx, &session, Instant::now())
@@ -6625,6 +6731,48 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn tag_navigation_maps_commit_view_and_pending_action() {
+        let sha = Oid::new(&"b".repeat(40)).unwrap();
+        let view = view_for_target(&socket::NavigateTarget::Tag {
+            name: "v1.0".to_string(),
+            target: sha.clone(),
+            action: super::tag_action::TagAction::Push,
+        });
+        assert!(matches!(&view, ViewState::Commit { id, .. } if id == &sha));
+        let mut state = test_state();
+        let mut stamp = None;
+        let nav = socket::NavigateRequest {
+            repo: state.repo.clone(),
+            target: socket::NavigateTarget::Tag {
+                name: "v1.0".to_string(),
+                target: sha.clone(),
+                action: super::tag_action::TagAction::Delete,
+            },
+        };
+        assert!(apply_navigate(&mut state, nav, &mut stamp).is_none());
+        assert!(matches!(
+            &state.view,
+            ViewState::Commit { id, .. } if id == &sha
+        ));
+        assert_eq!(
+            state
+                .pending_tag_action
+                .as_ref()
+                .map(|pending| (pending.name.as_str(), pending.action)),
+            Some(("v1.0", super::tag_action::TagAction::Delete))
+        );
+        let away = socket::NavigateRequest {
+            repo: state.repo.clone(),
+            target: socket::NavigateTarget::Changes {
+                file: None,
+                side: Side::Unstaged,
+            },
+        };
+        apply_navigate(&mut state, away, &mut stamp);
+        assert!(state.pending_tag_action.is_none());
     }
 
     #[test]

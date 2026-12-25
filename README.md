@@ -173,7 +173,9 @@ everything else is configured through the CLI and Rex pickers at runtime.
   tail row into the graph), `BRANCHES` (local then remote with upstream arrows; local rows route a
   checkout confirmation), `WORKTREES` (always shown; folded by default for a single main
   worktree, expanded with a `+ New worktree…` row otherwise; right-click or `m` for a native
-  menu), `TAGS`, and display-only `STASHES`. Click-through opens
+  menu), `TAGS` (left-click opens Commit Detail; right-click or `m` opens a native menu:
+  Open commit, Push tag…, Delete local tag, all routed to the workspace), and display-only
+  `STASHES`. Click-through opens
   the floating Git workspace on the matching view; the sections scroll with the wheel.
 - **Plugins view** (`Tab4`): enabled API v2 plugin views (the toolbar tab appears only when at least
   one is installed). Background worker fetches `ui.get_view` on open, after a 1 s context debounce,
@@ -202,8 +204,9 @@ everything else is configured through the CLI and Rex pickers at runtime.
     pairs offer the Changes actions; revision pairs are read-only); paged Commit Graph with real
     DAG lanes, inline ref chips, search (`/` find, `n` next) and Open details; Commit Detail with
     body, parents, changed files, read-only diff preview, compare with HEAD / working tree, revert,
-    cherry-pick, checkout (detached), reset current branch to here (`x` or the Commit Graph row
-    menu), and amend on HEAD; Compare view for `<commit>..HEAD` or `<commit>..working tree`.
+    cherry-pick, checkout (detached), create tag here (Commit Graph / Commit Detail row menu),
+    reset current branch to here (`x` or the Commit Graph row menu), and amend on HEAD; Compare
+    view for `<commit>..HEAD` or `<commit>..working tree`.
   - **Commit actions and in-progress banner** — confirmations name the commit subject and short
     SHA; a merge commit asks for its mainline parent; an in-progress revert, cherry-pick, merge or
     rebase shows a banner with Continue (only with no conflicts), Skip (empty cherry-pick/revert)
@@ -221,6 +224,15 @@ everything else is configured through the CLI and Rex pickers at runtime.
     paths tracked by the target; detached HEAD warns that no branch changes; stale HEAD or
     worktree/index drift aborts; the success notice names the previous SHA for the reflog and
     points at the Reflog view (`g` in Commit Graph).
+  - **Tags** — `Create tag here…` on Commit Detail and the Commit Graph / Commit Detail row menu
+    (`m` or right-click): tag name input validated with `check-ref-format`, then an optional
+    message (empty = lightweight; non-empty = annotated via stdin, honoring signing config
+    non-interactively). Tag chips in Commit Graph and Commit Detail open a tag menu: Push tag to
+    the default remote (branch upstream remote, else `origin`; remote picker when several;
+    progress and clickable Cancel; never forced), Delete local tag (danger confirm naming the
+    commit subject and short SHA; local only, remote copies untouched), and Copy name. Tab3 TAGS
+    rows have a native right-click/`m` menu (Open commit, Push tag…, Delete local tag) that routes
+    to the workspace; the sidebar never writes Git state.
   - **Reflog** — read-only newest-first reflog for HEAD or a local branch (ref picker in the
     header; 200 entries per page; colored action chips, short SHA, message, age; pruned objects dim
     with `gone` and only Copy SHA). Row actions reuse the existing flows: Open commit, Create

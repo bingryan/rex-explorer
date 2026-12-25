@@ -441,6 +441,42 @@ pub fn open_stash_action(
     )
 }
 
+/// Open or reuse the workspace and route a tag action to it. The sidebar
+/// never writes; the pane runs the tag dialogs and GitWriter jobs.
+pub fn open_tag_action(
+    session: &str,
+    repo: &Path,
+    name: &str,
+    sha: &str,
+    action: super::tag_action::TagAction,
+) -> Result<OpenOutput> {
+    let name = name.trim();
+    if name.is_empty() {
+        bail!("tag action requires a tag name");
+    }
+    let target = Oid::new(sha).map_err(|error| anyhow::anyhow!("invalid tag sha: {error}"))?;
+    open_internal(
+        session,
+        repo,
+        OpenOptions {
+            view: OpenView::Changes,
+            sha: None,
+            file: None,
+            side: OpenSide::Unstaged,
+            worktree: WorktreeOpen::default(),
+            branch: None,
+            block: None,
+        },
+        None,
+        Some(json!({
+            "kind": "tag",
+            "name": name,
+            "sha": target.as_str(),
+            "action": action.as_str(),
+        })),
+    )
+}
+
 /// Open or reuse the workspace and route a branch-management action to it.
 /// The sidebar never writes; the pane runs the dialogs and GitWriter jobs.
 pub fn open_branch_action(session: &str, repo: &Path, action: BranchAction) -> Result<OpenOutput> {

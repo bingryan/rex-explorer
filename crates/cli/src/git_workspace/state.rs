@@ -596,6 +596,14 @@ pub struct PendingStashAction {
     pub action: StashAction,
 }
 
+/// A tag action routed from the sidebar, waiting for the pane's dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingTagAction {
+    pub name: String,
+    pub target: Oid,
+    pub action: super::tag_action::TagAction,
+}
+
 /// Branch Compare view query/preview state.
 #[derive(Debug, Clone, Default)]
 pub struct BranchCompareState {
@@ -899,6 +907,8 @@ pub struct GitWorkspaceState {
     pub reflog: ReflogState,
     /// Pending stash action routed from the sidebar.
     pub pending_stash_action: Option<PendingStashAction>,
+    /// Pending tag action routed from the sidebar.
+    pub pending_tag_action: Option<PendingTagAction>,
     /// Session Changes view data.
     pub session: SessionChangesState,
     /// Agent attribution and worktree pane cache.
@@ -944,6 +954,7 @@ impl GitWorkspaceState {
             stash: StashState::default(),
             reflog: ReflogState::default(),
             pending_stash_action: None,
+            pending_tag_action: None,
             session: SessionChangesState::default(),
             agent: AgentUiState::default(),
             pending_session_block: None,

@@ -1705,3 +1705,91 @@ tests cover view routing, row action/gone availability and reuse of the
 existing dialog jobs, ref switch outcome, ref picker contents, menu mapping,
 selection movement, rendering and hit-tests (header link, buttons, rows,
 scroll), socket target parsing/state, and the `--view reflog` target.
+
+## 29. Tags (follow-up 11)
+
+**Core** (`crates/core/src/git/tag.rs`, re-exported from `git/mod.rs`):
+`create_tag(ctx, name, target_sha, message: Option<&str>)`,
+`delete_local_tag(ctx, name, expected_target)`,
+`push_tag(ctx, remote, name, cancel)`, `tag_details(ctx, name)`, and
+`validate_tag_name`. Names are validated with `git check-ref-format
+refs/tags/<name>` and explicit refusals for empty names, surrounding
+whitespace, leading `-`, `@{`, whitespace/control, and existing refs
+(`create_tag` never passes `-f`). The target must resolve to a commit. An
+annotated message is written to `git tag -a --cleanup=verbatim -F - -- <name>
+<sha>` on stdin (multi-line and long messages never touch argv; only one
+trailing newline is trimmed here, and `#` lines are stored verbatim); no
+message runs `git tag -- <name> <sha>`, except that a lightweight create is refused first
+when `tag.gpgSign` is true (`tag.gpgSign is on: enter a message to create a
+signed annotated tag`) rather than silently passing `--no-sign`. `GPG_TTY`
+is removed and the executor's non-interactive environment stays active, so a
+configured but unavailable signer fails fast instead of prompting.
+`delete_local_tag` re-reads the raw `refs/tags/<name>` object id and
+refuses when it moved (`tag <name> now points to … — confirm again`,
+including a re-annotated tag at the same commit), then deletes atomically
+with `git update-ref -d refs/tags/<name> <old-oid>`. `tag_details` reads the
+raw ref oid, ref object type, and annotated tag object (`cat-file -t` /
+`cat-file tag`) without any network query, returning kind
+(lightweight/annotated), raw ref oid, target commit, tagger header, and
+message.
+
+`push_tag` delegates to `sync::push_tag_ref`, which reuses `validate_remote`,
+`refuse_mirror_push`, and `run_network` (120 s timeout, `SyncOptions`
+cancel token, non-interactive SSH/credential handling, and the executor's
+URL credential stripping) with the explicit refspec
+`refs/tags/<name>:refs/tags/<name>`. It passes `--no-follow-tags` before the
+remote so `push.followTags=true` cannot push extra tags; it never forces,
+never adds `+` to the refspec, and never runs `--tags`/`--follow-tags`; a
+rejected update returns Git's stderr plainly.
+
+**Workspace** (`crates/cli/src/git_workspace/tag_action.rs`,
+`{ops,mod,render,state,socket,open}.rs`): the Commit row native menu
+(Graph or Commit Detail, `m` / right-click) gains `Create tag here…`, plus
+a `Tag <name>…` entry for every tag on the commit, which opens that tag's
+action menu. `DialogJob::CreateTag` asks for the name, validates it and
+checks for an existing tag, then asks for an optional message (empty =
+lightweight) and
+returns `DialogOutcome::CreateTag`; `WriteJob::CreateTag` runs the core
+call under `run_locked`. Tag chips in the Graph list and on the Commit
+Detail refs row are hit-tested by `graph_tag_at` / `commit_tag_at`; click
+or right-click opens `DialogJob::TagMenu`:
+`tag_menu_request` offers `Push tag to <remote>…` (default remote =
+branch upstream remote, else `origin`, else sole remote),
+`Delete local tag`, `Copy name`, and `Cancel`. With several remotes,
+`push_tag_remote_request` orders the default first; one remote pushes
+directly. Delete uses `tag_delete_confirmation`, a danger confirm naming
+the subject and short SHA and stating remote copies are not deleted.
+`DialogOutcome::PushTag` submits `WriteJob::PushTag` with the shared network
+progress (`pushing…`) and Cancel token; `DeleteTag` submits
+`WriteJob::DeleteTag`; `CopyTagName` is consumed by the pane loop through
+the clipboard worker (`submit_named`).
+
+The sidebar Tab3 TAGS rows keep left-click open-commit and add a native
+`m` / right-click menu (`panel/native_menu.rs`,
+`panel/{render,run,actions,rex_client}.rs`): Open commit, Push tag…,
+Delete local tag. The sidebar completes only a picker and emits
+`TagMenuEffect`; `OpenCommit` routes through `ActionJob::OpenGitCommit` and
+Push/Delete route through `ActionJob::OpenGitTagAction` to
+`open_tag_action`, sending socket target `{"kind":"tag","name":…,"sha":…,
+"action":"push"|"delete"}`. The workspace navigates to the tag's Commit
+Detail and starts `DialogJob::TagAction`, which re-checks the tag target
+against the sidebar row SHA (`tag <name> moved to … — try again`), then
+runs the same remote picker or danger confirm as the workspace tag menu.
+Delete reads the raw ref oid when the confirm opens and carries it through
+`DialogOutcome::DeleteTag` / `WriteJob::DeleteTag` for the atomic
+compare-and-delete.
+The sidebar never writes Git state.
+
+Tests: `crates/core/tests/git_tag.rs` covers lightweight/annotated and
+multi-line create (including `#` lines), invalid/existing names,
+`tag.gpgSign` lightweight refusal, moved-target and re-annotated delete
+refusal, `push.followTags` isolation, push to a bare remote, rejected remote
+overwrite without force, mirror refusal, credential stripping, fast signing
+failure, and cancel tokens.
+Workspace tests cover request/menu/confirm text, create and tag-menu
+dialog args, commit menu tag entries routing into the tag menu, sidebar
+target re-check and single-remote skip, writer
+progress/cancel/apply/delete/rejection, tag chip hit-tests on Graph and
+Commit Detail rows, socket target parsing, and navigation into Commit
+Detail. Sidebar tests cover TAGS row menu targets, all tag menu effects
+and routing through the action worker without any Git write.

@@ -22,6 +22,7 @@ use super::branch_action::BranchAction;
 use super::render::SyncAction;
 use super::stash_action::StashAction;
 use super::state::{GitWorkspaceState, Side, ViewState};
+use super::tag_action::TagAction;
 
 /// Stable short hash for file names; keeps socket paths under `sun_path`.
 fn short_hash(raw: &str) -> u64 {
@@ -234,6 +235,11 @@ pub enum NavigateTarget {
         index: usize,
         sha: Oid,
         action: Option<StashAction>,
+    },
+    Tag {
+        name: String,
+        target: Oid,
+        action: TagAction,
     },
     Reflog {
         ref_name: String,
@@ -528,6 +534,30 @@ pub fn parse_request(line: &str) -> Result<ControlRequest, String> {
                         Some(_) => return Err("target.action must be a string".to_string()),
                     };
                     NavigateTarget::Stash { index, sha, action }
+                }
+                "tag" => {
+                    let name = target_object
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .ok_or_else(|| "tag target requires name".to_string())?;
+                    let sha = target_object
+                        .get("sha")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| "tag target requires sha".to_string())?;
+                    let target = Oid::new(sha).map_err(|error| error.to_string())?;
+                    let action = target_object
+                        .get("action")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| "tag target requires action".to_string())?;
+                    let action = TagAction::from_wire(action)
+                        .ok_or_else(|| format!("unknown tag action: {action}"))?;
+                    NavigateTarget::Tag {
+                        name: name.to_string(),
+                        target,
+                        action,
+                    }
                 }
                 "reflog" => {
                     let ref_name = match target_object.get("ref") {
@@ -1758,6 +1788,52 @@ mod tests {
             assert!(parse(&bad).is_err(), "must reject {bad}");
         }
     }
+    #[test]
+    fn parses_tag_targets_and_rejects_bad_shapes() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        init_repo(&root);
+        let root_str = root.to_str().unwrap();
+        let parse = |target: &str| {
+            parse_request(&format!(
+                r#"{{"v":1,"op":"navigate","repo_root":{root_str:?},"target":{target}}}"#
+            ))
+        };
+        let sha = "a".repeat(40);
+        let target = Oid::new(&sha).unwrap();
+        for action in [TagAction::Push, TagAction::Delete] {
+            match parse(&format!(
+                r#"{{"kind":"tag","name":"v1.0","sha":"{sha}","action":"{}"}}"#,
+                action.as_str()
+            ))
+            .unwrap()
+            {
+                ControlRequest::Navigate(nav) => assert_eq!(
+                    nav.target,
+                    NavigateTarget::Tag {
+                        name: "v1.0".to_string(),
+                        target: target.clone(),
+                        action,
+                    }
+                ),
+                other => panic!("expected navigate, got {other:?}"),
+            }
+        }
+        for bad in [
+            format!(r#"{{"kind":"tag","sha":"{sha}","action":"push"}}"#),
+            r#"{"kind":"tag","name":"v1.0","action":"push"}"#.to_string(),
+            r#"{"kind":"tag","name":"v1.0","sha":"abc","action":"push"}"#.to_string(),
+            format!(r#"{{"kind":"tag","name":"v1.0","sha":"{sha}"}}"#),
+            format!(r#"{{"kind":"tag","name":"v1.0","sha":"{sha}","action":"explode"}}"#),
+            format!(r#"{{"kind":"tag","name":"  ","sha":"{sha}","action":"push"}}"#),
+        ] {
+            assert!(parse(&bad).is_err(), "must reject {bad}");
+        }
+    }
+
     #[test]
     fn parses_reflog_targets_and_reports_reflog_view_state() {
         if !git_available() {

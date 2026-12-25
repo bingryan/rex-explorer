@@ -31,6 +31,7 @@ pub mod reset;
 pub mod stash;
 pub mod status;
 pub mod sync;
+pub mod tag;
 pub mod worktree;
 pub mod write;
 
@@ -87,6 +88,9 @@ pub use sync::{
     PullOutcome, PullStrategy, PushResult, SyncOptions, branch_remote, default_push_remote, fetch,
     fetch_all, preferred_pull_strategy, pull, push, push_destination, push_prefers_upstream,
     push_with_destination, remotes,
+};
+pub use tag::{
+    TagDetails, TagKind, create_tag, delete_local_tag, push_tag, tag_details, validate_tag_name,
 };
 pub use worktree::{
     IGNORED_DISPLAY_CAP, IGNORED_WALK_MAX_ENTRIES, IgnoredDigest, IgnoredEntries, IgnoredExample,

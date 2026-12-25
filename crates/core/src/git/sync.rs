@@ -201,7 +201,7 @@ fn config_value(ctx: &RepositoryContext, key: &str) -> Result<Option<String>, Gi
 }
 
 /// Read one boolean config key (`git config --bool --get`).
-fn config_bool(ctx: &RepositoryContext, key: &str) -> Option<bool> {
+pub(crate) fn config_bool(ctx: &RepositoryContext, key: &str) -> Option<bool> {
     let (code, out, _) = GitCommand::read(&ctx.root, ["config", "--bool", "--get", key])
         .timeout(TIMEOUT_PROBE)
         .run_unchecked()
@@ -677,6 +677,25 @@ pub fn push_prefers_upstream(ctx: &RepositoryContext) -> bool {
                 "upstream" | "tracking"
             )
         })
+}
+
+/// Push a single tag ref to `remote` without forcing and refuse mirror
+/// remotes. Shared by [`super::tag::push_tag`].
+pub(crate) fn push_tag_ref(
+    ctx: &RepositoryContext,
+    remote: &str,
+    tag: &str,
+    opts: &SyncOptions,
+) -> Result<(), GitError> {
+    validate_remote(remote)?;
+    refuse_mirror_push(ctx, remote)?;
+    let args = vec![
+        "push".to_string(),
+        "--no-follow-tags".to_string(),
+        remote.to_string(),
+        format!("refs/tags/{tag}:refs/tags/{tag}"),
+    ];
+    run_network(ctx, args, opts)
 }
 
 fn refuse_mirror_push(ctx: &RepositoryContext, remote: &str) -> Result<(), GitError> {

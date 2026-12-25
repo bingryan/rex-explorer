@@ -3694,7 +3694,7 @@ fn graph_ref_chip_at(
     rows: usize,
     row: usize,
     col: usize,
-    local_only: bool,
+    kind: Option<RefKind>,
 ) -> Option<GitRef> {
     if !shows_refs(cols) || row < GRAPH_LIST_START {
         return None;
@@ -3718,7 +3718,7 @@ fn graph_ref_chip_at(
     spans
         .into_iter()
         .find(|(span_start, span_end, git_ref)| {
-            (!local_only || git_ref.kind == RefKind::LocalBranch)
+            kind.is_none_or(|kind| git_ref.kind == kind)
                 && col >= start + span_start
                 && col < start + span_end
         })
@@ -3733,7 +3733,7 @@ pub fn graph_ref_at(
     row: usize,
     col: usize,
 ) -> Option<GitRef> {
-    graph_ref_chip_at(state, cols, rows, row, col, true)
+    graph_ref_chip_at(state, cols, rows, row, col, Some(RefKind::LocalBranch))
 }
 
 /// Any ref chip (local/remote/tag/HEAD) under `(row, col)` in the Graph.
@@ -3744,7 +3744,49 @@ pub fn graph_any_ref_at(
     row: usize,
     col: usize,
 ) -> Option<GitRef> {
-    graph_ref_chip_at(state, cols, rows, row, col, false)
+    graph_ref_chip_at(state, cols, rows, row, col, None)
+}
+
+/// Tag chip under `(row, col)` in the Graph list.
+pub fn graph_tag_at(
+    state: &GitWorkspaceState,
+    cols: usize,
+    rows: usize,
+    row: usize,
+    col: usize,
+) -> Option<GitRef> {
+    graph_ref_chip_at(state, cols, rows, row, col, Some(RefKind::Tag))
+}
+
+/// Tag chip on the Commit Detail refs row under `(row, col)`.
+pub fn commit_tag_at(
+    state: &GitWorkspaceState,
+    cols: usize,
+    row: usize,
+    col: usize,
+) -> Option<GitRef> {
+    if row != COMMIT_REFS_ROW || !shows_refs(cols) {
+        return None;
+    }
+    let detail = state.commit.detail.as_ref()?;
+    let refs: Vec<&GitRef> = state
+        .commit
+        .refs
+        .iter()
+        .filter(|git_ref| git_ref.target == detail.commit.id)
+        .collect();
+    let spans = ref_chip_spans(&refs, Some(&detail.commit.id));
+    let start = pad_len(cols);
+    let max_col = start + content_width(cols);
+    if col >= max_col {
+        return None;
+    }
+    spans
+        .into_iter()
+        .find(|(span_start, span_end, git_ref)| {
+            git_ref.kind == RefKind::Tag && col >= start + span_start && col < start + span_end
+        })
+        .map(|(_, _, git_ref)| git_ref)
 }
 
 /// The single-cell brand glyph for an agent, when `icons.rs` has a verified
@@ -9012,6 +9054,61 @@ mod tests {
         assert!(
             graph_ref_at(&state, 100, 24, row_index, tag_col).is_none(),
             "tag chips are not branch checkout targets"
+        );
+        let tag = graph_tag_at(&state, 100, 24, row_index, tag_col).expect("tag chip hit");
+        assert_eq!(tag.name, "v1.0");
+        assert_eq!(tag.kind, RefKind::Tag);
+        assert_eq!(
+            graph_any_ref_at(&state, 100, 24, row_index, tag_col).map(|git_ref| git_ref.kind),
+            Some(RefKind::Tag)
+        );
+        assert!(
+            graph_tag_at(&state, 100, 24, row_index, local_col).is_none(),
+            "local branch chips are not tag chips"
+        );
+    }
+
+    #[test]
+    fn commit_detail_tag_chip_hit_testing_finds_only_tags_on_refs_row() {
+        let commit = graph_commit('e', &['b'], "Tagged commit", 1_704_067_200);
+        let id = commit.id.clone();
+        let mut state = commit_detail_state(commit.clone(), vec![]);
+        let refs = vec![
+            GitRef {
+                name: "main".into(),
+                kind: RefKind::LocalBranch,
+                target: id.clone(),
+            },
+            GitRef {
+                name: "v2.0".into(),
+                kind: RefKind::Tag,
+                target: id.clone(),
+            },
+        ];
+        state.commit.refs = refs.clone();
+        state.apply_commit_detail(
+            CommitDetail {
+                commit,
+                files: vec![],
+            },
+            refs,
+            state.generation,
+        );
+        let frame = render_frame(&state, 100, 24, false);
+        let rows = rows_of(&frame);
+        let refs_row = strip_ansi(rows[COMMIT_REFS_ROW]).to_string();
+        let tag_col = refs_row[..refs_row.find("v2.0").unwrap()].chars().count();
+        let branch_col = refs_row[..refs_row.find("main").unwrap()].chars().count();
+        let tag = commit_tag_at(&state, 100, COMMIT_REFS_ROW, tag_col).expect("tag chip hit");
+        assert_eq!(tag.name, "v2.0");
+        assert_eq!(tag.kind, RefKind::Tag);
+        assert!(
+            commit_tag_at(&state, 100, COMMIT_REFS_ROW, branch_col).is_none(),
+            "branch chips are not tag chips"
+        );
+        assert!(
+            commit_tag_at(&state, 100, COMMIT_ACTIONS_ROW, tag_col).is_none(),
+            "only the refs row has tag chips"
         );
     }
 
