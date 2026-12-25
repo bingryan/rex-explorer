@@ -374,6 +374,40 @@ async fn execute_view_action_sends_view_args_and_capability_checks() {
     manager.stop_all().await;
 }
 
+#[tokio::test]
+async fn failed_action_timeout_recovers_after_restart() {
+    let mut slow = manifest("recover", ui_caps(), vec![view_decl("prs")]);
+    push_env(&mut slow, "MOCK_PLUGIN_HANG_METHOD=command.execute");
+    let (_tmp, mut manager) = manager_with(&[slow], PluginTimeouts::default());
+    manager.start("recover").await.unwrap();
+
+    let args = ViewActionArgs {
+        view_id: "prs".to_string(),
+        row_id: None,
+        action_id: "act".to_string(),
+        input_value: None,
+        choice_id: None,
+        context: ViewContext::default(),
+    };
+    let err = manager
+        .execute_view_action("recover", &args, Some(Duration::from_millis(120)))
+        .await
+        .expect_err("hung action must time out");
+    assert!(matches!(err, RuntimeError::Timeout(_)), "got {err:?}");
+    assert!(
+        matches!(manager.state("recover"), Some(PluginState::Failed(_))),
+        "a timed-out action fails the plugin for backoff recovery"
+    );
+
+    manager.restart("recover").await.unwrap();
+    let view = manager
+        .fetch_view("recover", "prs", json!({}), Some(Duration::from_secs(5)))
+        .await
+        .expect("restarted plugin serves views again");
+    assert_eq!(view.id, "prs");
+    manager.stop_all().await;
+}
+
 #[test]
 fn pane_launch_capability_is_reported_per_plugin() {
     let with = manifest(

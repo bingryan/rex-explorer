@@ -210,27 +210,79 @@ struct RuntimeFetcher {
     runtime: Option<RuntimeHost>,
 }
 
+/// Restart backoff after a plugin failure: 1 s, then 5 s, then 30 s cap.
+const RESTART_BACKOFF_SECS: [u64; 3] = [1, 5, 30];
+
+#[derive(Debug, Default)]
+struct RestartState {
+    attempts: u32,
+    next_at: Option<Instant>,
+}
+
 struct RuntimeHost {
     rt: tokio::runtime::Runtime,
     manager: PluginManager,
     enabled: HashSet<String>,
+    restart: HashMap<String, RestartState>,
 }
 
 impl RuntimeHost {
+    fn schedule_restart(&mut self, plugin_id: &str, attempt: u32) {
+        let index = (attempt as usize).min(RESTART_BACKOFF_SECS.len() - 1);
+        let delay = Duration::from_secs(RESTART_BACKOFF_SECS[index]);
+        let state = self.restart.entry(plugin_id.to_string()).or_default();
+        state.attempts = attempt;
+        state.next_at = Some(Instant::now() + delay);
+    }
+
     fn ensure_started(&mut self, plugin_id: &str) -> Result<(), String> {
         if !self.enabled.contains(plugin_id) {
             return Err(format!("plugin {plugin_id} is not enabled"));
         }
         match self.manager.state(plugin_id).cloned() {
-            Some(PluginState::Active) => Ok(()),
-            Some(PluginState::Validated) => self
-                .rt
-                .block_on(self.manager.start(plugin_id))
-                .map_err(|error| format!("plugin start failed: {error}")),
+            Some(PluginState::Active) => {
+                self.restart.remove(plugin_id);
+                Ok(())
+            }
+            Some(PluginState::Validated) => match self.rt.block_on(self.manager.start(plugin_id)) {
+                Ok(()) => {
+                    self.restart.remove(plugin_id);
+                    Ok(())
+                }
+                Err(error) => {
+                    self.schedule_restart(plugin_id, 0);
+                    Err(format!("plugin start failed: {error}"))
+                }
+            },
             Some(PluginState::Stopped) => Err(format!("plugin {plugin_id} is stopped")),
-            Some(PluginState::Failed(reason)) => Err(format!("plugin failed: {reason}")),
+            Some(PluginState::Failed(reason)) => self.restart_failed(plugin_id, &reason),
             Some(other) => Err(format!("plugin is {}", other.label())),
             None => Err(format!("plugin {plugin_id} is unavailable")),
+        }
+    }
+
+    fn restart_failed(&mut self, plugin_id: &str, reason: &str) -> Result<(), String> {
+        let now = Instant::now();
+        let Some(state) = self.restart.get(plugin_id) else {
+            self.schedule_restart(plugin_id, 0);
+            return Err(format!("plugin failed: {reason}"));
+        };
+        let due = state.next_at.is_none_or(|next| now >= next);
+        if !due {
+            return Err(format!("plugin failed: {reason}"));
+        }
+        let attempt = state.attempts + 1;
+        match self.rt.block_on(self.manager.restart(plugin_id)) {
+            Ok(()) => {
+                self.restart.remove(plugin_id);
+                Ok(())
+            }
+            Err(error) => {
+                self.schedule_restart(plugin_id, attempt);
+                Err(format!(
+                    "plugin failed: {reason}; restart failed: {error}"
+                ))
+            }
         }
     }
 }
@@ -290,6 +342,7 @@ fn build_host(data_dir: &Path, db_path: &Path) -> Result<RuntimeHost, String> {
         rt,
         manager,
         enabled,
+        restart: HashMap::new(),
     })
 }
 
@@ -1137,6 +1190,84 @@ ui_contributions = true
             .fetch("p", "v", &ViewContext::default())
             .expect_err("rebuilt host sees the disabled plugin");
         assert!(rebuilt.contains("not enabled"), "{rebuilt}");
+    }
+
+    #[test]
+    fn failed_plugin_restarts_with_backoff_and_stale_reports_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path();
+        let plugin_dir = data_dir.join("plugins/flaky");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        let script = plugin_dir.join("plugin.sh");
+        let state = plugin_dir.join("ran");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+state="$1"
+if [ -f "$state" ]; then first=0; else : > "$state"; first=1; fi
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  [ -z "$id" ] && continue
+  case "$line" in
+    *'"initialize"'*)
+      if [ "$first" = 1 ]; then exit 1; fi
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"api_version":"1","plugin":{"id":"flaky","name":"Flaky","version":"0.1.0"}}}\n' "$id" ;;
+    *'"ui.get_view"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"id":"v","title":"Recovered","groups":[]}}\n' "$id" ;;
+    *'"shutdown"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":null}\n' "$id"; exit 0 ;;
+    *)
+      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"unknown"}}\n' "$id" ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            plugin_dir.join("plugin.toml"),
+            format!(
+                r#"[plugin]
+id = "flaky"
+name = "Flaky"
+version = "0.1.0"
+api_version = "2"
+
+[[plugin.views]]
+id = "v"
+title = "Recovered"
+
+[entrypoint]
+command = "sh"
+args = ["{}", "{}"]
+
+[capabilities]
+ui_contributions = true
+"#,
+                script.display(),
+                state.display()
+            ),
+        )
+        .unwrap();
+        let mut fetcher = RuntimeFetcher::new(
+            data_dir.to_path_buf(),
+            data_dir.join("database.sqlite"),
+        );
+        let first = fetcher
+            .fetch("flaky", "v", &ViewContext::default())
+            .expect_err("first start fails");
+        assert!(first.contains("plugin start failed"), "{first}");
+        let during_backoff = fetcher
+            .fetch("flaky", "v", &ViewContext::default())
+            .expect_err("backoff still reports the failure");
+        assert!(
+            during_backoff.contains("plugin failed"),
+            "stale line carries the failure: {during_backoff}"
+        );
+        std::thread::sleep(Duration::from_millis(1100));
+        let view = fetcher
+            .fetch("flaky", "v", &ViewContext::default())
+            .expect("restart after backoff succeeds");
+        assert_eq!(view.title, "Recovered");
     }
 
     #[test]

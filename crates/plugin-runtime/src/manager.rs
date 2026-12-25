@@ -334,6 +334,23 @@ impl PluginManager {
         Ok(())
     }
 
+    /// Restarts a plugin from Failed: kills any leftover process, clears its
+    /// event subscriptions, resets it to Validated, then starts it again.
+    pub async fn restart(&mut self, plugin_id: &str) -> Result<()> {
+        let plugin = self.plugins.get_mut(plugin_id).ok_or_else(|| {
+            RuntimeError::PluginUnavailable(format!("unknown plugin: {plugin_id}"))
+        })?;
+        if let Some(mut process) = plugin.process.take() {
+            let _ = process.kill().await;
+        }
+        plugin.subscriptions.clear();
+        plugin
+            .lifecycle
+            .reset_to_validated()
+            .map_err(|error| RuntimeError::PluginUnavailable(error.to_string()))?;
+        self.start(plugin_id).await
+    }
+
     /// Starts every plugin currently in Validated state (sorted by id); failures do not stop the loop.
     pub async fn start_all(&mut self) -> Vec<(String, Result<()>)> {
         let ids: Vec<String> = self
