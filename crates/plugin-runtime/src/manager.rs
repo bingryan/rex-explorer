@@ -39,6 +39,38 @@ pub const VIEW_ACTION_TIMEOUT: Duration = Duration::from_secs(60);
 /// Environment variable carrying the plugin's private data directory.
 pub const PLUGIN_DATA_DIR_ENV: &str = "REX_EXPLORER_PLUGIN_DATA_DIR";
 
+/// Private data directory for a plugin under the host data root.
+pub fn plugin_data_dir(root: &Path, plugin_id: &str) -> PathBuf {
+    root.join("plugin-data").join(plugin_id)
+}
+
+/// Move the legacy `<root>/plugins/<id>/data` directory once when the new
+/// `<root>/plugin-data/<id>` location does not exist yet.
+pub fn migrate_legacy_plugin_data(root: &Path, plugin_id: &str) -> std::io::Result<()> {
+    let legacy = root.join("plugins").join(plugin_id).join("data");
+    let new_dir = plugin_data_dir(root, plugin_id);
+    if new_dir.exists() || !legacy.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = new_dir.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::rename(&legacy, &new_dir)
+}
+
+/// Create the plugin's private data directory (mode 0700) before spawning.
+pub fn prepare_plugin_data_dir(root: &Path, plugin_id: &str) -> std::io::Result<PathBuf> {
+    migrate_legacy_plugin_data(root, plugin_id)?;
+    let data_dir = plugin_data_dir(root, plugin_id);
+    std::fs::create_dir_all(&data_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(data_dir)
+}
+
 #[derive(Debug, Clone)]
 pub struct PluginTimeouts {
     pub initialize: Duration,
@@ -84,7 +116,7 @@ pub struct PluginManager {
     /// entries so manifest changes cannot pass new names without re-approval.
     approved_env: Option<HashMap<String, HashSet<String>>>,
     /// Host application-data root; when set, each plugin process receives
-    /// `REX_EXPLORER_PLUGIN_DATA_DIR=<root>/plugins/<id>/data`.
+    /// `REX_EXPLORER_PLUGIN_DATA_DIR=<root>/plugin-data/<id>`.
     data_root: Option<PathBuf>,
 }
 
@@ -309,8 +341,17 @@ impl PluginManager {
             }
         }
         if let Some(root) = plugin_data_root {
-            let data_dir = root.join("plugins").join(plugin_id).join("data");
-            config = config.with_env(PLUGIN_DATA_DIR_ENV, data_dir.to_string_lossy().to_string());
+            match prepare_plugin_data_dir(&root, plugin_id) {
+                Ok(data_dir) => {
+                    config = config
+                        .with_env(PLUGIN_DATA_DIR_ENV, data_dir.to_string_lossy().to_string());
+                }
+                Err(error) => {
+                    let message = format!("cannot prepare plugin data directory: {error}");
+                    plugin.lifecycle.fail(message.clone());
+                    return Err(RuntimeError::PluginUnavailable(message));
+                }
+            }
         }
         for (key, value) in extra_env {
             config = config.with_env(key, value);

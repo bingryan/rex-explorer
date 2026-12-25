@@ -14,7 +14,7 @@ pub use lifecycle::{Lifecycle, LifecycleError, PluginState};
 pub use manager::{
     ContributionContext, DEFAULT_CONTRIBUTION_TIMEOUT, DiscoveryFailure, MAX_FACTS_PER_PLUGIN,
     MAX_SECTIONS_PER_PLUGIN, ManagedPlugin, PluginManager, PluginTimeouts, VIEW_ACTION_TIMEOUT,
-    VIEW_FETCH_TIMEOUT,
+    VIEW_FETCH_TIMEOUT, migrate_legacy_plugin_data, plugin_data_dir, prepare_plugin_data_dir,
 };
 pub use permissions::{
     AutoApprove, CapabilityCheckError, ConfirmationHook, DenyAll, PermissionPolicy,

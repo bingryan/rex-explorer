@@ -39,10 +39,10 @@ logged, and any token-shaped string in error messages is redacted.
 
 ## Safety and caching
 
-- `gh` and `git` are always invoked as argv with bounded timeouts (15 s per list,
-  30 s for checkout); never through a shell.
+- `gh` and `git` are always invoked as argv with bounded timeouts (18 s for the
+  whole view fetch, 30 s for checkout); never through a shell.
 - The last successful PR/issue JSON is cached per repository in the plugin data directory
-  (`<app-data>/plugins/github/data`). Fetch failures keep the cached rows and show an
+  (`<app-data>/plugin-data/github`). Fetch failures keep the cached rows and show an
   error line with tokens redacted.
 - Checkout asks for confirmation, then refuses with a notice when the work tree is dirty
   (`git status --porcelain=v1 -uno`) or a merge/rebase/cherry-pick/revert is in progress,

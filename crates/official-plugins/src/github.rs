@@ -3,7 +3,7 @@
 //!
 //! External binary override: `REX_EXPLORER_GH_BIN` (default `gh`).
 //! Plugin data directory override: `REX_EXPLORER_PLUGIN_DATA_DIR`; the host
-//! sets it to `<app-data>/plugins/github/data`, and direct runs fall back to
+//! sets it to `<app-data>/plugin-data/github`, and direct runs fall back to
 //! the platform app-data directory.
 //!
 //! Only read-only lists and view actions live here; `gh` and `git` are always
@@ -90,9 +90,8 @@ fn plugin_data_dir() -> PathBuf {
     dirs::data_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("rex-explorer")
-        .join("plugins")
+        .join("plugin-data")
         .join("github")
-        .join("data")
 }
 
 fn settings_path() -> PathBuf {

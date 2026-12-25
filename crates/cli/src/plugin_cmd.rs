@@ -631,11 +631,18 @@ fn install(
         let _ = std::fs::remove_dir_all(&staging);
         return Err(error);
     }
-    if destination.exists()
-        && let Err(error) = std::fs::remove_dir_all(&destination)
-    {
-        let _ = std::fs::remove_dir_all(&staging);
-        return Err(error.into());
+    if destination.exists() {
+        let data_root = plugins_dir.parent().unwrap_or(plugins_dir);
+        if let Err(error) =
+            rex_explorer_plugin_runtime::migrate_legacy_plugin_data(data_root, &id)
+        {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(error.into());
+        }
+        if let Err(error) = std::fs::remove_dir_all(&destination) {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(error.into());
+        }
     }
     if let Err(error) = std::fs::rename(&staging, &destination) {
         let _ = std::fs::remove_dir_all(&staging);
@@ -719,6 +726,9 @@ fn remove(db: &Database, plugins_dir: &Path, id: &str, format: Format) -> Result
             scanned.plugin_dir.display()
         );
     }
+
+    let data_root = plugins_dir.parent().unwrap_or(plugins_dir);
+    rex_explorer_plugin_runtime::migrate_legacy_plugin_data(data_root, &scanned.entry.id)?;
 
     let bundled_fallback = bundled_plugins_dirs().iter().any(|dir| {
         scan_one_dir(dir, PluginOrigin::Bundled)

@@ -238,7 +238,7 @@ plus the host-provided `PATH` (when an extra path is configured). Rely on
 executables resolved from `PATH`; for local development you can also run the
 plugin binary directly to set test environment variables. Plugins that need
 persistent cache or settings receive `REX_EXPLORER_PLUGIN_DATA_DIR`
-(`<app-data>/plugins/<id>/data`); the host creates no files there for you.
+(`<app-data>/plugin-data/<id>`); the host creates no files there for you.
 
 For full schema details, error codes, limits, and lifecycle rules, read
 `docs/plugin-api.md`.

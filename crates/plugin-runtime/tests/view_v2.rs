@@ -524,16 +524,49 @@ async fn plugin_data_dir_env_points_into_host_data_root() {
         .call("datadir", "plugin.get_info", json!({}))
         .await
         .unwrap();
+    let expected = tmp.path().join("plugin-data").join("datadir");
     assert_eq!(
         info["env"]["REX_EXPLORER_PLUGIN_DATA_DIR"],
-        json!(
-            tmp.path()
-                .join("plugins")
-                .join("datadir")
-                .join("data")
-                .to_string_lossy()
-        )
+        json!(expected.to_string_lossy())
     );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&expected).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+    manager.stop_all().await;
+}
+
+#[tokio::test]
+async fn legacy_plugin_data_dir_is_migrated_once() {
+    let mut plugin = manifest("datadir", ui_caps(), vec![]);
+    push_env(
+        &mut plugin,
+        "MOCK_PLUGIN_ECHO_ENV=REX_EXPLORER_PLUGIN_DATA_DIR",
+    );
+    let (tmp, mut manager) = manager_with(&[plugin], PluginTimeouts::default());
+    let legacy = tmp.path().join("plugins/datadir/data");
+    std::fs::create_dir_all(&legacy).unwrap();
+    std::fs::write(legacy.join("settings.json"), "{\"kept\":true}").unwrap();
+    manager = manager.with_plugin_data_root(tmp.path());
+    manager.start("datadir").await.unwrap();
+    let info = manager
+        .call("datadir", "plugin.get_info", json!({}))
+        .await
+        .unwrap();
+    let expected = tmp.path().join("plugin-data").join("datadir");
+    assert_eq!(
+        info["env"]["REX_EXPLORER_PLUGIN_DATA_DIR"],
+        json!(expected.to_string_lossy())
+    );
+    assert_eq!(
+        std::fs::read_to_string(expected.join("settings.json")).unwrap(),
+        "{\"kept\":true}"
+    );
+    assert!(!legacy.exists(), "legacy data dir moved out of install dir");
     manager.stop_all().await;
 }
 

@@ -845,6 +845,38 @@ fn install_requires_force_to_replace_and_preserves_disabled_state() {
 }
 
 #[test]
+fn reinstall_and_remove_preserve_plugin_data_outside_the_install_dir() {
+    let home = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    let src = write_plugin_source(source.path(), "docker-src", &valid_manifest("docker"));
+    let installed = run(home.path(), &["plugin", "install", src.to_str().unwrap()]);
+    assert!(installed.success, "install: {}", installed.stderr);
+
+    let legacy_data = plugins_root(home.path()).join("docker/data");
+    std::fs::create_dir_all(&legacy_data).unwrap();
+    std::fs::write(legacy_data.join("settings.json"), "{\"legacy\":true}").unwrap();
+    let forced = run(
+        home.path(),
+        &["plugin", "install", src.to_str().unwrap(), "--force"],
+    );
+    assert!(forced.success, "force reinstall: {}", forced.stderr);
+    let data_dir = data_root(home.path()).join("plugin-data/docker");
+    assert_eq!(
+        std::fs::read_to_string(data_dir.join("settings.json")).unwrap(),
+        "{\"legacy\":true}"
+    );
+    assert!(!legacy_data.exists(), "legacy data dir must be migrated");
+
+    std::fs::write(data_dir.join("cache.json"), "{}").unwrap();
+    let removed = run(home.path(), &["plugin", "remove", "docker"]);
+    assert!(removed.success, "remove: {}", removed.stderr);
+    assert!(
+        data_dir.join("cache.json").is_file(),
+        "plugin remove must not touch plugin data"
+    );
+}
+
+#[test]
 fn install_rejects_invalid_and_missing_sources() {
     let home = tempfile::tempdir().unwrap();
     let source = tempfile::tempdir().unwrap();

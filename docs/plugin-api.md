@@ -212,7 +212,7 @@ All registered contributions belong to their plugin's owner id and are removed w
 ## 7. Plugin Data Storage (host-provided boundary, spec §11)
 
 - Plugin settings are stored separately from core settings: `plugin_settings(plugin_id, key, value)` table (migration v2), values TEXT.
-- Plugins do **not** get SQLite access. Plugin-private files live under `<app-data>/plugins/<id>/data/` (permission `plugin_data` disclosed).
+- Plugins do **not** get SQLite access. Plugin-private files live under `<app-data>/plugin-data/<id>/` (permission `plugin_data` disclosed).
 - Host API for settings is Phase 4 work; v1 freezes the namespace: `plugin_settings` keyed by `(plugin_id, key)`.
 
 ---
