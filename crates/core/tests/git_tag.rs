@@ -124,6 +124,98 @@ fn create_lightweight_and_annotated_tags_with_multiline_message() {
 }
 
 #[test]
+fn annotated_tag_message_ends_with_exactly_one_newline() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let fixture = fixture();
+    let ctx = ctx(&fixture);
+    create_tag(
+        &ctx,
+        "v1",
+        &fixture.a,
+        Some("# keep this line\nsubject\n\n\n"),
+    )
+    .unwrap();
+    let raw = git_ok(&fixture.root, &["cat-file", "tag", "refs/tags/v1"]);
+    let (_, body) = raw
+        .split_once("\n\n")
+        .expect("tag object has a message body");
+    assert_eq!(body, "# keep this line\nsubject\n");
+}
+
+#[test]
+fn signed_annotated_tag_verifies_with_ssh_signing() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    if std::process::Command::new("ssh-keygen").output().is_err() {
+        return;
+    }
+    let fixture = fixture();
+    let ctx = ctx(&fixture);
+
+    let key_dir = fixture._tmp.path().join("ssh");
+    std::fs::create_dir_all(&key_dir).unwrap();
+    let key = key_dir.join("id_ed25519");
+    let out = std::process::Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+        .arg(&key)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "ssh-keygen failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let public_key = key.with_extension("pub");
+    let public_key_text = std::fs::read_to_string(&public_key).unwrap();
+    let allowed_signers = key_dir.join("allowed_signers");
+    std::fs::write(
+        &allowed_signers,
+        format!("test@example.com {}\n", public_key_text.trim()),
+    )
+    .unwrap();
+
+    git_ok(&fixture.root, &["config", "gpg.format", "ssh"]);
+    git_ok(
+        &fixture.root,
+        &["config", "user.signingkey", public_key.to_str().unwrap()],
+    );
+    git_ok(
+        &fixture.root,
+        &[
+            "config",
+            "gpg.ssh.allowedSignersFile",
+            allowed_signers.to_str().unwrap(),
+        ],
+    );
+    git_ok(&fixture.root, &["config", "tag.gpgSign", "true"]);
+
+    create_tag(
+        &ctx,
+        "signed-v1",
+        &fixture.b,
+        Some("signed release\nwith body"),
+    )
+    .unwrap();
+    let verify = git_raw(&fixture.root, &["tag", "-v", "signed-v1"]);
+    assert!(
+        verify.status.success(),
+        "git tag -v failed: {}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
+
+    let raw = git_ok(&fixture.root, &["cat-file", "tag", "refs/tags/signed-v1"]);
+    assert!(
+        raw.contains("with body\n-----BEGIN SSH SIGNATURE-----"),
+        "signature must start on its own line: {raw:?}"
+    );
+}
+
+#[test]
 fn create_refuses_invalid_and_existing_tag_names() {
     let _lock = env_lock();
     if !git_available() {
@@ -351,10 +443,7 @@ fn create_lightweight_tag_refuses_when_tag_gpg_sign_is_on() {
     let err = create_tag(&ctx, "v1", &fixture.a, None)
         .expect_err("lightweight creation must be refused under tag.gpgSign");
     match err {
-        GitError::Failed {
-            code: None,
-            stderr,
-        } => assert_eq!(
+        GitError::Failed { code: None, stderr } => assert_eq!(
             stderr,
             "tag.gpgSign is on: enter a message to create a signed annotated tag"
         ),

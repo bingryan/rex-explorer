@@ -150,7 +150,11 @@ pub fn create_tag(
     let target = target.as_str().to_string();
     match message {
         Some(message) => {
-            let message = message.strip_suffix('\n').unwrap_or(message);
+            // `--cleanup=verbatim` writes the message unchanged, and a signing
+            // trailer is appended right after it: end the message with exactly
+            // one newline so the signature never lands on the last text line.
+            let mut body = message.trim_end_matches('\n').as_bytes().to_vec();
+            body.push(b'\n');
             GitCommand::write(
                 &ctx.root,
                 [
@@ -164,7 +168,7 @@ pub fn create_tag(
                     &target,
                 ],
             )
-            .stdin(message.as_bytes().to_vec())
+            .stdin(body)
             .env_remove("GPG_TTY")
             .run()?;
         }
@@ -193,8 +197,7 @@ pub fn delete_local_tag(
     expected_oid: &Oid,
 ) -> Result<(), GitError> {
     validate_tag_name(ctx, name)?;
-    let current = tag_ref_oid(ctx, name)?
-        .ok_or_else(|| failed(format!("tag {name} not found")))?;
+    let current = tag_ref_oid(ctx, name)?.ok_or_else(|| failed(format!("tag {name} not found")))?;
     if current != *expected_oid {
         return Err(failed(format!(
             "tag {name} now points to {} (expected {}) — confirm again",
