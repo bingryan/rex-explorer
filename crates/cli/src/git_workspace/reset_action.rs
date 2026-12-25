@@ -18,6 +18,8 @@ pub const PICK_HARD: &str = "hard";
 
 /// Menu id for the reset choice in the Graph row menu.
 pub const MENU_RESET: &str = "reset";
+/// Menu id for creating a tag at the selected commit.
+pub const MENU_CREATE_TAG: &str = "create_tag";
 pub const MENU_CANCEL: &str = "cancel";
 
 /// Human label for the current HEAD: the branch name, or `detached HEAD`.
@@ -153,6 +155,10 @@ pub fn commit_menu_request(oid: &Oid, subject: &str) -> PickRequest {
         title: format!("Commit {}", short_oid(oid)),
         detail: Some(clean(subject)),
         options: vec![
+            (
+                MENU_CREATE_TAG.to_string(),
+                super::tag_action::CREATE_TAG_LABEL.to_string(),
+            ),
             (MENU_RESET.to_string(), RESET_LABEL.to_string()),
             (MENU_CANCEL.to_string(), "Cancel".to_string()),
         ],
@@ -230,10 +236,13 @@ pub fn run_commit_menu_with_bin(
     else {
         return ops::DialogOutcome::Cancelled;
     };
-    if choice != MENU_RESET {
-        return ops::DialogOutcome::Cancelled;
+    match choice.as_str() {
+        MENU_CREATE_TAG => {
+            super::tag_action::run_create_tag_dialog_with_bin(bin, session, repo, target, subject)
+        }
+        MENU_RESET => run_dialog_with_bin(bin, session, repo, target, subject),
+        _ => ops::DialogOutcome::Cancelled,
     }
-    run_dialog_with_bin(bin, session, repo, target, subject)
 }
 
 #[cfg(test)]
@@ -394,11 +403,15 @@ mod tests {
     }
 
     #[test]
-    fn commit_menu_offers_reset_and_cancel() {
+    fn commit_menu_offers_create_tag_reset_and_cancel() {
         let menu = commit_menu_request(&oid('a'), "Subject");
         assert_eq!(menu.title, "Commit aaaaaaa");
         let ids: Vec<&str> = menu.options.iter().map(|(id, _)| id.as_str()).collect();
-        assert_eq!(ids, vec!["reset", "cancel"]);
-        assert_eq!(menu.options[0].1, RESET_LABEL);
+        assert_eq!(ids, vec!["create_tag", "reset", "cancel"]);
+        assert_eq!(
+            menu.options[0].1,
+            super::super::tag_action::CREATE_TAG_LABEL
+        );
+        assert_eq!(menu.options[1].1, RESET_LABEL);
     }
 }

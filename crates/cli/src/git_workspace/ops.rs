@@ -44,6 +44,7 @@ use rex_explorer_core::git::stash::{
 };
 use rex_explorer_core::git::status::{FileChange, GitStatus, status};
 use rex_explorer_core::git::sync::{self, PullOutcome, PullStrategy, SyncOptions};
+use rex_explorer_core::git::tag;
 use rex_explorer_core::git::worktree::{
     IgnoredDigest, IgnoredEntries, NewWorktree, WorktreeSummary, add_worktree, ignored_entries,
     ignored_walk_limit_label, list_worktrees, prune_worktrees, remove_worktree, worktree_summary,
@@ -61,6 +62,7 @@ use super::state::{
     ChangesSide, CommitAgentLink, GitWorkspaceState, GraphSearch, ViewState, WorktreeAgentLink,
     WorktreeRow, short_oid,
 };
+use super::tag_action::{self, TagAction};
 use crate::lock;
 use crate::rex_do::{kill_dialog_child, read_pipe, rex_do_json, why_set};
 use crate::spawn::{output_with_txtbsy_retry, spawn_with_txtbsy_retry};
@@ -312,6 +314,23 @@ pub enum WriteJob {
         action: ConflictWriteKind,
         expected: ConflictExpectation,
     },
+    CreateTag {
+        repo: RepositoryContext,
+        name: String,
+        target: Oid,
+        message: Option<String>,
+    },
+    DeleteTag {
+        repo: RepositoryContext,
+        name: String,
+        expected_target: Oid,
+    },
+    PushTag {
+        repo: RepositoryContext,
+        remote: String,
+        name: String,
+        cancel: Option<CancelToken>,
+    },
 }
 
 /// Follow-up the pane should start after a completed write.
@@ -375,7 +394,10 @@ impl WriteJob {
             | WriteJob::PopStash { repo, .. }
             | WriteJob::DropStash { repo, .. }
             | WriteJob::BranchFromStash { repo, .. }
-            | WriteJob::Conflict { repo, .. } => &repo.root,
+            | WriteJob::Conflict { repo, .. }
+            | WriteJob::CreateTag { repo, .. }
+            | WriteJob::DeleteTag { repo, .. }
+            | WriteJob::PushTag { repo, .. } => &repo.root,
         }
     }
 
@@ -395,7 +417,7 @@ impl WriteJob {
         match self {
             WriteJob::Fetch { .. } => Some(FETCHING_NOTICE),
             WriteJob::Pull { .. } => Some(PULLING_NOTICE),
-            WriteJob::Push { .. } => Some(PUSHING_NOTICE),
+            WriteJob::Push { .. } | WriteJob::PushTag { .. } => Some(PUSHING_NOTICE),
             _ => None,
         }
     }
@@ -404,7 +426,8 @@ impl WriteJob {
         match self {
             WriteJob::Fetch { cancel, .. }
             | WriteJob::Pull { cancel, .. }
-            | WriteJob::Push { cancel, .. } => cancel.clone(),
+            | WriteJob::Push { cancel, .. }
+            | WriteJob::PushTag { cancel, .. } => cancel.clone(),
             _ => None,
         }
     }
@@ -413,7 +436,8 @@ impl WriteJob {
         match self {
             WriteJob::Fetch { cancel, .. }
             | WriteJob::Pull { cancel, .. }
-            | WriteJob::Push { cancel, .. } => *cancel = Some(token),
+            | WriteJob::Push { cancel, .. }
+            | WriteJob::PushTag { cancel, .. } => *cancel = Some(token),
             _ => {}
         }
     }
@@ -532,6 +556,11 @@ impl WriteJob {
                 format!("created branch {name} from {}", expected.name())
             }
             WriteJob::Conflict { path, action, .. } => action.success_label(path),
+            WriteJob::CreateTag { name, target, .. } => {
+                format!("created tag {name} at {}", short_oid(target))
+            }
+            WriteJob::DeleteTag { name, .. } => format!("deleted tag {name}"),
+            WriteJob::PushTag { remote, name, .. } => format!("pushed tag {name} to {remote}"),
         }
     }
 
@@ -734,6 +763,34 @@ impl WriteJob {
                 .map(|()| action.success_label(&path))
                 .map_err(|error| WriteError::Message(format_plain_error(error)))
             }
+            WriteJob::CreateTag {
+                repo,
+                name,
+                target,
+                message,
+            } => tag::create_tag(&repo, &name, &target, message.as_deref())
+                .map(|()| label.clone())
+                .map_err(|error| WriteError::Message(format_plain_error(error))),
+            WriteJob::DeleteTag {
+                repo,
+                name,
+                expected_target,
+            } => tag::delete_local_tag(&repo, &name, &expected_target)
+                .map(|()| label.clone())
+                .map_err(|error| WriteError::Message(format_plain_error(error))),
+            WriteJob::PushTag {
+                repo,
+                remote,
+                name,
+                cancel,
+            } => match tag::push_tag(&repo, &remote, &name, cancel) {
+                Ok(()) => Ok(label.clone()),
+                Err(GitError::Cancelled { .. }) => {
+                    Err(WriteError::Message("push cancelled".to_string()))
+                }
+                Err(GitError::Failed { stderr, .. }) => Err(WriteError::Message(stderr)),
+                Err(error) => Err(WriteError::Message(error.to_string())),
+            },
             WriteJob::Push {
                 repo,
                 remote,
@@ -832,7 +889,10 @@ impl WriteJob {
                 | WriteJob::PopStash { .. }
                 | WriteJob::DropStash { .. }
                 | WriteJob::BranchFromStash { .. }
-                | WriteJob::Conflict { .. } => unreachable!("handled above"),
+                | WriteJob::Conflict { .. }
+                | WriteJob::CreateTag { .. }
+                | WriteJob::DeleteTag { .. }
+                | WriteJob::PushTag { .. } => unreachable!("handled above"),
             }),
         }
     }
@@ -3138,7 +3198,7 @@ pub struct ClipboardNotice {
 /// Serial worker for Copy SHA so a slow clipboard helper never blocks the
 /// render/input thread.
 pub struct ClipboardWorker {
-    tx: mpsc::Sender<String>,
+    tx: mpsc::Sender<(String, String)>,
     rx: mpsc::Receiver<ClipboardNotice>,
 }
 
@@ -3148,16 +3208,15 @@ impl ClipboardWorker {
     }
 
     pub(crate) fn spawn_with(copy: impl Fn(&str) -> bool + Send + 'static) -> Self {
-        let (tx, job_rx) = mpsc::channel::<String>();
+        let (tx, job_rx) = mpsc::channel::<(String, String)>();
         let (result_tx, rx) = mpsc::channel::<ClipboardNotice>();
         std::thread::spawn(move || {
-            while let Ok(sha) = job_rx.recv() {
-                let copied = copy(&sha);
+            while let Ok((text, label)) = job_rx.recv() {
+                let copied = copy(&text);
                 let message = if copied {
-                    let short: String = sha.chars().take(7).collect();
-                    format!("copied {short}")
+                    format!("copied {label}")
                 } else {
-                    format!("SHA {sha}")
+                    format!("could not copy {label}: {text}")
                 };
                 if result_tx.send(ClipboardNotice { message }).is_err() {
                     break;
@@ -3168,7 +3227,13 @@ impl ClipboardWorker {
     }
 
     pub fn submit(&self, sha: String) -> bool {
-        self.tx.send(sha).is_ok()
+        let label: String = sha.chars().take(7).collect();
+        self.tx.send((sha, label)).is_ok()
+    }
+
+    /// Copy arbitrary text (a tag name) with a custom success label.
+    pub fn submit_named(&self, text: String, label: String) -> bool {
+        self.tx.send((text, label)).is_ok()
     }
 
     pub fn try_recv(&self) -> Option<ClipboardNotice> {
@@ -3279,7 +3344,7 @@ pub fn run_pick(session: &str, request: &PickRequest) -> Option<String> {
     run_pick_with_bin(&resolve_rex_bin(), session, request)
 }
 
-fn commit_subject(repo: &RepositoryContext, oid: &Oid) -> Option<String> {
+pub(crate) fn commit_subject(repo: &RepositoryContext, oid: &Oid) -> Option<String> {
     let out = GitCommand::read(
         &repo.root,
         [
@@ -3836,6 +3901,21 @@ pub enum DialogJob {
         labels: SideLabels,
         expected: ConflictExpectation,
     },
+    CreateTag {
+        repo: RepositoryContext,
+        oid: Oid,
+        subject: String,
+    },
+    TagMenu {
+        repo: RepositoryContext,
+        name: String,
+    },
+    TagAction {
+        repo: RepositoryContext,
+        name: String,
+        target: Oid,
+        action: TagAction,
+    },
 }
 
 /// What the pane should do after a dialog flow finishes.
@@ -4003,6 +4083,25 @@ pub enum DialogOutcome {
     },
     OpenEditor {
         path: RepoPath,
+    },
+    CreateTag {
+        repo: RepositoryContext,
+        name: String,
+        target: Oid,
+        message: Option<String>,
+    },
+    DeleteTag {
+        repo: RepositoryContext,
+        name: String,
+        expected_target: Oid,
+    },
+    PushTag {
+        repo: RepositoryContext,
+        name: String,
+        remote: String,
+    },
+    CopyTagName {
+        name: String,
     },
     Cancelled,
     Failed(String),
@@ -4851,6 +4950,18 @@ pub fn run_dialog_job_with_bin(bin: &str, session: &str, job: DialogJob) -> Dial
                 .and_then(|choice| reflog_menu_action(&choice));
             DialogOutcome::ReflogMenu { entry, action }
         }
+        DialogJob::CreateTag { repo, oid, subject } => {
+            tag_action::run_create_tag_dialog_with_bin(bin, session, repo, &oid, &subject)
+        }
+        DialogJob::TagMenu { repo, name } => {
+            tag_action::run_tag_menu_dialog_with_bin(bin, session, repo, &name)
+        }
+        DialogJob::TagAction {
+            repo,
+            name,
+            target,
+            action,
+        } => tag_action::run_tag_action_with_bin(bin, session, repo, &name, &target, action),
         DialogJob::ReflogRefPicker { repo, current_ref } => {
             let mut options = vec![("HEAD".to_string(), "HEAD".to_string())];
             let branches = refs(&repo).unwrap_or_default();
@@ -5571,6 +5682,53 @@ pub fn finish_dialog_with_session(
         DialogOutcome::OpenEditor { path } => {
             conflict_action::open_in_editor(state, session, &path, now);
         }
+        DialogOutcome::CreateTag {
+            repo,
+            name,
+            target,
+            message,
+        } => {
+            let _ = submit_write(
+                state,
+                writer,
+                WriteJob::CreateTag {
+                    repo,
+                    name,
+                    target,
+                    message,
+                },
+                now,
+            );
+        }
+        DialogOutcome::DeleteTag {
+            repo,
+            name,
+            expected_target,
+        } => {
+            let _ = submit_write(
+                state,
+                writer,
+                WriteJob::DeleteTag {
+                    repo,
+                    name,
+                    expected_target,
+                },
+                now,
+            );
+        }
+        DialogOutcome::PushTag { repo, name, remote } => {
+            let _ = submit_write(
+                state,
+                writer,
+                WriteJob::PushTag {
+                    repo,
+                    remote,
+                    name,
+                    cancel: None,
+                },
+                now,
+            );
+        }
         DialogOutcome::ReflogRef { ref_name } => {
             let same = matches!(
                 &state.view,
@@ -5596,7 +5754,7 @@ pub fn finish_dialog_with_session(
                 }
             }
         }
-        DialogOutcome::ReflogMenu { .. } => {
+        DialogOutcome::ReflogMenu { .. } | DialogOutcome::CopyTagName { .. } => {
             // Consumed by the pane loop, which owns the clipboard worker.
         }
         DialogOutcome::Cancelled => {}
@@ -11433,5 +11591,529 @@ esac
             },
         );
         assert!(matches!(outcome, DialogOutcome::Cancelled));
+    }
+}
+
+#[cfg(test)]
+mod tag_dialog_tests {
+    use super::*;
+    use crate::spawn::write_script;
+    use rex_explorer_core::git::repo::{Oid, discover};
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    fn git_available() -> bool {
+        Command::new("git")
+            .arg("--version")
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false)
+    }
+
+    fn run_git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "init.defaultBranch=main",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .expect("git spawns");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    struct TagRepo {
+        _tmp: tempfile::TempDir,
+        root: PathBuf,
+        bare: PathBuf,
+        backup: PathBuf,
+        first: Oid,
+        second: Oid,
+        ctx: RepositoryContext,
+    }
+
+    fn tag_repo(annotated: bool) -> TagRepo {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        run_git(&root, &["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("a.txt"), "a\n").unwrap();
+        run_git(&root, &["add", "a.txt"]);
+        run_git(&root, &["commit", "-q", "-m", "first commit subject"]);
+        let first = Oid::new(run_git(&root, &["rev-parse", "HEAD"]).trim()).unwrap();
+        std::fs::write(root.join("b.txt"), "b\n").unwrap();
+        run_git(&root, &["add", "b.txt"]);
+        run_git(&root, &["commit", "-q", "-m", "second commit subject"]);
+        let second = Oid::new(run_git(&root, &["rev-parse", "HEAD"]).trim()).unwrap();
+        if annotated {
+            run_git(&root, &["tag", "-a", "-m", "release notes", "v1.0"]);
+        } else {
+            run_git(&root, &["tag", "v1.0"]);
+        }
+        let bare = tmp.path().join("origin.git");
+        let backup = tmp.path().join("backup.git");
+        for path in [&bare, &backup] {
+            std::fs::create_dir_all(path).unwrap();
+            run_git(path, &["init", "-q", "--bare", "-b", "main"]);
+        }
+        run_git(&root, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        let ctx = discover(&root).unwrap();
+        TagRepo {
+            _tmp: tmp,
+            root,
+            bare,
+            backup,
+            first,
+            second,
+            ctx,
+        }
+    }
+
+    fn add_backup_remote(repo: &TagRepo) {
+        run_git(
+            &repo.root,
+            &["remote", "add", "backup", repo.backup.to_str().unwrap()],
+        );
+        run_git(&repo.root, &["config", "branch.main.remote", "origin"]);
+    }
+
+    fn fake_rex(dir: &Path, body: &str) -> PathBuf {
+        let script = dir.join("fake-rex");
+        write_script(&script, body);
+        script
+    }
+
+    #[test]
+    fn create_tag_dialog_asks_name_and_message_and_maps_empty_to_lightweight() {
+        if !git_available() {
+            return;
+        }
+        let repo = tag_repo(false);
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("args.log");
+
+        let annotated = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+case " $* " in
+  *"Create tag at"*) printf '%s\n' '{{"text":"v2.0"}}' ;;
+  *"Tag message"*) printf '%s\n' '{{"text":"line one\nline two"}}' ;;
+  *) exit 1 ;;
+esac
+"#,
+            log = log.display()
+        );
+        let bin = fake_rex(tmp.path(), &annotated);
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::CreateTag {
+                repo: repo.ctx.clone(),
+                oid: repo.first.clone(),
+                subject: "first commit subject".to_string(),
+            },
+        );
+        match outcome {
+            DialogOutcome::CreateTag {
+                name,
+                target,
+                message,
+                ..
+            } => {
+                assert_eq!(name, "v2.0");
+                assert_eq!(target, repo.first);
+                assert_eq!(message.as_deref(), Some("line one\nline two"));
+            }
+            other => panic!("expected CreateTag, got {other:?}"),
+        }
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(logged.contains("Create tag at"), "{logged}");
+        assert!(logged.contains("first commit subject"), "{logged}");
+        assert!(logged.contains("Tag message for v2.0"), "{logged}");
+        assert!(!logged.contains("explorer_git_confirm"), "{logged}");
+
+        // Empty message means lightweight.
+        let lightweight = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+case " $* " in
+  *"Create tag at"*) printf '%s\n' '{{"text":"v3.0"}}' ;;
+  *"Tag message"*) printf '%s\n' '{{"text":""}}' ;;
+  *) exit 1 ;;
+esac
+"#,
+            log = log.display()
+        );
+        let bin = fake_rex(tmp.path(), &lightweight);
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::CreateTag {
+                repo: repo.ctx.clone(),
+                oid: repo.second.clone(),
+                subject: "second commit subject".to_string(),
+            },
+        );
+        match outcome {
+            DialogOutcome::CreateTag { message, .. } => assert!(message.is_none()),
+            other => panic!("expected CreateTag, got {other:?}"),
+        }
+
+        // Invalid tag names fail before asking for a message.
+        let invalid = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+printf '%s\n' '{{"text":"a..b"}}'
+"#,
+            log = log.display()
+        );
+        let bin = fake_rex(tmp.path(), &invalid);
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::CreateTag {
+                repo: repo.ctx.clone(),
+                oid: repo.first.clone(),
+                subject: "first".to_string(),
+            },
+        );
+        match outcome {
+            DialogOutcome::Failed(message) => {
+                assert!(message.contains("invalid tag name"), "{message}")
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tag_menu_routes_push_delete_and_copy_with_confirm_text() {
+        if !git_available() {
+            return;
+        }
+        let repo = tag_repo(true);
+        add_backup_remote(&repo);
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("args.log");
+
+        // Push with two remotes opens the remote picker (default origin first).
+        let push = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+case " $* " in
+  *"which remote"*) printf '%s\n' '{{"id":"backup"}}' ;;
+  *explorer_git_pick*) printf '%s\n' '{{"id":"push"}}' ;;
+  *) exit 1 ;;
+esac
+"#,
+            log = log.display()
+        );
+        let bin = fake_rex(tmp.path(), &push);
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::TagMenu {
+                repo: repo.ctx.clone(),
+                name: "v1.0".to_string(),
+            },
+        );
+        match outcome {
+            DialogOutcome::PushTag { name, remote, .. } => {
+                assert_eq!(name, "v1.0");
+                assert_eq!(remote, "backup");
+            }
+            other => panic!("expected PushTag, got {other:?}"),
+        }
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(logged.contains("Push tag to origin"), "{logged}");
+        assert!(logged.contains("Delete local tag"), "{logged}");
+        assert!(logged.contains("Copy name"), "{logged}");
+        assert!(logged.contains("which remote"), "{logged}");
+
+        // Delete goes through the danger confirm naming subject, short SHA,
+        // and that remote copies survive.
+        let delete = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+case " $* " in
+  *explorer_git_pick*) printf '%s\n' '{{"id":"delete"}}' ;;
+  *explorer_git_confirm*) printf '%s\n' '{{"confirmed":true}}' ;;
+  *) exit 1 ;;
+esac
+"#,
+            log = log.display()
+        );
+        let bin = fake_rex(tmp.path(), &delete);
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::TagMenu {
+                repo: repo.ctx.clone(),
+                name: "v1.0".to_string(),
+            },
+        );
+        match outcome {
+            DialogOutcome::DeleteTag {
+                name,
+                expected_target,
+                ..
+            } => {
+                assert_eq!(name, "v1.0");
+                assert_eq!(expected_target, repo.second);
+            }
+            other => panic!("expected DeleteTag, got {other:?}"),
+        }
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(logged.contains("Delete local tag v1.0?"), "{logged}");
+        assert!(logged.contains("remote copies are not deleted"), "{logged}");
+        assert!(logged.contains("second commit subject"), "{logged}");
+        let short = &repo.second.as_str()[..7];
+        assert!(logged.contains(short), "{logged}");
+        assert!(logged.contains("\"danger\":true"), "{logged}");
+
+        // Copy name returns the tag name for the pane's clipboard worker.
+        let copy = format!(
+            r#"#!/bin/sh
+case " $* " in
+  *explorer_git_pick*) printf '%s\n' '{{"id":"copy"}}' ;;
+  *) exit 1 ;;
+esac
+"#
+        );
+        let bin = fake_rex(tmp.path(), &copy);
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::TagMenu {
+                repo: repo.ctx.clone(),
+                name: "v1.0".to_string(),
+            },
+        );
+        assert!(
+            matches!(&outcome, DialogOutcome::CopyTagName { name } if name == "v1.0"),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn tag_action_from_sidebar_checks_target_and_single_remote_skips_picker() {
+        if !git_available() {
+            return;
+        }
+        let repo = tag_repo(false);
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("args.log");
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+case " $* " in
+  *explorer_git_pick*) printf '%s\n' '{{"id":"push"}}' ;;
+  *explorer_git_confirm*) printf '%s\n' '{{"confirmed":true}}' ;;
+  *) exit 1 ;;
+esac
+"#,
+            log = log.display()
+        );
+        let bin = fake_rex(tmp.path(), &script);
+        std::fs::write(&log, "").unwrap();
+
+        // Stale target (tag points at `second`, sidebar said `first`) refuses.
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::TagAction {
+                repo: repo.ctx.clone(),
+                name: "v1.0".to_string(),
+                target: repo.first.clone(),
+                action: tag_action::TagAction::Push,
+            },
+        );
+        assert!(
+            matches!(&outcome, DialogOutcome::Failed(message) if message.contains("moved")),
+            "{outcome:?}"
+        );
+
+        // Single remote pushes directly without a remote picker.
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::TagAction {
+                repo: repo.ctx.clone(),
+                name: "v1.0".to_string(),
+                target: repo.second.clone(),
+                action: tag_action::TagAction::Push,
+            },
+        );
+        match outcome {
+            DialogOutcome::PushTag { remote, .. } => assert_eq!(remote, "origin"),
+            other => panic!("expected PushTag, got {other:?}"),
+        }
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(!logged.contains("which remote"), "{logged}");
+
+        // Delete from the sidebar still asks the danger confirm.
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::TagAction {
+                repo: repo.ctx.clone(),
+                name: "v1.0".to_string(),
+                target: repo.second.clone(),
+                action: tag_action::TagAction::Delete,
+            },
+        );
+        assert!(
+            matches!(outcome, DialogOutcome::DeleteTag { .. }),
+            "{outcome:?}"
+        );
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(logged.contains("Delete local tag v1.0?"), "{logged}");
+    }
+
+    #[test]
+    fn writer_creates_pushes_and_deletes_tags_with_progress_and_cancel() {
+        if !git_available() {
+            return;
+        }
+        let repo = tag_repo(false);
+        let writer = GitWriter::spawn();
+        let now = Instant::now();
+
+        // CreateTag write job creates the annotated tag.
+        assert!(writer.submit(WriteJob::CreateTag {
+            repo: repo.ctx.clone(),
+            name: "v2.0".to_string(),
+            target: repo.first.clone(),
+            message: Some("two\nlines".to_string()),
+        }));
+        let created = writer.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(created.result.is_ok(), "{created:?}");
+        assert_eq!(
+            created.label,
+            format!("created tag v2.0 at {}", &repo.first.as_str()[..7])
+        );
+        assert_eq!(
+            run_git(&repo.root, &["cat-file", "-t", "refs/tags/v2.0"]).trim(),
+            "tag"
+        );
+
+        // PushTag runs the network path with progress/cancel fields.
+        let mut job = WriteJob::PushTag {
+            repo: repo.ctx.clone(),
+            remote: "origin".to_string(),
+            name: "v2.0".to_string(),
+            cancel: None,
+        };
+        assert_eq!(job.progress_notice(), Some(PUSHING_NOTICE));
+        let token = CancelToken::new();
+        job.set_cancel(token.clone());
+        assert!(job.cancel_token().is_some());
+        assert!(writer.submit(job));
+        let pushed = writer.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(pushed.result.is_ok(), "{pushed:?}");
+        assert_eq!(pushed.label, "pushed tag v2.0 to origin");
+        assert_eq!(
+            run_git(&repo.bare, &["rev-parse", "refs/tags/v2.0^{commit}"]).trim(),
+            repo.first.as_str()
+        );
+
+        // A cancelled push writes nothing.
+        run_git(&repo.root, &["tag", "v3.0"]);
+        let cancelled = CancelToken::new();
+        cancelled.cancel();
+        assert!(writer.submit(WriteJob::PushTag {
+            repo: repo.ctx.clone(),
+            remote: "origin".to_string(),
+            name: "v3.0".to_string(),
+            cancel: Some(cancelled),
+        }));
+        let completion = writer.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(completion.result, Err("push cancelled".to_string()));
+        let remote = run_git(&repo.bare, &["tag", "-l", "v3.0"]);
+        assert!(remote.trim().is_empty(), "{remote:?}");
+
+        // DeleteTag refuses a moved target and then deletes when it matches.
+        assert!(writer.submit(WriteJob::DeleteTag {
+            repo: repo.ctx.clone(),
+            name: "v1.0".to_string(),
+            expected_target: repo.first.clone(),
+        }));
+        let completion = writer.recv_timeout(Duration::from_secs(10)).unwrap();
+        let error = completion.result.expect_err("moved target must fail");
+        assert!(error.contains("now points to"), "{error}");
+        assert!(
+            !run_git(&repo.root, &["tag", "-l", "v1.0"])
+                .trim()
+                .is_empty(),
+            "tag must still exist"
+        );
+        assert!(writer.submit(WriteJob::DeleteTag {
+            repo: repo.ctx.clone(),
+            name: "v1.0".to_string(),
+            expected_target: repo.second.clone(),
+        }));
+        let completion = writer.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(completion.result.is_ok(), "{completion:?}");
+        assert_eq!(completion.label, "deleted tag v1.0");
+        assert!(
+            run_git(&repo.root, &["tag", "-l", "v1.0"])
+                .trim()
+                .is_empty()
+        );
+
+        // A rejected remote update surfaces git's message plainly.
+        let mut state = GitWorkspaceState::new(repo.ctx.clone());
+        assert!(writer.submit(WriteJob::CreateTag {
+            repo: repo.ctx.clone(),
+            name: "v4.0".to_string(),
+            target: repo.first.clone(),
+            message: None,
+        }));
+        let _ = writer.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(writer.submit(WriteJob::PushTag {
+            repo: repo.ctx.clone(),
+            remote: "origin".to_string(),
+            name: "v4.0".to_string(),
+            cancel: None,
+        }));
+        let _ = writer.recv_timeout(Duration::from_secs(10)).unwrap();
+        run_git(&repo.root, &["tag", "-d", "v4.0"]);
+        run_git(&repo.root, &["tag", "v4.0", repo.second.as_str()]);
+        submit_write(
+            &mut state,
+            &writer,
+            WriteJob::PushTag {
+                repo: repo.ctx.clone(),
+                remote: "origin".to_string(),
+                name: "v4.0".to_string(),
+                cancel: None,
+            },
+            now,
+        )
+        .unwrap();
+        let completion = writer.recv_timeout(Duration::from_secs(10)).unwrap();
+        let error = completion
+            .result
+            .expect_err("tag mismatch must be rejected");
+        assert!(
+            error.contains("rejected") || error.contains("already exists"),
+            "{error}"
+        );
+        assert_eq!(
+            run_git(&repo.bare, &["rev-parse", "refs/tags/v4.0"]).trim(),
+            repo.first.as_str(),
+            "remote tag must not be overwritten"
+        );
     }
 }
