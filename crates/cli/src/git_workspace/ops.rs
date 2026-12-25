@@ -11865,15 +11865,11 @@ esac
         );
         match outcome {
             DialogOutcome::DeleteTag {
-                name,
-                expected_oid,
-                ..
+                name, expected_oid, ..
             } => {
                 assert_eq!(name, "v1.0");
-                let raw = Oid::new(
-                    run_git(&repo.root, &["rev-parse", "refs/tags/v1.0"]).trim(),
-                )
-                .unwrap();
+                let raw =
+                    Oid::new(run_git(&repo.root, &["rev-parse", "refs/tags/v1.0"]).trim()).unwrap();
                 assert_eq!(expected_oid, raw);
                 assert_ne!(expected_oid, repo.second);
             }
@@ -12091,10 +12087,8 @@ esac
         assert!(remote.trim().is_empty(), "{remote:?}");
 
         // DeleteTag refuses a moved raw ref and then deletes when it matches.
-        let raw_v1 = Oid::new(
-            run_git(&repo.root, &["rev-parse", "refs/tags/v1.0"]).trim(),
-        )
-        .unwrap();
+        let raw_v1 =
+            Oid::new(run_git(&repo.root, &["rev-parse", "refs/tags/v1.0"]).trim()).unwrap();
         assert!(writer.submit(WriteJob::DeleteTag {
             repo: repo.ctx.clone(),
             name: "v1.0".to_string(),
