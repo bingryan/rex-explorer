@@ -11649,6 +11649,8 @@ mod tag_dialog_tests {
         let root = tmp.path().join("repo");
         std::fs::create_dir_all(&root).unwrap();
         run_git(&root, &["init", "-q", "-b", "main"]);
+        run_git(&root, &["config", "user.name", "Test"]);
+        run_git(&root, &["config", "user.email", "test@example.com"]);
         std::fs::write(root.join("a.txt"), "a\n").unwrap();
         run_git(&root, &["add", "a.txt"]);
         run_git(&root, &["commit", "-q", "-m", "first commit subject"]);
