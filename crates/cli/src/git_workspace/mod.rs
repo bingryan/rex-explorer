@@ -17,6 +17,7 @@ use rex_explorer_core::git::commit::GitCommit;
 use rex_explorer_core::git::compare::{
     BranchCompare, BranchComparePage, COMPARE_PAGE_SIZE, CompareTarget,
 };
+use rex_explorer_core::git::conflict;
 use rex_explorer_core::git::diff::{DiffPair, DiffSide};
 use rex_explorer_core::git::exec::CancelToken;
 use rex_explorer_core::git::history::FileHistoryPage;
@@ -26,6 +27,7 @@ use rex_explorer_core::git::repo::{Head, Oid, RepoPath, RepoStamp, RepositoryCon
 use rex_explorer_core::git::sync::{self, PullStrategy};
 
 pub mod branch_action;
+pub mod conflict_action;
 pub mod input;
 pub mod layer;
 pub mod open;
@@ -556,16 +558,18 @@ fn apply_changes_result(
     state: &mut GitWorkspaceState,
     generation: u64,
     repo_root: &Path,
-    result: Result<(rex_explorer_core::git::status::GitStatus, Option<Oid>), String>,
+    result: Result<ops::ChangesData, String>,
 ) -> bool {
     if generation != state.generation || repo_root != state.repo.root {
         return false;
     }
     state.changes.loading = false;
     match result {
-        Ok((status, head_oid)) => {
-            state.changes.status = Some(status);
-            state.changes.head_oid = head_oid;
+        Ok(data) => {
+            state.changes.status = Some(data.status);
+            state.changes.head_oid = data.head_oid;
+            state.changes.conflicts = data.conflicts;
+            state.changes.side_labels = data.side_labels;
             state.changes.error = None;
             state.changes.loaded_generation = Some(generation);
         }
@@ -1428,6 +1432,13 @@ fn perform_action(
             });
             true
         }
+        render::ChangesAction::KeepOurs
+        | render::ChangesAction::KeepTheirs
+        | render::ChangesAction::KeepFile
+        | render::ChangesAction::DeleteFile
+        | render::ChangesAction::MarkResolved => {
+            perform_conflict_action(state, writer, dialog_tx, session, action, now)
+        }
         render::ChangesAction::Stage => {
             let Some((side, path)) = target else {
                 return false;
@@ -1549,6 +1560,184 @@ fn perform_action(
             true
         }
     }
+}
+
+/// Resolve a conflict action button to its write kind for the current target.
+fn conflict_write_kind_for_action(
+    state: &GitWorkspaceState,
+    action: render::ChangesAction,
+) -> Option<conflict_action::ConflictWriteKind> {
+    let entry = state.selected_conflict_entry()?;
+    let labels = &state.changes.side_labels;
+    let both = entry.kind.has_ours() && entry.kind.has_theirs();
+    let one = entry.kind.has_ours() || entry.kind.has_theirs();
+    match action {
+        render::ChangesAction::KeepOurs if both => {
+            Some(conflict_action::ConflictWriteKind::TakeSide {
+                side: conflict::Side::Ours,
+                side_label: conflict_action::truncate_side_label(&labels.ours),
+            })
+        }
+        render::ChangesAction::KeepTheirs if both => {
+            Some(conflict_action::ConflictWriteKind::TakeSide {
+                side: conflict::Side::Theirs,
+                side_label: conflict_action::truncate_side_label(&labels.theirs),
+            })
+        }
+        render::ChangesAction::KeepFile if one => {
+            Some(conflict_action::ConflictWriteKind::KeepFile)
+        }
+        render::ChangesAction::DeleteFile if !both => {
+            Some(conflict_action::ConflictWriteKind::DeleteFile)
+        }
+        render::ChangesAction::MarkResolved if one => {
+            Some(conflict_action::ConflictWriteKind::MarkResolved)
+        }
+        _ => None,
+    }
+}
+
+/// Capture the conflict expectation and either confirm or submit the write.
+fn start_conflict_write(
+    state: &mut GitWorkspaceState,
+    writer: &ops::GitWriter,
+    dialog_tx: &std::sync::mpsc::Sender<ops::DialogOutcome>,
+    session: &str,
+    action: conflict_action::ConflictWriteKind,
+    now: Instant,
+) -> bool {
+    let Some(path) = state
+        .selected_conflict_entry()
+        .map(|entry| entry.path.clone())
+    else {
+        return false;
+    };
+    let expected = match conflict::expectation(&state.repo, &path) {
+        Ok(Some(expected)) => expected,
+        Ok(None) => {
+            ops::show_notice(
+                state,
+                false,
+                format!("{} is no longer conflicted", path.display_lossy()),
+                now,
+            );
+            return true;
+        }
+        Err(error) => {
+            ops::show_notice(state, false, ops::format_plain_error(error), now);
+            return true;
+        }
+    };
+    let markers = conflict::has_conflict_markers(&state.repo.root.join(path.as_path()));
+    if let Some(request) = conflict_action::confirm_request(&path, &action, markers) {
+        let job = ops::DialogJob::Conflict {
+            repo: state.repo.clone(),
+            path,
+            action,
+            expected,
+            request,
+        };
+        let _ = ops::start_dialog(state, dialog_tx, session, job, now);
+    } else {
+        let job = ops::WriteJob::Conflict {
+            repo: state.repo.clone(),
+            path,
+            action,
+            expected,
+        };
+        let _ = ops::submit_write(state, writer, job, now);
+    }
+    true
+}
+
+fn perform_conflict_action(
+    state: &mut GitWorkspaceState,
+    writer: &ops::GitWriter,
+    dialog_tx: &std::sync::mpsc::Sender<ops::DialogOutcome>,
+    session: &str,
+    action: render::ChangesAction,
+    now: Instant,
+) -> bool {
+    let Some(kind) = conflict_write_kind_for_action(state, action) else {
+        return false;
+    };
+    start_conflict_write(state, writer, dialog_tx, session, kind, now)
+}
+
+fn perform_conflict_side(
+    state: &mut GitWorkspaceState,
+    writer: &ops::GitWriter,
+    dialog_tx: &std::sync::mpsc::Sender<ops::DialogOutcome>,
+    session: &str,
+    side: conflict::Side,
+    now: Instant,
+) -> bool {
+    let Some(entry) = state.selected_conflict_entry().cloned() else {
+        return false;
+    };
+    let labels = state.changes.side_labels.clone();
+    let Some(action) = conflict_action::action_for_side(entry.kind, side, &labels) else {
+        return false;
+    };
+    start_conflict_write(state, writer, dialog_tx, session, action, now)
+}
+
+/// `a` marks the selected conflict resolved when a conflicted row is active.
+fn perform_conflict_mark_if_selected(
+    state: &mut GitWorkspaceState,
+    writer: &ops::GitWriter,
+    dialog_tx: &std::sync::mpsc::Sender<ops::DialogOutcome>,
+    session: &str,
+    now: Instant,
+) -> Option<bool> {
+    let entry = state.selected_conflict_entry()?;
+    if !(entry.kind.has_ours() || entry.kind.has_theirs()) {
+        return None;
+    }
+    Some(start_conflict_write(
+        state,
+        writer,
+        dialog_tx,
+        session,
+        conflict_action::ConflictWriteKind::MarkResolved,
+        now,
+    ))
+}
+
+fn open_conflict_menu(
+    state: &mut GitWorkspaceState,
+    dialog_tx: &std::sync::mpsc::Sender<ops::DialogOutcome>,
+    session: &str,
+    now: Instant,
+) -> bool {
+    let Some(entry) = state.selected_conflict_entry().cloned() else {
+        return false;
+    };
+    let expected = match conflict::expectation(&state.repo, &entry.path) {
+        Ok(Some(expected)) => expected,
+        Ok(None) => {
+            ops::show_notice(
+                state,
+                false,
+                format!("{} is no longer conflicted", entry.path.display_lossy()),
+                now,
+            );
+            return true;
+        }
+        Err(error) => {
+            ops::show_notice(state, false, ops::format_plain_error(error), now);
+            return true;
+        }
+    };
+    let job = ops::DialogJob::ConflictMenu {
+        repo: state.repo.clone(),
+        path: entry.path,
+        kind: entry.kind,
+        labels: state.changes.side_labels.clone(),
+        expected,
+    };
+    let _ = ops::start_dialog(state, dialog_tx, session, job, now);
+    true
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5007,7 +5196,31 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                         {
                             open_branch_compare(&mut state, git_ref.name, "HEAD".to_string())
                         } else {
-                            false
+                            let clicked_conflict = match &state.view {
+                                ViewState::Changes { .. } => {
+                                    render::changes_row_at(&state, rows, click.row).filter(
+                                        |(_, path)| {
+                                            state.changes.status.as_ref().is_some_and(|status| {
+                                                status.conflicted.contains(path)
+                                            })
+                                        },
+                                    )
+                                }
+                                _ => None,
+                            };
+                            let file_diff_conflict =
+                                matches!(state.view, ViewState::FileDiff { .. })
+                                    && state.selected_conflict_entry().is_some();
+                            if let Some((side, path)) = &clicked_conflict
+                                && let ViewState::Changes { selected, .. } = &mut state.view
+                            {
+                                *selected = Some((*side, path.clone()));
+                            }
+                            if clicked_conflict.is_some() || file_diff_conflict {
+                                open_conflict_menu(&mut state, &dialog_tx, &session, Instant::now())
+                            } else {
+                                false
+                            }
                         }
                     }
                     input::Intent::SelectUp | input::Intent::SelectDown => {
@@ -5275,6 +5488,25 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                             false
                         }
                     }
+                    input::Intent::KeepOurs => perform_conflict_side(
+                        &mut state,
+                        &writer,
+                        &dialog_tx,
+                        &session,
+                        conflict::Side::Ours,
+                        Instant::now(),
+                    ),
+                    input::Intent::KeepTheirs => perform_conflict_side(
+                        &mut state,
+                        &writer,
+                        &dialog_tx,
+                        &session,
+                        conflict::Side::Theirs,
+                        Instant::now(),
+                    ),
+                    input::Intent::ConflictMenu => {
+                        open_conflict_menu(&mut state, &dialog_tx, &session, Instant::now())
+                    }
                     input::Intent::Stage => perform_diff_or_whole_file_action(
                         &mut state,
                         &writer,
@@ -5332,7 +5564,15 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                         }
                     }
                     input::Intent::SelectHunk => {
-                        if matches!(state.view, ViewState::FileDiff { .. }) {
+                        if let Some(redraw) = perform_conflict_mark_if_selected(
+                            &mut state,
+                            &writer,
+                            &dialog_tx,
+                            &session,
+                            Instant::now(),
+                        ) {
+                            redraw
+                        } else if matches!(state.view, ViewState::FileDiff { .. }) {
                             state
                                 .file_diff
                                 .patch
@@ -5425,6 +5665,15 @@ mod tests {
                 scroll: 0,
             },
         )
+    }
+
+    fn changes_data(status: GitStatus) -> ops::ChangesData {
+        ops::ChangesData {
+            status,
+            head_oid: None,
+            conflicts: Vec::new(),
+            side_labels: Default::default(),
+        }
     }
 
     fn status_with_unstaged() -> GitStatus {
@@ -5884,7 +6133,12 @@ mod tests {
         let mut state = test_state();
         let root = state.repo.root.clone();
         let generation = state.generation;
-        let old = apply_changes_result(&mut state, 99, &root, Ok((status_with_unstaged(), None)));
+        let old = apply_changes_result(
+            &mut state,
+            99,
+            &root,
+            Ok(changes_data(status_with_unstaged())),
+        );
         assert!(!old, "old generation dropped");
         assert!(state.changes.status.is_none());
 
@@ -5892,7 +6146,7 @@ mod tests {
             &mut state,
             generation,
             Path::new("/tmp/other"),
-            Ok((status_with_unstaged(), None)),
+            Ok(changes_data(status_with_unstaged())),
         );
         assert!(!wrong_repo, "wrong repo dropped");
 
@@ -5900,7 +6154,7 @@ mod tests {
             &mut state,
             generation,
             &root,
-            Ok((status_with_unstaged(), None)),
+            Ok(changes_data(status_with_unstaged())),
         );
         assert!(applied);
         assert_eq!(state.changes.status.as_ref().unwrap().unstaged.len(), 1);

@@ -448,6 +448,89 @@ fn ensure_conflicted(ctx: &RepositoryContext, path: &RepoPath) -> Result<(), Git
     }
 }
 
+/// HEAD and unmerged-index facts captured when a conflict dialog opens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConflictExpectation {
+    /// HEAD commit, or `None` on an unborn branch.
+    pub head: Option<Oid>,
+    pub entry: ConflictEntry,
+    /// FNV-1a fingerprint of `git ls-files -u -z` output.
+    pub index_fingerprint: String,
+}
+
+/// Resolve HEAD's commit id, or `None` on an unborn branch.
+pub fn conflict_head_oid(ctx: &RepositoryContext) -> Result<Option<Oid>, GitError> {
+    let (code, out, stderr) =
+        GitCommand::read(&ctx.root, ["rev-parse", "--verify", "--quiet", "HEAD"])
+            .run_unchecked()?;
+    match code {
+        Some(0) => {
+            if out.truncated {
+                return Err(GitError::Parse {
+                    what: "head",
+                    detail: "rev-parse output truncated".to_string(),
+                });
+            }
+            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if text.is_empty() {
+                Ok(None)
+            } else {
+                Oid::new(&text).map(Some)
+            }
+        }
+        Some(1) | Some(128) => Ok(None),
+        _ => Err(GitError::Failed { code, stderr }),
+    }
+}
+
+fn unmerged_fingerprint(ctx: &RepositoryContext) -> Result<String, GitError> {
+    let out = GitCommand::read(&ctx.root, ["ls-files", "-u", "-z"]).run()?;
+    if out.truncated {
+        return Err(GitError::Parse {
+            what: "conflict",
+            detail: "ls-files output truncated".to_string(),
+        });
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in &out.stdout {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    Ok(format!("{hash:016x}"))
+}
+
+/// Capture the conflicting entry for `path` plus HEAD and the unmerged-index
+/// fingerprint, or `None` when `path` is not conflicted.
+pub fn expectation(
+    ctx: &RepositoryContext,
+    path: &RepoPath,
+) -> Result<Option<ConflictExpectation>, GitError> {
+    let entries = conflict_entries(ctx)?;
+    let Some(entry) = entries.into_iter().find(|entry| entry.path == *path) else {
+        return Ok(None);
+    };
+    Ok(Some(ConflictExpectation {
+        head: conflict_head_oid(ctx)?,
+        entry,
+        index_fingerprint: unmerged_fingerprint(ctx)?,
+    }))
+}
+
+/// Re-check a dialog-time expectation under the repository lock. Aborts when
+/// HEAD moved or the unmerged index changed since the dialog opened.
+pub fn check_expectation(
+    ctx: &RepositoryContext,
+    expected: &ConflictExpectation,
+) -> Result<(), GitError> {
+    if conflict_head_oid(ctx)? != expected.head {
+        return Err(failed("HEAD changed, confirm again"));
+    }
+    if unmerged_fingerprint(ctx)? != expected.index_fingerprint {
+        return Err(failed("conflicts changed, refresh and try again"));
+    }
+    ensure_conflicted(ctx, &expected.entry.path)
+}
+
 /// Check out one side and stage it, refusing paths that are no longer
 /// unmerged.
 pub fn resolve_side(ctx: &RepositoryContext, path: &RepoPath, side: Side) -> Result<(), GitError> {

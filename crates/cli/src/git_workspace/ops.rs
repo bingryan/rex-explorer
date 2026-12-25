@@ -23,6 +23,9 @@ use rex_explorer_core::git::compare::{
     BranchCompare, BranchComparePage, BranchCompareQuery, CompareTarget, compare_changes,
     compare_commit_page, compare_with,
 };
+use rex_explorer_core::git::conflict::{
+    self, ConflictEntry, ConflictExpectation, ConflictKind, SideLabels,
+};
 use rex_explorer_core::git::diff::{DiffPair, DiffSide, LoadedBlob, load_side};
 use rex_explorer_core::git::exec::{CancelToken, GitCommand, TIMEOUT_PROBE};
 use rex_explorer_core::git::history::{FileHistoryPage, file_history_with_generation};
@@ -49,6 +52,7 @@ use serde_json::{Value, json};
 
 use crate::diff::PatchView;
 
+use super::conflict_action::{self, ConflictWriteKind};
 use super::socket;
 use super::stash_action::StashAction;
 use super::state::{
@@ -294,6 +298,12 @@ pub enum WriteJob {
         name: String,
         expected: StashRef,
     },
+    Conflict {
+        repo: RepositoryContext,
+        path: RepoPath,
+        action: ConflictWriteKind,
+        expected: ConflictExpectation,
+    },
 }
 
 /// Follow-up the pane should start after a completed write.
@@ -355,7 +365,8 @@ impl WriteJob {
             | WriteJob::ApplyStash { repo, .. }
             | WriteJob::PopStash { repo, .. }
             | WriteJob::DropStash { repo, .. }
-            | WriteJob::BranchFromStash { repo, .. } => &repo.root,
+            | WriteJob::BranchFromStash { repo, .. }
+            | WriteJob::Conflict { repo, .. } => &repo.root,
         }
     }
 
@@ -510,6 +521,7 @@ impl WriteJob {
             WriteJob::BranchFromStash { name, expected, .. } => {
                 format!("created branch {name} from {}", expected.name())
             }
+            WriteJob::Conflict { path, action, .. } => action.success_label(path),
         }
     }
 
@@ -676,6 +688,25 @@ impl WriteJob {
             } => stash::branch_from_stash(&repo, &name, &expected)
                 .map(|()| label.clone())
                 .map_err(|error| WriteError::Message(format_plain_error(error))),
+            WriteJob::Conflict {
+                repo,
+                path,
+                action,
+                expected,
+            } => {
+                conflict::check_expectation(&repo, &expected)
+                    .map_err(|error| WriteError::Message(format_plain_error(error)))?;
+                match &action {
+                    ConflictWriteKind::TakeSide { side, .. } => {
+                        conflict::resolve_side(&repo, &path, *side)
+                    }
+                    ConflictWriteKind::KeepFile => conflict::resolve_keep(&repo, &path),
+                    ConflictWriteKind::DeleteFile => conflict::resolve_delete(&repo, &path),
+                    ConflictWriteKind::MarkResolved => conflict::resolve_mark(&repo, &path),
+                }
+                .map(|()| action.success_label(&path))
+                .map_err(|error| WriteError::Message(format_plain_error(error)))
+            }
             WriteJob::Push {
                 repo,
                 remote,
@@ -772,7 +803,8 @@ impl WriteJob {
                 | WriteJob::ApplyStash { .. }
                 | WriteJob::PopStash { .. }
                 | WriteJob::DropStash { .. }
-                | WriteJob::BranchFromStash { .. } => unreachable!("handled above"),
+                | WriteJob::BranchFromStash { .. }
+                | WriteJob::Conflict { .. } => unreachable!("handled above"),
             }),
         }
     }
@@ -780,7 +812,7 @@ impl WriteJob {
 
 /// Amend failures carry user-facing messages directly; other git errors keep
 /// the executor's detailed display.
-fn format_plain_error(error: GitError) -> String {
+pub fn format_plain_error(error: GitError) -> String {
     match error {
         GitError::Failed {
             code: None, stderr, ..
@@ -1127,13 +1159,22 @@ pub enum ReadJob {
     },
 }
 
+/// Status plus conflict metadata loaded for the Changes view.
+#[derive(Debug, Clone)]
+pub struct ChangesData {
+    pub status: GitStatus,
+    pub head_oid: Option<Oid>,
+    pub conflicts: Vec<ConflictEntry>,
+    pub side_labels: SideLabels,
+}
+
 /// Result of one background read.
 #[derive(Debug, Clone)]
 pub enum ReadResult {
     Changes {
         generation: u64,
         repo_root: PathBuf,
-        result: Result<(GitStatus, Option<Oid>), String>,
+        result: Result<ChangesData, String>,
     },
     Diff {
         generation: u64,
@@ -1421,7 +1462,25 @@ fn run_read_job(job: ReadJob) -> ReadResult {
         ReadJob::Changes { generation, repo } => {
             let repo_root = repo.root.clone();
             let value = status(&repo)
-                .map(|status| (status, head_oid(&repo.root)))
+                .map(|status| {
+                    let (conflicts, side_labels) = if status.conflicted.is_empty() {
+                        (Vec::new(), SideLabels::default())
+                    } else {
+                        (
+                            conflict::conflict_entries(&repo).unwrap_or_default(),
+                            conflict::side_labels(
+                                &repo,
+                                in_progress::detect(&repo).map(|operation| operation.kind),
+                            ),
+                        )
+                    };
+                    ChangesData {
+                        status,
+                        head_oid: head_oid(&repo.root),
+                        conflicts,
+                        side_labels,
+                    }
+                })
                 .map_err(|error| error.to_string());
             ReadResult::Changes {
                 generation,
@@ -3660,6 +3719,20 @@ pub enum DialogJob {
         repo: RepositoryContext,
         expected: StashRef,
     },
+    Conflict {
+        repo: RepositoryContext,
+        path: RepoPath,
+        action: ConflictWriteKind,
+        expected: ConflictExpectation,
+        request: ConfirmRequest,
+    },
+    ConflictMenu {
+        repo: RepositoryContext,
+        path: RepoPath,
+        kind: ConflictKind,
+        labels: SideLabels,
+        expected: ConflictExpectation,
+    },
 }
 
 /// What the pane should do after a dialog flow finishes.
@@ -3805,6 +3878,12 @@ pub enum DialogOutcome {
         repo: RepositoryContext,
         name: String,
         expected: StashRef,
+    },
+    Conflict {
+        repo: RepositoryContext,
+        path: RepoPath,
+        action: ConflictWriteKind,
+        expected: ConflictExpectation,
     },
     Cancelled,
     Failed(String),
@@ -4478,6 +4557,51 @@ pub fn run_dialog_job_with_bin(bin: &str, session: &str, job: DialogJob) -> Dial
                 DialogOutcome::AbortOperation { repo, kind }
             } else {
                 DialogOutcome::Cancelled
+            }
+        }
+        DialogJob::Conflict {
+            repo,
+            path,
+            action,
+            expected,
+            request,
+        } => {
+            if run_confirm_with_bin(bin, session, &request) {
+                DialogOutcome::Conflict {
+                    repo,
+                    path,
+                    action,
+                    expected,
+                }
+            } else {
+                DialogOutcome::Cancelled
+            }
+        }
+        DialogJob::ConflictMenu {
+            repo,
+            path,
+            kind,
+            labels,
+            expected,
+        } => {
+            let request = conflict_action::menu_request(&path, kind, &labels);
+            let Some(id) = run_pick_with_bin(bin, session, &request) else {
+                return DialogOutcome::Cancelled;
+            };
+            let Some(action) = conflict_action::action_from_pick(&id, kind, &labels) else {
+                return DialogOutcome::Cancelled;
+            };
+            let markers = conflict::has_conflict_markers(&repo.root.join(path.as_path()));
+            if let Some(confirm) = conflict_action::confirm_request(&path, &action, markers)
+                && !run_confirm_with_bin(bin, session, &confirm)
+            {
+                return DialogOutcome::Cancelled;
+            }
+            DialogOutcome::Conflict {
+                repo,
+                path,
+                action,
+                expected,
             }
         }
         DialogJob::Fetch { repo } => fetch_dialog_with_bin(bin, session, repo),
@@ -5191,6 +5315,24 @@ pub fn finish_dialog(
                 WriteJob::BranchFromStash {
                     repo,
                     name,
+                    expected,
+                },
+                now,
+            );
+        }
+        DialogOutcome::Conflict {
+            repo,
+            path,
+            action,
+            expected,
+        } => {
+            let _ = submit_write(
+                state,
+                writer,
+                WriteJob::Conflict {
+                    repo,
+                    path,
+                    action,
                     expected,
                 },
                 now,
@@ -9900,6 +10042,335 @@ esac
             state.op.last_result
         );
         assert_eq!(git_stdout(&ctx.root, &["stash", "list"]).lines().count(), 1);
+    }
+
+    /// Merge `feature` into `main` and leave a conflict of the given kind.
+    fn conflict_repo(
+        kind: ConflictKind,
+    ) -> Option<(tempfile::TempDir, RepositoryContext, RepoPath)> {
+        if !git_available() {
+            return None;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        git_ok(&root, &["init", "-q", "-b", "main"]);
+        git_ok(&root, &["config", "user.name", "Test"]);
+        git_ok(&root, &["config", "user.email", "test@example.com"]);
+        git_ok(&root, &["config", "commit.gpgsign", "false"]);
+        // Point the editor at `true` so any accidental editor launch is inert.
+        git_ok(&root, &["config", "core.editor", "true"]);
+        commit_file(&root, "a.txt", "base\n", "base");
+        git_ok(&root, &["checkout", "-q", "-b", "feature"]);
+        match kind {
+            ConflictKind::BothModified | ConflictKind::BothAdded => {
+                commit_file(&root, "a.txt", "feature\n", "feature change");
+            }
+            ConflictKind::DeletedByUs => {
+                commit_file(&root, "a.txt", "feature\n", "feature change");
+            }
+            ConflictKind::DeletedByThem => {
+                git_ok(&root, &["rm", "-q", "a.txt"]);
+                git_ok(&root, &["commit", "-q", "-m", "delete file"]);
+            }
+            other => panic!("unsupported fixture kind {other:?}"),
+        }
+        git_ok(&root, &["checkout", "-q", "main"]);
+        match kind {
+            ConflictKind::BothModified | ConflictKind::BothAdded | ConflictKind::DeletedByThem => {
+                commit_file(&root, "a.txt", "main\n", "main change");
+            }
+            ConflictKind::DeletedByUs => {
+                git_ok(&root, &["rm", "-q", "a.txt"]);
+                git_ok(&root, &["commit", "-q", "-m", "delete file"]);
+            }
+            other => panic!("unsupported fixture kind {other:?}"),
+        }
+        let out = Command::new("git")
+            .current_dir(&root)
+            .args(["merge", "feature"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "merge must conflict for {kind:?}");
+        let ctx = discover(&root).unwrap();
+        Some((tmp, ctx, RepoPath::new("a.txt").unwrap()))
+    }
+
+    fn conflict_expectation(ctx: &RepositoryContext, path: &RepoPath) -> ConflictExpectation {
+        conflict::expectation(ctx, path)
+            .unwrap()
+            .expect("path is conflicted")
+    }
+
+    fn run_conflict_write(
+        writer: &GitWriter,
+        repo: &RepositoryContext,
+        path: &RepoPath,
+        action: ConflictWriteKind,
+        expected: ConflictExpectation,
+    ) -> WriteCompletion {
+        let mut state = test_state(repo.clone());
+        submit_write(
+            &mut state,
+            writer,
+            WriteJob::Conflict {
+                repo: repo.clone(),
+                path: path.clone(),
+                action,
+                expected,
+            },
+            Instant::now(),
+        )
+        .unwrap();
+        writer
+            .recv_timeout(Duration::from_secs(10))
+            .expect("conflict write completes")
+    }
+
+    #[test]
+    fn conflict_write_jobs_resolve_take_side_keep_delete_and_mark() {
+        let writer = GitWriter::spawn();
+
+        for (side, expected_content) in [
+            (conflict::Side::Ours, "main\n"),
+            (conflict::Side::Theirs, "feature\n"),
+        ] {
+            let Some((_tmp, ctx, path)) = conflict_repo(ConflictKind::BothModified) else {
+                return;
+            };
+            let expected = conflict_expectation(&ctx, &path);
+            let completion = run_conflict_write(
+                &writer,
+                &ctx,
+                &path,
+                ConflictWriteKind::TakeSide {
+                    side,
+                    side_label: if side == conflict::Side::Ours {
+                        "main".into()
+                    } else {
+                        "feature".into()
+                    },
+                },
+                expected,
+            );
+            assert!(completion.result.is_ok(), "{completion:?}");
+            assert_eq!(
+                std::fs::read_to_string(ctx.root.join("a.txt")).unwrap(),
+                expected_content
+            );
+            assert!(status(&ctx).unwrap().conflicted.is_empty());
+        }
+
+        let Some((_tmp, ctx, path)) = conflict_repo(ConflictKind::BothModified) else {
+            return;
+        };
+        std::fs::write(ctx.root.join("a.txt"), "resolved\n").unwrap();
+        let expected = conflict_expectation(&ctx, &path);
+        let completion = run_conflict_write(
+            &writer,
+            &ctx,
+            &path,
+            ConflictWriteKind::MarkResolved,
+            expected,
+        );
+        assert!(completion.result.is_ok(), "{completion:?}");
+        assert_eq!(completion.label, "marked a.txt resolved");
+        assert!(status(&ctx).unwrap().conflicted.is_empty());
+
+        // Modify/delete: keep the remaining file.
+        let Some((_tmp, ctx, path)) = conflict_repo(ConflictKind::DeletedByThem) else {
+            return;
+        };
+        let expected = conflict_expectation(&ctx, &path);
+        let completion =
+            run_conflict_write(&writer, &ctx, &path, ConflictWriteKind::KeepFile, expected);
+        assert!(completion.result.is_ok(), "{completion:?}");
+        assert_eq!(
+            std::fs::read_to_string(ctx.root.join("a.txt")).unwrap(),
+            "main\n"
+        );
+        assert!(status(&ctx).unwrap().conflicted.is_empty());
+
+        // Modify/delete: delete the file.
+        let Some((_tmp, ctx, path)) = conflict_repo(ConflictKind::DeletedByUs) else {
+            return;
+        };
+        let expected = conflict_expectation(&ctx, &path);
+        let completion = run_conflict_write(
+            &writer,
+            &ctx,
+            &path,
+            ConflictWriteKind::DeleteFile,
+            expected,
+        );
+        assert!(completion.result.is_ok(), "{completion:?}");
+        assert!(!ctx.root.join("a.txt").exists());
+        assert!(status(&ctx).unwrap().conflicted.is_empty());
+    }
+
+    #[test]
+    fn conflict_write_aborts_when_index_or_head_moved_since_dialog() {
+        let writer = GitWriter::spawn();
+
+        // Index moved: someone resolved the conflict in the terminal.
+        let Some((_tmp, ctx, path)) = conflict_repo(ConflictKind::BothModified) else {
+            return;
+        };
+        let stale = conflict_expectation(&ctx, &path);
+        git_ok(&ctx.root, &["checkout", "--ours", "--", "a.txt"]);
+        git_ok(&ctx.root, &["add", "--", "a.txt"]);
+        let completion =
+            run_conflict_write(&writer, &ctx, &path, ConflictWriteKind::KeepFile, stale);
+        let error = completion.result.as_ref().expect_err("index moved");
+        assert!(
+            error.contains("conflicts changed, refresh and try again"),
+            "{error}"
+        );
+
+        // HEAD moved: the merge was aborted and a new commit made.
+        let Some((_tmp, ctx, path)) = conflict_repo(ConflictKind::BothModified) else {
+            return;
+        };
+        let stale = conflict_expectation(&ctx, &path);
+        git_ok(&ctx.root, &["merge", "--abort"]);
+        commit_file(&ctx.root, "b.txt", "b\n", "new head");
+        let completion =
+            run_conflict_write(&writer, &ctx, &path, ConflictWriteKind::MarkResolved, stale);
+        let error = completion.result.as_ref().expect_err("HEAD moved");
+        assert!(error.contains("HEAD changed, confirm again"), "{error}");
+    }
+
+    #[test]
+    fn conflict_dialogs_confirm_with_labels_and_menu_picks() {
+        // Direct confirm: cancel leaves the conflict untouched, confirm writes.
+        let Some((tmp, ctx, path)) = conflict_repo(ConflictKind::BothModified) else {
+            return;
+        };
+        let expected = conflict_expectation(&ctx, &path);
+        let action = ConflictWriteKind::TakeSide {
+            side: conflict::Side::Ours,
+            side_label: "main".to_string(),
+        };
+        let request = conflict_action::confirm_request(&path, &action, false).unwrap();
+        let cancel = fake_rex(
+            tmp.path(),
+            r#"#!/bin/sh
+printf '{"confirmed":false,"why":"cancelled"}\n'
+"#,
+        );
+        let outcome = run_dialog_job_with_bin(
+            cancel.to_str().unwrap(),
+            "session:s",
+            DialogJob::Conflict {
+                repo: ctx.clone(),
+                path: path.clone(),
+                action: action.clone(),
+                expected: expected.clone(),
+                request: request.clone(),
+            },
+        );
+        assert!(matches!(outcome, DialogOutcome::Cancelled), "{outcome:?}");
+        assert!(!status(&ctx).unwrap().conflicted.is_empty());
+        assert!(conflict::has_conflict_markers(&ctx.root.join("a.txt")));
+
+        let log = tmp.path().join("rex.log");
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> {log:?}
+case " $* " in
+  *" explorer_git_confirm "*) printf '{{"confirmed":true}}\n' ;;
+  *) exit 1 ;;
+esac
+"#
+        );
+        let yes = fake_rex(tmp.path(), &script);
+        let outcome = run_dialog_job_with_bin(
+            yes.to_str().unwrap(),
+            "session:s",
+            DialogJob::Conflict {
+                repo: ctx.clone(),
+                path: path.clone(),
+                action,
+                expected,
+                request,
+            },
+        );
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(logged.contains("Keep main"), "{logged}");
+        assert!(logged.contains("a.txt"), "{logged}");
+        let mut state = test_state(ctx.clone());
+        let writer = GitWriter::spawn();
+        finish_dialog(&mut state, outcome, &writer, Instant::now());
+        let completion = writer
+            .recv_timeout(Duration::from_secs(10))
+            .expect("confirmed conflict write completes");
+        assert!(completion.result.is_ok(), "{completion:?}");
+        assert_eq!(completion.label, "kept main for a.txt");
+        assert_eq!(
+            std::fs::read_to_string(ctx.root.join("a.txt")).unwrap(),
+            "main\n"
+        );
+
+        // Menu: pick `theirs`, confirm, then write.
+        let Some((tmp2, ctx2, path2)) = conflict_repo(ConflictKind::BothModified) else {
+            return;
+        };
+        let expected = conflict_expectation(&ctx2, &path2);
+        let labels = conflict::side_labels(&ctx2, Some(InProgressKind::Merge));
+        assert_eq!(labels.ours, "main");
+        assert_eq!(labels.theirs, "feature");
+        let log = tmp2.path().join("rex.log");
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> {log:?}
+case " $* " in
+  *" explorer_git_pick "*) printf '{{"id":"theirs"}}\n' ;;
+  *" explorer_git_confirm "*) printf '{{"confirmed":true}}\n' ;;
+  *) exit 1 ;;
+esac
+"#
+        );
+        let pick = fake_rex(tmp2.path(), &script);
+        let outcome = run_dialog_job_with_bin(
+            pick.to_str().unwrap(),
+            "session:s",
+            DialogJob::ConflictMenu {
+                repo: ctx2.clone(),
+                path: path2.clone(),
+                kind: ConflictKind::BothModified,
+                labels: labels.clone(),
+                expected,
+            },
+        );
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(logged.contains("Keep main"), "{logged}");
+        assert!(logged.contains("Keep feature"), "{logged}");
+        assert!(logged.contains("Mark resolved"), "{logged}");
+        assert!(
+            matches!(
+                &outcome,
+                DialogOutcome::Conflict {
+                    action: ConflictWriteKind::TakeSide {
+                        side: conflict::Side::Theirs,
+                        ..
+                    },
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+        let mut state = test_state(ctx2.clone());
+        let writer = GitWriter::spawn();
+        finish_dialog(&mut state, outcome, &writer, Instant::now());
+        let completion = writer
+            .recv_timeout(Duration::from_secs(10))
+            .expect("menu conflict write completes");
+        assert!(completion.result.is_ok(), "{completion:?}");
+        assert_eq!(completion.label, "kept feature for a.txt");
+        assert_eq!(
+            std::fs::read_to_string(ctx2.root.join("a.txt")).unwrap(),
+            "feature\n"
+        );
     }
 }
 
