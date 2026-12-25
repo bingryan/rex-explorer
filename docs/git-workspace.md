@@ -599,6 +599,17 @@ repository, and no commit author or email is ever used.**
   Closed panes keep their attribution and show as not live. Stored
   witnesses are first-witness-wins, and reusing a pane block for a new
   session clears its old-session commit links.
+- **Squash aliases**: because PRs squash-merge, a branch commit sha
+  witnessed in a transcript may never land on `main`. A bounded
+  reconciliation pass (background writer only) maps each unmatched
+  witnessed sha to the reachable commit with the same `git patch-id
+  --stable` result, requiring exactly one reachable and one witnessed
+  commit per patch-id; ambiguous or multi-commit squashes are never
+  guessed. The alias row is keyed by the reachable sha, copies the
+  witness's agent, session, cwd, branch, and timestamps, and records the
+  witnessed sha in `alias_of`; a real witness for the reachable sha
+  replaces it. The commit badge then renders from the reachable sha, so
+  squashed commits keep their agent attribution.
 - **Writer**: the panel leader's poll path (never the render thread) scans
   and writes witnesses and panes in its own background thread. Only the
   **panel leader** records panes, so a second panel in the same session

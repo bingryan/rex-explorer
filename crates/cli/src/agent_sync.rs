@@ -2,16 +2,16 @@
 //! agent-aware Git. No hook, no repository writes: attribution comes only
 //! from transcripts the agents already write outside the repository.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{SyncSender, sync_channel};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use rex_explorer_core::agent::{
     CommitWitness, PaneLink, attribution_for, attribution_for as _resolve,
 };
-use rex_explorer_core::git::exec::{GitCommand, TIMEOUT_PROBE};
+use rex_explorer_core::git::exec::{GitCommand, TIMEOUT_PROBE, TIMEOUT_QUERY};
 use rex_explorer_core::git::repo::{Oid, locate_worktree};
 use rex_explorer_storage::{AgentCommit, AgentPane, Database};
 
@@ -30,6 +30,36 @@ pub const FINGERPRINT_KEY: &str = "agent_sync_fingerprint";
 pub const MAX_MEMORY_WITNESSES: usize = 5000;
 /// Minimum seconds between prunes.
 pub const PRUNE_INTERVAL_SECS: i64 = 3600;
+/// `agent_meta` key prefix for the per-repository reconciliation marker.
+const RECONCILE_HEAD_KEY_PREFIX: &str = "reconcile_head:";
+/// Cap on reachable commits inspected per repository reconciliation.
+const RECONCILE_MAX_REACHABLE: usize = 5000;
+/// Cap on one `git log -p` batch fed to `git patch-id`.
+const RECONCILE_MAX_LOG_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum witnessed shas per `git log --no-walk` batch.
+const RECONCILE_BATCH_SIZE: usize = 64;
+/// Wall-clock budget for one reconciliation pass.
+const RECONCILE_DEADLINE: Duration = Duration::from_secs(5);
+
+#[cfg(test)]
+thread_local! {
+    static PATCH_ID_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn note_patch_id_call() {
+    #[cfg(test)]
+    PATCH_ID_CALLS.with(|calls| calls.set(calls.get() + 1));
+}
+
+#[cfg(test)]
+fn patch_id_call_count() -> usize {
+    PATCH_ID_CALLS.with(|calls| calls.get())
+}
+
+#[cfg(test)]
+fn reset_patch_id_call_count() {
+    PATCH_ID_CALLS.with(|calls| calls.set(0));
+}
 
 fn unix_now() -> i64 {
     SystemTime::now()
@@ -113,6 +143,8 @@ pub struct SyncOutcome {
     /// Commit witnesses discovered in this call (not accumulated rows).
     pub witnesses: usize,
     pub attributed: usize,
+    /// Patch-id alias rows inserted in this call.
+    pub aliased: usize,
     pub pruned: bool,
     /// The scanner still has unread transcript work after this call.
     pub remaining: bool,
@@ -323,6 +355,7 @@ fn witness_commit(witness: &CommitWitness) -> AgentCommit {
         branch: witness.branch.clone(),
         recorded_at: witness.recorded_at.min(i64::MAX as u64) as i64,
         line_ordinal: witness.line_ordinal.min(i64::MAX as u64) as i64,
+        alias_of: None,
     }
 }
 
@@ -338,6 +371,89 @@ pub fn prune_if_due(db: &Database, now: i64) -> Result<bool> {
     repo.prune(now)?;
     repo.meta_set(LAST_PRUNE_KEY, &now.to_string())?;
     Ok(true)
+}
+
+fn head_oid_at(root: &Path) -> Option<Oid> {
+    let out = GitCommand::read(root, ["rev-parse", "--verify", "--quiet", "HEAD"])
+        .timeout(TIMEOUT_PROBE)
+        .run()
+        .ok()?;
+    if out.truncated {
+        return None;
+    }
+    Oid::new(String::from_utf8_lossy(&out.stdout).trim()).ok()
+}
+
+/// Reachable commits from HEAD, capped so reconciliation stays bounded.
+fn reachable_commits(root: &Path) -> Option<HashSet<String>> {
+    let out = GitCommand::read(root, ["rev-list", "--max-count=5001", "HEAD"])
+        .timeout(TIMEOUT_QUERY)
+        .max_stdout(RECONCILE_MAX_LOG_BYTES)
+        .run()
+        .ok()?;
+    if out.truncated {
+        return None;
+    }
+    let mut reachable = HashSet::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let oid = Oid::new(line).ok()?;
+        if reachable.len() >= RECONCILE_MAX_REACHABLE {
+            return None;
+        }
+        reachable.insert(oid.as_str().to_string());
+    }
+    Some(reachable)
+}
+
+fn parse_patch_ids(stdout: &[u8]) -> HashMap<String, Vec<String>> {
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    for line in String::from_utf8_lossy(stdout).lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(patch_id), Some(sha)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        if patch_id.len() != 40
+            || !patch_id.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || patch_id.bytes().all(|byte| byte == b'0')
+        {
+            continue;
+        }
+        let Ok(oid) = Oid::new(sha) else {
+            continue;
+        };
+        map.entry(patch_id.to_ascii_lowercase())
+            .or_default()
+            .push(oid.as_str().to_string());
+    }
+    map
+}
+
+/// `git log --no-merges -p` for `extra` piped into `git patch-id --stable`.
+fn patch_ids_for_log(root: &Path, extra: &[String]) -> Option<HashMap<String, Vec<String>>> {
+    let out = GitCommand::read(root, ["log", "--no-merges", "-p", "--format=commit %H"])
+        .args(extra.iter().map(String::as_str))
+        .timeout(TIMEOUT_QUERY)
+        .max_stdout(RECONCILE_MAX_LOG_BYTES)
+        .run()
+        .ok()?;
+    if out.truncated {
+        return None;
+    }
+    note_patch_id_call();
+    let patch = GitCommand::read(root, ["patch-id", "--stable"])
+        .stdin(out.stdout)
+        .timeout(TIMEOUT_QUERY)
+        .max_stdout(RECONCILE_MAX_LOG_BYTES)
+        .run()
+        .ok()?;
+    if patch.truncated {
+        return None;
+    }
+    Some(parse_patch_ids(&patch.stdout))
 }
 
 /// Scan transcripts (one bounded scan pass), record observed panes, insert
@@ -401,6 +517,180 @@ fn sync_transcripts_with_limits(
         && let Ok(saved) = raw.parse::<u64>()
     {
         state.fingerprint = Some(saved);
+    }
+    /// Resolve every stored row that has no `block_id` yet against known panes.
+    fn resolve_unattributed(
+        db: &Database,
+        state: &AgentSyncState,
+        links: &[PaneLink],
+    ) -> Result<bool> {
+        let repo = db.agent_repo();
+        let unresolved = repo
+            .all_commits()?
+            .into_iter()
+            .filter(|row| row.block_id.is_none())
+            .collect::<Vec<_>>();
+        let mut resolved_any = false;
+        for row in unresolved {
+            let Some(oid) = Oid::new(&row.sha).ok() else {
+                continue;
+            };
+            let mut witnesses: Vec<CommitWitness> = state
+                .witnesses
+                .values()
+                .filter(|witness| {
+                    witness.sha == oid && witness.repo_root.to_string_lossy() == row.repo_root
+                })
+                .cloned()
+                .collect();
+            if witnesses.is_empty() {
+                let cwd = Path::new(&row.cwd);
+                let worktree_path = locate_worktree(cwd)
+                    .map(|location| location.root)
+                    .unwrap_or_else(|| PathBuf::from(&row.cwd));
+                witnesses.push(CommitWitness {
+                    agent: row.agent.clone(),
+                    session_id: row.session_id.clone(),
+                    cwd: PathBuf::from(&row.cwd),
+                    repo_root: PathBuf::from(&row.repo_root),
+                    worktree_path,
+                    sha: oid.clone(),
+                    branch: row.branch.clone(),
+                    recorded_at: row.recorded_at.max(0) as u64,
+                    line_ordinal: row.line_ordinal.max(0) as u64,
+                });
+            }
+            if let Some(attribution) = attribution_for(&oid, &witnesses, links)
+                && repo.resolve_pane(&row.repo_root, &row.sha, &attribution.block_id)?
+            {
+                resolved_any = true;
+            }
+        }
+        Ok(resolved_any)
+    }
+
+    fn reconcile_aliases(db: &Database) -> Result<usize> {
+        let repo = db.agent_repo();
+        let rows = repo.all_commits()?;
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let mut by_repo: BTreeMap<String, Vec<AgentCommit>> = BTreeMap::new();
+        for row in rows {
+            if row.alias_of.is_none() {
+                by_repo.entry(row.repo_root.clone()).or_default().push(row);
+            }
+        }
+        let deadline = Instant::now() + RECONCILE_DEADLINE;
+        let mut aliased = 0usize;
+        for (repo_root, source_rows) in by_repo {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let root = Path::new(&repo_root);
+            let Some(head) = head_oid_at(root) else {
+                continue;
+            };
+            let marker_key = format!("{RECONCILE_HEAD_KEY_PREFIX}{repo_root}");
+            if repo.meta_get(&marker_key)?.as_deref() == Some(head.as_str()) {
+                continue;
+            }
+            let Some(reachable) = reachable_commits(root) else {
+                continue;
+            };
+            let unmatched: Vec<&AgentCommit> = source_rows
+                .iter()
+                .filter(|row| !reachable.contains(row.sha.as_str()) && Oid::new(&row.sha).is_ok())
+                .collect();
+            if unmatched.is_empty() {
+                if Instant::now() < deadline {
+                    repo.meta_set(&marker_key, head.as_str())?;
+                }
+                continue;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            let Some(reach_pids) =
+                patch_ids_for_log(root, &["--max-count=5000".to_string(), "HEAD".to_string()])
+            else {
+                continue;
+            };
+            let mut source_by_sha: HashMap<&str, &AgentCommit> = HashMap::new();
+            for row in &unmatched {
+                source_by_sha.insert(row.sha.as_str(), row);
+            }
+            let mut shas: Vec<String> =
+                source_by_sha.keys().map(|sha| (*sha).to_string()).collect();
+            shas.sort();
+            let mut queue: VecDeque<Vec<String>> = shas
+                .chunks(RECONCILE_BATCH_SIZE)
+                .map(|chunk| chunk.to_vec())
+                .collect();
+            let mut witness_pids: HashMap<String, Vec<String>> = HashMap::new();
+            let mut incomplete = false;
+            while let Some(chunk) = queue.pop_front() {
+                if Instant::now() >= deadline {
+                    incomplete = true;
+                    break;
+                }
+                let mut extra = Vec::with_capacity(chunk.len() + 1);
+                extra.push("--no-walk".to_string());
+                extra.extend(chunk.iter().cloned());
+                match patch_ids_for_log(root, &extra) {
+                    Some(map) => {
+                        for (patch_id, shas) in map {
+                            witness_pids.entry(patch_id).or_default().extend(shas);
+                        }
+                    }
+                    None if chunk.len() > 1 => {
+                        let mid = chunk.len() / 2;
+                        queue.push_front(chunk[mid..].to_vec());
+                        queue.push_front(chunk[..mid].to_vec());
+                    }
+                    None => {}
+                }
+            }
+            if incomplete || Instant::now() >= deadline {
+                continue;
+            }
+            let mut matched: Vec<(String, Vec<String>)> = witness_pids.into_iter().collect();
+            matched.sort_by(|left, right| left.0.cmp(&right.0));
+            for (patch_id, witness_shas) in matched {
+                if witness_shas.len() != 1 {
+                    continue;
+                }
+                let Some(reach_shas) = reach_pids.get(&patch_id) else {
+                    continue;
+                };
+                if reach_shas.len() != 1 {
+                    continue;
+                }
+                let Some(source) = source_by_sha.get(witness_shas[0].as_str()) else {
+                    continue;
+                };
+                let alias = AgentCommit {
+                    repo_root: source.repo_root.clone(),
+                    sha: reach_shas[0].clone(),
+                    agent: source.agent.clone(),
+                    session_id: source.session_id.clone(),
+                    block_id: None,
+                    cwd: source.cwd.clone(),
+                    branch: source.branch.clone(),
+                    recorded_at: source.recorded_at,
+                    line_ordinal: source.line_ordinal,
+                    alias_of: Some(source.sha.clone()),
+                };
+                if repo.record_alias(&alias)? {
+                    aliased += 1;
+                }
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            repo.meta_set(&marker_key, head.as_str())?;
+        }
+        Ok(aliased)
     }
     let scan_before = state.scan.to_json();
     let step = scan_new_witnesses(state, roots, limits);
@@ -547,57 +837,35 @@ fn sync_transcripts_with_limits(
         state.pending.clear();
     }
     let links = pane_links(db)?;
-    let unresolved = repo
-        .all_commits()?
-        .into_iter()
-        .filter(|row| row.block_id.is_none())
-        .collect::<Vec<_>>();
-    let mut resolved_any = false;
-    for row in unresolved {
-        let Some(oid) = Oid::new(&row.sha).ok() else {
-            continue;
-        };
-        let mut witnesses: Vec<CommitWitness> = state
-            .witnesses
-            .values()
-            .filter(|witness| {
-                witness.sha == oid && witness.repo_root.to_string_lossy() == row.repo_root
-            })
-            .cloned()
-            .collect();
-        if witnesses.is_empty() {
-            let cwd = Path::new(&row.cwd);
-            let worktree_path = locate_worktree(cwd)
-                .map(|location| location.root)
-                .unwrap_or_else(|| PathBuf::from(&row.cwd));
-            witnesses.push(CommitWitness {
-                agent: row.agent.clone(),
-                session_id: row.session_id.clone(),
-                cwd: PathBuf::from(&row.cwd),
-                repo_root: PathBuf::from(&row.repo_root),
-                worktree_path,
-                sha: oid.clone(),
-                branch: row.branch.clone(),
-                recorded_at: row.recorded_at.max(0) as u64,
-                line_ordinal: row.line_ordinal.max(0) as u64,
-            });
-        }
-        if let Some(attribution) = attribution_for(&oid, &witnesses, &links)
-            && repo.resolve_pane(&row.repo_root, &row.sha, &attribution.block_id)?
-        {
-            resolved_any = true;
-        }
+    let mut resolved_any = resolve_unattributed(db, state, &links)?;
+    let aliased = reconcile_aliases(db)?;
+    if aliased > 0 && resolve_unattributed(db, state, &links)? {
+        resolved_any = true;
     }
-    if resolved_any {
+    if resolved_any || aliased > 0 {
         written = true;
-        state.fingerprint = Some(fingerprint);
-        repo.meta_set(FINGERPRINT_KEY, &fingerprint.to_string())?;
+        if aliased > 0 {
+            let mut current: Vec<CommitFp> = db
+                .agent_repo()
+                .all_commits()?
+                .iter()
+                .map(CommitFp::from_row)
+                .collect();
+            current.sort();
+            let current_fingerprint = compute_fingerprint(&current, &pane_fps, panes_ref.is_some());
+            state.fingerprint = Some(current_fingerprint);
+            repo.meta_set(FINGERPRINT_KEY, &current_fingerprint.to_string())?;
+        } else {
+            state.fingerprint = Some(fingerprint);
+            repo.meta_set(FINGERPRINT_KEY, &fingerprint.to_string())?;
+        }
     }
     let rows = db.agent_repo().all_commits()?;
     Ok(SyncOutcome {
         written,
         witnesses: step.added,
         attributed: rows.iter().filter(|row| row.block_id.is_some()).count(),
+        aliased,
         pruned,
         remaining: step.more,
         scanned_bytes: step.bytes_read,
@@ -657,6 +925,7 @@ fn sync_until_done_with_budget(
         total.written |= outcome.written;
         total.witnesses += outcome.witnesses;
         total.attributed = outcome.attributed;
+        total.aliased += outcome.aliased;
         total.pruned |= outcome.pruned;
         total.remaining = outcome.remaining;
         total.scanned_bytes = used_bytes;
@@ -723,6 +992,7 @@ fn sync_outer(
         total.written |= call.written;
         total.witnesses += call.witnesses;
         total.attributed = call.attributed;
+        total.aliased += call.aliased;
         total.pruned |= call.pruned;
         total.remaining = call.remaining;
         total.scanned_bytes += call.scanned_bytes;
@@ -990,6 +1260,7 @@ mod tests {
             branch: Some("main".to_string()),
             recorded_at: now,
             line_ordinal: 0,
+            alias_of: None,
         };
         let db = open_test_db(dir);
         db.agent_repo().upsert_pane(&pane).unwrap();
@@ -2205,5 +2476,292 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![("block-alpha", "claude"), ("block-beta", "omp")]
         );
+    }
+
+    fn commit_file(cwd: &Path, name: &str, content: &str, message: &str) -> String {
+        std::fs::write(cwd.join(name), content).unwrap();
+        git(cwd, &["add", name]);
+        git(cwd, &["commit", "-qm", message]);
+        let out = std::process::Command::new("git")
+            .args(["-C", &cwd.display().to_string(), "rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn current_branch(cwd: &Path) -> String {
+        let out = std::process::Command::new("git")
+            .args([
+                "-C",
+                &cwd.display().to_string(),
+                "rev-parse",
+                "--abbrev-ref",
+                "HEAD",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    struct SquashFixture {
+        repo: PathBuf,
+        base_branch: String,
+        base_sha: String,
+        branch_sha: String,
+        main_sha: String,
+        repo_root: String,
+    }
+
+    fn squash_fixture(dir: &Path) -> SquashFixture {
+        let repo = dir.join("repo");
+        git_init(&repo);
+        git(&repo, &["config", "user.email", "a@b"]);
+        git(&repo, &["config", "user.name", "A"]);
+        let base_sha = commit_file(&repo, "base.txt", "base\n", "base");
+        let base_branch = current_branch(&repo);
+        git(&repo, &["checkout", "-q", "-b", "topic"]);
+        let branch_sha = commit_file(&repo, "feature.txt", "feature\n", "branch feature");
+        git(&repo, &["checkout", "-q", &base_branch]);
+        let main_sha = commit_file(&repo, "feature.txt", "feature\n", "squash feature");
+        let repo_root = locate_worktree(&repo)
+            .unwrap()
+            .common_dir
+            .display()
+            .to_string();
+        SquashFixture {
+            repo,
+            base_branch,
+            base_sha,
+            branch_sha,
+            main_sha,
+            repo_root,
+        }
+    }
+
+    fn record_source(
+        db: &Database,
+        repo_root: &str,
+        repo: &Path,
+        sha: &str,
+        session: &str,
+        branch: &str,
+        at: i64,
+    ) {
+        db.agent_repo()
+            .record_commit(&AgentCommit {
+                repo_root: repo_root.to_string(),
+                sha: sha.to_string(),
+                agent: "claude".to_string(),
+                session_id: session.to_string(),
+                block_id: None,
+                cwd: repo.display().to_string(),
+                branch: Some(branch.to_string()),
+                recorded_at: at,
+                line_ordinal: 0,
+                alias_of: None,
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn reconciliation_aliases_branch_commit_to_reachable_patch_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let fx = squash_fixture(dir.path());
+        let roots = roots(dir.path());
+        let db = open_test_db(dir.path());
+        let now = 1_700_000_000i64;
+        record_source(
+            &db,
+            &fx.repo_root,
+            &fx.repo,
+            &fx.branch_sha,
+            "sess-branch",
+            "topic",
+            now,
+        );
+        let observed = vec![observed_pane_for("block-a", "sess-branch", &fx.repo)];
+        reset_patch_id_call_count();
+        let mut state = AgentSyncState::new();
+        let outcome = sync_transcripts(&db, &roots, &mut state, Some(&observed), now + 1).unwrap();
+        assert_eq!(outcome.aliased, 1);
+        assert!(patch_id_call_count() > 0);
+        let alias = db
+            .agent_repo()
+            .attribution(&fx.repo_root, &fx.main_sha)
+            .unwrap()
+            .unwrap();
+        assert_eq!(alias.alias_of.as_deref(), Some(fx.branch_sha.as_str()));
+        assert_eq!(alias.agent, "claude");
+        assert_eq!(alias.session_id, "sess-branch");
+        assert_eq!(alias.cwd, fx.repo.display().to_string());
+        assert_eq!(alias.branch.as_deref(), Some("topic"));
+        assert_eq!(alias.recorded_at, now);
+        assert_eq!(alias.line_ordinal, 0);
+        assert_eq!(alias.block_id.as_deref(), Some("block-a"));
+        let source = db
+            .agent_repo()
+            .attribution(&fx.repo_root, &fx.branch_sha)
+            .unwrap()
+            .unwrap();
+        assert_eq!(source.alias_of, None);
+    }
+
+    #[test]
+    fn ambiguous_reachable_patch_id_produces_no_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        let fx = squash_fixture(dir.path());
+        let roots = roots(dir.path());
+        let db = open_test_db(dir.path());
+        git(&fx.repo, &["rm", "-q", "feature.txt"]);
+        git(&fx.repo, &["commit", "-qm", "revert feature"]);
+        let main_again = commit_file(&fx.repo, "feature.txt", "feature\n", "reapply feature");
+        record_source(
+            &db,
+            &fx.repo_root,
+            &fx.repo,
+            &fx.branch_sha,
+            "sess-branch",
+            "topic",
+            100,
+        );
+        let mut state = AgentSyncState::new();
+        let outcome = sync_transcripts(&db, &roots, &mut state, None, 100).unwrap();
+        assert_eq!(outcome.aliased, 0);
+        assert!(
+            db.agent_repo()
+                .attribution(&fx.repo_root, &fx.main_sha)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            db.agent_repo()
+                .attribution(&fx.repo_root, &main_again)
+                .unwrap()
+                .is_none()
+        );
+        let source = db
+            .agent_repo()
+            .attribution(&fx.repo_root, &fx.branch_sha)
+            .unwrap()
+            .unwrap();
+        assert_eq!(source.alias_of, None);
+        assert_eq!(source.block_id, None);
+    }
+
+    #[test]
+    fn second_sync_at_same_head_skips_patch_id_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let fx = squash_fixture(dir.path());
+        let roots = roots(dir.path());
+        let db = open_test_db(dir.path());
+        record_source(
+            &db,
+            &fx.repo_root,
+            &fx.repo,
+            &fx.branch_sha,
+            "sess-branch",
+            "topic",
+            100,
+        );
+        let mut first_state = AgentSyncState::new();
+        let first = sync_transcripts(&db, &roots, &mut first_state, None, 100).unwrap();
+        assert_eq!(first.aliased, 1);
+        let fingerprint = db.agent_repo().meta_get(FINGERPRINT_KEY).unwrap();
+        reset_patch_id_call_count();
+        let mut second_state = AgentSyncState::new();
+        let second = sync_transcripts(&db, &roots, &mut second_state, None, 110).unwrap();
+        assert_eq!(second.aliased, 0);
+        assert!(!second.written);
+        assert_eq!(patch_id_call_count(), 0);
+        assert_eq!(
+            db.agent_repo().meta_get(FINGERPRINT_KEY).unwrap(),
+            fingerprint
+        );
+    }
+
+    #[test]
+    fn head_move_reconciles_again_and_aliases_new_squash() {
+        let dir = tempfile::tempdir().unwrap();
+        let fx = squash_fixture(dir.path());
+        let roots = roots(dir.path());
+        let db = open_test_db(dir.path());
+        record_source(
+            &db,
+            &fx.repo_root,
+            &fx.repo,
+            &fx.branch_sha,
+            "sess-branch",
+            "topic",
+            100,
+        );
+        let mut first_state = AgentSyncState::new();
+        let first = sync_transcripts(&db, &roots, &mut first_state, None, 100).unwrap();
+        assert_eq!(first.aliased, 1);
+
+        git(
+            &fx.repo,
+            &["checkout", "-q", "-b", "topic2", fx.base_sha.as_str()],
+        );
+        let branch2 = commit_file(&fx.repo, "other.txt", "other\n", "other");
+        git(&fx.repo, &["checkout", "-q", &fx.base_branch]);
+        let main2 = commit_file(&fx.repo, "other.txt", "other\n", "other");
+        record_source(
+            &db,
+            &fx.repo_root,
+            &fx.repo,
+            &branch2,
+            "sess-branch2",
+            "topic2",
+            101,
+        );
+        reset_patch_id_call_count();
+        let mut second_state = AgentSyncState::new();
+        let second = sync_transcripts(&db, &roots, &mut second_state, None, 110).unwrap();
+        assert!(patch_id_call_count() > 0);
+        assert_eq!(second.aliased, 1);
+        let alias = db
+            .agent_repo()
+            .attribution(&fx.repo_root, &main2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(alias.alias_of.as_deref(), Some(branch2.as_str()));
+        assert_eq!(alias.session_id, "sess-branch2");
+    }
+
+    #[test]
+    fn real_witness_after_alias_replaces_alias_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let fx = squash_fixture(dir.path());
+        let roots = roots(dir.path());
+        let db = open_test_db(dir.path());
+        let now = 1_700_000_000i64;
+        record_source(
+            &db,
+            &fx.repo_root,
+            &fx.repo,
+            &fx.branch_sha,
+            "sess-branch",
+            "topic",
+            now,
+        );
+        let mut first_state = AgentSyncState::new();
+        let first = sync_transcripts(&db, &roots, &mut first_state, None, now).unwrap();
+        assert_eq!(first.aliased, 1);
+        let cwd = fx.repo.display().to_string();
+        write_claude_witness(dir.path(), "main-real.jsonl", &cwd, &fx.main_sha);
+        let mut witness_state = AgentSyncState::new();
+        let outcome = sync_transcripts(&db, &roots, &mut witness_state, None, now + 1).unwrap();
+        assert_eq!(outcome.witnesses, 1);
+        let row = db
+            .agent_repo()
+            .attribution(&fx.repo_root, &fx.main_sha)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.alias_of, None);
+        assert_eq!(row.agent, "claude");
+        assert_eq!(row.session_id, "main-real");
+        assert_eq!(row.branch.as_deref(), Some("main"));
     }
 }

@@ -33,7 +33,21 @@ fn commit(repo: &str, sha: &str, agent: &str, session: &str, at: i64) -> AgentCo
         branch: Some("main".to_string()),
         recorded_at: at,
         line_ordinal: 0,
+        alias_of: None,
     }
+}
+
+fn alias_commit(
+    repo: &str,
+    sha: &str,
+    source: &str,
+    agent: &str,
+    session: &str,
+    at: i64,
+) -> AgentCommit {
+    let mut row = commit(repo, sha, agent, session, at);
+    row.alias_of = Some(source.to_string());
+    row
 }
 
 #[test]
@@ -95,7 +109,7 @@ fn migration_v5_is_append_only_and_preserves_v4_rows() {
                 r.get(0)
             })
             .unwrap();
-        assert_eq!(max, 5);
+        assert_eq!(max, 6);
         let project: String = conn
             .query_row("SELECT name FROM projects WHERE id = 'p1'", [], |r| {
                 r.get(0)
@@ -477,4 +491,229 @@ fn reconciles_intermediate_v5_database_without_line_ordinal() {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].line_ordinal, 0);
     }
+}
+
+#[test]
+fn migration_v6_adds_alias_of_and_preserves_v5_rows() {
+    let (_dir, path) = temp_db();
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+             INSERT INTO schema_migrations (version, applied_at) VALUES
+                (1, '2026-01-01T00:00:00Z'), (2, '2026-01-01T00:00:00Z'),
+                (3, '2026-01-01T00:00:00Z'), (4, '2026-01-01T00:00:00Z'),
+                (5, '2026-01-01T00:00:00Z');
+             CREATE TABLE agent_commits (
+                repo_root TEXT NOT NULL,
+                sha TEXT NOT NULL,
+                agent TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                block_id TEXT,
+                cwd TEXT NOT NULL,
+                branch TEXT,
+                recorded_at INTEGER NOT NULL,
+                line_ordinal INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (repo_root, sha)
+             );
+             INSERT INTO agent_commits
+                (repo_root, sha, agent, session_id, block_id, cwd, branch, recorded_at, line_ordinal)
+                VALUES ('/repo', 'abcd1234', 'claude', 'sess-a', NULL, '/repo', 'main', 100, 3);",
+        )
+        .unwrap();
+    }
+    {
+        let mut db = Database::open(&path).unwrap();
+        db.migrate().unwrap();
+        let rows = db.agent_repo().all_commits().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].sha, "abcd1234");
+        assert_eq!(rows[0].line_ordinal, 3);
+        assert_eq!(rows[0].alias_of, None);
+    }
+    {
+        let conn = Connection::open(&path).unwrap();
+        let max: i64 = conn
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(max, 6);
+        let mut stmt = conn.prepare("PRAGMA table_info(agent_commits)").unwrap();
+        let has_column = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .any(|name| name.unwrap() == "alias_of");
+        assert!(has_column);
+    }
+}
+
+#[test]
+fn reconciles_recorded_v6_database_missing_alias_of() {
+    let (_dir, path) = temp_db();
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+             INSERT INTO schema_migrations (version, applied_at) VALUES
+                (1, '2026-01-01T00:00:00Z'), (2, '2026-01-01T00:00:00Z'),
+                (3, '2026-01-01T00:00:00Z'), (4, '2026-01-01T00:00:00Z'),
+                (5, '2026-01-01T00:00:00Z'), (6, '2026-01-01T00:00:00Z');
+             CREATE TABLE agent_commits (
+                repo_root TEXT NOT NULL,
+                sha TEXT NOT NULL,
+                agent TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                block_id TEXT,
+                cwd TEXT NOT NULL,
+                branch TEXT,
+                recorded_at INTEGER NOT NULL,
+                line_ordinal INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (repo_root, sha)
+             );
+             INSERT INTO agent_commits
+                (repo_root, sha, agent, session_id, block_id, cwd, branch, recorded_at, line_ordinal)
+                VALUES ('/repo', 'abcd1234', 'claude', 'sess-a', NULL, '/repo', 'main', 100, 0);",
+        )
+        .unwrap();
+    }
+    let mut db = Database::open(&path).unwrap();
+    db.migrate().unwrap();
+    let rows = db.agent_repo().all_commits().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].alias_of, None);
+    let conn = Connection::open(&path).unwrap();
+    let mut stmt = conn.prepare("PRAGMA table_info(agent_commits)").unwrap();
+    let has_column = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .unwrap()
+        .any(|name| name.unwrap() == "alias_of");
+    assert!(has_column);
+}
+
+#[test]
+fn record_alias_inserts_and_never_overwrites_an_existing_row() {
+    let (_dir, path) = temp_db();
+    let mut db = Database::open(&path).unwrap();
+    db.migrate().unwrap();
+    let repo = db.agent_repo();
+    assert!(
+        repo.record_alias(&alias_commit(
+            "/repo", "main1", "branch1", "claude", "s1", 10
+        ))
+        .unwrap()
+    );
+    assert!(
+        !repo
+            .record_alias(&alias_commit("/repo", "main1", "branch2", "omp", "s2", 20))
+            .unwrap()
+    );
+    let stored = repo.attribution("/repo", "main1").unwrap().unwrap();
+    assert_eq!(stored.alias_of.as_deref(), Some("branch1"));
+    assert_eq!(stored.agent, "claude");
+    assert_eq!(stored.session_id, "s1");
+    assert_eq!(stored.recorded_at, 10);
+
+    repo.record_commit(&commit("/repo", "main2", "claude", "s1", 10))
+        .unwrap();
+    assert!(
+        !repo
+            .record_alias(&alias_commit("/repo", "main2", "branch3", "omp", "s2", 20))
+            .unwrap()
+    );
+    let stored = repo.attribution("/repo", "main2").unwrap().unwrap();
+    assert_eq!(stored.alias_of, None);
+    assert_eq!(stored.agent, "claude");
+    assert_eq!(stored.recorded_at, 10);
+}
+
+#[test]
+fn record_commit_replaces_alias_row_and_clears_alias_of() {
+    let (_dir, path) = temp_db();
+    let mut db = Database::open(&path).unwrap();
+    db.migrate().unwrap();
+    let repo = db.agent_repo();
+    repo.record_alias(&alias_commit(
+        "/repo",
+        "main1",
+        "branch1",
+        "omp",
+        "old-session",
+        10,
+    ))
+    .unwrap();
+    let mut real = commit("/repo", "main1", "claude", "new-session", 20);
+    real.cwd = "/repo/new".to_string();
+    real.branch = Some("main".to_string());
+    real.line_ordinal = 7;
+    repo.record_commit(&real).unwrap();
+    let stored = repo.attribution("/repo", "main1").unwrap().unwrap();
+    assert_eq!(stored.alias_of, None);
+    assert_eq!(stored.agent, "claude");
+    assert_eq!(stored.session_id, "new-session");
+    assert_eq!(stored.cwd, "/repo/new");
+    assert_eq!(stored.branch.as_deref(), Some("main"));
+    assert_eq!(stored.recorded_at, 20);
+    assert_eq!(stored.line_ordinal, 7);
+}
+
+#[test]
+fn upsert_pane_session_change_clears_block_id_on_alias_rows() {
+    let (_dir, path) = temp_db();
+    let mut db = Database::open(&path).unwrap();
+    db.migrate().unwrap();
+    let repo = db.agent_repo();
+    repo.upsert_pane(&pane("block-a", "sess-old", "/repo", 10))
+        .unwrap();
+    repo.record_alias(&alias_commit(
+        "/repo", "main1", "branch1", "claude", "sess-old", 10,
+    ))
+    .unwrap();
+    assert!(repo.resolve_pane("/repo", "main1", "block-a").unwrap());
+    assert_eq!(
+        repo.attribution("/repo", "main1")
+            .unwrap()
+            .unwrap()
+            .block_id
+            .as_deref(),
+        Some("block-a")
+    );
+    repo.upsert_pane(&pane("block-a", "sess-new", "/repo", 20))
+        .unwrap();
+    let stored = repo.attribution("/repo", "main1").unwrap().unwrap();
+    assert_eq!(stored.block_id, None);
+    assert_eq!(stored.session_id, "sess-old");
+    assert_eq!(stored.alias_of.as_deref(), Some("branch1"));
+}
+
+#[test]
+fn prune_keeps_and_drops_alias_rows_by_recorded_at() {
+    let (_dir, path) = temp_db();
+    let mut db = Database::open(&path).unwrap();
+    db.migrate().unwrap();
+    let repo = db.agent_repo();
+    let now = 1_000_000_000i64;
+    let day = 86_400i64;
+    repo.record_alias(&alias_commit(
+        "/repo",
+        "main-old",
+        "branch-old",
+        "claude",
+        "s1",
+        now - 91 * day,
+    ))
+    .unwrap();
+    repo.record_alias(&alias_commit(
+        "/repo",
+        "main-recent",
+        "branch-recent",
+        "claude",
+        "s1",
+        now - 10 * day,
+    ))
+    .unwrap();
+    repo.prune(now).unwrap();
+    assert!(repo.attribution("/repo", "main-old").unwrap().is_none());
+    let recent = repo.attribution("/repo", "main-recent").unwrap().unwrap();
+    assert_eq!(recent.alias_of.as_deref(), Some("branch-recent"));
 }

@@ -56,6 +56,7 @@ impl Database {
             tracing::info!(version = v, "applied migration");
         }
         self.reconcile_v5_schema()?;
+        self.reconcile_v6_schema()?;
         Ok(())
     }
 
@@ -79,6 +80,26 @@ impl Database {
         for (table, column, ddl) in V5_COLUMNS {
             ensure_column(&mut self.conn, table, column, ddl)?;
         }
+        Ok(())
+    }
+
+    /// Reconcile the v6 `agent_commits.alias_of` column so a database that
+    /// somehow recorded v6 from an earlier revision still gets the column.
+    fn reconcile_v6_schema(&mut self) -> Result<()> {
+        let applied: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version >= 6)",
+            [],
+            |row| row.get(0),
+        )?;
+        if !applied {
+            return Ok(());
+        }
+        ensure_column(
+            &mut self.conn,
+            "agent_commits",
+            "alias_of",
+            "ALTER TABLE agent_commits ADD COLUMN alias_of TEXT",
+        )?;
         Ok(())
     }
 
@@ -278,6 +299,10 @@ pub(crate) mod migrations {
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
         );
+        "#,
+        // v6: patch-id alias provenance for squash-merged witnesses
+        r#"
+        ALTER TABLE agent_commits ADD COLUMN alias_of TEXT;
         "#,
     ];
 }

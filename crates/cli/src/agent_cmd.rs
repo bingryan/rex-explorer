@@ -195,15 +195,17 @@ pub fn run(cmd: AgentCommands, format: Format) -> Result<()> {
                 Format::Json => output::print_json(&json!({
                     "witnesses": outcome.witnesses,
                     "attributed": outcome.attributed,
+                    "aliased": outcome.aliased,
                     "written": outcome.written,
                     "pruned": outcome.pruned,
                     "remaining": outcome.remaining,
                     "scanned_bytes": outcome.scanned_bytes,
                 }))?,
                 Format::Table => println!(
-                    "{} witness(es) discovered, {} attributed, {}, {} bytes scanned{}{}",
+                    "{} witness(es) discovered, {} attributed, {} alias(es), {}, {} bytes scanned{}{}",
                     outcome.witnesses,
                     outcome.attributed,
+                    outcome.aliased,
                     if outcome.written {
                         "written"
                     } else {

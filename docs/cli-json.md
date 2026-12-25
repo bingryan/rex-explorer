@@ -922,13 +922,24 @@ commit's author or email.
   witnesses are recorded deterministically in `(recorded_at,
   line_ordinal, agent, session_id)` order so the earliest transcript
   witness wins. It records witnesses in SQLite, resolves them against
-  known panes on every call, and prunes hourly:
-  `{ "witnesses": N, "attributed": M, "written": true|false, "pruned":
-  true|false, "remaining": true|false, "scanned_bytes": B }`. `written` is
-  true when the fingerprint persisted in `agent_meta` changed (new
-  witnesses, panes, or pane state) or when resolution filled at least one
-  previously NULL `block_id`; a repeated call with nothing new reports
-  `written: false`.
+  known panes on every call, and prunes hourly. It also runs a bounded
+  patch-id reconciliation per repository (once per HEAD, cached in
+  `agent_meta`): witnessed rows whose sha is not reachable from HEAD are
+  matched against `git log --no-merges -p HEAD` through `git patch-id
+  --stable` in batched calls (at most 5,000 reachable commits, 4 MiB per
+  log batch, and a wall-clock deadline), and a patch-id shared by exactly
+  one reachable commit and exactly one witnessed commit inserts an alias
+  row keyed by the reachable sha (`alias_of` stores the witnessed sha). A
+  patch-id with zero or several matches inserts nothing, so multi-commit
+  squashes are never guessed. A real witness for the reachable sha
+  replaces an alias row. Output:
+  `{ "witnesses": N, "attributed": M, "aliased": A, "written":
+  true|false, "pruned": true|false, "remaining": true|false,
+  "scanned_bytes": B }`. `aliased` counts alias rows inserted in this
+  call; `written` is true when the fingerprint persisted in `agent_meta`
+  changed (new witnesses, panes, or pane state), when resolution filled at
+  least one previously NULL `block_id`, or when an alias row was inserted;
+  a repeated call with nothing new reports `written: false`.
 - `agent sync --until-done` — repeats whole `agent sync` calls (not just
   passes) until caught up or a 5 minute outer wall-clock budget is spent,
   and prints the same JSON fields with the final `remaining`.
