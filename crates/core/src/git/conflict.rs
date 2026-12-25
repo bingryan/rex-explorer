@@ -114,10 +114,12 @@ pub struct SideLabels {
 }
 
 impl SideLabels {
-    /// Whether the conflict has no operation in progress and the "theirs"
-    /// side is the user's uncommitted changes (`stash pop`/`checkout -m`).
-    pub fn is_local_changes(&self) -> bool {
-        self.theirs == "local changes" && self.ours.starts_with("HEAD")
+    /// Whether the conflict has no operation in progress, so "ours" is HEAD
+    /// and "theirs" is the incoming side (`merge --squash`,
+    /// `cherry-pick -n`, `stash pop`/`apply`, `checkout -m`).
+    pub fn is_no_operation(&self) -> bool {
+        self.ours.starts_with("HEAD")
+            && (self.theirs == "incoming / local changes" || self.theirs.starts_with("squash: "))
     }
 }
 
@@ -373,8 +375,9 @@ fn ref_oid(ctx: &RepositoryContext, spec: &str) -> Option<Oid> {
     Oid::new(String::from_utf8_lossy(&out.stdout).trim()).ok()
 }
 
-/// Configured upstream short name of `full_ref` (for example `origin/main`).
-fn upstream_of_ref(ctx: &RepositoryContext, full_ref: &str) -> Option<String> {
+/// Configured upstream ref of `full_ref` (for example
+/// `refs/remotes/origin/main`).
+fn upstream_ref(ctx: &RepositoryContext, full_ref: &str) -> Option<String> {
     let out = GitCommand::read(
         &ctx.root,
         ["for-each-ref", "--format=%(upstream)", full_ref],
@@ -388,13 +391,17 @@ fn upstream_of_ref(ctx: &RepositoryContext, full_ref: &str) -> Option<String> {
         .lines()
         .map(str::trim)
         .find(|line| !line.is_empty())
-        .map(|line| {
-            line.strip_prefix("refs/remotes/")
-                .or_else(|| line.strip_prefix("refs/heads/"))
-                .or_else(|| line.strip_prefix("refs/"))
-                .unwrap_or(line)
-                .to_string()
-        })
+        .map(str::to_string)
+}
+
+/// Short display name of a full ref (`refs/heads/x` -> `x`,
+/// `refs/remotes/origin/main` -> `origin/main`).
+fn short_ref_name(full_ref: &str) -> &str {
+    full_ref
+        .strip_prefix("refs/heads/")
+        .or_else(|| full_ref.strip_prefix("refs/remotes/"))
+        .or_else(|| full_ref.strip_prefix("refs/"))
+        .unwrap_or(full_ref)
 }
 
 /// Best-effort branch name for a commit via `git name-rev`.
@@ -432,6 +439,14 @@ fn commit_subject(ctx: &RepositoryContext, oid: &Oid) -> Option<String> {
 fn oid_from_file(path: &Path) -> Option<Oid> {
     let raw = read_trimmed(path)?;
     Oid::new(raw.split_whitespace().next().unwrap_or("")).ok()
+}
+
+/// Commit OID from the first `commit <sha>` line of `SQUASH_MSG`.
+fn squash_commit_oid(path: &Path) -> Option<Oid> {
+    let text = std::fs::read_to_string(path).ok()?;
+    text.lines()
+        .filter_map(|line| line.strip_prefix("commit "))
+        .find_map(|sha| Oid::new(sha.trim()).ok())
 }
 
 /// Branch name quoted in the first line of `MERGE_MSG` and whether the
@@ -500,18 +515,16 @@ fn rebase_labels(ctx: &RepositoryContext) -> SideLabels {
             format!("refs/heads/{raw}")
         }
     });
-    let upstream = head_ref
-        .as_deref()
-        .and_then(|full| upstream_of_ref(ctx, full));
+    let upstream = head_ref.as_deref().and_then(|full| upstream_ref(ctx, full));
     let ours = oid_from_file(&dir.join("onto"))
         .map(|oid| {
             if let Some(upstream) = upstream.as_deref()
                 && ref_oid(ctx, upstream) == Some(oid.clone())
             {
-                return upstream.to_string();
+                return short_ref_name(upstream).to_string();
             }
-            remote_branch_at(ctx, &oid)
-                .or_else(|| branch_at(ctx, &oid))
+            branch_at(ctx, &oid)
+                .or_else(|| remote_branch_at(ctx, &oid))
                 .unwrap_or_else(|| short(oid.as_str()))
         })
         .unwrap_or_else(|| "ours".to_string());
@@ -550,6 +563,23 @@ fn sequencer_labels(ctx: &RepositoryContext, head_file: &str, prefix: Option<&st
         })
         .unwrap_or_else(|| "theirs".to_string());
     SideLabels { ours, theirs }
+}
+
+/// Label for the incoming side when no operation state file is present
+/// (`merge --squash`, `cherry-pick -n`, `stash pop`/`apply`,
+/// `checkout -m`). A squash merge leaves `SQUASH_MSG` naming the squashed
+/// commit; otherwise the origin is unknown.
+fn no_operation_theirs(ctx: &RepositoryContext) -> String {
+    let squash = ctx.git_dir.join("SQUASH_MSG");
+    if squash.is_file()
+        && let Some(oid) = squash_commit_oid(&squash)
+    {
+        let label = branch_at(ctx, &oid)
+            .or_else(|| remote_branch_at(ctx, &oid))
+            .unwrap_or_else(|| short(oid.as_str()));
+        return format!("squash: {label}");
+    }
+    "incoming / local changes".to_string()
 }
 
 /// OIDs backing the two labels, for the final distinctness guard.
@@ -603,8 +633,10 @@ fn distinct_labels(
 }
 
 /// Human labels for the "ours" and "theirs" conflict stages of the current
-/// operation. Without an operation in progress (`stash pop`/`apply`,
-/// `checkout -m`), "ours" is HEAD and "theirs" is the local changes.
+/// operation. Without an operation in progress (`merge --squash`,
+/// `cherry-pick -n`, `stash pop`/`apply`, `checkout -m`), "ours" is HEAD and
+/// "theirs" is the incoming side (`squash: <branch>` when `SQUASH_MSG`
+/// exists, otherwise `incoming / local changes`).
 pub fn side_labels(
     ctx: &RepositoryContext,
     in_progress_kind: Option<InProgressKind>,
@@ -625,7 +657,7 @@ pub fn side_labels(
                 .unwrap_or_else(|| "HEAD".to_string());
             SideLabels {
                 ours,
-                theirs: "local changes".to_string(),
+                theirs: no_operation_theirs(ctx),
             }
         }
     };

@@ -368,7 +368,7 @@ fn write_local_and_stash_conflict(root: &std::path::Path) {
 }
 
 #[test]
-fn stash_pop_and_checkout_m_conflicts_label_local_changes() {
+fn stash_pop_and_checkout_m_conflicts_use_neutral_incoming_label() {
     let _lock = env_lock();
     if !git_available() {
         return;
@@ -381,8 +381,8 @@ fn stash_pop_and_checkout_m_conflicts_label_local_changes() {
     assert!(detect(&ctx).is_none());
     let labels = side_labels(&ctx, detect(&ctx).map(|op| op.kind));
     assert_eq!(labels.ours, "HEAD (main)");
-    assert_eq!(labels.theirs, "local changes");
-    assert!(labels.is_local_changes());
+    assert_eq!(labels.theirs, "incoming / local changes");
+    assert!(labels.is_no_operation());
     let path = RepoPath::new("a.txt").unwrap();
     resolve_side(&ctx, &path, Side::Ours).unwrap();
     assert_eq!(
@@ -409,8 +409,73 @@ fn stash_pop_and_checkout_m_conflicts_label_local_changes() {
     assert!(detect(&ctx).is_none());
     let labels = side_labels(&ctx, None);
     assert_eq!(labels.ours, "HEAD (other)");
-    assert_eq!(labels.theirs, "local changes");
-    assert!(labels.is_local_changes());
+    assert_eq!(labels.theirs, "incoming / local changes");
+    assert!(labels.is_no_operation());
+}
+
+#[test]
+fn squash_merge_labels_squashed_branch_or_short_sha() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    commit_file(&root, "a.txt", "base\n", "base", 1_704_067_200);
+    git_ok(&root, &["checkout", "-q", "-b", "feature"]);
+    commit_file(&root, "a.txt", "feature\n", "feature change", 1_704_067_260);
+    git_ok(&root, &["checkout", "-q", "main"]);
+    commit_file(&root, "a.txt", "main\n", "main change", 1_704_067_320);
+    let out = git_raw(&root, &["merge", "--squash", "feature"]);
+    assert!(!out.status.success(), "squash merge should conflict");
+    let ctx = discover_repo(&root);
+    assert!(detect(&ctx).is_none());
+    let labels = side_labels(&ctx, None);
+    assert_eq!(labels.ours, "HEAD (main)");
+    assert_eq!(labels.theirs, "squash: feature");
+    assert!(labels.is_no_operation());
+
+    // Without a branch pointing at the squashed commit, use its short SHA.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    commit_file(&root, "a.txt", "base\n", "base", 1_704_067_400);
+    git_ok(&root, &["checkout", "-q", "-b", "feature"]);
+    let picked = commit_file(&root, "a.txt", "feature\n", "feature change", 1_704_067_460);
+    git_ok(&root, &["checkout", "-q", "main"]);
+    commit_file(&root, "a.txt", "main\n", "main change", 1_704_067_520);
+    git_ok(&root, &["branch", "-D", "feature"]);
+    let out = git_raw(&root, &["merge", "--squash", &picked]);
+    assert!(!out.status.success(), "squash merge should conflict");
+    let ctx = discover_repo(&root);
+    let labels = side_labels(&ctx, None);
+    assert_eq!(labels.ours, "HEAD (main)");
+    assert_eq!(labels.theirs, format!("squash: {}", &picked[..7]));
+}
+
+#[test]
+fn cherry_pick_no_commit_uses_neutral_incoming_label() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    commit_file(&root, "a.txt", "base\n", "base", 1_704_067_200);
+    git_ok(&root, &["checkout", "-q", "-b", "feature"]);
+    let picked = commit_file(&root, "a.txt", "feature\n", "fix widget", 1_704_067_260);
+    git_ok(&root, &["checkout", "-q", "main"]);
+    commit_file(&root, "a.txt", "main\n", "main change", 1_704_067_320);
+    let out = git_raw(&root, &["cherry-pick", "-n", &picked]);
+    assert!(!out.status.success(), "cherry-pick -n should conflict");
+    let ctx = discover_repo(&root);
+    assert!(detect(&ctx).is_none());
+    let labels = side_labels(&ctx, None);
+    assert_eq!(labels.ours, "HEAD (main)");
+    assert_eq!(labels.theirs, "incoming / local changes");
+    assert!(labels.is_no_operation());
 }
 
 #[test]
@@ -513,14 +578,40 @@ fn rebase_onto_uses_remote_tracking_ref_when_no_local_branch_matches() {
     commit_file(&other, "a.txt", "remote\n", "remote change", 1_704_067_320);
     git_ok(&other, &["push", "-q", "origin", "main"]);
     git_ok(&root, &["fetch", "-q", "origin"]);
-    // An unrelated local branch at the same commit as origin/main.
-    git_ok(&root, &["branch", "alias", "origin/main"]);
     let out = git_raw(&root, &["rebase", "origin/main"]);
     assert!(!out.status.success(), "rebase should conflict");
     let ctx = discover_repo(&root);
     assert_eq!(detect(&ctx).map(|op| op.kind), Some(InProgressKind::Rebase));
     let labels = side_labels(&ctx, Some(InProgressKind::Rebase));
     assert_eq!(labels.ours, "origin/main");
+    assert_eq!(labels.theirs, "feature");
+}
+
+#[test]
+fn rebase_onto_prefers_local_branch_over_remote_tracking_ref() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let (tmp, remote, root) = local_remote_repo();
+    git_ok(&root, &["checkout", "-q", "-b", "feature"]);
+    commit_file(&root, "a.txt", "feature\n", "feature change", 1_704_067_260);
+    let other = tmp.path().join("other");
+    git_ok(
+        tmp.path(),
+        &["clone", "-q", remote.to_str().unwrap(), "other"],
+    );
+    commit_file(&other, "a.txt", "remote\n", "remote change", 1_704_067_320);
+    git_ok(&other, &["push", "-q", "origin", "main"]);
+    git_ok(&root, &["fetch", "-q", "origin"]);
+    // `other` and `origin/main` point at the same commit.
+    git_ok(&root, &["branch", "other", "origin/main"]);
+    let out = git_raw(&root, &["rebase", "other"]);
+    assert!(!out.status.success(), "rebase should conflict");
+    let ctx = discover_repo(&root);
+    assert_eq!(detect(&ctx).map(|op| op.kind), Some(InProgressKind::Rebase));
+    let labels = side_labels(&ctx, Some(InProgressKind::Rebase));
+    assert_eq!(labels.ours, "other");
     assert_eq!(labels.theirs, "feature");
 }
 

@@ -1502,13 +1502,17 @@ the two stages per operation: merge uses the current branch and
 `MERGE_HEAD`'s branch from `MERGE_MSG`/`git name-rev`, stripping a
 `Merge branch '<name>' of <url>` remote tail and preferring the
 remote-tracking ref pointing at `MERGE_HEAD` (else `<name> (<short sha>)`);
-rebase uses `rebase-{merge,apply}/onto` for ours, preferring the upstream of
-`head-name`, then a remote-tracking ref pointing at `onto`, then a local
-branch (else short SHA), and `head-name` for theirs, so the labels swap for
-rebase as Git's `--ours`/`--theirs` do; cherry-pick uses `CHERRY_PICK_HEAD`
-short SHA + subject, revert uses `revert <short sha> <subject>`; with no
-operation in progress (`stash pop`/`apply`, `checkout -m`) ours is
-`HEAD (<branch>)` and theirs is `local changes`. A final guard appends short
+rebase uses `rebase-{merge,apply}/onto` for ours, preferring the local branch
+that is the upstream of `head-name`'s branch, then the upstream ref itself,
+then any local branch pointing at `onto`, then a remote-tracking ref
+pointing at `onto`, then short SHA, and `head-name` for theirs, so the
+labels swap for rebase as Git's `--ours`/`--theirs` do; cherry-pick uses
+`CHERRY_PICK_HEAD` short SHA + subject, revert uses
+`revert <short sha> <subject>`; with no operation in progress
+(`merge --squash`, `cherry-pick -n`, `stash pop`/`apply`, `checkout -m`)
+ours is `HEAD (<branch>)` and theirs is `squash: <branch>` when `SQUASH_MSG`
+names a squashed commit (branch at that commit, else short SHA), otherwise
+`incoming / local changes`. A final guard appends short
 SHAs to both labels when they would otherwise be equal. `take_side` runs
 `checkout --ours|--theirs -- <path>` then `add -- <path>`;
 `keep_file`/`mark_resolved` stage with `add -- <path>` and `keep_file`
@@ -1529,7 +1533,10 @@ Keep file / Delete file for one-sided conflicts; Delete file for both
 deleted; Open in editor when the file exists. Long side labels truncate in
 the middle at 24 characters. Confirmations: Keep side is non-danger and
 warns that manual edits are lost; Delete file is a danger confirmation;
-Mark resolved confirms while markers remain. Direct keys are `o`, `O`, `a`,
+Mark resolved confirms while markers remain, and for an unknown scan
+(binary, larger than 8 MiB, or missing) says it couldn't check the file
+(adding that a missing file stages its deletion when it is missing). Direct
+keys are `o`, `O`, `a`,
 `e`; `m` or right-click opens the native pick menu. `a` remains hunk-select
 in non-conflicted File Diff views and marks resolved on conflicted rows.
 Conflicted previews highlight marker lines with the palette warn colour.
@@ -1539,8 +1546,9 @@ the `all conflicts resolved — Continue is available` footer notice when the
 last conflict resolves. Conflict actions rebuild kind and labels from a
 fresh expectation/snapshot; when the kind changed since render they abort
 with `conflict changed — review again` and refresh. Keeping the HEAD side
-for a no-operation conflict says the uncommitted changes in the file are
-discarded. `Open in editor` resolves `$VISUAL` then `$EDITOR`
+for a no-operation conflict says the other side's changes in the file are
+discarded (uncommitted changes are lost; changes from a commit can be
+recovered from it). `Open in editor` resolves `$VISUAL` then `$EDITOR`
 (whitespace-split, no shell, first word resolved on PATH), builds the
 absolute path with cwd = worktree root and label `edit <file>`, and uses a
 shared `crate::rex_run::run_split_block` helper (also used by the panel

@@ -1663,9 +1663,12 @@ fn start_conflict_write(
         ops::show_notice(state, false, "file is missing — use Delete file", now);
         return true;
     }
-    let markers =
-        conflict::scan_conflict_markers(&state.repo.root.join(path.as_path())).markers_possible();
-    if let Some(request) = conflict_action::confirm_request(&path, &action, markers, &labels) {
+    let file_path = state.repo.root.join(path.as_path());
+    let marker_scan = conflict::scan_conflict_markers(&file_path);
+    let file_missing = !file_path.exists();
+    if let Some(request) =
+        conflict_action::confirm_request(&path, &action, marker_scan, file_missing, &labels)
+    {
         let job = ops::DialogJob::Conflict {
             repo: state.repo.clone(),
             path,

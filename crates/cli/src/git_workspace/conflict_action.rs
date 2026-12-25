@@ -7,7 +7,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use rex_explorer_core::git::conflict::{ConflictKind, Side, SideLabels};
+use rex_explorer_core::git::conflict::{ConflictKind, MarkerScan, Side, SideLabels};
 use rex_explorer_core::git::repo::RepoPath;
 
 use super::ops::{self, ConfirmRequest, PickRequest};
@@ -171,20 +171,21 @@ pub fn action_from_pick(
 }
 
 /// Confirmation dialog for an action, or `None` when it writes immediately.
-/// `markers_present` is whether the working-tree file still contains conflict
-/// markers (checked at dialog time).
+/// `marker_scan` is the working-tree marker scan and `file_missing` whether
+/// the working-tree file is absent (checked at dialog time).
 pub fn confirm_request(
     path: &RepoPath,
     action: &ConflictWriteKind,
-    markers_present: bool,
+    marker_scan: MarkerScan,
+    file_missing: bool,
     labels: &SideLabels,
 ) -> Option<ConfirmRequest> {
     let path_text = crate::render::sanitize_terminal_line(&path.display_lossy());
     match action {
         ConflictWriteKind::TakeSide { side, side_label } => Some(ConfirmRequest {
             title: format!("Keep {side_label} in {path_text}?"),
-            detail: Some(if *side == Side::Ours && labels.is_local_changes() {
-                "This replaces the working-tree file with HEAD; your uncommitted changes in this file are discarded."
+            detail: Some(if *side == Side::Ours && labels.is_no_operation() {
+                "This replaces the working-tree file with HEAD; the other side's changes in this file are discarded (uncommitted changes are lost; changes from a commit can be recovered from it)."
                     .to_string()
             } else {
                 "This replaces the working-tree file with that side; your manual edits in it are lost."
@@ -202,15 +203,31 @@ pub fn confirm_request(
             confirm: "Delete file".to_string(),
             danger: true,
         }),
-        ConflictWriteKind::MarkResolved if markers_present => Some(ConfirmRequest {
-            title: format!("Mark {path_text} resolved?"),
-            detail: Some(
-                "The file still has conflict markers. Mark it resolved anyway?".to_string(),
-            ),
-            confirm: "Mark resolved".to_string(),
-            danger: false,
-        }),
-        ConflictWriteKind::KeepFile | ConflictWriteKind::MarkResolved => None,
+        ConflictWriteKind::MarkResolved => match marker_scan {
+            MarkerScan::Absent => None,
+            MarkerScan::Present => Some(ConfirmRequest {
+                title: format!("Mark {path_text} resolved?"),
+                detail: Some(
+                    "The file still has conflict markers. Mark it resolved anyway?".to_string(),
+                ),
+                confirm: "Mark resolved".to_string(),
+                danger: false,
+            }),
+            MarkerScan::Unknown => {
+                let mut detail = "Couldn't check this file for conflict markers (binary, larger than 8 MiB, or missing). Mark it resolved anyway?"
+                    .to_string();
+                if file_missing {
+                    detail.push_str(" This stages the file's deletion.");
+                }
+                Some(ConfirmRequest {
+                    title: format!("Mark {path_text} resolved?"),
+                    detail: Some(detail),
+                    confirm: "Mark resolved".to_string(),
+                    danger: false,
+                })
+            }
+        },
+        ConflictWriteKind::KeepFile => None,
     }
 }
 
@@ -473,7 +490,7 @@ mod tests {
             side: Side::Ours,
             side_label: "main".to_string(),
         };
-        let request = confirm_request(&path, &keep, false, &labels).unwrap();
+        let request = confirm_request(&path, &keep, MarkerScan::Present, false, &labels).unwrap();
         assert!(!request.danger);
         assert!(request.title.contains("Keep main"), "{}", request.title);
         assert!(request.title.contains("src/file with space.txt"));
@@ -492,28 +509,117 @@ mod tests {
                 .contains("your manual edits in it are lost"),
         );
 
-        let delete =
-            confirm_request(&path, &ConflictWriteKind::DeleteFile, false, &labels).unwrap();
+        let delete = confirm_request(
+            &path,
+            &ConflictWriteKind::DeleteFile,
+            MarkerScan::Absent,
+            false,
+            &labels,
+        )
+        .unwrap();
         assert!(delete.danger);
         assert!(delete.title.contains("Delete"));
 
-        assert!(confirm_request(&path, &ConflictWriteKind::KeepFile, false, &labels).is_none());
-        assert!(confirm_request(&path, &ConflictWriteKind::MarkResolved, false, &labels).is_none());
-        let mark = confirm_request(&path, &ConflictWriteKind::MarkResolved, true, &labels).unwrap();
+        assert!(
+            confirm_request(
+                &path,
+                &ConflictWriteKind::KeepFile,
+                MarkerScan::Absent,
+                false,
+                &labels
+            )
+            .is_none()
+        );
+        assert!(
+            confirm_request(
+                &path,
+                &ConflictWriteKind::MarkResolved,
+                MarkerScan::Absent,
+                false,
+                &labels
+            )
+            .is_none()
+        );
+        let mark = confirm_request(
+            &path,
+            &ConflictWriteKind::MarkResolved,
+            MarkerScan::Present,
+            false,
+            &labels,
+        )
+        .unwrap();
         assert!(mark.detail.as_deref().unwrap().contains("conflict markers"));
 
-        let local_labels = SideLabels {
+        let no_operation_labels = SideLabels {
             ours: "HEAD (main)".to_string(),
-            theirs: "local changes".to_string(),
+            theirs: "incoming / local changes".to_string(),
         };
-        let keep_head = confirm_request(&path, &keep, false, &local_labels).unwrap();
+        let keep_head = confirm_request(
+            &path,
+            &keep,
+            MarkerScan::Absent,
+            false,
+            &no_operation_labels,
+        )
+        .unwrap();
         assert!(
             keep_head
                 .detail
                 .as_deref()
                 .unwrap()
-                .contains("your uncommitted changes in this file are discarded"),
+                .contains(
+                    "the other side's changes in this file are discarded (uncommitted changes are lost; changes from a commit can be recovered from it)"
+                ),
             "{keep_head:?}"
+        );
+
+        let squash_labels = SideLabels {
+            ours: "HEAD (main)".to_string(),
+            theirs: "squash: feature".to_string(),
+        };
+        let keep_head =
+            confirm_request(&path, &keep, MarkerScan::Absent, false, &squash_labels).unwrap();
+        assert!(
+            keep_head
+                .detail
+                .as_deref()
+                .unwrap()
+                .contains("the other side's changes in this file are discarded"),
+            "{keep_head:?}"
+        );
+    }
+
+    #[test]
+    fn mark_resolved_confirms_unknown_scan_and_missing_file() {
+        let path = path();
+        let labels = SideLabels {
+            ours: "main".to_string(),
+            theirs: "feature/x".to_string(),
+        };
+        let mark = confirm_request(
+            &path,
+            &ConflictWriteKind::MarkResolved,
+            MarkerScan::Unknown,
+            false,
+            &labels,
+        )
+        .unwrap();
+        assert_eq!(
+            mark.detail.as_deref().unwrap(),
+            "Couldn't check this file for conflict markers (binary, larger than 8 MiB, or missing). Mark it resolved anyway?"
+        );
+
+        let missing = confirm_request(
+            &path,
+            &ConflictWriteKind::MarkResolved,
+            MarkerScan::Unknown,
+            true,
+            &labels,
+        )
+        .unwrap();
+        assert_eq!(
+            missing.detail.as_deref().unwrap(),
+            "Couldn't check this file for conflict markers (binary, larger than 8 MiB, or missing). Mark it resolved anyway? This stages the file's deletion."
         );
     }
 

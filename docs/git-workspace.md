@@ -131,15 +131,23 @@ Conflicted rows replace Stage/Unstage/Discard with kind-specific actions:
 - Side labels come from the in-progress operation: merge uses the current
   branch and `MERGE_HEAD`'s branch (from `MERGE_MSG` or `git name-rev`,
   preferring the remote-tracking ref for `git pull`'s `of <url>` message)
-  or short SHA; rebase uses the upstream being rebased onto (upstream of
-  `head-name`, remote-tracking ref, then local branch) and the replayed
-  branch from `head-name` (so ours is the upstream, theirs is your commit);
-  cherry-pick uses the current branch and the picked commit's short SHA +
-  subject, revert labels theirs `revert <short sha> <subject>`. With no
-  operation in progress (`stash pop`/`apply`, `checkout -m`) ours is
-  `HEAD (<branch>)` and theirs is `local changes`; keeping HEAD warns that
-  your uncommitted changes in this file are discarded. Labels are truncated
-  in the middle at 24 characters, and equal labels get short SHAs appended.
+  or short SHA; rebase uses the upstream being rebased onto (local branch
+  that is the upstream of `head-name`'s branch, the upstream ref itself,
+  any local branch at `onto`, then a remote-tracking ref at `onto`, else
+  short SHA) and the replayed branch from `head-name` (so ours is the
+  upstream, theirs is your commit); cherry-pick uses the current branch and
+  the picked commit's short SHA + subject, revert labels theirs
+  `revert <short sha> <subject>`. With no operation in progress
+  (`merge --squash`, `cherry-pick -n`, `stash pop`/`apply`, `checkout -m`)
+  ours is `HEAD (<branch>)` and theirs is `squash: <branch>` when
+  `SQUASH_MSG` names a squashed commit (branch at that commit, else short
+  SHA), otherwise `incoming / local changes`; keeping HEAD warns that the
+  other side's changes in this file are discarded (uncommitted changes are
+  lost; changes from a commit can be recovered from it). `Mark resolved`
+  when the marker scan is unknown (binary, larger than 8 MiB, or missing)
+  says it couldn't check and, for a missing file, that this stages the
+  file's deletion. Labels are truncated in the middle at 24 characters, and
+  equal labels get short SHAs appended.
 - `o` keeps the ours side, `O` keeps the theirs side, `a` marks resolved,
   `e` opens the editor, and `m` or right-click opens the full conflict menu
   (`Keep …`, `Mark resolved`, `Open in editor`). On one-sided conflicts the

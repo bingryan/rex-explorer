@@ -4623,10 +4623,11 @@ pub fn run_dialog_job_with_bin(bin: &str, session: &str, job: DialogJob) -> Dial
             let Some(action) = conflict_action::action_from_pick(&id, kind, &labels) else {
                 return DialogOutcome::Cancelled;
             };
-            let markers =
-                conflict::scan_conflict_markers(&repo.root.join(path.as_path())).markers_possible();
+            let file_path = repo.root.join(path.as_path());
+            let marker_scan = conflict::scan_conflict_markers(&file_path);
+            let file_missing = !file_path.exists();
             if let Some(confirm) =
-                conflict_action::confirm_request(&path, &action, markers, &labels)
+                conflict_action::confirm_request(&path, &action, marker_scan, file_missing, &labels)
                 && !run_confirm_with_bin(bin, session, &confirm)
             {
                 return DialogOutcome::Cancelled;
@@ -10301,7 +10302,14 @@ esac
             side_label: "main".to_string(),
         };
         let labels = conflict::side_labels(&ctx, Some(InProgressKind::Merge));
-        let request = conflict_action::confirm_request(&path, &action, false, &labels).unwrap();
+        let request = conflict_action::confirm_request(
+            &path,
+            &action,
+            conflict::MarkerScan::Absent,
+            false,
+            &labels,
+        )
+        .unwrap();
         let cancel = fake_rex(
             tmp.path(),
             r#"#!/bin/sh
