@@ -1,6 +1,7 @@
 //! Shared stdio JSON-RPC server and helpers for the official rex-explorer plugins.
 
 pub mod git;
+pub mod github;
 pub mod tasks;
 
 use std::io::{self, BufRead, Read, Write};
@@ -22,6 +23,8 @@ pub const BOUNDED_TAIL_CHARS: usize = 400;
 /// `ui.render` still exists for protocol compatibility and returns an empty
 /// placeholder.
 pub type ExecuteFn = fn(&str, &Value) -> Result<Value, (i64, String)>;
+/// `ui.get_view`: `(view_id, params) -> view JSON`.
+pub type ViewFn = fn(&str, &Value) -> Result<Value, (i64, String)>;
 
 pub struct Plugin {
     pub id: &'static str,
@@ -37,6 +40,8 @@ pub struct Plugin {
     pub facts: fn(&Value) -> Value,
     /// `get_sections`: `{ "sections": [SectionContribution, ..] }`.
     pub sections: fn(&Value) -> Value,
+    /// `ui.get_view`: v2 views, `(view_id, params) -> view JSON`.
+    pub get_view: Option<ViewFn>,
     pub execute: ExecuteFn,
 }
 
@@ -63,6 +68,11 @@ pub fn default_permissions() -> Permissions {
 /// answer rather than an expected path.
 pub fn no_facts(_params: &Value) -> Value {
     json!({ "facts": [] })
+}
+
+/// Shared `get_sections` body for plugins that contribute no status sections.
+pub fn no_sections(_params: &Value) -> Value {
+    json!({ "sections": [] })
 }
 
 /// Runs the line-delimited JSON-RPC stdio loop until EOF or `shutdown`.
@@ -440,12 +450,23 @@ pub fn dispatch_request(
         }
         methods::GET_FACTS => Ok((plugin.facts)(params)),
         methods::GET_SECTIONS => Ok((plugin.sections)(params)),
+        methods::UI_GET_VIEW => {
+            let view_id = params
+                .get("view_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| (-32602, "missing view_id".to_string()))?;
+            match plugin.get_view {
+                Some(get_view) => get_view(view_id, params),
+                None => Err((-32601, "method not found: ui.get_view".to_string())),
+            }
+        }
         methods::COMMAND_EXECUTE => {
             let command_id = params
                 .get("command_id")
                 .and_then(Value::as_str)
                 .ok_or_else(|| (-32602, "missing command_id".to_string()))?;
-            if !contribution_exists(plugin, command_id, Some("action")) {
+            if plugin.get_view.is_none() && !contribution_exists(plugin, command_id, Some("action"))
+            {
                 return Err((-32602, format!("unknown command: {command_id}")));
             }
             let value = (plugin.execute)(command_id, params)?;

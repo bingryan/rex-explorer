@@ -17,6 +17,7 @@ fn main() {
         contributions: git::contributions,
         facts: git::facts,
         sections: git::sections,
+        get_view: None,
         execute: git::execute,
     });
 }

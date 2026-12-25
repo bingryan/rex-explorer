@@ -1,0 +1,1175 @@
+//! GitHub official plugin (API v2): open pull requests and issues for the
+//! focused repository, rendered in the sidebar's Plugins tab.
+//!
+//! External binary override: `REX_EXPLORER_GH_BIN` (default `gh`).
+//! Plugin data directory override: `REX_EXPLORER_PLUGIN_DATA_DIR`; the host
+//! sets it to `<app-data>/plugins/github/data`, and direct runs fall back to
+//! the platform app-data directory.
+//!
+//! Only read-only lists and view actions live here; `gh` and `git` are always
+//! invoked as argv (never through a shell) with bounded timeouts.
+
+use std::collections::HashMap;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::{CommandResult, bin_from_env, bounded_tail, run_bounded};
+
+pub const GH_BIN_ENV: &str = "REX_EXPLORER_GH_BIN";
+pub const PLUGIN_DATA_DIR_ENV: &str = "REX_EXPLORER_PLUGIN_DATA_DIR";
+#[allow(dead_code)]
+const GIT_BIN_ENV: &str = crate::git::GIT_BIN_ENV;
+/// View id declared in `plugins/github/plugin.toml`.
+pub const VIEW_ID: &str = "github";
+const VIEW_TITLE: &str = "GitHub";
+/// Per-list fetch budget.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(15);
+
+const INSTALL_HINT: &str = "Install the GitHub CLI: https://cli.github.com";
+const AUTH_HINT: &str = "Run `gh auth login`";
+const NO_REPO_HINT: &str = "Open a terminal in a GitHub repository";
+const NOT_GITHUB_HINT: &str = "Not a GitHub repository";
+
+const PR_JSON_FIELDS: &str = "number,title,author,headRefName,baseRefName,isDraft,reviewDecision,statusCheckRollup,labels,updatedAt,url,headRefOid,mergeable";
+const ISSUE_JSON_FIELDS: &str = "number,title,author,labels,assignees,updatedAt,url,comments";
+
+/// Declared contributions: v2 views only, no palette actions or facts.
+pub fn contributions() -> Value {
+    json!([])
+}
+
+/// A GitHub repository parsed from a git remote URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Repo {
+    pub host: String,
+    pub owner: String,
+    pub name: String,
+}
+
+impl Repo {
+    /// `host/owner/repo`, as accepted by `gh --repo`.
+    pub fn slug(&self) -> String {
+        format!("{}/{}/{}", self.host, self.owner, self.name)
+    }
+
+    /// `owner/repo`, shown in confirmations and messages.
+    pub fn short(&self) -> String {
+        format!("{}/{}", self.owner, self.name)
+    }
+}
+
+fn gh_bin() -> String {
+    bin_from_env(GH_BIN_ENV, "gh")
+}
+
+#[allow(dead_code)]
+fn git_bin() -> String {
+    bin_from_env(GIT_BIN_ENV, "git")
+}
+
+fn plugin_data_dir() -> PathBuf {
+    if let Ok(value) = std::env::var(PLUGIN_DATA_DIR_ENV)
+        && !value.trim().is_empty()
+    {
+        return PathBuf::from(value);
+    }
+    dirs::data_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("rex-explorer")
+        .join("plugins")
+        .join("github")
+        .join("data")
+}
+
+fn settings_path() -> PathBuf {
+    plugin_data_dir().join("settings.json")
+}
+
+fn cache_path(repo: &Repo) -> PathBuf {
+    let key: String = repo
+        .slug()
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    plugin_data_dir().join("cache").join(format!("{key}.json"))
+}
+
+fn write_json_atomic(path: &Path, value: &Value) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("data");
+    let tmp = path.with_file_name(format!(".{name}.tmp-{}", std::process::id()));
+    let bytes = serde_json::to_vec_pretty(value)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path)
+}
+
+fn read_json(path: &Path) -> Option<Value> {
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ViewMode {
+    Prs,
+    Issues,
+}
+
+impl ViewMode {
+    #[allow(dead_code)]
+    fn as_str(self) -> &'static str {
+        match self {
+            ViewMode::Prs => "prs",
+            ViewMode::Issues => "issues",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            ViewMode::Prs => "Pull requests",
+            ViewMode::Issues => "Issues",
+        }
+    }
+
+    fn from_str(value: &str) -> Self {
+        match value {
+            "issues" => ViewMode::Issues,
+            _ => ViewMode::Prs,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RepoSettings {
+    mode: ViewMode,
+    mine: bool,
+}
+
+impl Default for RepoSettings {
+    fn default() -> Self {
+        Self {
+            mode: ViewMode::Prs,
+            mine: false,
+        }
+    }
+}
+
+fn load_settings(repo: &Repo) -> RepoSettings {
+    let Some(value) = read_json(&settings_path()) else {
+        return RepoSettings::default();
+    };
+    let Some(entry) = value.get(repo.slug()) else {
+        return RepoSettings::default();
+    };
+    RepoSettings {
+        mode: ViewMode::from_str(entry.get("mode").and_then(Value::as_str).unwrap_or("prs")),
+        mine: entry.get("mine").and_then(Value::as_bool).unwrap_or(false),
+    }
+}
+
+#[allow(dead_code)]
+fn save_settings_entry(repo: &Repo, settings: RepoSettings) -> io::Result<()> {
+    let path = settings_path();
+    let mut map = read_json(&path)
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
+    map.insert(
+        repo.slug(),
+        json!({ "mode": settings.mode.as_str(), "mine": settings.mine }),
+    );
+    write_json_atomic(&path, &Value::Object(map))
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct CacheRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prs: Option<Vec<Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    issues: Option<Vec<Value>>,
+}
+
+fn load_cache(repo: &Repo) -> CacheRecord {
+    read_json(&cache_path(repo))
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or_default()
+}
+
+fn save_cache(repo: &Repo, record: &CacheRecord) {
+    if let Ok(value) = serde_json::to_value(record) {
+        let _ = write_json_atomic(&cache_path(repo), &value);
+    }
+}
+
+/// Parses an https, ssh, git, or scp-like remote URL into a repo spec.
+pub fn parse_remote_url(url: &str) -> Option<Repo> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (host, path) = if let Some(rest) = strip_scheme(trimmed) {
+        let (authority, path) = rest.split_once('/')?;
+        let host = authority.rsplit('@').next().unwrap_or(authority);
+        let path = path.split(['?', '#']).next().unwrap_or(path);
+        (host, path)
+    } else {
+        // scp-like: [user@]host:owner/repo(.git)
+        let (before, after) = trimmed.split_once(':')?;
+        if before.contains('/') || before.is_empty() {
+            return None;
+        }
+        let host = before.rsplit('@').next().unwrap_or(before);
+        (host, after)
+    };
+    let host = host.trim().to_ascii_lowercase();
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    let segments: Vec<&str> = path
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    if segments.len() < 2 {
+        return None;
+    }
+    let owner = segments[segments.len() - 2];
+    let name = segments[segments.len() - 1]
+        .strip_suffix(".git")
+        .unwrap_or(segments[segments.len() - 1]);
+    if owner.is_empty()
+        || name.is_empty()
+        || owner.chars().any(char::is_whitespace)
+        || name.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    Some(Repo {
+        host,
+        owner: owner.to_string(),
+        name: name.to_string(),
+    })
+}
+
+fn strip_scheme(url: &str) -> Option<&str> {
+    for scheme in ["https://", "http://", "ssh://", "git://"] {
+        if let Some(rest) = url
+            .get(..scheme.len())
+            .filter(|prefix| prefix.eq_ignore_ascii_case(scheme))
+            .and(url.get(scheme.len()..))
+        {
+            return Some(rest);
+        }
+    }
+    None
+}
+
+fn context_value(params: &Value) -> Option<&Value> {
+    if let Some(context) = params.get("context").filter(|value| value.is_object()) {
+        return Some(context);
+    }
+    if let Some(context) = params
+        .get("args")
+        .and_then(|args| args.get("context"))
+        .filter(|value| value.is_object())
+    {
+        return Some(context);
+    }
+    if let Some(args) = params.get("args").filter(|value| {
+        value.is_object()
+            && (value.get("remotes").is_some()
+                || value.get("repo_root").is_some()
+                || value.get("root_path").is_some())
+    }) {
+        return Some(args);
+    }
+    if params.is_object()
+        && (params.get("remotes").is_some()
+            || params.get("repo_root").is_some()
+            || params.get("root_path").is_some())
+    {
+        return Some(params);
+    }
+    None
+}
+
+fn context_repo_root(context: Option<&Value>) -> Option<String> {
+    let context = context?;
+    ["repo_root", "root_path", "cwd"]
+        .into_iter()
+        .find_map(|key| context.get(key).and_then(Value::as_str))
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+#[derive(Debug, Clone)]
+struct Remote {
+    name: String,
+    url: String,
+}
+
+fn context_remotes(context: Option<&Value>) -> Vec<Remote> {
+    let Some(items) = context
+        .and_then(|context| context.get("remotes"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let name = item.get("name").and_then(Value::as_str)?;
+            let url = item.get("url").and_then(Value::as_str)?;
+            Some(Remote {
+                name: name.to_string(),
+                url: url.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// Picks the repo remote: `upstream`, then `origin`, then the first remote.
+fn select_remote(remotes: &[Remote]) -> Option<&Remote> {
+    remotes
+        .iter()
+        .find(|remote| remote.name.eq_ignore_ascii_case("upstream"))
+        .or_else(|| {
+            remotes
+                .iter()
+                .find(|remote| remote.name.eq_ignore_ascii_case("origin"))
+        })
+        .or_else(|| remotes.first())
+}
+
+fn detect_repo(remotes: &[Remote]) -> Option<Repo> {
+    let remote = select_remote(remotes)?;
+    parse_remote_url(&remote.url)
+}
+
+#[derive(Debug, Clone)]
+enum GhError {
+    Missing,
+    Failed(String),
+}
+
+fn redact_tokens(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index..].starts_with(b"github_pat_") {
+            let mut end = index + "github_pat_".len();
+            let mut consumed = false;
+            while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+                end += 1;
+                consumed = true;
+            }
+            if consumed {
+                out.push_str("[redacted]");
+                index = end;
+                continue;
+            }
+        }
+        if index + 4 <= bytes.len()
+            && bytes[index] == b'g'
+            && bytes[index + 1] == b'h'
+            && matches!(bytes[index + 2], b'p' | b'o' | b'u' | b's' | b'r')
+            && bytes[index + 3] == b'_'
+        {
+            let mut end = index + 4;
+            while end < bytes.len() && bytes[end].is_ascii_alphanumeric() {
+                end += 1;
+            }
+            if end > index + 4 {
+                out.push_str("[redacted]");
+                index = end;
+                continue;
+            }
+        }
+        let ch = text[index..].chars().next().expect("valid utf-8 boundary");
+        out.push(ch);
+        index += ch.len_utf8();
+    }
+    out
+}
+
+fn sanitize_error(message: &str) -> String {
+    let redacted = redact_tokens(message);
+    let collapsed = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+    bounded_tail(&collapsed)
+}
+
+fn run_gh(
+    bin: &str,
+    args: &[String],
+    dir: Option<&Path>,
+    timeout: Duration,
+) -> Result<CommandResult, GhError> {
+    match run_bounded(bin, args, dir, &[], timeout, true) {
+        Ok(result) if result.timed_out => Err(GhError::Failed(format!(
+            "gh timed out after {}s",
+            timeout.as_secs()
+        ))),
+        Ok(result) if !result.success() => {
+            let detail = if result.stderr.trim().is_empty() {
+                result.stdout.trim()
+            } else {
+                result.stderr.trim()
+            };
+            let detail = sanitize_error(detail);
+            if detail.is_empty() {
+                Err(GhError::Failed(format!(
+                    "gh exited with status {}",
+                    result.code()
+                )))
+            } else {
+                Err(GhError::Failed(format!("gh failed: {detail}")))
+            }
+        }
+        Ok(result) => Ok(result),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Err(GhError::Missing),
+        Err(error) => Err(GhError::Failed(sanitize_error(&format!(
+            "could not run gh: {error}"
+        )))),
+    }
+}
+
+fn auth_args(host: &str) -> Vec<String> {
+    vec![
+        "auth".to_string(),
+        "status".to_string(),
+        "--hostname".to_string(),
+        host.to_string(),
+    ]
+}
+
+/// `Ok(true)` authenticated, `Ok(false)` not authenticated / host unknown.
+fn gh_auth_status(bin: &str, host: &str, dir: Option<&Path>) -> Result<bool, GhError> {
+    match run_bounded(bin, &auth_args(host), dir, &[], FETCH_TIMEOUT, true) {
+        Ok(result) if result.timed_out => Err(GhError::Failed(format!(
+            "gh auth status timed out after {}s",
+            FETCH_TIMEOUT.as_secs()
+        ))),
+        Ok(result) => Ok(result.success()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Err(GhError::Missing),
+        Err(error) => Err(GhError::Failed(sanitize_error(&format!(
+            "could not run gh: {error}"
+        )))),
+    }
+}
+
+fn list_args(kind: &str, repo: &Repo, mine: bool) -> Vec<String> {
+    let mut args = vec![
+        kind.to_string(),
+        "list".to_string(),
+        "--state".to_string(),
+        "open".to_string(),
+        "--limit".to_string(),
+        "50".to_string(),
+        "--json".to_string(),
+        if kind == "pr" {
+            PR_JSON_FIELDS.to_string()
+        } else {
+            ISSUE_JSON_FIELDS.to_string()
+        },
+        "--repo".to_string(),
+        repo.slug(),
+    ];
+    if mine {
+        args.push(
+            if kind == "pr" {
+                "--author"
+            } else {
+                "--assignee"
+            }
+            .to_string(),
+        );
+        args.push("@me".to_string());
+    }
+    args
+}
+
+fn fetch_list(
+    bin: &str,
+    kind: &str,
+    repo: &Repo,
+    repo_root: Option<&Path>,
+    mine: bool,
+) -> Result<Vec<Value>, GhError> {
+    let args = list_args(kind, repo, mine);
+    let result = run_gh(bin, &args, repo_root, FETCH_TIMEOUT)?;
+    if result.stdout.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    serde_json::from_str::<Vec<Value>>(&result.stdout)
+        .map_err(|error| GhError::Failed(format!("gh {kind} list returned invalid JSON: {error}")))
+}
+
+fn fetch_lists(
+    bin: &str,
+    repo: &Repo,
+    repo_root: Option<&Path>,
+    mine: bool,
+) -> (Result<Vec<Value>, GhError>, Result<Vec<Value>, GhError>) {
+    std::thread::scope(|scope| {
+        let pr_bin = bin.to_string();
+        let pr_repo = repo.clone();
+        let pr_root = repo_root.map(Path::to_path_buf);
+        let pr_handle =
+            scope.spawn(move || fetch_list(&pr_bin, "pr", &pr_repo, pr_root.as_deref(), mine));
+        let issue_bin = bin.to_string();
+        let issue_repo = repo.clone();
+        let issue_root = repo_root.map(Path::to_path_buf);
+        let issue_handle = scope.spawn(move || {
+            fetch_list(
+                &issue_bin,
+                "issue",
+                &issue_repo,
+                issue_root.as_deref(),
+                mine,
+            )
+        });
+        let prs = pr_handle
+            .join()
+            .unwrap_or_else(|_| Err(GhError::Failed("gh pr list worker panicked".to_string())));
+        let issues = issue_handle
+            .join()
+            .unwrap_or_else(|_| Err(GhError::Failed("gh issue list worker panicked".to_string())));
+        (prs, issues)
+    })
+}
+
+fn standard_toolbar(mode: ViewMode, include_open: bool) -> Vec<Value> {
+    let mut toolbar = vec![
+        json!({
+            "id": "mode",
+            "label": mode.label(),
+            "key": "v",
+            "choices": [
+                { "id": "prs", "label": "Pull requests" },
+                { "id": "issues", "label": "Issues" }
+            ]
+        }),
+        json!({
+            "id": "mine",
+            "label": "Mine",
+            "key": "M"
+        }),
+        json!({
+            "id": "refresh",
+            "label": "Refresh",
+            "key": "R"
+        }),
+    ];
+    if include_open {
+        toolbar.push(json!({
+            "id": "open_install",
+            "label": "Open"
+        }));
+    }
+    toolbar
+}
+
+fn base_view(
+    view_id: &str,
+    mode: ViewMode,
+    include_open: bool,
+    groups: Vec<Value>,
+    empty_text: Option<&str>,
+    error_text: Option<&str>,
+) -> Value {
+    let mut view = json!({
+        "id": view_id,
+        "title": VIEW_TITLE,
+        "toolbar": standard_toolbar(mode, include_open),
+        "groups": groups,
+    });
+    if let Some(text) = empty_text {
+        view["empty_text"] = json!(text);
+    }
+    if let Some(text) = error_text {
+        view["error_text"] = json!(text);
+    }
+    view
+}
+
+fn empty_hint(view_id: &str, message: &str) -> Value {
+    base_view(
+        view_id,
+        ViewMode::Prs,
+        message == INSTALL_HINT,
+        Vec::new(),
+        Some(message),
+        None,
+    )
+}
+
+fn author_login(item: &Value) -> String {
+    item.get("author")
+        .and_then(|author| author.get("login"))
+        .and_then(Value::as_str)
+        .filter(|login| !login.is_empty())
+        .unwrap_or("ghost")
+        .to_string()
+}
+
+fn labels(item: &Value) -> Vec<String> {
+    item.get("labels")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|label| {
+                    label
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .or_else(|| label.as_str())
+                        .map(str::to_string)
+                })
+                .filter(|name| !name.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn label_badges(labels: &[String]) -> Vec<Value> {
+    let mut badges: Vec<Value> = labels
+        .iter()
+        .take(3)
+        .map(|name| json!({ "text": name, "tone": "muted" }))
+        .collect();
+    if labels.len() > 3 {
+        badges.push(json!({
+            "text": format!("+{}", labels.len() - 3),
+            "tone": "muted"
+        }));
+    }
+    badges
+}
+
+/// `(text, tone)` for the PR's combined check rollup, or `None` when there
+/// are no checks (empty/absent array).
+fn status_check_badge(rollup: &Value) -> Option<(&'static str, &'static str)> {
+    let items = rollup.as_array()?;
+    if items.is_empty() {
+        return None;
+    }
+    let mut any_failed = false;
+    let mut any_pending = false;
+    let mut any_success = false;
+    let mut recognized = false;
+    for item in items {
+        let conclusion = item
+            .get("conclusion")
+            .and_then(Value::as_str)
+            .map(str::to_ascii_uppercase);
+        let status = item
+            .get("status")
+            .and_then(Value::as_str)
+            .map(str::to_ascii_uppercase);
+        let state = item
+            .get("state")
+            .and_then(Value::as_str)
+            .map(str::to_ascii_uppercase);
+        if matches!(
+            status.as_deref(),
+            Some("IN_PROGRESS" | "QUEUED" | "PENDING" | "WAITING" | "REQUESTED")
+        ) {
+            any_pending = true;
+            recognized = true;
+        }
+        if let Some(conclusion) = conclusion {
+            match conclusion.as_str() {
+                "FAILURE" | "TIMED_OUT" | "CANCELLED" | "ACTION_REQUIRED" | "STARTUP_FAILURE"
+                | "ERROR" => {
+                    any_failed = true;
+                    recognized = true;
+                }
+                "SUCCESS" | "NEUTRAL" | "SKIPPED" => {
+                    any_success = true;
+                    recognized = true;
+                }
+                "STALE" | "" => {
+                    any_pending = true;
+                    recognized = true;
+                }
+                _ => {}
+            }
+        } else if let Some(state) = state {
+            match state.as_str() {
+                "SUCCESS" => {
+                    any_success = true;
+                    recognized = true;
+                }
+                "PENDING" | "EXPECTED" => {
+                    any_pending = true;
+                    recognized = true;
+                }
+                "FAILURE" | "ERROR" => {
+                    any_failed = true;
+                    recognized = true;
+                }
+                _ => {}
+            }
+        } else if matches!(status.as_deref(), Some("COMPLETED")) {
+            any_pending = true;
+            recognized = true;
+        }
+    }
+    if !recognized {
+        return None;
+    }
+    if any_failed {
+        Some(("Checks failed", "error"))
+    } else if any_pending {
+        Some(("Checks pending", "warn"))
+    } else if any_success {
+        Some(("Checks passed", "ok"))
+    } else {
+        None
+    }
+}
+
+fn age_label(updated_at: &str, now: DateTime<Utc>) -> String {
+    let Some(parsed) = DateTime::parse_from_rfc3339(updated_at)
+        .ok()
+        .map(|value| value.with_timezone(&Utc))
+    else {
+        return String::new();
+    };
+    let secs = now.signed_duration_since(parsed).num_seconds().max(0);
+    if secs < 60 {
+        "now".to_string()
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h", secs / 3600)
+    } else {
+        format!("{}d", secs / 86_400)
+    }
+}
+
+fn open_action() -> Value {
+    json!({ "id": "open", "label": "Open in browser", "key": "o" })
+}
+
+fn checkout_action(number: u64, head: &str, repo: &Repo) -> Value {
+    let title = format!("Check out PR #{number} (`{head}`) in {}?", repo.short());
+    json!({
+        "id": "checkout",
+        "label": "Checkout",
+        "key": "c",
+        "confirm": {
+            "title": title,
+            "detail": "Switches the work tree to the pull request's branch.",
+            "danger": false
+        }
+    })
+}
+
+fn pr_row(pr: &Value, repo: &Repo, now: DateTime<Utc>) -> Option<(Value, String, String)> {
+    let number = pr.get("number").and_then(Value::as_u64)?;
+    let title = pr.get("title").and_then(Value::as_str).unwrap_or("");
+    let head = pr.get("headRefName").and_then(Value::as_str).unwrap_or("");
+    let base = pr.get("baseRefName").and_then(Value::as_str).unwrap_or("");
+    let updated = pr.get("updatedAt").and_then(Value::as_str).unwrap_or("");
+    let age = age_label(updated, now);
+    let mut subtitle_parts = vec![author_login(pr)];
+    if !head.is_empty() || !base.is_empty() {
+        subtitle_parts.push(format!("{head} → {base}"));
+    }
+    if !age.is_empty() {
+        subtitle_parts.push(age);
+    }
+
+    let mut badges: Vec<Value> = Vec::new();
+    let is_draft = pr.get("isDraft").and_then(Value::as_bool).unwrap_or(false);
+    if is_draft {
+        badges.push(json!({ "text": "Draft", "tone": "muted" }));
+    }
+    match pr.get("reviewDecision").and_then(Value::as_str) {
+        Some("APPROVED") => badges.push(json!({ "text": "Approved", "tone": "ok" })),
+        Some("CHANGES_REQUESTED") => {
+            badges.push(json!({ "text": "Changes requested", "tone": "warn" }))
+        }
+        _ => {}
+    }
+    if let Some(badge) = pr.get("statusCheckRollup").and_then(status_check_badge) {
+        badges.push(json!({ "text": badge.0, "tone": badge.1 }));
+    }
+    if pr.get("mergeable").and_then(Value::as_str) == Some("CONFLICTING") {
+        badges.push(json!({ "text": "Conflicts", "tone": "error" }));
+    }
+    let item_labels = labels(pr);
+    badges.extend(label_badges(&item_labels));
+
+    let updated_at = updated.to_string();
+    let row = json!({
+        "id": format!("pr-{number}"),
+        "title": format!("#{number} {title}"),
+        "subtitle": subtitle_parts.join(" · "),
+        "badges": badges,
+        "actions": [open_action(), checkout_action(number, head, repo)]
+    });
+    let group = if is_draft {
+        "draft"
+    } else {
+        match pr.get("reviewDecision").and_then(Value::as_str) {
+            Some("CHANGES_REQUESTED") => "changes-requested",
+            Some("APPROVED") => "approved",
+            _ => "needs-review",
+        }
+    };
+    Some((row, group.to_string(), updated_at))
+}
+
+fn issue_row(issue: &Value, now: DateTime<Utc>) -> Option<(Value, String)> {
+    let number = issue.get("number").and_then(Value::as_u64)?;
+    let title = issue.get("title").and_then(Value::as_str).unwrap_or("");
+    let updated = issue.get("updatedAt").and_then(Value::as_str).unwrap_or("");
+    let age = age_label(updated, now);
+    let comments = issue
+        .get("comments")
+        .map(|value| {
+            value
+                .as_array()
+                .map(Vec::len)
+                .or_else(|| value.as_u64().map(|count| count as usize))
+                .unwrap_or(0)
+        })
+        .unwrap_or(0);
+    let comment_label = if comments == 1 {
+        "1 comment".to_string()
+    } else {
+        format!("{comments} comments")
+    };
+    let mut subtitle_parts = vec![author_login(issue), comment_label];
+    if !age.is_empty() {
+        subtitle_parts.push(age);
+    }
+    let item_labels = labels(issue);
+    let badges = label_badges(&item_labels);
+    let row = json!({
+        "id": format!("issue-{number}"),
+        "title": format!("#{number} {title}"),
+        "subtitle": subtitle_parts.join(" · "),
+        "badges": badges,
+        "actions": [open_action()]
+    });
+    Some((row, updated.to_string()))
+}
+
+fn pr_groups(prs: &[Value], repo: &Repo, now: DateTime<Utc>) -> Vec<Value> {
+    let mut buckets: HashMap<&'static str, Vec<(String, Value)>> = HashMap::new();
+    for pr in prs {
+        if let Some((row, group, updated_at)) = pr_row(pr, repo, now) {
+            let entry = match group.as_str() {
+                "changes-requested" => buckets.entry("changes-requested").or_default(),
+                "approved" => buckets.entry("approved").or_default(),
+                "draft" => buckets.entry("draft").or_default(),
+                _ => buckets.entry("needs-review").or_default(),
+            };
+            entry.push((updated_at, row));
+        }
+    }
+    let group_specs = [
+        ("needs-review", "Needs review"),
+        ("changes-requested", "Changes requested"),
+        ("approved", "Approved"),
+        ("draft", "Draft"),
+    ];
+    let mut groups = Vec::new();
+    for (id, title) in group_specs {
+        let Some(mut rows) = buckets.remove(id) else {
+            continue;
+        };
+        rows.sort_by(|a, b| b.0.cmp(&a.0));
+        let rows: Vec<Value> = rows.into_iter().map(|(_, row)| row).collect();
+        groups.push(json!({ "id": id, "title": title, "rows": rows }));
+    }
+    groups
+}
+
+fn issue_groups(issues: &[Value], now: DateTime<Utc>) -> Vec<Value> {
+    let mut rows: Vec<(String, Value)> = issues
+        .iter()
+        .filter_map(|issue| issue_row(issue, now).map(|(row, updated)| (updated, row)))
+        .collect();
+    rows.sort_by(|a, b| b.0.cmp(&a.0));
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let rows: Vec<Value> = rows.into_iter().map(|(_, row)| row).collect();
+    vec![json!({ "id": "open", "title": "Open", "rows": rows })]
+}
+
+/// `ui.get_view` for the `github` view.
+pub fn view(view_id: &str, params: &Value) -> Result<Value, (i64, String)> {
+    let context = context_value(params);
+    let repo_root = context_repo_root(context);
+    let remotes = context_remotes(context);
+    if repo_root.is_none() && remotes.is_empty() {
+        return Ok(empty_hint(view_id, NO_REPO_HINT));
+    }
+    let Some(repo) = detect_repo(&remotes) else {
+        return Ok(empty_hint(view_id, NOT_GITHUB_HINT));
+    };
+    let bin = gh_bin();
+    let root_path = repo_root.as_deref().map(Path::new);
+
+    let mut authenticated = false;
+    if repo.host != "github.com" {
+        match gh_auth_status(&bin, &repo.host, root_path) {
+            Ok(true) => authenticated = true,
+            Ok(false) => return Ok(empty_hint(view_id, NOT_GITHUB_HINT)),
+            Err(GhError::Missing) => return Ok(empty_hint(view_id, INSTALL_HINT)),
+            Err(GhError::Failed(message)) => {
+                return Ok(base_view(
+                    view_id,
+                    ViewMode::Prs,
+                    false,
+                    Vec::new(),
+                    None,
+                    Some(&message),
+                ));
+            }
+        }
+    }
+    if !authenticated {
+        match gh_auth_status(&bin, &repo.host, root_path) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Ok(base_view(
+                    view_id,
+                    ViewMode::Prs,
+                    false,
+                    Vec::new(),
+                    Some(AUTH_HINT),
+                    None,
+                ));
+            }
+            Err(GhError::Missing) => return Ok(empty_hint(view_id, INSTALL_HINT)),
+            Err(GhError::Failed(message)) => {
+                return Ok(base_view(
+                    view_id,
+                    ViewMode::Prs,
+                    false,
+                    Vec::new(),
+                    None,
+                    Some(&message),
+                ));
+            }
+        }
+    }
+
+    let settings = load_settings(&repo);
+    let old_cache = load_cache(&repo);
+    let (pr_result, issue_result) = fetch_lists(&bin, &repo, root_path, settings.mine);
+
+    if matches!(pr_result, Err(GhError::Missing)) && matches!(issue_result, Err(GhError::Missing)) {
+        return Ok(empty_hint(view_id, INSTALL_HINT));
+    }
+
+    let mut new_cache = CacheRecord {
+        prs: old_cache.prs.clone(),
+        issues: old_cache.issues.clone(),
+    };
+    let mut errors: Vec<String> = Vec::new();
+
+    let prs: Vec<Value> = match pr_result {
+        Ok(items) => {
+            new_cache.prs = Some(items.clone());
+            items
+        }
+        Err(GhError::Missing) => {
+            errors.push(INSTALL_HINT.to_string());
+            old_cache.prs.clone().unwrap_or_default()
+        }
+        Err(GhError::Failed(message)) => {
+            errors.push(format!("pull requests: {message}"));
+            old_cache.prs.clone().unwrap_or_default()
+        }
+    };
+    let issues: Vec<Value> = match issue_result {
+        Ok(items) => {
+            new_cache.issues = Some(items.clone());
+            items
+        }
+        Err(GhError::Missing) => {
+            errors.push(INSTALL_HINT.to_string());
+            old_cache.issues.clone().unwrap_or_default()
+        }
+        Err(GhError::Failed(message)) => {
+            errors.push(format!("issues: {message}"));
+            old_cache.issues.clone().unwrap_or_default()
+        }
+    };
+    if new_cache.prs.is_some() || new_cache.issues.is_some() {
+        save_cache(&repo, &new_cache);
+    }
+
+    let now = Utc::now();
+    let (groups, empty_text) = match settings.mode {
+        ViewMode::Prs => (pr_groups(&prs, &repo, now), "No pull requests".to_string()),
+        ViewMode::Issues => (issue_groups(&issues, now), "No issues".to_string()),
+    };
+    let error_text = if errors.is_empty() {
+        None
+    } else {
+        Some(errors.join("; "))
+    };
+    Ok(base_view(
+        view_id,
+        settings.mode,
+        false,
+        groups,
+        Some(&empty_text),
+        error_text.as_deref(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_url_parsing_covers_https_ssh_scp_git_and_ghe() {
+        let cases = [
+            (
+                "https://github.com/bingryan/rex-explorer.git",
+                Repo {
+                    host: "github.com".into(),
+                    owner: "bingryan".into(),
+                    name: "rex-explorer".into(),
+                },
+            ),
+            (
+                "https://github.com/bingryan/rex-explorer",
+                Repo {
+                    host: "github.com".into(),
+                    owner: "bingryan".into(),
+                    name: "rex-explorer".into(),
+                },
+            ),
+            (
+                "ssh://git@github.com/bingryan/rex-explorer.git",
+                Repo {
+                    host: "github.com".into(),
+                    owner: "bingryan".into(),
+                    name: "rex-explorer".into(),
+                },
+            ),
+            (
+                "git@github.com:bingryan/rex-explorer.git",
+                Repo {
+                    host: "github.com".into(),
+                    owner: "bingryan".into(),
+                    name: "rex-explorer".into(),
+                },
+            ),
+            (
+                "https://user:secret@ghe.example.com/org/tool.git",
+                Repo {
+                    host: "ghe.example.com".into(),
+                    owner: "org".into(),
+                    name: "tool".into(),
+                },
+            ),
+            (
+                "git@ghe.example.com:org/tool",
+                Repo {
+                    host: "ghe.example.com".into(),
+                    owner: "org".into(),
+                    name: "tool".into(),
+                },
+            ),
+        ];
+        for (url, expected) in cases {
+            assert_eq!(parse_remote_url(url), Some(expected), "url: {url}");
+        }
+        for bad in ["", "/local/path", "not a url", "https://example.com"] {
+            assert_eq!(parse_remote_url(bad), None, "bad: {bad}");
+        }
+    }
+
+    #[test]
+    fn remote_selection_prefers_upstream_then_origin_then_first() {
+        let remotes = vec![
+            Remote {
+                name: "fork".into(),
+                url: "https://github.com/me/repo.git".into(),
+            },
+            Remote {
+                name: "origin".into(),
+                url: "https://github.com/org/repo.git".into(),
+            },
+            Remote {
+                name: "upstream".into(),
+                url: "https://github.com/upstream/repo.git".into(),
+            },
+        ];
+        let repo = detect_repo(&remotes).unwrap();
+        assert_eq!(repo.owner, "upstream");
+        let no_upstream = vec![remotes[0].clone(), remotes[1].clone()];
+        assert_eq!(detect_repo(&no_upstream).unwrap().owner, "org");
+        assert_eq!(detect_repo(&remotes[0..1]).unwrap().owner, "me");
+        assert!(detect_repo(&[]).is_none());
+    }
+
+    #[test]
+    fn status_check_badge_covers_empty_mixed_and_all_success() {
+        assert_eq!(status_check_badge(&json!([])), None);
+        assert_eq!(status_check_badge(&json!(null)), None);
+        let passing = json!([
+            { "conclusion": "SUCCESS", "status": "COMPLETED" },
+            { "state": "SUCCESS" }
+        ]);
+        assert_eq!(status_check_badge(&passing), Some(("Checks passed", "ok")));
+        let failing = json!([
+            { "conclusion": "SUCCESS", "status": "COMPLETED" },
+            { "conclusion": "FAILURE", "status": "COMPLETED" }
+        ]);
+        assert_eq!(
+            status_check_badge(&failing),
+            Some(("Checks failed", "error"))
+        );
+        let pending = json!([
+            { "conclusion": "SUCCESS", "status": "COMPLETED" },
+            { "conclusion": null, "status": "IN_PROGRESS" }
+        ]);
+        assert_eq!(
+            status_check_badge(&pending),
+            Some(("Checks pending", "warn"))
+        );
+        let context_failure = json!([{ "state": "ERROR" }]);
+        assert_eq!(
+            status_check_badge(&context_failure),
+            Some(("Checks failed", "error"))
+        );
+    }
+
+    #[test]
+    fn token_redaction_strips_github_tokens() {
+        let text = "error ghp_ABC123 and github_pat_xyz_999 plus gho_zzz";
+        let redacted = redact_tokens(text);
+        assert_eq!(redacted, "error [redacted] and [redacted] plus [redacted]");
+    }
+}

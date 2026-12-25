@@ -784,6 +784,7 @@ name = "rex-explorer-official-plugins"
 version = "0.16.0"
 dependencies = [
  "chrono",
+ "dirs",
  "rex-explorer-cli",
  "rex-explorer-core",
  "rex-explorer-plugin-api",
