@@ -267,3 +267,89 @@ fn reset_works_on_a_detached_head() {
     );
     assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "A\n");
 }
+
+#[test]
+fn hard_reset_refuses_untracked_files_tracked_in_target() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    for index in 1..=7 {
+        commit_file(
+            &root,
+            &format!("keep-{index}.txt"),
+            &format!("{index}\n"),
+            &format!("keep {index}"),
+            1_704_067_200 + index as i64 * 60,
+        );
+    }
+    let target = Oid::new(&commit_file(
+        &root,
+        "ignored.env",
+        "tracked then ignored\n",
+        "ignored",
+        1_704_068_200,
+    ))
+    .unwrap();
+    for index in 1..=7 {
+        git_ok(&root, &["rm", "-q", &format!("keep-{index}.txt")]);
+    }
+    git_ok(&root, &["rm", "-q", "ignored.env"]);
+    std::fs::write(root.join(".gitignore"), "ignored.env\n").unwrap();
+    git_ok(&root, &["add", "--", ".gitignore"]);
+    let head = Oid::new(&commit_at(&root, "remove tracked files", 1_704_068_260)).unwrap();
+
+    for index in 1..=7 {
+        std::fs::write(
+            root.join(format!("keep-{index}.txt")),
+            format!("untracked {index}\n"),
+        )
+        .unwrap();
+    }
+    std::fs::write(root.join("ignored.env"), "ignored untracked\n").unwrap();
+    let ctx = discover(&root).unwrap();
+
+    let preview = reset_preview(&ctx, &target).unwrap();
+    assert_eq!(preview.untracked_overwritten.len(), 8, "{preview:?}");
+    assert!(
+        preview
+            .untracked_overwritten
+            .iter()
+            .any(|path| path == "ignored.env"),
+        "ignored files are included: {preview:?}"
+    );
+
+    let err = reset(&ctx, ResetMode::Hard, &target, &head).expect_err("hard reset overwrite");
+    let text = err.to_string();
+    assert!(
+        text.contains(
+            "these untracked files would be overwritten: ignored.env, keep-1.txt, keep-2.txt, keep-3.txt, keep-4.txt and 3 more — move them first"
+        ),
+        "{text}"
+    );
+    assert_eq!(
+        git_ok(&root, &["rev-parse", "HEAD"]).trim(),
+        head.as_str(),
+        "refusal leaves HEAD unchanged"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("keep-1.txt")).unwrap(),
+        "untracked 1\n",
+        "refusal leaves untracked files intact"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("ignored.env")).unwrap(),
+        "ignored untracked\n"
+    );
+
+    // Mixed reset does not touch the work tree, so it remains allowed.
+    let previous = reset(&ctx, ResetMode::Mixed, &target, &head).unwrap();
+    assert_eq!(previous, head);
+    assert_eq!(
+        std::fs::read_to_string(root.join("keep-1.txt")).unwrap(),
+        "untracked 1\n"
+    );
+}

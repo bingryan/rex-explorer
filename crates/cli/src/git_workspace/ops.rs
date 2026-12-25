@@ -8871,6 +8871,57 @@ esac
     }
 
     #[test]
+    fn reset_dialog_refuses_hard_when_untracked_files_would_be_overwritten() {
+        if !git_available() {
+            return;
+        }
+        let (tmp, ctx) = test_repo();
+        let root = ctx.root.clone();
+        let target = Oid::new(git_stdout(&root, &["rev-parse", "HEAD"]).trim()).unwrap();
+        git_ok(&root, &["rm", "-q", "a.txt"]);
+        commit_file(&root, "b.txt", "B\n", "remove a");
+        std::fs::write(root.join("a.txt"), "untracked replacement\n").unwrap();
+        let ctx = discover(&root).unwrap();
+        let log = tmp.path().join("reset.log");
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$@" >> {log:?}
+case " $* " in
+  *" explorer_git_pick "*) printf '{{"id":"hard"}}\n' ;;
+  *" explorer_git_confirm "*) printf '{{"confirmed":true}}\n' ;;
+  *) exit 1 ;;
+esac
+"#
+        );
+        let bin = fake_rex(tmp.path(), &script);
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::Reset {
+                repo: ctx,
+                oid: target,
+                subject: "init".to_string(),
+            },
+        );
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(!logged.contains("explorer_git_confirm"), "{logged}");
+        match outcome {
+            DialogOutcome::Failed(message) => {
+                assert!(
+                    message.contains("these untracked files would be overwritten: a.txt"),
+                    "{message}"
+                );
+                assert!(message.ends_with(" — move them first"), "{message}");
+            }
+            other => panic!("expected refusal notice, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.txt")).unwrap(),
+            "untracked replacement\n"
+        );
+    }
+
+    #[test]
     fn reset_dialog_per_mode_confirms_and_writer_reports_previous_head() {
         if !git_available() {
             return;

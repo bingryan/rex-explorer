@@ -7,6 +7,8 @@
 //! after the options. It never passes `--force` or `--merge`/`--keep`, and
 //! never runs `git clean`.
 
+use std::collections::BTreeSet;
+
 use super::error::GitError;
 use super::exec::{GitCommand, TIMEOUT_PROBE, TIMEOUT_QUERY};
 use super::in_progress;
@@ -51,6 +53,9 @@ pub struct ResetPreview {
     pub staged_files: usize,
     pub unstaged_files: usize,
     pub untracked_files: usize,
+    /// Untracked (including ignored) paths that a hard reset would overwrite
+    /// because `target` tracks them.
+    pub untracked_overwritten: Vec<String>,
     /// Commits reachable from HEAD but not from `target` (`target..HEAD`).
     pub commits_leaving: usize,
     /// Commits reachable from `target` but not from HEAD (`HEAD..target`).
@@ -143,6 +148,56 @@ fn is_ancestor(
     }
 }
 
+fn parse_nul_records(
+    what: &'static str,
+    out: &super::exec::GitOutput,
+) -> Result<BTreeSet<Vec<u8>>, GitError> {
+    if out.truncated {
+        return Err(GitError::Parse {
+            what,
+            detail: format!("{what} output truncated"),
+        });
+    }
+    Ok(out
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|record| !record.is_empty())
+        .map(<[u8]>::to_vec)
+        .collect())
+}
+
+fn untracked_overwritten(ctx: &RepositoryContext, target: &Oid) -> Result<Vec<String>, GitError> {
+    let untracked = GitCommand::read(&ctx.root, ["ls-files", "-o", "-z"])
+        .timeout(TIMEOUT_QUERY)
+        .run()?;
+    let untracked = parse_nul_records("ls-files", &untracked)?;
+    if untracked.is_empty() {
+        return Ok(Vec::new());
+    }
+    let tracked = GitCommand::read(
+        &ctx.root,
+        ["ls-tree", "-r", "-z", "--name-only", target.as_str()],
+    )
+    .timeout(TIMEOUT_QUERY)
+    .run()?;
+    let tracked = parse_nul_records("ls-tree", &tracked)?;
+    Ok(untracked
+        .intersection(&tracked)
+        .map(|path| String::from_utf8_lossy(path).into_owned())
+        .collect())
+}
+
+/// Notice shown when a hard reset would overwrite untracked files.
+pub fn untracked_overwrite_notice(paths: &[String]) -> String {
+    let shown = paths.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+    let suffix = if paths.len() > 5 {
+        format!(" and {} more", paths.len() - 5)
+    } else {
+        String::new()
+    };
+    format!("these untracked files would be overwritten: {shown}{suffix} — move them first")
+}
+
 /// Read fresh facts for resetting HEAD to `target`.
 pub fn reset_preview(ctx: &RepositoryContext, target: &Oid) -> Result<ResetPreview, GitError> {
     let head = resolve_head(ctx)?.ok_or_else(|| failed("cannot reset: HEAD has no commits yet"))?;
@@ -151,12 +206,14 @@ pub fn reset_preview(ctx: &RepositoryContext, target: &Oid) -> Result<ResetPrevi
     let commits_leaving = rev_list_count(ctx, &format!("{}..{}", target.as_str(), head.as_str()))?;
     let commits_gained = rev_list_count(ctx, &format!("{}..{}", head.as_str(), target.as_str()))?;
     let target_reachable_from_head = is_ancestor(ctx, &target, &head)?;
+    let untracked_overwritten = untracked_overwritten(ctx, &target)?;
     Ok(ResetPreview {
         head,
         target,
         staged_files: current.staged.len(),
         unstaged_files: current.unstaged.len(),
         untracked_files: current.untracked.len(),
+        untracked_overwritten,
         commits_leaving,
         commits_gained,
         target_reachable_from_head,
@@ -179,6 +236,12 @@ pub fn reset(
         return Err(failed("HEAD changed, confirm again"));
     }
     let target = resolve_commit(ctx, target)?;
+    if mode == ResetMode::Hard {
+        let overwritten = untracked_overwritten(ctx, &target)?;
+        if !overwritten.is_empty() {
+            return Err(failed(untracked_overwrite_notice(&overwritten)));
+        }
+    }
     GitCommand::write(&ctx.root, ["reset", mode.flag(), target.as_str()]).run()?;
     Ok(current)
 }

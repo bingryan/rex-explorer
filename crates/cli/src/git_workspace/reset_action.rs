@@ -172,6 +172,10 @@ pub fn run_dialog_with_bin(
     let Some(mode) = mode_from_pick(&choice) else {
         return ops::DialogOutcome::Cancelled;
     };
+    if mode == ResetMode::Hard && !preview.untracked_overwritten.is_empty() {
+        let notice = reset::untracked_overwrite_notice(&preview.untracked_overwritten);
+        return ops::DialogOutcome::Failed(clean(&notice));
+    }
     let confirm = reset_confirmation(mode, &preview, &label, subject, detached);
     if !ops::run_confirm_with_bin(bin, session, &confirm) {
         return ops::DialogOutcome::Cancelled;
@@ -220,6 +224,7 @@ mod tests {
             staged_files: staged,
             unstaged_files: unstaged,
             untracked_files: 2,
+            untracked_overwritten: Vec::new(),
             commits_leaving: leaving,
             commits_gained: 0,
             target_reachable_from_head: true,
