@@ -826,6 +826,7 @@ pub(crate) fn run_panel_with_client(
                         }
                         if view == PanelView::Plugins {
                             view_worker.reload_catalog();
+                            plugin_action_worker.reload_catalog();
                             view_worker
                                 .context_changed(project_root(registry, project_ref.as_deref()));
                         }
@@ -915,6 +916,7 @@ pub(crate) fn run_panel_with_client(
                             last_plugin_active = Some(desired_active);
                             if view == PanelView::Plugins {
                                 view_worker.reload_catalog();
+                                plugin_action_worker.reload_catalog();
                             }
                         }
                     }
@@ -1859,6 +1861,7 @@ pub(crate) fn run_panel_with_client(
                                     view = PanelView::Plugins;
                                     shown = None;
                                     view_worker.reload_catalog();
+                                    plugin_action_worker.reload_catalog();
                                     view_worker.context_changed(project_root(
                                         registry,
                                         project_ref.as_deref(),
@@ -1870,6 +1873,7 @@ pub(crate) fn run_panel_with_client(
                                     }
                                     if view == PanelView::Plugins {
                                         view_worker.reload_catalog();
+                                        plugin_action_worker.reload_catalog();
                                         view_worker.refresh_now();
                                     }
                                     view_worker.context_changed(project_root(

@@ -208,7 +208,6 @@ struct RuntimeFetcher {
     data_dir: PathBuf,
     db_path: PathBuf,
     runtime: Option<RuntimeHost>,
-    init_error: Option<String>,
 }
 
 struct RuntimeHost {
@@ -242,19 +241,19 @@ impl RuntimeFetcher {
             data_dir,
             db_path,
             runtime: None,
-            init_error: None,
         }
     }
 
+    /// Drop the built host so the next fetch re-scans the catalog, enabled
+    /// set, and manifests.
+    fn invalidate(&mut self) {
+        self.runtime = None;
+    }
+
     fn host(&mut self) -> Result<&mut RuntimeHost, String> {
-        if self.runtime.is_none() && self.init_error.is_none() {
-            match build_host(&self.data_dir, &self.db_path) {
-                Ok(host) => self.runtime = Some(host),
-                Err(error) => self.init_error = Some(error),
-            }
-        }
-        if let Some(error) = &self.init_error {
-            return Err(error.clone());
+        // A failed build is never cached: the next call retries.
+        if self.runtime.is_none() {
+            self.runtime = Some(build_host(&self.data_dir, &self.db_path)?);
         }
         self.runtime
             .as_mut()
@@ -342,8 +341,13 @@ pub struct PluginActionCompletion {
 /// network writes never block the panel loop). Serializes actions one at a
 /// time.
 pub struct PluginActionWorker {
-    jobs: Sender<PluginActionJob>,
+    jobs: Sender<ActionWorkerMessage>,
     results: std::sync::mpsc::Receiver<PluginActionCompletion>,
+}
+
+enum ActionWorkerMessage {
+    Job(PluginActionJob),
+    ReloadCatalog,
 }
 
 impl PluginActionWorker {
@@ -352,20 +356,29 @@ impl PluginActionWorker {
         db_path: PathBuf,
         wake: Sender<crate::mouse::PanelInput>,
     ) -> Self {
-        let (job_tx, job_rx) = std::sync::mpsc::channel::<PluginActionJob>();
+        let (job_tx, job_rx) = std::sync::mpsc::channel::<ActionWorkerMessage>();
         let (done_tx, done_rx) = std::sync::mpsc::channel::<PluginActionCompletion>();
         std::thread::spawn(move || {
             let mut host: Option<RuntimeHost> = None;
-            let mut init_error: Option<String> = None;
-            while let Ok(job) = job_rx.recv() {
-                if host.is_none() && init_error.is_none() {
+            while let Ok(message) = job_rx.recv() {
+                let job = match message {
+                    ActionWorkerMessage::ReloadCatalog => {
+                        host = None;
+                        continue;
+                    }
+                    ActionWorkerMessage::Job(job) => job,
+                };
+                // Build or rebuild the host on demand. A failed build is not
+                // cached: the next action retries.
+                let mut build_error = None;
+                if host.is_none() {
                     match build_host(&data_dir, &db_path) {
                         Ok(built) => host = Some(built),
-                        Err(error) => init_error = Some(error),
+                        Err(error) => build_error = Some(error),
                     }
                 }
-                let (pane_launch, result) = match (host.as_mut(), init_error.as_deref()) {
-                    (Some(host), _) => {
+                let (pane_launch, result) = match host.as_mut() {
+                    Some(host) => {
                         let pane_launch = host.manager.capability_granted(
                             &job.plugin_id,
                             rex_explorer_plugin_api::Capability::PaneLaunch,
@@ -381,8 +394,11 @@ impl PluginActionWorker {
                         });
                         (pane_launch, result)
                     }
-                    (None, Some(error)) => (false, Err(error.to_string())),
-                    (None, None) => (false, Err("plugin host unavailable".to_string())),
+                    None => (
+                        false,
+                        Err(build_error
+                            .unwrap_or_else(|| "plugin host unavailable".to_string())),
+                    ),
                 };
                 let completion = PluginActionCompletion {
                     plugin_id: job.plugin_id,
@@ -405,7 +421,12 @@ impl PluginActionWorker {
     }
 
     pub fn submit(&self, job: PluginActionJob) -> bool {
-        self.jobs.send(job).is_ok()
+        self.jobs.send(ActionWorkerMessage::Job(job)).is_ok()
+    }
+
+    /// Rebuild the host on the next action (catalog, enabled set, manifests).
+    pub fn reload_catalog(&self) {
+        let _ = self.jobs.send(ActionWorkerMessage::ReloadCatalog);
     }
 
     pub fn try_recv(&self) -> Option<PluginActionCompletion> {
@@ -706,6 +727,7 @@ impl PluginViewWorker {
                                 ViewTrigger::ReloadCatalog => {
                                     let catalog = installed_views(&data_dir, &db_path);
                                     core.reload_catalog(catalog);
+                                    fetcher.invalidate();
                                 }
                             }
                             match trigger_rx.try_recv() {
@@ -1051,6 +1073,141 @@ upstream\tgit@github.com:org/upstream.git (push)
             Some("inside")
         );
         assert_eq!(guard.context_seq, 2);
+    }
+
+    fn write_v2_plugin(data_dir: &Path, id: &str, view: Option<&str>) {
+        let dir = data_dir.join("plugins").join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut manifest = format!(
+            r#"[plugin]
+id = "{id}"
+name = "Test"
+version = "0.1.0"
+api_version = "2"
+
+[entrypoint]
+command = "sh"
+args = ["-c", "exit 1"]
+
+[capabilities]
+ui_contributions = true
+"#
+        );
+        if let Some(view) = view {
+            manifest.push_str(&format!(
+                "\n[[plugin.views]]\nid = \"{view}\"\ntitle = \"View\"\n"
+            ));
+        }
+        std::fs::write(dir.join("plugin.toml"), manifest).unwrap();
+    }
+
+    #[test]
+    fn runtime_fetcher_retries_init_and_rebuilds_host_on_invalidate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path();
+        let db_path = data_dir.join("database.sqlite");
+        let mut fetcher = RuntimeFetcher::new(data_dir.to_path_buf(), db_path.clone());
+
+        // No plugins installed: the init error must not be cached forever.
+        let err = fetcher
+            .fetch("p", "v", &ViewContext::default())
+            .expect_err("no plugins yet");
+        assert!(err.contains("no plugins"), "{err}");
+
+        write_v2_plugin(data_dir, "p", Some("v"));
+        let err = fetcher
+            .fetch("p", "v", &ViewContext::default())
+            .expect_err("script exits before initialize");
+        assert!(
+            !err.contains("no plugins"),
+            "host build retried after the earlier failure: {err}"
+        );
+
+        // Disabling the plugin in the DB is only observed after rebuild.
+        let mut db = Database::open(&db_path).unwrap();
+        db.migrate().unwrap();
+        db.plugin_repo().set_enabled("p", false).unwrap();
+        drop(db);
+        let stale = fetcher
+            .fetch("p", "v", &ViewContext::default())
+            .expect_err("cached host still tries to start the plugin");
+        assert!(!stale.contains("not enabled"), "{stale}");
+        fetcher.invalidate();
+        let rebuilt = fetcher
+            .fetch("p", "v", &ViewContext::default())
+            .expect_err("rebuilt host sees the disabled plugin");
+        assert!(rebuilt.contains("not enabled"), "{rebuilt}");
+    }
+
+    #[test]
+    fn action_worker_rebuilds_host_on_reload_catalog() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path();
+        write_v2_plugin(data_dir, "p", Some("v"));
+        let (wake_tx, _wake_rx) = std::sync::mpsc::channel();
+        let worker = PluginActionWorker::spawn(
+            data_dir.to_path_buf(),
+            data_dir.join("database.sqlite"),
+            wake_tx,
+        );
+        let args = ViewActionArgs {
+            view_id: "v".to_string(),
+            row_id: None,
+            action_id: "act".to_string(),
+            input_value: None,
+            choice_id: None,
+            context: ViewContext::default(),
+        };
+        let wait = |worker: &PluginActionWorker| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(done) = worker.try_recv() {
+                    return done;
+                }
+                assert!(Instant::now() < deadline, "action worker timed out");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        assert!(
+            worker.submit(PluginActionJob {
+                plugin_id: "p".to_string(),
+                args: args.clone(),
+            })
+        );
+        let first = wait(&worker);
+        assert!(
+            first.result.is_err(),
+            "script exits before initialize: {:?}",
+            first.result
+        );
+        assert!(
+            !first
+                .result
+                .as_ref()
+                .unwrap_err()
+                .contains("not enabled"),
+            "{:?}",
+            first.result
+        );
+        let mut db = Database::open(&data_dir.join("database.sqlite")).unwrap();
+        db.migrate().unwrap();
+        db.plugin_repo().set_enabled("p", false).unwrap();
+        drop(db);
+        worker.reload_catalog();
+        assert!(worker.submit(PluginActionJob {
+            plugin_id: "p".to_string(),
+            args,
+        }));
+        let second = wait(&worker);
+        assert!(
+            second
+                .result
+                .as_ref()
+                .unwrap_err()
+                .contains("not enabled"),
+            "{:?}",
+            second.result
+        );
     }
 
     #[test]
