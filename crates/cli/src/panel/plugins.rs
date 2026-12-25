@@ -460,7 +460,10 @@ fn scan_host(data_dir: &Path, db_path: &Path) -> Result<HostScan, String> {
         let command = validate_manifest_file(Path::new(&plugin.entry.manifest_path))
             .ok()
             .map(|manifest| manifest.entrypoint.command);
-        match command.as_deref().and_then(resolve_plugin_binary) {
+        match command
+            .as_deref()
+            .and_then(|command| resolve_plugin_binary(command, &plugin.plugin_dir))
+        {
             Some(binary) => {
                 true.hash(&mut hasher);
                 binary.hash(&mut hasher);
@@ -499,14 +502,20 @@ fn scan_host(data_dir: &Path, db_path: &Path) -> Result<HostScan, String> {
 }
 
 /// Resolves a plugin's entrypoint command to the binary file on disk: a path
-/// with separators is used directly; a bare name is searched on `PATH`.
-fn resolve_plugin_binary(command: &str) -> Option<PathBuf> {
+/// with separators is resolved relative to the plugin directory; a bare name
+/// is searched on `PATH`.
+fn resolve_plugin_binary(command: &str, plugin_dir: &Path) -> Option<PathBuf> {
     if command.is_empty() {
         return None;
     }
     let path = Path::new(command);
     if command.contains('/') || command.contains('\\') {
-        return path.is_file().then(|| path.to_path_buf());
+        let resolved = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            plugin_dir.join(path)
+        };
+        return resolved.is_file().then_some(resolved);
     }
     let path_var = std::env::var_os("PATH")?;
     std::env::split_paths(&path_var)
@@ -2028,6 +2037,25 @@ ui_contributions = true
         let approved = fetcher.fetch("envp", "v", &context).expect("fetch");
         assert_eq!(approved.title, "env=[approved-secret]");
         assert_eq!(approved.error_text, None);
+    }
+
+    #[test]
+    fn relative_entrypoint_paths_resolve_against_the_plugin_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plugin_dir = tmp.path().join("plugins/p");
+        let bin_dir = plugin_dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let script = bin_dir.join("plugin.sh");
+        std::fs::write(&script, "#!/bin/sh\n").unwrap();
+        assert_eq!(
+            resolve_plugin_binary("bin/plugin.sh", &plugin_dir),
+            Some(script.clone())
+        );
+        assert_eq!(resolve_plugin_binary("bin/missing.sh", &plugin_dir), None);
+        assert_eq!(
+            resolve_plugin_binary(&script.to_string_lossy(), &plugin_dir),
+            Some(script)
+        );
     }
 
     #[test]
