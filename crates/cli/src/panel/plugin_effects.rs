@@ -473,8 +473,11 @@ mod tests {
 
     #[test]
     fn sanitize_plugin_text_drops_controls_bidi_and_zero_width() {
-        let dirty = "a\u{0000}b\u{001b}[31mc\u{007f}d\u{0085}e\u{202E}f\u{2066}g\u{200D}h\u{FEFF}i";
-        assert_eq!(crate::render::sanitize_plugin_text(dirty), "ab[31mcdefghi");
+        let dirty = "a\u{0000}b\u{001b}[31mc\u{007f}d\u{0085}e\u{202E}f\u{2066}g\u{200D}h\u{FEFF}i\u{2028}j\u{2029}k\u{061C}l\u{180E}m\u{FFF9}n\u{FFFA}o\u{FFFB}p";
+        assert_eq!(
+            crate::render::sanitize_plugin_text(dirty),
+            "ab[31mcdefghijklmnop"
+        );
     }
 
     #[test]

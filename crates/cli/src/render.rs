@@ -236,8 +236,9 @@ pub fn sanitize_terminal_text(text: &str) -> String {
 
 /// Sanitize untrusted text coming from a plugin before it reaches a terminal
 /// frame: drop C0 controls (including ESC), C1 controls, DEL, BiDi overrides
-/// and isolates (U+202A–U+202E, U+2066–U+2069), and zero-width/format
-/// joiners (U+200B–U+200F, U+2060, U+FEFF).
+/// and isolates (U+202A–U+202E, U+2066–U+2069), line/paragraph separators
+/// (U+2028, U+2029), and zero-width/format characters (U+061C, U+180E,
+/// U+200B–U+200F, U+2060, U+FEFF, U+FFF9–U+FFFB).
 pub fn sanitize_plugin_text(text: &str) -> String {
     text.chars()
         .filter(|c| {
@@ -245,7 +246,14 @@ pub fn sanitize_plugin_text(text: &str) -> String {
             if code < 0x20 || (0x7F..=0x9F).contains(&code) {
                 return false;
             }
-            if (0x202A..=0x202E).contains(&code) || (0x2066..=0x2069).contains(&code) {
+            if (0x202A..=0x202E).contains(&code)
+                || (0x2066..=0x2069).contains(&code)
+                || code == 0x2028
+                || code == 0x2029
+                || code == 0x061C
+                || code == 0x180E
+                || (0xFFF9..=0xFFFB).contains(&code)
+            {
                 return false;
             }
             if (0x200B..=0x200F).contains(&code) || code == 0x2060 || code == 0xFEFF {

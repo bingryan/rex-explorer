@@ -3298,6 +3298,13 @@ pub(crate) fn render_plugins(
         "1",
         &cut_to(&format!("  {view_title}"), width),
     ));
+    if let Some(error) = &view.error_text {
+        let error = crate::render::sanitize_plugin_text(error);
+        let text = cut_to(&format!("  {error}"), width);
+        if !text.trim().is_empty() {
+            lines.push(paint_code(color, theme, "31", &text));
+        }
+    }
     if !view.toolbar.is_empty() {
         let row_index = lines.len();
         let mut row = String::from("  ");
@@ -3409,12 +3416,13 @@ pub(crate) fn render_plugins(
             }
         }
     }
-    if rendered_rows == 0 {
-        let text = view
-            .empty_text
-            .as_deref()
-            .or(view.error_text.as_deref())
-            .unwrap_or("Nothing to show");
+    if rendered_rows == 0
+        && let Some(text) = view.empty_text.as_deref().or_else(|| {
+            view.error_text
+                .is_none()
+                .then_some("Nothing to show")
+        })
+    {
         let text = crate::render::sanitize_plugin_text(text);
         lines.push(paint(color, "2", &cut_to(&format!("  {text}"), width)));
     }

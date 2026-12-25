@@ -7171,6 +7171,56 @@ fn tab4_dialogs_before_execute_run_choices_input_and_confirm_in_order() {
 }
 
 #[test]
+fn plugin_action_error_and_warning_notices_are_sanitized() {
+    assert_eq!(
+        plugin_notice_text("merge failed \x1b[31mnow\u{2028}\u{061C}"),
+        "merge failed [31mnow"
+    );
+}
+
+#[test]
+fn tab4_error_text_is_shown_as_its_own_line_whenever_present() {
+    let view = rex_explorer_plugin_api::View {
+        id: "gh.prs".to_string(),
+        title: "Pull Requests".to_string(),
+        toolbar: Vec::new(),
+        groups: vec![rex_explorer_plugin_api::ViewGroup {
+            id: "g".to_string(),
+            title: "Open".to_string(),
+            rows: vec![rex_explorer_plugin_api::ViewRow {
+                id: "r1".to_string(),
+                title: "Row still visible".to_string(),
+                subtitle: None,
+                badges: Vec::new(),
+                actions: Vec::new(),
+            }],
+        }],
+        empty_text: Some("No rows".to_string()),
+        error_text: Some("Could not refresh \x1b[31mnow\u{2028}".to_string()),
+    };
+    let model = plugin_row_model(view, None);
+    let frame = render_panel_frame(&model, false, 80, &HashSet::new());
+    let text = &frame.text;
+    assert!(text.contains("Could not refresh [31mnow"), "{text}");
+    assert!(text.contains("Row still visible"), "{text}");
+    assert!(!text.contains('\u{1b}') && !text.contains('\u{2028}'), "{text:?}");
+
+    // Without rows, error_text replaces the generic "Nothing to show".
+    let empty = rex_explorer_plugin_api::View {
+        id: "gh.prs".to_string(),
+        title: "Pull Requests".to_string(),
+        toolbar: Vec::new(),
+        groups: Vec::new(),
+        empty_text: None,
+        error_text: Some("Unavailable".to_string()),
+    };
+    let model = plugin_row_model(empty, None);
+    let frame = render_panel_frame(&model, false, 80, &HashSet::new());
+    assert!(frame.text.contains("Unavailable"), "{}", frame.text);
+    assert!(!frame.text.contains("Nothing to show"), "{}", frame.text);
+}
+
+#[test]
 fn tab4_choices_validate_ids_cap_at_50_and_verify_the_pick() {
     let (registry, _registry_dir) = test_panel_registry();
     let rex_dir = tempfile::tempdir().unwrap();

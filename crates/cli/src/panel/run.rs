@@ -127,6 +127,11 @@ fn submit_native_menu(
     }
 }
 
+/// Sanitize a plugin-derived notice before it reaches a notice or stderr.
+pub(crate) fn plugin_notice_text(text: &str) -> String {
+    crate::render::sanitize_plugin_text(text)
+}
+
 /// True while Tab4 is showing and at least one v2 view is installed; only then
 /// is the focused-terminal context worth resolving.
 fn plugin_context_active(view: PanelView, view_worker: &PluginViewWorker) -> bool {
@@ -670,18 +675,25 @@ pub(crate) fn run_panel_with_client(
                         plugin_inflight = plugin_inflight.saturating_sub(1);
                         match &done.result {
                             Err(error) => {
-                                eprintln!("panel: plugin action {}: {error}", done.action_id);
-                                action_notice = Some((
-                                    format!("{}: {error}", done.action_id),
-                                    std::time::Instant::now(),
+                                let notice = plugin_notice_text(&format!(
+                                    "{}: {error}",
+                                    done.action_id
                                 ));
+                                eprintln!("panel: plugin action: {notice}");
+                                action_notice =
+                                    Some((notice, std::time::Instant::now()));
                             }
                             Ok(value) => {
                                 let effects = done.validate_result(value);
-                                for warning in &effects.warnings {
+                                let warnings: Vec<String> = effects
+                                    .warnings
+                                    .iter()
+                                    .map(|warning| plugin_notice_text(warning))
+                                    .collect();
+                                for warning in &warnings {
                                     eprintln!("panel: {warning}");
                                 }
-                                if let Some(warning) = effects.warnings.first() {
+                                if let Some(warning) = warnings.first() {
                                     action_notice =
                                         Some((warning.clone(), std::time::Instant::now()));
                                 }
