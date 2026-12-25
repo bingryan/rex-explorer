@@ -1564,3 +1564,45 @@ both-added, marker detection, paths with spaces and a leading dash
 button hit-testing, key mapping, label-bearing confirmations, dialog
 cancels, menu picks, stale HEAD/index aborts, editor argv/fallback, marker
 highlighting, and the last-conflict notice.
+
+## 27. Reset soft / mixed / hard (follow-up 9)
+
+Core (`crates/core/src/git/reset.rs`) adds `ResetMode { Soft, Mixed, Hard }`,
+`reset_preview`, and `reset`. `reset_preview` resolves HEAD and the target
+commit (refusing an unborn HEAD or a target that is not a commit) and reports
+`head`, `target`, `staged_files`, `unstaged_files`, `untracked_files`,
+`commits_leaving` (`rev-list --count target..HEAD`), `commits_gained`
+(`rev-list --count HEAD..target`), and `target_reachable_from_head`
+(`merge-base --is-ancestor`). `reset` refuses while an operation is in
+progress (`refuse_in_progress`), on an unborn HEAD, when HEAD no longer
+equals the dialog-time `expected_head` (`HEAD changed, confirm again`), or
+when the target does not resolve to a commit; it then runs
+`git reset --soft|--mixed|--hard <resolved full sha>` (options first, full
+SHA positional) through the bounded write executor and returns the previous
+HEAD. It never passes `--force`/`--merge`/`--keep` and never runs `git
+clean`.
+
+Workspace (`crates/cli/src/git_workspace/reset_action.rs`, `ops.rs`,
+`render.rs`, `mod.rs`, `input.rs`) offers `Reset current branch to here…`
+on Commit Detail (a dedicated action row) and in the Commit Graph commit row
+native menu (right-click or `m`), plus the `x` key in both views. The dialog
+previews the target, offers Soft / Mixed / Hard with one-line explanations,
+then confirms: Soft/Mixed name the branch (or detached HEAD), target short
+SHA and subject, and commits leaving the branch; Hard is a danger confirm
+listing staged/unstaged file counts and noting untracked files are kept;
+detached HEAD adds `detached HEAD moves; no branch changes`. The dialog
+captures the preview HEAD as `expected_head`; `WriteJob::Reset` re-checks it
+under the repository lock and runs through GitWriter, so a moved HEAD aborts
+with a notice. Success builds `Reset <branch> to <short> (was <previous
+short> — find it in the reflog)` and the generation bump refreshes all
+workspace views. Refused while an operation is in progress. Tab3 COMMITS
+rows have no native menu today, so no sidebar write route was added; the
+sidebar never writes Git state.
+
+Tests: `crates/core/tests/git_reset.rs` covers soft/mixed/hard index and
+work-tree results, untracked survival across hard, preview counts and
+reachability, moved HEAD, unborn HEAD, in-progress merge, bad target,
+detached HEAD, and resetting forward to a descendant. Workspace tests cover
+the picker/confirm text per mode (danger only for hard), commit-menu routing,
+hit-testing the Commit Detail entry, the `x` key mapping, the success notice
+with the previous SHA, and the stale-HEAD abort notice.
