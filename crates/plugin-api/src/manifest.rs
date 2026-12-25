@@ -19,7 +19,9 @@ pub const ALLOWED_FILESYSTEM_PERMISSIONS: &[&str] = &["project_root", "plugin_da
 /// `env_passthrough`: host paths, shell wiring, and loader hooks.
 pub const ENV_PASSTHROUGH_DENYLIST: &[&str] = &[
     "PATH", "HOME", "SHELL", "TERM", "USER", "LOGNAME", "TMPDIR", "TMP", "TEMP", "PWD", "OLDPWD",
-    "ENV", "IFS", "BASH_ENV", "ZDOTDIR",
+    "ENV", "IFS", "BASH_ENV", "ZDOTDIR", "NODE_OPTIONS", "PYTHONPATH", "PYTHONSTARTUP",
+    "PYTHONHOME", "PERL5OPT", "PERL5LIB", "RUBYOPT", "RUBYLIB", "GIT_SSH_COMMAND", "GIT_SSH",
+    "GIT_EXEC_PATH",
 ];
 
 /// `^[A-Z][A-Z0-9_]{0,63}$`, minus the denylist and dynamic-loader prefixes.
@@ -41,7 +43,7 @@ pub fn is_valid_env_passthrough_name(name: &str) -> bool {
     if ENV_PASSTHROUGH_DENYLIST.contains(&name) {
         return false;
     }
-    if name.starts_with("LD_") || name.starts_with("DYLD_") {
+    if name.starts_with("LD_") || name.starts_with("DYLD_") || name.starts_with("GIT_CONFIG_") {
         return false;
     }
     true

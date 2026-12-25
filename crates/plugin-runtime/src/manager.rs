@@ -76,6 +76,10 @@ pub struct PluginManager {
     contribution_timeouts: HashMap<String, Duration>,
     rpc_options: RpcOptions,
     env: Vec<(String, String)>,
+    /// Per-plugin approved `env_passthrough` names. `None` leaves passthrough
+    /// unrestricted (library/test default); production hosts always set it so
+    /// manifest changes cannot pass new names without re-approval.
+    approved_env: Option<HashMap<String, HashSet<String>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -101,6 +105,7 @@ impl PluginManager {
             contribution_timeouts: HashMap::new(),
             rpc_options: RpcOptions::default(),
             env: Vec::new(),
+            approved_env: None,
         }
     }
 
@@ -113,6 +118,7 @@ impl PluginManager {
             contribution_timeouts: HashMap::new(),
             rpc_options: RpcOptions::default(),
             env: Vec::new(),
+            approved_env: None,
         }
     }
 
@@ -148,6 +154,23 @@ impl PluginManager {
     /// Later values win over the inherited allowlisted environment.
     pub fn with_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.env.push((key.into(), value.into()));
+        self
+    }
+
+    /// Restrict `env_passthrough` for `plugin_id` to the names approved by the
+    /// user (intersection with the manifest's current declaration). Calling
+    /// this at least once switches the manager to approval-enforced mode.
+    pub fn with_approved_env_passthrough(
+        mut self,
+        plugin_id: impl Into<String>,
+        names: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.approved_env
+            .get_or_insert_with(HashMap::new)
+            .insert(
+                plugin_id.into(),
+                names.into_iter().map(Into::into).collect(),
+            );
         self
     }
 
@@ -210,6 +233,7 @@ impl PluginManager {
     /// Only plugins in Validated (or Discovered, which is validated first) state may start.
     pub async fn start(&mut self, plugin_id: &str) -> Result<()> {
         let extra_env = self.env.clone();
+        let approved_env = self.approved_env.clone();
         let plugin = self.plugins.get_mut(plugin_id).ok_or_else(|| {
             RuntimeError::PluginUnavailable(format!("unknown plugin: {plugin_id}"))
         })?;
@@ -247,6 +271,18 @@ impl PluginManager {
         for name in &plugin.manifest.env_passthrough {
             if !is_valid_env_passthrough_name(name) {
                 warn!(%plugin_id, name = %name, "skipping invalid env_passthrough name");
+                continue;
+            }
+            if let Some(approved) = &approved_env
+                && !approved
+                    .get(plugin_id)
+                    .is_some_and(|names| names.contains(name))
+            {
+                warn!(
+                    %plugin_id,
+                    name = %name,
+                    "skipping env_passthrough name not approved by install/enable"
+                );
                 continue;
             }
             if let Ok(value) = std::env::var(name) {

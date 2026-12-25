@@ -75,6 +75,10 @@ async fn start_manager(
     for id in &enabled {
         let timeout = setting_ms(&db, id, timeout_setting).unwrap_or(default_timeout_ms);
         manager = manager.with_contribution_timeout(id.clone(), Duration::from_millis(timeout));
+        manager = manager.with_approved_env_passthrough(
+            id.clone(),
+            plugin_cmd::approved_env_passthrough(&db, id),
+        );
         if let Err(error) = manager.start(id).await {
             warn!(plugin_id = %id, %error, "plugin failed to start; skipping its contribution");
         }

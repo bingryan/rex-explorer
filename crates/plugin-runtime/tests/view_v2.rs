@@ -190,6 +190,45 @@ async fn env_passthrough_reaches_only_declaring_plugin_and_denies_others() {
 }
 
 #[tokio::test]
+async fn env_passthrough_only_passes_approved_names() {
+    let _guard = ENV_LOCK.lock().await;
+    let approved = "REX_TEST_APPROVED_TOKEN";
+    let unapproved = "REX_TEST_UNAPPROVED_TOKEN";
+    // SAFETY: env lock held; values restored below.
+    unsafe {
+        std::env::set_var(approved, "approved-value");
+        std::env::set_var(unapproved, "must-not-leak");
+    }
+    let mut manifest = manifest("scoped", ui_caps(), vec![]);
+    manifest.env_passthrough = vec![approved.to_string(), unapproved.to_string()];
+    push_env(
+        &mut manifest,
+        format!("MOCK_PLUGIN_ECHO_ENV={approved},{unapproved}"),
+    );
+    let (_tmp, mut manager) = manager_with(&[manifest], PluginTimeouts::default());
+    // Only the name approved at install/enable time is passed; a newly added
+    // manifest name is skipped until re-approved.
+    manager = manager.with_approved_env_passthrough("scoped", [approved]);
+    manager.start("scoped").await.unwrap();
+    let info = manager
+        .call("scoped", "plugin.get_info", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(info["env"][approved], json!("approved-value"));
+    assert_eq!(
+        info["env"][unapproved],
+        json!(null),
+        "unapproved manifest name must not pass"
+    );
+    manager.stop_all().await;
+    // SAFETY: env lock held.
+    unsafe {
+        std::env::remove_var(approved);
+        std::env::remove_var(unapproved);
+    }
+}
+
+#[tokio::test]
 async fn invalid_env_passthrough_names_are_rejected_at_discovery() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("bad");

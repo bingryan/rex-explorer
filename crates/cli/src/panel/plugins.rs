@@ -337,6 +337,12 @@ fn build_host(data_dir: &Path, db_path: &Path) -> Result<RuntimeHost, String> {
         manager.discover(dir);
     }
     manager.discover(&plugins_dir);
+    for id in &enabled {
+        manager = manager.with_approved_env_passthrough(
+            id.clone(),
+            crate::plugin_cmd::approved_env_passthrough(&db, id),
+        );
+    }
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
