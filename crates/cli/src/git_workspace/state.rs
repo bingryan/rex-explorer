@@ -2540,9 +2540,8 @@ impl GitWorkspaceState {
                 .iter()
                 .position(|entry| entry.sha.as_str() == sha && entry.message == message);
             if let ViewState::Reflog { selected, .. } = &mut self.view {
-                *selected = Some(
-                    found.unwrap_or_else(|| fallback.min(self.reflog.entries.len() - 1)),
-                );
+                *selected =
+                    Some(found.unwrap_or_else(|| fallback.min(self.reflog.entries.len() - 1)));
             }
         }
         self.resolve_reflog_selection();

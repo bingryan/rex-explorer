@@ -11704,7 +11704,9 @@ mod reflog_render_tests {
         assert!(footer.contains("error: git failed"), "{footer:?}");
         assert!(footer.contains("Retry"), "{footer:?}");
         let retry_col = col_in(footer, "Retry");
-        assert!(reflog_retry_at(&state, cols, row_count, footer_row, retry_col));
+        assert!(reflog_retry_at(
+            &state, cols, row_count, footer_row, retry_col
+        ));
         assert!(!reflog_retry_at(
             &state,
             cols,

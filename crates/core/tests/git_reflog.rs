@@ -358,7 +358,9 @@ fn non_commit_present_object_is_not_existing() {
     }
     let (_tmp, root, _oids) = repo_with_commits(2);
     let head = git_ok(&root, &["rev-parse", "HEAD"]).trim().to_string();
-    let tree = git_ok(&root, &["rev-parse", "HEAD^{tree}"]).trim().to_string();
+    let tree = git_ok(&root, &["rev-parse", "HEAD^{tree}"])
+        .trim()
+        .to_string();
     let mut log = std::fs::OpenOptions::new()
         .append(true)
         .open(root.join(".git/logs/HEAD"))
