@@ -556,6 +556,26 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
 }
 
 fn resolve_install_source(path: &Path, plugins_dir: &Path) -> Result<(PathBuf, PathBuf)> {
+    let raw = path.to_str().unwrap_or("");
+    let bare_name = !raw.is_empty() && !raw.contains('/') && raw != "." && raw != "..";
+    if bare_name {
+        // A bare name always means a bundled id; local paths must say ./<name>.
+        let bundled = scan_catalog(plugins_dir, &bundled_plugins_dirs());
+        if let Some(found) = bundled.into_iter().find(|plugin| {
+            plugin.origin == PluginOrigin::Bundled
+                && plugin.entry.id == raw
+                && plugin.entry.status == "valid"
+        }) {
+            let manifest_path = PathBuf::from(&found.entry.manifest_path);
+            return Ok((found.plugin_dir, manifest_path));
+        }
+        if path.is_dir() {
+            anyhow::bail!(
+                "no bundled plugin named {raw}; use ./{raw} to install from a path"
+            );
+        }
+        anyhow::bail!("plugin path not found: {}", path.display());
+    }
     if path.is_dir() {
         return Ok((path.to_path_buf(), path.join("plugin.toml")));
     }
@@ -566,18 +586,6 @@ fn resolve_install_source(path: &Path, plugins_dir: &Path) -> Result<(PathBuf, P
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
         return Ok((parent, path.to_path_buf()));
-    }
-    // Not an existing path: resolve a bundled plugin by id (`plugin install github`).
-    if let Some(id) = path.to_str().filter(|id| !id.is_empty()) {
-        let bundled = scan_catalog(plugins_dir, &bundled_plugins_dirs());
-        if let Some(found) = bundled.into_iter().find(|plugin| {
-            plugin.origin == PluginOrigin::Bundled
-                && plugin.entry.id == id
-                && plugin.entry.status == "valid"
-        }) {
-            let manifest_path = PathBuf::from(&found.entry.manifest_path);
-            return Ok((found.plugin_dir, manifest_path));
-        }
     }
     anyhow::bail!("plugin path not found: {}", path.display());
 }

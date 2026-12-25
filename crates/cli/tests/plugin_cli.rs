@@ -36,13 +36,25 @@ fn run(home: &Path, args: &[&str]) -> Run {
 }
 
 fn run_with_env(home: &Path, args: &[&str], envs: &[(&str, &str)]) -> Run {
-    let out: Output = bin()
+    run_in_with_env(home, None, args, envs)
+}
+
+fn run_in_with_env(
+    home: &Path,
+    cwd: Option<&Path>,
+    args: &[&str],
+    envs: &[(&str, &str)],
+) -> Run {
+    let mut command = bin();
+    command
         .env("HOME", home)
         .env_remove("XDG_DATA_HOME")
         .envs(envs.iter().copied())
-        .args(args)
-        .output()
-        .expect("binary must spawn");
+        .args(args);
+    if let Some(cwd) = cwd {
+        command.current_dir(cwd);
+    }
+    let out: Output = command.output().expect("binary must spawn");
     Run {
         success: out.status.success(),
         code: out.status.code(),
@@ -1135,6 +1147,85 @@ fn install_by_bundled_id_records_env_approval_and_prints_disclosure() {
         table.stdout
     );
     assert!(table.stdout.contains("views:        github (120s)"));
+}
+
+#[test]
+fn install_bare_name_prefers_bundled_and_requires_dot_slash_for_a_local_dir() {
+    let home = tempfile::tempdir().unwrap();
+    let bundled = tempfile::tempdir().unwrap();
+    let bundled = write_bundled_github(bundled.path());
+    let scratch = tempfile::tempdir().unwrap();
+    let local = scratch.path().join("github");
+    std::fs::create_dir_all(&local).unwrap();
+    std::fs::write(
+        local.join("plugin.toml"),
+        bundled_github_manifest().replace("version = \"0.1.0\"", "version = \"9.9.9\""),
+    )
+    .unwrap();
+    let env = [(
+        "REX_EXPLORER_BUNDLED_PLUGINS_DIR",
+        bundled.to_str().unwrap(),
+    )];
+
+    // A bare name means the bundled id even when ./github exists in cwd.
+    let installed = run_in_with_env(
+        home.path(),
+        Some(scratch.path()),
+        &["plugin", "install", "github", "--format", "json"],
+        &env,
+    );
+    assert!(installed.success, "bundled install: {}", installed.stderr);
+    let value = parse_json(&installed);
+    assert_eq!(value["version"], "0.1.0");
+
+    // A path must contain '/', so ./github installs the local directory.
+    let removed = run_in_with_env(
+        home.path(),
+        Some(scratch.path()),
+        &["plugin", "remove", "github"],
+        &env,
+    );
+    assert!(removed.success, "remove: {}", removed.stderr);
+    let local_install = run_in_with_env(
+        home.path(),
+        Some(scratch.path()),
+        &["plugin", "install", "./github", "--format", "json"],
+        &env,
+    );
+    assert!(
+        local_install.success,
+        "local install: {}",
+        local_install.stderr
+    );
+    let value = parse_json(&local_install);
+    assert_eq!(value["version"], "9.9.9");
+
+    // A bare name with no bundled match but a local dir refuses clearly.
+    let local_only = scratch.path().join("localonly");
+    std::fs::create_dir_all(&local_only).unwrap();
+    std::fs::write(
+        local_only.join("plugin.toml"),
+        valid_manifest("localonly"),
+    )
+    .unwrap();
+    let refused = run_in_with_env(
+        home.path(),
+        Some(scratch.path()),
+        &["plugin", "install", "localonly"],
+        &env,
+    );
+    assert!(!refused.success);
+    assert!(
+        refused
+            .stderr
+            .contains("use ./localonly to install from a path"),
+        "stderr: {}",
+        refused.stderr
+    );
+    assert!(
+        !plugins_root(home.path()).join("localonly").exists(),
+        "nothing may be installed from the refused bare name"
+    );
 }
 
 #[test]
