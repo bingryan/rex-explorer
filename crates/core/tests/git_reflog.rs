@@ -277,3 +277,72 @@ fn empty_reflog_reports_a_reason() {
     assert!(page2.entries.is_empty());
     assert!(page2.reason.is_some());
 }
+
+#[test]
+fn reftable_reflog_reads_entries_through_reflog_show() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let parent = tmp.path();
+    let init = git_raw(
+        parent,
+        &["init", "-q", "-b", "main", "--ref-format=reftable", "repo"],
+    );
+    if !init.status.success() {
+        return; // git < 2.45 cannot create reftable repositories
+    }
+    let root = parent.join("repo");
+    git_ok(&root, &["config", "user.name", "Test"]);
+    git_ok(&root, &["config", "user.email", "test@example.com"]);
+    git_ok(&root, &["config", "commit.gpgsign", "false"]);
+    let a = commit_file(&root, "a.txt", "A\n", "A", 1_704_067_200);
+    let b = commit_file(&root, "b.txt", "B\n", "B", 1_704_067_260);
+    let ctx = discover(&root).unwrap();
+
+    let page = reflog_page(&ctx, "HEAD", 0, 100).unwrap();
+    assert!(page.reason.is_none());
+    assert_eq!(
+        page.note.as_deref(),
+        Some("pruned entries are not shown (reftable)")
+    );
+    assert_eq!(page.entries.len(), 2);
+    assert_eq!(page.entries[0].selector, "HEAD@{0}");
+    assert_eq!(page.entries[0].sha.as_str(), b.as_str());
+    assert_eq!(page.entries[0].message, "commit: B");
+    assert_eq!(page.entries[0].subject, "B");
+    assert_eq!(page.entries[0].committed_at, 1_704_067_260);
+    assert!(page.entries[0].exists);
+    assert_eq!(page.entries[1].selector, "HEAD@{1}");
+    assert_eq!(page.entries[1].sha.as_str(), a.as_str());
+    assert_eq!(page.entries[1].message, "commit (initial): A");
+    assert_eq!(page.entries[1].subject, "A");
+    assert!(page.entries[1].exists);
+
+    let first = reflog_page(&ctx, "HEAD", 0, 1).unwrap();
+    assert_eq!(first.entries.len(), 1);
+    assert!(first.has_more);
+    let second = reflog_page(&ctx, "HEAD", 1, 1).unwrap();
+    assert_eq!(second.entries.len(), 1);
+    assert!(!second.has_more);
+    assert_eq!(second.entries[0].selector, "HEAD@{1}");
+    assert_eq!(second.entries[0].sha.as_str(), a.as_str());
+
+    let branch = reflog_page(&ctx, "refs/heads/main", 0, 10).unwrap();
+    assert_eq!(branch.entries.len(), 2);
+    assert_eq!(branch.entries[0].selector, "main@{0}");
+    assert_eq!(branch.entries[0].sha.as_str(), b.as_str());
+
+    let empty = git_raw(
+        parent,
+        &["init", "-q", "-b", "main", "--ref-format=reftable", "empty"],
+    );
+    if empty.status.success() {
+        let empty_ctx = discover(&parent.join("empty")).unwrap();
+        let page = reflog_page(&empty_ctx, "HEAD", 0, 10).unwrap();
+        assert!(page.entries.is_empty());
+        assert!(page.reason.is_some());
+        assert!(page.note.is_some());
+    }
+}

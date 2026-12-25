@@ -103,7 +103,19 @@ pub struct ReflogPage {
     /// Set when the ref has no reflog (unborn HEAD, reflogs disabled, or a
     /// branch that was never logged). The page is empty in that case.
     pub reason: Option<String>,
+    /// Optional note shown in the Reflog view header.
+    pub note: Option<String>,
 }
+
+/// How the repository stores refs and reflogs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefStorage {
+    Files,
+    Reftable,
+}
+
+const REFTABLE_NOTE: &str = "pruned entries are not shown (reftable)";
+const REFTABLE_FORMAT: &str = "%H%x00%gd%x00%gs%x00%s%x00%ct%x1e";
 
 fn failed(message: impl Into<String>) -> GitError {
     GitError::Failed {
@@ -137,6 +149,131 @@ fn validate_ref_name(ctx: &RepositoryContext, ref_name: &str) -> Result<(), GitE
         Err(GitError::Failed { .. }) => Err(failed(format!("invalid ref name: {ref_name}"))),
         Err(err) => Err(err),
     }
+}
+
+/// Detect the repository's ref storage format (`files` or `reftable`).
+fn ref_storage(ctx: &RepositoryContext) -> Result<RefStorage, GitError> {
+    let probe = GitCommand::read(&ctx.root, ["rev-parse", "--show-ref-format"])
+        .timeout(TIMEOUT_PROBE)
+        .run();
+    let format = match probe {
+        Ok(out) if !out.truncated => {
+            let text = String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .to_ascii_lowercase();
+            (!text.is_empty()).then_some(text)
+        }
+        Ok(_) => None,
+        Err(GitError::Failed { .. }) => None,
+        Err(err) => return Err(err),
+    };
+    let format = match format {
+        Some(format) => format,
+        None => {
+            let config = GitCommand::read(&ctx.root, ["config", "--get", "extensions.refStorage"])
+                .timeout(TIMEOUT_PROBE)
+                .run();
+            match config {
+                Ok(out) if !out.truncated => String::from_utf8_lossy(&out.stdout)
+                    .trim()
+                    .to_ascii_lowercase(),
+                Ok(_) => String::new(),
+                Err(GitError::Failed { .. }) => String::new(),
+                Err(err) => return Err(err),
+            }
+        }
+    };
+    if format == "reftable" {
+        Ok(RefStorage::Reftable)
+    } else {
+        Ok(RefStorage::Files)
+    }
+}
+
+fn is_missing_reflog_error(error: &GitError) -> bool {
+    let GitError::Failed { stderr, .. } = error else {
+        return false;
+    };
+    let stderr = stderr.to_ascii_lowercase();
+    stderr.contains("unknown revision")
+        || stderr.contains("ambiguous argument")
+        || stderr.contains("does not have any commits")
+        || stderr.contains("log for")
+}
+
+fn no_reflog_reason(short_ref: &str) -> String {
+    format!("no reflog for {short_ref} (a new repository or core.logAllRefUpdates=false)")
+}
+
+/// Read one reftable reflog page through `git reflog show`.
+fn read_reftable_entries(
+    ctx: &RepositoryContext,
+    ref_name: &str,
+    skip: usize,
+    limit: usize,
+) -> Result<(Vec<ReflogEntry>, bool), GitError> {
+    let format_arg = format!("--format={REFTABLE_FORMAT}");
+    let skip_arg = format!("--skip={skip}");
+    let max_arg = format!("--max-count={}", limit.saturating_add(1));
+    let out = GitCommand::read(
+        &ctx.root,
+        ["reflog", "show", &format_arg, &skip_arg, &max_arg, ref_name],
+    )
+    .timeout(TIMEOUT_QUERY)
+    .run()?;
+    if out.truncated {
+        return Err(GitError::Parse {
+            what: "reftable reflog",
+            detail: "git reflog show output truncated".to_string(),
+        });
+    }
+    let mut entries = Vec::new();
+    for chunk in out.stdout.split(|b| *b == 0x1e) {
+        let chunk = trim_newlines(chunk);
+        if chunk.is_empty() {
+            continue;
+        }
+        let fields: Vec<&[u8]> = chunk.split(|b| *b == 0).collect();
+        if fields.len() != 5 {
+            return Err(GitError::Parse {
+                what: "reftable reflog",
+                detail: format!(
+                    "expected 5 NUL-separated fields in reftable reflog, got {}",
+                    fields.len()
+                ),
+            });
+        }
+        let raw_sha = String::from_utf8_lossy(fields[0]);
+        let Ok(sha) = Oid::new(&raw_sha) else {
+            return Err(GitError::Parse {
+                what: "reftable reflog",
+                detail: format!("invalid oid in reftable reflog: {raw_sha:?}"),
+            });
+        };
+        let selector = String::from_utf8_lossy(fields[1]).into_owned();
+        let message = String::from_utf8_lossy(fields[2]).into_owned();
+        let subject = String::from_utf8_lossy(fields[3]).into_owned();
+        let raw_time = String::from_utf8_lossy(fields[4]);
+        let committed_at = raw_time
+            .trim()
+            .parse::<i64>()
+            .map_err(|_| GitError::Parse {
+                what: "reftable reflog",
+                detail: format!("invalid commit time: {raw_time:?}"),
+            })?;
+        entries.push(ReflogEntry {
+            sha,
+            selector,
+            action: ReflogAction::parse(&message),
+            message,
+            subject,
+            committed_at,
+            exists: true,
+        });
+    }
+    let has_more = entries.len() > limit;
+    entries.truncate(limit);
+    Ok((entries, has_more))
 }
 
 /// Resolve the absolute path of the on-disk reflog file for `ref_name`.
@@ -181,6 +318,8 @@ fn parse_reflog_line(line: &str) -> Option<(Oid, String)> {
 
 /// Read the selected newest-first window of the reflog file without loading
 /// the whole file: keep only the last `skip + limit` entries.
+// TODO: read huge reflogs backward instead of scanning forward; reflogs are
+// small today and the window cap keeps memory bounded.
 fn read_reflog_window(
     path: &PathBuf,
     skip: usize,
@@ -363,15 +502,42 @@ pub fn reflog_page(
     } else {
         ref_name.strip_prefix("refs/heads/").unwrap_or(ref_name)
     };
+    if ref_storage(ctx)? == RefStorage::Reftable {
+        let (entries, has_more) = match read_reftable_entries(ctx, ref_name, skip, limit) {
+            Ok(value) => value,
+            Err(error) if skip == 0 && is_missing_reflog_error(&error) => {
+                return Ok(ReflogPage {
+                    entries: Vec::new(),
+                    has_more: false,
+                    reason: Some(no_reflog_reason(short_ref)),
+                    note: Some(REFTABLE_NOTE.to_string()),
+                });
+            }
+            Err(error) => return Err(error),
+        };
+        if skip == 0 && entries.is_empty() && !has_more {
+            return Ok(ReflogPage {
+                entries: Vec::new(),
+                has_more: false,
+                reason: Some(no_reflog_reason(short_ref)),
+                note: Some(REFTABLE_NOTE.to_string()),
+            });
+        }
+        return Ok(ReflogPage {
+            entries,
+            has_more,
+            reason: None,
+            note: Some(REFTABLE_NOTE.to_string()),
+        });
+    }
     let path = reflog_path(ctx, ref_name)?;
     let (kept, total) = read_reflog_window(&path, skip, limit)?;
     if total == 0 {
         return Ok(ReflogPage {
             entries: Vec::new(),
             has_more: false,
-            reason: Some(format!(
-                "no reflog for {short_ref} (a new repository or core.logAllRefUpdates=false)"
-            )),
+            reason: Some(no_reflog_reason(short_ref)),
+            note: None,
         });
     }
     let has_more = total > skip.saturating_add(limit);
@@ -410,6 +576,7 @@ pub fn reflog_page(
         entries,
         has_more,
         reason: None,
+        note: None,
     })
 }
 

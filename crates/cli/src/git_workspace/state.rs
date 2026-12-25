@@ -565,6 +565,7 @@ pub struct ReflogState {
     pub loading_more: bool,
     pub error: Option<String>,
     pub reason: Option<String>,
+    pub note: Option<String>,
     pub generation: Option<u64>,
 }
 

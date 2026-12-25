@@ -4202,6 +4202,7 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                                 state.reflog.entries = page.entries;
                                 state.reflog.has_more = page.has_more;
                                 state.reflog.reason = page.reason;
+                                state.reflog.note = page.note;
                                 state.reflog.loading = false;
                                 state.reflog.loading_more = false;
                                 state.reflog.error = None;
@@ -4212,6 +4213,7 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                             } else {
                                 state.reflog.entries.extend(page.entries);
                                 state.reflog.has_more = page.has_more;
+                                state.reflog.note = page.note;
                                 state.reflog.loading_more = false;
                                 state.reflog.error = None;
                                 state.reflog.generation = Some(generation);

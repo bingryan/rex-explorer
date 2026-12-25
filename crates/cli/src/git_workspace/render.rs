@@ -6158,8 +6158,23 @@ fn reflog_header_layout(
     let width = content_width(cols);
     let pad = pad_len(cols);
     let label = truncate_plain(&reflog_ref_label(state), width);
-    let end = pad + chars_len(&label);
-    (palette.accent(&label), pad, end)
+    let label_len = chars_len(&label);
+    let end = pad + label_len;
+    let mut content = palette.accent(&label);
+    if let Some(note) = state
+        .reflog
+        .note
+        .as_deref()
+        .map(sanitize_terminal_line)
+        .filter(|note| !note.is_empty())
+    {
+        let remaining = width.saturating_sub(label_len);
+        if remaining > 2 {
+            content.push_str("  ");
+            content.push_str(&palette.dim(&truncate_plain(&note, remaining - 2)));
+        }
+    }
+    (content, pad, end)
 }
 
 /// Whether `(row, col)` hits the Reflog header ref selector link.
@@ -11432,6 +11447,7 @@ mod reflog_render_tests {
             loading_more: false,
             error: None,
             reason: None,
+            note: None,
             generation: Some(0),
         };
         state
