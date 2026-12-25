@@ -23,6 +23,7 @@ use crate::render::sanitize_terminal_line;
 use crate::viewer::DiffRowMark;
 
 use super::conflict_action;
+use super::reset_action;
 use super::state::{
     ChangeRow, ChangesDisplayRow, ChangesSide, CommitAgentLink, CompareTab, GitWorkspaceState,
     Side, ViewState, WorktreeAgentLink, WorktreeRow,
@@ -33,8 +34,8 @@ const LEFT_PAD: &str = "  ";
 const RIGHT_PAD: &str = "  ";
 pub const TITLE_CONTROLS: &str = "—   ⤢   ✕";
 const GRAPH_FOOTER_HINT: &str =
-    "Enter details · y copy SHA · / find · n next · r refresh · q close";
-const COMMIT_FOOTER_HINT: &str = "y copy SHA · Enter diff · b back · r refresh · q close";
+    "Enter details · x reset · y copy SHA · / find · n next · r refresh · q close";
+const COMMIT_FOOTER_HINT: &str = "x reset · y copy SHA · Enter diff · b back · r refresh · q close";
 const HISTORY_FOOTER_HINT: &str =
     "Enter open commit · v view file · h history · b back · r refresh · q close";
 /// Fixed rows of the Changes view (0-based terminal rows).
@@ -51,11 +52,12 @@ pub const GRAPH_MAX_LANES: usize = 10;
 /// Fixed rows of the Commit Detail view.
 pub const COMMIT_ACTIONS_ROW: usize = 3;
 pub const COMMIT_SECONDARY_ACTIONS_ROW: usize = 4;
-pub const COMMIT_SUBJECT_ROW: usize = 5;
-pub const COMMIT_META_ROW: usize = 6;
-pub const COMMIT_REFS_ROW: usize = 7;
-pub const COMMIT_AGENT_ROW: usize = 8;
-pub const COMMIT_CONTENT_START: usize = 9;
+pub const COMMIT_RESET_ACTION_ROW: usize = 5;
+pub const COMMIT_SUBJECT_ROW: usize = 6;
+pub const COMMIT_META_ROW: usize = 7;
+pub const COMMIT_REFS_ROW: usize = 8;
+pub const COMMIT_AGENT_ROW: usize = 9;
+pub const COMMIT_CONTENT_START: usize = 10;
 /// Fixed rows of the Session Changes view (same shape as Compare).
 pub const SESSION_HEADER_ROW: usize = 3;
 pub const SESSION_ACTIONS_ROW: usize = 4;
@@ -143,6 +145,7 @@ pub enum CommitAction {
     Revert,
     CherryPick,
     Checkout,
+    Reset,
     Back,
     NewBranch,
 }
@@ -4351,6 +4354,7 @@ fn commit_actions_layout(
                     | CommitAction::History
                     | CommitAction::Blame
                     | CommitAction::NewBranch
+                    | CommitAction::Reset
             ) {
                 content.push_str(&palette.accent(label));
             } else {
@@ -4423,6 +4427,41 @@ fn commit_secondary_actions_layout(
     (content, spans)
 }
 
+fn commit_reset_action_list(state: &GitWorkspaceState) -> Vec<(CommitAction, &'static str, bool)> {
+    vec![(
+        CommitAction::Reset,
+        reset_action::RESET_LABEL,
+        state.commit.detail.is_some(),
+    )]
+}
+
+fn commit_reset_actions_layout(
+    state: &GitWorkspaceState,
+    cols: usize,
+    palette: Palette,
+) -> (String, Vec<(CommitAction, usize, usize)>) {
+    let width = content_width(cols);
+    let pad = pad_len(cols);
+    let max_col = pad + width;
+    let mut content = String::new();
+    let mut spans = Vec::new();
+    let mut col = pad;
+    for (action, label, enabled) in commit_reset_action_list(state) {
+        let len = chars_len(label);
+        if col + len > max_col {
+            break;
+        }
+        spans.push((action, col, col + len));
+        if enabled {
+            content.push_str(&palette.accent(label));
+        } else {
+            content.push_str(&palette.dim(label));
+        }
+        col += len;
+    }
+    (content, spans)
+}
+
 pub fn commit_action_at(
     state: &GitWorkspaceState,
     cols: usize,
@@ -4440,6 +4479,13 @@ pub fn commit_action_at(
         let (_, spans) =
             commit_secondary_actions_layout(state, cols, Palette::new(ColorDepth::None));
         let actions = commit_secondary_action_list(state)
+            .into_iter()
+            .map(|(action, _, enabled)| (action, enabled))
+            .collect::<Vec<_>>();
+        (spans, actions)
+    } else if row == COMMIT_RESET_ACTION_ROW {
+        let (_, spans) = commit_reset_actions_layout(state, cols, Palette::new(ColorDepth::None));
+        let actions = commit_reset_action_list(state)
             .into_iter()
             .map(|(action, _, enabled)| (action, enabled))
             .collect::<Vec<_>>();
@@ -4571,6 +4617,8 @@ fn commit_body(
     out.push(actions);
     let (secondary_actions, _) = commit_secondary_actions_layout(state, cols, palette);
     out.push(secondary_actions);
+    let (reset_actions, _) = commit_reset_actions_layout(state, cols, palette);
+    out.push(reset_actions);
     let detail = state.commit.detail.as_ref();
     let subject_line = match detail {
         Some(detail) => palette.bold(&truncate_plain(
@@ -8225,6 +8273,41 @@ mod tests {
             .count();
         assert_eq!(
             commit_action_at(&missing, 100, COMMIT_SECONDARY_ACTIONS_ROW, missing_col),
+            None,
+            "disabled without commit detail"
+        );
+    }
+
+    #[test]
+    fn commit_detail_reset_entry_hit_tests_and_disables_without_detail() {
+        let state = commit_detail_state(
+            graph_commit('c', &['b'], "Commit subject", 1_704_067_200),
+            vec![],
+        );
+        let frame = render_frame(&state, 100, 24, false);
+        let reset_row = strip_ansi(rows_of(&frame)[COMMIT_RESET_ACTION_ROW]);
+        let label = "Reset current branch to here…";
+        assert!(reset_row.contains(label), "{reset_row}");
+        let col = reset_row[..reset_row.find(label).unwrap()].chars().count();
+        assert_eq!(
+            commit_action_at(&state, 100, COMMIT_RESET_ACTION_ROW, col),
+            Some(CommitAction::Reset)
+        );
+
+        let mut missing = state_with("main");
+        missing.view = ViewState::Commit {
+            id: graph_oid('f'),
+            selected_file: None,
+            scroll: 0,
+        };
+        let frame = render_frame(&missing, 100, 20, false);
+        let missing_row = strip_ansi(rows_of(&frame)[COMMIT_RESET_ACTION_ROW]);
+        assert!(missing_row.contains(label), "{missing_row}");
+        let col = missing_row[..missing_row.find(label).unwrap()]
+            .chars()
+            .count();
+        assert_eq!(
+            commit_action_at(&missing, 100, COMMIT_RESET_ACTION_ROW, col),
             None,
             "disabled without commit detail"
         );
