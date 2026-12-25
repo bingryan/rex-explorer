@@ -872,6 +872,45 @@ fn checkout_refuses_dirty_tree_and_in_progress_operations() {
 }
 
 #[test]
+fn open_and_checkout_require_host_authentication() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", pr_payload());
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", issue_payload());
+    github::view("github", &github_origin(&fixture)).unwrap();
+    init_git_repo(fixture.repo_root.path());
+
+    let _auth = EnvGuard::set("FAKE_GH_AUTH_EXIT", "1");
+    fs::write(&fixture.log, "").unwrap();
+
+    let opened = github::execute("open", &action_params(&fixture, "open", Some("pr-1"))).unwrap();
+    assert_eq!(effect_types(&opened), ["notice"]);
+    assert_eq!(opened["effects"][0]["tone"], "error");
+    assert_eq!(opened["effects"][0]["text"], "Run `gh auth login`");
+
+    let checkout = github::execute(
+        "checkout",
+        &action_params(&fixture, "checkout", Some("pr-7")),
+    )
+    .unwrap();
+    assert_eq!(effect_types(&checkout), ["notice"]);
+    assert_eq!(checkout["effects"][0]["text"], "Run `gh auth login`");
+
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert_eq!(
+        log.lines()
+            .filter(|line| line.starts_with("auth status --hostname=github.com"))
+            .count(),
+        2,
+        "one auth probe per open/checkout call: {log}"
+    );
+    assert!(
+        !log.contains("pr checkout"),
+        "unauthenticated checkout must not invoke gh pr checkout"
+    );
+}
+
+#[test]
 fn checkout_refuses_bisect_sequencer_and_non_repository() {
     let _lock = env_lock();
     let fixture = fixture();

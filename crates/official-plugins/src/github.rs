@@ -1449,6 +1449,18 @@ fn worktree_dirty(root: &Path) -> Result<bool, String> {
     }
 }
 
+fn require_authenticated(repo: &Repo, dir: Option<&Path>) -> Result<(), Value> {
+    match gh_auth_status(&gh_bin(), &repo.host, dir, AUTH_TIMEOUT) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(notice_result(AUTH_HINT, "error")),
+        Err(GhError::Missing) => Err(notice_result(INSTALL_HINT, "error")),
+        Err(GhError::Failed(message)) => Err(notice_result(
+            &format!("Could not verify gh auth: {message}"),
+            "error",
+        )),
+    }
+}
+
 fn open_row(params: &Value) -> Value {
     let Some(repo) = action_repo(params) else {
         return notice_result("Not a GitHub repository", "error");
@@ -1459,6 +1471,10 @@ fn open_row(params: &Value) -> Value {
     let Some((kind, number)) = parse_row_id(row_id) else {
         return notice_result("Unknown row", "error");
     };
+    let repo_root = action_repo_root(params);
+    if let Err(notice) = require_authenticated(&repo, repo_root.as_deref()) {
+        return notice;
+    }
     let Some(url) = cached_row_url(&repo, kind, number) else {
         return notice_result("Refresh the view and try again", "warn");
     };
@@ -1481,6 +1497,9 @@ fn checkout_row(params: &Value) -> Value {
     let Some(("pr", number)) = parse_row_id(row_id) else {
         return notice_result("Checkout is only available for pull requests", "error");
     };
+    if let Err(notice) = require_authenticated(&repo, Some(&root)) {
+        return notice;
+    }
     match operation_in_progress(&root) {
         Ok(Some(marker)) => {
             return notice_result(
