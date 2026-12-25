@@ -679,6 +679,24 @@ pub fn push_prefers_upstream(ctx: &RepositoryContext) -> bool {
         })
 }
 
+/// Push a single tag ref to `remote` without forcing and refuse mirror
+/// remotes. Shared by [`super::tag::push_tag`].
+pub(crate) fn push_tag_ref(
+    ctx: &RepositoryContext,
+    remote: &str,
+    tag: &str,
+    opts: &SyncOptions,
+) -> Result<(), GitError> {
+    validate_remote(remote)?;
+    refuse_mirror_push(ctx, remote)?;
+    let args = vec![
+        "push".to_string(),
+        remote.to_string(),
+        format!("refs/tags/{tag}:refs/tags/{tag}"),
+    ];
+    run_network(ctx, args, opts)
+}
+
 fn refuse_mirror_push(ctx: &RepositoryContext, remote: &str) -> Result<(), GitError> {
     if config_bool(ctx, &format!("remote.{remote}.mirror")) == Some(true) {
         return Err(failed(format!(
