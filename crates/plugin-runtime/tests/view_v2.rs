@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rex_explorer_plugin_api::Capability;
 use rex_explorer_plugin_api::manifest::{
@@ -472,6 +472,68 @@ async fn failed_action_timeout_recovers_after_restart() {
         .await
         .expect("restarted plugin serves views again");
     assert_eq!(view.id, "prs");
+    manager.stop_all().await;
+}
+
+#[tokio::test]
+async fn stop_all_shares_one_overall_deadline() {
+    let mut plugins = Vec::new();
+    for index in 0..4 {
+        let mut plugin = manifest(&format!("hang{index}"), ui_caps(), vec![]);
+        push_env(&mut plugin, "MOCK_PLUGIN_MODE=ignore-shutdown");
+        plugins.push(plugin);
+    }
+    let (_tmp, mut manager) = manager_with(
+        &plugins,
+        PluginTimeouts {
+            initialize: Duration::from_secs(2),
+            shutdown: Duration::from_millis(150),
+            default_request: Duration::from_secs(2),
+            contribution: Duration::from_secs(2),
+        },
+    );
+    for index in 0..4 {
+        manager.start(&format!("hang{index}")).await.unwrap();
+    }
+    let started = Instant::now();
+    manager.stop_all().await;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(450),
+        "stop_all must share one overall deadline, took {elapsed:?}"
+    );
+    for index in 0..4 {
+        assert_eq!(
+            manager.state(&format!("hang{index}")),
+            Some(&PluginState::Stopped)
+        );
+    }
+}
+
+#[tokio::test]
+async fn plugin_data_dir_env_points_into_host_data_root() {
+    let mut plugin = manifest("datadir", ui_caps(), vec![]);
+    push_env(
+        &mut plugin,
+        "MOCK_PLUGIN_ECHO_ENV=REX_EXPLORER_PLUGIN_DATA_DIR",
+    );
+    let (tmp, mut manager) = manager_with(&[plugin], PluginTimeouts::default());
+    manager = manager.with_plugin_data_root(tmp.path());
+    manager.start("datadir").await.unwrap();
+    let info = manager
+        .call("datadir", "plugin.get_info", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(
+        info["env"]["REX_EXPLORER_PLUGIN_DATA_DIR"],
+        json!(
+            tmp.path()
+                .join("plugins")
+                .join("datadir")
+                .join("data")
+                .to_string_lossy()
+        )
+    );
     manager.stop_all().await;
 }
 

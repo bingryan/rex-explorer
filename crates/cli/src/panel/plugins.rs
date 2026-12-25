@@ -434,7 +434,7 @@ fn scan_host(data_dir: &Path, db_path: &Path) -> Result<HostScan, String> {
         .collect();
     manifests.sort();
     let mut hasher = DefaultHasher::new();
-    "plugin-host-v1".hash(&mut hasher);
+    "plugin-host-v2".hash(&mut hasher);
     enabled_list.hash(&mut hasher);
     for (id, status, path) in &manifests {
         id.hash(&mut hasher);
@@ -456,6 +456,32 @@ fn scan_host(data_dir: &Path, db_path: &Path) -> Result<HostScan, String> {
             bytes.hash(&mut hasher);
         }
     }
+    for plugin in &scanned {
+        let command = validate_manifest_file(Path::new(&plugin.entry.manifest_path))
+            .ok()
+            .map(|manifest| manifest.entrypoint.command);
+        match command.as_deref().and_then(resolve_plugin_binary) {
+            Some(binary) => {
+                true.hash(&mut hasher);
+                binary.hash(&mut hasher);
+                match std::fs::metadata(&binary) {
+                    Ok(meta) => {
+                        true.hash(&mut hasher);
+                        meta.len().hash(&mut hasher);
+                        meta.modified()
+                            .ok()
+                            .and_then(|modified| {
+                                modified.duration_since(std::time::UNIX_EPOCH).ok()
+                            })
+                            .map(|duration| duration.as_nanos())
+                            .hash(&mut hasher);
+                    }
+                    Err(_) => false.hash(&mut hasher),
+                }
+            }
+            None => false.hash(&mut hasher),
+        }
+    }
     for id in &enabled_list {
         id.hash(&mut hasher);
         approved.get(id).hash(&mut hasher);
@@ -472,6 +498,22 @@ fn scan_host(data_dir: &Path, db_path: &Path) -> Result<HostScan, String> {
     })
 }
 
+/// Resolves a plugin's entrypoint command to the binary file on disk: a path
+/// with separators is used directly; a bare name is searched on `PATH`.
+fn resolve_plugin_binary(command: &str) -> Option<PathBuf> {
+    if command.is_empty() {
+        return None;
+    }
+    let path = Path::new(command);
+    if command.contains('/') || command.contains('\\') {
+        return path.is_file().then(|| path.to_path_buf());
+    }
+    let path_var = std::env::var_os("PATH")?;
+    std::env::split_paths(&path_var)
+        .map(|dir| dir.join(command))
+        .find(|candidate| candidate.is_file())
+}
+
 fn host_fingerprint(data_dir: &Path, db_path: &Path) -> Result<String, String> {
     scan_host(data_dir, db_path).map(|scan| scan.fingerprint)
 }
@@ -481,7 +523,9 @@ fn build_host(data_dir: &Path, db_path: &Path) -> Result<RuntimeHost, String> {
     if scan.empty {
         return Err("no plugins are installed".to_string());
     }
-    let mut manager = PluginManager::new().require_env_approval();
+    let mut manager = PluginManager::new()
+        .require_env_approval()
+        .with_plugin_data_root(data_dir.to_path_buf());
     for dir in &scan.bundled {
         manager.discover(dir);
     }
@@ -1672,6 +1716,108 @@ ui_contributions = true
             ["start", "shutdown"],
             "a changed fingerprint stops running plugins via graceful shutdown"
         );
+        fetcher.fetch("p", "v", &context).expect("rebuilt fetch");
+        assert_eq!(log_lines(&log), ["start", "shutdown", "start"]);
+    }
+
+    #[test]
+    fn binary_change_triggers_host_rebuild() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path();
+        let plugin_dir = data_dir.join("plugins/p");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        let bin_dir = data_dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let binary_name = "rex-test-fingerprint-plugin";
+        let script = bin_dir.join(binary_name);
+        let log = data_dir.join("events.log");
+        let script_body = |extra: &str| {
+            format!(
+                r#"#!/bin/sh
+echo start >> "{}"
+{}
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  [ -z "$id" ] && continue
+  case "$line" in
+    *'"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"api_version":"1","plugin":{{"id":"p","name":"P","version":"0.1.0"}}}}}}\n' "$id" ;;
+    *'"ui.get_view"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"id":"v","title":"Row","groups":[]}}}}\n' "$id" ;;
+    *'"shutdown"'*)
+      echo shutdown >> "{}"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":null}}\n' "$id"; exit 0 ;;
+    *)
+      printf '{{"jsonrpc":"2.0","id":%s,"error":{{"code":-32601,"message":"unknown"}}}}\n' "$id" ;;
+  esac
+done
+"#,
+                log.display(),
+                extra,
+                log.display()
+            )
+        };
+        std::fs::write(&script, script_body("")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        struct PathGuard(Option<std::ffi::OsString>);
+        impl Drop for PathGuard {
+            fn drop(&mut self) {
+                // SAFETY: this test prepends its own bin dir and restores PATH.
+                unsafe {
+                    match &self.0 {
+                        Some(path) => std::env::set_var("PATH", path),
+                        None => std::env::remove_var("PATH"),
+                    }
+                }
+            }
+        }
+        let old_path = std::env::var_os("PATH");
+        let new_path = match &old_path {
+            Some(path) => format!("{}:{}", bin_dir.display(), path.to_string_lossy()),
+            None => bin_dir.display().to_string(),
+        };
+        let _path_guard = {
+            // SAFETY: only this test prepends a bin dir; prior entries stay.
+            unsafe { std::env::set_var("PATH", &new_path) };
+            PathGuard(old_path)
+        };
+        std::fs::write(
+            plugin_dir.join("plugin.toml"),
+            format!(
+                r#"[plugin]
+id = "p"
+name = "P"
+version = "0.1.0"
+api_version = "2"
+
+[[plugin.views]]
+id = "v"
+title = "View"
+
+[entrypoint]
+command = "{}"
+
+[capabilities]
+ui_contributions = true
+"#,
+                binary_name
+            ),
+        )
+        .unwrap();
+        let mut fetcher =
+            RuntimeFetcher::new(data_dir.to_path_buf(), data_dir.join("database.sqlite"));
+        let context = ViewContext::default();
+        fetcher.fetch("p", "v", &context).expect("first fetch");
+        assert_eq!(log_lines(&log), ["start"]);
+
+        // Replace the plugin binary with different content/size: the host
+        // fingerprint (binary path + mtime + size) must notice and rebuild.
+        std::fs::write(&script, script_body("# binary changed")).unwrap();
+        fetcher.reload();
         fetcher.fetch("p", "v", &context).expect("rebuilt fetch");
         assert_eq!(log_lines(&log), ["start", "shutdown", "start"]);
     }
