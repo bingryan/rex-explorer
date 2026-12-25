@@ -16,6 +16,7 @@ pub mod blame;
 pub mod branch;
 pub mod commit;
 pub mod compare;
+pub mod conflict;
 pub mod diff;
 pub mod error;
 pub mod exec;
@@ -42,6 +43,11 @@ pub use commit::{CommitDetail, CommitPage, GitCommit, LogQuery, log_page, show};
 pub use compare::{
     BranchCompare, BranchComparePage, BranchCompareQuery, COMPARE_PAGE_SIZE, CompareTarget,
     compare, compare_changes, compare_commit_page, compare_with, head_oid, resolve_compare_ref,
+};
+pub use conflict::{
+    ConflictEntry, ConflictKind, MAX_MARKER_SCAN_BYTES, Side, SideLabels, conflict_entries,
+    delete_file, has_conflict_markers, keep_file, mark_resolved, resolve_delete, resolve_keep,
+    resolve_mark, resolve_side, side_labels, take_side,
 };
 pub use diff::{DiffPair, DiffSide, LoadedBlob, MAX_DIFF_BYTES, load_side, load_side_with_timeout};
 pub use error::GitError;

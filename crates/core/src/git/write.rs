@@ -117,7 +117,10 @@ fn commit_is_empty(ctx: &RepositoryContext, oid: &Oid, tree: &Oid) -> Result<boo
 }
 
 /// Re-validate every path and ensure it resolves under the repository root.
-fn validated_paths(ctx: &RepositoryContext, paths: &[RepoPath]) -> Result<Vec<OsString>, GitError> {
+pub(crate) fn validated_paths(
+    ctx: &RepositoryContext,
+    paths: &[RepoPath],
+) -> Result<Vec<OsString>, GitError> {
     if paths.is_empty() {
         return Err(failed("no paths specified"));
     }
