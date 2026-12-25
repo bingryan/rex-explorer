@@ -201,7 +201,13 @@ pub fn add_ignore_rule(
         let mode = None;
         write_atomic(&file, &updated, mode)?;
     }
-    let tracked_paths = tracked_paths_matching(repo, pattern)?;
+    let tracked_paths = match tracked_paths_matching(repo, pattern) {
+        Ok(paths) => paths,
+        Err(error) => {
+            eprintln!("rex-explorer: could not list tracked paths matching `{pattern}`: {error}");
+            Vec::new()
+        }
+    };
     Ok(AddOutcome {
         status: if present {
             AddStatus::AlreadyPresent

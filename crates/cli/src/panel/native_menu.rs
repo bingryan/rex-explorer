@@ -127,6 +127,43 @@ pub(crate) fn file_menu_job_for_target(
     })
 }
 
+/// Whether any directory between the tree root and `rel` is a symlink. A rule
+/// for such a row would describe the link target rather than the path Git
+/// tracks, so those rows get no ignore entries.
+fn path_through_symlinked_dir(root: &std::path::Path, rel: &str) -> bool {
+    let components: Vec<_> = std::path::Path::new(rel).components().collect();
+    let mut prefix = PathBuf::new();
+    for component in components.iter().take(components.len().saturating_sub(1)) {
+        prefix.push(component.as_os_str());
+        if let Ok(meta) = std::fs::symlink_metadata(root.join(&prefix))
+            && meta.file_type().is_symlink()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolve the repository containing the row itself and the row's path
+/// relative to that repository. A symlink row belongs to the repository
+/// containing the link, not the one its target points into.
+fn locate_file_ignore_target(root: &std::path::Path, row: &FileRow) -> Option<FileIgnoreTarget> {
+    let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let row_path = canonical_root.join(&row.rel);
+    let probe = if row.is_symlink {
+        row_path.parent()?
+    } else {
+        row_path.as_path()
+    };
+    let location = locate_worktree(probe)?;
+    let repo_relative = row_path.strip_prefix(&location.root).ok()?;
+    let path = RepoPath::new(repo_relative).ok()?;
+    Some(FileIgnoreTarget {
+        repo_root: location.root,
+        path,
+    })
+}
+
 /// Map a Tab3 worktree row target to its native menu job.
 pub(crate) fn worktree_menu_job_for_target(
     target: &PanelTarget,

@@ -6882,6 +6882,147 @@ fn file_menu_outside_a_git_repo_keeps_open_and_copy_path() {
 }
 
 #[test]
+fn file_menu_uses_nested_repository_for_rows_inside_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    std::fs::create_dir_all(root.join("nested/.git")).unwrap();
+    std::fs::write(root.join("outer.txt"), "x\n").unwrap();
+    std::fs::write(root.join("nested/inner.txt"), "x\n").unwrap();
+    let expanded: HashSet<String> = ["nested".to_string()].into_iter().collect();
+    let model = files_panel_model(root.clone(), &expanded);
+
+    let outer = match file_menu_job_for_target(
+        &PanelTarget::File {
+            rel: "outer.txt".into(),
+            is_dir: false,
+        },
+        &model,
+    )
+    .expect("outer row job")
+    {
+        NativeMenuJob::File {
+            ignore: Some(ignore),
+            ..
+        } => ignore,
+        other => panic!("expected File job with ignore, got {other:?}"),
+    };
+    assert_eq!(outer.repo_root, root);
+    assert_eq!(
+        outer.path,
+        rex_explorer_core::git::repo::RepoPath::new("outer.txt").unwrap()
+    );
+
+    let inner = match file_menu_job_for_target(
+        &PanelTarget::File {
+            rel: "nested/inner.txt".into(),
+            is_dir: false,
+        },
+        &model,
+    )
+    .expect("nested row job")
+    {
+        NativeMenuJob::File {
+            ignore: Some(ignore),
+            ..
+        } => ignore,
+        other => panic!("expected File job with ignore, got {other:?}"),
+    };
+    assert_eq!(inner.repo_root, root.join("nested"));
+    assert_eq!(
+        inner.path,
+        rex_explorer_core::git::repo::RepoPath::new("inner.txt").unwrap()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn file_menu_treats_symlinks_as_file_rules_and_skips_symlinked_ancestors() {
+    if !panel_git_available() {
+        return;
+    }
+    use rex_explorer_core::git::ignore::{
+        AddStatus, IgnoreKind, IgnoreTarget, add_ignore_rule, ignore_pattern,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    git_ok(&root, &["init", "-q", "-b", "main"]);
+    std::fs::create_dir_all(root.join("a/b")).unwrap();
+    std::fs::write(root.join("a/b/inner.txt"), "x\n").unwrap();
+    std::os::unix::fs::symlink("a/b", root.join("linkdir")).unwrap();
+    let expanded: HashSet<String> = ["linkdir".to_string()].into_iter().collect();
+    let model = files_panel_model(root.clone(), &expanded);
+
+    let link_job = file_menu_job_for_target(
+        &PanelTarget::File {
+            rel: "linkdir".into(),
+            is_dir: true,
+        },
+        &model,
+    )
+    .expect("symlink row job");
+    let ignore = match link_job {
+        NativeMenuJob::File {
+            is_dir,
+            is_symlink,
+            ignore,
+            ..
+        } => {
+            assert!(is_dir, "a directory symlink still folds as a directory");
+            assert!(is_symlink);
+            ignore.expect("symlink row ignore target")
+        }
+        other => panic!("expected File job, got {other:?}"),
+    };
+    assert_eq!(
+        file_ignore_options(&ignore.path, true, true, false),
+        vec![(IgnoreKind::File, "This file".to_string())]
+    );
+    let pattern = ignore_pattern(&ignore.path, IgnoreKind::File).unwrap();
+    assert_eq!(pattern, "/linkdir");
+    let ctx = rex_explorer_core::git::repo::discover(&root).unwrap();
+    let outcome = add_ignore_rule(&ctx, IgnoreTarget::RepoGitignore, &pattern).unwrap();
+    assert_eq!(outcome.status, AddStatus::Added);
+    assert!(
+        git_cmd(
+            &root,
+            &["check-ignore", "--no-index", "-q", "--", "linkdir"]
+        )
+        .status
+        .success(),
+        "rule {pattern} matches linkdir"
+    );
+
+    let child = file_menu_job_for_target(
+        &PanelTarget::File {
+            rel: "linkdir/inner.txt".into(),
+            is_dir: false,
+        },
+        &model,
+    )
+    .expect("row through symlinked dir job");
+    match child {
+        NativeMenuJob::File {
+            is_symlink, ignore, ..
+        } => {
+            assert!(!is_symlink);
+            assert!(
+                ignore.is_none(),
+                "rows through a symlinked directory get no ignore entries"
+            );
+        }
+        other => panic!("expected File job, got {other:?}"),
+    }
+    assert_eq!(
+        file_menu_items(None, false, false, false)
+            .iter()
+            .map(|item| item.title.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Open", "Copy path", "Cancel"]
+    );
+}
+
+#[test]
 fn file_menu_completion_routes_add_ignore_and_never_writes_from_the_sidebar() {
     let _lock = REX_BIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
