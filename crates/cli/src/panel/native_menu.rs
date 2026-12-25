@@ -11,10 +11,14 @@
 use std::path::PathBuf;
 
 use rex_explorer_core::registry::Registry;
+use rex_explorer_plugin_api::view::is_valid_view_id;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::*;
+
+/// Maximum plugin action choices offered in one picker.
+const MAX_ACTION_CHOICES: usize = 50;
 
 /// Tracks the panel dialog child so a pane exit or signal kills it instead of
 /// joining the dialog thread for up to five minutes.
@@ -939,7 +943,12 @@ fn plugin_action_dialog_completion(
     let mut choice_id = None;
     let mut input_value = None;
     if let Some(choices) = &action.choices {
-        let items: Vec<PickItem> = choices
+        let valid: Vec<&rex_explorer_plugin_api::ActionChoice> = choices
+            .iter()
+            .filter(|choice| is_valid_view_id(&choice.id))
+            .take(MAX_ACTION_CHOICES)
+            .collect();
+        let items: Vec<PickItem> = valid
             .iter()
             .map(|choice| {
                 let title = crate::render::sanitize_plugin_text(&choice.label);
@@ -956,8 +965,10 @@ fn plugin_action_dialog_completion(
         }
         let title = crate::render::sanitize_plugin_text(&action.label);
         match run_pick(tracker, bin, session, &title, "", &items) {
-            Ok(Some(choice)) => choice_id = Some(choice),
-            Ok(None) => return NativeMenuCompletion::empty(),
+            Ok(Some(choice)) if valid.iter().any(|item| item.id == choice) => {
+                choice_id = Some(choice);
+            }
+            Ok(_) => return NativeMenuCompletion::empty(),
             Err(failure) => return dialog_failure_completion(failure),
         }
     }

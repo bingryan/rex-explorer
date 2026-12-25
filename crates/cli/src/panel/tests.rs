@@ -7171,6 +7171,73 @@ fn tab4_dialogs_before_execute_run_choices_input_and_confirm_in_order() {
 }
 
 #[test]
+fn tab4_choices_validate_ids_cap_at_50_and_verify_the_pick() {
+    let (registry, _registry_dir) = test_panel_registry();
+    let rex_dir = tempfile::tempdir().unwrap();
+    let bin = menu_rex_script(rex_dir.path());
+    let run = |choices: Vec<rex_explorer_plugin_api::ActionChoice>, picked: &str| {
+        std::fs::write(rex_dir.path().join("pick"), format!(r#"{{"id":"{picked}"}}"#)).unwrap();
+        let action = rex_explorer_plugin_api::ViewAction {
+            id: "merge".to_string(),
+            label: "Merge".to_string(),
+            key: None,
+            confirm: None,
+            input: None,
+            choices: Some(choices),
+        };
+        run_native_menu_job_with_bin(
+            &registry,
+            bin.to_str().unwrap(),
+            Some("session:s"),
+            NativeMenuJob::PluginActionDialog {
+                plugin_id: "gh".to_string(),
+                view_id: "gh.prs".to_string(),
+                row_id: None,
+                action,
+            },
+        )
+    };
+    let choice = |id: &str| rex_explorer_plugin_api::ActionChoice {
+        id: id.to_string(),
+        label: id.to_string(),
+    };
+
+    // Invalid choice ids never reach the picker.
+    let done = run(vec![choice("bad id!"), choice("squash")], "squash");
+    assert!(matches!(
+        &done.effect,
+        Some(NativeMenuEffect::PluginActionArgs {
+            choice_id: Some(id),
+            ..
+        }) if id == "squash"
+    ));
+    let calls = std::fs::read_to_string(rex_dir.path().join("calls")).unwrap();
+    assert!(!calls.contains("bad id!"), "{calls}");
+
+    // A picker reply outside the offered list is dropped.
+    let _ = std::fs::remove_file(rex_dir.path().join("calls"));
+    let done = run(vec![choice("squash")], "forged");
+    assert_eq!(done.effect, None);
+
+    // At most 50 choices are offered; a pick beyond the cap is not valid.
+    let _ = std::fs::remove_file(rex_dir.path().join("calls"));
+    let many: Vec<_> = (0..60).map(|i| choice(&format!("c{i}"))).collect();
+    let done = run(many.clone(), "c50");
+    assert_eq!(done.effect, None, "choice 50 is beyond the cap");
+    let calls = std::fs::read_to_string(rex_dir.path().join("calls")).unwrap();
+    assert!(calls.contains("c49"), "kept through the 50th choice");
+    assert!(!calls.contains("c50"), "offered list is capped: {calls}");
+    let done = run(many, "c49");
+    assert!(matches!(
+        &done.effect,
+        Some(NativeMenuEffect::PluginActionArgs {
+            choice_id: Some(id),
+            ..
+        }) if id == "c49"
+    ));
+}
+
+#[test]
 fn tab4_menu_action_is_bound_to_view_and_keeps_confirm() {
     let (registry, _registry_dir) = test_panel_registry();
     let rex_dir = tempfile::tempdir().unwrap();
