@@ -566,6 +566,8 @@ pub struct ReflogState {
     pub error: Option<String>,
     pub reason: Option<String>,
     pub note: Option<String>,
+    /// Retry the next page even when the viewport is not near the end.
+    pub retry_load_more: bool,
     pub generation: Option<u64>,
 }
 
@@ -2529,6 +2531,14 @@ impl GitWorkspaceState {
         if *scroll >= len {
             *scroll = len - 1;
         }
+    }
+
+    /// Clear a load-more error and request the next page without reloading
+    /// page 0.
+    pub fn retry_reflog_load_more(&mut self) {
+        self.reflog.error = None;
+        self.reflog.loading_more = false;
+        self.reflog.retry_load_more = true;
     }
 
     /// Move the Reflog selection by `delta` entries. Returns whether the

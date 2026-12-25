@@ -3960,12 +3960,13 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                     ViewState::Reflog { scroll, .. } => *scroll,
                     _ => 0,
                 };
-                let near_end = list_near_end(
-                    crate::viewer::terminal_size(),
-                    render::reflog_list_height,
-                    scroll,
-                    state.reflog.entries.len(),
-                );
+                let near_end = state.reflog.retry_load_more
+                    || list_near_end(
+                        crate::viewer::terminal_size(),
+                        render::reflog_list_height,
+                        scroll,
+                        state.reflog.entries.len(),
+                    );
                 if near_end {
                     let skip = state.reflog.entries.len();
                     let key = (state.generation, ref_name.clone(), skip);
@@ -3980,6 +3981,7 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                     {
                         submitted_reflog = Some(key);
                         state.reflog.loading_more = true;
+                        state.reflog.retry_load_more = false;
                         query_redraw = true;
                     }
                 }
@@ -5584,6 +5586,11 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                                     action,
                                     Instant::now(),
                                 );
+                            } else if render::reflog_retry_at(
+                                &state, cols, rows, click.row, click.col,
+                            ) {
+                                state.retry_reflog_load_more();
+                                redraw = true;
                             } else if let Some(index) =
                                 render::reflog_row_at(&state, rows, click.row)
                                 && let ViewState::Reflog { selected, .. } = &mut state.view

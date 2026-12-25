@@ -6186,6 +6186,58 @@ pub fn reflog_ref_link_at(state: &GitWorkspaceState, cols: usize, row: usize, co
     col >= start && col < end
 }
 
+fn reflog_error_footer_layout(
+    state: &GitWorkspaceState,
+    cols: usize,
+    palette: Palette,
+) -> Option<(String, usize, usize)> {
+    let error = state.reflog.error.as_ref()?;
+    if state.reflog.entries.is_empty() {
+        return None;
+    }
+    let width = content_width(cols);
+    let pad = pad_len(cols);
+    let retry = "Retry";
+    let sep = " · ";
+    let suffix_len = chars_len(sep) + chars_len(retry);
+    let text = format!("error: {}", sanitize_terminal_line(error));
+    if width <= suffix_len {
+        let content = palette.notice(NoticeKind::Error, &truncate_plain(&text, width));
+        return Some((content, pad, pad));
+    }
+    let truncated = truncate_plain(&text, width - suffix_len);
+    let mut content = palette.notice(NoticeKind::Error, &truncated);
+    let mut col = pad + chars_len(&truncated);
+    content.push_str(&palette.dim(sep));
+    col += chars_len(sep);
+    content.push_str(&palette.accent(retry));
+    Some((content, col, col + chars_len(retry)))
+}
+
+/// Whether the Reflog load-more error footer's `Retry` link occupies
+/// `(row, col)`.
+pub fn reflog_retry_at(
+    state: &GitWorkspaceState,
+    cols: usize,
+    rows: usize,
+    row: usize,
+    col: usize,
+) -> bool {
+    if !matches!(state.view, ViewState::Reflog { .. }) {
+        return false;
+    }
+    let height = reflog_list_height(rows);
+    if height == 0 || row != REFLOG_LIST_START + height - 1 {
+        return false;
+    }
+    let Some((_, start, end)) =
+        reflog_error_footer_layout(state, cols, Palette::new(ColorDepth::None))
+    else {
+        return false;
+    };
+    col >= start && col < end
+}
+
 /// Row actions offered for the currently selected Reflog entry (`(action,
 /// label, enabled)`). A missing object only offers Copy SHA.
 pub fn reflog_action_list(state: &GitWorkspaceState) -> Vec<(ReflogAction, &'static str, bool)> {
@@ -6418,7 +6470,17 @@ fn reflog_body(
         };
         out.push((message, false));
     } else {
-        for offset in 0..list_height {
+        let footer = if list_height > 0 {
+            reflog_error_footer_layout(state, cols, palette)
+        } else {
+            None
+        };
+        let list_rows = if footer.is_some() {
+            list_height.saturating_sub(1)
+        } else {
+            list_height
+        };
+        for offset in 0..list_rows {
             if out.len() >= target {
                 break;
             }
@@ -6429,6 +6491,11 @@ fn reflog_body(
             } else {
                 out.push((String::new(), false));
             }
+        }
+        if let Some((content, _, _)) = footer
+            && out.len() < target
+        {
+            out.push((crate::viewer::clip_line(&content, width), false));
         }
     }
     while out.len() < target {
@@ -11451,6 +11518,7 @@ mod reflog_render_tests {
             error: None,
             reason: None,
             note: None,
+            retry_load_more: false,
             generation: Some(0),
         };
         state
@@ -11602,6 +11670,41 @@ mod reflog_render_tests {
                 _ => assert!(!*enabled, "{action:?} must be disabled for a non-commit"),
             }
         }
+    }
+
+    #[test]
+    fn reflog_load_more_error_renders_footer_with_retry() {
+        let mut state = reflog_state(Some(0));
+        state.reflog.error = Some("git failed".to_string());
+        state.reflog.has_more = true;
+        let cols = 120usize;
+        let row_count = 24usize;
+        let frame = render_frame(&state, cols, row_count, false);
+        let lines = rows(&frame);
+        let height = reflog_list_height(row_count);
+        let footer_row = REFLOG_LIST_START + height - 1;
+        let footer = lines[footer_row];
+        assert!(footer.contains("error: git failed"), "{footer:?}");
+        assert!(footer.contains("Retry"), "{footer:?}");
+        let retry_col = col_in(footer, "Retry");
+        assert!(reflog_retry_at(&state, cols, row_count, footer_row, retry_col));
+        assert!(!reflog_retry_at(
+            &state,
+            cols,
+            row_count,
+            footer_row,
+            retry_col + "Retry".len()
+        ));
+        let first = lines[REFLOG_LIST_START];
+        assert!(first.contains("HEAD@{0}"), "{first:?}");
+        let second = lines[REFLOG_LIST_START + 1];
+        assert!(second.contains("HEAD@{1}"), "{second:?}");
+
+        state.retry_reflog_load_more();
+        assert_eq!(state.reflog.error, None);
+        assert!(state.reflog.retry_load_more);
+        let frame = render_frame(&state, cols, row_count, false);
+        assert!(!frame.contains("Retry"), "{frame}");
     }
 
     #[test]
