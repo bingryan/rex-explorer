@@ -33,8 +33,8 @@ pub use ui::{
 };
 pub use view::{
     ActionChoice, ActionConfirm, ActionInput, DEFAULT_VIEW_REFRESH_SECS, InstalledView,
-    MAX_VIEW_ACTIONS, MAX_VIEW_BADGES_PER_ROW, MAX_VIEW_ID_CHARS, MAX_VIEW_ROWS,
-    MAX_VIEW_STRING_CHARS, MAX_VIEW_TITLE_CHARS, MIN_VIEW_REFRESH_SECS, PanePlacement, View,
-    ViewAction, ViewActionArgs, ViewBadge, ViewContext, ViewDeclaration, ViewEffect, ViewGroup,
-    ViewRemote, ViewRow, ViewTone, is_valid_view_id,
+    MAX_ACTION_CHOICES, MAX_VIEW_ACTIONS, MAX_VIEW_BADGES_PER_ROW, MAX_VIEW_ID_CHARS, MAX_VIEW_ROWS,
+    MAX_VIEW_STRING_CHARS, MAX_VIEW_TITLE_CHARS, MIN_VIEW_REFRESH_SECS, PanePlacement,
+    RESERVED_ACTION_KEYS, View, ViewAction, ViewActionArgs, ViewBadge, ViewContext, ViewDeclaration,
+    ViewEffect, ViewGroup, ViewRemote, ViewRow, ViewTone, is_reserved_action_key, is_valid_view_id,
 };

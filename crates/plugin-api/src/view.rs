@@ -23,6 +23,34 @@ pub const MAX_VIEW_ID_CHARS: usize = 128;
 pub const MIN_VIEW_REFRESH_SECS: u64 = 30;
 /// Default background refresh interval.
 pub const DEFAULT_VIEW_REFRESH_SECS: u64 = 120;
+/// Maximum choices offered by one action picker dialog.
+pub const MAX_ACTION_CHOICES: usize = 50;
+
+/// Single-character keys bound by the panel itself; plugin actions may not
+/// bind them.
+pub const RESERVED_ACTION_KEYS: &[char] = &[
+    'n', 't', 'f', 'r', 's', 'm', 'j', 'k', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
+    '\r', '\n', '\u{1b}',
+];
+
+/// Named keys bound by the panel itself (matched case-insensitively).
+const RESERVED_ACTION_KEY_NAMES: &[&str] = &[
+    "enter", "escape", "esc", "pageup", "pagedown", "up", "down",
+];
+
+/// True when a plugin action key collides with a host-bound panel key.
+pub fn is_reserved_action_key(key: &str) -> bool {
+    let mut chars = key.chars();
+    if let Some(ch) = chars.next()
+        && chars.next().is_none()
+    {
+        return RESERVED_ACTION_KEYS.contains(&ch);
+    }
+    let key = key.trim();
+    RESERVED_ACTION_KEY_NAMES
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(key))
+}
 
 /// `[A-Za-z0-9._:-]{1,128}`
 pub fn is_valid_view_id(id: &str) -> bool {
@@ -346,7 +374,15 @@ fn apply_action_limits(action: &mut ViewAction, warnings: &mut Vec<String>, view
     }
     truncate_chars(&mut action.label, MAX_VIEW_STRING_CHARS);
     if let Some(key) = &mut action.key {
-        truncate_chars(key, MAX_VIEW_STRING_CHARS);
+        if is_reserved_action_key(key) {
+            warnings.push(format!(
+                "view {view_id}: action {} key {:?} collides with a host key; key ignored",
+                action.id, key
+            ));
+            action.key = None;
+        } else {
+            truncate_chars(key, MAX_VIEW_STRING_CHARS);
+        }
     }
     if let Some(confirm) = &mut action.confirm {
         truncate_chars(&mut confirm.title, MAX_VIEW_TITLE_CHARS);

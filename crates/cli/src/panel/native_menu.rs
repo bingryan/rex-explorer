@@ -11,14 +11,11 @@
 use std::path::PathBuf;
 
 use rex_explorer_core::registry::Registry;
-use rex_explorer_plugin_api::view::is_valid_view_id;
+use rex_explorer_plugin_api::view::{MAX_ACTION_CHOICES, is_valid_view_id};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::*;
-
-/// Maximum plugin action choices offered in one picker.
-const MAX_ACTION_CHOICES: usize = 50;
 
 /// Tracks the panel dialog child so a pane exit or signal kills it instead of
 /// joining the dialog thread for up to five minutes.

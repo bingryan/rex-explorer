@@ -304,6 +304,57 @@ fn apply_limits_drops_invalid_ids_without_failing() {
 }
 
 #[test]
+fn reserved_host_keys_are_cleared_from_actions() {
+    let action = |id: &str, key: &str| ViewAction {
+        id: id.to_string(),
+        label: id.to_string(),
+        key: Some(key.to_string()),
+        confirm: None,
+        input: None,
+        choices: None,
+    };
+    let mut view = View {
+        id: "prs".to_string(),
+        title: "PRs".to_string(),
+        toolbar: vec![action("refresh", "r")],
+        groups: vec![ViewGroup {
+            id: "g".to_string(),
+            title: "Group".to_string(),
+            rows: vec![ViewRow {
+                id: "r1".to_string(),
+                title: "Row".to_string(),
+                subtitle: None,
+                badges: Vec::new(),
+                actions: vec![
+                    action("merge", "m"),
+                    action("open", "o"),
+                    action("digit", "3"),
+                    action("enter", "Enter"),
+                    action("esc", "\u{1b}"),
+                ],
+            }],
+        }],
+        empty_text: None,
+        error_text: None,
+    };
+    let warnings = view.apply_limits();
+    assert_eq!(view.toolbar[0].key, None, "host-bound r is rejected");
+    let actions = &view.groups[0].rows[0].actions;
+    assert_eq!(actions.len(), 5, "only the key is dropped, not the action");
+    for index in [0usize, 2, 3, 4] {
+        assert_eq!(actions[index].key, None, "action {index}");
+    }
+    assert_eq!(actions[1].key.as_deref(), Some("o"), "unbound key survives");
+    assert_eq!(warnings.len(), 5, "{warnings:?}");
+    for key in ["n", "t", "f", "r", "s", "m", "j", "k", "0", "9", "\r"] {
+        assert!(is_reserved_action_key(key), "{key:?}");
+    }
+    for key in ["o", "a", "O", "\\"] {
+        assert!(!is_reserved_action_key(key), "{key:?}");
+    }
+}
+
+#[test]
 fn manifest_v2_views_pane_launch_and_env_passthrough_parse_and_validate() {
     let toml = r#"
 env_passthrough = ["GH_TOKEN", "GITHUB_TOKEN"]
