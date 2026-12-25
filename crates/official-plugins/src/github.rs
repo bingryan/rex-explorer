@@ -18,7 +18,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{CommandResult, bin_from_env, bounded_tail, run_bounded};
+use crate::{
+    CommandResult, MAX_CAPTURE_BYTES, bin_from_env, bounded_tail, run_bounded, run_bounded_capped,
+};
 
 pub const GH_BIN_ENV: &str = "REX_EXPLORER_GH_BIN";
 pub const PLUGIN_DATA_DIR_ENV: &str = "REX_EXPLORER_PLUGIN_DATA_DIR";
@@ -38,7 +40,11 @@ const NO_REPO_HINT: &str = "Open a terminal in a GitHub repository";
 const NOT_GITHUB_HINT: &str = "Not a GitHub repository";
 
 const PR_JSON_FIELDS: &str = "number,title,author,headRefName,baseRefName,isDraft,reviewDecision,statusCheckRollup,labels,updatedAt,url,headRefOid,mergeable";
-const ISSUE_JSON_FIELDS: &str = "number,title,author,labels,assignees,updatedAt,url,comments";
+const ISSUE_JSON_FIELDS: &str = "number,title,author,labels,assignees,updatedAt,url";
+const PR_STATUS_JQ: &str =
+    "map(.statusCheckRollup = ([.statusCheckRollup[]? | {__typename, status, conclusion, state}]))";
+/// List output cap for large repositories (rollups on many PRs).
+const LIST_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Declared contributions: v2 views only, no palette actions or facts.
 pub fn contributions() -> Value {
@@ -430,7 +436,17 @@ fn run_gh(
     dir: Option<&Path>,
     timeout: Duration,
 ) -> Result<CommandResult, GhError> {
-    match run_bounded(bin, args, dir, &[], timeout, true) {
+    run_gh_with_cap(bin, args, dir, timeout, MAX_CAPTURE_BYTES)
+}
+
+fn run_gh_with_cap(
+    bin: &str,
+    args: &[String],
+    dir: Option<&Path>,
+    timeout: Duration,
+    capture_bytes: usize,
+) -> Result<CommandResult, GhError> {
+    match run_bounded_capped(bin, args, dir, &[], timeout, true, capture_bytes) {
         Ok(result) if result.timed_out => Err(GhError::Failed(format!(
             "gh timed out after {}s",
             timeout.as_secs()
@@ -500,6 +516,10 @@ fn list_args(kind: &str, repo: &Repo, mine: bool) -> Vec<String> {
         "--repo".to_string(),
         repo.slug(),
     ];
+    if kind == "pr" {
+        args.push("--jq".to_string());
+        args.push(PR_STATUS_JQ.to_string());
+    }
     if mine {
         args.push(
             if kind == "pr" {
@@ -522,7 +542,7 @@ fn fetch_list(
     mine: bool,
 ) -> Result<Vec<Value>, GhError> {
     let args = list_args(kind, repo, mine);
-    let result = run_gh(bin, &args, repo_root, FETCH_TIMEOUT)?;
+    let result = run_gh_with_cap(bin, &args, repo_root, FETCH_TIMEOUT, LIST_CAPTURE_BYTES)?;
     if result.stdout.trim().is_empty() {
         return Ok(Vec::new());
     }
@@ -853,22 +873,7 @@ fn issue_row(issue: &Value, now: DateTime<Utc>) -> Option<(Value, String)> {
     let title = issue.get("title").and_then(Value::as_str).unwrap_or("");
     let updated = issue.get("updatedAt").and_then(Value::as_str).unwrap_or("");
     let age = age_label(updated, now);
-    let comments = issue
-        .get("comments")
-        .map(|value| {
-            value
-                .as_array()
-                .map(Vec::len)
-                .or_else(|| value.as_u64().map(|count| count as usize))
-                .unwrap_or(0)
-        })
-        .unwrap_or(0);
-    let comment_label = if comments == 1 {
-        "1 comment".to_string()
-    } else {
-        format!("{comments} comments")
-    };
-    let mut subtitle_parts = vec![author_login(issue), comment_label];
+    let mut subtitle_parts = vec![author_login(issue)];
     if !age.is_empty() {
         subtitle_parts.push(age);
     }

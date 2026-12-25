@@ -182,7 +182,10 @@ unsafe extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
 }
 
-fn spawn_reader<R: Read + Send + 'static>(mut pipe: R) -> std::sync::mpsc::Receiver<String> {
+fn spawn_reader<R: Read + Send + 'static>(
+    mut pipe: R,
+    cap: usize,
+) -> std::sync::mpsc::Receiver<String> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut kept: Vec<u8> = Vec::new();
@@ -191,8 +194,8 @@ fn spawn_reader<R: Read + Send + 'static>(mut pipe: R) -> std::sync::mpsc::Recei
             match pipe.read(&mut chunk) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if kept.len() < MAX_CAPTURE_BYTES {
-                        let take = n.min(MAX_CAPTURE_BYTES - kept.len());
+                    if kept.len() < cap {
+                        let take = n.min(cap - kept.len());
                         kept.extend_from_slice(&chunk[..take]);
                     }
                     // Keep draining past the cap so the child never blocks on a
@@ -221,6 +224,27 @@ pub fn run_bounded(
     timeout: Duration,
     kill_on_timeout: bool,
 ) -> io::Result<CommandResult> {
+    run_bounded_capped(
+        bin,
+        args,
+        dir,
+        envs,
+        timeout,
+        kill_on_timeout,
+        MAX_CAPTURE_BYTES,
+    )
+}
+
+/// Same as [`run_bounded`] with an explicit per-stream capture cap.
+pub fn run_bounded_capped(
+    bin: &str,
+    args: &[String],
+    dir: Option<&Path>,
+    envs: &[(&str, &str)],
+    timeout: Duration,
+    kill_on_timeout: bool,
+    capture_bytes: usize,
+) -> io::Result<CommandResult> {
     let mut command = Command::new(bin);
     command
         .args(args)
@@ -240,8 +264,14 @@ pub fn run_bounded(
     }
     let mut child = command.spawn()?;
     let pid = child.id();
-    let stdout_rx = child.stdout.take().map(spawn_reader);
-    let stderr_rx = child.stderr.take().map(spawn_reader);
+    let stdout_rx = child
+        .stdout
+        .take()
+        .map(|pipe| spawn_reader(pipe, capture_bytes));
+    let stderr_rx = child
+        .stderr
+        .take()
+        .map(|pipe| spawn_reader(pipe, capture_bytes));
     let deadline = Instant::now() + timeout;
     let mut timed_out = false;
     let status = loop {

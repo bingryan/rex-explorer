@@ -246,8 +246,7 @@ fn issue_payload() -> String {
             "labels": [{ "name": "bug" }],
             "assignees": [],
             "updatedAt": ago_rfc3339(0, 2),
-            "url": "https://github.com/owner/repo/issues/10",
-            "comments": [{ "body": "a" }, { "body": "b" }, { "body": "c" }]
+            "url": "https://github.com/owner/repo/issues/10"
         }
     ])
     .to_string()
@@ -379,7 +378,8 @@ fn view_issues_mode_and_mine_toggle_args() {
     let row = &groups[0]["rows"][0];
     assert_eq!(row["title"], "#10 Issue with labels");
     let subtitle = row["subtitle"].as_str().unwrap();
-    assert!(subtitle.starts_with("erin · 3 comments · "), "{subtitle}");
+    assert!(subtitle.starts_with("erin · "), "{subtitle}");
+    assert!(!subtitle.contains("comment"), "{subtitle}");
     assert!(subtitle.ends_with('d'), "{subtitle}");
     assert_eq!(badge_texts(row), ["bug"]);
     let actions = row["actions"].as_array().unwrap();
@@ -389,9 +389,75 @@ fn view_issues_mode_and_mine_toggle_args() {
     let log = fs::read_to_string(&fixture.log).unwrap();
     assert!(log.contains("pr list"), "{log}");
     assert!(log.contains("--author @me"), "mine PR args: {log}");
+    assert!(log.contains("--jq"), "rollups are reduced with --jq: {log}");
     assert!(log.contains("issue list"), "{log}");
     assert!(log.contains("--assignee @me"), "mine issue args: {log}");
     assert!(log.contains("--repo github.com/owner/repo"), "{log}");
+    let issue_line = log
+        .lines()
+        .find(|line| line.starts_with("issue list"))
+        .expect("issue list invocation");
+    assert!(
+        !issue_line.contains("comments"),
+        "issue fields drop comments: {issue_line}"
+    );
+}
+
+#[test]
+fn view_parses_large_pr_rollups_past_the_default_capture_cap() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let mut prs = Vec::new();
+    for number in 1..=50u64 {
+        let checks: Vec<Value> = (0..15)
+            .map(|index| {
+                json!({
+                    "__typename": "CheckRun",
+                    "name": format!("check-{index}-with-a-fairly-long-workflow-name"),
+                    "status": "COMPLETED",
+                    "conclusion": "SUCCESS",
+                    "startedAt": "2026-01-01T00:00:00Z",
+                    "completedAt": "2026-01-01T00:01:00Z",
+                    "detailsUrl": "https://github.com/owner/repo/actions/runs/123456789/job/987654321"
+                })
+            })
+            .collect();
+        prs.push(json!({
+            "number": number,
+            "title": format!("Large PR {number}"),
+            "author": { "login": "alice" },
+            "headRefName": format!("feat/{number}"),
+            "baseRefName": "main",
+            "isDraft": false,
+            "reviewDecision": "APPROVED",
+            "statusCheckRollup": checks,
+            "labels": [],
+            "updatedAt": ago_rfc3339(1, 0),
+            "url": format!("https://github.com/owner/repo/pull/{number}"),
+            "headRefOid": "abc123",
+            "mergeable": "MERGEABLE"
+        }));
+    }
+    let payload = Value::Array(prs).to_string();
+    assert!(
+        payload.len() > 64 * 1024,
+        "fixture must exceed the old 64 KiB cap: {}",
+        payload.len()
+    );
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", payload);
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", "[]");
+
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    assert!(view["error_text"].is_null(), "{view}");
+    let rows: usize = view["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|group| group["rows"].as_array().unwrap().len())
+        .sum();
+    assert_eq!(rows, 50);
+    let row = row_by_id(&view, "pr-50");
+    assert!(badge_texts(row).contains(&"Checks passed"));
 }
 
 #[test]
