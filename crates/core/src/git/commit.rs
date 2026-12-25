@@ -479,20 +479,27 @@ fn non_empty_text(field: &str) -> Option<String> {
 fn parse_signature_output(raw: &[u8]) -> SignatureStatus {
     let text = String::from_utf8_lossy(raw);
     let fields: Vec<&str> = text.split('\0').collect();
-    if fields.len() != 4 {
+    if fields.len() != 5 {
         return SignatureStatus::unavailable();
     }
-    let validity = match fields[0].chars().next() {
-        Some('G') => SignatureValidity::Good,
-        Some('B') => SignatureValidity::Bad,
-        Some('U') => SignatureValidity::Unknown,
-        Some('X') => SignatureValidity::Expired,
-        Some('Y') => SignatureValidity::ExpiredKey,
-        Some('R') => SignatureValidity::Revoked,
-        Some('E') => SignatureValidity::CannotCheck,
-        Some('N') => SignatureValidity::None,
-        _ => SignatureValidity::CannotCheck,
+    let code = fields[0];
+    let mut chars = code.chars();
+    let validity = match (chars.next(), chars.next()) {
+        (Some('G'), None) => SignatureValidity::Good,
+        (Some('B'), None) => SignatureValidity::Bad,
+        (Some('U'), None) => SignatureValidity::Unknown,
+        (Some('X'), None) => SignatureValidity::Expired,
+        (Some('Y'), None) => SignatureValidity::ExpiredKey,
+        (Some('R'), None) => SignatureValidity::Revoked,
+        (Some('E'), None) => SignatureValidity::CannotCheck,
+        (Some('N'), None) => SignatureValidity::None,
+        _ => return SignatureStatus::unavailable(),
     };
+    if validity == SignatureValidity::Bad && fields[4].trim().is_empty() {
+        // A bad signature without verifier output is a silent verifier
+        // failure, not a verified bad signature.
+        return SignatureStatus::unavailable();
+    }
     SignatureStatus {
         validity,
         signer: non_empty_text(fields[1]),
@@ -505,11 +512,13 @@ fn parse_signature_output(raw: &[u8]) -> SignatureStatus {
 /// non-zero git exits, timeouts, or malformed output all map to
 /// [`SignatureValidity::CannotCheck`] — never an error.
 pub fn signature(ctx: &RepositoryContext, oid: &Oid) -> SignatureStatus {
-    let format = "--format=%G?%x00%GS%x00%GK%x00%GF";
-    let Ok((code, out, stderr)) = GitCommand::read(&ctx.root, ["log", "-1", format, oid.as_str()])
-        .timeout(TIMEOUT_QUERY)
-        .run_unchecked()
-    else {
+    let format = "--format=%G?%x00%GS%x00%GK%x00%GF%x00%GG";
+    let Ok((code, out, stderr)) = GitCommand::read(
+        &ctx.root,
+        ["log", "--no-show-signature", "-1", format, oid.as_str()],
+    )
+    .timeout(TIMEOUT_QUERY)
+    .run_unchecked() else {
         return SignatureStatus::unavailable();
     };
     if code != Some(0) || out.truncated {
@@ -555,14 +564,17 @@ mod signature_tests {
     use super::*;
 
     fn fields(code: &str, signer: &str, key: &str, fingerprint: &str) -> Vec<u8> {
-        format!("{code}\0{signer}\0{key}\0{fingerprint}\n").into_bytes()
+        format!("{code}\0{signer}\0{key}\0{fingerprint}\0\n").into_bytes()
+    }
+
+    fn output(code: &str, signer: &str, key: &str, fingerprint: &str, raw: &str) -> Vec<u8> {
+        format!("{code}\0{signer}\0{key}\0{fingerprint}\0{raw}\n").into_bytes()
     }
 
     #[test]
     fn maps_every_git_validity_code() {
         let cases = [
             ("G", SignatureValidity::Good),
-            ("B", SignatureValidity::Bad),
             ("U", SignatureValidity::Unknown),
             ("X", SignatureValidity::Expired),
             ("Y", SignatureValidity::ExpiredKey),
@@ -574,6 +586,25 @@ mod signature_tests {
         for (code, expected) in cases {
             let status = parse_signature_output(&fields(code, "", "", ""));
             assert_eq!(status.validity, expected, "code {code}");
+        }
+        let bad = parse_signature_output(&output("B", "", "", "", "BAD signature"));
+        assert_eq!(bad.validity, SignatureValidity::Bad);
+    }
+
+    #[test]
+    fn bad_signature_requires_verifier_output_and_code_is_one_char() {
+        let silent = parse_signature_output(&output("B", "", "", "", ""));
+        assert!(matches!(silent.validity, SignatureValidity::CannotCheck));
+        assert!(silent.signer.is_none());
+        let bad = parse_signature_output(&output("B", "", "", "", "BAD signature from KEY"));
+        assert_eq!(bad.validity, SignatureValidity::Bad);
+        for malformed in ["", "GG", "x", " G", "Good signature\nG"] {
+            let status = parse_signature_output(&fields(malformed, "", "", ""));
+            assert!(
+                matches!(status.validity, SignatureValidity::CannotCheck),
+                "malformed code {malformed:?} must be unavailable"
+            );
+            assert!(status.signer.is_none());
         }
     }
 

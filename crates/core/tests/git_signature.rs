@@ -165,3 +165,120 @@ fn ssh_signed_commit_is_good_with_allowed_signers_and_unknown_without() {
         "without allowed signers U/E is expected: {unchecked:?}"
     );
 }
+
+fn make_ssh_signed_repo(
+    tmp: &tempfile::TempDir,
+    allowed: Option<&str>,
+) -> Option<(
+    std::path::PathBuf,
+    rex_explorer_core::git::repo::RepositoryContext,
+    Oid,
+)> {
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    let key = tmp.path().join("id_ed25519");
+    let generated = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+        .arg(&key)
+        .output()
+        .ok()?;
+    if !generated.status.success() {
+        eprintln!("skipping: ssh-keygen failed");
+        return None;
+    }
+    let pubkey = std::fs::read_to_string(key.with_extension("pub")).ok()?;
+    let allowed_path = tmp.path().join("allowed_signers");
+    let content = match allowed {
+        Some(extra) => format!("test@example.com {} {extra}\n", pubkey.trim()),
+        None => format!("test@example.com {}\n", pubkey.trim()),
+    };
+    std::fs::write(&allowed_path, content).ok()?;
+    git_ok(&root, &["config", "gpg.format", "ssh"]);
+    git_ok(&root, &["config", "user.signingkey", key.to_str()?]);
+    git_ok(
+        &root,
+        &[
+            "config",
+            "gpg.ssh.allowedSignersFile",
+            allowed_path.to_str()?,
+        ],
+    );
+    std::fs::write(root.join("a.txt"), "a\n").ok()?;
+    git_ok(&root, &["add", "a.txt"]);
+    let committed = Command::new("git")
+        .current_dir(&root)
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-S",
+            "-q",
+            "-m",
+            "signed",
+        ])
+        .output()
+        .ok()?;
+    if !committed.status.success() {
+        eprintln!(
+            "skipping: git cannot create SSH-signed commits: {}",
+            String::from_utf8_lossy(&committed.stderr)
+        );
+        return None;
+    }
+    let oid = Oid::new(git_ok(&root, &["rev-parse", "HEAD"]).trim()).unwrap();
+    let ctx = discover(&root).ok()?;
+    Some((root, ctx, oid))
+}
+
+#[test]
+fn show_signature_config_cannot_turn_an_empty_allowed_signers_check_into_good() {
+    if !require_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let Some((root, ctx, oid)) = make_ssh_signed_repo(&tmp, Some("")) else {
+        return;
+    };
+    let allowed = tmp.path().join("allowed_signers");
+    std::fs::write(&allowed, "").unwrap();
+    git_ok(&root, &["config", "log.showSignature", "true"]);
+    let status = signature(&ctx, &oid);
+    assert_eq!(
+        status.validity,
+        SignatureValidity::Unknown,
+        "empty allowed signers with log.showSignature must stay Unknown: {status:?}"
+    );
+}
+
+#[test]
+fn failing_ssh_program_reports_unavailable_without_error() {
+    if !require_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let Some((root, ctx, oid)) = make_ssh_signed_repo(&tmp, None) else {
+        return;
+    };
+    let failing = tmp.path().join("failing-ssh");
+    std::fs::write(&failing, "#!/bin/sh\nexit 1\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&failing).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&failing, perms).unwrap();
+    }
+    git_ok(
+        &root,
+        &["config", "gpg.ssh.program", failing.to_str().unwrap()],
+    );
+    let status = signature(&ctx, &oid);
+    assert_eq!(
+        status.validity,
+        SignatureValidity::CannotCheck,
+        "failing ssh program must degrade to unavailable: {status:?}"
+    );
+}
