@@ -3897,6 +3897,12 @@ struct GraphHeaderLayout {
     sync: Vec<(SyncAction, usize, usize)>,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum GraphHeaderItem {
+    Action(GraphAction, &'static str, bool),
+    Sync(SyncAction),
+}
+
 fn graph_header_layout(
     state: &GitWorkspaceState,
     cols: usize,
@@ -3909,64 +3915,74 @@ fn graph_header_layout(
     let mut spans = Vec::new();
     let mut sync_spans = Vec::new();
     let mut col = pad;
-    let actions = graph_action_list(state);
-    let sync_actions = [
+    let mut reflog = None;
+    let mut items: Vec<GraphHeaderItem> = Vec::new();
+    for (action, label, enabled) in graph_action_list(state) {
+        if action == GraphAction::Reflog {
+            reflog = Some(GraphHeaderItem::Action(action, label, enabled));
+        } else {
+            items.push(GraphHeaderItem::Action(action, label, enabled));
+        }
+    }
+    for action in [
         SyncAction::Fetch,
         SyncAction::Pull,
         SyncAction::Push,
         SyncAction::FetchAll,
-    ];
-    let total = actions.len() + sync_actions.len();
-    let mut drawn = 0usize;
-    for (action, label, enabled) in &actions {
-        let len = chars_len(label);
-        let sep_len = if drawn + 1 < total { 3 } else { 0 };
-        if col + len + sep_len > max_col {
-            break;
-        }
-        spans.push((*action, col, col + len));
-        if *enabled {
-            if matches!(
-                action,
-                GraphAction::OpenDetails
-                    | GraphAction::Compare
-                    | GraphAction::NewBranch
-                    | GraphAction::Reflog
-            ) {
-                content.push_str(&palette.accent(label));
-            } else {
-                content.push_str(label);
-            }
-        } else {
-            content.push_str(&palette.dim(label));
-        }
-        col += len;
-        drawn += 1;
-        if drawn < total {
-            content.push_str(&palette.dim(" · "));
-            col += 3;
-        }
+    ] {
+        items.push(GraphHeaderItem::Sync(action));
     }
-    for action in sync_actions {
-        let label = action.label();
+    if let Some(item) = reflog {
+        items.push(item);
+    }
+    let mut drew_any = false;
+    for item in items {
+        let (label, enabled) = match item {
+            GraphHeaderItem::Action(_, label, enabled) => (label, enabled),
+            GraphHeaderItem::Sync(action) => (
+                action.label(),
+                sync_disabled_reason(state, action).is_none(),
+            ),
+        };
         let len = chars_len(label);
-        let sep_len = if drawn + 1 < total { 3 } else { 0 };
-        if col + len + sep_len > max_col {
+        let sep_len = if drew_any { 3 } else { 0 };
+        if col + sep_len + len > max_col {
             break;
         }
-        let enabled = sync_disabled_reason(state, action).is_none();
-        sync_spans.push((action, col, col + len));
-        if enabled {
-            content.push_str(&palette.accent(label));
-        } else {
-            content.push_str(&palette.dim(label));
+        if drew_any {
+            content.push_str(&palette.dim(" · "));
+            col += sep_len;
+        }
+        match item {
+            GraphHeaderItem::Action(action, _, _) => {
+                spans.push((action, col, col + len));
+                if enabled {
+                    if matches!(
+                        action,
+                        GraphAction::OpenDetails
+                            | GraphAction::Compare
+                            | GraphAction::NewBranch
+                            | GraphAction::Reflog
+                    ) {
+                        content.push_str(&palette.accent(label));
+                    } else {
+                        content.push_str(label);
+                    }
+                } else {
+                    content.push_str(&palette.dim(label));
+                }
+            }
+            GraphHeaderItem::Sync(action) => {
+                sync_spans.push((action, col, col + len));
+                if enabled {
+                    content.push_str(&palette.accent(label));
+                } else {
+                    content.push_str(&palette.dim(label));
+                }
+            }
         }
         col += len;
-        drawn += 1;
-        if drawn < total {
-            content.push_str(&palette.dim(" · "));
-            col += 3;
-        }
+        drew_any = true;
     }
     GraphHeaderLayout {
         content,
@@ -11742,6 +11758,56 @@ mod reflog_render_tests {
         assert!(actions.contains("Reflog"), "{actions:?}");
         assert_eq!(
             graph_action_at(&state, 140, GRAPH_ACTIONS_ROW, col_in(actions, "Reflog")),
+            Some(GraphAction::Reflog)
+        );
+    }
+
+    #[test]
+    fn graph_toolbar_keeps_sync_links_visible_and_drops_reflog_first() {
+        let repo = RepositoryContext {
+            root: PathBuf::from("/tmp/myrepo"),
+            git_dir: PathBuf::from("/tmp/myrepo/.git"),
+            head: Head::Branch("main".to_string()),
+            upstream: None,
+        };
+        let state = GitWorkspaceState::with_view(
+            repo,
+            ViewState::Graph {
+                selected: None,
+                top: 0,
+            },
+        );
+        for content_cols in 87..=95 {
+            let cols = content_cols + 4;
+            let frame = render_frame(&state, cols, 24, false);
+            let actions = rows(&frame)[GRAPH_ACTIONS_ROW];
+            for label in ["Fetch", "Pull", "Push", "Fetch all"] {
+                assert!(
+                    actions.contains(label),
+                    "content {content_cols}: missing {label:?} in {actions:?}"
+                );
+            }
+            assert!(
+                !actions.contains("Reflog"),
+                "content {content_cols}: Reflog should drop first in {actions:?}"
+            );
+            let push_col = col_in(actions, "Push");
+            assert_eq!(
+                graph_sync_action_at(&state, cols, GRAPH_ACTIONS_ROW, push_col),
+                Some(SyncAction::Push)
+            );
+            let fetch_all_col = col_in(actions, "Fetch all");
+            assert_eq!(
+                graph_sync_action_at(&state, cols, GRAPH_ACTIONS_ROW, fetch_all_col),
+                Some(SyncAction::FetchAll)
+            );
+        }
+        let cols = 96 + 4;
+        let frame = render_frame(&state, cols, 24, false);
+        let actions = rows(&frame)[GRAPH_ACTIONS_ROW];
+        assert!(actions.contains("Reflog"), "{actions:?}");
+        assert_eq!(
+            graph_action_at(&state, cols, GRAPH_ACTIONS_ROW, col_in(actions, "Reflog")),
             Some(GraphAction::Reflog)
         );
     }
