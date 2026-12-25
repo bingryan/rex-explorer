@@ -1548,41 +1548,57 @@ fn load_diff(
 
 /// One background reader thread per pane; reads never run on the render
 /// loop. The writer is separate, so reads keep working during writes.
-/// Blame runs on its own worker so a slow blame never delays other reads.
+/// Blame and filtered graph pages run on their own workers so a slow query
+/// never delays other reads.
 pub struct GitReader {
     tx: mpsc::Sender<ReadJob>,
     blame_tx: mpsc::Sender<ReadJob>,
+    graph_tx: mpsc::Sender<ReadJob>,
     rx: mpsc::Receiver<ReadResult>,
 }
 
 impl GitReader {
     pub fn spawn() -> Self {
+        Self::spawn_with(run_read_job)
+    }
+
+    fn spawn_with<F>(runner: F) -> Self
+    where
+        F: Fn(ReadJob) -> ReadResult + Send + Sync + 'static,
+    {
+        let runner = std::sync::Arc::new(runner);
         let (tx, job_rx) = mpsc::channel::<ReadJob>();
         let (blame_tx, blame_job_rx) = mpsc::channel::<ReadJob>();
+        let (graph_tx, graph_job_rx) = mpsc::channel::<ReadJob>();
         let (result_tx, rx) = mpsc::channel::<ReadResult>();
-        let normal_results = result_tx.clone();
-        std::thread::spawn(move || {
-            while let Ok(job) = job_rx.recv() {
-                if normal_results.send(run_read_job(job)).is_err() {
-                    break;
+        let spawn_worker = |job_rx: mpsc::Receiver<ReadJob>, runner: std::sync::Arc<F>| {
+            let results = result_tx.clone();
+            std::thread::spawn(move || {
+                while let Ok(job) = job_rx.recv() {
+                    if results.send(runner(job)).is_err() {
+                        break;
+                    }
                 }
-            }
-        });
-        std::thread::spawn(move || {
-            while let Ok(job) = blame_job_rx.recv() {
-                if result_tx.send(run_read_job(job)).is_err() {
-                    break;
-                }
-            }
-        });
-        Self { tx, blame_tx, rx }
+            });
+        };
+        spawn_worker(job_rx, std::sync::Arc::clone(&runner));
+        spawn_worker(blame_job_rx, std::sync::Arc::clone(&runner));
+        spawn_worker(graph_job_rx, runner);
+        Self {
+            tx,
+            blame_tx,
+            graph_tx,
+            rx,
+        }
     }
 
     pub fn submit(&self, job: ReadJob) -> bool {
-        if matches!(job, ReadJob::Blame { .. }) {
-            self.blame_tx.send(job).is_ok()
-        } else {
-            self.tx.send(job).is_ok()
+        match &job {
+            ReadJob::Blame { .. } => self.blame_tx.send(job).is_ok(),
+            ReadJob::GraphPage { filter, .. } if filter.is_active() => {
+                self.graph_tx.send(job).is_ok()
+            }
+            _ => self.tx.send(job).is_ok(),
         }
     }
 
@@ -5999,6 +6015,67 @@ mod tests {
                 scroll: 0,
             },
         )
+    }
+
+    #[test]
+    fn slow_filtered_graph_page_does_not_delay_changes_reads() {
+        let repo = || RepositoryContext {
+            root: PathBuf::from("/tmp/test-repo"),
+            git_dir: PathBuf::from("/tmp/test-repo/.git"),
+            head: Head::Branch("main".into()),
+            upstream: None,
+        };
+        let reader = GitReader::spawn_with(|job| match job {
+            ReadJob::GraphPage {
+                generation,
+                repo,
+                skip,
+                ..
+            } => {
+                std::thread::sleep(Duration::from_millis(600));
+                ReadResult::GraphPage {
+                    generation,
+                    repo_root: repo.root,
+                    skip,
+                    result: Err(GraphPageError::Failed("slow".into())),
+                }
+            }
+            ReadJob::Changes { generation, repo } => ReadResult::Changes {
+                generation,
+                repo_root: repo.root,
+                result: Err("fast".into()),
+            },
+            other => panic!("unexpected job: {other:?}"),
+        });
+        let cancel = CancelToken::new();
+        assert!(reader.submit(ReadJob::GraphPage {
+            generation: 1,
+            repo: repo(),
+            skip: 0,
+            limit: 200,
+            filter: GraphFilter {
+                author: Some("Ada".into()),
+                ..Default::default()
+            },
+            cancel,
+        }));
+        assert!(reader.submit(ReadJob::Changes {
+            generation: 1,
+            repo: repo(),
+        }));
+        let started = Instant::now();
+        let result = reader
+            .recv_timeout(Duration::from_millis(300))
+            .expect("changes result must not wait for the filtered graph page");
+        assert!(
+            matches!(result, ReadResult::Changes { .. }),
+            "expected Changes result, got {result:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "changes read was delayed: {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

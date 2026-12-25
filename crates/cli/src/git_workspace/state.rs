@@ -1081,6 +1081,9 @@ impl GitWorkspaceState {
 
     /// Switch to another repository: the Back stack no longer applies.
     pub fn switch_repo(&mut self, repo: RepositoryContext) {
+        if let Some(token) = self.graph.cancel.take() {
+            token.cancel();
+        }
         self.repo = repo;
         self.generation = self.generation.wrapping_add(1);
         self.back.clear();
@@ -3854,5 +3857,35 @@ mod worktree_agent_canonical_tests {
             .insert(canonical.clone(), link.clone());
         assert_eq!(state.worktree_agent(&variant), Some(&link));
         assert_eq!(state.worktree_agent(&canonical), Some(&link));
+    }
+}
+
+#[cfg(test)]
+mod cancel_tests {
+    use super::*;
+
+    fn repo(name: &str) -> RepositoryContext {
+        RepositoryContext {
+            root: PathBuf::from("/tmp").join(name),
+            git_dir: PathBuf::from("/tmp").join(name).join(".git"),
+            head: Head::Branch("main".to_string()),
+            upstream: None,
+        }
+    }
+
+    #[test]
+    fn switching_repo_cancels_an_in_flight_graph_search() {
+        let mut state = GitWorkspaceState::with_view(
+            repo("first"),
+            ViewState::Graph {
+                selected: None,
+                top: 0,
+            },
+        );
+        let token = CancelToken::new();
+        state.graph.cancel = Some(token.clone());
+        state.switch_repo(repo("second"));
+        assert!(token.is_cancelled());
+        assert!(state.graph.cancel.is_none());
     }
 }

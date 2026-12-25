@@ -2256,6 +2256,23 @@ fn cancel_graph_search(state: &mut GitWorkspaceState) -> bool {
     true
 }
 
+/// Cancel an in-flight graph page when the Graph view is no longer showing.
+fn cancel_graph_when_hidden(
+    state: &mut GitWorkspaceState,
+    submitted_graph: &mut Option<(u64, usize)>,
+) {
+    if matches!(state.view, ViewState::Graph { .. }) {
+        return;
+    }
+    if let Some(token) = state.graph.cancel.take() {
+        token.cancel();
+    }
+    if submitted_graph.take().is_some() {
+        state.graph.loading = false;
+        state.graph.loading_more = false;
+    }
+}
+
 fn perform_graph_action(
     state: &mut GitWorkspaceState,
     action: render::GraphAction,
@@ -4137,6 +4154,7 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                 state.resolve_reflog_selection();
             }
         }
+        cancel_graph_when_hidden(&mut state, &mut submitted_graph);
         if matches!(state.view, ViewState::Graph { .. })
             && submitted_graph.is_some_and(|(generation, _)| generation != state.generation)
         {
@@ -7104,6 +7122,33 @@ mod tests {
         assert!(failed);
         assert_eq!(state.changes.error.as_deref(), Some("status timed out"));
         assert!(state.changes.status.is_some(), "last good data kept");
+    }
+
+    #[test]
+    fn leaving_graph_view_cancels_the_in_flight_page() {
+        let mut state = test_state();
+        state.view = ViewState::Graph {
+            selected: None,
+            top: 0,
+        };
+        state.graph.loading = true;
+        let token = CancelToken::new();
+        state.graph.cancel = Some(token.clone());
+        let mut submitted = Some((state.generation, 0));
+        cancel_graph_when_hidden(&mut state, &mut submitted);
+        assert!(!token.is_cancelled(), "still on Graph must keep the read");
+        assert!(submitted.is_some());
+
+        state.view = ViewState::Changes {
+            filter: ChangesFilter::All,
+            selected: None,
+            scroll: 0,
+        };
+        cancel_graph_when_hidden(&mut state, &mut submitted);
+        assert!(token.is_cancelled(), "leaving Graph must cancel the read");
+        assert!(submitted.is_none());
+        assert!(!state.graph.loading);
+        assert!(!state.graph.loading_more);
     }
 
     #[test]
