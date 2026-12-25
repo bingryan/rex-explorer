@@ -288,6 +288,11 @@ pub fn log_page_with_cancel(
     if query.all {
         args.push("--all".into());
     }
+    if !query.paths.is_empty() {
+        // With pathspec history simplification Git only honors rewritten
+        // parents in `%P` when `--parents` is passed.
+        args.push("--parents".into());
+    }
     if let Some(author) = &query.author {
         args.push("--regexp-ignore-case".into());
         args.push("--fixed-strings".into());
@@ -325,6 +330,16 @@ pub fn log_page_with_cancel(
     let mut commits = parse_log_output(&out.stdout)?;
     let has_more = commits.len() > query.limit;
     commits.truncate(query.limit);
+    if query.paths.is_empty() && query.has_filters() {
+        // Author/date/pickaxe filters limit commits without rewriting
+        // parents. Drop parents outside the loaded page so the lane builder
+        // never waits on commits that can never arrive.
+        let loaded: std::collections::HashSet<Oid> =
+            commits.iter().map(|commit| commit.id.clone()).collect();
+        for commit in &mut commits {
+            commit.parents.retain(|parent| loaded.contains(parent));
+        }
+    }
     Ok(CommitPage {
         commits,
         refs: all_refs,

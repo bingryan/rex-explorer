@@ -4,7 +4,7 @@ use std::process::Command;
 
 use git_fixtures::*;
 use rex_explorer_core::git::commit::{LogQuery, log_page, validate_filter_date};
-use rex_explorer_core::git::repo::{RepoPath, discover};
+use rex_explorer_core::git::repo::{Oid, RepoPath, discover};
 
 fn require_git() -> bool {
     if git_available() {
@@ -518,4 +518,89 @@ fn combined_filters_and_paging_stitch_without_gaps() {
     }
     assert_eq!(pages, 3);
     assert_eq!(stitched, expected_newest_first);
+}
+
+#[test]
+fn filtered_history_rewrites_or_drops_parents_so_lanes_stay_narrow() {
+    if !require_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    init_empty_repo(root);
+    let mut f1 = Vec::new();
+    let mut t = 1_704_067_200i64;
+    for index in 0..6 {
+        let file = if index % 2 == 0 { "f1.txt" } else { "f2.txt" };
+        let author = if index % 2 == 0 { "Ada" } else { "Bob" };
+        let oid = commit_file_as(
+            root,
+            file,
+            &format!("content {index}\n"),
+            &format!("commit {index}"),
+            t,
+            Some((author, &format!("{author}@example.com"))),
+        );
+        if index % 2 == 0 {
+            f1.push(oid);
+        }
+        t += 60;
+    }
+    let ctx = discover(root).unwrap();
+
+    let path_page = log_page(
+        &ctx,
+        LogQuery {
+            all: true,
+            paths: vec![RepoPath::new("f1.txt").unwrap()],
+            ..LogQuery::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        ids(&path_page),
+        f1.iter().rev().cloned().collect::<Vec<_>>()
+    );
+    assert_eq!(
+        path_page.commits[0].parents,
+        vec![Oid::new(&f1[1]).unwrap()],
+        "path filter must report rewritten parents"
+    );
+    assert_eq!(
+        path_page.commits[1].parents,
+        vec![Oid::new(&f1[0]).unwrap()]
+    );
+    assert!(path_page.commits[2].parents.is_empty());
+    let mut path_builder = rex_explorer_core::git::graph::GraphBuilder::new();
+    let path_rows = path_builder.rows(&path_page.commits);
+    assert!(
+        path_rows.iter().all(|row| row.cells.len() <= 1),
+        "path-filtered lane must stay a straight chain: {path_rows:?}"
+    );
+    assert!(path_builder.lane_count() <= 1);
+
+    let author_page = log_page(
+        &ctx,
+        LogQuery {
+            all: true,
+            author: Some("Ada".into()),
+            ..LogQuery::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(author_page.commits.len(), 3);
+    assert!(
+        author_page
+            .commits
+            .iter()
+            .all(|commit| commit.parents.is_empty()),
+        "parents outside the loaded filtered set are dropped"
+    );
+    let mut author_builder = rex_explorer_core::git::graph::GraphBuilder::new();
+    let author_rows = author_builder.rows(&author_page.commits);
+    assert!(
+        author_rows.iter().all(|row| row.cells.len() <= 1),
+        "author-filtered history must not grow lanes: {author_rows:?}"
+    );
+    assert!(author_builder.lane_count() <= 1);
 }
