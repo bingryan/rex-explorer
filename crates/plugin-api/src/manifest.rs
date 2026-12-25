@@ -65,7 +65,11 @@ pub fn is_valid_env_passthrough_name(name: &str) -> bool {
     if ENV_PASSTHROUGH_DENYLIST.contains(&name) {
         return false;
     }
-    if name.starts_with("LD_") || name.starts_with("DYLD_") || name.starts_with("GIT_CONFIG_") {
+    if name.starts_with("LD_")
+        || name.starts_with("DYLD_")
+        || name.starts_with("GIT_CONFIG_")
+        || name.starts_with("REX_EXPLORER_")
+    {
         return false;
     }
     true
