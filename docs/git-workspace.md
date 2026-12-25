@@ -122,18 +122,24 @@ Conflicted rows replace Stage/Unstage/Discard with kind-specific actions:
 - Both sides present (`UU`, `AA`): `Keep <ours>`, `Keep <theirs>`,
   `Mark resolved`. `Keep …` is a non-danger confirmation that replacing
   the working-tree file with that side loses manual edits; `Mark resolved`
-  confirms when the file still has conflict markers.
+  confirms when the file still has (or may have, for binary/oversized files)
+  conflict markers; `Keep file` refuses a missing working-tree file with
+  `file is missing — use Delete file`.
 - One side deleted/added (`DU`, `UD`, `AU`, `UA`): `Keep file` and
   `Delete file` (danger confirmation). Both deleted (`DD`): `Delete file`.
 - Every conflict whose file exists offers `Open in editor`.
 - Side labels come from the in-progress operation: merge uses the current
-  branch and `MERGE_HEAD`'s branch (from `MERGE_MSG` or `git name-rev`) or
-  short SHA; rebase uses the upstream being rebased onto and the replayed
+  branch and `MERGE_HEAD`'s branch (from `MERGE_MSG` or `git name-rev`,
+  preferring the remote-tracking ref for `git pull`'s `of <url>` message)
+  or short SHA; rebase uses the upstream being rebased onto (upstream of
+  `head-name`, remote-tracking ref, then local branch) and the replayed
   branch from `head-name` (so ours is the upstream, theirs is your commit);
-  cherry-pick/revert uses the current branch and the picked commit's short
-  SHA + subject. Labels are truncated in the middle at 24 characters, and
-  fall back to `ours` / `theirs` when no operation is in progress (for
-  example after `stash pop` or `checkout -m`).
+  cherry-pick uses the current branch and the picked commit's short SHA +
+  subject, revert labels theirs `revert <short sha> <subject>`. With no
+  operation in progress (`stash pop`/`apply`, `checkout -m`) ours is
+  `HEAD (<branch>)` and theirs is `local changes`; keeping HEAD warns that
+  your uncommitted changes in this file are discarded. Labels are truncated
+  in the middle at 24 characters, and equal labels get short SHAs appended.
 - `o` keeps the ours side, `O` keeps the theirs side, `a` marks resolved,
   `e` opens the editor, and `m` or right-click opens the full conflict menu
   (`Keep …`, `Mark resolved`, `Open in editor`). On one-sided conflicts the
@@ -148,8 +154,12 @@ Conflicted rows replace Stage/Unstage/Discard with kind-specific actions:
 - `Open in editor` runs `$VISUAL` or `$EDITOR` (first non-empty usable
   value; split on whitespace without a shell; the first word must resolve
   on PATH) with the absolute file path in a Rex split beside the workspace,
-  cwd = worktree root, label `edit <file>`. With neither set it opens the
-  existing read-only Blob view and shows `set $EDITOR to edit here`.
+  cwd = worktree root, label `edit <file>`. With no usable editor
+  (unset or unresolvable) it shows `no usable $VISUAL/$EDITOR` and opens
+  the working-tree file in the read-only viewer split (`rex-explorer view
+  --diff --root <root> <path>`); a missing working-tree file shows a notice
+  only. A conflict action whose kind changed since render aborts with
+  `conflict changed — review again` and refreshes.
 
 ### File Diff
 
@@ -464,7 +474,7 @@ Global workspace keys (pane focused):
 | `Esc` in File Diff | Clear the line selection when non-empty, otherwise close |
 | `o` / `O` | On a conflicted row: keep the ours / theirs side (one-sided conflicts keep the file or delete it according to which side is missing) |
 | `a` on a conflicted row | Mark resolved (still selects the current hunk in non-conflicted File Diff views) |
-| `e` on a conflicted row | Open in `$VISUAL` / `$EDITOR`, or fall back to the read-only Blob view |
+| `e` on a conflicted row | Open in `$VISUAL` / `$EDITOR`, or open the working file in the read-only viewer split |
 | `m` on a conflicted row | Full conflict menu (keep sides/file, delete, mark resolved, open in editor) |
 | `s` | Stage (Changes/File Diff): in File Diff, selected lines or the hunk under the cursor when patchable; whole-file link otherwise |
 | `u` | Unstage (Changes/File Diff), same hunk/selection rule |
@@ -494,7 +504,7 @@ layer; title controls minimize, maximize/restore, and close.
 | Discard hunk or lines | Danger confirmation lists the selected changed lines that will be lost; applies `git apply --reverse --recount` on stdin | Cancel first; stale-diff hash guard; `--check` first; never touches untracked files |
 | Discard | Confirmation names the file count, detail says untracked files are not affected | `restore --worktree` on tracked paths only; untracked/unknown paths refused; `git clean` never called |
 | Keep ours / Keep theirs / Keep file / Delete file / Mark resolved | Kind-specific buttons, `o`/`O`/`a`, or the `m`/right-click menu; `Keep …` confirms manual edits are lost, `Delete file` is a danger confirmation, `Mark resolved` warns while markers remain | Under the repository lock; HEAD and unmerged-index fingerprint captured at dialog open are re-checked (`HEAD changed, confirm again` / `conflicts changed, refresh and try again`); `checkout --ours\|--theirs -- <path>`, `add -- <path>`, `rm -- <path>`; paths after `--`; never `--force` or `git clean` |
-| Open in editor | `$VISUAL` then `$EDITOR` (whitespace split, no shell; first word must resolve on PATH) launched in a Rex split beside the workspace with the absolute path and cwd = worktree root | Read-only fallback Blob view with `set $EDITOR to edit here` when no usable editor is set |
+| Open in editor | `$VISUAL` then `$EDITOR` (whitespace split, no shell; first word must resolve on PATH) launched in a Rex split beside the workspace with the absolute path and cwd = worktree root | Working-tree file opens in the read-only viewer split with `no usable $VISUAL/$EDITOR` when no usable editor is set; missing file shows a notice only |
 | Commit | Message input (empty message does nothing) → confirmation naming staged count and subject; hooks run | `commit --cleanup=whitespace -F -`; nothing staged fails before writing |
 | Amend | Message input prefilled with HEAD's full message → confirmation naming the commit, staged files, and detached warning | `commit --amend --no-reset-author --cleanup=whitespace -F -`; hidden for unborn/merge/in-progress; disabled when pushed/tagged; re-checks HEAD, staged set, detached state, publish state and in-progress under the lock |
 | Revert / Cherry-pick | Confirmation naming subject and short SHA; a merge commit first asks for the mainline parent (`explorer_git_pick`) | `--no-edit`; refused while another operation is in progress or a dialog is open |

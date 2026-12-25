@@ -612,6 +612,30 @@ pub fn open_in_viewer(
 /// panel in the action's window when there is one (reusing the viewer or
 /// opening it exactly as a panel click does); without a panel it splits a
 /// viewer beside the action's block and leaves the terminal in place.
+/// Open a working-tree file in a new read-only viewer split beside `anchor`.
+/// This is the same `rex-explorer view --diff --root <root> <path>` launch
+/// the panel viewer uses.
+pub(crate) fn open_working_file_in_viewer(
+    root: &std::path::Path,
+    path: &std::path::Path,
+    session: &str,
+    anchor: &str,
+    rex: &str,
+) -> Option<String> {
+    let path = root.join(path);
+    let exe = std::env::current_exe().ok()?;
+    launch_viewer_block(&ViewerLaunch {
+        rex,
+        session,
+        anchor,
+        split: "right",
+        ratio: "50",
+        root,
+        path: &path,
+        exe: &exe,
+    })
+}
+
 pub fn open_file_in_viewer(
     root: &std::path::Path,
     rel: &str,

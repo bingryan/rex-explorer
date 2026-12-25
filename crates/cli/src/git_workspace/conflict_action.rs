@@ -7,11 +7,11 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use rex_explorer_core::git::conflict::{self, ConflictKind, Side, SideLabels};
+use rex_explorer_core::git::conflict::{ConflictKind, Side, SideLabels};
 use rex_explorer_core::git::repo::RepoPath;
 
 use super::ops::{self, ConfirmRequest, PickRequest};
-use super::state::{GitWorkspaceState, ViewState};
+use super::state::GitWorkspaceState;
 
 /// Stable menu id for the editor action.
 pub const EDITOR_PICK_ID: &str = "editor";
@@ -177,15 +177,19 @@ pub fn confirm_request(
     path: &RepoPath,
     action: &ConflictWriteKind,
     markers_present: bool,
+    labels: &SideLabels,
 ) -> Option<ConfirmRequest> {
     let path_text = crate::render::sanitize_terminal_line(&path.display_lossy());
     match action {
-        ConflictWriteKind::TakeSide { side_label, .. } => Some(ConfirmRequest {
+        ConflictWriteKind::TakeSide { side, side_label } => Some(ConfirmRequest {
             title: format!("Keep {side_label} in {path_text}?"),
-            detail: Some(
+            detail: Some(if *side == Side::Ours && labels.is_local_changes() {
+                "This replaces the working-tree file with HEAD; your uncommitted changes in this file are discarded."
+                    .to_string()
+            } else {
                 "This replaces the working-tree file with that side; your manual edits in it are lost."
-                    .to_string(),
-            ),
+                    .to_string()
+            }),
             confirm: format!("Keep {side_label}"),
             danger: false,
         }),
@@ -275,26 +279,50 @@ pub fn resolve_editor_command(
     None
 }
 
-fn open_read_only_fallback(state: &mut GitWorkspaceState, path: &RepoPath, now: Instant) -> bool {
-    ops::show_notice(state, false, "set $EDITOR to edit here", now);
-    let head = state
-        .changes
-        .head_oid
-        .clone()
-        .or_else(|| conflict::conflict_head_oid(&state.repo).ok().flatten());
-    if let Some(rev) = head {
-        state.push_view(ViewState::Blob {
-            rev,
-            path: path.clone(),
-            scroll: 0,
-        });
+fn open_read_only_fallback(
+    state: &mut GitWorkspaceState,
+    session: &str,
+    path: &RepoPath,
+    rex_bin: &str,
+    now: Instant,
+) -> bool {
+    let absolute = state.repo.root.join(path.as_path());
+    if !absolute.is_file() {
+        ops::show_notice(state, false, "file is missing — use Delete file", now);
+        return true;
+    }
+    ops::show_notice(state, false, "no usable $VISUAL/$EDITOR", now);
+    let Some(anchor) = state.block_id.clone() else {
+        ops::show_notice(
+            state,
+            false,
+            "no usable $VISUAL/$EDITOR — workspace block unknown",
+            now,
+        );
+        return true;
+    };
+    if crate::panel::open_working_file_in_viewer(
+        &state.repo.root,
+        path.as_path(),
+        session,
+        &anchor,
+        rex_bin,
+    )
+    .is_none()
+    {
+        ops::show_notice(
+            state,
+            false,
+            "no usable $VISUAL/$EDITOR — couldn't open viewer pane",
+            now,
+        );
     }
     true
 }
 
 /// Open the conflicted working-tree file in `$VISUAL`/`$EDITOR` through a
-/// Rex split beside the workspace. Without a usable editor, open the
-/// read-only Blob view and say how to configure one.
+/// Rex split beside the workspace. Without a usable editor, open the file in
+/// the read-only viewer split and say how to configure one.
 pub fn open_in_editor(
     state: &mut GitWorkspaceState,
     session: &str,
@@ -319,7 +347,7 @@ pub fn open_in_editor_with(
     now: Instant,
 ) -> bool {
     let Some(command) = command else {
-        return open_read_only_fallback(state, path, now);
+        return open_read_only_fallback(state, session, path, rex_bin, now);
     };
     let Some(anchor) = state.block_id.clone() else {
         ops::show_notice(
@@ -357,6 +385,7 @@ pub fn open_in_editor_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git_workspace::state::ViewState;
 
     fn path() -> RepoPath {
         RepoPath::new("src/file with space.txt").unwrap()
@@ -436,11 +465,15 @@ mod tests {
     #[test]
     fn confirmations_match_the_plan_wording() {
         let path = path();
+        let labels = SideLabels {
+            ours: "main".to_string(),
+            theirs: "feature/x".to_string(),
+        };
         let keep = ConflictWriteKind::TakeSide {
             side: Side::Ours,
             side_label: "main".to_string(),
         };
-        let request = confirm_request(&path, &keep, false).unwrap();
+        let request = confirm_request(&path, &keep, false, &labels).unwrap();
         assert!(!request.danger);
         assert!(request.title.contains("Keep main"), "{}", request.title);
         assert!(request.title.contains("src/file with space.txt"));
@@ -459,14 +492,29 @@ mod tests {
                 .contains("your manual edits in it are lost"),
         );
 
-        let delete = confirm_request(&path, &ConflictWriteKind::DeleteFile, false).unwrap();
+        let delete =
+            confirm_request(&path, &ConflictWriteKind::DeleteFile, false, &labels).unwrap();
         assert!(delete.danger);
         assert!(delete.title.contains("Delete"));
 
-        assert!(confirm_request(&path, &ConflictWriteKind::KeepFile, false).is_none());
-        assert!(confirm_request(&path, &ConflictWriteKind::MarkResolved, false).is_none());
-        let mark = confirm_request(&path, &ConflictWriteKind::MarkResolved, true).unwrap();
+        assert!(confirm_request(&path, &ConflictWriteKind::KeepFile, false, &labels).is_none());
+        assert!(confirm_request(&path, &ConflictWriteKind::MarkResolved, false, &labels).is_none());
+        let mark = confirm_request(&path, &ConflictWriteKind::MarkResolved, true, &labels).unwrap();
         assert!(mark.detail.as_deref().unwrap().contains("conflict markers"));
+
+        let local_labels = SideLabels {
+            ours: "HEAD (main)".to_string(),
+            theirs: "local changes".to_string(),
+        };
+        let keep_head = confirm_request(&path, &keep, false, &local_labels).unwrap();
+        assert!(
+            keep_head
+                .detail
+                .as_deref()
+                .unwrap()
+                .contains("your uncommitted changes in this file are discarded"),
+            "{keep_head:?}"
+        );
     }
 
     #[test]
@@ -572,10 +620,95 @@ mod tests {
         state
     }
 
+    #[cfg(unix)]
     #[test]
-    fn open_editor_falls_back_to_read_only_blob_without_editor() {
+    fn open_editor_without_usable_editor_opens_working_file_viewer_split() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/file.rs"), "<<<<<<< ours\n").unwrap();
+        let log = tmp.path().join("rex.log");
+        let script = format!(
+            r#"#!/bin/sh
+for arg in "$@"; do printf '%s\n' "$arg" >> {log:?}; done
+printf '{{"block_ids":["block:viewer"]}}\n'
+"#
+        );
+        let rex = tmp.path().join("fake-rex");
+        crate::spawn::write_script(&rex, &script);
         let mut state = editor_state();
+        state.repo.root = root.clone();
+        state.repo.git_dir = root.join(".git");
+        state.changes.head_oid = None;
+        state.block_id = Some("block:ws".to_string());
         let path = RepoPath::new("src/file.rs").unwrap();
+        let now = Instant::now();
+        assert!(open_in_editor_with(
+            &mut state,
+            "session:s",
+            &path,
+            None,
+            rex.to_str().unwrap(),
+            now
+        ));
+        assert_eq!(
+            state
+                .op
+                .last_result
+                .as_ref()
+                .map(|result| result.message.as_str()),
+            Some("no usable $VISUAL/$EDITOR")
+        );
+        assert!(
+            !matches!(state.view, ViewState::Blob { .. }),
+            "fallback must not open the HEAD blob: {:?}",
+            state.view
+        );
+        let logged = std::fs::read_to_string(&log).unwrap();
+        let args: Vec<&str> = logged.lines().collect();
+        let root_text = root.to_str().unwrap();
+        let file_text = root.join("src/file.rs");
+        let file_text = file_text.to_str().unwrap();
+        let exe_text = std::env::current_exe()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            args,
+            vec![
+                "--autostart=false",
+                "-s",
+                "session:s",
+                "run",
+                "--json",
+                "--focus=false",
+                "--label",
+                "rex-explorer viewer",
+                "--shell=none",
+                "-b",
+                "block:ws",
+                "--split",
+                "right",
+                "--ratio",
+                "50",
+                "-c",
+                root_text,
+                "--",
+                &exe_text,
+                "view",
+                "--diff",
+                "--root",
+                root_text,
+                file_text,
+            ]
+        );
+    }
+
+    #[test]
+    fn open_editor_fallback_missing_file_shows_notice_only() {
+        let mut state = editor_state();
+        let path = RepoPath::new("src/missing.rs").unwrap();
         let now = Instant::now();
         assert!(open_in_editor_with(
             &mut state,
@@ -591,18 +724,9 @@ mod tests {
                 .last_result
                 .as_ref()
                 .map(|result| result.message.as_str()),
-            Some("set $EDITOR to edit here")
+            Some("file is missing — use Delete file")
         );
-        let ViewState::Blob {
-            rev,
-            path: view_path,
-            ..
-        } = &state.view
-        else {
-            panic!("expected Blob fallback, got {:?}", state.view);
-        };
-        assert_eq!(rev.as_str(), "a".repeat(40));
-        assert_eq!(view_path, &path);
+        assert!(!matches!(state.view, ViewState::Blob { .. }));
     }
 
     #[cfg(unix)]

@@ -1499,19 +1499,28 @@ combines porcelain-v2 `u` XY codes (`UU`/`AA`/`DU`/`UD`/`AU`/`UA`/`DD`) with
 stage presence from `git ls-files -u -z`; each entry carries its
 `ConflictKind` and `[base, ours, theirs]` stage flags. `side_labels` names
 the two stages per operation: merge uses the current branch and
-`MERGE_HEAD`'s branch from `MERGE_MSG`/`git name-rev` (else short SHA);
-rebase uses `rebase-{merge,apply}/onto` (named when a branch points at it)
-for ours and `head-name` for theirs, so the labels swap for rebase as Git's
-`--ours`/`--theirs` do; cherry-pick/revert use `CHERRY_PICK_HEAD` /
-`REVERT_HEAD` short SHA + subject; absent state falls back to
-`ours`/`theirs`. `take_side` runs `checkout --ours|--theirs -- <path>` then
-`add -- <path>`; `keep_file`/`mark_resolved` stage with `add -- <path>`;
+`MERGE_HEAD`'s branch from `MERGE_MSG`/`git name-rev`, stripping a
+`Merge branch '<name>' of <url>` remote tail and preferring the
+remote-tracking ref pointing at `MERGE_HEAD` (else `<name> (<short sha>)`);
+rebase uses `rebase-{merge,apply}/onto` for ours, preferring the upstream of
+`head-name`, then a remote-tracking ref pointing at `onto`, then a local
+branch (else short SHA), and `head-name` for theirs, so the labels swap for
+rebase as Git's `--ours`/`--theirs` do; cherry-pick uses `CHERRY_PICK_HEAD`
+short SHA + subject, revert uses `revert <short sha> <subject>`; with no
+operation in progress (`stash pop`/`apply`, `checkout -m`) ours is
+`HEAD (<branch>)` and theirs is `local changes`. A final guard appends short
+SHAs to both labels when they would otherwise be equal. `take_side` runs
+`checkout --ours|--theirs -- <path>` then `add -- <path>`;
+`keep_file`/`mark_resolved` stage with `add -- <path>` and `keep_file`
+refuses a missing working-tree file (`file is missing — use Delete file`);
 `delete_file` uses `rm -- <path>` (also for both-deleted). `expectation` +
 `check_expectation` capture HEAD and an FNV fingerprint of `ls-files -u -z`
 at dialog open and reject stale writes under the repository lock
 (`HEAD changed, confirm again` / `conflicts changed, refresh and try again`).
-`has_conflict_markers` scans up to 8 MiB, returns false for binary files,
-and detects lines starting `<<<<<<< `, `=======`, `>>>>>>> `.
+`scan_conflict_markers` scans up to 8 MiB and detects lines starting
+`<<<<<<< `, `=======`, `>>>>>>> `; binary (NUL), oversized, and unreadable
+files report `unknown`, treated as "markers possible" so the confirm still
+shows (`has_conflict_markers` returns true only for definite markers).
 
 Workspace (`crates/cli/src/git_workspace/conflict_action.rs`, `ops.rs`,
 `render.rs`, `mod.rs`, `input.rs`) offers kind-specific actions in Changes
@@ -1527,12 +1536,19 @@ Conflicted previews highlight marker lines with the palette warn colour.
 `WriteJob::Conflict` runs under the per-repo lock and re-checks the dialog
 expectation before writing; `WriteCompletion.conflicts_remaining` drives
 the `all conflicts resolved — Continue is available` footer notice when the
-last conflict resolves. `Open in editor` resolves `$VISUAL` then `$EDITOR`
+last conflict resolves. Conflict actions rebuild kind and labels from a
+fresh expectation/snapshot; when the kind changed since render they abort
+with `conflict changed — review again` and refresh. Keeping the HEAD side
+for a no-operation conflict says the uncommitted changes in the file are
+discarded. `Open in editor` resolves `$VISUAL` then `$EDITOR`
 (whitespace-split, no shell, first word resolved on PATH), builds the
 absolute path with cwd = worktree root and label `edit <file>`, and uses a
 shared `crate::rex_run::run_split_block` helper (also used by the panel
 viewer) to `rex run --split` beside the workspace. Without a usable editor
-it opens the read-only Blob view and shows `set $EDITOR to edit here`.
+(set but unresolvable included) it opens the working-tree file in the
+read-only viewer split (`rex-explorer view --diff --root <root> <path>`)
+and shows `no usable $VISUAL/$EDITOR`; a missing working-tree file shows
+the missing-file notice only.
 
 Tests cover merge/rebase/cherry-pick labels, modify/delete both directions,
 both-added, marker detection, paths with spaces and a leading dash
