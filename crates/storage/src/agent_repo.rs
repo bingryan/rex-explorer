@@ -19,6 +19,9 @@ pub struct AgentCommit {
     /// Byte offset of the transcript line; chronological order within a
     /// transcript. `recorded_at` (file mtime) is only for retention pruning.
     pub line_ordinal: i64,
+    /// The witnessed sha this row was derived from by patch-id matching;
+    /// `None` marks a first-hand transcript witness.
+    pub alias_of: Option<String>,
 }
 
 /// One observed agent pane (live or closed).
@@ -39,7 +42,7 @@ pub struct AgentPane {
 const PANE_COLUMNS: &str = "block_id, session_id, agent, cwd, worktree_path, repo_root, status, \
                             first_seen, last_seen, closed_at";
 const COMMIT_COLUMNS: &str =
-    "repo_root, sha, agent, session_id, block_id, cwd, branch, recorded_at, line_ordinal";
+    "repo_root, sha, agent, session_id, block_id, cwd, branch, recorded_at, line_ordinal, alias_of";
 
 pub struct AgentRepo<'a> {
     conn: &'a Connection,
@@ -149,16 +152,31 @@ impl<'a> AgentRepo<'a> {
     }
 
     /// Insert or refresh a witnessed commit. The first witness wins: an
-    /// existing row keeps its agent/session/cwd/branch/recorded_at and only
-    /// fills `block_id` when it is still NULL.
+    /// existing first-hand row keeps its agent/session/cwd/branch/recorded_at
+    /// and only fills `block_id` when it is still NULL. An existing alias row
+    /// is replaced by the real witness and its `alias_of` cleared.
     pub fn record_commit(&self, commit: &AgentCommit) -> Result<()> {
         self.conn.execute(
             "INSERT INTO agent_commits (
                 repo_root, sha, agent, session_id, block_id, cwd, branch, recorded_at,
-                line_ordinal
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                line_ordinal, alias_of
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(repo_root, sha) DO UPDATE SET
-                block_id = COALESCE(agent_commits.block_id, excluded.block_id)",
+                block_id = COALESCE(agent_commits.block_id, excluded.block_id),
+                agent = CASE WHEN agent_commits.alias_of IS NOT NULL
+                    THEN excluded.agent ELSE agent_commits.agent END,
+                session_id = CASE WHEN agent_commits.alias_of IS NOT NULL
+                    THEN excluded.session_id ELSE agent_commits.session_id END,
+                cwd = CASE WHEN agent_commits.alias_of IS NOT NULL
+                    THEN excluded.cwd ELSE agent_commits.cwd END,
+                branch = CASE WHEN agent_commits.alias_of IS NOT NULL
+                    THEN excluded.branch ELSE agent_commits.branch END,
+                recorded_at = CASE WHEN agent_commits.alias_of IS NOT NULL
+                    THEN excluded.recorded_at ELSE agent_commits.recorded_at END,
+                line_ordinal = CASE WHEN agent_commits.alias_of IS NOT NULL
+                    THEN excluded.line_ordinal ELSE agent_commits.line_ordinal END,
+                alias_of = CASE WHEN agent_commits.alias_of IS NOT NULL
+                    THEN NULL ELSE agent_commits.alias_of END",
             params![
                 commit.repo_root,
                 commit.sha,
@@ -169,9 +187,36 @@ impl<'a> AgentRepo<'a> {
                 commit.branch,
                 commit.recorded_at,
                 commit.line_ordinal,
+                commit.alias_of,
             ],
         )?;
         Ok(())
+    }
+
+    /// Insert a patch-id derived alias row only when no row exists yet for
+    /// `(repo_root, sha)`, so a real witness is never clobbered. Returns true
+    /// when the row was inserted.
+    pub fn record_alias(&self, commit: &AgentCommit) -> Result<bool> {
+        let changed = self.conn.execute(
+            "INSERT INTO agent_commits (
+                repo_root, sha, agent, session_id, block_id, cwd, branch, recorded_at,
+                line_ordinal, alias_of
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(repo_root, sha) DO NOTHING",
+            params![
+                commit.repo_root,
+                commit.sha,
+                commit.agent,
+                commit.session_id,
+                commit.block_id,
+                commit.cwd,
+                commit.branch,
+                commit.recorded_at,
+                commit.line_ordinal,
+                commit.alias_of,
+            ],
+        )?;
+        Ok(changed > 0)
     }
 
     /// Fill `block_id` once for a witnessed commit. Returns true when the
@@ -294,6 +339,12 @@ impl<'a> AgentRepo<'a> {
         )?;
         Ok(())
     }
+
+    pub fn meta_delete(&self, key: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM agent_meta WHERE key = ?1", params![key])?;
+        Ok(())
+    }
 }
 
 fn row_to_pane(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentPane> {
@@ -322,5 +373,6 @@ fn row_to_commit(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentCommit> {
         branch: row.get(6)?,
         recorded_at: row.get(7)?,
         line_ordinal: row.get(8)?,
+        alias_of: row.get(9)?,
     })
 }

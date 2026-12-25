@@ -217,7 +217,7 @@ fn migration_v4_backfills_favorites_from_legacy_column() {
     assert_eq!(
         db.query_scalar("SELECT MAX(version) FROM schema_migrations")
             .unwrap(),
-        5
+        6
     );
 }
 
