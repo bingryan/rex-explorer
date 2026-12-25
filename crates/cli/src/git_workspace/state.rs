@@ -13,6 +13,7 @@ use rex_explorer_core::git::diff::{DiffPair, DiffSide, LoadedBlob};
 use rex_explorer_core::git::graph::{GraphBuilder, GraphRow};
 use rex_explorer_core::git::history::FileHistoryEntry;
 use rex_explorer_core::git::in_progress::InProgressKind;
+use rex_explorer_core::git::reflog::ReflogEntry;
 use rex_explorer_core::git::refs::GitRef;
 use rex_explorer_core::git::repo::{Head, Oid, RepoPath, RepositoryContext};
 use rex_explorer_core::git::stash::{StashDetail, StashPart};
@@ -169,6 +170,11 @@ pub enum ViewState {
         selected: Option<(StashPart, RepoPath)>,
         scroll: usize,
     },
+    Reflog {
+        ref_name: String,
+        selected: Option<usize>,
+        scroll: usize,
+    },
     SessionChanges {
         session_id: String,
         agent: String,
@@ -244,6 +250,7 @@ impl ViewState {
             ViewState::BranchCompare { .. } => "Branch Compare",
             ViewState::Blame { .. } => "Blame",
             ViewState::Stash { .. } => "Stash Detail",
+            ViewState::Reflog { .. } => "Reflog",
             ViewState::SessionChanges { .. } => "Session Changes",
         }
     }
@@ -278,6 +285,7 @@ impl ViewState {
                 None => format!("{} (working tree)", path.display_lossy()),
             },
             ViewState::Stash { index, .. } => format!("stash@{{{index}}}"),
+            ViewState::Reflog { ref_name, .. } => ref_name.clone(),
             ViewState::SessionChanges {
                 agent,
                 session_id,
@@ -545,6 +553,19 @@ pub struct StashState {
     pub error: Option<String>,
     pub generation: Option<u64>,
     pub preview: DiffPreview,
+}
+
+/// Reflog view query state (paginated newest-first entries).
+#[derive(Debug, Clone, Default)]
+pub struct ReflogState {
+    pub ref_name: Option<String>,
+    pub entries: Vec<ReflogEntry>,
+    pub has_more: bool,
+    pub loading: bool,
+    pub loading_more: bool,
+    pub error: Option<String>,
+    pub reason: Option<String>,
+    pub generation: Option<u64>,
 }
 
 /// A stash action routed from the sidebar, waiting for the pane's dialog.
@@ -854,6 +875,8 @@ pub struct GitWorkspaceState {
     pub blame_cache: LruCache<(PathBuf, Option<Oid>, RepoPath), (u64, Blame)>,
     /// Stash Detail view data.
     pub stash: StashState,
+    /// Reflog view data.
+    pub reflog: ReflogState,
     /// Pending stash action routed from the sidebar.
     pub pending_stash_action: Option<PendingStashAction>,
     /// Session Changes view data.
@@ -899,6 +922,7 @@ impl GitWorkspaceState {
             blame: BlameState::default(),
             blame_cache: LruCache::new(CACHE_CAPACITY),
             stash: StashState::default(),
+            reflog: ReflogState::default(),
             pending_stash_action: None,
             session: SessionChangesState::default(),
             agent: AgentUiState::default(),
@@ -981,6 +1005,7 @@ impl GitWorkspaceState {
         self.branch_compare = BranchCompareState::default();
         self.blame = BlameState::default();
         self.stash = StashState::default();
+        self.reflog = ReflogState::default();
         self.pending_stash_action = None;
         self.session = SessionChangesState::default();
         self.agent = AgentUiState::default();
@@ -1055,6 +1080,7 @@ impl GitWorkspaceState {
             | ViewState::BranchCompare { scroll, .. }
             | ViewState::Blame { scroll, .. }
             | ViewState::Stash { scroll, .. }
+            | ViewState::Reflog { scroll, .. }
             | ViewState::SessionChanges { scroll, .. } => apply(scroll, delta),
             ViewState::Graph { top, .. } => apply(top, delta),
         }
@@ -2468,6 +2494,86 @@ impl GitWorkspaceState {
             *top = row;
         } else if row >= *top + list_height {
             *top = row + 1 - list_height;
+        }
+    }
+
+    /// Selected Reflog entry, when the Reflog view has a selection.
+    pub fn selected_reflog_entry(&self) -> Option<&ReflogEntry> {
+        let ViewState::Reflog { selected, .. } = &self.view else {
+            return None;
+        };
+        selected.and_then(|index| self.reflog.entries.get(index))
+    }
+
+    /// Default/repair the Reflog selection after entries load or change.
+    pub fn resolve_reflog_selection(&mut self) {
+        let len = self.reflog.entries.len();
+        let ViewState::Reflog {
+            selected, scroll, ..
+        } = &mut self.view
+        else {
+            return;
+        };
+        if len == 0 {
+            *selected = None;
+            *scroll = 0;
+            return;
+        }
+        let index = match *selected {
+            Some(index) if index < len => index,
+            Some(_) => len - 1,
+            None => 0,
+        };
+        *selected = Some(index);
+        if *scroll >= len {
+            *scroll = len - 1;
+        }
+    }
+
+    /// Move the Reflog selection by `delta` entries. Returns whether the
+    /// selection changed.
+    pub fn move_reflog_selection(&mut self, delta: isize) -> bool {
+        let len = self.reflog.entries.len();
+        if len == 0 {
+            return false;
+        }
+        let current = match &self.view {
+            ViewState::Reflog { selected, .. } => *selected,
+            _ => return false,
+        };
+        let next = match current {
+            Some(index) if delta < 0 => index.saturating_sub(delta.unsigned_abs()),
+            Some(index) if delta > 0 => (index + delta as usize).min(len - 1),
+            Some(index) => index,
+            None => 0,
+        };
+        if let ViewState::Reflog { selected, .. } = &mut self.view {
+            let changed = *selected != Some(next);
+            *selected = Some(next);
+            changed
+        } else {
+            false
+        }
+    }
+
+    /// Keep the selected Reflog entry inside the visible list window.
+    pub fn reveal_selected_reflog(&mut self, list_height: usize) {
+        if list_height == 0 {
+            return;
+        }
+        let ViewState::Reflog {
+            selected, scroll, ..
+        } = &mut self.view
+        else {
+            return;
+        };
+        let Some(index) = *selected else {
+            return;
+        };
+        if index < *scroll {
+            *scroll = index;
+        } else if index >= *scroll + list_height {
+            *scroll = index + 1 - list_height;
         }
     }
 

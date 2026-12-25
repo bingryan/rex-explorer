@@ -33,6 +33,7 @@ use rex_explorer_core::git::in_progress::{self, InProgressKind};
 use rex_explorer_core::git::patch::{
     LineRef, PatchOp, PatchSource, WholeFileReason, apply_mode_change, apply_selection,
 };
+use rex_explorer_core::git::reflog::{ReflogEntry, ReflogPage, reflog_page};
 use rex_explorer_core::git::refs::{GitRef, refs};
 use rex_explorer_core::git::repo::{
     Head, Oid, RepoPath, RepositoryContext, discover, is_shallow, locate_worktree,
@@ -584,7 +585,7 @@ impl WriteJob {
                 let _ = current.refresh();
                 let label = super::reset_action::head_label(&current);
                 Ok(format!(
-                    "Reset {label} to {} (was {} — find it in the reflog)",
+                    "Reset {label} to {} (was {} — find it in the reflog · open Reflog with g in Commit Graph)",
                     short_oid(&target),
                     short_oid(&previous)
                 ))
@@ -1180,6 +1181,13 @@ pub enum ReadJob {
         repo: RepositoryContext,
         index: usize,
     },
+    ReflogPage {
+        generation: u64,
+        repo: RepositoryContext,
+        ref_name: String,
+        skip: usize,
+        limit: usize,
+    },
     AgentSnapshot {
         generation: u64,
         repo_root: PathBuf,
@@ -1301,6 +1309,13 @@ pub enum ReadResult {
         repo_root: PathBuf,
         index: usize,
         result: Result<StashDetail, String>,
+    },
+    ReflogPage {
+        generation: u64,
+        repo_root: PathBuf,
+        ref_name: String,
+        skip: usize,
+        result: Result<ReflogPage, String>,
     },
     AgentSnapshot {
         generation: u64,
@@ -1626,6 +1641,24 @@ fn run_read_job(job: ReadJob) -> ReadResult {
                 generation,
                 repo_root,
                 index,
+                result,
+            }
+        }
+        ReadJob::ReflogPage {
+            generation,
+            repo,
+            ref_name,
+            skip,
+            limit,
+        } => {
+            let repo_root = repo.root.clone();
+            let result =
+                reflog_page(&repo, &ref_name, skip, limit).map_err(|error| error.to_string());
+            ReadResult::ReflogPage {
+                generation,
+                repo_root,
+                ref_name,
+                skip,
                 result,
             }
         }
@@ -3782,6 +3815,13 @@ pub enum DialogJob {
         repo: RepositoryContext,
         expected: StashRef,
     },
+    ReflogMenu {
+        entry: ReflogEntry,
+    },
+    ReflogRefPicker {
+        repo: RepositoryContext,
+        current_ref: String,
+    },
     Conflict {
         repo: RepositoryContext,
         path: RepoPath,
@@ -3947,6 +3987,13 @@ pub enum DialogOutcome {
         repo: RepositoryContext,
         name: String,
         expected: StashRef,
+    },
+    ReflogMenu {
+        entry: ReflogEntry,
+        action: Option<super::render::ReflogAction>,
+    },
+    ReflogRef {
+        ref_name: String,
     },
     Conflict {
         repo: RepositoryContext,
@@ -4336,6 +4383,51 @@ pub fn dialog_job_for_stash_action(
         StashAction::Pop => DialogJob::StashPop { repo, expected },
         StashAction::Drop => DialogJob::StashDrop { repo, expected },
         StashAction::Branch => DialogJob::StashBranch { repo, expected },
+    }
+}
+
+/// Native row menu request for a Reflog entry.
+pub fn reflog_menu_request(entry: &ReflogEntry) -> PickRequest {
+    let mut options = Vec::new();
+    if entry.exists {
+        options.push(("open".to_string(), "Open commit".to_string()));
+        options.push(("branch".to_string(), "Create branch here…".to_string()));
+        options.push(("checkout".to_string(), "Checkout (detached)".to_string()));
+        options.push((
+            "reset".to_string(),
+            super::reset_action::RESET_LABEL.to_string(),
+        ));
+    }
+    options.push(("copy".to_string(), "Copy SHA".to_string()));
+    options.push(("cancel".to_string(), "Cancel".to_string()));
+    let detail = if entry.exists {
+        if entry.subject.is_empty() {
+            clean_text(&entry.message)
+        } else {
+            format!(
+                "{} · {}",
+                clean_text(&entry.subject),
+                clean_text(&entry.message)
+            )
+        }
+    } else {
+        "object missing — only Copy SHA is available".to_string()
+    };
+    PickRequest {
+        title: format!("Reflog {}", clean_text(&entry.selector)),
+        detail: Some(detail),
+        options,
+    }
+}
+
+fn reflog_menu_action(choice: &str) -> Option<super::render::ReflogAction> {
+    match choice {
+        "open" => Some(super::render::ReflogAction::OpenCommit),
+        "branch" => Some(super::render::ReflogAction::CreateBranch),
+        "checkout" => Some(super::render::ReflogAction::Checkout),
+        "reset" => Some(super::render::ReflogAction::Reset),
+        "copy" => Some(super::render::ReflogAction::CopySha),
+        _ => None,
     }
 }
 
@@ -4753,6 +4845,31 @@ pub fn run_dialog_job_with_bin(bin: &str, session: &str, job: DialogJob) -> Dial
         }
         DialogJob::StashBranch { repo, expected } => {
             stash_branch_dialog_with_bin(bin, session, repo, expected)
+        }
+        DialogJob::ReflogMenu { entry } => {
+            let action = run_pick_with_bin(bin, session, &reflog_menu_request(&entry))
+                .and_then(|choice| reflog_menu_action(&choice));
+            DialogOutcome::ReflogMenu { entry, action }
+        }
+        DialogJob::ReflogRefPicker { repo, current_ref } => {
+            let mut options = vec![("HEAD".to_string(), "HEAD".to_string())];
+            let branches = refs(&repo).unwrap_or_default();
+            for git_ref in branches.into_iter().filter(|git_ref| {
+                git_ref.kind == rex_explorer_core::git::refs::RefKind::LocalBranch
+            }) {
+                options.push((format!("refs/heads/{}", git_ref.name), git_ref.name.clone()));
+            }
+            let request = PickRequest {
+                title: "Reflog ref".to_string(),
+                detail: Some(format!("Current: {}", clean_text(&current_ref))),
+                options,
+            };
+            match run_pick_with_bin(bin, session, &request) {
+                Some(choice) if choice == "HEAD" || choice.starts_with("refs/heads/") => {
+                    DialogOutcome::ReflogRef { ref_name: choice }
+                }
+                _ => DialogOutcome::Cancelled,
+            }
         }
     }
 }
@@ -5453,6 +5570,34 @@ pub fn finish_dialog_with_session(
         }
         DialogOutcome::OpenEditor { path } => {
             conflict_action::open_in_editor(state, session, &path, now);
+        }
+        DialogOutcome::ReflogRef { ref_name } => {
+            let same = matches!(
+                &state.view,
+                ViewState::Reflog { ref_name: current, .. } if current == &ref_name
+            );
+            if !same {
+                state.reflog = super::state::ReflogState::default();
+                if let ViewState::Reflog {
+                    ref_name: current,
+                    selected,
+                    scroll,
+                } = &mut state.view
+                {
+                    *current = ref_name;
+                    *selected = None;
+                    *scroll = 0;
+                } else {
+                    state.push_view(ViewState::Reflog {
+                        ref_name,
+                        selected: None,
+                        scroll: 0,
+                    });
+                }
+            }
+        }
+        DialogOutcome::ReflogMenu { .. } => {
+            // Consumed by the pane loop, which owns the clipboard worker.
         }
         DialogOutcome::Cancelled => {}
         DialogOutcome::Failed(error) => state.op.set_notice(false, error, now),
@@ -9078,7 +9223,7 @@ esac
             );
             let completion = writer.recv_timeout(Duration::from_secs(15)).unwrap();
             let expected_label = format!(
-                "Reset main to {} (was {} — find it in the reflog)",
+                "Reset main to {} (was {} — find it in the reflog · open Reflog with g in Commit Graph)",
                 short_oid(&a),
                 short_oid(&b)
             );
@@ -11135,5 +11280,155 @@ mod agent_repo_identity_tests {
                 .iter()
                 .any(|change| change.path.to_string() == "f.txt")
         );
+    }
+}
+
+#[cfg(test)]
+mod reflog_dialog_tests {
+    use super::*;
+    use crate::spawn::write_script;
+    use rex_explorer_core::git::reflog::{ReflogAction as ChipAction, ReflogEntry};
+    use rex_explorer_core::git::repo::{Oid, discover};
+    use std::process::Command;
+
+    fn entry(exists: bool) -> ReflogEntry {
+        ReflogEntry {
+            sha: Oid::new(&"a".repeat(40)).unwrap(),
+            selector: "HEAD@{2}".to_string(),
+            action: ChipAction::Reset,
+            message: "reset: moving to HEAD~1".to_string(),
+            subject: "lost work".to_string(),
+            committed_at: 1_704_067_200,
+            exists,
+        }
+    }
+
+    fn fake_rex(dir: &Path, body: &str) -> PathBuf {
+        let script = dir.join("fake-rex");
+        write_script(&script, body);
+        script
+    }
+
+    fn repo_with_branch() -> (tempfile::TempDir, RepositoryContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let run = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(&root)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {:?}", out);
+        };
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "user.name", "Test"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(root.join("a.txt"), "A\n").unwrap();
+        run(&["add", "a.txt"]);
+        run(&["commit", "-qm", "init"]);
+        run(&["branch", "feature"]);
+        let ctx = discover(&root).unwrap();
+        (tmp, ctx)
+    }
+
+    #[test]
+    fn reflog_menu_offers_full_actions_for_live_objects_and_copy_only_for_gone() {
+        let live = reflog_menu_request(&entry(true));
+        let ids: Vec<&str> = live.options.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["open", "branch", "checkout", "reset", "copy", "cancel"]
+        );
+        assert!(live.title.contains("HEAD@{2}"));
+        let gone = reflog_menu_request(&entry(false));
+        let ids: Vec<&str> = gone.options.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, ["copy", "cancel"]);
+    }
+
+    #[test]
+    fn reflog_menu_job_maps_picker_choice_to_action() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = fake_rex(tmp.path(), "#!/bin/sh\nprintf '{\"id\":\"reset\"}\\n'\n");
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::ReflogMenu { entry: entry(true) },
+        );
+        match outcome {
+            DialogOutcome::ReflogMenu { action, .. } => {
+                assert_eq!(action, Some(super::super::render::ReflogAction::Reset));
+            }
+            other => panic!("expected ReflogMenu outcome, got {other:?}"),
+        }
+
+        let cancel = fake_rex(tmp.path(), "#!/bin/sh\nprintf '{\"id\":\"cancel\"}\\n'\n");
+        let outcome = run_dialog_job_with_bin(
+            cancel.to_str().unwrap(),
+            "session:s",
+            DialogJob::ReflogMenu {
+                entry: entry(false),
+            },
+        );
+        match outcome {
+            DialogOutcome::ReflogMenu { action, .. } => assert_eq!(action, None),
+            other => panic!("expected ReflogMenu outcome, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reflog_ref_picker_offers_head_and_local_branches() {
+        if !Command::new("git")
+            .arg("--version")
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let (_repo_tmp, ctx) = repo_with_branch();
+        let log = tmp.path().join("args.log");
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> {log:?}
+case " $* " in
+  *" explorer_git_pick "*) printf '{{"id":"refs/heads/feature"}}\n' ;;
+  *) exit 1 ;;
+esac
+"#
+        );
+        let bin = fake_rex(tmp.path(), &script);
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::ReflogRefPicker {
+                repo: ctx.clone(),
+                current_ref: "HEAD".to_string(),
+            },
+        );
+        match outcome {
+            DialogOutcome::ReflogRef { ref_name } => {
+                assert_eq!(ref_name, "refs/heads/feature");
+            }
+            other => panic!("expected ReflogRef outcome, got {other:?}"),
+        }
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(logged.contains("HEAD"), "{logged}");
+        assert!(logged.contains("refs/heads/feature"), "{logged}");
+        assert!(logged.contains("refs/heads/main"), "{logged}");
+
+        // Cancelling the picker keeps the view unchanged.
+        let cancel = fake_rex(tmp.path(), "#!/bin/sh\nexit 1\n");
+        let outcome = run_dialog_job_with_bin(
+            cancel.to_str().unwrap(),
+            "session:s",
+            DialogJob::ReflogRefPicker {
+                repo: discover(&ctx.root).unwrap(),
+                current_ref: "HEAD".to_string(),
+            },
+        );
+        assert!(matches!(outcome, DialogOutcome::Cancelled));
     }
 }

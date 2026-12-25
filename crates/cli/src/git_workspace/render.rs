@@ -11,6 +11,7 @@ use rex_explorer_core::git::commit::{CommitDetail, GitCommit};
 use rex_explorer_core::git::compare::BranchCompare;
 use rex_explorer_core::git::in_progress::InProgressKind;
 use rex_explorer_core::git::patch::{LineRef, PatchSource, WholeFileReason};
+use rex_explorer_core::git::reflog::ReflogAction as ReflogChipAction;
 use rex_explorer_core::git::refs::{GitRef, RefKind};
 use rex_explorer_core::git::repo::{Head, Oid, RepoPath};
 use rex_explorer_core::git::stash::{StashDetail, StashPart};
@@ -34,7 +35,9 @@ const LEFT_PAD: &str = "  ";
 const RIGHT_PAD: &str = "  ";
 pub const TITLE_CONTROLS: &str = "—   ⤢   ✕";
 const GRAPH_FOOTER_HINT: &str =
-    "Enter details · x reset · y copy SHA · / find · n next · r refresh · q close";
+    "Enter details · x reset · y copy SHA · / find · n next · g reflog · r refresh · q close";
+const REFLOG_FOOTER_HINT: &str =
+    "Enter open commit · m menu · y copy SHA · b back · r refresh · q close";
 const COMMIT_FOOTER_HINT: &str = "x reset · y copy SHA · Enter diff · b back · r refresh · q close";
 const HISTORY_FOOTER_HINT: &str =
     "Enter open commit · v view file · h history · b back · r refresh · q close";
@@ -94,6 +97,11 @@ pub const BLAME_ACTIONS_ROW: usize = 4;
 pub const BLAME_ERROR_ROW: usize = 5;
 pub const BLAME_LIST_START: usize = 6;
 
+/// Fixed rows of the Reflog view.
+pub const REFLOG_HEADER_ROW: usize = 3;
+pub const REFLOG_ACTIONS_ROW: usize = 4;
+pub const REFLOG_LIST_START: usize = 5;
+
 pub const STASH_ACTIONS_ROW: usize = 3;
 pub const STASH_HEADER_ROW: usize = 4;
 pub const STASH_META_ROW: usize = 5;
@@ -130,6 +138,17 @@ pub enum GraphAction {
     Compare,
     CopySha,
     NewBranch,
+    Reflog,
+}
+
+/// Row actions offered by the Reflog view (buttons and native `m` menu).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReflogAction {
+    OpenCommit,
+    CreateBranch,
+    Checkout,
+    Reset,
+    CopySha,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -643,6 +662,7 @@ fn footer_content(state: &GitWorkspaceState, cols: usize, palette: Palette) -> S
             "Enter diff · p parent blame · b back · r refresh · q close".to_string()
         }
         ViewState::Stash { .. } => "Enter diff · b back · r refresh · q close".to_string(),
+        ViewState::Reflog { .. } => REFLOG_FOOTER_HINT.to_string(),
     };
     palette.dim(&truncate_plain(&hint, width))
 }
@@ -3867,6 +3887,7 @@ fn graph_action_list(state: &GitWorkspaceState) -> Vec<(GraphAction, &'static st
         (GraphAction::Compare, "Compare…", enabled),
         (GraphAction::CopySha, "Copy SHA", enabled),
         (GraphAction::NewBranch, "New branch here…", enabled),
+        (GraphAction::Reflog, "Reflog", true),
     ]
 }
 
@@ -3907,7 +3928,10 @@ fn graph_header_layout(
         if *enabled {
             if matches!(
                 action,
-                GraphAction::OpenDetails | GraphAction::Compare | GraphAction::NewBranch
+                GraphAction::OpenDetails
+                    | GraphAction::Compare
+                    | GraphAction::NewBranch
+                    | GraphAction::Reflog
             ) {
                 content.push_str(&palette.accent(label));
             } else {
@@ -6106,6 +6130,297 @@ fn stash_body(
     out
 }
 
+fn reflog_short_ref(ref_name: &str) -> String {
+    if ref_name == "HEAD" {
+        "HEAD".to_string()
+    } else {
+        ref_name
+            .strip_prefix("refs/heads/")
+            .unwrap_or(ref_name)
+            .to_string()
+    }
+}
+
+fn reflog_ref_label(state: &GitWorkspaceState) -> String {
+    match &state.view {
+        ViewState::Reflog { ref_name, .. } => {
+            format!("{} ▾", sanitize_terminal_line(&reflog_short_ref(ref_name)))
+        }
+        _ => String::new(),
+    }
+}
+
+fn reflog_header_layout(
+    state: &GitWorkspaceState,
+    cols: usize,
+    palette: Palette,
+) -> (String, usize, usize) {
+    let width = content_width(cols);
+    let pad = pad_len(cols);
+    let label = truncate_plain(&reflog_ref_label(state), width);
+    let end = pad + chars_len(&label);
+    (palette.accent(&label), pad, end)
+}
+
+/// Whether `(row, col)` hits the Reflog header ref selector link.
+pub fn reflog_ref_link_at(state: &GitWorkspaceState, cols: usize, row: usize, col: usize) -> bool {
+    if row != REFLOG_HEADER_ROW || !matches!(state.view, ViewState::Reflog { .. }) {
+        return false;
+    }
+    let (_, start, end) = reflog_header_layout(state, cols, Palette::new(ColorDepth::None));
+    col >= start && col < end
+}
+
+/// Row actions offered for the currently selected Reflog entry (`(action,
+/// label, enabled)`). A missing object only offers Copy SHA.
+pub fn reflog_action_list(state: &GitWorkspaceState) -> Vec<(ReflogAction, &'static str, bool)> {
+    let selected = state.selected_reflog_entry();
+    let has_selection = selected.is_some();
+    let exists = selected.is_some_and(|entry| entry.exists);
+    vec![
+        (ReflogAction::OpenCommit, "Open commit", exists),
+        (ReflogAction::CreateBranch, "Create branch here…", exists),
+        (ReflogAction::Checkout, "Checkout", exists),
+        (ReflogAction::Reset, "Reset current branch to here…", exists),
+        (ReflogAction::CopySha, "Copy SHA", has_selection),
+    ]
+}
+
+fn reflog_actions_layout(
+    state: &GitWorkspaceState,
+    cols: usize,
+    palette: Palette,
+) -> (String, Vec<(ReflogAction, usize, usize)>) {
+    let width = content_width(cols);
+    let pad = pad_len(cols);
+    let max_col = pad + width;
+    let mut content = String::new();
+    let mut spans = Vec::new();
+    let mut col = pad;
+    let actions = reflog_action_list(state);
+    let total = actions.len();
+    for (index, (action, label, enabled)) in actions.iter().enumerate() {
+        let len = chars_len(label);
+        let sep_len = if index + 1 < total { 3 } else { 0 };
+        if col + len + sep_len > max_col {
+            break;
+        }
+        spans.push((*action, col, col + len));
+        if *enabled {
+            content.push_str(&palette.accent(label));
+        } else {
+            content.push_str(&palette.dim(label));
+        }
+        col += len;
+        if index + 1 < total {
+            content.push_str(&palette.dim(" · "));
+            col += 3;
+        }
+    }
+    (content, spans)
+}
+
+pub fn reflog_action_at(
+    state: &GitWorkspaceState,
+    cols: usize,
+    row: usize,
+    col: usize,
+) -> Option<ReflogAction> {
+    if row != REFLOG_ACTIONS_ROW || !matches!(state.view, ViewState::Reflog { .. }) {
+        return None;
+    }
+    let (_, spans) = reflog_actions_layout(state, cols, Palette::new(ColorDepth::None));
+    let actions = reflog_action_list(state);
+    spans
+        .into_iter()
+        .find(|(action, start, end)| {
+            col >= *start
+                && col < *end
+                && actions
+                    .iter()
+                    .any(|(candidate, _, enabled)| candidate == action && *enabled)
+        })
+        .map(|(action, _, _)| action)
+}
+
+/// Height of the Reflog entry list for a pane `rows` high.
+pub fn reflog_list_height(rows: usize) -> usize {
+    let rows = rows.max(1);
+    let body_rows = if rows >= 2 { rows - 1 } else { rows };
+    body_rows.saturating_sub(REFLOG_LIST_START)
+}
+
+pub fn reflog_row_at(state: &GitWorkspaceState, rows: usize, row: usize) -> Option<usize> {
+    if row < REFLOG_LIST_START {
+        return None;
+    }
+    let height = reflog_list_height(rows);
+    let offset = row - REFLOG_LIST_START;
+    if offset >= height {
+        return None;
+    }
+    let scroll = match &state.view {
+        ViewState::Reflog { scroll, .. } => *scroll,
+        _ => 0,
+    };
+    let index = scroll + offset;
+    (index < state.reflog.entries.len()).then_some(index)
+}
+
+fn reflog_chip_style(action: ReflogChipAction) -> Style<'static> {
+    match action {
+        ReflogChipAction::Commit | ReflogChipAction::Amend | ReflogChipAction::CherryPick => {
+            Style::Plus
+        }
+        ReflogChipAction::Checkout => Style::Accent,
+        ReflogChipAction::Reset => Style::Tag,
+        ReflogChipAction::Rebase => Style::Upstream,
+        ReflogChipAction::Merge | ReflogChipAction::Pull => Style::Remote,
+        ReflogChipAction::Other => Style::Meta,
+    }
+}
+
+fn reflog_row_content(
+    state: &GitWorkspaceState,
+    index: usize,
+    cols: usize,
+    palette: Palette,
+) -> (String, bool) {
+    let width = content_width(cols);
+    let Some(entry) = state.reflog.entries.get(index) else {
+        return (String::new(), false);
+    };
+    let selected = matches!(
+        &state.view,
+        ViewState::Reflog { selected: Some(selected), .. } if *selected == index
+    );
+    let selector_width = state
+        .reflog
+        .entries
+        .iter()
+        .map(|entry| chars_len(&sanitize_terminal_line(&entry.selector)))
+        .max()
+        .unwrap_or(1)
+        .clamp(1, 24);
+    let selector = truncate_plain(&sanitize_terminal_line(&entry.selector), selector_width);
+    let selector_padded = format!(
+        "{selector}{}",
+        " ".repeat(selector_width.saturating_sub(chars_len(&selector)))
+    );
+    let chip_width = 11usize;
+    let chip = truncate_plain(
+        &format!(
+            "{:<chip_width$}",
+            entry.action.label(),
+            chip_width = chip_width
+        ),
+        chip_width,
+    );
+    let sha = short_sha(&entry.sha);
+    let message = sanitize_terminal_line(&entry.message);
+    let now = chrono::Utc::now().timestamp();
+    let right_plain = if entry.exists {
+        rel_time(now, entry.committed_at)
+    } else {
+        "gone".to_string()
+    };
+    let right_len = chars_len(&right_plain);
+    let left_len = selector_width + 2 + chip_width + 2 + 7 + 2;
+    let msg_budget = width.saturating_sub(left_len + right_len + 2).max(1);
+    let message = truncate_plain(&message, msg_budget);
+    let message_len = chars_len(&message);
+    let mut line = String::new();
+    if entry.exists {
+        line.push_str(&palette.branch(false, &selector_padded));
+        line.push_str("  ");
+        line.push_str(&palette.paint(reflog_chip_style(entry.action), &chip));
+        line.push_str("  ");
+        line.push_str(&palette.sha(&sha));
+        line.push_str("  ");
+        if selected {
+            line.push_str(&palette.bold(&message));
+        } else {
+            line.push_str(&message);
+        }
+    } else {
+        line.push_str(&palette.dim(&selector_padded));
+        line.push_str("  ");
+        line.push_str(&palette.dim(&chip));
+        line.push_str("  ");
+        line.push_str(&palette.dim(&sha));
+        line.push_str("  ");
+        line.push_str(&palette.dim(&message));
+    }
+    let line_len = left_len + message_len;
+    if right_len > 0 && line_len + 2 + right_len <= width {
+        line.push_str(&" ".repeat(width - line_len - right_len));
+        if entry.exists {
+            line.push_str(&palette.meta(&right_plain));
+        } else {
+            line.push_str(&palette.dim(&right_plain));
+        }
+    }
+    (line, selected)
+}
+
+fn reflog_body(
+    state: &GitWorkspaceState,
+    cols: usize,
+    rows: usize,
+    palette: Palette,
+) -> Vec<(String, bool)> {
+    let rows = rows.max(1);
+    let body_rows = if rows >= 2 { rows - 1 } else { rows };
+    let target = body_rows.saturating_sub(REFLOG_HEADER_ROW);
+    if target == 0 {
+        return Vec::new();
+    }
+    let width = content_width(cols);
+    let mut out: Vec<(String, bool)> = Vec::with_capacity(target);
+    let (header, _, _) = reflog_header_layout(state, cols, palette);
+    out.push((header, false));
+    let (actions, _) = reflog_actions_layout(state, cols, palette);
+    out.push((actions, false));
+    let list_height = reflog_list_height(rows);
+    let scroll = match &state.view {
+        ViewState::Reflog { scroll, .. } => *scroll,
+        _ => 0,
+    };
+    if state.reflog.entries.is_empty() {
+        let message = if state.reflog.loading {
+            palette.dim(&truncate_plain("Loading reflog…", width))
+        } else if let Some(error) = &state.reflog.error {
+            palette.notice(
+                NoticeKind::Error,
+                &truncate_plain(&format!("error: {}", sanitize_terminal_line(error)), width),
+            )
+        } else if let Some(reason) = &state.reflog.reason {
+            palette.dim(&truncate_plain(&sanitize_terminal_line(reason), width))
+        } else {
+            palette.dim(&truncate_plain("No reflog entries", width))
+        };
+        out.push((message, false));
+    } else {
+        for offset in 0..list_height {
+            if out.len() >= target {
+                break;
+            }
+            let index = scroll + offset;
+            if index < state.reflog.entries.len() {
+                let (content, selected) = reflog_row_content(state, index, cols, palette);
+                out.push((crate::viewer::clip_line(&content, width), selected));
+            } else {
+                out.push((String::new(), false));
+            }
+        }
+    }
+    while out.len() < target {
+        out.push((String::new(), false));
+    }
+    out.truncate(target);
+    out
+}
+
 /// Render one full frame at `cols` x `rows`. The frame starts with a clear +
 /// home cursor, then one row per line ending in `ESC[K`.
 pub fn render_frame(state: &GitWorkspaceState, cols: usize, rows: usize, color: bool) -> String {
@@ -6166,6 +6481,20 @@ pub fn render_frame_with_palette(
         }
     } else if matches!(state.view, ViewState::Graph { .. }) {
         for (content, selected) in graph_body(state, cols, rows, palette) {
+            if body.len() >= body_rows {
+                break;
+            }
+            if selected {
+                body.push(finish_selected_row(&content, cols, palette));
+            } else {
+                body.push(finish_row(&content, cols));
+            }
+        }
+        while body.len() < body_rows {
+            body.push(finish_row("", cols));
+        }
+    } else if matches!(state.view, ViewState::Reflog { .. }) {
+        for (content, selected) in reflog_body(state, cols, rows, palette) {
             if body.len() >= body_rows {
                 break;
             }
@@ -11054,5 +11383,225 @@ mod agent_ui_tests {
         assert!(header.contains("from the first commit"), "{header:?}");
         assert!(!header.contains("..HEAD"), "{header:?}");
         assert!(rows(&frame).iter().any(|line| line.contains("f.txt")));
+    }
+}
+
+#[cfg(test)]
+mod reflog_render_tests {
+    use super::*;
+    use crate::git_workspace::state::{ReflogState, ViewState};
+    use rex_explorer_core::git::reflog::{ReflogAction as ChipAction, ReflogEntry};
+    use rex_explorer_core::git::repo::{Head, Oid, RepositoryContext};
+    use std::path::PathBuf;
+
+    fn entry(selector: &str, sha: char, action: ChipAction, exists: bool) -> ReflogEntry {
+        ReflogEntry {
+            sha: Oid::new(&sha.to_string().repeat(40)).unwrap(),
+            selector: selector.to_string(),
+            action,
+            message: format!("{action:?}: moving to HEAD~1").to_lowercase(),
+            subject: "lost work".to_string(),
+            committed_at: 1_704_067_200,
+            exists,
+        }
+    }
+
+    fn reflog_state(selected: Option<usize>) -> GitWorkspaceState {
+        let repo = RepositoryContext {
+            root: PathBuf::from("/tmp/myrepo"),
+            git_dir: PathBuf::from("/tmp/myrepo/.git"),
+            head: Head::Branch("main".to_string()),
+            upstream: None,
+        };
+        let mut state = GitWorkspaceState::with_view(
+            repo,
+            ViewState::Reflog {
+                ref_name: "HEAD".to_string(),
+                selected,
+                scroll: 0,
+            },
+        );
+        state.reflog = ReflogState {
+            ref_name: Some("HEAD".to_string()),
+            entries: vec![
+                entry("HEAD@{0}", 'a', ChipAction::Reset, true),
+                entry("HEAD@{1}", 'b', ChipAction::Commit, false),
+            ],
+            has_more: false,
+            loading: false,
+            loading_more: false,
+            error: None,
+            reason: None,
+            generation: Some(0),
+        };
+        state
+    }
+
+    fn rows(frame: &str) -> Vec<&str> {
+        frame
+            .strip_prefix(CLEAR)
+            .unwrap_or(frame)
+            .split("\r\n")
+            .collect()
+    }
+
+    fn col_in(row: &str, needle: &str) -> usize {
+        row[..row.find(needle).unwrap()].chars().count()
+    }
+
+    #[test]
+    fn reflog_renders_selector_chip_sha_message_age_and_gone_rows() {
+        let state = reflog_state(Some(0));
+        let frame = render_frame(&state, 120, 24, false);
+        let lines = rows(&frame);
+        let header = lines[REFLOG_HEADER_ROW];
+        assert!(header.contains("HEAD ▾"), "{header:?}");
+        let actions = lines[REFLOG_ACTIONS_ROW];
+        for label in [
+            "Open commit",
+            "Create branch here…",
+            "Checkout",
+            "Reset current branch to here…",
+            "Copy SHA",
+        ] {
+            assert!(actions.contains(label), "{actions:?}");
+        }
+        let live = lines[REFLOG_LIST_START];
+        assert!(live.contains("HEAD@{0}"), "{live:?}");
+        assert!(live.contains("reset"), "{live:?}");
+        assert!(live.contains("aaaaaaa"), "{live:?}");
+        assert!(live.contains("reset: moving to head~1"), "{live:?}");
+        let age = rel_time(chrono::Utc::now().timestamp(), 1_704_067_200);
+        assert!(live.contains(&age), "{live:?} missing age {age:?}");
+        let gone = lines[REFLOG_LIST_START + 1];
+        assert!(gone.contains("HEAD@{1}"), "{gone:?}");
+        assert!(gone.contains("commit"), "{gone:?}");
+        assert!(gone.contains("bbbbbbb"), "{gone:?}");
+        assert!(gone.contains("gone"), "{gone:?}");
+    }
+
+    #[test]
+    fn reflog_hit_tests_header_actions_rows_and_gone_availability() {
+        let mut state = reflog_state(Some(0));
+        let lines = {
+            let frame = render_frame(&state, 120, 24, false);
+            rows(&frame)
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        let cols = 120usize;
+        let header = &lines[REFLOG_HEADER_ROW];
+        assert!(reflog_ref_link_at(
+            &state,
+            cols,
+            REFLOG_HEADER_ROW,
+            col_in(header, "HEAD")
+        ));
+        assert!(!reflog_ref_link_at(
+            &state,
+            cols,
+            REFLOG_ACTIONS_ROW,
+            col_in(header, "HEAD")
+        ));
+        let actions = &lines[REFLOG_ACTIONS_ROW];
+        assert_eq!(
+            reflog_action_at(
+                &state,
+                cols,
+                REFLOG_ACTIONS_ROW,
+                col_in(actions, "Open commit")
+            ),
+            Some(ReflogAction::OpenCommit)
+        );
+        assert_eq!(
+            reflog_action_at(
+                &state,
+                cols,
+                REFLOG_ACTIONS_ROW,
+                col_in(actions, "Copy SHA")
+            ),
+            Some(ReflogAction::CopySha)
+        );
+        assert_eq!(reflog_action_at(&state, cols, REFLOG_LIST_START, 0), None);
+
+        assert_eq!(reflog_row_at(&state, 24, REFLOG_LIST_START), Some(0));
+        assert_eq!(reflog_row_at(&state, 24, REFLOG_LIST_START + 1), Some(1));
+        assert_eq!(reflog_row_at(&state, 24, REFLOG_LIST_START + 2), None);
+
+        // A gone object disables every row action except Copy SHA.
+        if let ViewState::Reflog { selected, .. } = &mut state.view {
+            *selected = Some(1);
+        }
+        let list = reflog_action_list(&state);
+        for (action, _, enabled) in &list {
+            match action {
+                ReflogAction::CopySha => assert!(*enabled),
+                _ => assert!(!*enabled, "{action:?} must be disabled for a gone object"),
+            }
+        }
+        assert_eq!(
+            reflog_action_at(
+                &state,
+                cols,
+                REFLOG_ACTIONS_ROW,
+                col_in(actions, "Open commit")
+            ),
+            None
+        );
+        assert_eq!(
+            reflog_action_at(
+                &state,
+                cols,
+                REFLOG_ACTIONS_ROW,
+                col_in(actions, "Copy SHA")
+            ),
+            Some(ReflogAction::CopySha)
+        );
+
+        // Scrolling maps visible rows to entry indexes.
+        if let ViewState::Reflog { scroll, .. } = &mut state.view {
+            *scroll = 1;
+        }
+        assert_eq!(reflog_row_at(&state, 24, REFLOG_LIST_START), Some(1));
+        assert_eq!(reflog_row_at(&state, 24, REFLOG_LIST_START + 1), None);
+    }
+
+    #[test]
+    fn reflog_empty_reason_and_loading_states_render() {
+        let mut state = reflog_state(None);
+        state.reflog.entries.clear();
+        state.reflog.loading = false;
+        state.reflog.reason = Some("no reflog for HEAD".to_string());
+        let frame = render_frame(&state, 100, 24, false);
+        assert!(frame.contains("no reflog for HEAD"), "{frame}");
+
+        state.reflog.reason = None;
+        state.reflog.loading = true;
+        let frame = render_frame(&state, 100, 24, false);
+        assert!(frame.contains("Loading reflog…"), "{frame}");
+    }
+    #[test]
+    fn graph_toolbar_exposes_the_reflog_link() {
+        let repo = RepositoryContext {
+            root: PathBuf::from("/tmp/myrepo"),
+            git_dir: PathBuf::from("/tmp/myrepo/.git"),
+            head: Head::Branch("main".to_string()),
+            upstream: None,
+        };
+        let state = GitWorkspaceState::with_view(
+            repo,
+            ViewState::Graph {
+                selected: None,
+                top: 0,
+            },
+        );
+        let frame = render_frame(&state, 140, 24, false);
+        let actions = rows(&frame)[GRAPH_ACTIONS_ROW];
+        assert!(actions.contains("Reflog"), "{actions:?}");
+        assert_eq!(
+            graph_action_at(&state, 140, GRAPH_ACTIONS_ROW, col_in(actions, "Reflog")),
+            Some(GraphAction::Reflog)
+        );
     }
 }
