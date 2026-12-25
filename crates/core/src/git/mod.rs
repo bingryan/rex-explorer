@@ -72,7 +72,9 @@ pub use repo::{
     Head, Oid, RepoPath, RepoStamp, RepositoryContext, Upstream, WorktreeLocation, decorations,
     discover, locate_worktree,
 };
-pub use reset::{ResetMode, ResetPreview, reset, reset_preview};
+pub use reset::{
+    ResetFingerprint, ResetMode, ResetPreview, reset, reset_fingerprint, reset_preview,
+};
 pub use stash::{
     StashApplyOutcome, StashCreateKind, StashDetail, StashPart, StashPopOutcome, StashRef,
     apply_stash, branch_from_stash, create_stash, drop_stash, pop_stash, stash_detail,

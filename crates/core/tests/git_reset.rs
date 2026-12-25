@@ -2,7 +2,9 @@ mod git_fixtures;
 
 use git_fixtures::*;
 use rex_explorer_core::git::repo::{Oid, discover};
-use rex_explorer_core::git::reset::{ResetMode, reset, reset_preview};
+use rex_explorer_core::git::reset::{
+    ResetFingerprint, ResetMode, reset, reset_fingerprint, reset_preview,
+};
 use rex_explorer_core::git::status::status;
 
 fn linear_repo() -> (tempfile::TempDir, std::path::PathBuf, Vec<Oid>) {
@@ -63,7 +65,8 @@ fn soft_reset_moves_head_and_keeps_index_and_worktree() {
     std::fs::write(root.join("u.txt"), "untracked\n").unwrap();
     let ctx = discover(&root).unwrap();
 
-    let previous = reset(&ctx, ResetMode::Soft, &oids[0], &oids[2]).unwrap();
+    let expected = reset_fingerprint(&ctx, ResetMode::Soft).unwrap();
+    let previous = reset(&ctx, ResetMode::Soft, &oids[0], &expected).unwrap();
     assert_eq!(previous, oids[2]);
     assert_eq!(
         git_ok(&root, &["rev-parse", "HEAD"]).trim(),
@@ -100,7 +103,8 @@ fn mixed_reset_moves_head_and_index_but_keeps_worktree() {
     std::fs::write(root.join("a.txt"), "a edited\n").unwrap();
     let ctx = discover(&root).unwrap();
 
-    let previous = reset(&ctx, ResetMode::Mixed, &oids[0], &oids[2]).unwrap();
+    let expected = reset_fingerprint(&ctx, ResetMode::Mixed).unwrap();
+    let previous = reset(&ctx, ResetMode::Mixed, &oids[0], &expected).unwrap();
     assert_eq!(previous, oids[2]);
     assert_eq!(
         git_ok(&root, &["rev-parse", "HEAD"]).trim(),
@@ -131,7 +135,8 @@ fn hard_reset_restores_target_and_keeps_untracked_files() {
     std::fs::write(root.join("u.txt"), "untracked\n").unwrap();
     let ctx = discover(&root).unwrap();
 
-    let previous = reset(&ctx, ResetMode::Hard, &oids[0], &oids[2]).unwrap();
+    let expected = reset_fingerprint(&ctx, ResetMode::Hard).unwrap();
+    let previous = reset(&ctx, ResetMode::Hard, &oids[0], &expected).unwrap();
     assert_eq!(previous, oids[2]);
     assert_eq!(
         git_ok(&root, &["rev-parse", "HEAD"]).trim(),
@@ -164,10 +169,12 @@ fn reset_forward_to_a_descendant_restores_its_files() {
     }
     let (_tmp, root, oids) = linear_repo();
     let ctx = discover(&root).unwrap();
-    reset(&ctx, ResetMode::Hard, &oids[0], &oids[2]).unwrap();
+    let expected = reset_fingerprint(&ctx, ResetMode::Hard).unwrap();
+    reset(&ctx, ResetMode::Hard, &oids[0], &expected).unwrap();
     let ctx = discover(&root).unwrap();
 
-    let previous = reset(&ctx, ResetMode::Hard, &oids[2], &oids[0]).unwrap();
+    let expected = reset_fingerprint(&ctx, ResetMode::Hard).unwrap();
+    let previous = reset(&ctx, ResetMode::Hard, &oids[2], &expected).unwrap();
     assert_eq!(previous, oids[0]);
     assert_eq!(
         git_ok(&root, &["rev-parse", "HEAD"]).trim(),
@@ -186,7 +193,9 @@ fn reset_refuses_moved_head_unborn_bad_target_and_in_progress_merge() {
     // HEAD moved since the dialog opened.
     let (_tmp, root, oids) = linear_repo();
     let ctx = discover(&root).unwrap();
-    let err = reset(&ctx, ResetMode::Mixed, &oids[0], &oids[1]).expect_err("moved head");
+    let mut expected = reset_fingerprint(&ctx, ResetMode::Mixed).unwrap();
+    expected.head = oids[1].clone();
+    let err = reset(&ctx, ResetMode::Mixed, &oids[0], &expected).expect_err("moved head");
     assert!(
         err.to_string().contains("HEAD changed, confirm again"),
         "{err}"
@@ -198,7 +207,8 @@ fn reset_refuses_moved_head_unborn_bad_target_and_in_progress_merge() {
 
     // Bad target.
     let missing = Oid::new(&"a".repeat(40)).unwrap();
-    let err = reset(&ctx, ResetMode::Hard, &missing, &oids[2]).expect_err("bad target");
+    let expected = reset_fingerprint(&ctx, ResetMode::Hard).unwrap();
+    let err = reset(&ctx, ResetMode::Hard, &missing, &expected).expect_err("bad target");
     assert!(
         err.to_string()
             .contains("target does not resolve to a commit"),
@@ -218,7 +228,13 @@ fn reset_refuses_moved_head_unborn_bad_target_and_in_progress_merge() {
     let unborn = discover(&unborn_root).unwrap();
     let err = reset_preview(&unborn, &missing).expect_err("unborn preview");
     assert!(err.to_string().contains("no commits yet"), "{err}");
-    let err = reset(&unborn, ResetMode::Mixed, &missing, &missing).expect_err("unborn reset");
+    let unborn_expected = ResetFingerprint {
+        head: missing.clone(),
+        status: None,
+        index: None,
+    };
+    let err =
+        reset(&unborn, ResetMode::Mixed, &missing, &unborn_expected).expect_err("unborn reset");
     assert!(err.to_string().contains("no commits yet"), "{err}");
 
     // Merge conflict in progress.
@@ -233,9 +249,9 @@ fn reset_refuses_moved_head_unborn_bad_target_and_in_progress_merge() {
     let out = git_raw(&merge, &["merge", "feature"]);
     assert!(!out.status.success(), "merge must conflict");
     let ctx = discover(&merge).unwrap();
-    let head = Oid::new(git_ok(&merge, &["rev-parse", "HEAD"]).trim()).unwrap();
     let base = Oid::new(git_ok(&merge, &["rev-list", "--max-parents=0", "HEAD"]).trim()).unwrap();
-    let err = reset(&ctx, ResetMode::Hard, &base, &head).expect_err("in-progress merge");
+    let expected = reset_fingerprint(&ctx, ResetMode::Hard).unwrap();
+    let err = reset(&ctx, ResetMode::Hard, &base, &expected).expect_err("in-progress merge");
     let text = err.to_string();
     assert!(text.contains("refusing to reset"), "{text}");
     assert!(text.contains("merge in progress"), "{text}");
@@ -254,7 +270,8 @@ fn reset_works_on_a_detached_head() {
     assert_eq!(preview.head, oids[1]);
     assert_eq!(preview.commits_leaving, 1);
 
-    let previous = reset(&ctx, ResetMode::Hard, &oids[0], &oids[1]).unwrap();
+    let expected = reset_fingerprint(&ctx, ResetMode::Hard).unwrap();
+    let previous = reset(&ctx, ResetMode::Hard, &oids[0], &expected).unwrap();
     assert_eq!(previous, oids[1]);
     assert_eq!(
         git_ok(&root, &["rev-parse", "HEAD"]).trim(),
@@ -322,7 +339,8 @@ fn hard_reset_refuses_untracked_files_tracked_in_target() {
         "ignored files are included: {preview:?}"
     );
 
-    let err = reset(&ctx, ResetMode::Hard, &target, &head).expect_err("hard reset overwrite");
+    let expected = reset_fingerprint(&ctx, ResetMode::Hard).unwrap();
+    let err = reset(&ctx, ResetMode::Hard, &target, &expected).expect_err("hard reset overwrite");
     let text = err.to_string();
     assert!(
         text.contains(
@@ -346,10 +364,65 @@ fn hard_reset_refuses_untracked_files_tracked_in_target() {
     );
 
     // Mixed reset does not touch the work tree, so it remains allowed.
-    let previous = reset(&ctx, ResetMode::Mixed, &target, &head).unwrap();
+    let expected = reset_fingerprint(&ctx, ResetMode::Mixed).unwrap();
+    let previous = reset(&ctx, ResetMode::Mixed, &target, &expected).unwrap();
     assert_eq!(previous, head);
     assert_eq!(
         std::fs::read_to_string(root.join("keep-1.txt")).unwrap(),
         "untracked 1\n"
+    );
+}
+
+#[test]
+fn reset_fingerprint_aborts_on_worktree_or_index_drift_but_not_for_soft() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let (_tmp, root, oids) = linear_repo();
+    let ctx = discover(&root).unwrap();
+
+    // Work-tree edit after the hard confirmation.
+    let expected = reset_fingerprint(&ctx, ResetMode::Hard).unwrap();
+    std::fs::write(root.join("a.txt"), "a edited after confirm\n").unwrap();
+    let err = reset(&ctx, ResetMode::Hard, &oids[0], &expected).expect_err("hard drift");
+    assert!(
+        err.to_string()
+            .contains("Working tree changed — confirm again"),
+        "{err}"
+    );
+    assert_eq!(
+        git_ok(&root, &["rev-parse", "HEAD"]).trim(),
+        oids[2].as_str()
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "a edited after confirm\n"
+    );
+
+    // Index change after the mixed confirmation.
+    let expected = reset_fingerprint(&ctx, ResetMode::Mixed).unwrap();
+    std::fs::write(root.join("staged.txt"), "staged after confirm\n").unwrap();
+    git_ok(&root, &["add", "--", "staged.txt"]);
+    let err = reset(&ctx, ResetMode::Mixed, &oids[0], &expected).expect_err("mixed drift");
+    assert!(
+        err.to_string()
+            .contains("Working tree changed — confirm again"),
+        "{err}"
+    );
+    assert_eq!(
+        git_ok(&root, &["rev-parse", "HEAD"]).trim(),
+        oids[2].as_str()
+    );
+
+    // Soft only moves HEAD, so work-tree and index drift after confirm is fine.
+    let expected = reset_fingerprint(&ctx, ResetMode::Soft).unwrap();
+    assert!(expected.status.is_none() && expected.index.is_none());
+    std::fs::write(root.join("a.txt"), "edited once more\n").unwrap();
+    let previous = reset(&ctx, ResetMode::Soft, &oids[0], &expected).unwrap();
+    assert_eq!(previous, oids[2]);
+    assert_eq!(
+        git_ok(&root, &["rev-parse", "HEAD"]).trim(),
+        oids[0].as_str()
     );
 }

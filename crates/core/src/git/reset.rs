@@ -148,6 +148,18 @@ fn is_ancestor(
     }
 }
 
+/// Snapshot of the repository state a reset was confirmed against.
+///
+/// Soft resets only move HEAD, so the fingerprint is HEAD alone. Mixed and
+/// hard resets also compare the raw status output and the full index listing
+/// (which covers unmerged stages that `git write-tree` refuses).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResetFingerprint {
+    pub head: Oid,
+    pub status: Option<Vec<u8>>,
+    pub index: Option<Vec<u8>>,
+}
+
 fn parse_nul_records(
     what: &'static str,
     out: &super::exec::GitOutput,
@@ -220,19 +232,62 @@ pub fn reset_preview(ctx: &RepositoryContext, target: &Oid) -> Result<ResetPrevi
     })
 }
 
+fn raw_output(what: &'static str, out: super::exec::GitOutput) -> Result<Vec<u8>, GitError> {
+    if out.truncated {
+        return Err(GitError::Parse {
+            what,
+            detail: format!("{what} output truncated"),
+        });
+    }
+    Ok(out.stdout)
+}
+
+/// Capture the state a reset in `mode` is confirmed against.
+pub fn reset_fingerprint(
+    ctx: &RepositoryContext,
+    mode: ResetMode,
+) -> Result<ResetFingerprint, GitError> {
+    let head = resolve_head(ctx)?.ok_or_else(|| failed("cannot reset: HEAD has no commits yet"))?;
+    if mode == ResetMode::Soft {
+        return Ok(ResetFingerprint {
+            head,
+            status: None,
+            index: None,
+        });
+    }
+    let status = GitCommand::read(
+        &ctx.root,
+        ["status", "--porcelain=v2", "-z", "--untracked-files=all"],
+    )
+    .timeout(TIMEOUT_QUERY)
+    .run()?;
+    let status = raw_output("status", status)?;
+    let index = GitCommand::read(&ctx.root, ["ls-files", "-s", "-z"])
+        .timeout(TIMEOUT_QUERY)
+        .run()?;
+    let index = raw_output("ls-files", index)?;
+    Ok(ResetFingerprint {
+        head,
+        status: Some(status),
+        index: Some(index),
+    })
+}
+
 /// Reset HEAD to `target` in `mode`. Refuses while an operation is in
-/// progress, when HEAD is unborn, when HEAD is no longer `expected_head`,
-/// or when `target` does not resolve to a commit. Returns the previous HEAD.
+/// progress, when HEAD is unborn, when HEAD is no longer the expected one,
+/// when the working tree or index changed since the fingerprint was taken,
+/// when `target` does not resolve to a commit, or when a hard reset would
+/// overwrite untracked files. Returns the previous HEAD.
 pub fn reset(
     ctx: &RepositoryContext,
     mode: ResetMode,
     target: &Oid,
-    expected_head: &Oid,
+    expected: &ResetFingerprint,
 ) -> Result<Oid, GitError> {
     in_progress::refuse_in_progress(ctx, "reset")?;
     let current =
         resolve_head(ctx)?.ok_or_else(|| failed("cannot reset: HEAD has no commits yet"))?;
-    if &current != expected_head {
+    if current != expected.head {
         return Err(failed("HEAD changed, confirm again"));
     }
     let target = resolve_commit(ctx, target)?;
@@ -242,6 +297,24 @@ pub fn reset(
             return Err(failed(untracked_overwrite_notice(&overwritten)));
         }
     }
-    GitCommand::write(&ctx.root, ["reset", mode.flag(), target.as_str()]).run()?;
+    let actual = reset_fingerprint(ctx, mode)?;
+    if actual.head != expected.head {
+        return Err(failed("HEAD changed, confirm again"));
+    }
+    if &actual != expected {
+        return Err(failed("Working tree changed — confirm again"));
+    }
+    GitCommand::write(
+        &ctx.root,
+        [
+            "-c",
+            "submodule.recurse=false",
+            "reset",
+            mode.flag(),
+            target.as_str(),
+            "--",
+        ],
+    )
+    .run()?;
     Ok(current)
 }

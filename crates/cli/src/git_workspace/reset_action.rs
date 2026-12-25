@@ -172,10 +172,20 @@ pub fn run_dialog_with_bin(
     let Some(mode) = mode_from_pick(&choice) else {
         return ops::DialogOutcome::Cancelled;
     };
+    // Recompute the preview after the mode pick so the confirmation reflects
+    // the current work tree, then fingerprint the state it is confirmed against.
+    let preview = match reset::reset_preview(&repo, &preview.target) {
+        Ok(preview) => preview,
+        Err(error) => return ops::DialogOutcome::Failed(ops::format_plain_error(error)),
+    };
     if mode == ResetMode::Hard && !preview.untracked_overwritten.is_empty() {
         let notice = reset::untracked_overwrite_notice(&preview.untracked_overwritten);
         return ops::DialogOutcome::Failed(clean(&notice));
     }
+    let fingerprint = match reset::reset_fingerprint(&repo, mode) {
+        Ok(fingerprint) => fingerprint,
+        Err(error) => return ops::DialogOutcome::Failed(ops::format_plain_error(error)),
+    };
     let confirm = reset_confirmation(mode, &preview, &label, subject, detached);
     if !ops::run_confirm_with_bin(bin, session, &confirm) {
         return ops::DialogOutcome::Cancelled;
@@ -184,7 +194,7 @@ pub fn run_dialog_with_bin(
         repo,
         mode,
         target: preview.target,
-        expected_head: preview.head,
+        fingerprint,
     }
 }
 

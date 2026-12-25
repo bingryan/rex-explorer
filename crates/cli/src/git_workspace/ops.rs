@@ -37,7 +37,7 @@ use rex_explorer_core::git::refs::{GitRef, refs};
 use rex_explorer_core::git::repo::{
     Head, Oid, RepoPath, RepositoryContext, discover, is_shallow, locate_worktree,
 };
-use rex_explorer_core::git::reset::{self, ResetMode};
+use rex_explorer_core::git::reset::{self, ResetFingerprint, ResetMode};
 use rex_explorer_core::git::stash::{
     self, StashApplyOutcome, StashCreateKind, StashDetail, StashPopOutcome, StashRef,
 };
@@ -183,7 +183,7 @@ pub enum WriteJob {
         repo: RepositoryContext,
         mode: ResetMode,
         target: Oid,
-        expected_head: Oid,
+        fingerprint: ResetFingerprint,
     },
     AddWorktree {
         repo: RepositoryContext,
@@ -576,9 +576,9 @@ impl WriteJob {
                 repo,
                 mode,
                 target,
-                expected_head,
+                fingerprint,
             } => {
-                let previous = reset::reset(&repo, mode, &target, &expected_head)
+                let previous = reset::reset(&repo, mode, &target, &fingerprint)
                     .map_err(|error| WriteError::Message(format_plain_error(error)))?;
                 let mut current = repo.clone();
                 let _ = current.refresh();
@@ -3855,7 +3855,7 @@ pub enum DialogOutcome {
         repo: RepositoryContext,
         mode: ResetMode,
         target: Oid,
-        expected_head: Oid,
+        fingerprint: ResetFingerprint,
     },
     FindCommit {
         query: String,
@@ -5093,7 +5093,7 @@ pub fn finish_dialog_with_session(
             repo,
             mode,
             target,
-            expected_head,
+            fingerprint,
         } => {
             let _ = submit_write(
                 state,
@@ -5102,7 +5102,7 @@ pub fn finish_dialog_with_session(
                     repo,
                     mode,
                     target,
-                    expected_head,
+                    fingerprint,
                 },
                 now,
             );
@@ -8922,6 +8922,68 @@ esac
     }
 
     #[test]
+    fn reset_dialog_aborts_when_tracked_file_changes_during_confirm() {
+        if !git_available() {
+            return;
+        }
+        let (tmp, ctx) = test_repo();
+        let root = ctx.root.clone();
+        let a = Oid::new(git_stdout(&root, &["rev-parse", "HEAD"]).trim()).unwrap();
+        commit_file(&root, "b.txt", "B\n", "B");
+        let b = Oid::new(git_stdout(&root, &["rev-parse", "HEAD"]).trim()).unwrap();
+        let ctx = discover(&root).unwrap();
+        let edited = root.join("a.txt");
+        let script = format!(
+            r#"#!/bin/sh
+case " $* " in
+  *" explorer_git_pick "*) printf '{{"id":"mixed"}}\n' ;;
+  *" explorer_git_confirm "*)
+    printf 'changed during confirm\n' > {edited:?}
+    printf '{{"confirmed":true}}\n' ;;
+  *) exit 1 ;;
+esac
+"#
+        );
+        let bin = fake_rex(tmp.path(), &script);
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::Reset {
+                repo: ctx.clone(),
+                oid: a.clone(),
+                subject: "init".to_string(),
+            },
+        );
+        assert!(
+            matches!(outcome, DialogOutcome::Reset { .. }),
+            "{outcome:?}"
+        );
+        let writer = GitWriter::spawn();
+        let mut state = test_state(ctx);
+        let now = Instant::now();
+        finish_dialog(&mut state, outcome, &writer, now);
+        let completion = writer.recv_timeout(Duration::from_secs(15)).unwrap();
+        assert_eq!(
+            completion.result,
+            Err("Working tree changed — confirm again".to_string())
+        );
+        finish_write(&mut state, completion, now);
+        let notice = state.op.last_result.as_ref().expect("notice");
+        assert!(!notice.ok);
+        assert_eq!(notice.message, "Working tree changed — confirm again");
+        assert_eq!(
+            git_stdout(&root, &["rev-parse", "HEAD"]).trim(),
+            b.as_str(),
+            "drifted reset must not move HEAD"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&edited).unwrap(),
+            "changed during confirm\n",
+            "drifted reset must not touch the work tree"
+        );
+    }
+
+    #[test]
     fn reset_dialog_per_mode_confirms_and_writer_reports_previous_head() {
         if !git_available() {
             return;
@@ -8985,18 +9047,18 @@ esac
                 assert!(logged.contains("1 unstaged file"), "{logged}");
                 assert!(logged.contains("untracked files are kept"), "{logged}");
             }
-            let (mode, target, expected_head) = match outcome {
+            let (mode, target, fingerprint) = match outcome {
                 DialogOutcome::Reset {
                     repo: _,
                     mode,
                     target,
-                    expected_head,
-                } => (mode, target, expected_head),
+                    fingerprint,
+                } => (mode, target, fingerprint),
                 other => panic!("{pick_id}: expected reset outcome, got {other:?}"),
             };
             assert_eq!(mode, expected_mode);
             assert_eq!(target, a);
-            assert_eq!(expected_head, b);
+            assert_eq!(fingerprint.head, b);
 
             let writer = GitWriter::spawn();
             let mut state = test_state(ctx.clone());
@@ -9007,7 +9069,7 @@ esac
                     repo: ctx.clone(),
                     mode,
                     target: target.clone(),
-                    expected_head: expected_head.clone(),
+                    fingerprint: fingerprint.clone(),
                 },
                 &writer,
                 now,
@@ -9085,9 +9147,9 @@ esac
                 DialogOutcome::Reset {
                     mode: ResetMode::Soft,
                     target,
-                    expected_head,
+                    fingerprint,
                     ..
-                } if target == &a && expected_head == &b
+                } if target == &a && fingerprint.head == b
             ),
             "{outcome:?}"
         );
