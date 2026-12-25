@@ -68,7 +68,7 @@ pub use patch::{
     PatchOp, PatchSource, WholeFileReason, apply_mode_change, apply_selection, build_patch,
     diff_hash, load_pair_patch, load_patch, parse_diff,
 };
-pub use reflog::{ReflogAction, ReflogEntry, ReflogPage, reflog_page};
+pub use reflog::{ReflogAction, ReflogEntry, ReflogHead, ReflogPage, reflog_page};
 pub use refs::{GitRef, GitStash, RefKind};
 pub use repo::{
     Head, Oid, RepoPath, RepoStamp, RepositoryContext, Upstream, WorktreeLocation, decorations,

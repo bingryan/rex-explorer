@@ -11502,6 +11502,8 @@ mod reflog_render_tests {
             message: format!("{action:?}: moving to HEAD~1").to_lowercase(),
             subject: "lost work".to_string(),
             committed_at: 1_704_067_200,
+            reflog_at: 1_704_067_200,
+            reflog_tz: "+0000".to_string(),
             exists,
             present: exists,
         }
@@ -11537,6 +11539,8 @@ mod reflog_render_tests {
             retry_load_more: false,
             pending_selection: None,
             generation: Some(0),
+            newest: None,
+            answered_pages: Default::default(),
         };
         state
     }

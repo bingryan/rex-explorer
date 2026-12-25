@@ -204,6 +204,8 @@ fn message_and_subject_preserve_tabs_newlines_and_unicode() {
     assert_eq!(page.entries.len(), 2);
     assert_eq!(page.entries[0].message, "note:\twith\ttabs 日本語");
     assert_eq!(page.entries[0].action, ReflogAction::Other);
+    assert_eq!(page.entries[0].reflog_at, 1_704_067_300);
+    assert_eq!(page.entries[0].reflog_tz, "+0000");
     assert_eq!(
         page.entries[0].subject,
         "feat: 日本語\twith tab second line"
@@ -316,6 +318,9 @@ fn reftable_reflog_reads_entries_through_reflog_show() {
     assert_eq!(page.entries[0].message, "commit: B");
     assert_eq!(page.entries[0].subject, "B");
     assert_eq!(page.entries[0].committed_at, 1_704_067_260);
+    assert!(page.entries[0].reflog_at > 0);
+    assert!(!page.entries[0].reflog_tz.is_empty());
+    assert!(page.newest.is_some());
     assert!(page.entries[0].exists);
     assert_eq!(page.entries[1].selector, "HEAD@{1}");
     assert_eq!(page.entries[1].sha.as_str(), a.as_str());
@@ -337,6 +342,18 @@ fn reftable_reflog_reads_entries_through_reflog_show() {
     assert_eq!(branch.entries[0].selector, "main@{0}");
     assert_eq!(branch.entries[0].sha.as_str(), b.as_str());
 
+    let missing = reflog_page(&ctx, "refs/heads/nope", 0, 10).unwrap();
+    assert!(missing.entries.is_empty());
+    assert!(!missing.has_more);
+    assert!(
+        missing
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("no such ref")),
+        "missing reftable ref reason: {:?}",
+        missing.reason
+    );
+
     let empty = git_raw(
         parent,
         &["init", "-q", "-b", "main", "--ref-format=reftable", "empty"],
@@ -345,7 +362,13 @@ fn reftable_reflog_reads_entries_through_reflog_show() {
         let empty_ctx = discover(&parent.join("empty")).unwrap();
         let page = reflog_page(&empty_ctx, "HEAD", 0, 10).unwrap();
         assert!(page.entries.is_empty());
-        assert!(page.reason.is_some());
+        assert!(
+            page.reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("no such ref")),
+            "unborn reftable HEAD reason: {:?}",
+            page.reason
+        );
         assert!(page.note.is_some());
     }
 }

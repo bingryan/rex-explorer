@@ -11299,6 +11299,8 @@ mod reflog_dialog_tests {
             message: "reset: moving to HEAD~1".to_string(),
             subject: "lost work".to_string(),
             committed_at: 1_704_067_200,
+            reflog_at: 1_704_067_200,
+            reflog_tz: "+0000".to_string(),
             exists,
             present: exists,
         }

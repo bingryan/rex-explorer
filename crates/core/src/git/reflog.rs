@@ -77,6 +77,27 @@ impl ReflogAction {
     }
 }
 
+/// Identity of the newest reflog entry at read time, used to detect a
+/// reflog that changed between pages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReflogHead {
+    pub sha: Oid,
+    /// Timestamp from the reflog entry itself (not the commit timestamp).
+    pub reflog_at: i64,
+    /// Timezone offset from the reflog entry, e.g. `+0000`.
+    pub reflog_tz: String,
+}
+
+impl ReflogHead {
+    pub fn from_entry(entry: &ReflogEntry) -> Self {
+        Self {
+            sha: entry.sha.clone(),
+            reflog_at: entry.reflog_at,
+            reflog_tz: entry.reflog_tz.clone(),
+        }
+    }
+}
+
 /// One reflog entry in newest-first order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReflogEntry {
@@ -92,6 +113,10 @@ pub struct ReflogEntry {
     /// Commit timestamp (`%ct` equivalent); `0` when the object is gone or is
     /// not a commit.
     pub committed_at: i64,
+    /// Timestamp of the reflog entry itself.
+    pub reflog_at: i64,
+    /// Timezone offset of the reflog entry, e.g. `+0000`.
+    pub reflog_tz: String,
     /// Whether the object named by `sha` is a commit still present in the
     /// object store. Non-commit objects and missing objects are both false.
     pub exists: bool,
@@ -118,6 +143,8 @@ pub struct ReflogPage {
     pub reason: Option<String>,
     /// Optional note shown in the Reflog view header.
     pub note: Option<String>,
+    /// Newest reflog entry identity at read time, when the reflog exists.
+    pub newest: Option<ReflogHead>,
 }
 
 /// How the repository stores refs and reflogs.
@@ -208,15 +235,75 @@ fn is_missing_reflog_error(error: &GitError) -> bool {
     let GitError::Failed { stderr, .. } = error else {
         return false;
     };
-    let stderr = stderr.to_ascii_lowercase();
-    stderr.contains("unknown revision")
-        || stderr.contains("ambiguous argument")
-        || stderr.contains("does not have any commits")
-        || stderr.contains("log for")
+    let mut parts = inner.split_whitespace();
+    let raw_time = parts.next().unwrap_or("");
+    let tz = parts.next().unwrap_or("");
+    let reflog_at = raw_time.parse::<i64>().map_err(|_| GitError::Parse {
+        what: "reftable reflog",
+        detail: format!("invalid reflog time: {raw_time:?}"),
+    })?;
+    if tz.is_empty() {
+        return Err(GitError::Parse {
+            what: "reftable reflog",
+            detail: format!("missing reflog timezone: {raw:?}"),
+        });
+    }
+    Ok((reflog_at, tz.to_string()))
 }
 
-fn no_reflog_reason(short_ref: &str) -> String {
-    format!("no reflog for {short_ref} (a new repository or core.logAllRefUpdates=false)")
+/// Read the newest reftable reflog entry identity without paging.
+fn read_reftable_newest(
+    ctx: &RepositoryContext,
+    ref_name: &str,
+) -> Result<Option<ReflogHead>, GitError> {
+    let out = GitCommand::read(
+        &ctx.root,
+        [
+            "reflog",
+            "show",
+            "--date=raw",
+            "--format=%H%x00%gd%x1e",
+            "--max-count=1",
+            ref_name,
+            "--",
+        ],
+    )
+    .timeout(TIMEOUT_QUERY)
+    .run()?;
+    if out.truncated {
+        return Err(GitError::Parse {
+            what: "reftable reflog",
+            detail: "git reflog show output truncated".to_string(),
+        });
+    }
+    let chunk = trim_newlines(out.stdout.split(|b| *b == 0x1e).next().unwrap_or(&[]));
+    if chunk.is_empty() {
+        return Ok(None);
+    }
+    let fields: Vec<&[u8]> = chunk.split(|b| *b == 0).collect();
+    if fields.len() != 2 {
+        return Err(GitError::Parse {
+            what: "reftable reflog",
+            detail: format!(
+                "expected 2 NUL-separated fields in reftable reflog head, got {}",
+                fields.len()
+            ),
+        });
+    }
+    let raw_sha = String::from_utf8_lossy(fields[0]);
+    let Ok(sha) = Oid::new(&raw_sha) else {
+        return Err(GitError::Parse {
+            what: "reftable reflog",
+            detail: format!("invalid oid in reftable reflog: {raw_sha:?}"),
+        });
+    };
+    let raw_date = String::from_utf8_lossy(fields[1]);
+    let (reflog_at, reflog_tz) = parse_reftable_reflog_date(&raw_date)?;
+    Ok(Some(ReflogHead {
+        sha,
+        reflog_at,
+        reflog_tz,
+    }))
 }
 
 /// Read one reftable reflog page through `git reflog show`.
@@ -225,13 +312,27 @@ fn read_reftable_entries(
     ref_name: &str,
     skip: usize,
     limit: usize,
-) -> Result<(Vec<ReflogEntry>, bool), GitError> {
+) -> Result<(Vec<ReflogEntry>, bool, Option<ReflogHead>), GitError> {
+    let short_ref = if ref_name == "HEAD" {
+        "HEAD"
+    } else {
+        ref_name.strip_prefix("refs/heads/").unwrap_or(ref_name)
+    };
     let format_arg = format!("--format={REFTABLE_FORMAT}");
     let skip_arg = format!("--skip={skip}");
     let max_arg = format!("--max-count={}", limit.saturating_add(1));
     let out = GitCommand::read(
         &ctx.root,
-        ["reflog", "show", &format_arg, &skip_arg, &max_arg, ref_name],
+        [
+            "reflog",
+            "show",
+            "--date=raw",
+            &format_arg,
+            &skip_arg,
+            &max_arg,
+            ref_name,
+            "--",
+        ],
     )
     .timeout(TIMEOUT_QUERY)
     .run()?;
@@ -264,7 +365,8 @@ fn read_reftable_entries(
                 detail: format!("invalid oid in reftable reflog: {raw_sha:?}"),
             });
         };
-        let selector = String::from_utf8_lossy(fields[1]).into_owned();
+        let raw_date = String::from_utf8_lossy(fields[1]);
+        let (reflog_at, reflog_tz) = parse_reftable_reflog_date(&raw_date)?;
         let message = String::from_utf8_lossy(fields[2]).into_owned();
         let subject = String::from_utf8_lossy(fields[3]).into_owned();
         let raw_time = String::from_utf8_lossy(fields[4]);
@@ -275,20 +377,28 @@ fn read_reftable_entries(
                 what: "reftable reflog",
                 detail: format!("invalid commit time: {raw_time:?}"),
             })?;
+        let offset = entries.len();
         entries.push(ReflogEntry {
             sha,
-            selector,
+            selector: format!("{short_ref}@{{{}}}", skip + offset),
             action: ReflogAction::parse(&message),
             message,
             subject,
             committed_at,
+            reflog_at,
+            reflog_tz,
             exists: true,
             present: true,
         });
     }
+    let newest = if skip == 0 {
+        entries.first().map(ReflogHead::from_entry)
+    } else {
+        read_reftable_newest(ctx, ref_name)?
+    };
     let has_more = entries.len() > limit;
     entries.truncate(limit);
-    Ok((entries, has_more))
+    Ok((entries, has_more, newest))
 }
 
 /// Resolve the absolute path of the on-disk reflog file for `ref_name`.
@@ -315,8 +425,17 @@ fn reflog_path(ctx: &RepositoryContext, ref_name: &str) -> Result<PathBuf, GitEr
     Ok(PathBuf::from(path))
 }
 
-/// Parse one reflog file line into `(new_sha, message)`.
-fn parse_reflog_line(line: &str) -> Option<(Oid, String)> {
+/// One parsed reflog file line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RawReflogLine {
+    sha: Oid,
+    message: String,
+    reflog_at: i64,
+    reflog_tz: String,
+}
+
+/// Parse one reflog file line into `(new_sha, message, timestamp, timezone)`.
+fn parse_reflog_line(line: &str) -> Option<RawReflogLine> {
     let line = line.strip_suffix('\n').unwrap_or(line);
     let line = line.strip_suffix('\r').unwrap_or(line);
     if line.is_empty() {
@@ -326,9 +445,20 @@ fn parse_reflog_line(line: &str) -> Option<(Oid, String)> {
         Some((header, message)) => (header, message.to_string()),
         None => (line, String::new()),
     };
-    let new_sha = header.split_whitespace().nth(1)?;
+    let tokens: Vec<&str> = header.split_whitespace().collect();
+    let new_sha = *tokens.get(1)?;
     let sha = Oid::new(new_sha).ok()?;
-    Some((sha, message))
+    let reflog_tz = (*tokens.last()?).to_string();
+    let reflog_at = tokens
+        .get(tokens.len().checked_sub(2)?)?
+        .parse::<i64>()
+        .ok()?;
+    Some(RawReflogLine {
+        sha,
+        message,
+        reflog_at,
+        reflog_tz,
+    })
 }
 
 /// Read the selected newest-first window of the reflog file without loading
@@ -339,18 +469,19 @@ fn read_reflog_window(
     path: &PathBuf,
     skip: usize,
     limit: usize,
-) -> Result<(VecDeque<(Oid, String)>, usize), GitError> {
+) -> Result<(VecDeque<RawReflogLine>, usize, Option<ReflogHead>), GitError> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok((VecDeque::new(), 0));
+            return Ok((VecDeque::new(), 0, None));
         }
         Err(err) => return Err(GitError::Io(err)),
     };
     let mut reader = BufReader::new(file);
     let window = skip.saturating_add(limit);
-    let mut kept: VecDeque<(Oid, String)> = VecDeque::with_capacity(window.min(1024));
+    let mut kept: VecDeque<RawReflogLine> = VecDeque::with_capacity(window.min(1024));
     let mut total = 0usize;
+    let mut newest = None;
     let mut buf = Vec::new();
     loop {
         buf.clear();
@@ -363,12 +494,17 @@ fn read_reflog_window(
             continue;
         };
         total += 1;
+        newest = Some(ReflogHead {
+            sha: entry.sha.clone(),
+            reflog_at: entry.reflog_at,
+            reflog_tz: entry.reflog_tz.clone(),
+        });
         kept.push_back(entry);
         while kept.len() > window {
             kept.pop_front();
         }
     }
-    Ok((kept, total))
+    Ok((kept, total, newest))
 }
 
 /// Object presence and type for a batch of shas.
@@ -526,24 +662,34 @@ pub fn reflog_page(
         ref_name.strip_prefix("refs/heads/").unwrap_or(ref_name)
     };
     if ref_storage(ctx)? == RefStorage::Reftable {
-        let (entries, has_more) = match read_reftable_entries(ctx, ref_name, skip, limit) {
+        let read = read_reftable_entries(ctx, ref_name, skip, limit);
+        let (entries, has_more, newest) = match read {
             Ok(value) => value,
-            Err(error) if skip == 0 && is_missing_reflog_error(&error) => {
-                return Ok(ReflogPage {
-                    entries: Vec::new(),
-                    has_more: false,
-                    reason: Some(no_reflog_reason(short_ref)),
-                    note: Some(REFTABLE_NOTE.to_string()),
-                });
+            Err(error) => {
+                if skip == 0 && !ref_exists(ctx, ref_name)? {
+                    return Ok(ReflogPage {
+                        entries: Vec::new(),
+                        has_more: false,
+                        reason: Some(format!("no such ref: {short_ref}")),
+                        note: Some(REFTABLE_NOTE.to_string()),
+                        newest: None,
+                    });
+                }
+                return Err(error);
             }
-            Err(error) => return Err(error),
         };
         if skip == 0 && entries.is_empty() && !has_more {
+            let reason = if ref_exists(ctx, ref_name)? {
+                no_reflog_reason(short_ref)
+            } else {
+                format!("no such ref: {short_ref}")
+            };
             return Ok(ReflogPage {
                 entries: Vec::new(),
                 has_more: false,
-                reason: Some(no_reflog_reason(short_ref)),
+                reason: Some(reason),
                 note: Some(REFTABLE_NOTE.to_string()),
+                newest: None,
             });
         }
         return Ok(ReflogPage {
@@ -551,21 +697,23 @@ pub fn reflog_page(
             has_more,
             reason: None,
             note: Some(REFTABLE_NOTE.to_string()),
+            newest,
         });
     }
     let path = reflog_path(ctx, ref_name)?;
-    let (kept, total) = read_reflog_window(&path, skip, limit)?;
+    let (kept, total, newest) = read_reflog_window(&path, skip, limit)?;
     if total == 0 {
         return Ok(ReflogPage {
             entries: Vec::new(),
             has_more: false,
             reason: Some(no_reflog_reason(short_ref)),
             note: None,
+            newest: None,
         });
     }
     let has_more = total > skip.saturating_add(limit);
-    let selected: Vec<(Oid, String)> = kept.iter().rev().skip(skip).take(limit).cloned().collect();
-    let shas: Vec<Oid> = selected.iter().map(|(sha, _)| sha.clone()).collect();
+    let selected: Vec<RawReflogLine> = kept.iter().rev().skip(skip).take(limit).cloned().collect();
+    let shas: Vec<Oid> = selected.iter().map(|entry| entry.sha.clone()).collect();
     let kinds = check_objects(ctx, &shas)?;
     let live_commits: Vec<Oid> = shas
         .iter()
@@ -577,21 +725,23 @@ pub fn reflog_page(
     let entries = selected
         .into_iter()
         .enumerate()
-        .map(|(offset, (sha, message))| {
-            let kind = kinds.get(&sha).copied().unwrap_or(ObjectKind::Missing);
+        .map(|(offset, raw)| {
+            let kind = kinds.get(&raw.sha).copied().unwrap_or(ObjectKind::Missing);
             let present = kind != ObjectKind::Missing;
             let exists = kind == ObjectKind::Commit;
             let (subject, committed_at) = metadata
-                .get(&sha)
+                .get(&raw.sha)
                 .cloned()
                 .unwrap_or_else(|| (String::new(), 0));
             ReflogEntry {
-                action: ReflogAction::parse(&message),
+                action: ReflogAction::parse(&raw.message),
                 selector: format!("{short_ref}@{{{}}}", skip + offset),
-                sha,
-                message,
+                sha: raw.sha,
+                message: raw.message,
                 subject,
                 committed_at,
+                reflog_at: raw.reflog_at,
+                reflog_tz: raw.reflog_tz,
                 exists,
                 present,
             }
@@ -603,6 +753,7 @@ pub fn reflog_page(
         has_more,
         reason: None,
         note: None,
+        newest,
     })
 }
 
@@ -654,5 +805,13 @@ mod tests {
         let (sha, message) = parse_reflog_line(line).unwrap();
         assert_eq!(sha.as_str(), "1111111111111111111111111111111111111111");
         assert_eq!(message, "commit: a\tb 日本");
+    }
+
+    #[test]
+    fn reftable_raw_date_parses_timestamp_and_timezone() {
+        let (at, tz) = parse_reftable_reflog_date("main@{1704067200 +0800}").unwrap();
+        assert_eq!(at, 1_704_067_200);
+        assert_eq!(tz, "+0800");
+        assert!(parse_reftable_reflog_date("main@{0}").is_err());
     }
 }

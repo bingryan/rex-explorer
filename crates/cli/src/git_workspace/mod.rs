@@ -23,7 +23,7 @@ use rex_explorer_core::git::exec::CancelToken;
 use rex_explorer_core::git::history::FileHistoryPage;
 use rex_explorer_core::git::in_progress::detect as detect_in_progress;
 use rex_explorer_core::git::patch::{LineRef, PatchOp, PatchSource};
-use rex_explorer_core::git::reflog::ReflogEntry;
+use rex_explorer_core::git::reflog::{ReflogEntry, ReflogPage};
 use rex_explorer_core::git::repo::{Head, Oid, RepoPath, RepoStamp, RepositoryContext, discover};
 use rex_explorer_core::git::sync::{self, PullStrategy};
 
@@ -2682,6 +2682,53 @@ fn perform_stash_action(
     }
 }
 
+/// Apply a loaded Reflog page. Returns `true` when the reflog changed
+/// between pages and the view must reload from page 0.
+fn apply_reflog_page(
+    state: &mut GitWorkspaceState,
+    generation: u64,
+    skip: usize,
+    page: ReflogPage,
+) -> bool {
+    state.reflog.answered_pages.insert(skip);
+    if skip == 0 {
+        let pending = state.reflog.pending_selection.take();
+        let has_more = page.has_more && !page.entries.is_empty();
+        state.reflog.entries = page.entries;
+        state.reflog.has_more = has_more;
+        state.reflog.reason = page.reason;
+        state.reflog.note = page.note;
+        state.reflog.newest = page.newest;
+        state.reflog.loading = false;
+        state.reflog.loading_more = false;
+        state.reflog.error = None;
+        state.reflog.generation = Some(generation);
+        state.restore_reflog_selection(pending);
+        let (rows, _) = crate::viewer::terminal_size().unwrap_or((24, 80));
+        state.reveal_selected_reflog(render::reflog_list_height(rows));
+        return false;
+    }
+    if state.reflog.newest.is_none() || page.newest != state.reflog.newest {
+        return true;
+    }
+    if page.entries.is_empty() {
+        state.reflog.has_more = false;
+        state.reflog.loading_more = false;
+        state.reflog.note = page.note;
+        state.reflog.error = None;
+        state.reflog.generation = Some(generation);
+        return false;
+    }
+    state.append_reflog_entries(page.entries);
+    state.reflog.has_more = page.has_more;
+    state.reflog.note = page.note;
+    state.reflog.loading_more = false;
+    state.reflog.error = None;
+    state.reflog.generation = Some(generation);
+    state.resolve_reflog_selection();
+    false
+}
+
 /// Push the Reflog view for HEAD (Graph toolbar link and `g`).
 fn open_reflog_view(state: &mut GitWorkspaceState) -> bool {
     state.reflog = state::ReflogState::default();
@@ -3980,6 +4027,7 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                     let skip = state.reflog.entries.len();
                     let key = (state.generation, ref_name.clone(), skip);
                     if submitted_reflog.as_ref() != Some(&key)
+                        && !state.reflog.answered_pages.contains(&skip)
                         && reader.submit(ops::ReadJob::ReflogPage {
                             generation: state.generation,
                             repo: state.repo.clone(),
@@ -4209,27 +4257,8 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                     }
                     match result {
                         Ok(page) => {
-                            if skip == 0 {
-                                let pending = state.reflog.pending_selection.take();
-                                state.reflog.entries = page.entries;
-                                state.reflog.has_more = page.has_more;
-                                state.reflog.reason = page.reason;
-                                state.reflog.note = page.note;
-                                state.reflog.loading = false;
-                                state.reflog.loading_more = false;
-                                state.reflog.error = None;
-                                state.reflog.generation = Some(generation);
-                                state.restore_reflog_selection(pending);
-                                let (rows, _) = crate::viewer::terminal_size().unwrap_or((24, 80));
-                                state.reveal_selected_reflog(render::reflog_list_height(rows));
-                            } else {
-                                state.append_reflog_entries(&ref_name, page.entries);
-                                state.reflog.has_more = page.has_more;
-                                state.reflog.note = page.note;
-                                state.reflog.loading_more = false;
-                                state.reflog.error = None;
-                                state.reflog.generation = Some(generation);
-                                state.resolve_reflog_selection();
+                            if apply_reflog_page(&mut state, generation, skip, page) {
+                                state.bump_generation();
                             }
                             query_redraw = true;
                         }
@@ -8407,7 +8436,7 @@ mod agent_workspace_tests {
 #[cfg(test)]
 mod reflog_workspace_tests {
     use super::*;
-    use rex_explorer_core::git::reflog::{ReflogAction as ChipAction, ReflogEntry};
+    use rex_explorer_core::git::reflog::{ReflogAction as ChipAction, ReflogEntry, ReflogHead};
     use rex_explorer_core::git::repo::{Head, Oid, RepositoryContext};
     use std::path::PathBuf;
 
@@ -8428,6 +8457,8 @@ mod reflog_workspace_tests {
             message: "reset: moving to HEAD~1".to_string(),
             subject: "lost work".to_string(),
             committed_at: 1_704_067_200,
+            reflog_at: 1_704_067_200,
+            reflog_tz: "+0000".to_string(),
             exists,
             present: exists,
         }
@@ -8637,13 +8668,27 @@ mod reflog_workspace_tests {
         ));
     }
     #[test]
-    fn reflog_reload_reselects_by_sha_and_message_with_index_fallback() {
-        let mut state = reflog_state(Some(1), vec![entry('a', true), entry('b', true)]);
+    fn reflog_reload_reselects_by_selector_and_growth_offset() {
+        let mut a = entry('a', true);
+        a.selector = "HEAD@{0}".to_string();
+        let mut b = entry('b', true);
+        b.selector = "HEAD@{1}".to_string();
+        let mut state = reflog_state(Some(1), vec![a.clone(), b.clone()]);
+        state.reflog.newest = Some(head(&a));
         let pending = state.capture_reflog_selection().unwrap();
-        assert!(pending.0.starts_with("bbbb"));
-        assert_eq!(pending.2, 1);
+        assert!(pending.sha.starts_with("bbbb"));
+        assert_eq!(pending.index, 1);
 
-        state.reflog.entries = vec![entry('c', true), entry('a', true), entry('b', true)];
+        // Reflog grew: old newest `a` moved to index 1, so the selected
+        // offset 1 relative to `a` is now index 2.
+        let mut c = entry('c', true);
+        c.selector = "HEAD@{0}".to_string();
+        let mut a_new = a.clone();
+        a_new.selector = "HEAD@{1}".to_string();
+        let mut b_new = b.clone();
+        b_new.selector = "HEAD@{2}".to_string();
+        state.reflog.newest = Some(head(&c));
+        state.reflog.entries = vec![c, a_new, b_new];
         state.restore_reflog_selection(Some(pending));
         assert!(matches!(
             state.view,
@@ -8653,9 +8698,18 @@ mod reflog_workspace_tests {
             }
         ));
 
-        let mut state = reflog_state(Some(1), vec![entry('a', true), entry('b', true)]);
+        // Rewritten reflog: old newest is gone, fall back to the old index.
+        let mut state = reflog_state(Some(1), vec![a.clone(), b]);
+        state.reflog.newest = Some(head(&a));
         let pending = state.capture_reflog_selection();
-        state.reflog.entries = vec![entry('c', true), entry('d', true), entry('e', true)];
+        let mut c = entry('c', true);
+        c.selector = "HEAD@{0}".to_string();
+        let mut d = entry('d', true);
+        d.selector = "HEAD@{1}".to_string();
+        let mut e = entry('e', true);
+        e.selector = "HEAD@{2}".to_string();
+        state.reflog.newest = Some(head(&c));
+        state.reflog.entries = vec![c, d, e];
         state.restore_reflog_selection(pending);
         assert!(matches!(
             state.view,
@@ -8664,22 +8718,130 @@ mod reflog_workspace_tests {
                 ..
             }
         ));
+
+        // Unchanged reflog with identical entries: match by (selector, sha)
+        // rather than the first (sha, message) row.
+        let mut identical: Vec<ReflogEntry> = (0..4)
+            .map(|index| {
+                let mut item = entry('a', true);
+                item.selector = format!("HEAD@{{{index}}}");
+                item
+            })
+            .collect();
+        let mut state = reflog_state(Some(2), identical.clone());
+        state.reflog.newest = Some(head(&identical[0]));
+        let pending = state.capture_reflog_selection().unwrap();
+        state.reflog.entries = std::mem::take(&mut identical);
+        state.restore_reflog_selection(Some(pending));
+        assert!(matches!(
+            state.view,
+            ViewState::Reflog {
+                selected: Some(2),
+                ..
+            }
+        ));
     }
 
     #[test]
-    fn reflog_append_dedupes_and_recomputes_selectors() {
-        let mut first = entry('a', true);
-        first.selector = "HEAD@{0}".to_string();
-        let mut state = reflog_state(Some(0), vec![first]);
+    fn reflog_append_keeps_duplicates_and_selectors_as_returned() {
+        let mut state = reflog_state(Some(0), vec![entry('a', true)]);
         let mut duplicate = entry('a', true);
         duplicate.selector = "HEAD@{1}".to_string();
-        let mut next = entry('c', true);
+        let mut next = entry('a', true);
         next.selector = "HEAD@{2}".to_string();
-        state.append_reflog_entries("HEAD", vec![duplicate, next]);
-        assert_eq!(state.reflog.entries.len(), 2);
+        state.append_reflog_entries(vec![duplicate, next]);
+        assert_eq!(state.reflog.entries.len(), 3);
         assert_eq!(state.reflog.entries[0].selector, "HEAD@{0}");
-        assert_eq!(state.reflog.entries[1].sha.as_str(), "c".repeat(40));
         assert_eq!(state.reflog.entries[1].selector, "HEAD@{1}");
+    }
+
+    #[test]
+    fn reflog_append_between_pages_reloads_without_duplicates_or_gaps() {
+        let mut a = entry('a', true);
+        a.selector = "HEAD@{0}".to_string();
+        let mut b = entry('b', true);
+        b.selector = "HEAD@{1}".to_string();
+        let mut state = reflog_state(Some(1), vec![a.clone(), b.clone()]);
+        state.reflog.newest = Some(head(&a));
+        state.reflog.has_more = true;
+        let pending = state.capture_reflog_selection();
+
+        // A new commit `c` lands while the page at skip 2 is in flight.
+        let mut c = entry('c', true);
+        c.selector = "HEAD@{0}".to_string();
+        let mut a_new = a.clone();
+        a_new.selector = "HEAD@{1}".to_string();
+        let mut b_new = b.clone();
+        b_new.selector = "HEAD@{2}".to_string();
+        let stale = page(vec![b_new.clone()], false, Some(head(&c)));
+        assert!(
+            apply_reflog_page(&mut state, 0, 2, stale),
+            "a changed newest entry must request a page-0 reload"
+        );
+        assert_eq!(state.reflog.entries.len(), 2, "stale page must not append");
+        assert!(state.reflog.answered_pages.contains(&2));
+
+        state.bump_generation();
+        state.reflog.pending_selection = pending;
+        let generation = state.generation;
+        let fresh = page(
+            vec![c.clone(), a_new.clone(), b_new.clone()],
+            false,
+            Some(head(&c)),
+        );
+        assert!(!apply_reflog_page(&mut state, generation, 0, fresh));
+        let shas: Vec<&str> = state
+            .reflog
+            .entries
+            .iter()
+            .map(|entry| entry.sha.as_str())
+            .collect();
+        assert_eq!(
+            shas,
+            vec![c.sha.as_str(), a.sha.as_str(), b.sha.as_str()],
+            "reload replaces the list without duplicates or gaps"
+        );
+        let selectors: Vec<&str> = state
+            .reflog
+            .entries
+            .iter()
+            .map(|entry| entry.selector.as_str())
+            .collect();
+        assert_eq!(selectors, vec!["HEAD@{0}", "HEAD@{1}", "HEAD@{2}"]);
+        assert!(matches!(
+            state.view,
+            ViewState::Reflog {
+                selected: Some(2),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn reflog_empty_page_stops_paging_and_preserves_selectors() {
+        let mut a = entry('a', true);
+        a.selector = "HEAD@{0}".to_string();
+        let mut state = reflog_state(Some(0), vec![a.clone()]);
+        state.reflog.newest = Some(head(&a));
+        state.reflog.has_more = true;
+
+        let empty = page(Vec::new(), true, Some(head(&a)));
+        assert!(!apply_reflog_page(&mut state, 0, 1, empty));
+        assert!(!state.reflog.has_more, "an empty page stops load-more");
+        assert!(state.reflog.answered_pages.contains(&1));
+        assert!(state.reflog.error.is_none());
+
+        let mut b = entry('b', true);
+        b.selector = "HEAD@{1}".to_string();
+        let next = page(vec![b.clone()], true, Some(head(&a)));
+        assert!(!apply_reflog_page(&mut state, 0, 2, next));
+        let selectors: Vec<&str> = state
+            .reflog
+            .entries
+            .iter()
+            .map(|entry| entry.selector.as_str())
+            .collect();
+        assert_eq!(selectors, vec!["HEAD@{0}", "HEAD@{1}"]);
     }
 
     #[test]

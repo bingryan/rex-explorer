@@ -13,7 +13,7 @@ use rex_explorer_core::git::diff::{DiffPair, DiffSide, LoadedBlob};
 use rex_explorer_core::git::graph::{GraphBuilder, GraphRow};
 use rex_explorer_core::git::history::FileHistoryEntry;
 use rex_explorer_core::git::in_progress::InProgressKind;
-use rex_explorer_core::git::reflog::ReflogEntry;
+use rex_explorer_core::git::reflog::{ReflogEntry, ReflogHead};
 use rex_explorer_core::git::refs::GitRef;
 use rex_explorer_core::git::repo::{Head, Oid, RepoPath, RepositoryContext};
 use rex_explorer_core::git::stash::{StashDetail, StashPart};
@@ -555,6 +555,16 @@ pub struct StashState {
     pub preview: DiffPreview,
 }
 
+/// Reflog selection captured before a reload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReflogSelection {
+    pub index: usize,
+    pub selector: String,
+    pub sha: String,
+    /// Newest entry identity when the selection was captured.
+    pub newest: Option<ReflogHead>,
+}
+
 /// Reflog view query state (paginated newest-first entries).
 #[derive(Debug, Clone, Default)]
 pub struct ReflogState {
@@ -568,9 +578,14 @@ pub struct ReflogState {
     pub note: Option<String>,
     /// Retry the next page even when the viewport is not near the end.
     pub retry_load_more: bool,
-    /// Selection to restore after a generation reload: `(sha, message, index)`.
-    pub pending_selection: Option<(String, String, usize)>,
+    /// Selection to restore after a generation reload.
+    pub pending_selection: Option<ReflogSelection>,
     pub generation: Option<u64>,
+    /// Newest entry identity from the last loaded page, used to detect a
+    /// reflog that changed between pages.
+    pub newest: Option<ReflogHead>,
+    /// Skip offsets that already returned a successful page in this load.
+    pub answered_pages: HashSet<usize>,
 }
 
 /// A stash action routed from the sidebar, waiting for the pane's dialog.
@@ -2510,9 +2525,9 @@ impl GitWorkspaceState {
         selected.and_then(|index| self.reflog.entries.get(index))
     }
 
-    /// Capture the selected Reflog entry's stable identity plus its index
+    /// Capture the selected Reflog entry's selector, identity, and index
     /// before a reload clears the entry list.
-    pub fn capture_reflog_selection(&self) -> Option<(String, String, usize)> {
+    pub fn capture_reflog_selection(&self) -> Option<ReflogSelection> {
         let ViewState::Reflog {
             selected: Some(index),
             ..
@@ -2521,57 +2536,60 @@ impl GitWorkspaceState {
             return None;
         };
         let entry = self.reflog.entries.get(*index)?;
-        Some((
-            entry.sha.as_str().to_string(),
-            entry.message.clone(),
-            *index,
-        ))
+        let newest = self
+            .reflog
+            .newest
+            .clone()
+            .or_else(|| self.reflog.entries.first().map(ReflogHead::from_entry));
+        Some(ReflogSelection {
+            index: *index,
+            selector: entry.selector.clone(),
+            sha: entry.sha.as_str().to_string(),
+            newest,
+        })
     }
 
-    /// Restore the Reflog selection after a reload, preferring the captured
-    /// `(sha, message)` and falling back to the previous index.
-    pub fn restore_reflog_selection(&mut self, pending: Option<(String, String, usize)>) {
-        if let Some((sha, message, fallback)) = pending
+    /// Restore the Reflog selection after a reload. When the reflog grew,
+    /// keep the selection's offset relative to the newest unchanged entry;
+    /// otherwise match by `(selector, sha)` and fall back to the old index.
+    pub fn restore_reflog_selection(&mut self, pending: Option<ReflogSelection>) {
+        if let Some(pending) = pending
             && !self.reflog.entries.is_empty()
         {
-            let found = self
+            let len = self.reflog.entries.len();
+            let new_newest = self
                 .reflog
-                .entries
-                .iter()
-                .position(|entry| entry.sha.as_str() == sha && entry.message == message);
+                .newest
+                .clone()
+                .or_else(|| self.reflog.entries.first().map(ReflogHead::from_entry));
+            let grew = matches!(
+                (&pending.newest, &new_newest),
+                (Some(old), Some(new)) if old != new
+            );
+            let found = if grew {
+                pending.newest.as_ref().and_then(|old| {
+                    self.reflog
+                        .entries
+                        .iter()
+                        .position(|entry| ReflogHead::from_entry(entry) == *old)
+                        .map(|anchor| anchor + pending.index)
+                })
+            } else {
+                self.reflog.entries.iter().position(|entry| {
+                    entry.selector == pending.selector && entry.sha.as_str() == pending.sha
+                })
+            };
+            let index = found.unwrap_or(pending.index).min(len - 1);
             if let ViewState::Reflog { selected, .. } = &mut self.view {
-                *selected =
-                    Some(found.unwrap_or_else(|| fallback.min(self.reflog.entries.len() - 1)));
+                *selected = Some(index);
             }
         }
         self.resolve_reflog_selection();
     }
 
-    /// Append one reflog page, dropping entries already loaded and
-    /// recomputing selectors against the combined list.
-    pub fn append_reflog_entries(&mut self, ref_name: &str, entries: Vec<ReflogEntry>) {
-        let short_ref = if ref_name == "HEAD" {
-            "HEAD"
-        } else {
-            ref_name.strip_prefix("refs/heads/").unwrap_or(ref_name)
-        };
-        let key = |entry: &ReflogEntry| {
-            (
-                entry.sha.as_str().to_string(),
-                entry.message.clone(),
-                entry.committed_at,
-            )
-        };
-        let mut seen: HashSet<(String, String, i64)> =
-            self.reflog.entries.iter().map(key).collect();
-        for mut entry in entries {
-            if !seen.insert(key(&entry)) {
-                continue;
-            }
-            let index = self.reflog.entries.len();
-            entry.selector = format!("{short_ref}@{{{index}}}");
-            self.reflog.entries.push(entry);
-        }
+    /// Append one reflog page, keeping the selectors core returned.
+    pub fn append_reflog_entries(&mut self, entries: Vec<ReflogEntry>) {
+        self.reflog.entries.extend(entries);
     }
 
     /// Default/repair the Reflog selection after entries load or change.
