@@ -201,7 +201,7 @@ fn config_value(ctx: &RepositoryContext, key: &str) -> Result<Option<String>, Gi
 }
 
 /// Read one boolean config key (`git config --bool --get`).
-fn config_bool(ctx: &RepositoryContext, key: &str) -> Option<bool> {
+pub(crate) fn config_bool(ctx: &RepositoryContext, key: &str) -> Option<bool> {
     let (code, out, _) = GitCommand::read(&ctx.root, ["config", "--bool", "--get", key])
         .timeout(TIMEOUT_PROBE)
         .run_unchecked()

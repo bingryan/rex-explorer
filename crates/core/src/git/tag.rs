@@ -166,6 +166,11 @@ pub fn create_tag(
             .run()?;
         }
         None => {
+            if sync::config_bool(ctx, "tag.gpgSign") == Some(true) {
+                return Err(failed(
+                    "tag.gpgSign is on: enter a message to create a signed annotated tag",
+                ));
+            }
             GitCommand::write(&ctx.root, ["tag", "--", name, &target])
                 .env_remove("GPG_TTY")
                 .run()?;

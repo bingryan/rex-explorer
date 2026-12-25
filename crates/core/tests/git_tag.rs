@@ -305,6 +305,31 @@ fn push_tag_strips_credentials_from_error_text() {
 }
 
 #[test]
+fn create_lightweight_tag_refuses_when_tag_gpg_sign_is_on() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let fixture = fixture();
+    let ctx = ctx(&fixture);
+    git_ok(&fixture.root, &["config", "tag.gpgSign", "true"]);
+
+    let err = create_tag(&ctx, "v1", &fixture.a, None)
+        .expect_err("lightweight creation must be refused under tag.gpgSign");
+    match err {
+        GitError::Failed {
+            code: None,
+            stderr,
+        } => assert_eq!(
+            stderr,
+            "tag.gpgSign is on: enter a message to create a signed annotated tag"
+        ),
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert_eq!(remote_ref(&fixture.root, "refs/tags/v1"), None);
+}
+
+#[test]
 fn create_tag_fails_fast_when_signing_is_unavailable() {
     let _lock = env_lock();
     if !git_available() {

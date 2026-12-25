@@ -307,9 +307,12 @@ Actions:
 - `Create tag here…` (also in the Commit Graph row menu, `m` /
   right-click): input a tag name, then an optional message (empty creates a
   lightweight tag; a message creates an annotated tag with the message sent
-  on stdin with `--cleanup=verbatim` so `#` lines are kept). The name is validated with `git check-ref-format
-  refs/tags/<name>`; empty, leading `-`, `@{`, and existing tag names are
-  refused. The success notice names the tag and target short SHA.
+  on stdin with `--cleanup=verbatim` so `#` lines are kept). The name is
+  validated with `git check-ref-format refs/tags/<name>`; empty, leading `-`,
+  `@{`, and existing tag names are refused. Under `tag.gpgSign=true`, a
+  lightweight (empty-message) create is refused with a hint to enter a
+  message for a signed annotated tag. The success notice names the tag and
+  target short SHA.
 - Tag chips on the refs row (and in the Commit Graph) open the tag menu:
   `Push tag to <remote>…` (the branch's upstream remote, else `origin`;
   a remote picker ordered with the default first when several remotes
@@ -598,7 +601,7 @@ layer; title controls minimize, maximize/restore, and close.
 | Revert / Cherry-pick | Confirmation naming subject and short SHA; a merge commit first asks for the mainline parent (`explorer_git_pick`) | `--no-edit`; refused while another operation is in progress or a dialog is open |
 | Checkout branch / detached | Confirmation naming the branch/branch tip or commit; detached checkout is a danger confirmation | Never forces or discards changes; git's refusal message and overwritten-file list are shown; refused while an operation is in progress |
 | Create / Rename branch | Name input + `Create` / `Create and check out` picker, or rename input | `check-ref-format --branch`; existing local names refused; remote-branch creation uses `--track`; rename uses `branch -m`, never `-M` |
-| Create tag | Name input (`Create tag at <short> <subject>`) → optional message input (empty = lightweight; non-empty = annotated, `--cleanup=verbatim -F -` on stdin) → notice | `git check-ref-format refs/tags/<name>`; empty/leading `-`/`@{`/existing tags refused; never `-f`; `#` lines kept; `GPG_TTY` unset and non-interactive so a signing passphrase prompt fails instead of hanging |
+| Create tag | Name input (`Create tag at <short> <subject>`) → optional message input (empty = lightweight; non-empty = annotated, `--cleanup=verbatim -F -` on stdin) → notice | `git check-ref-format refs/tags/<name>`; empty/leading `-`/`@{`/existing tags refused; never `-f`; `#` lines kept; lightweight create refused when `tag.gpgSign=true` (`tag.gpgSign is on: enter a message to create a signed annotated tag`); `GPG_TTY` unset and non-interactive so a signing passphrase prompt fails instead of hanging |
 | Push tag | Tag menu `Push tag to <remote>…` → remote picker only when several remotes (branch upstream remote, else `origin`, listed first) → progress + clickable Cancel | `push --no-follow-tags <remote> refs/tags/<name>:refs/tags/<name>` through the 120 s non-interactive network path; never `--force`, `+`, `--tags`, or `--follow-tags`, and `--no-follow-tags` overrides `push.followTags=true`; mirror remotes refused; git's rejection message shown with credentials stripped |
 | Delete local tag | Danger confirmation naming the commit subject and short SHA; states remote copies are not deleted | Tag target re-read under the repository lock and compared with the confirmed target (`confirm again` on change); `tag -d -- <name>`; never deletes remote tags |
 | Delete branch | Merged: normal confirmation → `branch -d`; unmerged: danger confirmation naming unreachable commits and tip → `branch -D` | Current branch and branches checked out in any worktree refused; merged state and tip re-checked under the lock (`confirm again` on change); remote deletion out of scope |

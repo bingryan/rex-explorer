@@ -1719,9 +1719,12 @@ whitespace, leading `-`, `@{`, whitespace/control, and existing refs
 annotated message is written to `git tag -a --cleanup=verbatim -F - -- <name>
 <sha>` on stdin (multi-line and long messages never touch argv; only one
 trailing newline is trimmed here, and `#` lines are stored verbatim); no
-message runs `git tag -- <name> <sha>`. `GPG_TTY` is removed and the executor's
-non-interactive environment stays active, so a configured but unavailable
-signer fails fast instead of prompting. `delete_local_tag` re-reads the tag
+message runs `git tag -- <name> <sha>`, except that a lightweight create is refused first
+when `tag.gpgSign` is true (`tag.gpgSign is on: enter a message to create a
+signed annotated tag`) rather than silently passing `--no-sign`. `GPG_TTY`
+is removed and the executor's non-interactive environment stays active, so a
+configured but unavailable signer fails fast instead of prompting.
+`delete_local_tag` re-reads the tag
 ref and refuses when its commit target moved (`tag <name> now points to
 … — confirm again`) before `git tag -d -- <name>`. `tag_details` reads the
 ref object type and annotated tag object (`cat-file -t` / `cat-file tag`)
