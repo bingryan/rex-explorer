@@ -584,7 +584,15 @@ impl ViewFetcher for RuntimeFetcher {
                 }
                 Ok(view)
             }
-            Err(error) => Err(fetch_error_reason(error)),
+            Err(error) => {
+                let reason = fetch_error_reason(error);
+                match unapproved.filter(|names| !names.is_empty()) {
+                    Some(_) => Err(format!(
+                        "{reason} · env not approved: run `rex-explorer plugin enable {plugin_id}`"
+                    )),
+                    None => Err(reason),
+                }
+            }
         }
     }
 }
@@ -2020,6 +2028,71 @@ ui_contributions = true
         let approved = fetcher.fetch("envp", "v", &context).expect("fetch");
         assert_eq!(approved.title, "env=[approved-secret]");
         assert_eq!(approved.error_text, None);
+    }
+
+    #[test]
+    fn failed_fetch_keeps_the_env_not_approved_hint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path();
+        let plugin_dir = data_dir.join("plugins/envfail");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        let script = plugin_dir.join("plugin.sh");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  [ -z "$id" ] && continue
+  case "$line" in
+    *'"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"api_version":"1","plugin":{"id":"envfail","name":"EnvFail","version":"0.1.0"}}}\n' "$id" ;;
+    *'"ui.get_view"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"backend exploded"}}\n' "$id" ;;
+    *'"shutdown"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":null}\n' "$id"; exit 0 ;;
+    *)
+      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"unknown"}}\n' "$id" ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            plugin_dir.join("plugin.toml"),
+            format!(
+                r#"env_passthrough = ["REX_TEST_PANEL_UNAPPROVED"]
+
+[plugin]
+id = "envfail"
+name = "EnvFail"
+version = "0.1.0"
+api_version = "2"
+
+[[plugin.views]]
+id = "v"
+title = "View"
+
+[entrypoint]
+command = "sh"
+args = ["{}"]
+
+[capabilities]
+ui_contributions = true
+"#,
+                script.display()
+            ),
+        )
+        .unwrap();
+        let mut fetcher =
+            RuntimeFetcher::new(data_dir.to_path_buf(), data_dir.join("database.sqlite"));
+        let error = fetcher
+            .fetch("envfail", "v", &ViewContext::default())
+            .expect_err("fetch must fail");
+        assert!(
+            error.contains("env not approved: run `rex-explorer plugin enable envfail`"),
+            "failed fetch keeps the approval hint: {error:?}"
+        );
+        assert!(error.contains("backend exploded"), "{error:?}");
     }
 
     #[test]
