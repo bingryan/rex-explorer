@@ -34,6 +34,7 @@ fn manifest(id: &str, mode: &str, capabilities: Capabilities) -> Manifest {
             description: None,
             author: None,
             contributions: Default::default(),
+            views: Vec::new(),
         },
         // `env` has no path separators so the manifest passes validation; args escape the mock path
         // and inject MOCK_PLUGIN_MODE without modifying the host process environment.
@@ -47,6 +48,7 @@ fn manifest(id: &str, mode: &str, capabilities: Capabilities) -> Manifest {
         },
         capabilities,
         permissions: Permissions::default(),
+        env_passthrough: Vec::new(),
     }
 }
 
@@ -97,6 +99,7 @@ fn all_caps() -> Capabilities {
         project_metadata: true,
         ui_contributions: true,
         lifecycle_hooks: true,
+        pane_launch: true,
     }
 }
 
@@ -651,6 +654,7 @@ fn manifest_env(id: &str, caps: Capabilities, env: &[(&str, &str)]) -> Manifest 
             description: None,
             author: None,
             contributions: Default::default(),
+            views: Vec::new(),
         },
         entrypoint: Entrypoint {
             command: "env".to_string(),
@@ -658,6 +662,7 @@ fn manifest_env(id: &str, caps: Capabilities, env: &[(&str, &str)]) -> Manifest 
         },
         capabilities: caps,
         permissions: Permissions::default(),
+        env_passthrough: Vec::new(),
     }
 }
 

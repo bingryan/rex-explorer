@@ -9,6 +9,7 @@ pub enum Capability {
     ProjectMetadata,
     UiContributions,
     LifecycleHooks,
+    PaneLaunch,
 }
 
 impl Capability {
@@ -18,6 +19,7 @@ impl Capability {
             Capability::ProjectMetadata => "project_metadata",
             Capability::UiContributions => "ui_contributions",
             Capability::LifecycleHooks => "lifecycle_hooks",
+            Capability::PaneLaunch => "pane_launch",
         }
     }
 }
@@ -29,6 +31,7 @@ impl Capabilities {
             Capability::ProjectMetadata => self.project_metadata,
             Capability::UiContributions => self.ui_contributions,
             Capability::LifecycleHooks => self.lifecycle_hooks,
+            Capability::PaneLaunch => self.pane_launch,
         }
     }
 
@@ -38,6 +41,7 @@ impl Capabilities {
             Capability::ProjectMetadata,
             Capability::UiContributions,
             Capability::LifecycleHooks,
+            Capability::PaneLaunch,
         ]
         .into_iter()
         .filter(|c| self.has(*c))
@@ -55,6 +59,7 @@ pub mod methods {
     pub const UI_REGISTER_CONTRIBUTIONS: &str = "ui.register_contributions";
     pub const UI_UNREGISTER_CONTRIBUTIONS: &str = "ui.unregister_contributions";
     pub const UI_GET_CONTRIBUTIONS: &str = "ui.get_contributions";
+    pub const UI_GET_VIEW: &str = "ui.get_view";
     pub const UI_RENDER: &str = "ui.render";
     /// V3 §8.3: picker-row fact contributions for one project.
     pub const GET_FACTS: &str = "get_facts";
@@ -74,6 +79,7 @@ pub fn required_capability(method: &str) -> Option<Capability> {
         methods::UI_REGISTER_CONTRIBUTIONS
         | methods::UI_UNREGISTER_CONTRIBUTIONS
         | methods::UI_GET_CONTRIBUTIONS
+        | methods::UI_GET_VIEW
         | methods::UI_RENDER
         | methods::GET_FACTS
         | methods::GET_SECTIONS => Some(Capability::UiContributions),
@@ -95,6 +101,7 @@ pub fn is_known_method(method: &str) -> bool {
             | methods::UI_REGISTER_CONTRIBUTIONS
             | methods::UI_UNREGISTER_CONTRIBUTIONS
             | methods::UI_GET_CONTRIBUTIONS
+            | methods::UI_GET_VIEW
             | methods::UI_RENDER
             | methods::GET_FACTS
             | methods::GET_SECTIONS

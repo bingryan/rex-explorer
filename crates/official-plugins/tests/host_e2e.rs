@@ -72,6 +72,7 @@ fn silent_manifest(id: &str) -> (Manifest, String) {
             description: None,
             author: None,
             contributions: Default::default(),
+            views: Vec::new(),
         },
         entrypoint: Entrypoint {
             command: format!("rex-explorer-plugin-{id}"),
@@ -83,6 +84,7 @@ fn silent_manifest(id: &str) -> (Manifest, String) {
             ..Default::default()
         },
         permissions: Permissions::default(),
+        env_passthrough: Vec::new(),
     };
     let toml = format!(
         r#"[plugin]

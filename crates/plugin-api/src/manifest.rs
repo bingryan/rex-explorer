@@ -3,11 +3,53 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::view::ViewDeclaration;
+
 pub const HOST_API_VERSION: &str = "1";
 pub const HOST_NAME: &str = "rex-explorer";
 pub const HOST_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// API versions a manifest may declare. `"1"` is the original contract; `"2"`
+/// opts into views, row actions, effects, and background refresh.
+pub const SUPPORTED_API_VERSIONS: &[&str] = &["1", "2"];
+
 pub const ALLOWED_FILESYSTEM_PERMISSIONS: &[&str] = &["project_root", "plugin_data"];
+
+/// Environment variable names a plugin may never request through
+/// `env_passthrough`: host paths, shell wiring, and loader hooks.
+pub const ENV_PASSTHROUGH_DENYLIST: &[&str] = &[
+    "PATH", "HOME", "SHELL", "TERM", "USER", "LOGNAME", "TMPDIR", "TMP", "TEMP", "PWD", "OLDPWD",
+    "ENV", "IFS", "BASH_ENV", "ZDOTDIR",
+];
+
+/// `^[A-Z][A-Z0-9_]{0,63}$`, minus the denylist and dynamic-loader prefixes.
+pub fn is_valid_env_passthrough_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_uppercase() {
+        return false;
+    }
+    let mut len = 1usize;
+    for ch in chars {
+        len += 1;
+        if len > 64 || !(ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == '_') {
+            return false;
+        }
+    }
+    if ENV_PASSTHROUGH_DENYLIST.contains(&name) {
+        return false;
+    }
+    if name.starts_with("LD_") || name.starts_with("DYLD_") {
+        return false;
+    }
+    true
+}
+
+fn default_api_version() -> String {
+    HOST_API_VERSION.to_string()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Manifest {
@@ -17,6 +59,10 @@ pub struct Manifest {
     pub capabilities: Capabilities,
     #[serde(default)]
     pub permissions: Permissions,
+    /// Extra environment variables copied from the host into this plugin's
+    /// process only (`env_passthrough = ["GH_TOKEN"]`). Never logged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_passthrough: Vec<String>,
 }
 
 impl Manifest {
@@ -60,6 +106,8 @@ pub struct PluginInfo {
     pub id: String,
     pub name: String,
     pub version: String,
+    /// `"1"` (default) or `"2"` (views and row actions).
+    #[serde(default = "default_api_version")]
     pub api_version: String,
     #[serde(default)]
     pub description: Option<String>,
@@ -69,6 +117,9 @@ pub struct PluginInfo {
     /// Optional; old manifests without it load with all-empty lists.
     #[serde(default, skip_serializing_if = "ManifestContributions::is_empty")]
     pub contributions: ManifestContributions,
+    /// `[[plugin.views]]` declarations (API v2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub views: Vec<ViewDeclaration>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -88,6 +139,9 @@ pub struct Capabilities {
     pub ui_contributions: bool,
     #[serde(default)]
     pub lifecycle_hooks: bool,
+    /// Allows `run_in_pane` effects from this plugin's view actions.
+    #[serde(default)]
+    pub pane_launch: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -110,12 +164,16 @@ pub enum ValidationError {
     InvalidManifest(String),
     #[error("invalid version: {0}")]
     InvalidVersion(String),
-    #[error("incompatible api_version: {found} (host supports {HOST_API_VERSION})")]
+    #[error("incompatible api_version: {found} (host supports {})", SUPPORTED_API_VERSIONS.join(", "))]
     IncompatibleApiVersion { found: String },
     #[error("invalid entrypoint: {0}")]
     InvalidEntrypoint(String),
     #[error("invalid permission: {0}")]
     InvalidPermission(String),
+    #[error("invalid view: {0}")]
+    InvalidView(String),
+    #[error("invalid env_passthrough name: {0}")]
+    InvalidEnvPassthrough(String),
 }
 
 impl ValidationError {
@@ -128,7 +186,7 @@ impl ValidationError {
 impl Manifest {
     pub fn validate(&self) -> Result<(), ValidationError> {
         // Checked first so an incompatible API version is never masked by other field errors.
-        if self.plugin.api_version != HOST_API_VERSION {
+        if !SUPPORTED_API_VERSIONS.contains(&self.plugin.api_version.as_str()) {
             return Err(ValidationError::IncompatibleApiVersion {
                 found: self.plugin.api_version.clone(),
             });
@@ -160,6 +218,23 @@ impl Manifest {
         for perm in &self.permissions.filesystem {
             if !ALLOWED_FILESYSTEM_PERMISSIONS.contains(&perm.as_str()) {
                 return Err(ValidationError::InvalidPermission(perm.clone()));
+            }
+        }
+
+        let mut view_ids = std::collections::HashSet::new();
+        for view in &self.plugin.views {
+            view.validate().map_err(ValidationError::InvalidView)?;
+            if !view_ids.insert(view.id.as_str()) {
+                return Err(ValidationError::InvalidView(format!(
+                    "duplicate view id: {}",
+                    view.id
+                )));
+            }
+        }
+
+        for name in &self.env_passthrough {
+            if !is_valid_env_passthrough_name(name) {
+                return Err(ValidationError::InvalidEnvPassthrough(name.clone()));
             }
         }
 
