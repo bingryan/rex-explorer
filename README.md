@@ -216,8 +216,10 @@ everything else is configured through the CLI and Rex pickers at runtime.
     HEAD warns in the confirm; HEAD movement since the dialog aborts and asks to confirm again.
   - **Reset** — `Reset current branch to here…` on Commit Detail and the Commit Graph row menu
     (right-click or `m`), or `x`: Soft / Mixed / Hard picker; Hard is a danger confirm listing
-    staged/unstaged file counts and keeping untracked files; detached HEAD warns that no branch
-    changes; stale HEAD aborts; the success notice names the previous SHA for the reflog.
+    unique files lost (staged/unstaged breakdown), conflicted files, and submodule pointer
+    changes while keeping untracked files; a hard reset refuses to overwrite untracked/ignored
+    paths tracked by the target; detached HEAD warns that no branch changes; stale HEAD or
+    worktree/index drift aborts; the success notice names the previous SHA for the reflog.
   - **Worktrees view** — list, switch, open in a new Rex tab, new worktree (branch, path, confirm),
     remove (clean, non-main, non-current, unlocked; danger-confirmed, never `--force`), and prune.
   - **Layer controls** — drag the title row, minimize (`—`), maximize/restore (`⤢`), close (`✕`),

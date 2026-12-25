@@ -35,7 +35,11 @@ fn reset_preview_counts_staged_unstaged_untracked_and_reachability() {
     assert_eq!(preview.target, oids[0]);
     assert_eq!(preview.staged_files, 1);
     assert_eq!(preview.unstaged_files, 1);
+    assert_eq!(preview.lost_files, 2);
     assert_eq!(preview.untracked_files, 1);
+    assert!(preview.untracked_overwritten.is_empty());
+    assert_eq!(preview.conflicted_files, 0);
+    assert_eq!(preview.submodule_changes, 0);
     assert_eq!(preview.commits_leaving, 2);
     assert_eq!(preview.commits_gained, 0);
     assert!(preview.target_reachable_from_head);
@@ -424,5 +428,134 @@ fn reset_fingerprint_aborts_on_worktree_or_index_drift_but_not_for_soft() {
     assert_eq!(
         git_ok(&root, &["rev-parse", "HEAD"]).trim(),
         oids[0].as_str()
+    );
+}
+
+#[test]
+fn lost_files_counts_unique_paths_for_an_mm_file() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let (_tmp, root, oids) = linear_repo();
+    std::fs::write(root.join("a.txt"), "staged edit\n").unwrap();
+    git_ok(&root, &["add", "--", "a.txt"]);
+    std::fs::write(root.join("a.txt"), "then unstaged edit\n").unwrap();
+    let ctx = discover(&root).unwrap();
+    let preview = reset_preview(&ctx, &oids[0]).unwrap();
+    assert_eq!(preview.staged_files, 1, "{preview:?}");
+    assert_eq!(preview.unstaged_files, 1, "{preview:?}");
+    assert_eq!(preview.lost_files, 1, "MM path counts once: {preview:?}");
+}
+
+#[test]
+fn reset_passes_double_dash_so_a_file_named_like_the_sha_is_unambiguous() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let (_tmp, root, oids) = linear_repo();
+    let colliding = root.join(oids[0].as_str());
+    std::fs::write(&colliding, "not a revision\n").unwrap();
+    let ctx = discover(&root).unwrap();
+    let expected = reset_fingerprint(&ctx, ResetMode::Hard).unwrap();
+    let previous = reset(&ctx, ResetMode::Hard, &oids[0], &expected).unwrap();
+    assert_eq!(previous, oids[2]);
+    assert_eq!(
+        git_ok(&root, &["rev-parse", "HEAD"]).trim(),
+        oids[0].as_str()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&colliding).unwrap(),
+        "not a revision\n",
+        "target resolution does not treat the file as a path"
+    );
+}
+
+#[test]
+fn reset_preview_counts_conflicted_files_after_a_stash_pop_conflict() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    let target = Oid::new(&commit_file(
+        &root,
+        "a.txt",
+        "base\n",
+        "base",
+        1_704_067_200,
+    ))
+    .unwrap();
+    std::fs::write(root.join("a.txt"), "stashed\n").unwrap();
+    git_ok(&root, &["stash", "push", "-q", "-m", "conflict"]);
+    std::fs::write(root.join("a.txt"), "main\n").unwrap();
+    git_ok(&root, &["add", "--", "a.txt"]);
+    let head = Oid::new(&commit_at(&root, "main change", 1_704_067_320)).unwrap();
+    let out = git_raw(&root, &["stash", "pop"]);
+    assert!(!out.status.success(), "stash pop must conflict");
+    let ctx = discover(&root).unwrap();
+
+    let preview = reset_preview(&ctx, &target).unwrap();
+    assert_eq!(preview.conflicted_files, 1, "{preview:?}");
+    assert_eq!(preview.target, target);
+
+    let expected = reset_fingerprint(&ctx, ResetMode::Hard).unwrap();
+    let previous = reset(&ctx, ResetMode::Hard, &target, &expected).unwrap();
+    assert_eq!(previous, head);
+    let after = status(&ctx).unwrap();
+    assert!(after.conflicted.is_empty(), "{after:?}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "base\n"
+    );
+}
+
+#[test]
+fn reset_preview_counts_submodule_pointer_changes_separately() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let sub = tmp.path().join("subrepo");
+    init_empty_repo(&sub);
+    commit_file(&sub, "sub.txt", "one\n", "sub one", 1_704_067_200);
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    commit_file(&root, "a.txt", "A\n", "base", 1_704_067_260);
+    git_ok(
+        &root,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            sub.to_str().unwrap(),
+            "sub",
+        ],
+    );
+    let target = Oid::new(&commit_at(&root, "add submodule", 1_704_067_320)).unwrap();
+    let sub_worktree = root.join("sub");
+    git_ok(&sub_worktree, &["checkout", "-q", "-b", "update"]);
+    commit_file(&sub_worktree, "sub.txt", "two\n", "sub two", 1_704_067_380);
+    git_ok(&root, &["add", "--", "sub"]);
+    let ctx = discover(&root).unwrap();
+
+    let preview = reset_preview(&ctx, &target).unwrap();
+    assert_eq!(preview.submodule_changes, 1, "{preview:?}");
+    assert_eq!(preview.staged_files, 0, "{preview:?}");
+    assert_eq!(preview.unstaged_files, 0, "{preview:?}");
+    assert_eq!(preview.lost_files, 0, "{preview:?}");
+
+    let expected = reset_fingerprint(&ctx, ResetMode::Hard).unwrap();
+    reset(&ctx, ResetMode::Hard, &target, &expected).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(sub_worktree.join("sub.txt")).unwrap(),
+        "two\n",
+        "hard reset must not touch the submodule work tree"
     );
 }

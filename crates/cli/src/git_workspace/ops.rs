@@ -9043,8 +9043,10 @@ esac
                 "{pick_id}: {logged}"
             );
             if danger {
-                assert!(logged.contains("1 staged file"), "{logged}");
-                assert!(logged.contains("1 unstaged file"), "{logged}");
+                assert!(
+                    logged.contains("Hard discards changes in 2 files (1 staged, 1 unstaged)"),
+                    "{logged}"
+                );
                 assert!(logged.contains("untracked files are kept"), "{logged}");
             }
             let (mode, target, fingerprint) = match outcome {

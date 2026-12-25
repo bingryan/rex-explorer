@@ -104,11 +104,28 @@ pub fn reset_confirmation(
                 .to_string(),
         ),
         ResetMode::Hard => {
-            let staged = plural(preview.staged_files, "staged file");
-            let unstaged = plural(preview.unstaged_files, "unstaged file");
             parts.push(format!(
-                "Hard discards changes in {staged} and {unstaged}; untracked files are kept."
+                "Hard discards changes in {} ({} staged, {} unstaged); untracked files are kept.",
+                plural(preview.lost_files, "file"),
+                preview.staged_files,
+                preview.unstaged_files,
             ));
+            if preview.conflicted_files > 0 {
+                parts.push(if preview.conflicted_files == 1 {
+                    "1 conflicted file and any resolution in it is lost.".to_string()
+                } else {
+                    format!(
+                        "{} conflicted files and any resolution in them are lost.",
+                        preview.conflicted_files
+                    )
+                });
+            }
+            if preview.submodule_changes > 0 {
+                parts.push(format!(
+                    "submodule pointer changes: {}.",
+                    preview.submodule_changes
+                ));
+            }
         }
     }
     if detached {
@@ -233,8 +250,11 @@ mod tests {
             target: oid('a'),
             staged_files: staged,
             unstaged_files: unstaged,
+            lost_files: staged + unstaged,
             untracked_files: 2,
             untracked_overwritten: Vec::new(),
+            conflicted_files: 0,
+            submodule_changes: 0,
             commits_leaving: leaving,
             commits_gained: 0,
             target_reachable_from_head: true,
@@ -287,10 +307,46 @@ mod tests {
         let hard = reset_confirmation(ResetMode::Hard, &sample, "main", "Subject", false);
         assert!(hard.danger);
         let detail = hard.detail.as_deref().unwrap();
-        assert!(detail.contains("2 staged files"), "{detail}");
-        assert!(detail.contains("1 unstaged file"), "{detail}");
+        assert!(
+            detail.contains("Hard discards changes in 3 files (2 staged, 1 unstaged)"),
+            "{detail}"
+        );
         assert!(detail.contains("untracked files are kept"), "{detail}");
         assert!(detail.contains("3 commits leave the branch"), "{detail}");
+        assert!(!detail.contains("conflicted"), "{detail}");
+        assert!(!detail.contains("submodule"), "{detail}");
+
+        let mut extra = sample.clone();
+        extra.lost_files = 1;
+        extra.conflicted_files = 2;
+        extra.submodule_changes = 1;
+        let extra_confirm = reset_confirmation(ResetMode::Hard, &extra, "main", "Subject", false);
+        let extra_detail = extra_confirm.detail.as_deref().unwrap();
+        assert!(
+            extra_detail.contains("1 file (2 staged, 1 unstaged)"),
+            "{extra_detail}"
+        );
+        assert!(
+            extra_detail.contains("2 conflicted files and any resolution in them are lost."),
+            "{extra_detail}"
+        );
+        assert!(
+            extra_detail.contains("submodule pointer changes: 1."),
+            "{extra_detail}"
+        );
+
+        let mut one_conflict = sample.clone();
+        one_conflict.conflicted_files = 1;
+        let one_confirm =
+            reset_confirmation(ResetMode::Hard, &one_conflict, "main", "Subject", false);
+        assert!(
+            one_confirm
+                .detail
+                .as_deref()
+                .unwrap()
+                .contains("1 conflicted file and any resolution in it is lost."),
+            "{one_confirm:?}"
+        );
 
         let detached =
             reset_confirmation(ResetMode::Mixed, &sample, "detached HEAD", "Subject", true);

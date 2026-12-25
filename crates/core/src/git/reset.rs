@@ -50,12 +50,20 @@ impl ResetMode {
 pub struct ResetPreview {
     pub head: Oid,
     pub target: Oid,
+    /// Unique non-submodule paths with staged changes.
     pub staged_files: usize,
+    /// Unique non-submodule paths with unstaged changes.
     pub unstaged_files: usize,
+    /// Unique non-submodule paths with staged or unstaged changes (a file
+    /// with both staged and unstaged changes counts once).
+    pub lost_files: usize,
     pub untracked_files: usize,
     /// Untracked (including ignored) paths that a hard reset would overwrite
     /// because `target` tracks them.
     pub untracked_overwritten: Vec<String>,
+    pub conflicted_files: usize,
+    /// Unique submodule pointer changes, counted separately from files lost.
+    pub submodule_changes: usize,
     /// Commits reachable from HEAD but not from `target` (`target..HEAD`).
     pub commits_leaving: usize,
     /// Commits reachable from `target` but not from HEAD (`HEAD..target`).
@@ -160,10 +168,7 @@ pub struct ResetFingerprint {
     pub index: Option<Vec<u8>>,
 }
 
-fn parse_nul_records(
-    what: &'static str,
-    out: &super::exec::GitOutput,
-) -> Result<BTreeSet<Vec<u8>>, GitError> {
+fn nul_records(what: &'static str, out: &super::exec::GitOutput) -> Result<Vec<Vec<u8>>, GitError> {
     if out.truncated {
         return Err(GitError::Parse {
             what,
@@ -176,6 +181,45 @@ fn parse_nul_records(
         .filter(|record| !record.is_empty())
         .map(<[u8]>::to_vec)
         .collect())
+}
+
+fn parse_nul_records(
+    what: &'static str,
+    out: &super::exec::GitOutput,
+) -> Result<BTreeSet<Vec<u8>>, GitError> {
+    Ok(nul_records(what, out)?.into_iter().collect())
+}
+
+fn collect_gitlinks(
+    what: &'static str,
+    out: &super::exec::GitOutput,
+) -> Result<BTreeSet<String>, GitError> {
+    let mut paths = BTreeSet::new();
+    for record in nul_records(what, out)? {
+        let Some(tab) = record.iter().position(|byte| *byte == b'\t') else {
+            continue;
+        };
+        let mode = record[..tab]
+            .split(|byte| *byte == b' ')
+            .next()
+            .unwrap_or(&[]);
+        if mode == b"160000" {
+            paths.insert(String::from_utf8_lossy(&record[tab + 1..]).into_owned());
+        }
+    }
+    Ok(paths)
+}
+
+fn gitlink_paths(ctx: &RepositoryContext, head: &Oid) -> Result<BTreeSet<String>, GitError> {
+    let index = GitCommand::read(&ctx.root, ["ls-files", "-s", "-z"])
+        .timeout(TIMEOUT_QUERY)
+        .run()?;
+    let mut paths = collect_gitlinks("ls-files", &index)?;
+    let tree = GitCommand::read(&ctx.root, ["ls-tree", "-r", "-z", head.as_str()])
+        .timeout(TIMEOUT_QUERY)
+        .run()?;
+    paths.extend(collect_gitlinks("ls-tree", &tree)?);
+    Ok(paths)
 }
 
 fn untracked_overwritten(ctx: &RepositoryContext, target: &Oid) -> Result<Vec<String>, GitError> {
@@ -219,13 +263,38 @@ pub fn reset_preview(ctx: &RepositoryContext, target: &Oid) -> Result<ResetPrevi
     let commits_gained = rev_list_count(ctx, &format!("{}..{}", head.as_str(), target.as_str()))?;
     let target_reachable_from_head = is_ancestor(ctx, &target, &head)?;
     let untracked_overwritten = untracked_overwritten(ctx, &target)?;
+    let gitlinks = gitlink_paths(ctx, &head)?;
+    let staged_paths: BTreeSet<String> = current
+        .staged
+        .iter()
+        .map(|change| change.path.display_lossy())
+        .filter(|path| !gitlinks.contains(path))
+        .collect();
+    let unstaged_paths: BTreeSet<String> = current
+        .unstaged
+        .iter()
+        .map(|change| change.path.display_lossy())
+        .filter(|path| !gitlinks.contains(path))
+        .collect();
+    let submodule_changes = current
+        .staged
+        .iter()
+        .chain(current.unstaged.iter())
+        .map(|change| change.path.display_lossy())
+        .filter(|path| gitlinks.contains(path))
+        .collect::<BTreeSet<_>>()
+        .len();
+    let lost_files = staged_paths.union(&unstaged_paths).count();
     Ok(ResetPreview {
         head,
         target,
-        staged_files: current.staged.len(),
-        unstaged_files: current.unstaged.len(),
+        staged_files: staged_paths.len(),
+        unstaged_files: unstaged_paths.len(),
+        lost_files,
         untracked_files: current.untracked.len(),
         untracked_overwritten,
+        conflicted_files: current.conflicted.len(),
+        submodule_changes,
         commits_leaving,
         commits_gained,
         target_reachable_from_head,
