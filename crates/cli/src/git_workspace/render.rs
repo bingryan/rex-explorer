@@ -660,6 +660,17 @@ fn footer_content(state: &GitWorkspaceState, cols: usize, palette: Palette) -> S
         if state.graph.loading_more {
             return palette.dim(&truncate_plain("loading more…", width));
         }
+        if state.graph.paused || state.graph.cancelled {
+            let text = "Search cancelled";
+            let mut out = palette.dim(&truncate_plain(text, width));
+            let link = "Load more";
+            if truncate_plain(text, width) == text && chars_len(text) + 3 + chars_len(link) <= width
+            {
+                out.push_str(&palette.dim(" · "));
+                out.push_str(&palette.accent(link));
+            }
+            return out;
+        }
         if state.graph.generation.is_some() && !state.graph.has_more {
             let text = if state.graph.shallow {
                 "shallow history"
@@ -950,6 +961,33 @@ pub fn footer_cancel_at(
     }
     let start = pad_len(cols) + len + 3;
     col >= start && col < start + 6
+}
+
+/// Whether the Graph footer's `Load more` link after a cancelled search
+/// occupies `(row, col)`.
+pub fn graph_load_more_at(
+    state: &GitWorkspaceState,
+    cols: usize,
+    rows: usize,
+    row: usize,
+    col: usize,
+) -> bool {
+    if row + 1 != rows.max(1)
+        || !matches!(state.view, ViewState::Graph { .. })
+        || state.graph.loading
+        || state.graph.loading_more
+        || !(state.graph.paused || state.graph.cancelled)
+    {
+        return false;
+    }
+    let width = content_width(cols);
+    let text = "Search cancelled";
+    let link = "Load more";
+    if truncate_plain(text, width) != text || chars_len(text) + 3 + chars_len(link) > width {
+        return false;
+    }
+    let start = pad_len(cols) + chars_len(text) + 3;
+    col >= start && col < start + chars_len(link)
 }
 
 /// Whether a Changes action is enabled for the current selection/state.
@@ -7970,6 +8008,27 @@ mod tests {
         let cancel_col = footer[..footer.find("Cancel").unwrap()].chars().count();
         assert!(footer_cancel_at(&state, cols, rows, rows - 1, cancel_col));
         assert!(!footer_cancel_at(&state, cols, rows, rows - 1, 0));
+    }
+
+    #[test]
+    fn graph_cancelled_search_shows_clickable_load_more() {
+        let mut state = graph_state(
+            vec![graph_commit('a', &[], "A subject", 1_704_067_200)],
+            vec![],
+            None,
+        );
+        state.graph.paused = true;
+        state.graph.cancelled = true;
+        let cols = 80;
+        let rows = 16;
+        let frame = render_frame(&state, cols, rows, false);
+        let footer = rows_of(&frame).last().copied().unwrap();
+        assert!(footer.contains("Search cancelled"), "{footer}");
+        assert!(footer.contains("Load more"), "{footer}");
+        let load_col = footer[..footer.find("Load more").unwrap()].chars().count();
+        assert!(graph_load_more_at(&state, cols, rows, rows - 1, load_col));
+        assert!(!graph_load_more_at(&state, cols, rows, rows - 1, 0));
+        assert!(!footer_cancel_at(&state, cols, rows, rows - 1, load_col));
     }
 
     #[test]

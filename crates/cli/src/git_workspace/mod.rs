@@ -2279,6 +2279,55 @@ fn cancel_graph_when_hidden(
     }
 }
 
+/// Clear the paused-after-cancel latch when a refresh bumps the generation.
+fn sync_graph_generation(state: &mut GitWorkspaceState) {
+    if state.graph.generation != Some(state.generation) {
+        state.graph.paused = false;
+        state.graph.retry_load_more = false;
+    }
+}
+
+/// Skip offset for the next automatic or requested graph page, if any.
+fn graph_want_skip(state: &GitWorkspaceState, size: Option<(usize, usize)>) -> Option<usize> {
+    if state.graph.paused {
+        return None;
+    }
+    if state.graph.generation != Some(state.generation) {
+        return Some(0);
+    }
+    if state.graph.retry_load_more {
+        return Some(state.graph.commits.len());
+    }
+    if !(state.graph.has_more && !state.graph.loading_more && state.graph.error.is_none()) {
+        return None;
+    }
+    let search_pending = state
+        .graph_search
+        .as_ref()
+        .is_some_and(|search| search.pending);
+    let top = match &state.view {
+        ViewState::Graph { top, .. } => *top,
+        _ => 0,
+    };
+    let near_end = list_near_end(size, render::graph_list_height, top, state.graph.rows.len());
+    if (search_pending && state.graph.commits.len() < 2000) || near_end {
+        Some(state.graph.commits.len())
+    } else {
+        None
+    }
+}
+
+/// Clicking `Load more` after a cancelled search resumes loading once.
+fn resume_graph_load_more(state: &mut GitWorkspaceState) -> bool {
+    if !(state.graph.paused || state.graph.cancelled) {
+        return false;
+    }
+    state.graph.paused = false;
+    state.graph.cancelled = false;
+    state.graph.retry_load_more = true;
+    true
+}
+
 fn perform_graph_action(
     state: &mut GitWorkspaceState,
     action: render::GraphAction,
@@ -4167,6 +4216,9 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
             }
         }
         cancel_graph_when_hidden(&mut state, &mut submitted_graph);
+        if matches!(state.view, ViewState::Graph { .. }) {
+            sync_graph_generation(&mut state);
+        }
         if matches!(state.view, ViewState::Graph { .. })
             && submitted_graph.is_some_and(|(generation, _)| generation != state.generation)
         {
@@ -4180,31 +4232,7 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                 .graph_search
                 .as_ref()
                 .is_some_and(|search| search.pending);
-            let want_skip = if state.graph.generation != Some(state.generation) {
-                Some(0usize)
-            } else if state.graph.has_more
-                && !state.graph.loading_more
-                && state.graph.error.is_none()
-            {
-                let top = match &state.view {
-                    ViewState::Graph { top, .. } => *top,
-                    _ => 0,
-                };
-                let total = state.graph.rows.len();
-                let near_end = list_near_end(
-                    crate::viewer::terminal_size(),
-                    render::graph_list_height,
-                    top,
-                    total,
-                );
-                if (search_pending && state.graph.commits.len() < 2000) || near_end {
-                    Some(state.graph.commits.len())
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
+            let want_skip = graph_want_skip(&state, crate::viewer::terminal_size());
             if let Some(skip) = want_skip {
                 let limit = if skip > 0 && search_pending {
                     2000usize.saturating_sub(state.graph.commits.len()).min(200)
@@ -4224,8 +4252,10 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                 }) {
                     state.graph.cancel = Some(cancel);
                     state.graph.cancelled = false;
+                    state.graph.retry_load_more = false;
                     if skip == 0 {
                         state.graph.loading = true;
+                        state.graph.paused = false;
                         state.graph.error = None;
                     } else {
                         state.graph.loading_more = true;
@@ -4355,10 +4385,12 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                         }
                         Err(ops::GraphPageError::Cancelled) => {
                             state.graph.cancel = None;
+                            state.graph.paused = true;
+                            state.graph.cancelled = true;
+                            state.graph.retry_load_more = false;
                             if skip == 0 {
                                 state.graph.loading = false;
                                 state.graph.generation = Some(generation);
-                                state.graph.cancelled = true;
                             } else {
                                 state.graph.loading_more = false;
                             }
@@ -4369,6 +4401,8 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                         }
                         Err(ops::GraphPageError::Failed(error)) => {
                             state.graph.cancel = None;
+                            state.graph.paused = false;
+                            state.graph.retry_load_more = false;
                             if skip == 0 {
                                 state.graph.loading = false;
                                 state.graph.generation = Some(generation);
@@ -5588,7 +5622,10 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                                 redraw = true;
                             }
                         } else if matches!(state.view, ViewState::Graph { .. }) {
-                            if let Some(action) =
+                            if render::graph_load_more_at(&state, cols, rows, click.row, click.col)
+                            {
+                                redraw = resume_graph_load_more(&mut state);
+                            } else if let Some(action) =
                                 render::graph_filter_action_at(&state, cols, click.row, click.col)
                             {
                                 redraw = perform_graph_filter_action(&mut state, action);
@@ -6688,6 +6725,43 @@ mod tests {
             &mut state,
             render::GraphFilterAction::RemoveAuthor
         ));
+    }
+
+    #[test]
+    fn cancelled_graph_search_stays_paused_until_refresh_or_load_more() {
+        let mut state = test_state();
+        state.view = ViewState::Graph {
+            selected: None,
+            top: 0,
+        };
+        state.generation = 2;
+        state.graph.generation = Some(2);
+        state.graph.has_more = true;
+        state.graph.commits = vec![commit_with('a', "A")];
+        state.graph.paused = true;
+        assert_eq!(
+            graph_want_skip(&state, Some((24, 80))),
+            None,
+            "a cancelled search must not auto-retry load-more"
+        );
+        assert!(resume_graph_load_more(&mut state));
+        assert_eq!(
+            graph_want_skip(&state, Some((24, 80))),
+            Some(1),
+            "Load more resumes from the loaded commit count"
+        );
+
+        state.graph.retry_load_more = false;
+        state.graph.paused = true;
+        state.graph.cancelled = true;
+        state.bump_generation();
+        sync_graph_generation(&mut state);
+        assert!(!state.graph.paused, "refresh clears the cancel latch");
+        assert_eq!(
+            graph_want_skip(&state, Some((24, 80))),
+            Some(0),
+            "refresh reloads the first page"
+        );
     }
 
     #[test]

@@ -754,6 +754,11 @@ pub struct GraphState {
     pub filter: GraphFilter,
     pub simplified: bool,
     pub cancelled: bool,
+    /// Set when the user cancelled a filtered search; suppresses automatic
+    /// retries until refresh, a filter change, or an explicit Load more.
+    pub paused: bool,
+    /// Explicit Load more requested after a cancellation.
+    pub retry_load_more: bool,
     pub cancel: Option<CancelToken>,
 }
 
@@ -776,10 +781,14 @@ impl GraphState {
             self.error = None;
             self.simplified = simplified;
             self.cancelled = false;
+            self.paused = false;
+            self.retry_load_more = false;
             self.cancel = None;
         }
         self.simplified = simplified;
         self.cancelled = false;
+        self.paused = false;
+        self.retry_load_more = false;
         self.cancel = None;
         let new_rows = self.builder.rows(&page.commits);
         for row in &new_rows {
