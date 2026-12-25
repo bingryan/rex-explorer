@@ -767,6 +767,10 @@ pub struct GraphState {
     /// Set when the user cancelled a filtered search; suppresses automatic
     /// retries until refresh, a filter change, or an explicit Load more.
     pub paused: bool,
+    /// Generation at which the user cancelled. A first-page cancel leaves
+    /// `generation` unset, so this pins the cancel latch until a generation
+    /// bump moves past it.
+    pub paused_at: Option<u64>,
     /// Explicit Load more requested after a cancellation.
     pub retry_load_more: bool,
     /// Parents as returned by Git for each commit in `commits`, kept so
@@ -802,6 +806,7 @@ impl GraphState {
         self.simplified = simplified;
         self.cancelled = false;
         self.paused = false;
+        self.paused_at = None;
         self.retry_load_more = false;
         self.hidden_cancel = false;
         self.cancel = None;

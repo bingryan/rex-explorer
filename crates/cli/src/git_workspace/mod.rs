@@ -2386,6 +2386,7 @@ fn apply_graph_page_result(
                 return true;
             }
             state.graph.paused = true;
+            state.graph.paused_at = Some(generation);
             state.graph.cancelled = true;
             state.graph.retry_load_more = false;
             if let Some(search) = &mut state.graph_search {
@@ -2397,6 +2398,7 @@ fn apply_graph_page_result(
             state.graph.cancel = None;
             state.graph.hidden_cancel = false;
             state.graph.paused = false;
+            state.graph.paused_at = None;
             state.graph.retry_load_more = false;
             if skip == 0 {
                 state.graph.loading = false;
@@ -2414,11 +2416,21 @@ fn apply_graph_page_result(
     }
 }
 
-/// Clear the paused-after-cancel latch when a refresh bumps the generation.
+/// Clear the paused-after-cancel latch once a refresh, filter change, or repo
+/// switch bumps the generation past the one that was cancelled. A first-page
+/// cancel has no latched `generation`, so `paused_at` keeps the latch held
+/// until the user actually moves on.
 fn sync_graph_generation(state: &mut GitWorkspaceState) {
     if state.graph.generation != Some(state.generation) {
-        state.graph.paused = false;
-        state.graph.retry_load_more = false;
+        let user_paused = state
+            .graph
+            .paused_at
+            .is_some_and(|paused_at| state.generation == paused_at);
+        if !user_paused {
+            state.graph.paused = false;
+            state.graph.paused_at = None;
+            state.graph.retry_load_more = false;
+        }
     }
 }
 
@@ -2458,6 +2470,7 @@ fn resume_graph_load_more(state: &mut GitWorkspaceState) -> bool {
         return false;
     }
     state.graph.paused = false;
+    state.graph.paused_at = None;
     state.graph.cancelled = false;
     state.graph.retry_load_more = true;
     true
@@ -4392,6 +4405,7 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                     if skip == 0 {
                         state.graph.loading = true;
                         state.graph.paused = false;
+                        state.graph.paused_at = None;
                         state.graph.error = None;
                     } else {
                         state.graph.loading_more = true;
@@ -6873,10 +6887,17 @@ mod tests {
 
         state.graph.retry_load_more = false;
         state.graph.paused = true;
+        state.graph.paused_at = Some(2);
         state.graph.cancelled = true;
+        sync_graph_generation(&mut state);
+        assert!(
+            state.graph.paused,
+            "the cancelled generation keeps the latch"
+        );
         state.bump_generation();
         sync_graph_generation(&mut state);
         assert!(!state.graph.paused, "refresh clears the cancel latch");
+        assert_eq!(state.graph.paused_at, None);
         assert_eq!(
             graph_want_skip(&state, Some((24, 80))),
             Some(0),
@@ -7525,6 +7546,58 @@ mod tests {
     }
 
     #[test]
+    fn user_cancelled_first_page_stays_paused_until_filter_change() {
+        let mut state = test_state();
+        let generation = state.generation;
+        let repo_root = state.repo.root.clone();
+        state.view = ViewState::Graph {
+            selected: None,
+            top: 0,
+        };
+        state.graph.filter.author = Some("Ada".into());
+        state.graph.loading = true;
+        let token = CancelToken::new();
+        state.graph.cancel = Some(token.clone());
+        let mut submitted = Some((generation, 0));
+
+        assert!(cancel_graph_search(&mut state));
+        assert!(apply_graph_page_result(
+            &mut state,
+            &mut submitted,
+            generation,
+            &repo_root,
+            0,
+            Err(ops::GraphPageError::Cancelled),
+        ));
+        assert_eq!(state.graph.generation, None);
+        assert_eq!(state.graph.paused_at, Some(generation));
+
+        for _ in 0..3 {
+            sync_graph_generation(&mut state);
+            assert!(
+                state.graph.paused,
+                "loop steps must keep the user cancel latched"
+            );
+            assert_eq!(
+                graph_want_skip(&state, Some((24, 80))),
+                None,
+                "a cancelled first page must not resubmit the search"
+            );
+        }
+
+        let mut filter = state.graph.filter.clone();
+        filter.author = Some("Grace".into());
+        assert!(state.set_graph_filter(filter));
+        sync_graph_generation(&mut state);
+        assert!(!state.graph.paused);
+        assert_eq!(
+            graph_want_skip(&state, Some((24, 80))),
+            Some(0),
+            "changing the filter starts a fresh search"
+        );
+    }
+
+    #[test]
     fn user_cancel_marks_search_cancelled_without_latching_generation() {
         let mut state = test_state();
         let generation = state.generation;
@@ -7547,6 +7620,7 @@ mod tests {
         ));
         assert!(submitted.is_none());
         assert!(state.graph.paused);
+        assert_eq!(state.graph.paused_at, Some(generation));
         assert!(state.graph.cancelled);
         assert_eq!(
             state.graph.generation, None,
