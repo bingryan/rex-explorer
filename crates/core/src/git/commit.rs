@@ -214,6 +214,7 @@ pub(crate) fn parse_name_status(raw: &[u8]) -> Result<Vec<FileChange>, GitError>
             deletions: None,
             binary: false,
             submodule: false,
+            submodule_commit_changed: false,
         });
     }
     Ok(files)

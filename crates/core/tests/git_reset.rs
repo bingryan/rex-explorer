@@ -542,7 +542,22 @@ fn reset_preview_counts_submodule_pointer_changes_separately() {
     let target = Oid::new(&commit_at(&root, "add submodule", 1_704_067_320)).unwrap();
     let sub_worktree = root.join("sub");
     git_ok(&sub_worktree, &["checkout", "-q", "-b", "update"]);
+    std::fs::write(sub_worktree.join("sub.txt"), "dirty\n").unwrap();
+    let ctx = discover(&root).unwrap();
+    let dirty = reset_preview(&ctx, &target, ResetMode::Hard).unwrap();
+    assert_eq!(
+        dirty.submodule_changes, 0,
+        "uncommitted work inside the submodule is not a recorded commit change: {dirty:?}"
+    );
+
     commit_file(&sub_worktree, "sub.txt", "two\n", "sub two", 1_704_067_380);
+    let ctx = discover(&root).unwrap();
+    let checked_out = reset_preview(&ctx, &target, ResetMode::Hard).unwrap();
+    assert_eq!(
+        checked_out.submodule_changes, 1,
+        "checked-out commit differs from the index (C flag): {checked_out:?}"
+    );
+
     git_ok(&root, &["add", "--", "sub"]);
     let ctx = discover(&root).unwrap();
 
@@ -558,6 +573,42 @@ fn reset_preview_counts_submodule_pointer_changes_separately() {
         std::fs::read_to_string(sub_worktree.join("sub.txt")).unwrap(),
         "two\n",
         "hard reset must not touch the submodule work tree"
+    );
+}
+
+#[test]
+fn hard_reset_replaces_tracked_file_with_target_directory() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    let target = Oid::new(&commit_file(
+        &root,
+        "d/x",
+        "target\n",
+        "target tracks d/x",
+        1_704_067_200,
+    ))
+    .unwrap();
+    git_ok(&root, &["rm", "-q", "d/x"]);
+    std::fs::write(root.join("d"), "head file\n").unwrap();
+    git_ok(&root, &["add", "--", "d"]);
+    commit_at(&root, "head tracks file d", 1_704_067_260);
+    let ctx = discover(&root).unwrap();
+
+    let preview = reset_preview(&ctx, &target, ResetMode::Hard).unwrap();
+    assert!(
+        preview.untracked_overwritten.is_empty(),
+        "tracked file d is replaced, no untracked content lost: {preview:?}"
+    );
+    let expected = reset_fingerprint(&ctx, ResetMode::Hard).unwrap();
+    reset(&ctx, ResetMode::Hard, &target, &expected).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("d/x")).unwrap(),
+        "target\n"
     );
 }
 

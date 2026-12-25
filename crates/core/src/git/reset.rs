@@ -285,7 +285,14 @@ impl IndexPaths {
 fn metadata_or_missing(full: &Path) -> Result<Option<std::fs::Metadata>, GitError> {
     match std::fs::symlink_metadata(full) {
         Ok(meta) => Ok(Some(meta)),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
         Err(err) => Err(GitError::Io(err)),
     }
 }
@@ -368,11 +375,13 @@ fn untracked_overwritten(ctx: &RepositoryContext, target: &Oid) -> Result<Vec<St
             }
             let parent = &candidate[..offset];
             let full = ctx.root.join(path_from_bytes(parent));
-            if let Some(meta) = metadata_or_missing(&full)?
-                && !meta.is_dir()
-                && !index.tracks_file(parent)
-            {
-                overwritten.insert(parent.to_vec());
+            let Some(meta) = metadata_or_missing(&full)? else {
+                continue;
+            };
+            if !meta.is_dir() {
+                if !index.tracks_file(parent) {
+                    overwritten.insert(parent.to_vec());
+                }
                 blocked_parent = true;
                 break;
             }
@@ -439,14 +448,18 @@ pub fn reset_preview(
         .filter(|change| !change.submodule)
         .map(|change| change.path.display_lossy())
         .collect();
-    let submodule_changes = current
+    let mut submodule_paths: BTreeSet<String> = current
         .staged
         .iter()
-        .chain(current.unstaged.iter())
         .filter(|change| change.submodule)
         .map(|change| change.path.display_lossy())
-        .collect::<BTreeSet<_>>()
-        .len();
+        .collect();
+    for change in &current.unstaged {
+        if change.submodule && change.submodule_commit_changed {
+            submodule_paths.insert(change.path.display_lossy());
+        }
+    }
+    let submodule_changes = submodule_paths.len();
     let lost_files = staged_paths.union(&unstaged_paths).count();
     Ok(ResetPreview {
         head,

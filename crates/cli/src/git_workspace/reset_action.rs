@@ -122,8 +122,8 @@ pub fn reset_confirmation(
             }
             if preview.submodule_changes > 0 {
                 parts.push(format!(
-                    "{} submodule changes: recorded commits reset, submodule work trees untouched.",
-                    preview.submodule_changes
+                    "{}: recorded commits reset, submodule work trees untouched.",
+                    plural(preview.submodule_changes, "submodule change")
                 ));
             }
         }
@@ -334,9 +334,21 @@ mod tests {
         );
         assert!(
             extra_detail.contains(
-                "1 submodule changes: recorded commits reset, submodule work trees untouched."
+                "1 submodule change: recorded commits reset, submodule work trees untouched."
             ),
             "{extra_detail}"
+        );
+        let mut two_submodules = extra.clone();
+        two_submodules.submodule_changes = 2;
+        let two_detail =
+            reset_confirmation(ResetMode::Hard, &two_submodules, "main", "Subject", false)
+                .detail
+                .unwrap();
+        assert!(
+            two_detail.contains(
+                "2 submodule changes: recorded commits reset, submodule work trees untouched."
+            ),
+            "{two_detail}"
         );
 
         let mut one_conflict = sample.clone();

@@ -6552,6 +6552,7 @@ mod tests {
             deletions,
             binary,
             submodule: false,
+            submodule_commit_changed: false,
         }
     }
 
@@ -9484,6 +9485,7 @@ mod branch_compare_view_tests {
             deletions: Some(deletions),
             binary: false,
             submodule: false,
+            submodule_commit_changed: false,
         }
     }
 
@@ -9739,6 +9741,7 @@ mod stash_view_tests {
             deletions: Some(1),
             binary: false,
             submodule: false,
+            submodule_commit_changed: false,
         }
     }
 
@@ -10929,6 +10932,7 @@ mod agent_ui_tests {
             deletions: Some(1),
             binary: false,
             submodule: false,
+            submodule_commit_changed: false,
         };
         state.session = SessionChangesState {
             session_id: Some("eb9ebac9-8eda-4e3d-9b12-7c4e5f6a7b8c".to_string()),
@@ -11016,6 +11020,7 @@ mod agent_ui_tests {
             deletions: Some(0),
             binary: false,
             submodule: false,
+            submodule_commit_changed: false,
         };
         state.session = SessionChangesState {
             session_id: Some("session-root".to_string()),
