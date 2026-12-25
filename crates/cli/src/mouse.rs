@@ -118,6 +118,9 @@ pub enum PanelInput {
     /// runs on immediately instead of waiting for its fallback interval —
     /// a new tab gets its sidebar within one wakeup, not one poll later.
     StructuralWake,
+    /// The plugin view worker finished its own fetch; repaint the cached
+    /// view without re-resolving the focused-terminal context.
+    ViewWake,
 }
 
 /// The SGR mouse press a parser recognized. `M` is a press, `m` a release;

@@ -740,6 +740,51 @@ fn install_and_enable_record_approved_env_passthrough_names() {
 }
 
 #[test]
+fn enable_prints_approved_env_passthrough_names() {
+    let home = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    let manifest = format!(
+        "env_passthrough = [\"GH_TOKEN\", \"GITHUB_TOKEN\"]\n{}",
+        valid_manifest("docker")
+    );
+    let src = write_plugin_source(source.path(), "docker-src", &manifest);
+    let installed = run(home.path(), &["plugin", "install", src.to_str().unwrap()]);
+    assert!(installed.success, "install: {}", installed.stderr);
+
+    let disabled = run(home.path(), &["plugin", "disable", "docker"]);
+    assert!(disabled.success, "disable: {}", disabled.stderr);
+    assert!(!disabled.stdout.contains("env_passthrough:"));
+
+    let installed_manifest = plugins_root(home.path()).join("docker/plugin.toml");
+    let edited = std::fs::read_to_string(&installed_manifest)
+        .unwrap()
+        .replace(
+            "env_passthrough = [\"GH_TOKEN\", \"GITHUB_TOKEN\"]",
+            "env_passthrough = [\"GH_TOKEN\", \"NEW_TOKEN\"]",
+        );
+    std::fs::write(&installed_manifest, edited).unwrap();
+
+    let enabled = run(home.path(), &["plugin", "enable", "docker"]);
+    assert!(enabled.success, "enable: {}", enabled.stderr);
+    assert_eq!(
+        enabled.stdout.lines().collect::<Vec<_>>(),
+        ["enabled: docker", "env_passthrough: GH_TOKEN, NEW_TOKEN"],
+        "enable discloses the names it approves: {:?}",
+        enabled.stdout
+    );
+    let db = rex_explorer_storage::Database::open(&db_path(home.path())).unwrap();
+    let raw = db
+        .plugin_settings_repo()
+        .get("docker", "env_passthrough_approved")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Vec<String>>(&raw).unwrap(),
+        ["GH_TOKEN", "NEW_TOKEN"]
+    );
+}
+
+#[test]
 fn install_requires_force_to_replace_and_preserves_disabled_state() {
     let home = tempfile::tempdir().unwrap();
     let source = tempfile::tempdir().unwrap();

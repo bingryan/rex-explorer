@@ -553,21 +553,26 @@ plugin action error notices and effect warnings are sanitized before display.
 Outside a repository only `cwd` is present. Remote URLs are sanitized to strip
 credentials before they reach a plugin. The panel only resolves this context
 while Tab4 is showing and at least one v2 view is installed; it resolves once
-when Tab4 opens and coalesces queued change triggers into a single resolve.
+when Tab4 opens, debounces change triggers for 1 s before resolving, and
+ignores the view worker's own post-fetch wake so a refresh never re-triggers
+context resolution.
 
 ### 13.6 Background refresh and cache
 
 The host fetches `ui.get_view` on a background worker (never on the draw/tick
 path): on opening Tab4, on a context change (debounced 1 s), on `refresh` /
-the `r` key, and every `refresh_secs` while that view is shown. Each fetch has
-a 20-second timeout and there is at most one in-flight fetch per view. Results
-are cached per `(plugin id, view id, repo_root)`; a failure or timeout keeps
-the last good rows and shows a visible `stale · <reason>` line (including a
-plugin failure while its restart backoff waits). A timed-out view fetch does
-not kill the plugin. A `refresh` effect received while Tab4 is closed marks
-the cache dirty so the next Tab4 visit fetches immediately. Reloading the
-catalog (opening Tab4, `r` refresh) rebuilds the panel's plugin host so
-enabled plugins and edited manifests are re-scanned, and a host build failure
+the `r` key (refetch only), and every `refresh_secs` while that view is shown.
+Each fetch has a 20-second timeout and there is at most one in-flight fetch per
+view. Results are cached per `(plugin id, view id, repo_root)`; a failure or
+timeout keeps the last good rows and shows a visible `stale · <reason>` line
+(including a plugin failure while its restart backoff waits). A timed-out view
+fetch does not kill the plugin. A `refresh` effect received while Tab4 is
+closed marks the cache dirty so the next Tab4 visit fetches immediately.
+Reloading the catalog (opening Tab4, view switches) fingerprints the enabled
+plugin set, manifest paths with mtimes/content hashes, and approved env names,
+and rebuilds the panel's plugin host only when that fingerprint changed;
+running plugins are shut down through the graceful `shutdown` path (10 s cap)
+first, and per-plugin restart backoff survives rebuilds. A host build failure
 is retried on the next trigger instead of being cached.
 
 ### 13.7 Environment passthrough
@@ -583,10 +588,12 @@ or `GIT_CONFIG_`. Values are never logged. `plugin install` and `plugin info`
 disclose the requested names alongside capabilities, permissions, and views.
 
 The host stores the approved list at `plugin install` time and refreshes it on
-`plugin enable`; plugin processes receive only the intersection of the
-manifest's current `env_passthrough` and that approved list. Editing an
-installed manifest to add names disables those new names until the user
-reinstalls (`plugin install --force`) or disables and re-enables the plugin.
+`plugin enable` (both print the approved `env_passthrough` names as
+disclosure); plugin processes receive only the intersection of the manifest's
+current `env_passthrough` and that approved list. A plugin with no approved
+entry receives no passthrough environment. Editing an installed manifest to
+add names disables those new names until the user reinstalls
+(`plugin install --force`) or disables and re-enables the plugin.
 
 ### 13.8 Security
 

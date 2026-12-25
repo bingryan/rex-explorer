@@ -431,17 +431,22 @@ fn set_enabled(
     if !db.plugin_repo().set_enabled(id, enabled)? {
         anyhow::bail!("plugin not found: {id}");
     }
+    let mut approved = Vec::new();
     if enabled
         && let Some(entry) = entries.iter().find(|e| e.id == id)
         && let Ok(manifest) = validate_manifest_file(Path::new(&entry.manifest_path))
     {
-        approve_env_passthrough(db, id, &manifest.env_passthrough)?;
+        approved = manifest.env_passthrough;
+        approve_env_passthrough(db, id, &approved)?;
     }
     match format {
         Format::Json => println!("{}", serde_json::to_string(&ToggleOutput { id, enabled })?),
         Format::Table => {
             if enabled {
                 println!("enabled: {id}");
+                if !approved.is_empty() {
+                    println!("env_passthrough: {}", approved.join(", "));
+                }
             } else {
                 println!("disabled: {id}");
             }

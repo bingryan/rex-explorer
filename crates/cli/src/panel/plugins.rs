@@ -8,7 +8,9 @@
 //! and a failed or timed-out fetch keeps the last good rows while recording a
 //! visible stale reason.
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -211,6 +213,7 @@ struct RuntimeFetcher {
     data_dir: PathBuf,
     db_path: PathBuf,
     runtime: Option<RuntimeHost>,
+    restart: RestartBackoff,
 }
 
 /// Restart backoff after a plugin failure: 1 s, then 5 s, then 30 s cap.
@@ -220,69 +223,108 @@ const RESTART_BACKOFF_SECS: [u64; 3] = [1, 5, 30];
 struct RestartState {
     attempts: u32,
     next_at: Option<Instant>,
+    reason: String,
 }
 
 struct RuntimeHost {
     rt: tokio::runtime::Runtime,
     manager: PluginManager,
     enabled: HashSet<String>,
-    restart: HashMap<String, RestartState>,
+    /// Hash of the enabled set, manifests, and approved env names used to
+    /// build this host, so a catalog reload only rebuilds when they changed.
+    fingerprint: String,
 }
 
 impl RuntimeHost {
-    fn schedule_restart(&mut self, plugin_id: &str, attempt: u32) {
+    /// Graceful stop of every plugin (shutdown request, 10 s cap, then kill)
+    /// before the host is dropped for a rebuild.
+    fn shutdown(&mut self) {
+        self.rt.block_on(self.manager.stop_all());
+    }
+}
+
+/// Per-plugin restart backoff owned by the worker thread, not the host, so a
+/// rebuild or `r` refresh never resets a failed plugin's backoff.
+#[derive(Debug, Default)]
+struct RestartBackoff {
+    states: HashMap<String, RestartState>,
+}
+
+impl RestartBackoff {
+    fn schedule(&mut self, plugin_id: &str, attempt: u32, reason: String) {
         let index = (attempt as usize).min(RESTART_BACKOFF_SECS.len() - 1);
         let delay = Duration::from_secs(RESTART_BACKOFF_SECS[index]);
-        let state = self.restart.entry(plugin_id.to_string()).or_default();
+        let state = self.states.entry(plugin_id.to_string()).or_default();
         state.attempts = attempt;
         state.next_at = Some(Instant::now() + delay);
+        state.reason = reason;
     }
 
-    fn ensure_started(&mut self, plugin_id: &str) -> Result<(), String> {
-        if !self.enabled.contains(plugin_id) {
+    fn ensure_started(&mut self, host: &mut RuntimeHost, plugin_id: &str) -> Result<(), String> {
+        if !host.enabled.contains(plugin_id) {
             return Err(format!("plugin {plugin_id} is not enabled"));
         }
-        match self.manager.state(plugin_id).cloned() {
+        match host.manager.state(plugin_id).cloned() {
             Some(PluginState::Active) => {
-                self.restart.remove(plugin_id);
+                self.states.remove(plugin_id);
                 Ok(())
             }
-            Some(PluginState::Validated) => match self.rt.block_on(self.manager.start(plugin_id)) {
-                Ok(()) => {
-                    self.restart.remove(plugin_id);
-                    Ok(())
+            Some(PluginState::Validated) => {
+                let now = Instant::now();
+                let attempt = match self.states.get(plugin_id) {
+                    Some(state) if state.next_at.is_some_and(|next| now < next) => {
+                        return Err(format!("plugin failed: {}", state.reason));
+                    }
+                    Some(state) => state.attempts + 1,
+                    None => 0,
+                };
+                match host.rt.block_on(host.manager.start(plugin_id)) {
+                    Ok(()) => {
+                        self.states.remove(plugin_id);
+                        Ok(())
+                    }
+                    Err(error) => {
+                        let reason = error.to_string();
+                        self.schedule(plugin_id, attempt, reason.clone());
+                        Err(format!("plugin start failed: {reason}"))
+                    }
                 }
-                Err(error) => {
-                    self.schedule_restart(plugin_id, 0);
-                    Err(format!("plugin start failed: {error}"))
-                }
-            },
+            }
             Some(PluginState::Stopped) => Err(format!("plugin {plugin_id} is stopped")),
-            Some(PluginState::Failed(reason)) => self.restart_failed(plugin_id, &reason),
+            Some(PluginState::Failed(reason)) => self.restart_failed(host, plugin_id, &reason),
             Some(other) => Err(format!("plugin is {}", other.label())),
             None => Err(format!("plugin {plugin_id} is unavailable")),
         }
     }
 
-    fn restart_failed(&mut self, plugin_id: &str, reason: &str) -> Result<(), String> {
+    fn restart_failed(
+        &mut self,
+        host: &mut RuntimeHost,
+        plugin_id: &str,
+        reason: &str,
+    ) -> Result<(), String> {
         let now = Instant::now();
-        let Some(state) = self.restart.get(plugin_id) else {
-            self.schedule_restart(plugin_id, 0);
-            return Err(format!("plugin failed: {reason}"));
+        let attempt = match self.states.get(plugin_id) {
+            None => {
+                self.schedule(plugin_id, 0, reason.to_string());
+                return Err(format!("plugin failed: {reason}"));
+            }
+            Some(state) if state.next_at.is_some_and(|next| now < next) => {
+                return Err(format!("plugin failed: {reason}"));
+            }
+            Some(state) => state.attempts + 1,
         };
-        let due = state.next_at.is_none_or(|next| now >= next);
-        if !due {
-            return Err(format!("plugin failed: {reason}"));
-        }
-        let attempt = state.attempts + 1;
-        match self.rt.block_on(self.manager.restart(plugin_id)) {
+        match host.rt.block_on(host.manager.restart(plugin_id)) {
             Ok(()) => {
-                self.restart.remove(plugin_id);
+                self.states.remove(plugin_id);
                 Ok(())
             }
             Err(error) => {
-                self.schedule_restart(plugin_id, attempt);
-                Err(format!("plugin failed: {reason}; restart failed: {error}"))
+                let message = error.to_string();
+                self.schedule(plugin_id, attempt, message.clone());
+                Err(format!(
+                    "plugin failed: {reason}; restart failed: {message}"
+                ))
             }
         }
     }
@@ -294,51 +336,135 @@ impl RuntimeFetcher {
             data_dir,
             db_path,
             runtime: None,
+            restart: RestartBackoff::default(),
         }
     }
 
-    /// Drop the built host so the next fetch re-scans the catalog, enabled
-    /// set, and manifests.
-    fn invalidate(&mut self) {
-        self.runtime = None;
+    /// Rebuild the host only when the catalog fingerprint changed; rebuilding
+    /// stops running plugins through their graceful shutdown path first.
+    fn reload(&mut self) {
+        let changed = match &self.runtime {
+            Some(host) => host_fingerprint(&self.data_dir, &self.db_path)
+                .map_or(true, |fingerprint| fingerprint != host.fingerprint),
+            None => false,
+        };
+        if changed && let Some(mut host) = self.runtime.take() {
+            host.shutdown();
+        }
     }
 
-    fn host(&mut self) -> Result<&mut RuntimeHost, String> {
+    fn ensure_host(&mut self) -> Result<(), String> {
         // A failed build is never cached: the next call retries.
         if self.runtime.is_none() {
             self.runtime = Some(build_host(&self.data_dir, &self.db_path)?);
         }
-        self.runtime
-            .as_mut()
-            .ok_or_else(|| "plugin host unavailable".to_string())
+        Ok(())
     }
 }
 
-fn build_host(data_dir: &Path, db_path: &Path) -> Result<RuntimeHost, String> {
+/// Catalog state used to build a host and fingerprint it for reloads.
+struct HostScan {
+    plugins_dir: PathBuf,
+    bundled: Vec<PathBuf>,
+    enabled: HashSet<String>,
+    approved: HashMap<String, Vec<String>>,
+    fingerprint: String,
+    empty: bool,
+}
+
+/// Scan plugins and DB once, producing the enabled set, approved env names,
+/// and a fingerprint of (enabled set, manifest paths + mtimes + content hashes,
+/// approved env names). The fingerprint decides whether a host rebuild is
+/// actually needed.
+fn scan_host(data_dir: &Path, db_path: &Path) -> Result<HostScan, String> {
     let plugins_dir = data_dir.join("plugins");
     let bundled = crate::plugin_cmd::bundled_plugins_dirs();
     let scanned = crate::plugin_cmd::scan_catalog(&plugins_dir, &bundled);
-    if scanned.is_empty() {
-        return Err("no plugins are installed".to_string());
-    }
+    let empty = scanned.is_empty();
     let mut db = Database::open(db_path).map_err(|error| error.to_string())?;
     db.migrate().map_err(|error| error.to_string())?;
     let entries = scanned.iter().map(|plugin| plugin.entry.clone()).collect();
     let synced = crate::plugin_cmd::sync_plugins(&db, entries).map_err(|e| e.to_string())?;
-    let enabled: HashSet<String> = synced
+    let mut enabled_list: Vec<String> = synced
         .into_iter()
         .filter(|entry| entry.status == "valid" && entry.enabled)
         .map(|entry| entry.id)
         .collect();
-    let mut manager = PluginManager::new();
-    for dir in &bundled {
-        manager.discover(dir);
-    }
-    manager.discover(&plugins_dir);
-    for id in &enabled {
-        manager = manager.with_approved_env_passthrough(
+    enabled_list.sort();
+    let mut approved = HashMap::new();
+    for id in &enabled_list {
+        approved.insert(
             id.clone(),
             crate::plugin_cmd::approved_env_passthrough(&db, id),
+        );
+    }
+    let mut manifests: Vec<(String, String, String)> = scanned
+        .iter()
+        .map(|plugin| {
+            (
+                plugin.entry.id.clone(),
+                plugin.entry.status.clone(),
+                plugin.entry.manifest_path.clone(),
+            )
+        })
+        .collect();
+    manifests.sort();
+    let mut hasher = DefaultHasher::new();
+    "plugin-host-v1".hash(&mut hasher);
+    enabled_list.hash(&mut hasher);
+    for (id, status, path) in &manifests {
+        id.hash(&mut hasher);
+        status.hash(&mut hasher);
+        path.hash(&mut hasher);
+        match std::fs::metadata(path) {
+            Ok(meta) => {
+                true.hash(&mut hasher);
+                meta.len().hash(&mut hasher);
+                meta.modified()
+                    .ok()
+                    .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|duration| duration.as_nanos())
+                    .hash(&mut hasher);
+            }
+            Err(_) => false.hash(&mut hasher),
+        }
+        if let Ok(bytes) = std::fs::read(path) {
+            bytes.hash(&mut hasher);
+        }
+    }
+    for id in &enabled_list {
+        id.hash(&mut hasher);
+        approved.get(id).hash(&mut hasher);
+    }
+    let fingerprint = format!("{:016x}", hasher.finish());
+    Ok(HostScan {
+        plugins_dir,
+        bundled,
+        enabled: enabled_list.into_iter().collect(),
+        approved,
+        fingerprint,
+        empty,
+    })
+}
+
+fn host_fingerprint(data_dir: &Path, db_path: &Path) -> Result<String, String> {
+    scan_host(data_dir, db_path).map(|scan| scan.fingerprint)
+}
+
+fn build_host(data_dir: &Path, db_path: &Path) -> Result<RuntimeHost, String> {
+    let scan = scan_host(data_dir, db_path)?;
+    if scan.empty {
+        return Err("no plugins are installed".to_string());
+    }
+    let mut manager = PluginManager::new().require_env_approval();
+    for dir in &scan.bundled {
+        manager.discover(dir);
+    }
+    manager.discover(&scan.plugins_dir);
+    for id in &scan.enabled {
+        manager = manager.with_approved_env_passthrough(
+            id.clone(),
+            scan.approved.get(id).cloned().unwrap_or_default(),
         );
     }
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -348,8 +474,8 @@ fn build_host(data_dir: &Path, db_path: &Path) -> Result<RuntimeHost, String> {
     Ok(RuntimeHost {
         rt,
         manager,
-        enabled,
-        restart: HashMap::new(),
+        enabled: scan.enabled,
+        fingerprint: scan.fingerprint,
     })
 }
 
@@ -360,8 +486,12 @@ impl ViewFetcher for RuntimeFetcher {
         view_id: &str,
         context: &ViewContext,
     ) -> Result<View, String> {
-        let host = self.host()?;
-        host.ensure_started(plugin_id)?;
+        self.ensure_host()?;
+        let host = self
+            .runtime
+            .as_mut()
+            .ok_or_else(|| "plugin host unavailable".to_string())?;
+        self.restart.ensure_started(host, plugin_id)?;
         let context = serde_json::to_value(context).map_err(|error| error.to_string())?;
         host.rt
             .block_on(host.manager.fetch_view(
@@ -429,10 +559,17 @@ impl PluginActionWorker {
         let (done_tx, done_rx) = std::sync::mpsc::channel::<PluginActionCompletion>();
         std::thread::spawn(move || {
             let mut host: Option<RuntimeHost> = None;
+            let mut restart = RestartBackoff::default();
             while let Ok(message) = job_rx.recv() {
                 let job = match message {
                     ActionWorkerMessage::ReloadCatalog => {
-                        host = None;
+                        let changed = host.as_ref().is_some_and(|current| {
+                            host_fingerprint(&data_dir, &db_path)
+                                .map_or(true, |fingerprint| fingerprint != current.fingerprint)
+                        });
+                        if changed && let Some(mut old) = host.take() {
+                            old.shutdown();
+                        }
                         continue;
                     }
                     ActionWorkerMessage::Job(job) => *job,
@@ -452,15 +589,17 @@ impl PluginActionWorker {
                             &job.plugin_id,
                             rex_explorer_plugin_api::Capability::PaneLaunch,
                         );
-                        let result = host.ensure_started(&job.plugin_id).and_then(|()| {
-                            host.rt
+                        let result = match restart.ensure_started(host, &job.plugin_id) {
+                            Ok(()) => host
+                                .rt
                                 .block_on(host.manager.execute_view_action(
                                     &job.plugin_id,
                                     &job.args,
                                     Some(VIEW_ACTION_TIMEOUT),
                                 ))
-                                .map_err(fetch_error_reason)
-                        });
+                                .map_err(fetch_error_reason),
+                            Err(error) => Err(error),
+                        };
                         (pane_launch, result)
                     }
                     None => (
@@ -607,9 +746,10 @@ pub(crate) struct ViewWorkerCore {
     debounce_until: Option<Instant>,
     /// Resolve context once when Tab4 opens with at least one view.
     context_due: bool,
-    /// Latest queued context trigger while a view is active; later triggers
-    /// overwrite earlier ones so a burst resolves once.
-    pending_context: Option<Option<PathBuf>>,
+    /// Latest queued context trigger while a view is active and the deadline
+    /// of its 1 s debounce; later triggers overwrite earlier ones and restart
+    /// the debounce.
+    pending_context: Option<(Instant, Option<PathBuf>)>,
     /// A refresh arrived while no view was active; the next Tab4 visit must
     /// fetch immediately instead of waiting out the refresh interval.
     dirty: bool,
@@ -638,15 +778,27 @@ impl ViewWorkerCore {
     }
 
     /// Queue a context change; ignored while no view is active and coalesced
-    /// into a single pending request while active.
-    pub(crate) fn request_context(&mut self, fallback: Option<PathBuf>) {
+    /// into a single debounced request while active.
+    pub(crate) fn request_context(&mut self, fallback: Option<PathBuf>, now: Instant) {
         if self.needs_context() {
-            self.pending_context = Some(fallback);
+            self.pending_context = Some((now + VIEW_CONTEXT_DEBOUNCE, fallback));
         }
     }
 
-    pub(crate) fn take_context_request(&mut self) -> Option<Option<PathBuf>> {
-        self.pending_context.take()
+    /// The queued trigger whose 1 s debounce has elapsed, if any.
+    pub(crate) fn take_context_request(&mut self, now: Instant) -> Option<Option<PathBuf>> {
+        match &self.pending_context {
+            Some((deadline, _)) if *deadline <= now => {
+                self.pending_context.take().map(|(_, fallback)| fallback)
+            }
+            _ => None,
+        }
+    }
+
+    /// Drop and return a queued trigger regardless of its deadline (a fresh
+    /// Tab4 open resolves immediately and supersedes it).
+    pub(crate) fn take_pending_context(&mut self) -> Option<Option<PathBuf>> {
+        self.pending_context.take().map(|(_, fallback)| fallback)
     }
 
     pub(crate) fn take_context_due(&mut self) -> bool {
@@ -689,11 +841,14 @@ impl ViewWorkerCore {
         guard.repo_root = repo_root;
         guard.context_seq = guard.context_seq.wrapping_add(1);
         drop(guard);
-        self.debounce_until = if debounce {
-            Some(now + VIEW_CONTEXT_DEBOUNCE)
+        if debounce {
+            self.debounce_until = Some(now + VIEW_CONTEXT_DEBOUNCE);
         } else {
-            None
-        };
+            self.debounce_until = None;
+            if let Some(active) = &mut self.active {
+                active.due = now;
+            }
+        }
     }
 
     /// Tab4 opened on a view, or left Tab4 (`None`). Opening a different view
@@ -831,7 +986,7 @@ impl PluginViewWorker {
             let mut core = ViewWorkerCore::new(Arc::clone(&thread_shared), catalog);
             let mut fetcher = RuntimeFetcher::new(data_dir.clone(), db_path.clone());
             if loaded {
-                let _ = wake.send(crate::mouse::PanelInput::Wake);
+                let _ = wake.send(crate::mouse::PanelInput::ViewWake);
             }
             loop {
                 if stop.load(Ordering::Relaxed) {
@@ -843,14 +998,14 @@ impl PluginViewWorker {
                         loop {
                             match trigger {
                                 ViewTrigger::Context(fallback) => {
-                                    core.request_context(fallback);
+                                    core.request_context(fallback, now);
                                 }
                                 ViewTrigger::Active(view) => core.set_active(view, now),
                                 ViewTrigger::Refresh => core.refresh_now(now),
                                 ViewTrigger::ReloadCatalog => {
                                     let catalog = installed_views(&data_dir, &db_path);
                                     core.reload_catalog(catalog);
-                                    fetcher.invalidate();
+                                    fetcher.reload();
                                 }
                             }
                             match trigger_rx.try_recv() {
@@ -858,24 +1013,29 @@ impl PluginViewWorker {
                                 Err(_) => break,
                             }
                         }
-                        // Resolve context at most once per batch, and only while
-                        // Tab4 shows a view with views installed.
-                        let due = core.take_context_due();
-                        let pending = core.take_context_request();
-                        if (due || pending.is_some()) && core.needs_context() {
-                            let fallback = pending.flatten();
-                            let cwd =
-                                super::viewer_bridge::live_terminal_dir(session_id.as_deref())
-                                    .or(fallback)
-                                    .or_else(|| std::env::current_dir().ok());
-                            core.resolve_context(cwd.as_deref(), now, !due);
-                        }
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
                 }
+                // Resolve context only on a fresh Tab4 open or once a
+                // triggered change's 1 s debounce elapses, and only while
+                // Tab4 shows a view with views installed.
+                let now = Instant::now();
+                let due = core.take_context_due();
+                let pending = if due {
+                    core.take_pending_context()
+                } else {
+                    core.take_context_request(now)
+                };
+                if (due || pending.is_some()) && core.needs_context() {
+                    let fallback = pending.flatten();
+                    let cwd = super::viewer_bridge::live_terminal_dir(session_id.as_deref())
+                        .or(fallback)
+                        .or_else(|| std::env::current_dir().ok());
+                    core.resolve_context(cwd.as_deref(), now, false);
+                }
                 if core.tick(Instant::now(), &mut fetcher)
-                    && wake.send(crate::mouse::PanelInput::Wake).is_err()
+                    && wake.send(crate::mouse::PanelInput::ViewWake).is_err()
                 {
                     return;
                 }
@@ -1164,9 +1324,9 @@ upstream\tgit@github.com:org/upstream.git (push)
         let now = Instant::now();
 
         assert!(!core.needs_context(), "no active view means no resolve");
-        core.request_context(Some(PathBuf::from("/ignored")));
+        core.request_context(Some(PathBuf::from("/ignored")), now);
         assert_eq!(
-            core.take_context_request(),
+            core.take_context_request(now + Duration::from_secs(2)),
             None,
             "triggers while Tab4 is closed are dropped"
         );
@@ -1177,19 +1337,66 @@ upstream\tgit@github.com:org/upstream.git (push)
         assert!(core.take_context_due(), "opening Tab4 resolves once");
         assert!(!core.take_context_due(), "the open resolve is one-shot");
 
-        core.request_context(Some(PathBuf::from("/a")));
-        core.request_context(Some(PathBuf::from("/b")));
+        core.request_context(Some(PathBuf::from("/a")), now);
+        core.request_context(Some(PathBuf::from("/b")), now + Duration::from_millis(500));
         assert_eq!(
-            core.take_context_request(),
+            core.take_context_request(now + Duration::from_millis(1000)),
+            None,
+            "a context trigger is debounced for 1 s"
+        );
+        assert_eq!(
+            core.take_context_request(now + Duration::from_millis(1499)),
+            None,
+            "a later trigger restarts the debounce"
+        );
+        assert_eq!(
+            core.take_context_request(now + Duration::from_millis(1500)),
             Some(Some(PathBuf::from("/b"))),
             "a burst coalesces into the latest trigger"
         );
-        assert_eq!(core.take_context_request(), None);
+        assert_eq!(
+            core.take_context_request(now + Duration::from_millis(3000)),
+            None
+        );
 
-        core.set_active(None, now);
+        core.set_active(None, now + Duration::from_secs(2));
         assert!(!core.needs_context());
-        core.request_context(Some(PathBuf::from("/c")));
-        assert_eq!(core.take_context_request(), None);
+        core.request_context(Some(PathBuf::from("/c")), now + Duration::from_secs(2));
+        assert_eq!(
+            core.take_context_request(now + Duration::from_secs(5)),
+            None
+        );
+    }
+
+    #[test]
+    fn view_worker_wakes_with_view_wake_not_context_wake_after_fetch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path();
+        let log = data_dir.join("events.log");
+        write_logging_plugin(data_dir, &log);
+        let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker = PluginViewWorker::spawn(
+            None,
+            data_dir.to_path_buf(),
+            data_dir.join("database.sqlite"),
+            wake_tx,
+            stop.clone(),
+        );
+        worker.set_active(Some(("p".to_string(), "v".to_string())));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut view_wakes = 0;
+        while Instant::now() < deadline && view_wakes < 2 {
+            match wake_rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(crate::mouse::PanelInput::ViewWake) => view_wakes += 1,
+                Ok(other) => panic!("view worker must not send a context wake: {other:?}"),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        assert_eq!(view_wakes, 2, "loaded wake plus post-fetch wake");
+        assert_eq!(log_lines(&log), ["start"]);
     }
 
     #[test]
@@ -1263,6 +1470,73 @@ upstream\tgit@github.com:org/upstream.git (push)
         assert_eq!(guard.context_seq, 2);
     }
 
+    fn write_logging_plugin(data_dir: &Path, log: &Path) -> PathBuf {
+        let plugin_dir = data_dir.join("plugins/p");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        let script = plugin_dir.join("plugin.sh");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+log="$1"
+echo start >> "$log"
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  [ -z "$id" ] && continue
+  case "$line" in
+    *'"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"api_version":"1","plugin":{"id":"p","name":"P","version":"0.1.0"}}}\n' "$id" ;;
+    *'"ui.get_view"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"id":"v","title":"Row","groups":[]}}\n' "$id" ;;
+    *'"command.execute"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+    *'"shutdown"'*)
+      echo shutdown >> "$log"
+      printf '{"jsonrpc":"2.0","id":%s,"result":null}\n' "$id"; exit 0 ;;
+    *)
+      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"unknown"}}\n' "$id" ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        let manifest = plugin_dir.join("plugin.toml");
+        std::fs::write(
+            &manifest,
+            format!(
+                r#"[plugin]
+id = "p"
+name = "P"
+version = "0.1.0"
+api_version = "2"
+
+[[plugin.views]]
+id = "v"
+title = "View"
+
+[entrypoint]
+command = "sh"
+args = ["{}", "{}"]
+
+[capabilities]
+ui_contributions = true
+project_actions = true
+"#,
+                script.display(),
+                log.display()
+            ),
+        )
+        .unwrap();
+        manifest
+    }
+
+    fn log_lines(path: &Path) -> Vec<String> {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
     fn write_v2_plugin(data_dir: &Path, id: &str, view: Option<&str>) {
         let dir = data_dir.join("plugins").join(id);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1290,7 +1564,7 @@ ui_contributions = true
     }
 
     #[test]
-    fn runtime_fetcher_retries_init_and_rebuilds_host_on_invalidate() {
+    fn runtime_fetcher_retries_init_and_rebuilds_host_on_reload() {
         let tmp = tempfile::tempdir().unwrap();
         let data_dir = tmp.path();
         let db_path = data_dir.join("database.sqlite");
@@ -1320,11 +1594,239 @@ ui_contributions = true
             .fetch("p", "v", &ViewContext::default())
             .expect_err("cached host still tries to start the plugin");
         assert!(!stale.contains("not enabled"), "{stale}");
-        fetcher.invalidate();
+        fetcher.reload();
         let rebuilt = fetcher
             .fetch("p", "v", &ViewContext::default())
             .expect_err("rebuilt host sees the disabled plugin");
         assert!(rebuilt.contains("not enabled"), "{rebuilt}");
+    }
+
+    #[test]
+    fn reload_catalog_keeps_unchanged_host_and_shuts_down_before_rebuild() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path();
+        let log = data_dir.join("events.log");
+        let manifest = write_logging_plugin(data_dir, &log);
+        let mut fetcher =
+            RuntimeFetcher::new(data_dir.to_path_buf(), data_dir.join("database.sqlite"));
+        let context = ViewContext::default();
+        fetcher.fetch("p", "v", &context).expect("first fetch");
+        assert_eq!(log_lines(&log), ["start"]);
+
+        fetcher.reload();
+        fetcher
+            .fetch("p", "v", &context)
+            .expect("unchanged host keeps plugins running");
+        assert_eq!(
+            log_lines(&log),
+            ["start"],
+            "an unchanged fingerprint must not rebuild or restart the plugin"
+        );
+
+        let text = std::fs::read_to_string(&manifest).unwrap();
+        std::fs::write(&manifest, format!("{text}\n# manifest edit\n")).unwrap();
+        fetcher.reload();
+        assert_eq!(
+            log_lines(&log),
+            ["start", "shutdown"],
+            "a changed fingerprint stops running plugins via graceful shutdown"
+        );
+        fetcher.fetch("p", "v", &context).expect("rebuilt fetch");
+        assert_eq!(log_lines(&log), ["start", "shutdown", "start"]);
+    }
+
+    #[test]
+    fn rebuild_does_not_reset_restart_backoff() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path();
+        let plugin_dir = data_dir.join("plugins/flaky");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        let script = plugin_dir.join("plugin.sh");
+        let state = plugin_dir.join("ran");
+        let log = data_dir.join("starts.log");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+state="$1"
+log="$2"
+echo start >> "$log"
+if [ -f "$state" ]; then first=0; else : > "$state"; first=1; fi
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  [ -z "$id" ] && continue
+  case "$line" in
+    *'"initialize"'*)
+      if [ "$first" = 1 ]; then exit 1; fi
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"api_version":"1","plugin":{"id":"flaky","name":"Flaky","version":"0.1.0"}}}\n' "$id" ;;
+    *'"ui.get_view"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"id":"v","title":"Recovered","groups":[]}}\n' "$id" ;;
+    *'"shutdown"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":null}\n' "$id"; exit 0 ;;
+    *)
+      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"unknown"}}\n' "$id" ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        let manifest = plugin_dir.join("plugin.toml");
+        std::fs::write(
+            &manifest,
+            format!(
+                r#"[plugin]
+id = "flaky"
+name = "Flaky"
+version = "0.1.0"
+api_version = "2"
+
+[[plugin.views]]
+id = "v"
+title = "Recovered"
+
+[entrypoint]
+command = "sh"
+args = ["{}", "{}", "{}"]
+
+[capabilities]
+ui_contributions = true
+"#,
+                script.display(),
+                state.display(),
+                log.display()
+            ),
+        )
+        .unwrap();
+        let mut fetcher =
+            RuntimeFetcher::new(data_dir.to_path_buf(), data_dir.join("database.sqlite"));
+        let context = ViewContext::default();
+        let first = fetcher
+            .fetch("flaky", "v", &context)
+            .expect_err("first start fails");
+        assert!(first.contains("plugin start failed"), "{first}");
+        assert_eq!(log_lines(&log), ["start"]);
+
+        // Force a rebuild by editing the manifest; the backoff lives in the
+        // worker, so the fresh host must still wait out the 1 s delay.
+        let text = std::fs::read_to_string(&manifest).unwrap();
+        std::fs::write(&manifest, format!("{text}\n# rebuilt\n")).unwrap();
+        fetcher.reload();
+        let during_backoff = fetcher
+            .fetch("flaky", "v", &context)
+            .expect_err("rebuild keeps the restart backoff");
+        assert!(during_backoff.contains("plugin failed"), "{during_backoff}");
+        assert_eq!(log_lines(&log), ["start"], "no new process during backoff");
+
+        std::thread::sleep(Duration::from_millis(1100));
+        let view = fetcher
+            .fetch("flaky", "v", &context)
+            .expect("restart after backoff succeeds");
+        assert_eq!(view.title, "Recovered");
+        assert_eq!(log_lines(&log), ["start", "start"]);
+    }
+
+    struct EnvRestore {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl EnvRestore {
+        fn set(key: &'static str, value: &str) -> Self {
+            let previous = std::env::var_os(key);
+            // SAFETY: callers hold the test module's env lock.
+            unsafe { std::env::set_var(key, value) };
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            // SAFETY: callers hold the test module's env lock.
+            unsafe {
+                match &self.previous {
+                    Some(value) => std::env::set_var(self.key, value),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn production_host_enforces_env_passthrough_approval_entries() {
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let name = "REX_TEST_PANEL_PASSTHROUGH";
+        let _restore = EnvRestore::set(name, "approved-secret");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path();
+        let plugin_dir = data_dir.join("plugins/envp");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        let script = plugin_dir.join("plugin.sh");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+name="$1"
+val=$(printenv "$name" || true)
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  [ -z "$id" ] && continue
+  case "$line" in
+    *'"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"api_version":"1","plugin":{"id":"envp","name":"Env","version":"0.1.0"}}}\n' "$id" ;;
+    *'"ui.get_view"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"id":"v","title":"env=[%s]","groups":[]}}\n' "$id" "$val" ;;
+    *'"shutdown"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":null}\n' "$id"; exit 0 ;;
+    *)
+      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"unknown"}}\n' "$id" ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            plugin_dir.join("plugin.toml"),
+            format!(
+                r#"env_passthrough = ["{name}"]
+
+[plugin]
+id = "envp"
+name = "Env"
+version = "0.1.0"
+api_version = "2"
+
+[[plugin.views]]
+id = "v"
+title = "Env"
+
+[entrypoint]
+command = "sh"
+args = ["{}", "{name}"]
+
+[capabilities]
+ui_contributions = true
+"#,
+                script.display()
+            ),
+        )
+        .unwrap();
+
+        let db_path = data_dir.join("database.sqlite");
+        let mut fetcher = RuntimeFetcher::new(data_dir.to_path_buf(), db_path.clone());
+        let context = ViewContext::default();
+        let unapproved = fetcher.fetch("envp", "v", &context).expect("fetch");
+        assert_eq!(
+            unapproved.title, "env=[]",
+            "no approval entry means no passthrough env"
+        );
+
+        let mut db = Database::open(&db_path).unwrap();
+        db.migrate().unwrap();
+        crate::plugin_cmd::approve_env_passthrough(&db, "envp", &[name.to_string()]).unwrap();
+        drop(db);
+        fetcher.reload();
+        let approved = fetcher.fetch("envp", "v", &context).expect("fetch");
+        assert_eq!(approved.title, "env=[approved-secret]");
     }
 
     #[test]
@@ -1462,6 +1964,61 @@ ui_contributions = true
             "{:?}",
             second.result
         );
+    }
+
+    #[test]
+    fn action_worker_keeps_host_on_unchanged_reload_and_rebuilds_when_changed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path();
+        let log = data_dir.join("events.log");
+        let manifest = write_logging_plugin(data_dir, &log);
+        let (wake_tx, _wake_rx) = std::sync::mpsc::channel();
+        let worker = PluginActionWorker::spawn(
+            data_dir.to_path_buf(),
+            data_dir.join("database.sqlite"),
+            wake_tx,
+        );
+        let args = ViewActionArgs {
+            view_id: "v".to_string(),
+            row_id: None,
+            action_id: "act".to_string(),
+            input_value: None,
+            choice_id: None,
+            context: ViewContext::default(),
+        };
+        let wait = |worker: &PluginActionWorker| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(done) = worker.try_recv() {
+                    return done;
+                }
+                assert!(Instant::now() < deadline, "action worker timed out");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let submit = |worker: &PluginActionWorker| {
+            assert!(worker.submit(PluginActionJob {
+                plugin_id: "p".to_string(),
+                args: args.clone(),
+            }));
+            wait(worker)
+        };
+        assert!(submit(&worker).result.is_ok());
+        assert_eq!(log_lines(&log), ["start"]);
+
+        worker.reload_catalog();
+        assert!(submit(&worker).result.is_ok());
+        assert_eq!(
+            log_lines(&log),
+            ["start"],
+            "unchanged reload keeps the action host and process"
+        );
+
+        let text = std::fs::read_to_string(&manifest).unwrap();
+        std::fs::write(&manifest, format!("{text}\n# edited\n")).unwrap();
+        worker.reload_catalog();
+        assert!(submit(&worker).result.is_ok());
+        assert_eq!(log_lines(&log), ["start", "shutdown", "start"]);
     }
 
     #[test]

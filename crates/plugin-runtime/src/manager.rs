@@ -77,8 +77,9 @@ pub struct PluginManager {
     rpc_options: RpcOptions,
     env: Vec<(String, String)>,
     /// Per-plugin approved `env_passthrough` names. `None` leaves passthrough
-    /// unrestricted (library/test default); production hosts always set it so
-    /// manifest changes cannot pass new names without re-approval.
+    /// unrestricted (library/test default); production hosts call
+    /// [`require_env_approval`](Self::require_env_approval) and set per-plugin
+    /// entries so manifest changes cannot pass new names without re-approval.
     approved_env: Option<HashMap<String, HashSet<String>>>,
 }
 
@@ -154,6 +155,13 @@ impl PluginManager {
     /// Later values win over the inherited allowlisted environment.
     pub fn with_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.env.push((key.into(), value.into()));
+        self
+    }
+
+    /// Switch the manager into approval-enforced mode even when no per-plugin
+    /// entries exist: plugins without an entry receive no `env_passthrough`.
+    pub fn require_env_approval(mut self) -> Self {
+        self.approved_env.get_or_insert_with(HashMap::new);
         self
     }
 

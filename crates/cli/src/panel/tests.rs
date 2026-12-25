@@ -7353,6 +7353,112 @@ fn tab4_menu_action_is_bound_to_view_and_keeps_confirm() {
 }
 
 #[test]
+fn tab4_menu_repro_a_to_b_same_row_and_action_id_drops_with_notice() {
+    let (registry, _registry_dir) = test_panel_registry();
+    let rex_dir = tempfile::tempdir().unwrap();
+    let bin = menu_rex_script(rex_dir.path());
+
+    let mut a_open = plugin_action("open", "Open A");
+    a_open.confirm = Some(rex_explorer_plugin_api::ActionConfirm {
+        title: "Open A?".to_string(),
+        detail: "Confirm from view A".to_string(),
+        danger: true,
+    });
+    let b_open = plugin_action("open", "Open B");
+    let view_a = rex_explorer_plugin_api::View {
+        id: "gh.prs".to_string(),
+        title: "View A".to_string(),
+        toolbar: Vec::new(),
+        groups: vec![rex_explorer_plugin_api::ViewGroup {
+            id: "g".to_string(),
+            title: "A".to_string(),
+            rows: vec![rex_explorer_plugin_api::ViewRow {
+                id: "r1".to_string(),
+                title: "Shared row".to_string(),
+                subtitle: None,
+                badges: Vec::new(),
+                actions: vec![a_open.clone()],
+            }],
+        }],
+        empty_text: None,
+        error_text: None,
+    };
+    let view_b = rex_explorer_plugin_api::View {
+        id: "gh.issues".to_string(),
+        title: "View B".to_string(),
+        toolbar: Vec::new(),
+        groups: vec![rex_explorer_plugin_api::ViewGroup {
+            id: "g".to_string(),
+            title: "B".to_string(),
+            rows: vec![rex_explorer_plugin_api::ViewRow {
+                id: "r1".to_string(),
+                title: "Shared row".to_string(),
+                subtitle: None,
+                badges: Vec::new(),
+                actions: vec![b_open.clone()],
+            }],
+        }],
+        empty_text: None,
+        error_text: None,
+    };
+    let mut model = plugin_row_model(view_a, None);
+    model.plugin_views.views = vec![
+        installed_view("gh", "gh.prs", "View A"),
+        installed_view("gh", "gh.issues", "View B"),
+    ];
+    model.plugin_views.selected = Some(0);
+
+    // Open the row menu on view A's row and pick its "open" action.
+    std::fs::write(rex_dir.path().join("pick"), r#"{"id":"open"}"#).unwrap();
+    let target = PanelTarget::PluginRow {
+        plugin_id: "gh".to_string(),
+        view_id: "gh.prs".to_string(),
+        row_id: "r1".to_string(),
+    };
+    let job = plugin_row_menu_job_for_target(&target, &model).expect("view A menu job");
+    let chosen =
+        run_native_menu_job_with_bin(&registry, bin.to_str().unwrap(), Some("session:s"), job);
+    let NativeMenuEffect::PluginActionChosen {
+        plugin_id,
+        view_id,
+        row_id,
+        action: carried,
+        ..
+    } = chosen.effect.expect("chosen effect")
+    else {
+        panic!("expected PluginActionChosen");
+    };
+    assert_eq!(view_id, "gh.prs");
+    assert_eq!(carried.confirm, a_open.confirm);
+
+    // Switch Tab4 to view B, which has the same row/action id but a different
+    // action with no confirm.
+    model.plugin_views.selected = Some(1);
+    model.plugin_views.entry = Some(ViewEntry {
+        view: Some(view_b),
+        stale: None,
+        fetched_at: None,
+    });
+    assert_eq!(
+        plugin_row_action(&model.plugin_views, "r1", "open"),
+        Some(&b_open),
+        "view B has its own action under the same id"
+    );
+
+    let rejected = plugin_ready_action(&model.plugin_views, &plugin_id, &view_id, carried)
+        .expect_err("stale view A pick must be dropped");
+    assert!(
+        rejected.contains("plugin view changed; action cancelled"),
+        "the drop is reported as a notice: {rejected}"
+    );
+    assert_eq!(row_id.as_deref(), Some("r1"));
+    assert!(
+        b_open.confirm.is_none(),
+        "view B's action would not have run A's confirm"
+    );
+}
+
+#[test]
 fn plugin_action_effects_validate_against_the_job_context() {
     let job_repo = tempfile::tempdir().unwrap();
     let other_repo = tempfile::tempdir().unwrap();

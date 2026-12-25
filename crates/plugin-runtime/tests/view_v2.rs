@@ -229,6 +229,34 @@ async fn env_passthrough_only_passes_approved_names() {
 }
 
 #[tokio::test]
+async fn require_env_approval_denies_missing_entries() {
+    let _guard = ENV_LOCK.lock().await;
+    let name = "REX_TEST_NO_APPROVAL_TOKEN";
+    // SAFETY: env lock held; value removed below.
+    unsafe { std::env::set_var(name, "must-not-leak") };
+    let mut manifest = manifest("unlisted", ui_caps(), vec![]);
+    manifest.env_passthrough = vec![name.to_string()];
+    push_env(&mut manifest, format!("MOCK_PLUGIN_ECHO_ENV={name}"));
+    let (_tmp, mut manager) = manager_with(&[manifest], PluginTimeouts::default());
+    // Switching to approval-enforced mode with no per-plugin entries leaves
+    // the manifest's declared names unapproved.
+    manager = manager.require_env_approval();
+    manager.start("unlisted").await.unwrap();
+    let info = manager
+        .call("unlisted", "plugin.get_info", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(
+        info["env"][name],
+        json!(null),
+        "no approval entry must pass no env"
+    );
+    manager.stop_all().await;
+    // SAFETY: env lock held.
+    unsafe { std::env::remove_var(name) };
+}
+
+#[tokio::test]
 async fn invalid_env_passthrough_names_are_rejected_at_discovery() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("bad");

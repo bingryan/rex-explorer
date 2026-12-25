@@ -1405,6 +1405,12 @@ pub(crate) fn run_panel_with_client(
                                 needs_redraw = true;
                                 actions.push(crate::mouse::PanelInput::Click(click));
                             }
+                            crate::mouse::PanelInput::ViewWake => {
+                                // The view worker fetched with the current
+                                // context; repaint only, never re-trigger a
+                                // context resolve from its own wake.
+                                needs_redraw = true;
+                            }
                             crate::mouse::PanelInput::Wake => {
                                 git_worker.trigger();
                                 if plugin_context_active(view, &view_worker) {
@@ -1918,15 +1924,9 @@ pub(crate) fn run_panel_with_client(
                                         dir_size_worker.invalidate(root.clone());
                                     }
                                     if view == PanelView::Plugins {
-                                        view_worker.reload_catalog();
-                                        plugin_action_worker.reload_catalog();
+                                        // `r` is a refetch only: no catalog
+                                        // rebuild, no context resolve.
                                         view_worker.refresh_now();
-                                        if plugin_context_active(view, &view_worker) {
-                                            view_worker.context_changed(project_root(
-                                                registry,
-                                                project_ref.as_deref(),
-                                            ));
-                                        }
                                     }
                                 }
                                 other => {

@@ -50,7 +50,7 @@ pub fn map_input(input: PanelInput) -> Intent {
         PanelInput::Background(rgb) => Intent::Background(rgb),
         PanelInput::Scroll(Scroll::Up) => Intent::ScrollUp,
         PanelInput::Scroll(Scroll::Down) => Intent::ScrollDown,
-        PanelInput::Wake | PanelInput::StructuralWake => Intent::Wake,
+        PanelInput::Wake | PanelInput::StructuralWake | PanelInput::ViewWake => Intent::Wake,
         PanelInput::Key(key) => match key {
             Key::Up | Key::Char('k') => Intent::SelectUp,
             Key::Down | Key::Char('j') => Intent::SelectDown,
