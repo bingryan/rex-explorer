@@ -122,7 +122,7 @@ pub fn reset_confirmation(
             }
             if preview.submodule_changes > 0 {
                 parts.push(format!(
-                    "submodule pointer changes: {}.",
+                    "{} submodule changes: recorded commits reset, submodule work trees untouched.",
                     preview.submodule_changes
                 ));
             }
@@ -175,7 +175,9 @@ pub fn run_dialog_with_bin(
     if let Err(error) = in_progress::refuse_in_progress(&repo, "reset") {
         return ops::DialogOutcome::Failed(ops::format_plain_error(error));
     }
-    let preview = match reset::reset_preview(&repo, target) {
+    // The picker only needs HEAD/target/counts; soft previews skip the
+    // overwrite check.
+    let preview = match reset::reset_preview(&repo, target, ResetMode::Soft) {
         Ok(preview) => preview,
         Err(error) => return ops::DialogOutcome::Failed(ops::format_plain_error(error)),
     };
@@ -191,7 +193,7 @@ pub fn run_dialog_with_bin(
     };
     // Recompute the preview after the mode pick so the confirmation reflects
     // the current work tree, then fingerprint the state it is confirmed against.
-    let preview = match reset::reset_preview(&repo, &preview.target) {
+    let preview = match reset::reset_preview(&repo, &preview.target, mode) {
         Ok(preview) => preview,
         Err(error) => return ops::DialogOutcome::Failed(ops::format_plain_error(error)),
     };
@@ -331,7 +333,9 @@ mod tests {
             "{extra_detail}"
         );
         assert!(
-            extra_detail.contains("submodule pointer changes: 1."),
+            extra_detail.contains(
+                "1 submodule changes: recorded commits reset, submodule work trees untouched."
+            ),
             "{extra_detail}"
         );
 

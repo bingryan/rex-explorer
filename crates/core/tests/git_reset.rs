@@ -30,7 +30,7 @@ fn reset_preview_counts_staged_unstaged_untracked_and_reachability() {
     std::fs::write(root.join("u.txt"), "untracked\n").unwrap();
     let ctx = discover(&root).unwrap();
 
-    let preview = reset_preview(&ctx, &oids[0]).unwrap();
+    let preview = reset_preview(&ctx, &oids[0], ResetMode::Mixed).unwrap();
     assert_eq!(preview.head, oids[2]);
     assert_eq!(preview.target, oids[0]);
     assert_eq!(preview.staged_files, 1);
@@ -48,7 +48,7 @@ fn reset_preview_counts_staged_unstaged_untracked_and_reachability() {
     // target is not reachable from HEAD.
     git_ok(&root, &["reset", "--hard", oids[0].as_str()]);
     let ctx = discover(&root).unwrap();
-    let forward = reset_preview(&ctx, &oids[2]).unwrap();
+    let forward = reset_preview(&ctx, &oids[2], ResetMode::Mixed).unwrap();
     assert_eq!(forward.head, oids[0]);
     assert_eq!(forward.target, oids[2]);
     assert_eq!(forward.commits_leaving, 0);
@@ -218,7 +218,7 @@ fn reset_refuses_moved_head_unborn_bad_target_and_in_progress_merge() {
             .contains("target does not resolve to a commit"),
         "{err}"
     );
-    let err = reset_preview(&ctx, &missing).expect_err("bad preview target");
+    let err = reset_preview(&ctx, &missing, ResetMode::Mixed).expect_err("bad preview target");
     assert!(
         err.to_string()
             .contains("target does not resolve to a commit"),
@@ -230,12 +230,13 @@ fn reset_refuses_moved_head_unborn_bad_target_and_in_progress_merge() {
     let unborn_root = tmp.path().join("unborn");
     init_empty_repo(&unborn_root);
     let unborn = discover(&unborn_root).unwrap();
-    let err = reset_preview(&unborn, &missing).expect_err("unborn preview");
+    let err = reset_preview(&unborn, &missing, ResetMode::Mixed).expect_err("unborn preview");
     assert!(err.to_string().contains("no commits yet"), "{err}");
     let unborn_expected = ResetFingerprint {
         head: missing.clone(),
         status: None,
         index: None,
+        worktree: None,
     };
     let err =
         reset(&unborn, ResetMode::Mixed, &missing, &unborn_expected).expect_err("unborn reset");
@@ -270,7 +271,7 @@ fn reset_works_on_a_detached_head() {
     let (_tmp, root, oids) = linear_repo();
     git_ok(&root, &["checkout", "-q", "--detach", oids[1].as_str()]);
     let ctx = discover(&root).unwrap();
-    let preview = reset_preview(&ctx, &oids[0]).unwrap();
+    let preview = reset_preview(&ctx, &oids[0], ResetMode::Mixed).unwrap();
     assert_eq!(preview.head, oids[1]);
     assert_eq!(preview.commits_leaving, 1);
 
@@ -333,7 +334,7 @@ fn hard_reset_refuses_untracked_files_tracked_in_target() {
     std::fs::write(root.join("ignored.env"), "ignored untracked\n").unwrap();
     let ctx = discover(&root).unwrap();
 
-    let preview = reset_preview(&ctx, &target).unwrap();
+    let preview = reset_preview(&ctx, &target, ResetMode::Hard).unwrap();
     assert_eq!(preview.untracked_overwritten.len(), 8, "{preview:?}");
     assert!(
         preview
@@ -442,7 +443,7 @@ fn lost_files_counts_unique_paths_for_an_mm_file() {
     git_ok(&root, &["add", "--", "a.txt"]);
     std::fs::write(root.join("a.txt"), "then unstaged edit\n").unwrap();
     let ctx = discover(&root).unwrap();
-    let preview = reset_preview(&ctx, &oids[0]).unwrap();
+    let preview = reset_preview(&ctx, &oids[0], ResetMode::Mixed).unwrap();
     assert_eq!(preview.staged_files, 1, "{preview:?}");
     assert_eq!(preview.unstaged_files, 1, "{preview:?}");
     assert_eq!(preview.lost_files, 1, "MM path counts once: {preview:?}");
@@ -498,7 +499,7 @@ fn reset_preview_counts_conflicted_files_after_a_stash_pop_conflict() {
     assert!(!out.status.success(), "stash pop must conflict");
     let ctx = discover(&root).unwrap();
 
-    let preview = reset_preview(&ctx, &target).unwrap();
+    let preview = reset_preview(&ctx, &target, ResetMode::Hard).unwrap();
     assert_eq!(preview.conflicted_files, 1, "{preview:?}");
     assert_eq!(preview.target, target);
 
@@ -545,7 +546,7 @@ fn reset_preview_counts_submodule_pointer_changes_separately() {
     git_ok(&root, &["add", "--", "sub"]);
     let ctx = discover(&root).unwrap();
 
-    let preview = reset_preview(&ctx, &target).unwrap();
+    let preview = reset_preview(&ctx, &target, ResetMode::Hard).unwrap();
     assert_eq!(preview.submodule_changes, 1, "{preview:?}");
     assert_eq!(preview.staged_files, 0, "{preview:?}");
     assert_eq!(preview.unstaged_files, 0, "{preview:?}");
@@ -557,5 +558,298 @@ fn reset_preview_counts_submodule_pointer_changes_separately() {
         std::fs::read_to_string(sub_worktree.join("sub.txt")).unwrap(),
         "two\n",
         "hard reset must not touch the submodule work tree"
+    );
+}
+
+#[test]
+fn hard_reset_refuses_untracked_entry_under_directory_replacing_target_file() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    let target = Oid::new(&commit_file(
+        &root,
+        "d",
+        "tracked\n",
+        "tracked file d",
+        1_704_067_200,
+    ))
+    .unwrap();
+    git_ok(&root, &["rm", "-q", "d"]);
+    let head = Oid::new(&commit_at(&root, "remove d", 1_704_067_260)).unwrap();
+    std::fs::create_dir(root.join("d")).unwrap();
+    std::fs::write(root.join("d").join("x"), "untracked\n").unwrap();
+    let ctx = discover(&root).unwrap();
+
+    let soft = reset_preview(&ctx, &target, ResetMode::Soft).unwrap();
+    assert!(soft.untracked_overwritten.is_empty(), "{soft:?}");
+    let mixed = reset_preview(&ctx, &target, ResetMode::Mixed).unwrap();
+    assert!(mixed.untracked_overwritten.is_empty(), "{mixed:?}");
+    let preview = reset_preview(&ctx, &target, ResetMode::Hard).unwrap();
+    assert_eq!(
+        preview.untracked_overwritten,
+        vec!["d/x".to_string()],
+        "{preview:?}"
+    );
+
+    let expected = reset_fingerprint(&ctx, ResetMode::Hard).unwrap();
+    let err = reset(&ctx, ResetMode::Hard, &target, &expected).expect_err("untracked d/x");
+    assert!(
+        err.to_string()
+            .contains("these untracked files would be overwritten: d/x"),
+        "{err}"
+    );
+    assert_eq!(git_ok(&root, &["rev-parse", "HEAD"]).trim(), head.as_str());
+}
+
+#[test]
+fn hard_reset_refuses_untracked_file_replacing_target_directory() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    let target = Oid::new(&commit_file(
+        &root,
+        "d/x",
+        "tracked\n",
+        "tracked d/x",
+        1_704_067_200,
+    ))
+    .unwrap();
+    git_ok(&root, &["rm", "-q", "d/x"]);
+    commit_at(&root, "remove d/x", 1_704_067_260);
+    std::fs::write(root.join("d"), "untracked\n").unwrap();
+    let ctx = discover(&root).unwrap();
+
+    let preview = reset_preview(&ctx, &target, ResetMode::Hard).unwrap();
+    assert_eq!(
+        preview.untracked_overwritten,
+        vec!["d".to_string()],
+        "{preview:?}"
+    );
+    let expected = reset_fingerprint(&ctx, ResetMode::Hard).unwrap();
+    let err = reset(&ctx, ResetMode::Hard, &target, &expected).expect_err("untracked d");
+    assert!(
+        err.to_string()
+            .contains("these untracked files would be overwritten: d —"),
+        "{err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("d")).unwrap(),
+        "untracked\n"
+    );
+}
+
+#[test]
+fn hard_reset_overwrite_check_honors_core_ignorecase() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    git_ok(&root, &["config", "core.ignorecase", "true"]);
+    let target = Oid::new(&commit_file(
+        &root,
+        "X.txt",
+        "target\n",
+        "target tracks X.txt",
+        1_704_067_200,
+    ))
+    .unwrap();
+    std::fs::write(root.join("index-content"), "index\n").unwrap();
+    let blob = git_ok(&root, &["hash-object", "-w", "index-content"])
+        .trim()
+        .to_string();
+    std::fs::remove_file(root.join("index-content")).unwrap();
+    git_ok(&root, &["update-index", "--force-remove", "X.txt"]);
+    git_ok(
+        &root,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "100644",
+            &blob,
+            "x.txt",
+        ],
+    );
+    std::fs::write(root.join("x.txt"), "index\n").unwrap();
+
+    // With core.ignorecase, index-tracked x.txt covers the target's X.txt
+    // candidate even when lstat(X.txt) finds x.txt.
+    let ctx = discover(&root).unwrap();
+    let preview = reset_preview(&ctx, &target, ResetMode::Hard).unwrap();
+    assert!(
+        preview.untracked_overwritten.is_empty(),
+        "case-insensitive index match must be tracked: {preview:?}"
+    );
+
+    git_ok(&root, &["config", "core.ignorecase", "false"]);
+    let ctx = discover(&root).unwrap();
+    let preview = reset_preview(&ctx, &target, ResetMode::Hard).unwrap();
+    assert_eq!(
+        preview.untracked_overwritten,
+        vec!["X.txt".to_string()],
+        "case-sensitive index lookup must refuse the differing-case path: {preview:?}"
+    );
+}
+
+#[test]
+fn hard_reset_refuses_exact_untracked_copy_of_target_file() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    let target = Oid::new(&commit_file(
+        &root,
+        "same.txt",
+        "same content\n",
+        "target same.txt",
+        1_704_067_200,
+    ))
+    .unwrap();
+    git_ok(&root, &["rm", "-q", "same.txt"]);
+    commit_at(&root, "remove same.txt", 1_704_067_260);
+    std::fs::write(root.join("same.txt"), "same content\n").unwrap();
+    let ctx = discover(&root).unwrap();
+
+    let preview = reset_preview(&ctx, &target, ResetMode::Hard).unwrap();
+    assert_eq!(
+        preview.untracked_overwritten,
+        vec!["same.txt".to_string()],
+        "{preview:?}"
+    );
+    let expected = reset_fingerprint(&ctx, ResetMode::Hard).unwrap();
+    let err = reset(&ctx, ResetMode::Hard, &target, &expected).expect_err("exact match");
+    assert!(
+        err.to_string()
+            .contains("these untracked files would be overwritten: same.txt"),
+        "{err}"
+    );
+}
+
+#[test]
+fn hard_reset_refuses_ignored_file_tracked_in_target() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    let target = Oid::new(&commit_file(
+        &root,
+        "ignored.env",
+        "tracked\n",
+        "target ignored.env",
+        1_704_067_200,
+    ))
+    .unwrap();
+    git_ok(&root, &["rm", "-q", "ignored.env"]);
+    std::fs::write(root.join(".gitignore"), "ignored.env\n").unwrap();
+    git_ok(&root, &["add", "--", ".gitignore"]);
+    commit_at(&root, "ignore ignored.env", 1_704_067_260);
+    std::fs::write(root.join("ignored.env"), "secret\n").unwrap();
+    let ctx = discover(&root).unwrap();
+
+    let preview = reset_preview(&ctx, &target, ResetMode::Hard).unwrap();
+    assert_eq!(
+        preview.untracked_overwritten,
+        vec!["ignored.env".to_string()],
+        "{preview:?}"
+    );
+    let expected = reset_fingerprint(&ctx, ResetMode::Hard).unwrap();
+    let err = reset(&ctx, ResetMode::Hard, &target, &expected).expect_err("ignored file");
+    assert!(
+        err.to_string()
+            .contains("these untracked files would be overwritten: ignored.env"),
+        "{err}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn hard_reset_refuses_symlink_where_target_tracks_file() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    let target = Oid::new(&commit_file(
+        &root,
+        "link",
+        "regular\n",
+        "target link",
+        1_704_067_200,
+    ))
+    .unwrap();
+    git_ok(&root, &["rm", "-q", "link"]);
+    commit_at(&root, "remove link", 1_704_067_260);
+    std::os::unix::fs::symlink("elsewhere", root.join("link")).unwrap();
+    let ctx = discover(&root).unwrap();
+
+    let preview = reset_preview(&ctx, &target, ResetMode::Hard).unwrap();
+    assert_eq!(
+        preview.untracked_overwritten,
+        vec!["link".to_string()],
+        "{preview:?}"
+    );
+    let expected = reset_fingerprint(&ctx, ResetMode::Hard).unwrap();
+    let err = reset(&ctx, ResetMode::Hard, &target, &expected).expect_err("symlink");
+    assert!(
+        err.to_string()
+            .contains("these untracked files would be overwritten: link"),
+        "{err}"
+    );
+    assert!(
+        std::fs::symlink_metadata(root.join("link"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+}
+
+#[test]
+fn reset_fingerprint_detects_edits_to_already_modified_file() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let (_tmp, root, oids) = linear_repo();
+    std::fs::write(root.join("a.txt"), "first edit\n").unwrap();
+    let ctx = discover(&root).unwrap();
+    let hard = reset_fingerprint(&ctx, ResetMode::Hard).unwrap();
+    assert!(hard.worktree.is_some(), "{hard:?}");
+    let mixed = reset_fingerprint(&ctx, ResetMode::Mixed).unwrap();
+    std::fs::write(root.join("a.txt"), "other edit\n").unwrap();
+
+    let err = reset(&ctx, ResetMode::Hard, &oids[0], &hard).expect_err("hard modified drift");
+    assert!(
+        err.to_string()
+            .contains("Working tree changed — confirm again"),
+        "{err}"
+    );
+    let err = reset(&ctx, ResetMode::Mixed, &oids[0], &mixed).expect_err("mixed modified drift");
+    assert!(
+        err.to_string()
+            .contains("Working tree changed — confirm again"),
+        "{err}"
+    );
+    assert_eq!(
+        git_ok(&root, &["rev-parse", "HEAD"]).trim(),
+        oids[2].as_str()
     );
 }

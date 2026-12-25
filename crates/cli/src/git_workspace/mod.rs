@@ -5845,6 +5845,7 @@ mod tests {
                 additions: Some(1),
                 deletions: Some(0),
                 binary: false,
+                submodule: false,
             }],
             untracked: vec![],
             conflicted: vec![],
@@ -6014,6 +6015,7 @@ mod tests {
             additions: Some(1),
             deletions: Some(0),
             binary: false,
+            submodule: false,
         };
         state.graph.apply_page(
             state.generation,
@@ -6895,6 +6897,7 @@ mod tests {
             additions: Some(2),
             deletions: Some(1),
             binary: false,
+            submodule: false,
         };
         let pair = DiffPair {
             old: DiffSide::Rev(oid('c')),
@@ -7508,6 +7511,7 @@ mod tests {
                 additions: Some(1),
                 deletions: Some(1),
                 binary: false,
+                submodule: false,
             }],
             untracked: vec![],
             conflicted: vec![],
@@ -7697,6 +7701,7 @@ mod branch_compare_mod_tests {
                     additions: Some(1),
                     deletions: Some(0),
                     binary: false,
+                    submodule: false,
                 }]),
                 direct_changes: vec![],
                 target_only: vec![],

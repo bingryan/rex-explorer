@@ -2963,6 +2963,7 @@ mod tests {
             additions: Some(1),
             deletions: Some(1),
             binary: false,
+            submodule: false,
         };
         let mut state = GitWorkspaceState::new(repo("r", "main"));
         state.view = ViewState::Commit {
@@ -3070,6 +3071,7 @@ mod tests {
                 additions: Some(1),
                 deletions: Some(0),
                 binary: false,
+                submodule: false,
             }],
             untracked: vec![],
             conflicted: vec![],
@@ -3267,6 +3269,7 @@ mod branch_compare_state_tests {
             additions: Some(1),
             deletions: Some(0),
             binary: false,
+            submodule: false,
         }
     }
 

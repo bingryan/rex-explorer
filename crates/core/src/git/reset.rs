@@ -8,6 +8,8 @@
 //! never runs `git clean`.
 
 use std::collections::BTreeSet;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 
 use super::error::GitError;
 use super::exec::{GitCommand, TIMEOUT_PROBE, TIMEOUT_QUERY};
@@ -159,13 +161,16 @@ fn is_ancestor(
 /// Snapshot of the repository state a reset was confirmed against.
 ///
 /// Soft resets only move HEAD, so the fingerprint is HEAD alone. Mixed and
-/// hard resets also compare the raw status output and the full index listing
-/// (which covers unmerged stages that `git write-tree` refuses).
+/// hard resets also compare the raw status output, the full index listing
+/// (which covers unmerged stages that `git write-tree` refuses), and content
+/// hashes of modified and conflicted work-tree files (status output keeps the
+/// same code when an already-modified file changes again).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResetFingerprint {
     pub head: Oid,
     pub status: Option<Vec<u8>>,
     pub index: Option<Vec<u8>>,
+    pub worktree: Option<Vec<u8>>,
 }
 
 fn nul_records(what: &'static str, out: &super::exec::GitOutput) -> Result<Vec<Vec<u8>>, GitError> {
@@ -183,63 +188,211 @@ fn nul_records(what: &'static str, out: &super::exec::GitOutput) -> Result<Vec<V
         .collect())
 }
 
-fn parse_nul_records(
-    what: &'static str,
-    out: &super::exec::GitOutput,
-) -> Result<BTreeSet<Vec<u8>>, GitError> {
-    Ok(nul_records(what, out)?.into_iter().collect())
+fn path_bytes(path: &Path) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().to_vec()
+    }
+    #[cfg(not(unix))]
+    {
+        path.to_string_lossy().into_owned().into_bytes()
+    }
 }
 
-fn collect_gitlinks(
-    what: &'static str,
-    out: &super::exec::GitOutput,
-) -> Result<BTreeSet<String>, GitError> {
-    let mut paths = BTreeSet::new();
-    for record in nul_records(what, out)? {
-        let Some(tab) = record.iter().position(|byte| *byte == b'\t') else {
+fn path_from_bytes(bytes: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        PathBuf::from(OsStr::from_bytes(bytes))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
+    }
+}
+
+fn path_key(bytes: &[u8], ignorecase: bool) -> Vec<u8> {
+    if ignorecase {
+        bytes.to_ascii_lowercase()
+    } else {
+        bytes.to_vec()
+    }
+}
+
+fn config_bool(ctx: &RepositoryContext, key: &str) -> Result<bool, GitError> {
+    let (code, out, stderr) = GitCommand::read(&ctx.root, ["config", "--bool", key])
+        .timeout(TIMEOUT_PROBE)
+        .run_unchecked()?;
+    match code {
+        Some(0) => {
+            if out.truncated {
+                return Err(GitError::Parse {
+                    what: "git config",
+                    detail: format!("{key} output truncated"),
+                });
+            }
+            match String::from_utf8_lossy(&out.stdout).trim() {
+                "true" => Ok(true),
+                "false" => Ok(false),
+                other => Err(GitError::Parse {
+                    what: "git config",
+                    detail: format!("invalid boolean for {key}: {other:?}"),
+                }),
+            }
+        }
+        Some(1) => Ok(false),
+        _ => Err(GitError::Failed { code, stderr }),
+    }
+}
+
+/// Paths tracked by the index, keyed for case-insensitive comparisons when
+/// `core.ignorecase` is set.
+struct IndexPaths {
+    ignorecase: bool,
+    files: BTreeSet<Vec<u8>>,
+    dirs: BTreeSet<Vec<u8>>,
+}
+
+impl IndexPaths {
+    fn load(ctx: &RepositoryContext, ignorecase: bool) -> Result<Self, GitError> {
+        let out = GitCommand::read(&ctx.root, ["ls-files", "-z"])
+            .timeout(TIMEOUT_QUERY)
+            .run()?;
+        let mut index = IndexPaths {
+            ignorecase,
+            files: BTreeSet::new(),
+            dirs: BTreeSet::new(),
+        };
+        for path in nul_records("ls-files", &out)? {
+            let key = path_key(&path, ignorecase);
+            for (offset, byte) in key.iter().enumerate() {
+                if *byte == b'/' && offset > 0 {
+                    index.dirs.insert(key[..offset].to_vec());
+                }
+            }
+            index.files.insert(key);
+        }
+        Ok(index)
+    }
+
+    fn tracks_file(&self, path: &[u8]) -> bool {
+        self.files.contains(&path_key(path, self.ignorecase))
+    }
+}
+
+fn metadata_or_missing(full: &Path) -> Result<Option<std::fs::Metadata>, GitError> {
+    match std::fs::symlink_metadata(full) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(GitError::Io(err)),
+    }
+}
+
+/// Collect untracked entries below an existing work-tree directory. Any
+/// untracked file, symlink, or directory tree without index-tracked entries
+/// is recorded at its highest untracked path.
+fn collect_untracked_under(
+    root: &Path,
+    rel_prefix: &[u8],
+    index: &IndexPaths,
+    out: &mut BTreeSet<Vec<u8>>,
+) -> Result<(), GitError> {
+    let full = root.join(path_from_bytes(rel_prefix));
+    let Some(meta) = metadata_or_missing(&full)? else {
+        return Ok(());
+    };
+    if !meta.is_dir() {
+        if !index.tracks_file(rel_prefix) {
+            out.insert(rel_prefix.to_vec());
+        }
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(&full)? {
+        let entry = entry?;
+        let name = path_bytes(Path::new(&entry.file_name()));
+        let mut child = rel_prefix.to_vec();
+        if !child.ends_with(b"/") {
+            child.push(b'/');
+        }
+        child.extend_from_slice(&name);
+        let Some(child_meta) = metadata_or_missing(&entry.path())? else {
             continue;
         };
-        let mode = record[..tab]
-            .split(|byte| *byte == b' ')
-            .next()
-            .unwrap_or(&[]);
-        if mode == b"160000" {
-            paths.insert(String::from_utf8_lossy(&record[tab + 1..]).into_owned());
+        if child_meta.is_dir() {
+            let key = path_key(&child, index.ignorecase);
+            if index.dirs.contains(&key) {
+                collect_untracked_under(root, &child, index, out)?;
+            } else {
+                out.insert(child);
+            }
+        } else if !index.tracks_file(&child) {
+            out.insert(child);
         }
     }
-    Ok(paths)
-}
-
-fn gitlink_paths(ctx: &RepositoryContext, head: &Oid) -> Result<BTreeSet<String>, GitError> {
-    let index = GitCommand::read(&ctx.root, ["ls-files", "-s", "-z"])
-        .timeout(TIMEOUT_QUERY)
-        .run()?;
-    let mut paths = collect_gitlinks("ls-files", &index)?;
-    let tree = GitCommand::read(&ctx.root, ["ls-tree", "-r", "-z", head.as_str()])
-        .timeout(TIMEOUT_QUERY)
-        .run()?;
-    paths.extend(collect_gitlinks("ls-tree", &tree)?);
-    Ok(paths)
+    Ok(())
 }
 
 fn untracked_overwritten(ctx: &RepositoryContext, target: &Oid) -> Result<Vec<String>, GitError> {
-    let untracked = GitCommand::read(&ctx.root, ["ls-files", "-o", "-z"])
-        .timeout(TIMEOUT_QUERY)
-        .run()?;
-    let untracked = parse_nul_records("ls-files", &untracked)?;
-    if untracked.is_empty() {
-        return Ok(Vec::new());
-    }
-    let tracked = GitCommand::read(
+    let ignorecase = config_bool(ctx, "core.ignorecase")?;
+    // `git diff --cached <target>` compares the target tree to the index:
+    // D paths are tracked by the target but absent from the index (the reset
+    // creates them), T paths change type at the same path.
+    let diff = GitCommand::read(
         &ctx.root,
-        ["ls-tree", "-r", "-z", "--name-only", target.as_str()],
+        [
+            "diff",
+            "--cached",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--diff-filter=DT",
+            target.as_str(),
+            "--",
+        ],
     )
     .timeout(TIMEOUT_QUERY)
     .run()?;
-    let tracked = parse_nul_records("ls-tree", &tracked)?;
-    Ok(untracked
-        .intersection(&tracked)
-        .map(|path| String::from_utf8_lossy(path).into_owned())
+    let candidates = nul_records("diff --cached", &diff)?;
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let index = IndexPaths::load(ctx, ignorecase)?;
+    let mut overwritten: BTreeSet<Vec<u8>> = BTreeSet::new();
+    for candidate in candidates {
+        let mut blocked_parent = false;
+        for (offset, byte) in candidate.iter().enumerate() {
+            if *byte != b'/' || offset == 0 {
+                continue;
+            }
+            let parent = &candidate[..offset];
+            let full = ctx.root.join(path_from_bytes(parent));
+            if let Some(meta) = metadata_or_missing(&full)?
+                && !meta.is_dir()
+                && !index.tracks_file(parent)
+            {
+                overwritten.insert(parent.to_vec());
+                blocked_parent = true;
+                break;
+            }
+        }
+        if blocked_parent {
+            continue;
+        }
+        let full = ctx.root.join(path_from_bytes(&candidate));
+        let Some(meta) = metadata_or_missing(&full)? else {
+            continue;
+        };
+        if meta.is_dir() {
+            collect_untracked_under(&ctx.root, &candidate, &index, &mut overwritten)?;
+        } else if !index.tracks_file(&candidate) {
+            overwritten.insert(candidate);
+        }
+    }
+    Ok(overwritten
+        .into_iter()
+        .map(|path| String::from_utf8_lossy(&path).into_owned())
         .collect())
 }
 
@@ -255,33 +408,43 @@ pub fn untracked_overwrite_notice(paths: &[String]) -> String {
 }
 
 /// Read fresh facts for resetting HEAD to `target`.
-pub fn reset_preview(ctx: &RepositoryContext, target: &Oid) -> Result<ResetPreview, GitError> {
+///
+/// Soft and mixed previews read only status, commit reachability, and
+/// `rev-list` counts. Hard previews also run the work-tree overwrite check.
+pub fn reset_preview(
+    ctx: &RepositoryContext,
+    target: &Oid,
+    mode: ResetMode,
+) -> Result<ResetPreview, GitError> {
     let head = resolve_head(ctx)?.ok_or_else(|| failed("cannot reset: HEAD has no commits yet"))?;
     let target = resolve_commit(ctx, target)?;
     let current = status::status(ctx)?;
     let commits_leaving = rev_list_count(ctx, &format!("{}..{}", target.as_str(), head.as_str()))?;
     let commits_gained = rev_list_count(ctx, &format!("{}..{}", head.as_str(), target.as_str()))?;
     let target_reachable_from_head = is_ancestor(ctx, &target, &head)?;
-    let untracked_overwritten = untracked_overwritten(ctx, &target)?;
-    let gitlinks = gitlink_paths(ctx, &head)?;
+    let untracked_overwritten = if mode == ResetMode::Hard {
+        untracked_overwritten(ctx, &target)?
+    } else {
+        Vec::new()
+    };
     let staged_paths: BTreeSet<String> = current
         .staged
         .iter()
+        .filter(|change| !change.submodule)
         .map(|change| change.path.display_lossy())
-        .filter(|path| !gitlinks.contains(path))
         .collect();
     let unstaged_paths: BTreeSet<String> = current
         .unstaged
         .iter()
+        .filter(|change| !change.submodule)
         .map(|change| change.path.display_lossy())
-        .filter(|path| !gitlinks.contains(path))
         .collect();
     let submodule_changes = current
         .staged
         .iter()
         .chain(current.unstaged.iter())
+        .filter(|change| change.submodule)
         .map(|change| change.path.display_lossy())
-        .filter(|path| gitlinks.contains(path))
         .collect::<BTreeSet<_>>()
         .len();
     let lost_files = staged_paths.union(&unstaged_paths).count();
@@ -311,6 +474,84 @@ fn raw_output(what: &'static str, out: super::exec::GitOutput) -> Result<Vec<u8>
     Ok(out.stdout)
 }
 
+fn hash_worktree_paths(ctx: &RepositoryContext, paths: &[PathBuf]) -> Result<Vec<u8>, GitError> {
+    const HASH_CHUNK: usize = 256;
+    let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(paths.len());
+    let mut regular: Vec<(usize, PathBuf)> = Vec::new();
+    for path in paths {
+        let rel = path_bytes(path.as_path());
+        let full = ctx.root.join(path);
+        match std::fs::symlink_metadata(&full) {
+            Ok(meta) if meta.file_type().is_file() => {
+                regular.push((entries.len(), full));
+                entries.push((rel, b"f".to_vec()));
+            }
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let target = std::fs::read_link(&full)?;
+                let mut body = b"l".to_vec();
+                body.extend_from_slice(&path_bytes(&target));
+                entries.push((rel, body));
+            }
+            Ok(meta) if meta.is_dir() => entries.push((rel, b"d".to_vec())),
+            Ok(_) => entries.push((rel, b"o".to_vec())),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                entries.push((rel, b"m".to_vec()));
+            }
+            Err(err) => return Err(GitError::Io(err)),
+        }
+    }
+    for chunk in regular.chunks(HASH_CHUNK) {
+        let mut args: Vec<OsString> = vec![OsString::from("hash-object"), OsString::from("--")];
+        for (_, full) in chunk {
+            args.push(full.clone().into_os_string());
+        }
+        let out = GitCommand::read(&ctx.root, args)
+            .timeout(TIMEOUT_QUERY)
+            .run()?;
+        if out.truncated {
+            return Err(GitError::Parse {
+                what: "hash-object",
+                detail: "hash-object output truncated".to_string(),
+            });
+        }
+        let hashes: Vec<&[u8]> = out
+            .stdout
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .collect();
+        if hashes.len() != chunk.len() {
+            return Err(GitError::Parse {
+                what: "hash-object",
+                detail: format!("expected {} hashes, got {}", chunk.len(), hashes.len()),
+            });
+        }
+        for ((entry, _), hash) in chunk.iter().zip(hashes) {
+            entries[*entry].1.extend_from_slice(hash);
+        }
+    }
+    let mut fingerprint = Vec::new();
+    for (rel, body) in entries {
+        fingerprint.extend_from_slice(&rel);
+        fingerprint.push(0);
+        fingerprint.extend_from_slice(&body);
+        fingerprint.push(0);
+    }
+    Ok(fingerprint)
+}
+
+fn worktree_fingerprint(ctx: &RepositoryContext, raw_status: &[u8]) -> Result<Vec<u8>, GitError> {
+    let parsed = status::parse_status(raw_status)?;
+    let mut paths: BTreeSet<PathBuf> = BTreeSet::new();
+    for change in &parsed.unstaged {
+        paths.insert(change.path.as_path().to_path_buf());
+    }
+    for path in &parsed.conflicted {
+        paths.insert(path.as_path().to_path_buf());
+    }
+    let paths: Vec<PathBuf> = paths.into_iter().collect();
+    hash_worktree_paths(ctx, &paths)
+}
+
 /// Capture the state a reset in `mode` is confirmed against.
 pub fn reset_fingerprint(
     ctx: &RepositoryContext,
@@ -322,6 +563,7 @@ pub fn reset_fingerprint(
             head,
             status: None,
             index: None,
+            worktree: None,
         });
     }
     let status = GitCommand::read(
@@ -335,10 +577,12 @@ pub fn reset_fingerprint(
         .timeout(TIMEOUT_QUERY)
         .run()?;
     let index = raw_output("ls-files", index)?;
+    let worktree = worktree_fingerprint(ctx, &status)?;
     Ok(ResetFingerprint {
         head,
         status: Some(status),
         index: Some(index),
+        worktree: Some(worktree),
     })
 }
 
