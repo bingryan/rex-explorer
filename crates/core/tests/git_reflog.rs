@@ -242,6 +242,7 @@ fn missing_object_is_marked_not_existing() {
     assert_eq!(gone.action, ReflogAction::Reset);
     assert_eq!(gone.message, "reset: moving to deadbeef");
     assert!(!gone.exists);
+    assert!(!gone.present);
     assert_eq!(gone.subject, "");
     assert_eq!(gone.committed_at, 0);
     assert!(page.entries[1].exists);
@@ -347,4 +348,40 @@ fn reftable_reflog_reads_entries_through_reflog_show() {
         assert!(page.reason.is_some());
         assert!(page.note.is_some());
     }
+}
+
+#[test]
+fn non_commit_present_object_is_not_existing() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let (_tmp, root, _oids) = repo_with_commits(2);
+    let head = git_ok(&root, &["rev-parse", "HEAD"]).trim().to_string();
+    let tree = git_ok(&root, &["rev-parse", "HEAD^{tree}"]).trim().to_string();
+    let mut log = std::fs::OpenOptions::new()
+        .append(true)
+        .open(root.join(".git/logs/HEAD"))
+        .unwrap();
+    use std::io::Write;
+    writeln!(
+        log,
+        "{head} {tree} T <t@e> 1704067300 +0000	reset: moving to a tree"
+    )
+    .unwrap();
+
+    let ctx = discover(&root).unwrap();
+    let page = reflog_page(&ctx, "HEAD", 0, 10).unwrap();
+    assert_eq!(page.entries.len(), 3);
+    let entry = &page.entries[0];
+    assert_eq!(entry.selector, "HEAD@{0}");
+    assert_eq!(entry.sha.as_str(), tree.as_str());
+    assert_eq!(entry.action, ReflogAction::Reset);
+    assert_eq!(entry.message, "reset: moving to a tree");
+    assert!(!entry.exists);
+    assert!(entry.present);
+    assert_eq!(entry.subject, "");
+    assert_eq!(entry.committed_at, 0);
+    assert!(page.entries[1].exists);
+    assert!(page.entries[1].present);
 }

@@ -87,12 +87,25 @@ pub struct ReflogEntry {
     /// Full reflog message (`%gs` equivalent).
     pub message: String,
     /// Subject of the commit the entry points at (`%s` equivalent); empty
-    /// when the object is no longer present.
+    /// when the object is gone or is not a commit.
     pub subject: String,
-    /// Commit timestamp (`%ct` equivalent); `0` when the object is gone.
+    /// Commit timestamp (`%ct` equivalent); `0` when the object is gone or is
+    /// not a commit.
     pub committed_at: i64,
-    /// Whether the object named by `sha` is still present in the object store.
+    /// Whether the object named by `sha` is a commit still present in the
+    /// object store. Non-commit objects and missing objects are both false.
     pub exists: bool,
+    /// Whether any object named by `sha` is still present in the object store
+    /// (true for non-commit objects such as trees, blobs, and tags).
+    pub present: bool,
+}
+
+/// Object presence and kind for a reflog SHA.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ObjectKind {
+    Missing,
+    Commit,
+    Other,
 }
 
 /// One page of reflog entries.
@@ -270,6 +283,7 @@ fn read_reftable_entries(
             subject,
             committed_at,
             exists: true,
+            present: true,
         });
     }
     let has_more = entries.len() > limit;
@@ -358,7 +372,10 @@ fn read_reflog_window(
 }
 
 /// Object presence and type for a batch of shas.
-fn check_objects(ctx: &RepositoryContext, shas: &[Oid]) -> Result<HashMap<Oid, bool>, GitError> {
+fn check_objects(
+    ctx: &RepositoryContext,
+    shas: &[Oid],
+) -> Result<HashMap<Oid, ObjectKind>, GitError> {
     if shas.is_empty() {
         return Ok(HashMap::new());
     }
@@ -390,7 +407,12 @@ fn check_objects(ctx: &RepositoryContext, shas: &[Oid]) -> Result<HashMap<Oid, b
         let Ok(sha) = Oid::new(raw_sha) else {
             continue;
         };
-        found.insert(sha, kind != "missing");
+        let kind = match kind {
+            "missing" => ObjectKind::Missing,
+            "commit" => ObjectKind::Commit,
+            _ => ObjectKind::Other,
+        };
+        found.insert(sha, kind);
     }
     Ok(found)
 }
@@ -544,10 +566,10 @@ pub fn reflog_page(
     let has_more = total > skip.saturating_add(limit);
     let selected: Vec<(Oid, String)> = kept.iter().rev().skip(skip).take(limit).cloned().collect();
     let shas: Vec<Oid> = selected.iter().map(|(sha, _)| sha.clone()).collect();
-    let exists = check_objects(ctx, &shas)?;
+    let kinds = check_objects(ctx, &shas)?;
     let live_commits: Vec<Oid> = shas
         .iter()
-        .filter(|sha| exists.get(*sha).copied().unwrap_or(false))
+        .filter(|sha| kinds.get(*sha) == Some(&ObjectKind::Commit))
         .cloned()
         .collect();
     let metadata = commit_metadata(ctx, &live_commits)?;
@@ -556,7 +578,9 @@ pub fn reflog_page(
         .into_iter()
         .enumerate()
         .map(|(offset, (sha, message))| {
-            let present = exists.get(&sha).copied().unwrap_or(false);
+            let kind = kinds.get(&sha).copied().unwrap_or(ObjectKind::Missing);
+            let present = kind != ObjectKind::Missing;
+            let exists = kind == ObjectKind::Commit;
             let (subject, committed_at) = metadata
                 .get(&sha)
                 .cloned()
@@ -568,7 +592,8 @@ pub fn reflog_page(
                 message,
                 subject,
                 committed_at,
-                exists: present,
+                exists,
+                present,
             }
         })
         .collect();

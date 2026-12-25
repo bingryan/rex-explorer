@@ -11300,6 +11300,7 @@ mod reflog_dialog_tests {
             subject: "lost work".to_string(),
             committed_at: 1_704_067_200,
             exists,
+            present: exists,
         }
     }
 

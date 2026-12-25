@@ -6336,6 +6336,8 @@ fn reflog_row_content(
     let now = chrono::Utc::now().timestamp();
     let right_plain = if entry.exists {
         rel_time(now, entry.committed_at)
+    } else if entry.present {
+        "not a commit".to_string()
     } else {
         "gone".to_string()
     };
@@ -11418,6 +11420,7 @@ mod reflog_render_tests {
             subject: "lost work".to_string(),
             committed_at: 1_704_067_200,
             exists,
+            present: exists,
         }
     }
 
@@ -11581,6 +11584,24 @@ mod reflog_render_tests {
         }
         assert_eq!(reflog_row_at(&state, 24, REFLOG_LIST_START), Some(1));
         assert_eq!(reflog_row_at(&state, 24, REFLOG_LIST_START + 1), None);
+    }
+
+    #[test]
+    fn reflog_non_commit_present_rows_are_dim_copy_only_and_labelled() {
+        let mut state = reflog_state(Some(1));
+        state.reflog.entries[1].present = true;
+        let frame = render_frame(&state, 120, 24, false);
+        let lines = rows(&frame);
+        let row = lines[REFLOG_LIST_START + 1];
+        assert!(row.contains("not a commit"), "{row:?}");
+        assert!(!row.contains("gone"), "{row:?}");
+        let list = reflog_action_list(&state);
+        for (action, _, enabled) in &list {
+            match action {
+                ReflogAction::CopySha => assert!(*enabled),
+                _ => assert!(!*enabled, "{action:?} must be disabled for a non-commit"),
+            }
+        }
     }
 
     #[test]
