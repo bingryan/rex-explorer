@@ -552,8 +552,9 @@ pub fn attestation_rejected(detail: &str) -> bool {
 }
 
 /// Point the bin-dir symlinks at a freshly unpacked version directory.
-/// Only symlinks are replaced — a real file the user put in the bin dir
-/// (cargo install, a copy) survives, same rule as uninstall.
+/// Existing symlinks are replaced and missing ones are created; a real file
+/// the user put in the bin dir (cargo install, a copy) survives, same rule
+/// as uninstall.
 fn relink(bin_dir: &Path, version_dir: &Path) -> Result<usize> {
     let mut relinked = 0;
     for binary in setup::BINARIES {
@@ -565,16 +566,31 @@ fn relink(bin_dir: &Path, version_dir: &Path) -> Result<usize> {
                 target.display()
             );
         }
-        if std::fs::symlink_metadata(&link)
-            .map(|m| m.file_type().is_symlink())
-            .unwrap_or(false)
-        {
-            std::fs::remove_file(&link)
-                .with_context(|| format!("cannot remove {}", link.display()))?;
-            std::os::unix::fs::symlink(&target, &link).with_context(|| {
-                format!("cannot link {} -> {}", link.display(), target.display())
-            })?;
-            relinked += 1;
+        match std::fs::symlink_metadata(&link) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                std::fs::remove_file(&link)
+                    .with_context(|| format!("cannot remove {}", link.display()))?;
+                std::os::unix::fs::symlink(&target, &link).with_context(|| {
+                    format!("cannot link {} -> {}", link.display(), target.display())
+                })?;
+                relinked += 1;
+            }
+            Ok(_) => {
+                println!(
+                    "skipping {}: a real file is in the way",
+                    link.display()
+                );
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::os::unix::fs::symlink(&target, &link).with_context(|| {
+                    format!("cannot link {} -> {}", link.display(), target.display())
+                })?;
+                relinked += 1;
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("cannot inspect {}", link.display()));
+            }
         }
     }
     Ok(relinked)
@@ -1113,13 +1129,43 @@ mod tests {
         std::fs::write(&own, b"mine").unwrap();
 
         let relinked = relink(&dir, &dir.join("bin_new")).unwrap();
-        assert_eq!(relinked, 1);
+        assert_eq!(relinked, 4);
         assert_eq!(
             std::fs::read_link(&link).unwrap(),
             dir.join("bin_new/bin/rex-explorer")
         );
         assert_eq!(std::fs::read_to_string(&own).unwrap(), "mine");
+        for binary in setup::BINARIES {
+            if *binary == "rex-explorer-plugin-example" {
+                continue;
+            }
+            assert_eq!(
+                std::fs::read_link(dir.join(binary)).unwrap(),
+                dir.join("bin_new/bin").join(binary),
+                "{binary} must be linked after relink"
+            );
+        }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn relink_creates_a_new_binary_symlink() {
+        let dir = std::env::temp_dir().join(format!(
+            "rex-upgrade-test-{}",
+            std::process::id() as u128 * 1_000_000 + 23
+        ));
+        std::fs::create_dir_all(dir.join("bin_new/bin")).unwrap();
+        for name in setup::BINARIES {
+            std::fs::write(dir.join("bin_new/bin").join(name), b"new").unwrap();
+        }
+        let link = dir.join("rex-explorer-plugin-github");
+        let relinked = relink(&dir, &dir.join("bin_new")).unwrap();
+        assert_eq!(relinked, setup::BINARIES.len());
+        assert_eq!(
+            std::fs::read_link(&link).unwrap(),
+            dir.join("bin_new/bin/rex-explorer-plugin-github")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
