@@ -1724,12 +1724,14 @@ when `tag.gpgSign` is true (`tag.gpgSign is on: enter a message to create a
 signed annotated tag`) rather than silently passing `--no-sign`. `GPG_TTY`
 is removed and the executor's non-interactive environment stays active, so a
 configured but unavailable signer fails fast instead of prompting.
-`delete_local_tag` re-reads the tag
-ref and refuses when its commit target moved (`tag <name> now points to
-… — confirm again`) before `git tag -d -- <name>`. `tag_details` reads the
-ref object type and annotated tag object (`cat-file -t` / `cat-file tag`)
-without any network query, returning kind (lightweight/annotated), target
-commit, tagger header, and message.
+`delete_local_tag` re-reads the raw `refs/tags/<name>` object id and
+refuses when it moved (`tag <name> now points to … — confirm again`,
+including a re-annotated tag at the same commit), then deletes atomically
+with `git update-ref -d refs/tags/<name> <old-oid>`. `tag_details` reads the
+raw ref oid, ref object type, and annotated tag object (`cat-file -t` /
+`cat-file tag`) without any network query, returning kind
+(lightweight/annotated), raw ref oid, target commit, tagger header, and
+message.
 
 `push_tag` delegates to `sync::push_tag_ref`, which reuses `validate_remote`,
 `refuse_mirror_push`, and `run_network` (120 s timeout, `SyncOptions`
@@ -1771,12 +1773,17 @@ Push/Delete route through `ActionJob::OpenGitTagAction` to
 Detail and starts `DialogJob::TagAction`, which re-checks the tag target
 against the sidebar row SHA (`tag <name> moved to … — try again`), then
 runs the same remote picker or danger confirm as the workspace tag menu.
+Delete reads the raw ref oid when the confirm opens and carries it through
+`DialogOutcome::DeleteTag` / `WriteJob::DeleteTag` for the atomic
+compare-and-delete.
 The sidebar never writes Git state.
 
 Tests: `crates/core/tests/git_tag.rs` covers lightweight/annotated and
-multi-line create, invalid/existing names, moved-target delete refusal,
-push to a bare remote, rejected remote overwrite without force, mirror
-refusal, credential stripping, fast signing failure, and cancel tokens.
+multi-line create (including `#` lines), invalid/existing names,
+`tag.gpgSign` lightweight refusal, moved-target and re-annotated delete
+refusal, `push.followTags` isolation, push to a bare remote, rejected remote
+overwrite without force, mirror refusal, credential stripping, fast signing
+failure, and cancel tokens.
 Workspace tests cover request/menu/confirm text, create and tag-menu
 dialog args, sidebar target re-check and single-remote skip, writer
 progress/cancel/apply/delete/rejection, tag chip hit-tests on Graph and

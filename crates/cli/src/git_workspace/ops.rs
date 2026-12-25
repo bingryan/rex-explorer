@@ -323,7 +323,7 @@ pub enum WriteJob {
     DeleteTag {
         repo: RepositoryContext,
         name: String,
-        expected_target: Oid,
+        expected_oid: Oid,
     },
     PushTag {
         repo: RepositoryContext,
@@ -774,8 +774,8 @@ impl WriteJob {
             WriteJob::DeleteTag {
                 repo,
                 name,
-                expected_target,
-            } => tag::delete_local_tag(&repo, &name, &expected_target)
+                expected_oid,
+            } => tag::delete_local_tag(&repo, &name, &expected_oid)
                 .map(|()| label.clone())
                 .map_err(|error| WriteError::Message(format_plain_error(error))),
             WriteJob::PushTag {
@@ -4093,7 +4093,7 @@ pub enum DialogOutcome {
     DeleteTag {
         repo: RepositoryContext,
         name: String,
-        expected_target: Oid,
+        expected_oid: Oid,
     },
     PushTag {
         repo: RepositoryContext,
@@ -5703,7 +5703,7 @@ pub fn finish_dialog_with_session(
         DialogOutcome::DeleteTag {
             repo,
             name,
-            expected_target,
+            expected_oid,
         } => {
             let _ = submit_write(
                 state,
@@ -5711,7 +5711,7 @@ pub fn finish_dialog_with_session(
                 WriteJob::DeleteTag {
                     repo,
                     name,
-                    expected_target,
+                    expected_oid,
                 },
                 now,
             );
@@ -11866,11 +11866,16 @@ esac
         match outcome {
             DialogOutcome::DeleteTag {
                 name,
-                expected_target,
+                expected_oid,
                 ..
             } => {
                 assert_eq!(name, "v1.0");
-                assert_eq!(expected_target, repo.second);
+                let raw = Oid::new(
+                    run_git(&repo.root, &["rev-parse", "refs/tags/v1.0"]).trim(),
+                )
+                .unwrap();
+                assert_eq!(expected_oid, raw);
+                assert_ne!(expected_oid, repo.second);
             }
             other => panic!("expected DeleteTag, got {other:?}"),
         }
@@ -12041,11 +12046,15 @@ esac
         let remote = run_git(&repo.bare, &["tag", "-l", "v3.0"]);
         assert!(remote.trim().is_empty(), "{remote:?}");
 
-        // DeleteTag refuses a moved target and then deletes when it matches.
+        // DeleteTag refuses a moved raw ref and then deletes when it matches.
+        let raw_v1 = Oid::new(
+            run_git(&repo.root, &["rev-parse", "refs/tags/v1.0"]).trim(),
+        )
+        .unwrap();
         assert!(writer.submit(WriteJob::DeleteTag {
             repo: repo.ctx.clone(),
             name: "v1.0".to_string(),
-            expected_target: repo.first.clone(),
+            expected_oid: repo.first.clone(),
         }));
         let completion = writer.recv_timeout(Duration::from_secs(10)).unwrap();
         let error = completion.result.expect_err("moved target must fail");
@@ -12059,7 +12068,7 @@ esac
         assert!(writer.submit(WriteJob::DeleteTag {
             repo: repo.ctx.clone(),
             name: "v1.0".to_string(),
-            expected_target: repo.second.clone(),
+            expected_oid: raw_v1,
         }));
         let completion = writer.recv_timeout(Duration::from_secs(10)).unwrap();
         assert!(completion.result.is_ok(), "{completion:?}");

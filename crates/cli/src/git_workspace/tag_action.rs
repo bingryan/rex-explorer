@@ -232,15 +232,19 @@ fn delete_tag_dialog_with_bin(
     session: &str,
     repo: RepositoryContext,
     name: &str,
-    target: &Oid,
-    subject: &str,
 ) -> ops::DialogOutcome {
-    let confirm = tag_delete_confirmation(name, target, subject);
+    let details = match tag::tag_details(&repo, name) {
+        Ok(details) => details,
+        Err(error) => return ops::DialogOutcome::Failed(ops::format_plain_error(error)),
+    };
+    let target = details.target;
+    let subject = ops::commit_subject(&repo, &target).unwrap_or_else(|| short_oid(&target));
+    let confirm = tag_delete_confirmation(name, &target, &subject);
     if ops::run_confirm_with_bin(bin, session, &confirm) {
         ops::DialogOutcome::DeleteTag {
             repo,
             name: name.to_string(),
-            expected_target: target.clone(),
+            expected_oid: details.ref_oid,
         }
     } else {
         ops::DialogOutcome::Cancelled
@@ -269,7 +273,7 @@ pub fn run_tag_menu_dialog_with_bin(
     };
     match choice.as_str() {
         MENU_PUSH => push_tag_dialog_with_bin(bin, session, repo, name, &target, &subject),
-        MENU_DELETE => delete_tag_dialog_with_bin(bin, session, repo, name, &target, &subject),
+        MENU_DELETE => delete_tag_dialog_with_bin(bin, session, repo, name),
         MENU_COPY => ops::DialogOutcome::CopyTagName {
             name: name.to_string(),
         },
@@ -303,9 +307,7 @@ pub fn run_tag_action_with_bin(
         TagAction::Push => {
             push_tag_dialog_with_bin(bin, session, repo, name, &details.target, &subject)
         }
-        TagAction::Delete => {
-            delete_tag_dialog_with_bin(bin, session, repo, name, &details.target, &subject)
-        }
+        TagAction::Delete => delete_tag_dialog_with_bin(bin, session, repo, name),
     }
 }
 

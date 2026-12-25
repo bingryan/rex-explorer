@@ -35,6 +35,9 @@ impl TagKind {
 pub struct TagDetails {
     pub name: String,
     pub kind: TagKind,
+    /// Raw object id stored in `refs/tags/<name>` (the tag object for an
+    /// annotated tag, the target commit for a lightweight tag).
+    pub ref_oid: Oid,
     /// Commit the tag ultimately points at.
     pub target: Oid,
     /// Raw `tagger` header value for annotated tags (name, email, timestamp).
@@ -179,29 +182,32 @@ pub fn create_tag(
     Ok(())
 }
 
-/// Delete a local tag after re-reading `refs/tags/<name>` under the caller's
-/// repository lock. Refuses when the tag moved away from `expected_target`,
-/// so a stale dialog can never delete a re-pointed tag. Remote copies are
-/// never touched.
+/// Delete a local tag after re-reading the raw `refs/tags/<name>` object id
+/// under the caller's repository lock. Refuses when the raw ref moved away
+/// from `expected_oid` (including a re-annotated tag at the same commit),
+/// then deletes atomically with `git update-ref -d refs/tags/<name>
+/// <expected-oid>`. Remote copies are never touched.
 pub fn delete_local_tag(
     ctx: &RepositoryContext,
     name: &str,
-    expected_target: &Oid,
+    expected_oid: &Oid,
 ) -> Result<(), GitError> {
     validate_tag_name(ctx, name)?;
-    if !tag_exists(ctx, name)? {
-        return Err(failed(format!("tag {name} not found")));
-    }
-    let current = resolve_commit(ctx, &format!("refs/tags/{name}"))?
-        .ok_or_else(|| failed(format!("tag {name} does not point to a commit")))?;
-    if current != *expected_target {
+    let current = tag_ref_oid(ctx, name)?
+        .ok_or_else(|| failed(format!("tag {name} not found")))?;
+    if current != *expected_oid {
         return Err(failed(format!(
             "tag {name} now points to {} (expected {}) — confirm again",
             short(&current),
-            short(expected_target)
+            short(expected_oid)
         )));
     }
-    GitCommand::write(&ctx.root, ["tag", "-d", "--", name]).run()?;
+    let full = format!("refs/tags/{name}");
+    GitCommand::write(
+        &ctx.root,
+        ["update-ref", "-d", &full, expected_oid.as_str()],
+    )
+    .run()?;
     Ok(())
 }
 
@@ -248,6 +254,7 @@ pub fn tag_details(ctx: &RepositoryContext, name: &str) -> Result<TagDetails, Gi
         return Ok(TagDetails {
             name: name.to_string(),
             kind: TagKind::Lightweight,
+            ref_oid: oid,
             target,
             tagger: None,
             message: None,
@@ -273,6 +280,7 @@ pub fn tag_details(ctx: &RepositoryContext, name: &str) -> Result<TagDetails, Gi
     Ok(TagDetails {
         name: name.to_string(),
         kind: TagKind::Annotated,
+        ref_oid: oid,
         target,
         tagger,
         message,

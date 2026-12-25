@@ -101,6 +101,7 @@ fn create_lightweight_and_annotated_tags_with_multiline_message() {
 
     let light = tag_details(&ctx, "v0.1.0").unwrap();
     assert_eq!(light.kind, TagKind::Lightweight);
+    assert_eq!(light.ref_oid, fixture.a);
     assert_eq!(light.target, fixture.a);
     assert!(light.tagger.is_none());
     assert!(light.message.is_none());
@@ -108,6 +109,7 @@ fn create_lightweight_and_annotated_tags_with_multiline_message() {
     let annotated = tag_details(&ctx, "release/v0.2.0").unwrap();
     assert_eq!(annotated.kind, TagKind::Annotated);
     assert_eq!(annotated.target, fixture.b);
+    assert_ne!(annotated.ref_oid, fixture.b);
     let tagger = annotated.tagger.expect("annotated tag has a tagger");
     assert!(tagger.contains("Test"), "{tagger:?}");
     assert!(tagger.contains("test@example.com"), "{tagger:?}");
@@ -182,6 +184,38 @@ fn delete_local_tag_refuses_a_moved_target() {
     delete_local_tag(&ctx, "v1", &fixture.a).unwrap();
     assert_eq!(remote_ref(&fixture.root, "refs/tags/v1"), None);
     assert!(delete_local_tag(&ctx, "v1", &fixture.a).is_err());
+}
+
+#[test]
+fn delete_local_tag_refuses_a_recreated_annotation_at_the_same_commit() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let fixture = fixture();
+    let ctx = ctx(&fixture);
+    create_tag(&ctx, "v1", &fixture.a, Some("first annotation")).unwrap();
+    let old_oid = tag_details(&ctx, "v1").unwrap().ref_oid;
+    assert_ne!(old_oid, fixture.a);
+
+    git_ok(&fixture.root, &["tag", "-d", "v1"]);
+    create_tag(&ctx, "v1", &fixture.a, Some("second annotation")).unwrap();
+    let new_oid = tag_details(&ctx, "v1").unwrap().ref_oid;
+    assert_ne!(old_oid, new_oid);
+
+    let err = delete_local_tag(&ctx, "v1", &old_oid)
+        .expect_err("a re-annotated tag must not be deleted with the old confirmation");
+    let message = err.to_string();
+    assert!(message.contains("now points to"), "{message}");
+    assert!(message.contains("confirm again"), "{message}");
+    assert_eq!(
+        tag_details(&ctx, "v1").unwrap().ref_oid,
+        new_oid,
+        "the re-created tag must still exist"
+    );
+
+    delete_local_tag(&ctx, "v1", &new_oid).unwrap();
+    assert_eq!(remote_ref(&fixture.root, "refs/tags/v1"), None);
 }
 
 #[test]

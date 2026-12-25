@@ -320,8 +320,11 @@ Actions:
   refs/tags/<name>:refs/tags/<name>` with progress and a clickable Cancel),
   `Delete local tag` (danger confirmation
   naming the commit subject and short SHA and stating that remote copies
-  are not deleted), and `Copy name`. Deleting refuses if the tag moved
-  since the menu opened.
+  are not deleted), and `Copy name`. Deleting reads the raw
+  `refs/tags/<name>` object id when the confirmation opens and deletes with
+  an atomic compare-and-delete (`git update-ref -d refs/tags/<name>
+  <old-oid>`); it refuses if the tag moved or was re-annotated at the same
+  commit (`confirm again`).
 - `Reset current branch to here…` (also `x`): opens a Soft / Mixed / Hard
   picker with one-line explanations (`keep changes staged`, `keep changes
   unstaged`, `discard all tracked changes`). Soft and Mixed confirm with
@@ -603,7 +606,7 @@ layer; title controls minimize, maximize/restore, and close.
 | Create / Rename branch | Name input + `Create` / `Create and check out` picker, or rename input | `check-ref-format --branch`; existing local names refused; remote-branch creation uses `--track`; rename uses `branch -m`, never `-M` |
 | Create tag | Name input (`Create tag at <short> <subject>`) → optional message input (empty = lightweight; non-empty = annotated, `--cleanup=verbatim -F -` on stdin) → notice | `git check-ref-format refs/tags/<name>`; empty/leading `-`/`@{`/existing tags refused; never `-f`; `#` lines kept; lightweight create refused when `tag.gpgSign=true` (`tag.gpgSign is on: enter a message to create a signed annotated tag`); `GPG_TTY` unset and non-interactive so a signing passphrase prompt fails instead of hanging |
 | Push tag | Tag menu `Push tag to <remote>…` → remote picker only when several remotes (branch upstream remote, else `origin`, listed first) → progress + clickable Cancel | `push --no-follow-tags <remote> refs/tags/<name>:refs/tags/<name>` through the 120 s non-interactive network path; never `--force`, `+`, `--tags`, or `--follow-tags`, and `--no-follow-tags` overrides `push.followTags=true`; mirror remotes refused; git's rejection message shown with credentials stripped |
-| Delete local tag | Danger confirmation naming the commit subject and short SHA; states remote copies are not deleted | Tag target re-read under the repository lock and compared with the confirmed target (`confirm again` on change); `tag -d -- <name>`; never deletes remote tags |
+| Delete local tag | Danger confirmation naming the commit subject and short SHA; states remote copies are not deleted | Raw `refs/tags/<name>` object id read when the confirm opens, re-checked under the repository lock (`confirm again` on change, including a re-annotated tag at the same commit), then deleted atomically with `update-ref -d refs/tags/<name> <old-oid>`; never deletes remote tags |
 | Delete branch | Merged: normal confirmation → `branch -d`; unmerged: danger confirmation naming unreachable commits and tip → `branch -D` | Current branch and branches checked out in any worktree refused; merged state and tip re-checked under the lock (`confirm again` on change); remote deletion out of scope |
 | Set / Unset upstream | Picker of remote branches; `Unset upstream` when one is configured | Sets/unsets `branch.<name>.remote`/`merge` via `branch --set-upstream-to` / `--unset-upstream` |
 | Merge into current | Strategy picker (`ff if possible` / `--no-ff` / `--ff-only`) | `merge --no-edit`; refused during in-progress operations; dirty-tree refusal shown with git's file list; conflicts use the banner; hooks run |
