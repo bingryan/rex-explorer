@@ -691,6 +691,7 @@ pub(crate) fn push_tag_ref(
     refuse_mirror_push(ctx, remote)?;
     let args = vec![
         "push".to_string(),
+        "--no-follow-tags".to_string(),
         remote.to_string(),
         format!("refs/tags/{tag}:refs/tags/{tag}"),
     ];

@@ -1716,9 +1716,10 @@ scroll), socket target parsing/state, and the `--view reflog` target.
 refs/tags/<name>` and explicit refusals for empty names, surrounding
 whitespace, leading `-`, `@{`, whitespace/control, and existing refs
 (`create_tag` never passes `-f`). The target must resolve to a commit. An
-annotated message is written to `git tag -a -F - -- <name> <sha>` on stdin
-(multi-line and long messages never touch argv); no message runs
-`git tag -- <name> <sha>`. `GPG_TTY` is removed and the executor's
+annotated message is written to `git tag -a --cleanup=verbatim -F - -- <name>
+<sha>` on stdin (multi-line and long messages never touch argv; only one
+trailing newline is trimmed here, and `#` lines are stored verbatim); no
+message runs `git tag -- <name> <sha>`. `GPG_TTY` is removed and the executor's
 non-interactive environment stays active, so a configured but unavailable
 signer fails fast instead of prompting. `delete_local_tag` re-reads the tag
 ref and refuses when its commit target moved (`tag <name> now points to
@@ -1731,9 +1732,10 @@ commit, tagger header, and message.
 `refuse_mirror_push`, and `run_network` (120 s timeout, `SyncOptions`
 cancel token, non-interactive SSH/credential handling, and the executor's
 URL credential stripping) with the explicit refspec
-`refs/tags/<name>:refs/tags/<name>`. It never forces, never adds `+` to the
-refspec, and never runs `--tags`/`--follow-tags`; a rejected update returns
-Git's stderr plainly.
+`refs/tags/<name>:refs/tags/<name>`. It passes `--no-follow-tags` before the
+remote so `push.followTags=true` cannot push extra tags; it never forces,
+never adds `+` to the refspec, and never runs `--tags`/`--follow-tags`; a
+rejected update returns Git's stderr plainly.
 
 **Workspace** (`crates/cli/src/git_workspace/tag_action.rs`,
 `{ops,mod,render,state,socket,open}.rs`): the Commit row native menu

@@ -147,10 +147,23 @@ pub fn create_tag(
     let target = target.as_str().to_string();
     match message {
         Some(message) => {
-            GitCommand::write(&ctx.root, ["tag", "-a", "-F", "-", "--", name, &target])
-                .stdin(message.as_bytes().to_vec())
-                .env_remove("GPG_TTY")
-                .run()?;
+            let message = message.strip_suffix('\n').unwrap_or(message);
+            GitCommand::write(
+                &ctx.root,
+                [
+                    "tag",
+                    "-a",
+                    "--cleanup=verbatim",
+                    "-F",
+                    "-",
+                    "--",
+                    name,
+                    &target,
+                ],
+            )
+            .stdin(message.as_bytes().to_vec())
+            .env_remove("GPG_TTY")
+            .run()?;
         }
         None => {
             GitCommand::write(&ctx.root, ["tag", "--", name, &target])
@@ -188,7 +201,9 @@ pub fn delete_local_tag(
 }
 
 /// Push one local tag to `remote` through the cancellable network path.
-/// Never forces, never uses `+` in the refspec, and refuses a mirror remote.
+/// Never forces, never uses `+` in the refspec, passes `--no-follow-tags`
+/// so `push.followTags=true` cannot add other tags, and refuses a mirror
+/// remote.
 /// A rejected update surfaces Git's message with credentials stripped.
 pub fn push_tag(
     ctx: &RepositoryContext,

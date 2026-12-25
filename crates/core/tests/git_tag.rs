@@ -112,6 +112,13 @@ fn create_lightweight_and_annotated_tags_with_multiline_message() {
     assert!(tagger.contains("Test"), "{tagger:?}");
     assert!(tagger.contains("test@example.com"), "{tagger:?}");
     assert_eq!(annotated.message.as_deref(), Some(message));
+
+    // Leading `#` lines are part of the message, not comments to strip.
+    let hash_message = "#123 fix login\n\nbody";
+    create_tag(&ctx, "issue-123", &fixture.a, Some(hash_message)).unwrap();
+    let stored_hash = tag_details(&ctx, "issue-123").unwrap();
+    assert_eq!(stored_hash.kind, TagKind::Annotated);
+    assert_eq!(stored_hash.message.as_deref(), Some(hash_message));
 }
 
 #[test]
@@ -197,6 +204,30 @@ fn push_tag_updates_a_local_bare_remote() {
     assert_eq!(
         remote_ref(&fixture.bare, "refs/tags/v2^{commit}").as_deref(),
         Some(fixture.b.as_str())
+    );
+}
+
+#[test]
+fn push_tag_ignores_push_follow_tags_config() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let fixture = fixture();
+    let ctx = ctx(&fixture);
+    create_tag(&ctx, "v1", &fixture.a, Some("one")).unwrap();
+    create_tag(&ctx, "v2", &fixture.a, Some("two")).unwrap();
+    git_ok(&fixture.root, &["config", "push.followTags", "true"]);
+
+    push_tag(&ctx, "origin", "v1", None).unwrap();
+    assert_eq!(
+        remote_ref(&fixture.bare, "refs/tags/v1^{commit}").as_deref(),
+        Some(fixture.a.as_str())
+    );
+    assert_eq!(
+        remote_ref(&fixture.bare, "refs/tags/v2"),
+        None,
+        "push.followTags must not push other tags"
     );
 }
 
