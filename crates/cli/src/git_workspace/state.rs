@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use rex_explorer_core::git::blame::{Blame, BlameLine};
-use rex_explorer_core::git::commit::{CommitDetail, CommitPage, GitCommit};
+use rex_explorer_core::git::commit::{CommitDetail, CommitPage, GitCommit, SignatureStatus};
 use rex_explorer_core::git::compare::{BranchCompare, CompareTarget};
 use rex_explorer_core::git::conflict::{ConflictEntry, ConflictKind, SideLabels};
 use rex_explorer_core::git::diff::{DiffPair, DiffSide, LoadedBlob};
@@ -465,6 +465,15 @@ pub struct DiffPreview {
     pub path: Option<RepoPath>,
 }
 
+/// Separate async signature query state for the open Commit Detail commit.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SignatureState {
+    pub oid: Option<Oid>,
+    pub loading: bool,
+    pub status: Option<SignatureStatus>,
+    pub generation: Option<u64>,
+}
+
 /// Commit Detail query/preview state (last good detail kept across errors).
 #[derive(Debug, Clone, Default)]
 pub struct CommitViewState {
@@ -474,6 +483,7 @@ pub struct CommitViewState {
     pub error: Option<String>,
     pub generation: Option<u64>,
     pub preview: DiffPreview,
+    pub signature: SignatureState,
 }
 
 /// Loaded File Diff view state.
@@ -1466,6 +1476,15 @@ impl GitWorkspaceState {
         generation: u64,
     ) {
         let oid = detail.commit.id.clone();
+        if self
+            .commit
+            .signature
+            .oid
+            .as_ref()
+            .is_some_and(|sig_oid| sig_oid != &oid)
+        {
+            self.commit.signature = SignatureState::default();
+        }
         self.commit_cache
             .insert((self.repo.root.clone(), oid.clone()), detail.clone());
         let previous = match &self.view {

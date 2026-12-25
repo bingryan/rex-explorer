@@ -43,8 +43,8 @@ pub use branch::{
     validate_branch_name, validate_new_branch_name,
 };
 pub use commit::{
-    CommitDetail, CommitPage, FILTERED_LOG_TIMEOUT, GitCommit, LogQuery, log_page,
-    log_page_with_cancel, show, validate_filter_date,
+    CommitDetail, CommitPage, FILTERED_LOG_TIMEOUT, GitCommit, LogQuery, SignatureStatus,
+    SignatureValidity, log_page, log_page_with_cancel, show, signature, validate_filter_date,
 };
 pub use compare::{
     BranchCompare, BranchComparePage, BranchCompareQuery, COMPARE_PAGE_SIZE, CompareTarget,

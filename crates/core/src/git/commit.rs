@@ -45,6 +45,40 @@ pub struct CommitDetail {
     pub files: Vec<FileChange>,
 }
 
+/// Signature validity from `git log --format=%G?`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SignatureValidity {
+    Good,
+    Bad,
+    Unknown,
+    Expired,
+    ExpiredKey,
+    Revoked,
+    CannotCheck,
+    #[default]
+    None,
+}
+
+/// Signature status of one commit, parsed from
+/// `%G?%x00%GS%x00%GK%x00%GF`. Any verification failure degrades to
+/// [`SignatureValidity::CannotCheck`] instead of an error.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SignatureStatus {
+    pub validity: SignatureValidity,
+    pub signer: Option<String>,
+    pub key: Option<String>,
+    pub fingerprint: Option<String>,
+}
+
+impl SignatureStatus {
+    pub fn unavailable() -> Self {
+        Self {
+            validity: SignatureValidity::CannotCheck,
+            ..Default::default()
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogQuery {
     pub all: bool,
@@ -436,4 +470,126 @@ pub fn show(ctx: &RepositoryContext, oid: &Oid) -> Result<CommitDetail, GitError
     let stats: Vec<Numstat> = parse_numstat(&numstat)?;
     apply_stats(&mut files, &stats);
     Ok(CommitDetail { commit, files })
+}
+
+fn non_empty_text(field: &str) -> Option<String> {
+    (!field.is_empty()).then(|| field.to_string())
+}
+
+fn parse_signature_output(raw: &[u8]) -> SignatureStatus {
+    let text = String::from_utf8_lossy(raw);
+    let fields: Vec<&str> = text.split('\0').collect();
+    if fields.len() != 4 {
+        return SignatureStatus::unavailable();
+    }
+    let validity = match fields[0].chars().next() {
+        Some('G') => SignatureValidity::Good,
+        Some('B') => SignatureValidity::Bad,
+        Some('U') => SignatureValidity::Unknown,
+        Some('X') => SignatureValidity::Expired,
+        Some('Y') => SignatureValidity::ExpiredKey,
+        Some('R') => SignatureValidity::Revoked,
+        Some('E') => SignatureValidity::CannotCheck,
+        Some('N') => SignatureValidity::None,
+        _ => SignatureValidity::CannotCheck,
+    };
+    SignatureStatus {
+        validity,
+        signer: non_empty_text(fields[1]),
+        key: non_empty_text(fields[2]),
+        fingerprint: non_empty_text(fields[3].trim_end_matches(['\n', '\r'])),
+    }
+}
+
+/// Verify and read the signature of one commit. Missing gpg/ssh binaries,
+/// non-zero git exits, timeouts, or malformed output all map to
+/// [`SignatureValidity::CannotCheck`] — never an error.
+pub fn signature(ctx: &RepositoryContext, oid: &Oid) -> SignatureStatus {
+    let format = "--format=%G?%x00%GS%x00%GK%x00%GF";
+    let Ok((code, out, stderr)) = GitCommand::read(&ctx.root, ["log", "-1", format, oid.as_str()])
+        .timeout(TIMEOUT_QUERY)
+        .run_unchecked()
+    else {
+        return SignatureStatus::unavailable();
+    };
+    if code != Some(0) || out.truncated {
+        return SignatureStatus::unavailable();
+    }
+    let status = parse_signature_output(&out.stdout);
+    if !stderr.trim().is_empty()
+        || (status.validity == SignatureValidity::None && commit_has_signature_header(ctx, oid))
+    {
+        // Git reports a failed gpg/ssh invocation either on stderr or as
+        // `%G?` = N while the commit still carries a signature header (for
+        // example a verifier that exits non-zero). A genuinely unsigned
+        // commit has neither a verifier error nor a signature header.
+        return SignatureStatus::unavailable();
+    }
+    status
+}
+
+fn commit_has_signature_header(ctx: &RepositoryContext, oid: &Oid) -> bool {
+    let Ok((code, out, _)) = GitCommand::read(&ctx.root, ["cat-file", "commit", oid.as_str()])
+        .timeout(TIMEOUT_QUERY)
+        .run_unchecked()
+    else {
+        return false;
+    };
+    if code != Some(0) || out.truncated {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        if line.is_empty() {
+            break;
+        }
+        if line.starts_with("gpgsig ") || line.starts_with("gpgsig-sha256 ") {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod signature_tests {
+    use super::*;
+
+    fn fields(code: &str, signer: &str, key: &str, fingerprint: &str) -> Vec<u8> {
+        format!("{code}\0{signer}\0{key}\0{fingerprint}\n").into_bytes()
+    }
+
+    #[test]
+    fn maps_every_git_validity_code() {
+        let cases = [
+            ("G", SignatureValidity::Good),
+            ("B", SignatureValidity::Bad),
+            ("U", SignatureValidity::Unknown),
+            ("X", SignatureValidity::Expired),
+            ("Y", SignatureValidity::ExpiredKey),
+            ("R", SignatureValidity::Revoked),
+            ("E", SignatureValidity::CannotCheck),
+            ("N", SignatureValidity::None),
+            ("?", SignatureValidity::CannotCheck),
+        ];
+        for (code, expected) in cases {
+            let status = parse_signature_output(&fields(code, "", "", ""));
+            assert_eq!(status.validity, expected, "code {code}");
+        }
+    }
+
+    #[test]
+    fn parses_signer_key_fingerprint_and_malformed_output() {
+        let status = parse_signature_output(&fields("G", "Alice", "KEY123", "FP456"));
+        assert_eq!(status.validity, SignatureValidity::Good);
+        assert_eq!(status.signer.as_deref(), Some("Alice"));
+        assert_eq!(status.key.as_deref(), Some("KEY123"));
+        assert_eq!(status.fingerprint.as_deref(), Some("FP456"));
+        let unsigned = parse_signature_output(&fields("N", "", "", ""));
+        assert_eq!(unsigned.validity, SignatureValidity::None);
+        assert!(unsigned.signer.is_none());
+        assert_eq!(
+            parse_signature_output(b"garbage").validity,
+            SignatureValidity::CannotCheck
+        );
+    }
 }

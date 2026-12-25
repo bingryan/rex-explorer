@@ -19,7 +19,8 @@ use rex_explorer_core::git::branch::{
     self, BranchSource, DeleteBranchExpectation, MergeStrategy, RebaseOutcome,
 };
 use rex_explorer_core::git::commit::{
-    CommitDetail, CommitPage, LogQuery, log_page_with_cancel, show, validate_filter_date,
+    CommitDetail, CommitPage, LogQuery, SignatureStatus, log_page_with_cancel, show, signature,
+    validate_filter_date,
 };
 use rex_explorer_core::git::compare::{
     BranchCompare, BranchComparePage, BranchCompareQuery, CompareTarget, compare_changes,
@@ -1185,6 +1186,11 @@ pub enum ReadJob {
         repo: RepositoryContext,
         oid: Oid,
     },
+    CommitSignature {
+        generation: u64,
+        repo: RepositoryContext,
+        oid: Oid,
+    },
     Worktrees {
         generation: u64,
         repo: RepositoryContext,
@@ -1315,6 +1321,12 @@ pub enum ReadResult {
         repo_root: PathBuf,
         oid: Oid,
         result: Result<(CommitDetail, Vec<GitRef>), String>,
+    },
+    CommitSignature {
+        generation: u64,
+        repo_root: PathBuf,
+        oid: Oid,
+        result: SignatureStatus,
     },
     Worktrees {
         generation: u64,
@@ -1624,6 +1636,20 @@ fn run_read_job(job: ReadJob) -> ReadResult {
                 .map(|detail| (detail, refs(&repo).unwrap_or_default()))
                 .map_err(|error| error.to_string());
             ReadResult::CommitDetail {
+                generation,
+                repo_root,
+                oid,
+                result,
+            }
+        }
+        ReadJob::CommitSignature {
+            generation,
+            repo,
+            oid,
+        } => {
+            let repo_root = repo.root.clone();
+            let result = signature(&repo, &oid);
+            ReadResult::CommitSignature {
                 generation,
                 repo_root,
                 oid,

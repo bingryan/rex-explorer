@@ -7,7 +7,7 @@
 //! through [`sanitize_terminal_line`] before any styling is added.
 
 use rex_explorer_core::git::blame::BlameLine;
-use rex_explorer_core::git::commit::{CommitDetail, GitCommit};
+use rex_explorer_core::git::commit::{CommitDetail, GitCommit, SignatureStatus, SignatureValidity};
 use rex_explorer_core::git::compare::BranchCompare;
 use rex_explorer_core::git::in_progress::InProgressKind;
 use rex_explorer_core::git::patch::{LineRef, PatchSource, WholeFileReason};
@@ -3562,6 +3562,49 @@ fn format_date(timestamp: i64) -> String {
         .unwrap_or_default()
 }
 
+/// Colour role for one Commit Detail signature label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignatureTone {
+    Ok,
+    Error,
+    Warn,
+    Muted,
+}
+
+/// Author-line signature label and colour role; `None` for unsigned commits.
+pub fn signature_summary(status: &SignatureStatus) -> Option<(String, SignatureTone)> {
+    match status.validity {
+        SignatureValidity::Good => {
+            let signer = status
+                .signer
+                .as_deref()
+                .map(sanitize_terminal_line)
+                .filter(|signer| !signer.is_empty());
+            let label = match signer {
+                Some(signer) => format!("signature: Good ({signer})"),
+                None => "signature: Good".to_string(),
+            };
+            Some((label, SignatureTone::Ok))
+        }
+        SignatureValidity::Bad => Some(("signature: Bad".to_string(), SignatureTone::Error)),
+        SignatureValidity::Unknown => Some((
+            "signature: unknown validity".to_string(),
+            SignatureTone::Warn,
+        )),
+        SignatureValidity::Expired => Some(("signature: expired".to_string(), SignatureTone::Warn)),
+        SignatureValidity::ExpiredKey => {
+            Some(("signature: expired key".to_string(), SignatureTone::Warn))
+        }
+        SignatureValidity::Revoked => {
+            Some(("signature: revoked".to_string(), SignatureTone::Error))
+        }
+        SignatureValidity::CannotCheck => {
+            Some(("signature: unavailable".to_string(), SignatureTone::Muted))
+        }
+        SignatureValidity::None => None,
+    }
+}
+
 fn skips_head_chip(refs: &[&GitRef], git_ref: &GitRef) -> bool {
     git_ref.kind == RefKind::Head
         && refs
@@ -4905,6 +4948,18 @@ fn commit_body(
             push_fitted(palette, &mut meta, &mut used, width, &date, Style::Meta);
             push_fitted(palette, &mut meta, &mut used, width, " · ", Style::Meta);
             push_fitted(palette, &mut meta, &mut used, width, &sha, Style::Sha);
+            if let Some(status) = &state.commit.signature.status
+                && let Some((label, tone)) = signature_summary(status)
+            {
+                let style = match tone {
+                    SignatureTone::Ok => Style::Notice(NoticeKind::Success),
+                    SignatureTone::Error => Style::Notice(NoticeKind::Error),
+                    SignatureTone::Warn => Style::Notice(NoticeKind::Waiting),
+                    SignatureTone::Muted => Style::Meta,
+                };
+                push_fitted(palette, &mut meta, &mut used, width, "  ", Style::Meta);
+                push_fitted(palette, &mut meta, &mut used, width, &label, style);
+            }
             if let Some(link) = state.agent.commits.get(&detail.commit.id) {
                 push_fitted(palette, &mut meta, &mut used, width, "  ", Style::Meta);
                 let remaining = width.saturating_sub(used);
@@ -6918,7 +6973,9 @@ mod tests {
         ChangesFilter, ChangesSide, ChangesState, DiffPreview, GitWorkspaceState, GraphFilter,
         Side, ViewState,
     };
-    use rex_explorer_core::git::commit::{CommitDetail, CommitPage, GitCommit};
+    use rex_explorer_core::git::commit::{
+        CommitDetail, CommitPage, GitCommit, SignatureStatus, SignatureValidity,
+    };
     use rex_explorer_core::git::compare::CompareTarget;
     use rex_explorer_core::git::conflict::{ConflictEntry, ConflictKind, SideLabels};
     use rex_explorer_core::git::diff::{DiffPair, DiffSide};
@@ -7948,6 +8005,72 @@ mod tests {
             graph_row_at(&state, rows, GRAPH_LIST_START + 1),
             Some(graph_oid('a'))
         );
+    }
+
+    #[test]
+    fn signature_labels_map_validity_and_render_on_author_line() {
+        let status = |validity, signer: Option<&str>| SignatureStatus {
+            validity,
+            signer: signer.map(str::to_string),
+            key: None,
+            fingerprint: None,
+        };
+        assert_eq!(
+            signature_summary(&status(SignatureValidity::Good, Some("Alice"))),
+            Some(("signature: Good (Alice)".into(), SignatureTone::Ok))
+        );
+        assert_eq!(
+            signature_summary(&status(SignatureValidity::Good, None)),
+            Some(("signature: Good".into(), SignatureTone::Ok))
+        );
+        assert_eq!(
+            signature_summary(&status(SignatureValidity::Bad, None)),
+            Some(("signature: Bad".into(), SignatureTone::Error))
+        );
+        assert_eq!(
+            signature_summary(&status(SignatureValidity::Unknown, None)),
+            Some(("signature: unknown validity".into(), SignatureTone::Warn))
+        );
+        assert_eq!(
+            signature_summary(&status(SignatureValidity::Expired, None)),
+            Some(("signature: expired".into(), SignatureTone::Warn))
+        );
+        assert_eq!(
+            signature_summary(&status(SignatureValidity::ExpiredKey, None)),
+            Some(("signature: expired key".into(), SignatureTone::Warn))
+        );
+        assert_eq!(
+            signature_summary(&status(SignatureValidity::Revoked, None)),
+            Some(("signature: revoked".into(), SignatureTone::Error))
+        );
+        assert_eq!(
+            signature_summary(&status(SignatureValidity::CannotCheck, None)),
+            Some(("signature: unavailable".into(), SignatureTone::Muted))
+        );
+        assert_eq!(
+            signature_summary(&status(SignatureValidity::None, None)),
+            None
+        );
+
+        let mut state = commit_detail_state(
+            graph_commit('c', &[], "signed commit", 1_704_067_200),
+            vec![],
+        );
+        state.commit.signature.status = Some(status(SignatureValidity::Good, Some("Alice")));
+        let frame = render_frame(&state, 100, 20, true);
+        let rows = rows_of(&frame);
+        let meta = strip_ansi(rows[COMMIT_META_ROW]);
+        assert!(meta.contains("signature: Good (Alice)"), "{meta}");
+        assert!(
+            rows[COMMIT_META_ROW].contains("\x1b[32m"),
+            "Good uses the ok colour: {:?}",
+            rows[COMMIT_META_ROW]
+        );
+
+        state.commit.signature.status = Some(status(SignatureValidity::CannotCheck, None));
+        let frame = render_frame(&state, 100, 20, true);
+        let meta = strip_ansi(rows_of(&frame)[COMMIT_META_ROW]);
+        assert!(meta.contains("signature: unavailable"), "{meta}");
     }
 
     fn commit_detail_state(commit: GitCommit, files: Vec<FileChange>) -> GitWorkspaceState {

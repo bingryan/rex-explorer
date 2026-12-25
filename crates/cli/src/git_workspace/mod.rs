@@ -3506,6 +3506,7 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
     let mut loaded_diff: Option<DiffKey> = None;
     let mut submitted_graph: Option<(u64, usize)> = None;
     let mut submitted_commit: Option<(u64, Oid)> = None;
+    let mut submitted_signature: Option<(u64, Oid)> = None;
     let mut submitted_compare: Option<(u64, Oid, CompareTarget)> = None;
     let mut submitted_operation: Option<u64> = None;
     let mut submitted_amend: Option<u64> = None;
@@ -3734,9 +3735,30 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                         repo: state.repo.clone(),
                         oid: target_id.clone(),
                     }) {
-                        submitted_commit = Some((generation, target_id));
+                        submitted_commit = Some((generation, target_id.clone()));
                         state.commit.loading = true;
                         state.commit.error = None;
+                        query_redraw = true;
+                    }
+                }
+                let signature_same = state.commit.signature.oid.as_ref() == Some(&target_id)
+                    && state.commit.signature.generation == Some(state.generation);
+                if !signature_same
+                    && submitted_signature.as_ref() != Some(&(state.generation, target_id.clone()))
+                {
+                    let generation = state.generation;
+                    if reader.submit(ops::ReadJob::CommitSignature {
+                        generation,
+                        repo: state.repo.clone(),
+                        oid: target_id.clone(),
+                    }) {
+                        submitted_signature = Some((generation, target_id.clone()));
+                        if state.commit.signature.oid.as_ref() != Some(&target_id) {
+                            state.commit.signature = state::SignatureState::default();
+                        }
+                        state.commit.signature.oid = Some(target_id);
+                        state.commit.signature.loading = true;
+                        state.commit.signature.generation = None;
                         query_redraw = true;
                     }
                 }
@@ -4431,6 +4453,29 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                             query_redraw = true;
                         }
                     }
+                }
+                ops::ReadResult::CommitSignature {
+                    generation,
+                    repo_root,
+                    oid,
+                    result,
+                } => {
+                    if submitted_signature.as_ref() == Some(&(generation, oid.clone())) {
+                        submitted_signature = None;
+                    }
+                    if generation != state.generation || repo_root != state.repo.root {
+                        continue;
+                    }
+                    if !matches!(&state.view, ViewState::Commit { id, .. } if id == &oid) {
+                        continue;
+                    }
+                    state.commit.signature = state::SignatureState {
+                        oid: Some(oid),
+                        loading: false,
+                        status: Some(result),
+                        generation: Some(generation),
+                    };
+                    query_redraw = true;
                 }
                 ops::ReadResult::AmendStatus {
                     generation,
