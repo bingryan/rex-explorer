@@ -384,8 +384,9 @@ fn head_oid_at(root: &Path) -> Option<Oid> {
     Oid::new(String::from_utf8_lossy(&out.stdout).trim()).ok()
 }
 
-/// Reachable commits from HEAD, capped so reconciliation stays bounded.
-fn reachable_commits(root: &Path) -> Option<HashSet<String>> {
+/// Reachable commits from HEAD, newest first, capped so reconciliation stays
+/// bounded.
+fn reachable_commits(root: &Path) -> Option<Vec<String>> {
     let out = GitCommand::read(root, ["rev-list", "--max-count=5001", "HEAD"])
         .timeout(TIMEOUT_QUERY)
         .max_stdout(RECONCILE_MAX_LOG_BYTES)
@@ -394,7 +395,7 @@ fn reachable_commits(root: &Path) -> Option<HashSet<String>> {
     if out.truncated {
         return None;
     }
-    let mut reachable = HashSet::new();
+    let mut reachable = Vec::new();
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         let line = line.trim();
         if line.is_empty() {
@@ -404,7 +405,7 @@ fn reachable_commits(root: &Path) -> Option<HashSet<String>> {
         if reachable.len() >= RECONCILE_MAX_REACHABLE {
             return None;
         }
-        reachable.insert(oid.as_str().to_string());
+        reachable.push(oid.as_str().to_string());
     }
     Some(reachable)
 }
@@ -432,28 +433,246 @@ fn parse_patch_ids(stdout: &[u8]) -> HashMap<String, Vec<String>> {
     map
 }
 
+enum PatchLogResult {
+    Ids(HashMap<String, Vec<String>>),
+    Truncated,
+    Failed,
+}
+
 /// `git log --no-merges -p` for `extra` piped into `git patch-id --stable`.
-fn patch_ids_for_log(root: &Path, extra: &[String]) -> Option<HashMap<String, Vec<String>>> {
-    let out = GitCommand::read(root, ["log", "--no-merges", "-p", "--format=commit %H"])
+fn patch_ids_for_log(root: &Path, extra: &[String]) -> PatchLogResult {
+    let out = match GitCommand::read(root, ["log", "--no-merges", "-p", "--format=commit %H"])
         .args(extra.iter().map(String::as_str))
         .timeout(TIMEOUT_QUERY)
         .max_stdout(RECONCILE_MAX_LOG_BYTES)
         .run()
-        .ok()?;
+    {
+        Ok(out) => out,
+        Err(_) => return PatchLogResult::Failed,
+    };
     if out.truncated {
-        return None;
+        return PatchLogResult::Truncated;
     }
     note_patch_id_call();
-    let patch = GitCommand::read(root, ["patch-id", "--stable"])
+    let patch = match GitCommand::read(root, ["patch-id", "--stable"])
         .stdin(out.stdout)
         .timeout(TIMEOUT_QUERY)
         .max_stdout(RECONCILE_MAX_LOG_BYTES)
         .run()
-        .ok()?;
+    {
+        Ok(patch) => patch,
+        Err(_) => return PatchLogResult::Failed,
+    };
     if patch.truncated {
-        return None;
+        return PatchLogResult::Truncated;
     }
-    Some(parse_patch_ids(&patch.stdout))
+    PatchLogResult::Ids(parse_patch_ids(&patch.stdout))
+}
+
+struct CollectedPatchIds {
+    ids: HashMap<String, Vec<String>>,
+    complete: bool,
+}
+
+fn push_split(queue: &mut VecDeque<Vec<String>>, chunk: Vec<String>) {
+    let mid = chunk.len() / 2;
+    queue.push_front(chunk[mid..].to_vec());
+    queue.push_front(chunk[..mid].to_vec());
+}
+
+/// Walk `shas` through `--no-walk` log batches, halving any batch whose log
+/// output exceeds the cap. A single commit over the cap is skipped; a command
+/// failure for a single reachable commit leaves the map incomplete.
+fn collect_patch_ids(
+    root: &Path,
+    shas: &[String],
+    deadline: Instant,
+    strict_failures: bool,
+) -> CollectedPatchIds {
+    let mut queue: VecDeque<Vec<String>> = shas
+        .chunks(RECONCILE_BATCH_SIZE)
+        .map(|chunk| chunk.to_vec())
+        .collect();
+    let mut ids: HashMap<String, Vec<String>> = HashMap::new();
+    while let Some(chunk) = queue.pop_front() {
+        if Instant::now() >= deadline {
+            return CollectedPatchIds {
+                ids,
+                complete: false,
+            };
+        }
+        let mut extra = Vec::with_capacity(chunk.len() + 1);
+        extra.push("--no-walk".to_string());
+        extra.extend(chunk.iter().cloned());
+        match patch_ids_for_log(root, &extra) {
+            PatchLogResult::Ids(part) => {
+                for (patch_id, shas) in part {
+                    ids.entry(patch_id).or_default().extend(shas);
+                }
+            }
+            PatchLogResult::Truncated if chunk.len() > 1 => push_split(&mut queue, chunk),
+            PatchLogResult::Failed if strict_failures => {
+                return CollectedPatchIds {
+                    ids,
+                    complete: false,
+                };
+            }
+            PatchLogResult::Failed if chunk.len() > 1 => push_split(&mut queue, chunk),
+            PatchLogResult::Truncated | PatchLogResult::Failed => {}
+        }
+    }
+    CollectedPatchIds {
+        ids,
+        complete: Instant::now() < deadline,
+    }
+}
+
+/// Resolve every stored row that has no `block_id` yet against known panes.
+fn resolve_unattributed(db: &Database, state: &AgentSyncState, links: &[PaneLink]) -> Result<bool> {
+    let repo = db.agent_repo();
+    let unresolved = repo
+        .all_commits()?
+        .into_iter()
+        .filter(|row| row.block_id.is_none())
+        .collect::<Vec<_>>();
+    let mut resolved_any = false;
+    for row in unresolved {
+        let Some(oid) = Oid::new(&row.sha).ok() else {
+            continue;
+        };
+        let mut witnesses: Vec<CommitWitness> = state
+            .witnesses
+            .values()
+            .filter(|witness| {
+                witness.sha == oid && witness.repo_root.to_string_lossy() == row.repo_root
+            })
+            .cloned()
+            .collect();
+        if witnesses.is_empty() {
+            let cwd = Path::new(&row.cwd);
+            let worktree_path = locate_worktree(cwd)
+                .map(|location| location.root)
+                .unwrap_or_else(|| PathBuf::from(&row.cwd));
+            witnesses.push(CommitWitness {
+                agent: row.agent.clone(),
+                session_id: row.session_id.clone(),
+                cwd: PathBuf::from(&row.cwd),
+                repo_root: PathBuf::from(&row.repo_root),
+                worktree_path,
+                sha: oid.clone(),
+                branch: row.branch.clone(),
+                recorded_at: row.recorded_at.max(0) as u64,
+                line_ordinal: row.line_ordinal.max(0) as u64,
+            });
+        }
+        if let Some(attribution) = attribution_for(&oid, &witnesses, links)
+            && repo.resolve_pane(&row.repo_root, &row.sha, &attribution.block_id)?
+        {
+            resolved_any = true;
+        }
+    }
+    Ok(resolved_any)
+}
+
+fn reconcile_aliases_with_deadline(db: &Database, deadline: Instant) -> Result<usize> {
+    let repo = db.agent_repo();
+    let rows = repo.all_commits()?;
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let mut by_repo: BTreeMap<String, Vec<AgentCommit>> = BTreeMap::new();
+    for row in rows {
+        if row.alias_of.is_none() {
+            by_repo.entry(row.repo_root.clone()).or_default().push(row);
+        }
+    }
+    let mut aliased = 0usize;
+    for (repo_root, source_rows) in by_repo {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let root = Path::new(&repo_root);
+        let Some(head) = head_oid_at(root) else {
+            continue;
+        };
+        let marker_key = format!("{RECONCILE_HEAD_KEY_PREFIX}{repo_root}");
+        if repo.meta_get(&marker_key)?.as_deref() == Some(head.as_str()) {
+            continue;
+        }
+        let Some(reachable) = reachable_commits(root) else {
+            continue;
+        };
+        let reachable_set: HashSet<&str> = reachable.iter().map(String::as_str).collect();
+        let unmatched: Vec<&AgentCommit> = source_rows
+            .iter()
+            .filter(|row| !reachable_set.contains(row.sha.as_str()) && Oid::new(&row.sha).is_ok())
+            .collect();
+        if unmatched.is_empty() {
+            if Instant::now() < deadline {
+                repo.meta_set(&marker_key, head.as_str())?;
+            }
+            continue;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        let reachable_patch_ids = collect_patch_ids(root, &reachable, deadline, true);
+        if !reachable_patch_ids.complete {
+            continue;
+        }
+        let reach_pids = reachable_patch_ids.ids;
+        let mut source_by_sha: HashMap<&str, &AgentCommit> = HashMap::new();
+        for row in &unmatched {
+            source_by_sha.insert(row.sha.as_str(), row);
+        }
+        let mut witness_shas: Vec<String> =
+            source_by_sha.keys().map(|sha| (*sha).to_string()).collect();
+        witness_shas.sort();
+        let witness_patch_ids = collect_patch_ids(root, &witness_shas, deadline, false);
+        if !witness_patch_ids.complete {
+            continue;
+        }
+        let mut matched: Vec<(String, Vec<String>)> = witness_patch_ids.ids.into_iter().collect();
+        matched.sort_by(|left, right| left.0.cmp(&right.0));
+        for (patch_id, witness_shas) in matched {
+            if witness_shas.len() != 1 {
+                continue;
+            }
+            let Some(reach_shas) = reach_pids.get(&patch_id) else {
+                continue;
+            };
+            if reach_shas.len() != 1 {
+                continue;
+            }
+            let Some(source) = source_by_sha.get(witness_shas[0].as_str()) else {
+                continue;
+            };
+            let alias = AgentCommit {
+                repo_root: source.repo_root.clone(),
+                sha: reach_shas[0].clone(),
+                agent: source.agent.clone(),
+                session_id: source.session_id.clone(),
+                block_id: None,
+                cwd: source.cwd.clone(),
+                branch: source.branch.clone(),
+                recorded_at: source.recorded_at,
+                line_ordinal: source.line_ordinal,
+                alias_of: Some(source.sha.clone()),
+            };
+            if repo.record_alias(&alias)? {
+                aliased += 1;
+            }
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        repo.meta_set(&marker_key, head.as_str())?;
+    }
+    Ok(aliased)
+}
+
+fn reconcile_aliases(db: &Database) -> Result<usize> {
+    reconcile_aliases_with_deadline(db, Instant::now() + RECONCILE_DEADLINE)
 }
 
 /// Scan transcripts (one bounded scan pass), record observed panes, insert
@@ -517,180 +736,6 @@ fn sync_transcripts_with_limits(
         && let Ok(saved) = raw.parse::<u64>()
     {
         state.fingerprint = Some(saved);
-    }
-    /// Resolve every stored row that has no `block_id` yet against known panes.
-    fn resolve_unattributed(
-        db: &Database,
-        state: &AgentSyncState,
-        links: &[PaneLink],
-    ) -> Result<bool> {
-        let repo = db.agent_repo();
-        let unresolved = repo
-            .all_commits()?
-            .into_iter()
-            .filter(|row| row.block_id.is_none())
-            .collect::<Vec<_>>();
-        let mut resolved_any = false;
-        for row in unresolved {
-            let Some(oid) = Oid::new(&row.sha).ok() else {
-                continue;
-            };
-            let mut witnesses: Vec<CommitWitness> = state
-                .witnesses
-                .values()
-                .filter(|witness| {
-                    witness.sha == oid && witness.repo_root.to_string_lossy() == row.repo_root
-                })
-                .cloned()
-                .collect();
-            if witnesses.is_empty() {
-                let cwd = Path::new(&row.cwd);
-                let worktree_path = locate_worktree(cwd)
-                    .map(|location| location.root)
-                    .unwrap_or_else(|| PathBuf::from(&row.cwd));
-                witnesses.push(CommitWitness {
-                    agent: row.agent.clone(),
-                    session_id: row.session_id.clone(),
-                    cwd: PathBuf::from(&row.cwd),
-                    repo_root: PathBuf::from(&row.repo_root),
-                    worktree_path,
-                    sha: oid.clone(),
-                    branch: row.branch.clone(),
-                    recorded_at: row.recorded_at.max(0) as u64,
-                    line_ordinal: row.line_ordinal.max(0) as u64,
-                });
-            }
-            if let Some(attribution) = attribution_for(&oid, &witnesses, links)
-                && repo.resolve_pane(&row.repo_root, &row.sha, &attribution.block_id)?
-            {
-                resolved_any = true;
-            }
-        }
-        Ok(resolved_any)
-    }
-
-    fn reconcile_aliases(db: &Database) -> Result<usize> {
-        let repo = db.agent_repo();
-        let rows = repo.all_commits()?;
-        if rows.is_empty() {
-            return Ok(0);
-        }
-        let mut by_repo: BTreeMap<String, Vec<AgentCommit>> = BTreeMap::new();
-        for row in rows {
-            if row.alias_of.is_none() {
-                by_repo.entry(row.repo_root.clone()).or_default().push(row);
-            }
-        }
-        let deadline = Instant::now() + RECONCILE_DEADLINE;
-        let mut aliased = 0usize;
-        for (repo_root, source_rows) in by_repo {
-            if Instant::now() >= deadline {
-                break;
-            }
-            let root = Path::new(&repo_root);
-            let Some(head) = head_oid_at(root) else {
-                continue;
-            };
-            let marker_key = format!("{RECONCILE_HEAD_KEY_PREFIX}{repo_root}");
-            if repo.meta_get(&marker_key)?.as_deref() == Some(head.as_str()) {
-                continue;
-            }
-            let Some(reachable) = reachable_commits(root) else {
-                continue;
-            };
-            let unmatched: Vec<&AgentCommit> = source_rows
-                .iter()
-                .filter(|row| !reachable.contains(row.sha.as_str()) && Oid::new(&row.sha).is_ok())
-                .collect();
-            if unmatched.is_empty() {
-                if Instant::now() < deadline {
-                    repo.meta_set(&marker_key, head.as_str())?;
-                }
-                continue;
-            }
-            if Instant::now() >= deadline {
-                break;
-            }
-            let Some(reach_pids) =
-                patch_ids_for_log(root, &["--max-count=5000".to_string(), "HEAD".to_string()])
-            else {
-                continue;
-            };
-            let mut source_by_sha: HashMap<&str, &AgentCommit> = HashMap::new();
-            for row in &unmatched {
-                source_by_sha.insert(row.sha.as_str(), row);
-            }
-            let mut shas: Vec<String> =
-                source_by_sha.keys().map(|sha| (*sha).to_string()).collect();
-            shas.sort();
-            let mut queue: VecDeque<Vec<String>> = shas
-                .chunks(RECONCILE_BATCH_SIZE)
-                .map(|chunk| chunk.to_vec())
-                .collect();
-            let mut witness_pids: HashMap<String, Vec<String>> = HashMap::new();
-            let mut incomplete = false;
-            while let Some(chunk) = queue.pop_front() {
-                if Instant::now() >= deadline {
-                    incomplete = true;
-                    break;
-                }
-                let mut extra = Vec::with_capacity(chunk.len() + 1);
-                extra.push("--no-walk".to_string());
-                extra.extend(chunk.iter().cloned());
-                match patch_ids_for_log(root, &extra) {
-                    Some(map) => {
-                        for (patch_id, shas) in map {
-                            witness_pids.entry(patch_id).or_default().extend(shas);
-                        }
-                    }
-                    None if chunk.len() > 1 => {
-                        let mid = chunk.len() / 2;
-                        queue.push_front(chunk[mid..].to_vec());
-                        queue.push_front(chunk[..mid].to_vec());
-                    }
-                    None => {}
-                }
-            }
-            if incomplete || Instant::now() >= deadline {
-                continue;
-            }
-            let mut matched: Vec<(String, Vec<String>)> = witness_pids.into_iter().collect();
-            matched.sort_by(|left, right| left.0.cmp(&right.0));
-            for (patch_id, witness_shas) in matched {
-                if witness_shas.len() != 1 {
-                    continue;
-                }
-                let Some(reach_shas) = reach_pids.get(&patch_id) else {
-                    continue;
-                };
-                if reach_shas.len() != 1 {
-                    continue;
-                }
-                let Some(source) = source_by_sha.get(witness_shas[0].as_str()) else {
-                    continue;
-                };
-                let alias = AgentCommit {
-                    repo_root: source.repo_root.clone(),
-                    sha: reach_shas[0].clone(),
-                    agent: source.agent.clone(),
-                    session_id: source.session_id.clone(),
-                    block_id: None,
-                    cwd: source.cwd.clone(),
-                    branch: source.branch.clone(),
-                    recorded_at: source.recorded_at,
-                    line_ordinal: source.line_ordinal,
-                    alias_of: Some(source.sha.clone()),
-                };
-                if repo.record_alias(&alias)? {
-                    aliased += 1;
-                }
-            }
-            if Instant::now() >= deadline {
-                break;
-            }
-            repo.meta_set(&marker_key, head.as_str())?;
-        }
-        Ok(aliased)
     }
     let scan_before = state.scan.to_json();
     let step = scan_new_witnesses(state, roots, limits);
@@ -2763,5 +2808,131 @@ mod tests {
         assert_eq!(row.agent, "claude");
         assert_eq!(row.session_id, "main-real");
         assert_eq!(row.branch.as_deref(), Some("main"));
+    }
+
+    fn commit_large_file(cwd: &Path, name: &str, index: usize, message: &str) -> String {
+        let line = format!("{index:04} {}\n", "x".repeat(120));
+        let content = line.repeat(5_600);
+        std::fs::write(cwd.join(name), content).unwrap();
+        git(cwd, &["add", name]);
+        git(cwd, &["commit", "-qm", message]);
+        let out = std::process::Command::new("git")
+            .args(["-C", &cwd.display().to_string(), "rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn reachable_log_over_batch_cap_is_halved_and_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        git_init(&repo);
+        git(&repo, &["config", "user.email", "a@b"]);
+        git(&repo, &["config", "user.name", "A"]);
+        commit_file(&repo, "base.txt", "base\n", "base");
+        let base_branch = current_branch(&repo);
+        git(&repo, &["checkout", "-q", "-b", "topic"]);
+        let branch_sha = commit_file(&repo, "feature.txt", "feature\n", "branch feature");
+        git(&repo, &["checkout", "-q", &base_branch]);
+        for index in 0..8 {
+            commit_large_file(
+                &repo,
+                &format!("big-{index}.txt"),
+                index,
+                &format!("big {index}"),
+            );
+        }
+        let main_sha = commit_file(&repo, "feature.txt", "feature\n", "squash feature");
+
+        let raw = std::process::Command::new("git")
+            .args([
+                "-C",
+                &repo.display().to_string(),
+                "log",
+                "--no-merges",
+                "-p",
+                "--format=commit %H",
+                "HEAD",
+            ])
+            .output()
+            .unwrap();
+        assert!(raw.status.success());
+        assert!(
+            raw.stdout.len() > RECONCILE_MAX_LOG_BYTES,
+            "fixture reachable log is {} bytes, must exceed cap {}",
+            raw.stdout.len(),
+            RECONCILE_MAX_LOG_BYTES
+        );
+
+        let repo_root = locate_worktree(&repo)
+            .unwrap()
+            .common_dir
+            .display()
+            .to_string();
+        let roots = roots(dir.path());
+        let db = open_test_db(dir.path());
+        record_source(
+            &db,
+            &repo_root,
+            &repo,
+            &branch_sha,
+            "sess-branch",
+            "topic",
+            100,
+        );
+        reset_patch_id_call_count();
+        let mut state = AgentSyncState::new();
+        let outcome = sync_transcripts(&db, &roots, &mut state, None, 100).unwrap();
+        assert!(
+            patch_id_call_count() > 1,
+            "reachable batches must be halved before patch-id"
+        );
+        assert_eq!(outcome.aliased, 1);
+        let alias = db
+            .agent_repo()
+            .attribution(&repo_root, &main_sha)
+            .unwrap()
+            .unwrap();
+        assert_eq!(alias.alias_of.as_deref(), Some(branch_sha.as_str()));
+        let marker_key = format!("{RECONCILE_HEAD_KEY_PREFIX}{repo_root}");
+        assert_eq!(
+            db.agent_repo().meta_get(&marker_key).unwrap().as_deref(),
+            Some(main_sha.as_str())
+        );
+    }
+
+    #[test]
+    fn incomplete_reconciliation_leaves_no_head_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let fx = squash_fixture(dir.path());
+        let db = open_test_db(dir.path());
+        record_source(
+            &db,
+            &fx.repo_root,
+            &fx.repo,
+            &fx.branch_sha,
+            "sess-branch",
+            "topic",
+            100,
+        );
+        let marker_key = format!("{RECONCILE_HEAD_KEY_PREFIX}{}", fx.repo_root);
+        let incomplete = reconcile_aliases_with_deadline(&db, Instant::now()).unwrap();
+        assert_eq!(incomplete, 0);
+        assert_eq!(db.agent_repo().meta_get(&marker_key).unwrap(), None);
+        assert!(
+            db.agent_repo()
+                .attribution(&fx.repo_root, &fx.main_sha)
+                .unwrap()
+                .is_none()
+        );
+
+        let complete = reconcile_aliases(&db).unwrap();
+        assert_eq!(complete, 1);
+        assert_eq!(
+            db.agent_repo().meta_get(&marker_key).unwrap().as_deref(),
+            Some(fx.main_sha.as_str())
+        );
     }
 }
