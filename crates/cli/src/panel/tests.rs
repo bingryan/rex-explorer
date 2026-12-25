@@ -6682,18 +6682,19 @@ fn file_menu_job_maps_rows_and_menu_entries_follow_kind_and_ignore_state() {
     .expect("notes file is in the repo");
     match &notes {
         NativeMenuJob::File {
-            repo_root,
-            path,
             is_dir,
+            is_symlink,
             ignored,
+            ignore: Some(ignore_target),
             ..
         } => {
-            assert_eq!(repo_root, &canonical_root);
+            assert_eq!(ignore_target.repo_root, canonical_root);
             assert_eq!(
-                path,
-                &rex_explorer_core::git::repo::RepoPath::new("notes.txt").unwrap()
+                ignore_target.path,
+                rex_explorer_core::git::repo::RepoPath::new("notes.txt").unwrap()
             );
             assert!(!is_dir);
+            assert!(!is_symlink);
             assert!(!ignored);
         }
         other => panic!("expected File job, got {other:?}"),
@@ -6702,7 +6703,8 @@ fn file_menu_job_maps_rows_and_menu_entries_follow_kind_and_ignore_state() {
         items.iter().map(|item| item.title.clone()).collect()
     };
     let notes_items = file_menu_items(
-        &rex_explorer_core::git::repo::RepoPath::new("notes.txt").unwrap(),
+        Some(&rex_explorer_core::git::repo::RepoPath::new("notes.txt").unwrap()),
+        false,
         false,
         false,
     );
@@ -6718,6 +6720,7 @@ fn file_menu_job_maps_rows_and_menu_entries_follow_kind_and_ignore_state() {
     );
     let notes_options = file_ignore_options(
         &rex_explorer_core::git::repo::RepoPath::new("notes.txt").unwrap(),
+        false,
         false,
         false,
     );
@@ -6739,11 +6742,11 @@ fn file_menu_job_maps_rows_and_menu_entries_follow_kind_and_ignore_state() {
     );
 
     // A directory offers only "this folder"; a file without an extension has
-    // no "all *.ext" option; an ignored file hides the add entries entirely;
-    // an ignored directory keeps only its "this folder" choice.
+    // no "all *.ext" option; any ignored row hides the add entries entirely.
     let dir_options = file_ignore_options(
         &rex_explorer_core::git::repo::RepoPath::new("docs").unwrap(),
         true,
+        false,
         false,
     );
     assert_eq!(
@@ -6760,6 +6763,7 @@ fn file_menu_job_maps_rows_and_menu_entries_follow_kind_and_ignore_state() {
         &rex_explorer_core::git::repo::RepoPath::new("Makefile").unwrap(),
         false,
         false,
+        false,
     );
     assert_eq!(no_ext.len(), 1);
     assert_eq!(
@@ -6767,24 +6771,26 @@ fn file_menu_job_maps_rows_and_menu_entries_follow_kind_and_ignore_state() {
         rex_explorer_core::git::ignore::IgnoreKind::File
     );
     let ignored_file = file_menu_items(
-        &rex_explorer_core::git::repo::RepoPath::new("secret.txt").unwrap(),
+        Some(&rex_explorer_core::git::repo::RepoPath::new("secret.txt").unwrap()),
+        false,
         false,
         true,
     );
     assert_eq!(labels(&ignored_file), vec!["Open", "Copy path", "Cancel"]);
     let ignored_dir = file_menu_items(
-        &rex_explorer_core::git::repo::RepoPath::new("cache").unwrap(),
+        Some(&rex_explorer_core::git::repo::RepoPath::new("cache").unwrap()),
         true,
+        false,
         true,
     );
-    assert!(labels(&ignored_dir).contains(&"Add to .gitignore…".to_string()));
+    assert_eq!(labels(&ignored_dir), vec!["Open", "Copy path", "Cancel"]);
     let ignored_dir_options = file_ignore_options(
         &rex_explorer_core::git::repo::RepoPath::new("cache").unwrap(),
         true,
+        false,
         true,
     );
-    assert_eq!(ignored_dir_options.len(), 1);
-    assert_eq!(ignored_dir_options[0].1, "This folder");
+    assert!(ignored_dir_options.is_empty());
 
     assert!(
         file_menu_job_for_target(
@@ -6838,19 +6844,40 @@ fn ignore_cache_rebuilds_and_dims_the_row_after_a_gitignore_write() {
 }
 
 #[test]
-fn file_menu_is_hidden_outside_a_git_repo() {
+fn file_menu_outside_a_git_repo_keeps_open_and_copy_path() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("notes.txt"), "x\n").unwrap();
     let model = files_panel_model(dir.path().to_path_buf(), &HashSet::new());
+    let job = file_menu_job_for_target(
+        &PanelTarget::File {
+            rel: "notes.txt".into(),
+            is_dir: false,
+        },
+        &model,
+    )
+    .expect("files row keeps its menu outside a repository");
+    match job {
+        NativeMenuJob::File {
+            rel,
+            is_dir,
+            is_symlink,
+            ignore,
+            ..
+        } => {
+            assert_eq!(rel, "notes.txt");
+            assert!(!is_dir);
+            assert!(!is_symlink);
+            assert!(ignore.is_none());
+        }
+        other => panic!("expected File job, got {other:?}"),
+    }
+    let items = file_menu_items(None, false, false, false);
     assert_eq!(
-        file_menu_job_for_target(
-            &PanelTarget::File {
-                rel: "notes.txt".into(),
-                is_dir: false,
-            },
-            &model
-        ),
-        None
+        items
+            .iter()
+            .map(|item| item.title.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Open", "Copy path", "Cancel"]
     );
 }
 

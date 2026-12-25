@@ -812,10 +812,14 @@ slot's padding stays uncoloured (no filled/reversed hover box).
   without color show no distinction. Right-clicking a file or directory row
   (or pressing `m` on the selected row) opens a native Rex picker: Open,
   Add to .gitignore…, Add to local exclude…, and Copy path. The ignore entries
-  appear only inside a Git work tree; dimmed/ignored files hide them, and an
-  ignored directory keeps only the `This folder` choice. The second picker
-  offers `This file` (plus `All *.ext` when the basename has an extension)
-  for files and `This folder` for directories. The sidebar never writes Git
+  appear only inside a Git work tree (the menu itself stays available without
+  one, with just Open and Copy path); dimmed/ignored rows hide them, and rows
+  whose path passes through a symlinked directory hide them too. Rows inside a
+  nested repository target that repository. The second picker offers
+  `This file` (plus `All *.ext` when the basename has an extension) for files
+  and `This folder` for directories; a symlink row always offers only
+  `This file` (no trailing slash, even when it points at a directory). The
+  sidebar never writes Git
   state: the choice routes a `NavigateTarget::AddIgnore` request to the Git
   workspace over its control socket, which appends the rule under the
   repository lock and shows the notice (`Added /a.txt to .gitignore`, an

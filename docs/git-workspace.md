@@ -127,8 +127,9 @@ Actions: **Stage**, **Unstage**, **Discard…**, **Commit…**, **Amend…**,
   `/a/\[x].txt`). The notice reads `Added /a.txt to .gitignore`,
   `/a.txt already in .gitignore`, or the same with `local exclude` for
   `.git/info/exclude`; when tracked paths still match it appends
-  `N tracked files still match — ignore has no effect until you untrack them
-  (git rm --cached)` and never runs `git rm --cached` itself.
+  `1 tracked file still match — ignore has no effect until you untrack them
+  (git rm --cached)` (or `N tracked files` for more) and never runs
+  `git rm --cached` itself.
 
 Conflicted rows replace Stage/Unstage/Discard with kind-specific actions:
 
@@ -677,7 +678,7 @@ layer; title controls minimize, maximize/restore, and close.
 | Branch from stash | Name input validated like branch create, then confirmation → `switch -c <name> <stash^1>`, `stash apply --index <sha>`, verified drop | `check-ref-format --branch` and existing local names refused; verified `(index, sha)`; refused in-progress; conflicts keep the stash and report |
 | Continue / Skip / Abort | Continue asks confirmation (only with no conflicts); Skip runs for an empty cherry-pick/revert; Abort is a danger confirmation | `GIT_EDITOR=true` keeps revert/cherry-pick from opening an editor |
 | New / Remove / Prune worktree | Dialog chains described above | Removal validates clean/non-main/non-current/unlocked and terminal usage; never `--force`; ignored-entry snapshot checked at write time |
-| Add to .gitignore / local exclude | Pickers choose `.gitignore` or local exclude, then `This file` / `This folder` / `All *.ext`; notice names the escaped pattern and warns about still-tracked matches | Under the repository lock; append-only atomic temp+rename keeps other lines, existing mode and CRLF/LF; duplicate exact line returns already-present; symlink/non-regular target refused; literal wildcard/`#`/`!`/trailing-space escaping; never runs `git rm --cached` |
+| Add to .gitignore / local exclude | Pickers choose `.gitignore` or local exclude, then `This file` / `This folder` / `All *.ext`; notice names the escaped pattern and warns about still-tracked matches | Under the repository lock; append-only atomic temp+rename keeps other lines, existing mode and CRLF/LF; a new file gets `0666 & !umask`; duplicate exact line returns already-present; symlink/non-regular target refused; literal wildcard/`#`/`!`/trailing-space escaping; tracked-path lookup treats names literally and a lookup failure after the write still reports success with no warning; never runs `git rm --cached` |
 | Fetch / Pull / Push | See [Sync and authentication](#sync-and-authentication) | Never forces; non-interactive; credentials stripped |
 
 Every Git write is serialized through one `GitWriter` thread and a

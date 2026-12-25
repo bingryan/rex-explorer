@@ -244,9 +244,9 @@ fn write_atomic(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<(), GitE
             file.write_all(bytes)?;
             file.sync_all()?;
             #[cfg(unix)]
-            {
+            if let Some(mode) = mode {
                 use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&temp, fs::Permissions::from_mode(mode.unwrap_or(0o644)))?;
+                fs::set_permissions(&temp, fs::Permissions::from_mode(mode))?;
             }
             #[cfg(not(unix))]
             let _ = mode;
@@ -322,6 +322,7 @@ fn tracked_paths_matching(
     pattern: &str,
 ) -> Result<Vec<RepoPath>, GitError> {
     let mut args: Vec<OsString> = vec![
+        OsString::from("--literal-pathspecs"),
         OsString::from("ls-files"),
         OsString::from("-z"),
         OsString::from("-c"),
@@ -438,6 +439,15 @@ mod tests {
     }
 
     fn check_ignored(repo_root: &Path, path: &str) -> bool {
+        // `check-ignore` rejects pathspec magic, including a leading `:` in a
+        // literal file name; a `./` prefix keeps the name out of magic syntax.
+        let prefixed;
+        let path = if path.starts_with(':') {
+            prefixed = format!("./{path}");
+            prefixed.as_str()
+        } else {
+            path
+        };
         git(repo_root, &["check-ignore", "--no-index", "-q", "--", path])
             .status
             .success()
@@ -668,5 +678,82 @@ mod tests {
         assert!(text.lines().any(|line| line == "a.txt"));
         assert!(text.lines().any(|line| line == "dir/b.txt"));
         drop(tmp);
+    }
+
+    #[test]
+    fn tracked_lookup_treats_pathspec_magic_names_literally() {
+        let (tmp, ctx) = test_repo();
+        let root = &ctx.root;
+        for name in [":(bad)", ":!x"] {
+            fs::write(root.join(name), "x\n").unwrap();
+        }
+        git_ok(root, &["--literal-pathspecs", "add", ":(bad)", ":!x"]);
+        git_ok(root, &["commit", "-q", "-m", "magic names"]);
+
+        for name in [":(bad)", ":!x"] {
+            let pattern = ignore_pattern(&repo_path(name), IgnoreKind::File).unwrap();
+            let out = add_ignore_rule(&ctx, IgnoreTarget::RepoGitignore, &pattern).unwrap();
+            assert_eq!(out.status, AddStatus::Added);
+            assert_eq!(out.tracked_paths, vec![repo_path(name)]);
+            assert!(check_ignored(root, name), "{pattern} should match {name}");
+        }
+        drop(tmp);
+    }
+
+    #[test]
+    fn write_succeeds_without_tracked_warning_when_lookup_fails() {
+        let (tmp, ctx) = test_repo();
+        let root = &ctx.root;
+        let index = root.join(".git/index");
+        fs::remove_file(&index).unwrap();
+        fs::create_dir(&index).unwrap();
+
+        let pattern = ignore_pattern(&repo_path("README.md"), IgnoreKind::File).unwrap();
+        let out = add_ignore_rule(&ctx, IgnoreTarget::RepoGitignore, &pattern).unwrap();
+        assert_eq!(out.status, AddStatus::Added);
+        assert!(out.tracked_paths.is_empty());
+        assert_eq!(
+            fs::read_to_string(root.join(".gitignore")).unwrap(),
+            "/README.md\n"
+        );
+        assert!(check_ignored(root, "README.md"));
+        drop(tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_ignore_file_mode_follows_umask() {
+        let exe = std::env::current_exe().unwrap();
+        let status = Command::new("sh")
+            .arg("-c")
+            .arg("umask 077; exec \"$@\"")
+            .arg("sh")
+            .arg(exe)
+            .args([
+                "--exact",
+                "git::ignore::tests::new_ignore_file_mode_helper",
+                "--ignored",
+                "--nocapture",
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success(), "umask helper failed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore]
+    fn new_ignore_file_mode_helper() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join(".gitignore");
+        write_atomic(&file, b"/a.txt\n", None).unwrap();
+        let mode = fs::metadata(&file).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o666 & !0o077, "new file mode follows the umask");
+
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+        write_atomic(&file, b"/b.txt\n", Some(0o640)).unwrap();
+        let mode = fs::metadata(&file).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o640, "existing file mode is preserved");
     }
 }

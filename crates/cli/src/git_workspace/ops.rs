@@ -949,9 +949,10 @@ pub fn ignore_notice(target: IgnoreTarget, outcome: &AddOutcome) -> String {
         AddStatus::AlreadyPresent => format!("`{}` already in {location}", outcome.pattern),
     };
     if !outcome.tracked_paths.is_empty() {
+        let count = outcome.tracked_paths.len();
+        let noun = if count == 1 { "file" } else { "files" };
         notice.push_str(&format!(
-            " · {} tracked files still match — ignore has no effect until you untrack them (git rm --cached)",
-            outcome.tracked_paths.len()
+            " · {count} tracked {noun} still match — ignore has no effect until you untrack them (git rm --cached)"
         ));
     }
     notice
@@ -12328,7 +12329,7 @@ esac
         let notice = job().execute().unwrap();
         assert_eq!(
             notice,
-            "Added `/a.txt` to .gitignore · 1 tracked files still match — ignore has no effect until you untrack them (git rm --cached)"
+            "Added `/a.txt` to .gitignore · 1 tracked file still match — ignore has no effect until you untrack them (git rm --cached)"
         );
         assert_eq!(
             std::fs::read_to_string(ctx.root.join(".gitignore")).unwrap(),
@@ -12337,7 +12338,7 @@ esac
         let again = job().execute().unwrap();
         assert_eq!(
             again,
-            "`/a.txt` already in .gitignore · 1 tracked files still match — ignore has no effect until you untrack them (git rm --cached)"
+            "`/a.txt` already in .gitignore · 1 tracked file still match — ignore has no effect until you untrack them (git rm --cached)"
         );
         // A local exclude rule uses the same notice shape.
         let local = WriteJob::AddIgnore {
@@ -12349,6 +12350,22 @@ esac
         assert_eq!(
             local.execute().unwrap(),
             "Added `/Makefile` to local exclude"
+        );
+        // Plural tracked matches use "files".
+        assert_eq!(
+            ignore_notice(
+                IgnoreTarget::RepoGitignore,
+                &AddOutcome {
+                    status: AddStatus::Added,
+                    pattern: "*.txt".to_string(),
+                    file: std::path::PathBuf::from(".gitignore"),
+                    tracked_paths: vec![
+                        RepoPath::new("a.txt").unwrap(),
+                        RepoPath::new("b.txt").unwrap(),
+                    ],
+                }
+            ),
+            "Added `*.txt` to .gitignore · 2 tracked files still match — ignore has no effect until you untrack them (git rm --cached)"
         );
     }
 
