@@ -900,6 +900,23 @@ pub(crate) fn open_git_stash_action(
     Ok(())
 }
 
+/// Route a tag action to the Git workspace pane (the sidebar never writes).
+pub(crate) fn open_git_tag_action(
+    repo: &std::path::Path,
+    session_id: Option<&str>,
+    name: &str,
+    oid: &str,
+    action: crate::git_workspace::tag_action::TagAction,
+) -> anyhow::Result<()> {
+    let session = session_id
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!("tag actions need a Rex session: the panel's own is unknown")
+        })?;
+    crate::git_workspace::open::open_tag_action(session, repo, name, oid, action)?;
+    Ok(())
+}
+
 /// Route a branch-management action to the Git workspace pane.
 pub(crate) fn open_git_branch_action(
     repo: &std::path::Path,

@@ -475,6 +475,7 @@ pub(crate) fn run_panel_with_client(
                 let mut ready_worktree_effects: Vec<WorktreeMenuEffect> = Vec::new();
                 let mut ready_branch_effects: Vec<BranchMenuEffect> = Vec::new();
                 let mut ready_stash_effects: Vec<StashMenuEffect> = Vec::new();
+                let mut ready_tag_effects: Vec<TagMenuEffect> = Vec::new();
                 let mut menu_dialog = MenuDialogState::new();
                 let mut appearance_probe = crate::appearance::AppearanceProbe::new(choice);
                 if mouse.is_some() {
@@ -744,6 +745,9 @@ pub(crate) fn run_panel_with_client(
                             }
                             Some(NativeMenuEffect::Stash(effect)) => {
                                 ready_stash_effects.push(effect);
+                            }
+                            Some(NativeMenuEffect::Tag(effect)) => {
+                                ready_tag_effects.push(effect);
                             }
                             Some(NativeMenuEffect::PluginActionChosen {
                                 plugin_id,
@@ -1273,6 +1277,9 @@ pub(crate) fn run_panel_with_client(
                                                                 target, &model,
                                                             )
                                                         })
+                                                        .or_else(|| {
+                                                            tag_menu_job_for_target(target, &model)
+                                                        })
                                                 }
                                                 PanelView::Plugins => {
                                                     plugin_row_menu_job_for_target(target, &model)
@@ -1373,6 +1380,7 @@ pub(crate) fn run_panel_with_client(
                                                 .or_else(|| {
                                                     stash_menu_job_for_target(target, &model)
                                                 })
+                                                .or_else(|| tag_menu_job_for_target(target, &model))
                                         });
                                     if let Some(job) = job {
                                         submit_native_menu(
@@ -1564,6 +1572,38 @@ pub(crate) fn run_panel_with_client(
                                         session_id: session_id.map(str::to_string),
                                         index,
                                         sha,
+                                        action,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    for effect in ready_tag_effects.drain(..) {
+                        needs_redraw = true;
+                        match effect {
+                            TagMenuEffect::OpenCommit { repo_root, oid } => {
+                                let _ = action_gate.submit(
+                                    &action_worker,
+                                    ActionJob::OpenGitCommit {
+                                        repo: repo_root,
+                                        session_id: session_id.map(str::to_string),
+                                        oid,
+                                    },
+                                );
+                            }
+                            TagMenuEffect::Action {
+                                repo_root,
+                                name,
+                                oid,
+                                action,
+                            } => {
+                                let _ = action_gate.submit(
+                                    &action_worker,
+                                    ActionJob::OpenGitTagAction {
+                                        repo: repo_root,
+                                        session_id: session_id.map(str::to_string),
+                                        name,
+                                        oid,
                                         action,
                                     },
                                 );
@@ -2142,6 +2182,7 @@ pub(crate) fn run_panel_with_client(
                                 );
                             }
                             Some(PanelTarget::StashMenu { .. }) => {}
+                            Some(PanelTarget::TagMenu { .. }) => {}
                             Some(PanelTarget::OpenGitWorktree { repo }) => {
                                 let _ = action_gate.submit(
                                     &action_worker,
