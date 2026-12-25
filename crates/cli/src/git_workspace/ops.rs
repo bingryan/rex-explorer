@@ -950,9 +950,13 @@ pub fn ignore_notice(target: IgnoreTarget, outcome: &AddOutcome) -> String {
     };
     if !outcome.tracked_paths.is_empty() {
         let count = outcome.tracked_paths.len();
-        let noun = if count == 1 { "file" } else { "files" };
+        let (noun, verb) = if count == 1 {
+            ("file", "matches")
+        } else {
+            ("files", "match")
+        };
         notice.push_str(&format!(
-            " · {count} tracked {noun} still match — ignore has no effect until you untrack them (git rm --cached)"
+            " · {count} tracked {noun} still {verb} — ignore has no effect until you untrack them (git rm --cached)"
         ));
     }
     notice
@@ -12329,7 +12333,7 @@ esac
         let notice = job().execute().unwrap();
         assert_eq!(
             notice,
-            "Added `/a.txt` to .gitignore · 1 tracked file still match — ignore has no effect until you untrack them (git rm --cached)"
+            "Added `/a.txt` to .gitignore · 1 tracked file still matches — ignore has no effect until you untrack them (git rm --cached)"
         );
         assert_eq!(
             std::fs::read_to_string(ctx.root.join(".gitignore")).unwrap(),
@@ -12338,7 +12342,7 @@ esac
         let again = job().execute().unwrap();
         assert_eq!(
             again,
-            "`/a.txt` already in .gitignore · 1 tracked file still match — ignore has no effect until you untrack them (git rm --cached)"
+            "`/a.txt` already in .gitignore · 1 tracked file still matches — ignore has no effect until you untrack them (git rm --cached)"
         );
         // A local exclude rule uses the same notice shape.
         let local = WriteJob::AddIgnore {

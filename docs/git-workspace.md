@@ -127,7 +127,7 @@ Actions: **Stage**, **Unstage**, **Discard…**, **Commit…**, **Amend…**,
   `/a/\[x].txt`). The notice reads `Added /a.txt to .gitignore`,
   `/a.txt already in .gitignore`, or the same with `local exclude` for
   `.git/info/exclude`; when tracked paths still match it appends
-  `1 tracked file still match — ignore has no effect until you untrack them
+  `1 tracked file still matches — ignore has no effect until you untrack them
   (git rm --cached)` (or `N tracked files` for more) and never runs
   `git rm --cached` itself.
 
