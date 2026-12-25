@@ -11519,6 +11519,7 @@ mod reflog_render_tests {
             reason: None,
             note: None,
             retry_load_more: false,
+            pending_selection: None,
             generation: Some(0),
         };
         state

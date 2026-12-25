@@ -1,6 +1,6 @@
 //! Workspace pane state: repository context, active view, and the Back stack.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -568,6 +568,8 @@ pub struct ReflogState {
     pub note: Option<String>,
     /// Retry the next page even when the viewport is not near the end.
     pub retry_load_more: bool,
+    /// Selection to restore after a generation reload: `(sha, message, index)`.
+    pub pending_selection: Option<(String, String, usize)>,
     pub generation: Option<u64>,
 }
 
@@ -2506,6 +2508,71 @@ impl GitWorkspaceState {
             return None;
         };
         selected.and_then(|index| self.reflog.entries.get(index))
+    }
+
+    /// Capture the selected Reflog entry's stable identity plus its index
+    /// before a reload clears the entry list.
+    pub fn capture_reflog_selection(&self) -> Option<(String, String, usize)> {
+        let ViewState::Reflog {
+            selected: Some(index),
+            ..
+        } = &self.view
+        else {
+            return None;
+        };
+        let entry = self.reflog.entries.get(*index)?;
+        Some((
+            entry.sha.as_str().to_string(),
+            entry.message.clone(),
+            *index,
+        ))
+    }
+
+    /// Restore the Reflog selection after a reload, preferring the captured
+    /// `(sha, message)` and falling back to the previous index.
+    pub fn restore_reflog_selection(&mut self, pending: Option<(String, String, usize)>) {
+        if let Some((sha, message, fallback)) = pending
+            && !self.reflog.entries.is_empty()
+        {
+            let found = self
+                .reflog
+                .entries
+                .iter()
+                .position(|entry| entry.sha.as_str() == sha && entry.message == message);
+            if let ViewState::Reflog { selected, .. } = &mut self.view {
+                *selected = Some(
+                    found.unwrap_or_else(|| fallback.min(self.reflog.entries.len() - 1)),
+                );
+            }
+        }
+        self.resolve_reflog_selection();
+    }
+
+    /// Append one reflog page, dropping entries already loaded and
+    /// recomputing selectors against the combined list.
+    pub fn append_reflog_entries(&mut self, ref_name: &str, entries: Vec<ReflogEntry>) {
+        let short_ref = if ref_name == "HEAD" {
+            "HEAD"
+        } else {
+            ref_name.strip_prefix("refs/heads/").unwrap_or(ref_name)
+        };
+        let key = |entry: &ReflogEntry| {
+            (
+                entry.sha.as_str().to_string(),
+                entry.message.clone(),
+                entry.committed_at,
+            )
+        };
+        let mut seen: HashSet<(String, String, i64)> =
+            self.reflog.entries.iter().map(key).collect();
+        for mut entry in entries {
+            if !seen.insert(key(&entry)) {
+                continue;
+            }
+            let index = self.reflog.entries.len();
+            entry.selector = format!("{short_ref}@{{{index}}}");
+            self.reflog.entries.push(entry);
+        }
     }
 
     /// Default/repair the Reflog selection after entries load or change.

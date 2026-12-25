@@ -3929,9 +3929,18 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
             let needs_reset = state.reflog.ref_name.as_deref() != Some(ref_name.as_str())
                 || state.reflog.generation != Some(state.generation);
             if needs_reset && !active_key_matches {
+                let pending_selection =
+                    if state.reflog.ref_name.as_deref() == Some(ref_name.as_str()) {
+                        state
+                            .capture_reflog_selection()
+                            .or_else(|| state.reflog.pending_selection.clone())
+                    } else {
+                        None
+                    };
                 state.reflog = state::ReflogState {
                     ref_name: Some(ref_name.clone()),
                     loading: true,
+                    pending_selection,
                     ..Default::default()
                 };
                 query_redraw = true;
@@ -4201,6 +4210,7 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                     match result {
                         Ok(page) => {
                             if skip == 0 {
+                                let pending = state.reflog.pending_selection.take();
                                 state.reflog.entries = page.entries;
                                 state.reflog.has_more = page.has_more;
                                 state.reflog.reason = page.reason;
@@ -4209,11 +4219,11 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                                 state.reflog.loading_more = false;
                                 state.reflog.error = None;
                                 state.reflog.generation = Some(generation);
-                                state.resolve_reflog_selection();
+                                state.restore_reflog_selection(pending);
                                 let (rows, _) = crate::viewer::terminal_size().unwrap_or((24, 80));
                                 state.reveal_selected_reflog(render::reflog_list_height(rows));
                             } else {
-                                state.reflog.entries.extend(page.entries);
+                                state.append_reflog_entries(&ref_name, page.entries);
                                 state.reflog.has_more = page.has_more;
                                 state.reflog.note = page.note;
                                 state.reflog.loading_more = false;
@@ -8626,6 +8636,52 @@ mod reflog_workspace_tests {
             }
         ));
     }
+    #[test]
+    fn reflog_reload_reselects_by_sha_and_message_with_index_fallback() {
+        let mut state = reflog_state(Some(1), vec![entry('a', true), entry('b', true)]);
+        let pending = state.capture_reflog_selection().unwrap();
+        assert!(pending.0.starts_with("bbbb"));
+        assert_eq!(pending.2, 1);
+
+        state.reflog.entries = vec![entry('c', true), entry('a', true), entry('b', true)];
+        state.restore_reflog_selection(Some(pending));
+        assert!(matches!(
+            state.view,
+            ViewState::Reflog {
+                selected: Some(2),
+                ..
+            }
+        ));
+
+        let mut state = reflog_state(Some(1), vec![entry('a', true), entry('b', true)]);
+        let pending = state.capture_reflog_selection();
+        state.reflog.entries = vec![entry('c', true), entry('d', true), entry('e', true)];
+        state.restore_reflog_selection(pending);
+        assert!(matches!(
+            state.view,
+            ViewState::Reflog {
+                selected: Some(1),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn reflog_append_dedupes_and_recomputes_selectors() {
+        let mut first = entry('a', true);
+        first.selector = "HEAD@{0}".to_string();
+        let mut state = reflog_state(Some(0), vec![first]);
+        let mut duplicate = entry('a', true);
+        duplicate.selector = "HEAD@{1}".to_string();
+        let mut next = entry('c', true);
+        next.selector = "HEAD@{2}".to_string();
+        state.append_reflog_entries("HEAD", vec![duplicate, next]);
+        assert_eq!(state.reflog.entries.len(), 2);
+        assert_eq!(state.reflog.entries[0].selector, "HEAD@{0}");
+        assert_eq!(state.reflog.entries[1].sha.as_str(), "c".repeat(40));
+        assert_eq!(state.reflog.entries[1].selector, "HEAD@{1}");
+    }
+
     #[test]
     fn reflog_ref_outcome_switches_ref_and_resets_entries() {
         let mut state = reflog_state(Some(1), vec![entry('a', true), entry('b', true)]);
