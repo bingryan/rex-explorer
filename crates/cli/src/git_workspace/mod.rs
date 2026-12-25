@@ -2227,6 +2227,45 @@ fn perform_sync_action(
     }
 }
 
+/// Selected file path carried by a view, used to prefill the Graph path filter.
+fn selected_file_in_view(view: &ViewState) -> Option<RepoPath> {
+    match view {
+        ViewState::Changes {
+            selected: Some((_, path)),
+            ..
+        } => Some(path.clone()),
+        ViewState::FileDiff { path, .. } => Some(path.clone()),
+        ViewState::Commit {
+            selected_file: Some(path),
+            ..
+        } => Some(path.clone()),
+        ViewState::Compare {
+            selected: Some(path),
+            ..
+        } => Some(path.clone()),
+        ViewState::History { path, .. } => Some(path.clone()),
+        ViewState::Blob { path, .. } => Some(path.clone()),
+        ViewState::BranchCompare {
+            selected_file: Some(path),
+            ..
+        } => Some(path.clone()),
+        ViewState::Blame { path, .. } => Some(path.clone()),
+        ViewState::Stash {
+            selected: Some((_, path)),
+            ..
+        } => Some(path.clone()),
+        ViewState::SessionChanges {
+            selected: Some(path),
+            ..
+        } => Some(path.clone()),
+        _ => None,
+    }
+}
+
+fn previous_view_file(state: &GitWorkspaceState) -> Option<RepoPath> {
+    state.back.last().and_then(selected_file_in_view)
+}
+
 fn perform_graph_filter_action(
     state: &mut GitWorkspaceState,
     action: render::GraphFilterAction,
@@ -6269,11 +6308,15 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                     input::Intent::Filter => {
                         if matches!(state.view, ViewState::Graph { .. }) {
                             let current = state.graph.filter.clone();
+                            let suggested_path = previous_view_file(&state);
                             let _ = ops::start_dialog(
                                 &mut state,
                                 &dialog_tx,
                                 &session,
-                                ops::DialogJob::GraphFilterPicker { current },
+                                ops::DialogJob::GraphFilterPicker {
+                                    current,
+                                    suggested_path,
+                                },
                                 Instant::now(),
                             );
                             true
@@ -6725,6 +6768,46 @@ mod tests {
             &mut state,
             render::GraphFilterAction::RemoveAuthor
         ));
+    }
+
+    #[test]
+    fn graph_path_filter_prefills_the_previous_views_selected_file() {
+        let mut state = test_state();
+        assert_eq!(
+            previous_view_file(&state),
+            None,
+            "no back entry means no suggested file"
+        );
+        state.navigate(ViewState::Graph {
+            selected: None,
+            top: 0,
+        });
+        assert_eq!(
+            previous_view_file(&state),
+            Some(RepoPath::new("a.rs").unwrap())
+        );
+
+        let mut state = test_state();
+        state.back.push(ViewState::Commit {
+            id: oid('a'),
+            selected_file: Some(RepoPath::new("src/lib.rs").unwrap()),
+            scroll: 0,
+        });
+        state.view = ViewState::Graph {
+            selected: None,
+            top: 0,
+        };
+        assert_eq!(
+            previous_view_file(&state),
+            Some(RepoPath::new("src/lib.rs").unwrap())
+        );
+
+        state.back = vec![ViewState::Changes {
+            filter: ChangesFilter::All,
+            selected: None,
+            scroll: 0,
+        }];
+        assert_eq!(previous_view_file(&state), None);
     }
 
     #[test]

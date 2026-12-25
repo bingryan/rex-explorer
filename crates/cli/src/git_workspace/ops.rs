@@ -3989,6 +3989,7 @@ pub enum DialogJob {
     },
     GraphFilterPicker {
         current: GraphFilter,
+        suggested_path: Option<RepoPath>,
     },
     Conflict {
         repo: RepositoryContext,
@@ -5088,9 +5089,10 @@ pub fn run_dialog_job_with_bin(bin: &str, session: &str, job: DialogJob) -> Dial
                 _ => DialogOutcome::Cancelled,
             }
         }
-        DialogJob::GraphFilterPicker { current } => {
-            graph_filter_picker_dialog_with_bin(bin, session, current)
-        }
+        DialogJob::GraphFilterPicker {
+            current,
+            suggested_path,
+        } => graph_filter_picker_dialog_with_bin(bin, session, current, suggested_path),
     }
 }
 
@@ -5098,6 +5100,7 @@ fn graph_filter_picker_dialog_with_bin(
     bin: &str,
     session: &str,
     current: GraphFilter,
+    suggested_path: Option<RepoPath>,
 ) -> DialogOutcome {
     let request = PickRequest {
         title: "Filter commit graph".to_string(),
@@ -5132,7 +5135,9 @@ fn graph_filter_picker_dialog_with_bin(
         "path" => (
             "Filter by path",
             "Repo-relative file or directory",
-            current.paths.first().map(RepoPath::display_lossy),
+            suggested_path
+                .or_else(|| current.paths.first().cloned())
+                .map(|path| path.display_lossy()),
         ),
         "since" => (
             "Show commits since",
@@ -12636,6 +12641,7 @@ esac
             "session:s",
             DialogJob::GraphFilterPicker {
                 current: GraphFilter::default(),
+                suggested_path: None,
             },
         );
         match outcome {
@@ -12661,6 +12667,7 @@ esac
             "session:s",
             DialogJob::GraphFilterPicker {
                 current: GraphFilter::default(),
+                suggested_path: None,
             },
         );
         match outcome {
@@ -12689,6 +12696,7 @@ esac
             "session:s",
             DialogJob::GraphFilterPicker {
                 current: GraphFilter::default(),
+                suggested_path: None,
             },
         );
         match outcome {
@@ -12714,6 +12722,7 @@ esac
             "session:s",
             DialogJob::GraphFilterPicker {
                 current: GraphFilter::default(),
+                suggested_path: None,
             },
         );
         match outcome {
@@ -12741,6 +12750,7 @@ esac
                     paths: vec![RepoPath::new("a.rs").unwrap()],
                     ..Default::default()
                 },
+                suggested_path: None,
             },
         );
         match outcome {
@@ -12790,5 +12800,81 @@ esac
             now,
         );
         assert_eq!(state.generation, 1);
+    }
+
+    #[test]
+    fn path_input_prefills_selected_file_then_existing_filter() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("input.log");
+        let body = format!(
+            r#"#!/bin/sh
+case " $* " in
+  *" explorer_git_pick "*) printf '{{"id":"path"}}\n' ;;
+  *" explorer_git_input "*) printf '%s\n' "$*" > "{}"; printf '{{"text":"src/lib.rs"}}\n' ;;
+  *) exit 1 ;;
+esac
+"#,
+            log.display()
+        );
+        let bin = fake_rex(tmp.path(), &body);
+        let suggested = RepoPath::new("crates/core/src/git/commit.rs").unwrap();
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::GraphFilterPicker {
+                current: GraphFilter::default(),
+                suggested_path: Some(suggested.clone()),
+            },
+        );
+        match outcome {
+            DialogOutcome::GraphFilter { filter } => {
+                assert_eq!(filter.paths, vec![RepoPath::new("src/lib.rs").unwrap()]);
+            }
+            other => panic!("expected GraphFilter, got {other:?}"),
+        }
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            logged.contains(suggested.display_lossy().as_str()),
+            "selected file must prefill path input: {logged}"
+        );
+
+        let existing = RepoPath::new("old/filter.rs").unwrap();
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::GraphFilterPicker {
+                current: GraphFilter {
+                    paths: vec![existing.clone()],
+                    ..Default::default()
+                },
+                suggested_path: None,
+            },
+        );
+        assert!(matches!(outcome, DialogOutcome::GraphFilter { .. }));
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            logged.contains(existing.display_lossy().as_str()),
+            "existing filter must prefill path input: {logged}"
+        );
+
+        let preferred = RepoPath::new("newer/file.rs").unwrap();
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::GraphFilterPicker {
+                current: GraphFilter {
+                    paths: vec![existing.clone()],
+                    ..Default::default()
+                },
+                suggested_path: Some(preferred.clone()),
+            },
+        );
+        assert!(matches!(outcome, DialogOutcome::GraphFilter { .. }));
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            logged.contains(preferred.display_lossy().as_str()),
+            "selected file wins over the existing filter: {logged}"
+        );
+        assert!(!logged.contains(existing.display_lossy().as_str()));
     }
 }
