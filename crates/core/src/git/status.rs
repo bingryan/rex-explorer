@@ -192,6 +192,27 @@ fn plain_change(path: RepoPath, kind: ChangeKind) -> FileChange {
     }
 }
 
+/// Parse one unmerged (`u`) porcelain-v2 record into its path and XY code.
+fn parse_unmerged_record(token: &[u8]) -> Result<(RepoPath, [u8; 2]), GitError> {
+    let fields = split_fields::<11>(token, b' ');
+    if fields.len() != 11 || fields[1].len() != 2 {
+        return Err(parse_error("malformed unmerged status record"));
+    }
+    Ok((repo_path(fields[10])?, [fields[1][0], fields[1][1]]))
+}
+
+/// Paths and XY conflict codes from the `u` records of porcelain v2 `-z`
+/// output (other record types are ignored).
+pub(crate) fn parse_unmerged(raw: &[u8]) -> Result<Vec<(RepoPath, [u8; 2])>, GitError> {
+    let mut out = Vec::new();
+    for token in raw.split(|b| *b == 0) {
+        if token.starts_with(b"u ") {
+            out.push(parse_unmerged_record(token)?);
+        }
+    }
+    Ok(out)
+}
+
 /// Parse porcelain v2 `-z` output into the status model (stats absent).
 pub fn parse_status(raw: &[u8]) -> Result<GitStatus, GitError> {
     let tokens: Vec<&[u8]> = raw.split(|b| *b == 0).collect();
@@ -262,11 +283,7 @@ pub fn parse_status(raw: &[u8]) -> Result<GitStatus, GitError> {
                 }
             }
             b'u' => {
-                let fields = split_fields::<11>(token, b' ');
-                if fields.len() != 11 {
-                    return Err(parse_error("malformed unmerged status record"));
-                }
-                status.conflicted.push(repo_path(fields[10])?);
+                status.conflicted.push(parse_unmerged_record(token)?.0);
             }
             b'?' => {
                 let path = token.strip_prefix(b"? ").unwrap_or(&token[1..]);

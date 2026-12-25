@@ -636,10 +636,10 @@ enum ViewState {
 
 | View | Content | Actions |
 |---|---|---|
-| Changes (default) | Header: branch, `N files · +A −D`. Groups Staged / Unstaged / Untracked / Conflicted, each row `status  path  +a −d`. Selected file's diff preview below (hunks, 3 lines of context). | Stage, Unstage, Discard…, Commit…, Open diff |
+| Changes (default) | Header: branch, `N files · +A −D`. Groups Staged / Unstaged / Untracked / Conflicted, each row `status  path  +a −d`. Selected file's diff preview below (hunks, 3 lines of context; conflicted files show the working file with marker lines in the warn colour). | Stage, Unstage, Discard…, Commit…, Open diff; conflicted rows: Keep ours/theirs (or Keep file / Delete file), Mark resolved, Open in editor |
 | Commit Graph | Full graph (§8), refs inline (`branch` cyan, `tag` yellow, HEAD bold), dim relative time + short SHA on the right (hidden below 64 columns). Bottom detail strip for the selected commit. | Open details, Copy SHA |
 | Commit Detail | Subject (bold, the visual lead), author · date · SHA (dim), refs, parents as links, body, changed files with stats, diff preview of the selected file. | Copy SHA, Open diff, Go to parent, Back |
-| File Diff | One file, one `DiffPair`, full scroll. | Stage / Unstage / Discard… (work tree pairs only), Back |
+| File Diff | One file, one `DiffPair`, full scroll. | Stage / Unstage / Discard… (work tree pairs only), conflict actions for conflicted pairs, Back |
 | Worktrees | Full worktree list: current marker, name, branch or detached short SHA, full path, dirty count, upstream arrows, locked/prunable tags. | Switch, Open in new tab, New worktree…, Remove…, Prune |
 
 Revert, cherry-pick, compare-with-HEAD, checkout, merge, rebase, stash, file
@@ -1486,7 +1486,81 @@ agent, live, base_oid, worktree_path, selected, scroll }` compares the
 parent of the earliest chronologically attributed commit against the
 worktree's working tree with the Compare components, read-only; a root
 commit uses the empty tree with `from the first commit` in the header, and
-no attributed commits says `no tracked commits for this session`. The
-palette/CLI block id is cleared when the view is left. Entry points: Commit
+no attributed commits says `no tracked commits for this session`. The palette/CLI block id is cleared when the view is left. Entry points: Commit
 Detail badge/line, Worktrees action, and the
 `explorer_git_session_changes` palette action.
+
+
+## 26. Conflict helper (follow-up 8)
+
+Core (`crates/core/src/git/conflict.rs`) adds conflict inspection and
+resolution helpers over the bounded `GitCommand` executor. `conflict_entries`
+combines porcelain-v2 `u` XY codes (`UU`/`AA`/`DU`/`UD`/`AU`/`UA`/`DD`) with
+stage presence from `git ls-files -u -z`; each entry carries its
+`ConflictKind` and `[base, ours, theirs]` stage flags. `side_labels` names
+the two stages per operation: merge uses the current branch and
+`MERGE_HEAD`'s branch from `MERGE_MSG`/`git name-rev`, stripping a
+`Merge branch '<name>' of <url>` remote tail and preferring the
+remote-tracking ref pointing at `MERGE_HEAD` (else `<name> (<short sha>)`);
+rebase uses `rebase-{merge,apply}/onto` for ours, preferring the local branch
+that is the upstream of `head-name`'s branch, then the upstream ref itself,
+then any local branch pointing at `onto`, then a remote-tracking ref
+pointing at `onto`, then short SHA, and `head-name` for theirs, so the
+labels swap for rebase as Git's `--ours`/`--theirs` do; cherry-pick uses
+`CHERRY_PICK_HEAD` short SHA + subject, revert uses
+`revert <short sha> <subject>`; with no operation in progress
+(`merge --squash`, `cherry-pick -n`, `stash pop`/`apply`, `checkout -m`)
+ours is `HEAD (<branch>)` and theirs is `squash: <branch>` when `SQUASH_MSG`
+names a squashed commit (branch at that commit, else short SHA), otherwise
+`incoming / local changes`. A final guard appends short
+SHAs to both labels when they would otherwise be equal. `take_side` runs
+`checkout --ours|--theirs -- <path>` then `add -- <path>`;
+`keep_file`/`mark_resolved` stage with `add -- <path>` and `keep_file`
+refuses a missing working-tree file (`file is missing — use Delete file`);
+`delete_file` uses `rm -- <path>` (also for both-deleted). `expectation` +
+`check_expectation` capture HEAD and an FNV fingerprint of `ls-files -u -z`
+at dialog open and reject stale writes under the repository lock
+(`HEAD changed, confirm again` / `conflicts changed, refresh and try again`).
+`scan_conflict_markers` scans up to 8 MiB and detects lines starting
+`<<<<<<< `, `=======`, `>>>>>>> `; binary (NUL), oversized, and unreadable
+files report `unknown`, treated as "markers possible" so the confirm still
+shows (`has_conflict_markers` returns true only for definite markers).
+
+Workspace (`crates/cli/src/git_workspace/conflict_action.rs`, `ops.rs`,
+`render.rs`, `mod.rs`, `input.rs`) offers kind-specific actions in Changes
+and File Diff: Keep ours/theirs + Mark resolved for both-sided conflicts;
+Keep file / Delete file for one-sided conflicts; Delete file for both
+deleted; Open in editor when the file exists. Long side labels truncate in
+the middle at 24 characters. Confirmations: Keep side is non-danger and
+warns that manual edits are lost; Delete file is a danger confirmation;
+Mark resolved confirms while markers remain, and for an unknown scan
+(binary, larger than 8 MiB, or missing) says it couldn't check the file
+(adding that a missing file stages its deletion when it is missing). Direct
+keys are `o`, `O`, `a`,
+`e`; `m` or right-click opens the native pick menu. `a` remains hunk-select
+in non-conflicted File Diff views and marks resolved on conflicted rows.
+Conflicted previews highlight marker lines with the palette warn colour.
+`WriteJob::Conflict` runs under the per-repo lock and re-checks the dialog
+expectation before writing; `WriteCompletion.conflicts_remaining` drives
+the `all conflicts resolved — Continue is available` footer notice when the
+last conflict resolves. Conflict actions rebuild kind and labels from a
+fresh expectation/snapshot; when the kind changed since render they abort
+with `conflict changed — review again` and refresh. Keeping the HEAD side
+for a no-operation conflict says the other side's changes in the file are
+discarded (uncommitted changes are lost; changes from a commit can be
+recovered from it). `Open in editor` resolves `$VISUAL` then `$EDITOR`
+(whitespace-split, no shell, first word resolved on PATH), builds the
+absolute path with cwd = worktree root and label `edit <file>`, and uses a
+shared `crate::rex_run::run_split_block` helper (also used by the panel
+viewer) to `rex run --split` beside the workspace. Without a usable editor
+(set but unresolvable included) it opens the working-tree file in the
+read-only viewer split (`rex-explorer view --diff --root <root> <path>`)
+and shows `no usable $VISUAL/$EDITOR`; a missing working-tree file shows
+the missing-file notice only.
+
+Tests cover merge/rebase/cherry-pick labels, modify/delete both directions,
+both-added, marker detection, paths with spaces and a leading dash
+(`crates/core/tests/git_conflict.rs`); workspace row actions per kind,
+button hit-testing, key mapping, label-bearing confirmations, dialog
+cancels, menu picks, stale HEAD/index aborts, editor argv/fallback, marker
+highlighting, and the last-conflict notice.

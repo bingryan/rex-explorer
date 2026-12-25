@@ -190,6 +190,14 @@ everything else is configured through the CLI and Rex pickers at runtime.
     preview, inline `Fetch · Pull · Push · Fetch all` links, and a `Worktrees` link. Stage and
     unstage run immediately; discard, commit, amend and
     worktree operations use native Rex dialogs.
+  - **Conflict resolution** — conflicted rows in Changes and File Diff offer kind-specific
+    actions: Keep `<ours>` / Keep `<theirs>` / Mark resolved for both-sided conflicts, Keep file /
+    Delete file for one-sided conflicts, and Open in editor (`$VISUAL` / `$EDITOR` in a split
+    beside the workspace, or a read-only Blob fallback). Side labels come from the merge/rebase/
+    cherry-pick/revert state (rebase labels are swapped to match `--ours`/`--theirs`) and truncate
+    long names; previews highlight conflict markers in the palette warn colour. Keys `o`, `O`,
+    `a`, `e`, and `m` (or right-click) cover the actions; stale dialogs abort under the repo lock
+    and the last resolution announces that Continue is available.
   - **File Diff, Commit Graph, Commit Detail, Compare** — full scrollable File Diff (work-tree
     pairs offer the Changes actions; revision pairs are read-only); paged Commit Graph with real
     DAG lanes, inline ref chips, search (`/` find, `n` next) and Open details; Commit Detail with

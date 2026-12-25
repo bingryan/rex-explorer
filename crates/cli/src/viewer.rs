@@ -252,11 +252,13 @@ fn highlighted_line_with_bg(
 }
 
 /// Optional per-row decoration for workspace diff views: a one-cell gutter
-/// marker (selection/cursor) and a painted suffix (hunk links).
+/// marker (selection/cursor), a painted suffix (hunk links), or a replaced
+/// body (conflict-marker highlighting).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct DiffRowMark {
     pub gutter: Option<String>,
     pub suffix: Option<String>,
+    pub body: Option<String>,
 }
 
 /// Paint plain source lines `offset..offset+limit` with syntax highlighting
@@ -372,13 +374,19 @@ fn paint_diff_rows_inner(
         } else {
             sign.to_string()
         };
-        let body = match painted {
-            Some(painted) => painted,
-            None if color => match diff_fg(line.kind, theme) {
-                Some((r, g, b)) => format!("\x1b[38;2;{r};{g};{b}m{}\x1b[0m", line.text),
+        let body = match marks
+            .and_then(|marks| marks.get(index))
+            .and_then(|mark| mark.body.as_deref())
+        {
+            Some(body) => body.to_string(),
+            None => match painted {
+                Some(painted) => painted,
+                None if color => match diff_fg(line.kind, theme) {
+                    Some((r, g, b)) => format!("\x1b[38;2;{r};{g};{b}m{}\x1b[0m", line.text),
+                    None => line.text.clone(),
+                },
                 None => line.text.clone(),
             },
-            None => line.text.clone(),
         };
         if let Some(marks) = marks {
             let mark = marks.get(index);

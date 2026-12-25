@@ -8,6 +8,7 @@ use std::time::Instant;
 use rex_explorer_core::git::blame::{Blame, BlameLine};
 use rex_explorer_core::git::commit::{CommitDetail, CommitPage, GitCommit};
 use rex_explorer_core::git::compare::{BranchCompare, CompareTarget};
+use rex_explorer_core::git::conflict::{ConflictEntry, ConflictKind, SideLabels};
 use rex_explorer_core::git::diff::{DiffPair, DiffSide, LoadedBlob};
 use rex_explorer_core::git::graph::{GraphBuilder, GraphRow};
 use rex_explorer_core::git::history::FileHistoryEntry;
@@ -772,6 +773,10 @@ pub fn commit_matches(commit: &GitCommit, needle: &str) -> bool {
 pub struct ChangesState {
     pub status: Option<GitStatus>,
     pub head_oid: Option<Oid>,
+    /// Unmerged paths with their conflict kind, aligned with `status.conflicted`.
+    pub conflicts: Vec<ConflictEntry>,
+    /// Human labels for the conflict "ours"/"theirs" stages.
+    pub side_labels: SideLabels,
     pub loading: bool,
     pub error: Option<String>,
     pub preview: DiffPreview,
@@ -1283,6 +1288,35 @@ impl GitWorkspaceState {
         self.change_rows()
             .into_iter()
             .find(|row| row.side == side && row.path == *path)
+    }
+
+    /// Conflict entry for a path, when the latest status loaded one.
+    pub fn conflict_entry(&self, path: &RepoPath) -> Option<&ConflictEntry> {
+        self.changes
+            .conflicts
+            .iter()
+            .find(|entry| entry.path == *path)
+    }
+
+    /// Conflict kind for a path, when the latest status loaded one.
+    pub fn conflict_kind(&self, path: &RepoPath) -> Option<ConflictKind> {
+        self.conflict_entry(path).map(|entry| entry.kind)
+    }
+
+    /// Conflict entry for the selected Changes row or File Diff target.
+    pub fn selected_conflict_entry(&self) -> Option<&ConflictEntry> {
+        let path = match &self.view {
+            ViewState::Changes { .. } => {
+                let row = self.selected_change()?;
+                (row.side == ChangesSide::Conflicted).then_some(row.path)?
+            }
+            ViewState::FileDiff { .. } => {
+                let (side, path) = self.file_diff_target()?;
+                (side == ChangesSide::Conflicted).then_some(path)?
+            }
+            _ => return None,
+        };
+        self.conflict_entry(&path)
     }
 
     pub fn pair_for(&self, side: ChangesSide) -> DiffPair {
