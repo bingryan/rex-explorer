@@ -25,6 +25,9 @@ use rex_explorer_plugin_runtime::{
     PluginManager, PluginState, VIEW_ACTION_TIMEOUT, VIEW_FETCH_TIMEOUT as RUNTIME_FETCH_TIMEOUT,
 };
 use rex_explorer_storage::Database;
+use serde_json::Value;
+
+use super::plugin_effects::{ValidatedEffects, validate_action_result};
 
 /// Debounce between a context change and the refetch it causes.
 pub const VIEW_CONTEXT_DEBOUNCE: Duration = Duration::from_secs(1);
@@ -388,6 +391,15 @@ pub struct PluginActionCompletion {
     pub action_id: String,
     pub pane_launch: bool,
     pub result: Result<serde_json::Value, String>,
+    /// Context the action was dispatched with; effects validate against it
+    /// even if the focused terminal changes while the action runs.
+    pub context: ViewContext,
+}
+
+impl PluginActionCompletion {
+    pub fn validate_result(&self, value: &Value) -> ValidatedEffects {
+        validate_action_result(value, self.pane_launch, &self.context)
+    }
 }
 
 /// Background worker for `command.execute` of view actions (60 s budget, so
@@ -460,6 +472,7 @@ impl PluginActionWorker {
                     action_id: job.args.action_id,
                     pane_launch,
                     result,
+                    context: job.args.context,
                 };
                 if done_tx.send(completion).is_err() {
                     break;

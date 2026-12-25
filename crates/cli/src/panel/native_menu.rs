@@ -375,7 +375,7 @@ pub(crate) enum StashMenuEffect {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum NativeMenuEffect {
     Project(ProjectMenuEffect),
     Worktree(WorktreeMenuEffect),
@@ -387,6 +387,9 @@ pub(crate) enum NativeMenuEffect {
         view_id: String,
         row_id: Option<String>,
         action_id: String,
+        /// Full action carried from the view it was chosen in, so a view
+        /// switch cannot substitute another action or skip its confirm.
+        action: rex_explorer_plugin_api::ViewAction,
     },
     /// Dialogs-before-execute finished; run the action with these values.
     PluginActionArgs {
@@ -396,10 +399,11 @@ pub(crate) enum NativeMenuEffect {
         action_id: String,
         input_value: Option<String>,
         choice_id: Option<String>,
+        action: rex_explorer_plugin_api::ViewAction,
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct NativeMenuCompletion {
     pub(crate) effect: Option<NativeMenuEffect>,
     pub(crate) notice: Option<String>,
@@ -907,14 +911,19 @@ fn plugin_row_menu_completion(
         Ok(None) => return NativeMenuCompletion::empty(),
         Err(failure) => return dialog_failure_completion(failure),
     };
-    if chosen == "__cancel" || !actions.iter().any(|action| action.id == chosen) {
+    let Some(action) = actions
+        .iter()
+        .find(|action| action.id == chosen && action.id != "__cancel")
+        .cloned()
+    else {
         return NativeMenuCompletion::empty();
-    }
+    };
     NativeMenuCompletion::effect(NativeMenuEffect::PluginActionChosen {
         plugin_id,
         view_id,
         row_id: Some(row_id),
         action_id: chosen,
+        action,
     })
 }
 
@@ -992,9 +1001,10 @@ fn plugin_action_dialog_completion(
         plugin_id,
         view_id,
         row_id,
-        action_id: action.id,
+        action_id: action.id.clone(),
         input_value,
         choice_id,
+        action,
     })
 }
 

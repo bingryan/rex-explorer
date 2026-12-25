@@ -144,16 +144,32 @@ enum ReadyPluginAction {
         plugin_id: String,
         view_id: String,
         row_id: Option<String>,
-        action_id: String,
+        action: ViewAction,
     },
     Run {
         plugin_id: String,
         view_id: String,
         row_id: Option<String>,
-        action_id: String,
         input_value: Option<String>,
         choice_id: Option<String>,
+        action: ViewAction,
     },
+}
+
+/// Verify a menu effect still belongs to the view selected in Tab4. A view
+/// switch while a menu or dialog was open must not run the action against the
+/// wrong view (nor let a substituted action bypass its declared confirm).
+pub(crate) fn plugin_ready_action(
+    panel: &PluginViewPanel,
+    plugin_id: &str,
+    view_id: &str,
+    action: ViewAction,
+) -> Result<ViewAction, &'static str> {
+    if panel.shows_view(plugin_id, view_id) {
+        Ok(action)
+    } else {
+        Err("plugin view changed; action cancelled")
+    }
 }
 
 /// Ask for an action's dialogs first when it declares any, otherwise run it.
@@ -652,12 +668,7 @@ pub(crate) fn run_panel_with_client(
                     }
                     while let Some(done) = plugin_action_worker.try_recv() {
                         plugin_inflight = plugin_inflight.saturating_sub(1);
-                        let context = view_worker
-                            .shared()
-                            .lock()
-                            .map(|guard| guard.context.clone())
-                            .unwrap_or_default();
-                        match done.result {
+                        match &done.result {
                             Err(error) => {
                                 eprintln!("panel: plugin action {}: {error}", done.action_id);
                                 action_notice = Some((
@@ -666,8 +677,7 @@ pub(crate) fn run_panel_with_client(
                                 ));
                             }
                             Ok(value) => {
-                                let effects =
-                                    validate_action_result(&value, done.pane_launch, &context);
+                                let effects = done.validate_result(value);
                                 for warning in &effects.warnings {
                                     eprintln!("panel: {warning}");
                                 }
@@ -730,27 +740,29 @@ pub(crate) fn run_panel_with_client(
                                 plugin_id,
                                 view_id,
                                 row_id,
-                                action_id,
+                                action_id: _,
+                                action,
                             }) => ready_plugin_actions.push(ReadyPluginAction::Chosen {
                                 plugin_id,
                                 view_id,
                                 row_id,
-                                action_id,
+                                action,
                             }),
                             Some(NativeMenuEffect::PluginActionArgs {
                                 plugin_id,
                                 view_id,
                                 row_id,
-                                action_id,
                                 input_value,
                                 choice_id,
+                                action,
+                                ..
                             }) => ready_plugin_actions.push(ReadyPluginAction::Run {
                                 plugin_id,
                                 view_id,
                                 row_id,
-                                action_id,
                                 input_value,
                                 choice_id,
+                                action,
                             }),
                             None => {}
                         }
@@ -1613,18 +1625,15 @@ pub(crate) fn run_panel_with_client(
                                 plugin_id,
                                 view_id,
                                 row_id,
-                                action_id,
+                                action,
                             } => {
-                                let action = match &row_id {
-                                    Some(row_id) => {
-                                        plugin_row_action(&model.plugin_views, row_id, &action_id)
-                                            .cloned()
-                                    }
-                                    None => plugin_toolbar_action(&model.plugin_views, &action_id)
-                                        .cloned(),
-                                };
-                                if let Some(action) = action {
-                                    submit_plugin_action(
+                                match plugin_ready_action(
+                                    &model.plugin_views,
+                                    &plugin_id,
+                                    &view_id,
+                                    action,
+                                ) {
+                                    Ok(action) => submit_plugin_action(
                                         &plugin_id,
                                         &view_id,
                                         row_id.as_deref(),
@@ -1635,28 +1644,43 @@ pub(crate) fn run_panel_with_client(
                                         &native_menu_worker,
                                         &mut action_notice,
                                         &mut plugin_inflight,
-                                    );
+                                    ),
+                                    Err(notice) => {
+                                        action_notice =
+                                            Some((notice.to_string(), std::time::Instant::now()));
+                                    }
                                 }
                             }
                             ReadyPluginAction::Run {
                                 plugin_id,
                                 view_id,
                                 row_id,
-                                action_id,
                                 input_value,
                                 choice_id,
-                            } => dispatch_plugin_action(
+                                action,
+                            } => match plugin_ready_action(
+                                &model.plugin_views,
                                 &plugin_id,
                                 &view_id,
-                                row_id.as_deref(),
-                                &action_id,
-                                input_value,
-                                choice_id,
-                                &view_worker,
-                                &plugin_action_worker,
-                                &mut action_notice,
-                                &mut plugin_inflight,
-                            ),
+                                action,
+                            ) {
+                                Ok(action) => dispatch_plugin_action(
+                                    &plugin_id,
+                                    &view_id,
+                                    row_id.as_deref(),
+                                    &action.id,
+                                    input_value,
+                                    choice_id,
+                                    &view_worker,
+                                    &plugin_action_worker,
+                                    &mut action_notice,
+                                    &mut plugin_inflight,
+                                ),
+                                Err(notice) => {
+                                    action_notice =
+                                        Some((notice.to_string(), std::time::Instant::now()));
+                                }
+                            },
                         }
                     }
                     for input in actions {

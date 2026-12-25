@@ -311,6 +311,12 @@ impl PluginViewPanel {
     pub fn has_views(&self) -> bool {
         !self.views.is_empty()
     }
+
+    /// True when the view currently selected in Tab4 is exactly this one.
+    pub fn shows_view(&self, plugin_id: &str, view_id: &str) -> bool {
+        self.selected_view()
+            .is_some_and(|installed| installed.plugin_id == plugin_id && installed.declaration.id == view_id)
+    }
 }
 
 /// The program and built-in state from one block's Program Status reply.

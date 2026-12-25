@@ -7121,6 +7121,7 @@ fn tab4_dialogs_before_execute_run_choices_input_and_confirm_in_order() {
             action_id: "merge".to_string(),
             input_value: Some("lgtm".to_string()),
             choice_id: Some("squash".to_string()),
+            action: action.clone(),
         })
     );
     let calls = std::fs::read_to_string(rex_dir.path().join("calls")).unwrap();
@@ -7164,6 +7165,120 @@ fn tab4_dialogs_before_execute_run_choices_input_and_confirm_in_order() {
             view_id: "gh.prs".to_string(),
             row_id: Some("r1".to_string()),
             action_id: "open".to_string(),
+            action: plugin_action("open", "Open"),
         })
     );
+}
+
+#[test]
+fn tab4_menu_action_is_bound_to_view_and_keeps_confirm() {
+    let (registry, _registry_dir) = test_panel_registry();
+    let rex_dir = tempfile::tempdir().unwrap();
+    let bin = menu_rex_script(rex_dir.path());
+    std::fs::write(rex_dir.path().join("pick"), r#"{"id":"merge"}"#).unwrap();
+    let mut action = plugin_action("merge", "Merge");
+    action.confirm = Some(rex_explorer_plugin_api::ActionConfirm {
+        title: "Merge?".to_string(),
+        detail: String::new(),
+        danger: true,
+    });
+    let chosen = run_native_menu_job_with_bin(
+        &registry,
+        bin.to_str().unwrap(),
+        Some("session:s"),
+        NativeMenuJob::PluginRowMenu {
+            plugin_id: "gh".to_string(),
+            view_id: "gh.prs".to_string(),
+            row_id: "r1".to_string(),
+            actions: vec![action.clone()],
+        },
+    );
+    let NativeMenuEffect::PluginActionChosen {
+        view_id,
+        action: carried,
+        ..
+    } = chosen.effect.expect("chosen effect")
+    else {
+        panic!("expected PluginActionChosen");
+    };
+    assert_eq!(
+        carried.confirm, action.confirm,
+        "the full action including its host confirm travels with the effect"
+    );
+
+    // Repro: the menu was opened on view A, then Tab4 switched to view B
+    // (which may even have its own action with the same id). The stale effect
+    // must be dropped with a notice, not run against B or without A's confirm.
+    let mut panel = PluginViewPanel {
+        views: vec![
+            installed_view("gh", "gh.prs", "Pull Requests"),
+            installed_view("gh", "gh.issues", "Issues"),
+        ],
+        selected: Some(1),
+        entry: None,
+    };
+    let mismatch = plugin_ready_action(&panel, "gh", &view_id, carried.clone())
+        .expect_err("view A action must not run while view B is selected");
+    assert!(mismatch.contains("view changed"), "{mismatch}");
+    assert!(!panel.shows_view("gh", &view_id));
+
+    panel.selected = Some(0);
+    let accepted = plugin_ready_action(&panel, "gh", &view_id, carried)
+        .expect("matching view keeps the action");
+    assert!(accepted.confirm.is_some(), "confirm is not dropped");
+}
+
+#[test]
+fn plugin_action_effects_validate_against_the_job_context() {
+    let job_repo = tempfile::tempdir().unwrap();
+    let other_repo = tempfile::tempdir().unwrap();
+    let sub = job_repo.path().join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let context = rex_explorer_plugin_api::ViewContext {
+        cwd: Some(job_repo.path().display().to_string()),
+        repo_root: Some(job_repo.path().display().to_string()),
+        common_git_dir: None,
+        branch: None,
+        remotes: Vec::new(),
+    };
+    let completion = PluginActionCompletion {
+        plugin_id: "gh".to_string(),
+        view_id: "gh.prs".to_string(),
+        row_id: None,
+        action_id: "open".to_string(),
+        pane_launch: true,
+        result: Ok(serde_json::json!({})),
+        context,
+    };
+    let value = serde_json::json!({
+        "effects": [{
+            "type": "run_in_pane",
+            "argv": ["echo", "hi"],
+            "cwd": sub,
+            "label": "Pane",
+            "placement": "split"
+        }]
+    });
+    let effects = completion.validate_result(&value);
+    assert_eq!(
+        effects.run_in_pane.len(),
+        1,
+        "the action's own context accepts its cwd: {:?}",
+        effects.warnings
+    );
+
+    // The same effect against a different repo root (as if the current
+    // focused-terminal context were used) would be rejected.
+    let outside = serde_json::json!({
+        "effects": [{
+            "type": "run_in_pane",
+            "argv": ["echo", "hi"],
+            "cwd": other_repo.path(),
+            "label": "Pane",
+            "placement": "split"
+        }]
+    });
+    let rejected = completion.validate_result(&outside);
+    assert!(rejected.run_in_pane.is_empty());
+    assert!(!rejected.warnings.is_empty());
 }
