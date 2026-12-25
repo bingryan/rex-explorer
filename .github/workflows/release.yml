@@ -55,6 +55,7 @@ jobs:
           cargo build --release --locked --target "${{ matrix.target }}" \
             -p rex-explorer-official-plugins \
             --bin rex-explorer-plugin-git \
+            --bin rex-explorer-plugin-github \
             --bin rex-explorer-plugin-tasks
       - name: Package
         run: |
@@ -66,13 +67,19 @@ jobs:
           DIST="dist/${NAME}"
           BIN_DIR="target/${{ matrix.target }}/release"
 
-          mkdir -p "$DIST/bin" "$DIST/lua" "$DIST/skill"
+          mkdir -p "$DIST/bin" "$DIST/lua" "$DIST/skill" "$DIST/plugins"
           for binary in \
             rex-explorer \
             rex-explorer-plugin-example \
             rex-explorer-plugin-git \
+            rex-explorer-plugin-github \
             rex-explorer-plugin-tasks; do
             cp "$BIN_DIR/$binary" "$DIST/bin/$binary"
+          done
+          for manifest in plugins/*/plugin.toml; do
+            plugin=$(basename "$(dirname "$manifest")")
+            mkdir -p "$DIST/plugins/$plugin"
+            cp "$manifest" "$DIST/plugins/$plugin/plugin.toml"
           done
           cp README.md LICENSE "$DIST/"
           cp -R lua/rex-explorer "$DIST/lua/"

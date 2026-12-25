@@ -1045,3 +1045,160 @@ fn bundled_plugins_are_discovered_and_user_install_shadows_them() {
         "removing a user override preserves the plugin's disabled state for the bundled fallback"
     );
 }
+
+fn bundled_github_manifest() -> String {
+    r#"env_passthrough = ["GH_TOKEN", "GITHUB_TOKEN"]
+
+[plugin]
+id = "github"
+name = "GitHub"
+version = "0.1.0"
+api_version = "2"
+description = "Open pull requests and issues from GitHub"
+author = "rex-explorer"
+
+[[plugin.views]]
+id = "github"
+title = "GitHub"
+refresh_secs = 120
+
+[entrypoint]
+command = "rex-explorer-plugin-github"
+
+[capabilities]
+project_actions = true
+ui_contributions = true
+pane_launch = false
+
+[permissions]
+filesystem = ["project_root", "plugin_data"]
+process_execution = true
+network = true
+"#
+    .to_string()
+}
+
+fn write_bundled_github(base: &Path) -> PathBuf {
+    let dir = base.join("github");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("plugin.toml"), bundled_github_manifest()).unwrap();
+    base.to_path_buf()
+}
+
+#[test]
+fn install_by_bundled_id_records_env_approval_and_prints_disclosure() {
+    let home = tempfile::tempdir().unwrap();
+    let bundled = tempfile::tempdir().unwrap();
+    let bundled = write_bundled_github(bundled.path());
+    let env = [(
+        "REX_EXPLORER_BUNDLED_PLUGINS_DIR",
+        bundled.to_str().unwrap(),
+    )];
+
+    let out = run_with_env(
+        home.path(),
+        &["plugin", "install", "github", "--format", "json"],
+        &env,
+    );
+    assert!(out.success, "bundled install: {}", out.stderr);
+    let value = parse_json(&out);
+    assert_eq!(value["id"], "github");
+    assert_eq!(value["api_version"], "2");
+    assert_eq!(
+        value["env_passthrough"],
+        serde_json::json!(["GH_TOKEN", "GITHUB_TOKEN"])
+    );
+    assert_eq!(value["views"][0]["id"], "github");
+    let installed = plugins_root(home.path()).join("github/plugin.toml");
+    assert!(installed.is_file(), "manifest copied into user plugins dir");
+    let db = rex_explorer_storage::Database::open(&db_path(home.path())).unwrap();
+    let raw = db
+        .plugin_settings_repo()
+        .get("github", "env_passthrough_approved")
+        .unwrap()
+        .expect("approval recorded");
+    assert_eq!(
+        serde_json::from_str::<Vec<String>>(&raw).unwrap(),
+        ["GH_TOKEN", "GITHUB_TOKEN"]
+    );
+
+    // The table form prints the same disclosure.
+    let removed = run_with_env(home.path(), &["plugin", "remove", "github"], &env);
+    assert!(removed.success, "remove: {}", removed.stderr);
+    let table = run_with_env(home.path(), &["plugin", "install", "github"], &env);
+    assert!(table.success, "table install: {}", table.stderr);
+    assert!(
+        table
+            .stdout
+            .contains("env_passthrough: GH_TOKEN, GITHUB_TOKEN"),
+        "disclosure: {}",
+        table.stdout
+    );
+    assert!(table.stdout.contains("views:        github (120s)"));
+}
+
+#[test]
+fn info_marks_unapproved_env_names_and_enable_json_includes_approved() {
+    let home = tempfile::tempdir().unwrap();
+    let bundled = tempfile::tempdir().unwrap();
+    let bundled = write_bundled_github(bundled.path());
+    let env = [(
+        "REX_EXPLORER_BUNDLED_PLUGINS_DIR",
+        bundled.to_str().unwrap(),
+    )];
+
+    let info = run_with_env(
+        home.path(),
+        &["plugin", "info", "github", "--format", "json"],
+        &env,
+    );
+    assert!(info.success, "info: {}", info.stderr);
+    let value = parse_json(&info);
+    assert_eq!(
+        value["env_passthrough"],
+        serde_json::json!(["GH_TOKEN", "GITHUB_TOKEN"])
+    );
+    assert_eq!(
+        value["env_passthrough_unapproved"],
+        serde_json::json!(["GH_TOKEN", "GITHUB_TOKEN"])
+    );
+    let table = run_with_env(home.path(), &["plugin", "info", "github"], &env);
+    assert!(table.success, "table info: {}", table.stderr);
+    assert!(
+        table
+            .stdout
+            .contains("env_passthrough: GH_TOKEN (not approved), GITHUB_TOKEN (not approved)"),
+        "table info must mark unapproved names: {}",
+        table.stdout
+    );
+
+    // Installing from the bundled id approves the names; info no longer marks them.
+    let installed = run_with_env(home.path(), &["plugin", "install", "github"], &env);
+    assert!(installed.success, "install: {}", installed.stderr);
+    let approved_info = run_with_env(
+        home.path(),
+        &["plugin", "info", "github", "--format", "json"],
+        &env,
+    );
+    let value = parse_json(&approved_info);
+    assert!(value.get("env_passthrough_unapproved").is_none(), "{value}");
+
+    // enable --json reports the approved names it recorded.
+    let disabled = run_with_env(home.path(), &["plugin", "disable", "github"], &env);
+    assert!(disabled.success, "disable: {}", disabled.stderr);
+    let enabled = run_with_env(
+        home.path(),
+        &["plugin", "enable", "github", "--format", "json"],
+        &env,
+    );
+    assert!(enabled.success, "enable: {}", enabled.stderr);
+    let value = parse_json(&enabled);
+    assert_eq!(
+        value,
+        serde_json::json!({
+            "id": "github",
+            "enabled": true,
+            "env_passthrough": ["GH_TOKEN", "GITHUB_TOKEN"]
+        })
+    );
+}

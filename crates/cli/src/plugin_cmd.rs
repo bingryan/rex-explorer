@@ -55,6 +55,8 @@ pub struct PluginInfoOutput {
     pub permissions: Permissions,
     pub views: Vec<rex_explorer_plugin_api::view::ViewDeclaration>,
     pub env_passthrough: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub env_passthrough_unapproved: Vec<String>,
     pub manifest_path: String,
     pub enabled: bool,
 }
@@ -80,20 +82,36 @@ pub fn bundled_plugins_dirs() -> Vec<PathBuf> {
             return dirs;
         }
     }
+    let Ok(exe) = std::env::current_exe() else {
+        return Vec::new();
+    };
+    bundled_dirs_for_exe(&exe)
+}
+
+/// Bundled plugin directories relative to an executable path: `plugins/` next
+/// to the executable (`<exe>/plugins`), the installed layout's top-level
+/// `plugins/` beside `bin/` (`<dest>/plugins` for `<dest>/bin/rex-explorer`),
+/// and macOS app Resources when present.
+fn bundled_dirs_for_exe(exe: &Path) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(exe_dir) = exe.parent()
-    {
-        let sibling = exe_dir.join("plugins");
-        if sibling.is_dir() {
-            dirs.push(sibling);
+    let Some(exe_dir) = exe.parent() else {
+        return dirs;
+    };
+    let sibling = exe_dir.join("plugins");
+    if sibling.is_dir() {
+        dirs.push(sibling);
+    }
+    if let Some(parent) = exe_dir.parent() {
+        let installed = parent.join("plugins");
+        if installed.is_dir() && !dirs.contains(&installed) {
+            dirs.push(installed);
         }
-        #[cfg(target_os = "macos")]
-        if let Some(parent) = exe_dir.parent() {
-            let resources = parent.join("Resources").join("plugins");
-            if resources.is_dir() {
-                dirs.push(resources);
-            }
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(parent) = exe_dir.parent() {
+        let resources = parent.join("Resources").join("plugins");
+        if resources.is_dir() && !dirs.contains(&resources) {
+            dirs.push(resources);
         }
     }
     dirs
@@ -209,6 +227,8 @@ fn scan_all_entries(plugins_dir: &Path) -> Vec<PluginListEntry> {
 struct ToggleOutput<'a> {
     id: &'a str,
     enabled: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    env_passthrough: Vec<String>,
 }
 
 /// Plugin-setting key holding the JSON list of approved `env_passthrough`
@@ -303,6 +323,13 @@ fn info(db: &Database, plugins_dir: &Path, id: &str, format: Format) -> Result<(
     let manifest = validate_manifest_file(Path::new(&entry.manifest_path))
         .map_err(|e| anyhow::anyhow!("plugin not found: {id} ({e})"))?;
 
+    let approved_env = approved_env_passthrough(db, &manifest.plugin.id);
+    let env_passthrough_unapproved: Vec<String> = manifest
+        .env_passthrough
+        .iter()
+        .filter(|name| !approved_env.contains(name))
+        .cloned()
+        .collect();
     let output = PluginInfoOutput {
         id: manifest.plugin.id,
         name: manifest.plugin.name,
@@ -315,6 +342,7 @@ fn info(db: &Database, plugins_dir: &Path, id: &str, format: Format) -> Result<(
         permissions: manifest.permissions,
         views: manifest.plugin.views,
         env_passthrough: manifest.env_passthrough,
+        env_passthrough_unapproved,
         manifest_path: entry.manifest_path,
         enabled: entry.enabled,
     };
@@ -366,7 +394,18 @@ fn info(db: &Database, plugins_dir: &Path, id: &str, format: Format) -> Result<(
                 println!("views:        {}", views.join(", "));
             }
             if !output.env_passthrough.is_empty() {
-                println!("env_passthrough: {}", output.env_passthrough.join(", "));
+                let names: Vec<String> = output
+                    .env_passthrough
+                    .iter()
+                    .map(|name| {
+                        if output.env_passthrough_unapproved.contains(name) {
+                            format!("{name} (not approved)")
+                        } else {
+                            name.clone()
+                        }
+                    })
+                    .collect();
+                println!("env_passthrough: {}", names.join(", "));
             }
         }
     }
@@ -440,7 +479,14 @@ fn set_enabled(
         approve_env_passthrough(db, id, &approved)?;
     }
     match format {
-        Format::Json => println!("{}", serde_json::to_string(&ToggleOutput { id, enabled })?),
+        Format::Json => println!(
+            "{}",
+            serde_json::to_string(&ToggleOutput {
+                id,
+                enabled,
+                env_passthrough: approved.clone(),
+            })?
+        ),
         Format::Table => {
             if enabled {
                 println!("enabled: {id}");
@@ -500,7 +546,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-fn resolve_install_source(path: &Path) -> Result<(PathBuf, PathBuf)> {
+fn resolve_install_source(path: &Path, plugins_dir: &Path) -> Result<(PathBuf, PathBuf)> {
     if path.is_dir() {
         return Ok((path.to_path_buf(), path.join("plugin.toml")));
     }
@@ -512,6 +558,18 @@ fn resolve_install_source(path: &Path) -> Result<(PathBuf, PathBuf)> {
             .unwrap_or_else(|| PathBuf::from("."));
         return Ok((parent, path.to_path_buf()));
     }
+    // Not an existing path: resolve a bundled plugin by id (`plugin install github`).
+    if let Some(id) = path.to_str().filter(|id| !id.is_empty()) {
+        let bundled = scan_catalog(plugins_dir, &bundled_plugins_dirs());
+        if let Some(found) = bundled.into_iter().find(|plugin| {
+            plugin.origin == PluginOrigin::Bundled
+                && plugin.entry.id == id
+                && plugin.entry.status == "valid"
+        }) {
+            let manifest_path = PathBuf::from(&found.entry.manifest_path);
+            return Ok((found.plugin_dir, manifest_path));
+        }
+    }
     anyhow::bail!("plugin path not found: {}", path.display());
 }
 
@@ -522,7 +580,7 @@ fn install(
     force: bool,
     format: Format,
 ) -> Result<()> {
-    let (source_dir, manifest_path) = resolve_install_source(path)?;
+    let (source_dir, manifest_path) = resolve_install_source(path, plugins_dir)?;
     let manifest = validate_manifest_file(&manifest_path).map_err(|error| {
         anyhow::anyhow!(
             "invalid plugin manifest at {}: {error}",
@@ -818,4 +876,32 @@ fn registry_at(data_dir: &Path) -> Result<rex_explorer_core::registry::Registry>
     Ok(rex_explorer_core::registry::Registry::new(Box::new(
         SqliteStore::new(store_db),
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_dirs_find_plugins_beside_bin_and_next_to_the_executable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("rex-explorer");
+
+        // install.sh layout: <dest>/bin/rex-explorer + <dest>/plugins/<id>/plugin.toml
+        let top_level = tmp.path().join("plugins/github");
+        std::fs::create_dir_all(&top_level).unwrap();
+        std::fs::write(top_level.join("plugin.toml"), "[plugin]").unwrap();
+        let dirs = bundled_dirs_for_exe(&exe);
+        assert!(dirs.contains(&tmp.path().join("plugins")), "{dirs:?}");
+
+        // Executable-sibling layout: <exe_dir>/plugins
+        let sibling = bin.join("plugins/git");
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::write(sibling.join("plugin.toml"), "[plugin]").unwrap();
+        let dirs = bundled_dirs_for_exe(&exe);
+        assert_eq!(dirs.first(), Some(&bin.join("plugins")), "{dirs:?}");
+        assert!(dirs.contains(&tmp.path().join("plugins")), "{dirs:?}");
+    }
 }

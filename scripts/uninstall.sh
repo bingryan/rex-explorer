@@ -35,7 +35,7 @@ log "rex-explorer is not on PATH; falling back to manual removal"
 log "(the init.lua adapter block cannot be stripped without the CLI; remove it by hand — it is fenced with the marker comment)"
 
 # 1. Remove the symlinks install.sh created.
-for binary in rex-explorer rex-explorer-plugin-example rex-explorer-plugin-git rex-explorer-plugin-tasks; do
+for binary in rex-explorer rex-explorer-plugin-example rex-explorer-plugin-git rex-explorer-plugin-github rex-explorer-plugin-tasks; do
   rm -f "$BIN_DIR/$binary"
 done
 log "removed symlinks from $BIN_DIR"

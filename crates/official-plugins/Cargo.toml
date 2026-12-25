@@ -16,6 +16,10 @@ path = "src/bin/rex-explorer-plugin-git.rs"
 name = "rex-explorer-plugin-tasks"
 path = "src/bin/rex-explorer-plugin-tasks.rs"
 
+[[bin]]
+name = "rex-explorer-plugin-github"
+path = "src/bin/rex-explorer-plugin-github.rs"
+
 [dependencies]
 chrono.workspace = true
 dirs.workspace = true

@@ -230,6 +230,8 @@ struct RuntimeHost {
     rt: tokio::runtime::Runtime,
     manager: PluginManager,
     enabled: HashSet<String>,
+    /// Manifest `env_passthrough` names missing from the approved list.
+    unapproved_env: HashMap<String, Vec<String>>,
     /// Hash of the enabled set, manifests, and approved env names used to
     /// build this host, so a catalog reload only rebuilds when they changed.
     fingerprint: String,
@@ -368,6 +370,7 @@ struct HostScan {
     bundled: Vec<PathBuf>,
     enabled: HashSet<String>,
     approved: HashMap<String, Vec<String>>,
+    unapproved_env: HashMap<String, Vec<String>>,
     fingerprint: String,
     empty: bool,
 }
@@ -397,6 +400,27 @@ fn scan_host(data_dir: &Path, db_path: &Path) -> Result<HostScan, String> {
             id.clone(),
             crate::plugin_cmd::approved_env_passthrough(&db, id),
         );
+    }
+    let mut unapproved_env = HashMap::new();
+    for id in &enabled_list {
+        let Some(plugin) = scanned
+            .iter()
+            .find(|plugin| &plugin.entry.id == id && plugin.entry.status == "valid")
+        else {
+            continue;
+        };
+        let Ok(manifest) = validate_manifest_file(Path::new(&plugin.entry.manifest_path)) else {
+            continue;
+        };
+        let approved_names = approved.get(id).cloned().unwrap_or_default();
+        let missing: Vec<String> = manifest
+            .env_passthrough
+            .into_iter()
+            .filter(|name| !approved_names.contains(name))
+            .collect();
+        if !missing.is_empty() {
+            unapproved_env.insert(id.clone(), missing);
+        }
     }
     let mut manifests: Vec<(String, String, String)> = scanned
         .iter()
@@ -442,6 +466,7 @@ fn scan_host(data_dir: &Path, db_path: &Path) -> Result<HostScan, String> {
         bundled,
         enabled: enabled_list.into_iter().collect(),
         approved,
+        unapproved_env,
         fingerprint,
         empty,
     })
@@ -475,6 +500,7 @@ fn build_host(data_dir: &Path, db_path: &Path) -> Result<RuntimeHost, String> {
         rt,
         manager,
         enabled: scan.enabled,
+        unapproved_env: scan.unapproved_env,
         fingerprint: scan.fingerprint,
     })
 }
@@ -493,14 +519,29 @@ impl ViewFetcher for RuntimeFetcher {
             .ok_or_else(|| "plugin host unavailable".to_string())?;
         self.restart.ensure_started(host, plugin_id)?;
         let context = serde_json::to_value(context).map_err(|error| error.to_string())?;
-        host.rt
-            .block_on(host.manager.fetch_view(
-                plugin_id,
-                view_id,
-                context,
-                Some(RUNTIME_FETCH_TIMEOUT),
-            ))
-            .map_err(fetch_error_reason)
+        let unapproved = host.unapproved_env.get(plugin_id).cloned();
+        let fetched = host.rt.block_on(host.manager.fetch_view(
+            plugin_id,
+            view_id,
+            context,
+            Some(RUNTIME_FETCH_TIMEOUT),
+        ));
+        match fetched {
+            Ok(mut view) => {
+                if unapproved.is_some_and(|names| !names.is_empty()) {
+                    let note =
+                        format!("env not approved: run `rex-explorer plugin enable {plugin_id}`");
+                    view.error_text = Some(match view.error_text.take() {
+                        Some(existing) if !existing.is_empty() => {
+                            format!("{existing} · {note}")
+                        }
+                        _ => note,
+                    });
+                }
+                Ok(view)
+            }
+            Err(error) => Err(fetch_error_reason(error)),
+        }
     }
 }
 
@@ -1819,6 +1860,11 @@ ui_contributions = true
             unapproved.title, "env=[]",
             "no approval entry means no passthrough env"
         );
+        let error = unapproved.error_text.as_deref().unwrap_or("");
+        assert!(
+            error.contains("env not approved: run `rex-explorer plugin enable envp`"),
+            "unapproved env must be visible in the error line: {error:?}"
+        );
 
         let mut db = Database::open(&db_path).unwrap();
         db.migrate().unwrap();
@@ -1827,6 +1873,7 @@ ui_contributions = true
         fetcher.reload();
         let approved = fetcher.fetch("envp", "v", &context).expect("fetch");
         assert_eq!(approved.title, "env=[approved-secret]");
+        assert_eq!(approved.error_text, None);
     }
 
     #[test]

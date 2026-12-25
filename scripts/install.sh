@@ -120,7 +120,7 @@ if [ -d "$root" ]; then
   mv "$root"/* "$dest/" && rmdir "$root"
 fi
 
-for binary in rex-explorer rex-explorer-plugin-example rex-explorer-plugin-git rex-explorer-plugin-tasks; do
+for binary in rex-explorer rex-explorer-plugin-example rex-explorer-plugin-git rex-explorer-plugin-github rex-explorer-plugin-tasks; do
   src="$dest/bin/$binary"
   [ -f "$src" ] || die "binary missing in tarball: $binary"
   ln -sfn "$src" "$BIN_DIR/$binary"

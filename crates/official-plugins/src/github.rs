@@ -312,9 +312,17 @@ fn context_value(params: &Value) -> Option<&Value> {
 
 fn context_repo_root(context: Option<&Value>) -> Option<String> {
     let context = context?;
-    ["repo_root", "root_path", "cwd"]
+    ["repo_root", "root_path"]
         .into_iter()
         .find_map(|key| context.get(key).and_then(Value::as_str))
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn context_cwd(context: Option<&Value>) -> Option<String> {
+    context?
+        .get("cwd")
+        .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
         .map(str::to_string)
 }
@@ -932,7 +940,8 @@ pub fn view(view_id: &str, params: &Value) -> Result<Value, (i64, String)> {
         return Ok(empty_hint(view_id, NOT_GITHUB_HINT));
     };
     let bin = gh_bin();
-    let root_path = repo_root.as_deref().map(Path::new);
+    let run_dir = repo_root.or_else(|| context_cwd(context));
+    let root_path = run_dir.as_deref().map(Path::new);
 
     let mut authenticated = false;
     if repo.host != "github.com" {
