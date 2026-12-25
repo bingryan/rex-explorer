@@ -1802,13 +1802,17 @@ and routing through the action worker without any Git write.
 `log_page` builds argv items directly: `--author=<v>` with
 `--regexp-ignore-case` and `--fixed-strings` so author text is literal,
 `--since=<v>` / `--until=<v>` validated by `validate_filter_date`
-(`YYYY-MM-DD` or `N days|weeks|months ago`), `-S<v>` literal (never
-`--pickaxe-regex`), and `-- <paths>` last with `GIT_LITERAL_PATHSPECS=1`
-from the shared executor. Any filtered query keeps `--date-order`, gets a
-20 s query timeout (`FILTERED_LOG_TIMEOUT`), and supports cooperative
-cancellation via `log_page_with_cancel`; `CommitPage.simplified` marks
-path-filtered pages, which use Git's default history simplification
-(`--full-history` off).
+(`YYYY-MM-DD` or `N days|weeks|months ago`, at most four digits), `-S<v>`
+literal (never `--pickaxe-regex`), and `-- <paths>` last with
+`GIT_LITERAL_PATHSPECS=1` from the shared executor. ISO dates expand to
+`YYYY-MM-DD 00:00:00` (since) and `YYYY-MM-DD 23:59:59` (until), and
+author/`-S` values with newlines are rejected. Any filtered query keeps
+`--date-order`, gets a 20 s query timeout (`FILTERED_LOG_TIMEOUT`), and
+supports cooperative cancellation via `log_page_with_cancel`;
+`CommitPage.simplified` marks path-filtered pages, which use Git's default
+history simplification (`--full-history` off) and pass `--parents` so `%P`
+carries rewritten parents. Author/date/pickaxe filters drop parents outside
+the loaded page before lane allocation.
 
 **Workspace** (`crates/cli/src/git_workspace/{state,ops,render,mod,input}.rs`):
 `GraphFilter` mirrors the query fields on `GraphState`; `ReadJob::GraphPage`
@@ -1818,28 +1822,34 @@ bumps the generation. `f` (`Intent::Filter`) opens
 `DialogJob::GraphFilterPicker` (`Author…`, `Path…`, `Since…`, `Until…`,
 `Contains text (-S)…`, `Clear all`); each non-clear choice runs
 `DialogJob`'s input step and returns `DialogOutcome::GraphFilter` after
-validating dates/paths. Active filters render in `GRAPH_FILTER_ROW` as
-chips with hit-testable `✕` remove links and a `Clear` link
-(`graph_filter_action_at`, `GraphFilterAction`). Filtered loading renders
-`Searching…` in the footer with a clickable `Cancel` (reusing
-`footer_cancel_at` and cancelling the graph token), the title appends
-`· filtered view`, and lanes come from the filtered parents as returned by
-Git. The client-side `/` search is unchanged. Because a dedicated File
-History view already exists (and Changes/File Diff expose `History`), no
-duplicate "History of this file" file-menu entry was added.
+validating dates/paths; the Path input prefills the file selected in the
+previous view, falling back to the existing filter. Active filters render
+in `GRAPH_FILTER_ROW` as chips with hit-testable `✕` remove links and a
+`Clear` link (`graph_filter_action_at`, `GraphFilterAction`). Filtered
+pages run on their own reader worker and their token is cancelled when the
+view leaves Graph or on `switch_repo`. Filtered loading renders `Searching…`
+in the footer with a clickable `Cancel` (reusing `footer_cancel_at` and
+cancelling the graph token); cancelling latches `paused` until refresh, a
+filter change, or a clickable `Search cancelled · Load more` footer row
+(`graph_load_more_at`). The title appends `· filtered view`, and lanes come
+from the filtered parents returned by Git (or the pruned loaded set). The
+client-side `/` search is unchanged. Because a dedicated File History view
+already exists (and Changes/File Diff expose `History`), no duplicate
+"History of this file" file-menu entry was added.
 
 **Signature status**: `signature(ctx, oid)` runs
-`git log -1 --format=%G?%x00%GS%x00%GK%x00%GF <sha>` with the 5 s query
-timeout; `--no-show-signature` stays on every other log/show path.
-`SignatureValidity` maps `G/B/U/X/Y/R/E/N`, and any non-zero exit,
-timeout, non-empty verifier stderr, or `N` on a commit whose raw object
-still carries a `gpgsig`/`gpgsig-sha256` header degrades to
-`CannotCheck` (unavailable) rather than an error. Workspace Commit Detail
-issues a separate `ReadJob::CommitSignature` when the view opens, stores it
-in `CommitViewState.signature`, and renders `signature_summary` on the
-author line: Good (ok colour, signer), Bad/Revoked (error),
-Unknown/Expired/Expired key (warn), Can't check (muted
-`signature: unavailable`), and nothing for unsigned commits.
+`git log --no-show-signature -1 --format=%G?%x00%GS%x00%GK%x00%GF%x00%GG
+<sha>` with the 5 s query timeout. `%G?` must be exactly one known
+character; `SignatureValidity` maps `G/B/U/X/Y/R/E/N`, and any non-zero
+exit, timeout, non-empty verifier stderr, empty `%GG` on a `B` code, or `N`
+on a commit whose raw object still carries a `gpgsig`/`gpgsig-sha256`
+header degrades to `CannotCheck` (unavailable) rather than an error.
+Workspace Commit Detail issues a separate `ReadJob::CommitSignature` when
+the view opens, caches it by immutable commit oid across generation bumps,
+drops queued detail/signature jobs for commits no longer shown, and renders
+`signature_summary` on the author line: Good (ok colour, signer),
+Bad/Revoked (error), Unknown/Expired/Expired key (warn), Can't check
+(muted `signature: unavailable`), and nothing for unsigned commits.
 
 Tests: `crates/core/tests/git_log_filters.rs` covers each filter alone and
 combined, literal author/pickaxe/path handling (including regex/glob

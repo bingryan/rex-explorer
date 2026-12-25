@@ -237,17 +237,24 @@ expects a repo-relative path). Author matching is case-insensitive and
 literal (regex characters such as `.` and `[x]` match themselves); `-S`
 searches literal added/removed text and never enables `--pickaxe-regex`;
 paths are passed literally after `--`; dates must be `YYYY-MM-DD` or a
-relative `N days|weeks|months ago` expression and are validated before
-querying. Active filters render as a chip row under the toolbar
-(`author: x ✕`, `path: a/b ✕`, `since: … ✕`, `until: … ✕`,
-`contains: … ✕`, with a `Clear` link); clicking a chip's `✕` removes that
-filter and `Clear` removes all. Changing a filter resets paging to the
-first page. A filtered page runs with the longer 20 s query timeout, shows
-`Searching…` in the footer with a clickable `Cancel` while loading, and
-displays `Commit Graph · filtered view` in the title. With a path filter
-Git uses its default history simplification (`--full-history` off), so
-lanes are computed from the rewritten parents. The client-side `/` search
-still filters the loaded pages.
+relative `N days|weeks|months ago` expression (at most four digits) and are
+validated before querying; ISO dates cover the whole day (`00:00:00` for
+since, `23:59:59` for until), and author/`-S` values reject newlines. The
+Path input prefills the file selected in the previous view (Changes or File
+Diff), falling back to the existing path filter. Active filters render as
+a chip row under the toolbar (`author: x ✕`, `path: a/b ✕`, `since: … ✕`,
+`until: … ✕`, `contains: … ✕`, with a `Clear` link); clicking a chip's `✕`
+removes that filter and `Clear` removes all. Changing a filter resets
+paging to the first page. A filtered page runs with the longer 20 s query
+timeout, shows `Searching…` in the footer with a clickable `Cancel` while
+loading, and displays `Commit Graph · filtered view` in the title.
+Cancelling latches the search paused and shows
+`Search cancelled · Load more`; refresh, a filter change, or clicking
+`Load more` resumes loading. With a path filter Git uses its default
+history simplification (`--full-history` off) and `--parents`, so lanes
+follow the rewritten parents; other filters drop parents outside the
+loaded page so lanes stay narrow. The client-side `/` search still filters
+the loaded pages.
 
 | Key / control | Action |
 |---|---|
@@ -313,12 +320,14 @@ Subject, author/date/SHA, refs, parents as links, body, changed files with
 stats (merge commits diff against the first parent with a `changes vs first
 parent` note), and a read-only diff preview of the selected file. A
 separate asynchronous signature check runs when Commit Detail opens
-(`git log -1 --format=%G?%x00%GS%x00%GK%x00%GF <sha>`, 5 s timeout) and
-adds a label to the author line: Good (`G`, ok colour, with the signer),
-Bad (`B`, error), unknown validity (`U`, warn), expired signature/key
+(`git log --no-show-signature -1 --format=%G?%x00%GS%x00%GK%x00%GF%x00%GG
+<sha>`, 5 s timeout; cached by commit oid across refreshes) and adds a
+label to the author line: Good (`G`, ok colour, with the signer), Bad
+(`B`, error), unknown validity (`U`, warn), expired signature/key
 (`X`/`Y`, warn), revoked (`R`, error), or muted `signature: unavailable`
-for a signature that cannot be checked (`E`, or a missing/failing gpg/ssh
-verifier); unsigned commits show nothing. An attributed commit also
+for a signature that cannot be checked (`E`, a `B` without verifier
+output, or a missing/failing gpg/ssh verifier); unsigned commits show
+nothing. An attributed commit also
 carries an agent badge after the SHA (with the same session label) and an
 `Agent` line with the agent's brand glyph and name (when the agent has a
 verified mark), the 8-character session label, and `live`/`closed`;
