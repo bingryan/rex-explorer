@@ -1,0 +1,269 @@
+mod git_fixtures;
+
+use git_fixtures::*;
+use rex_explorer_core::git::repo::{Oid, discover};
+use rex_explorer_core::git::reset::{ResetMode, reset, reset_preview};
+use rex_explorer_core::git::status::status;
+
+fn linear_repo() -> (tempfile::TempDir, std::path::PathBuf, Vec<Oid>) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    let a = Oid::new(&commit_file(&root, "a.txt", "A\n", "A", 1_704_067_200)).unwrap();
+    let b = Oid::new(&commit_file(&root, "b.txt", "B\n", "B", 1_704_067_260)).unwrap();
+    let c = Oid::new(&commit_file(&root, "c.txt", "C\n", "C", 1_704_067_320)).unwrap();
+    (tmp, root, vec![a, b, c])
+}
+
+#[test]
+fn reset_preview_counts_staged_unstaged_untracked_and_reachability() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let (_tmp, root, oids) = linear_repo();
+    std::fs::write(root.join("a.txt"), "a edited\n").unwrap();
+    git_ok(&root, &["add", "a.txt"]);
+    std::fs::write(root.join("b.txt"), "b edited\n").unwrap();
+    std::fs::write(root.join("u.txt"), "untracked\n").unwrap();
+    let ctx = discover(&root).unwrap();
+
+    let preview = reset_preview(&ctx, &oids[0]).unwrap();
+    assert_eq!(preview.head, oids[2]);
+    assert_eq!(preview.target, oids[0]);
+    assert_eq!(preview.staged_files, 1);
+    assert_eq!(preview.unstaged_files, 1);
+    assert_eq!(preview.untracked_files, 1);
+    assert_eq!(preview.commits_leaving, 2);
+    assert_eq!(preview.commits_gained, 0);
+    assert!(preview.target_reachable_from_head);
+
+    // Resetting forward to a descendant reports gained commits and that the
+    // target is not reachable from HEAD.
+    git_ok(&root, &["reset", "--hard", oids[0].as_str()]);
+    let ctx = discover(&root).unwrap();
+    let forward = reset_preview(&ctx, &oids[2]).unwrap();
+    assert_eq!(forward.head, oids[0]);
+    assert_eq!(forward.target, oids[2]);
+    assert_eq!(forward.commits_leaving, 0);
+    assert_eq!(forward.commits_gained, 2);
+    assert!(!forward.target_reachable_from_head);
+}
+
+#[test]
+fn soft_reset_moves_head_and_keeps_index_and_worktree() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let (_tmp, root, oids) = linear_repo();
+    std::fs::write(root.join("a.txt"), "a edited\n").unwrap();
+    git_ok(&root, &["add", "a.txt"]);
+    std::fs::write(root.join("b.txt"), "b edited\n").unwrap();
+    std::fs::write(root.join("u.txt"), "untracked\n").unwrap();
+    let ctx = discover(&root).unwrap();
+
+    let previous = reset(&ctx, ResetMode::Soft, &oids[0], &oids[2]).unwrap();
+    assert_eq!(previous, oids[2]);
+    assert_eq!(
+        git_ok(&root, &["rev-parse", "HEAD"]).trim(),
+        oids[0].as_str()
+    );
+    // Index keeps C plus the staged edit, so relative to A all three changes
+    // are staged.
+    let staged = git_ok(&root, &["diff", "--cached", "--name-only"]);
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        assert!(staged.lines().any(|line| line == name), "{staged:?}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "a edited\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("b.txt")).unwrap(),
+        "b edited\n"
+    );
+    assert!(root.join("c.txt").exists(), "worktree is untouched");
+    assert_eq!(
+        std::fs::read_to_string(root.join("u.txt")).unwrap(),
+        "untracked\n"
+    );
+}
+
+#[test]
+fn mixed_reset_moves_head_and_index_but_keeps_worktree() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let (_tmp, root, oids) = linear_repo();
+    std::fs::write(root.join("a.txt"), "a edited\n").unwrap();
+    let ctx = discover(&root).unwrap();
+
+    let previous = reset(&ctx, ResetMode::Mixed, &oids[0], &oids[2]).unwrap();
+    assert_eq!(previous, oids[2]);
+    assert_eq!(
+        git_ok(&root, &["rev-parse", "HEAD"]).trim(),
+        oids[0].as_str()
+    );
+    let st = status(&ctx).unwrap();
+    assert!(st.staged.is_empty(), "index matches target: {st:?}");
+    assert_eq!(st.unstaged.len(), 1, "a.txt edit stays unstaged: {st:?}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "a edited\n"
+    );
+    assert!(root.join("b.txt").exists(), "b.txt is kept as untracked");
+    assert!(root.join("c.txt").exists(), "c.txt is kept as untracked");
+    assert_eq!(st.untracked.len(), 2, "files absent from target: {st:?}");
+}
+
+#[test]
+fn hard_reset_restores_target_and_keeps_untracked_files() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let (_tmp, root, oids) = linear_repo();
+    std::fs::write(root.join("a.txt"), "a edited\n").unwrap();
+    std::fs::write(root.join("b.txt"), "b edited\n").unwrap();
+    git_ok(&root, &["add", "b.txt"]);
+    std::fs::write(root.join("u.txt"), "untracked\n").unwrap();
+    let ctx = discover(&root).unwrap();
+
+    let previous = reset(&ctx, ResetMode::Hard, &oids[0], &oids[2]).unwrap();
+    assert_eq!(previous, oids[2]);
+    assert_eq!(
+        git_ok(&root, &["rev-parse", "HEAD"]).trim(),
+        oids[0].as_str()
+    );
+    assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "A\n");
+    assert!(
+        !root.join("b.txt").exists(),
+        "tracked file removed by target"
+    );
+    assert!(
+        !root.join("c.txt").exists(),
+        "tracked file removed by target"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("u.txt")).unwrap(),
+        "untracked\n",
+        "hard reset never runs git clean"
+    );
+    let st = status(&ctx).unwrap();
+    assert!(st.staged.is_empty() && st.unstaged.is_empty(), "{st:?}");
+    assert_eq!(st.untracked.len(), 1);
+}
+
+#[test]
+fn reset_forward_to_a_descendant_restores_its_files() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let (_tmp, root, oids) = linear_repo();
+    let ctx = discover(&root).unwrap();
+    reset(&ctx, ResetMode::Hard, &oids[0], &oids[2]).unwrap();
+    let ctx = discover(&root).unwrap();
+
+    let previous = reset(&ctx, ResetMode::Hard, &oids[2], &oids[0]).unwrap();
+    assert_eq!(previous, oids[0]);
+    assert_eq!(
+        git_ok(&root, &["rev-parse", "HEAD"]).trim(),
+        oids[2].as_str()
+    );
+    assert_eq!(std::fs::read_to_string(root.join("b.txt")).unwrap(), "B\n");
+    assert_eq!(std::fs::read_to_string(root.join("c.txt")).unwrap(), "C\n");
+}
+
+#[test]
+fn reset_refuses_moved_head_unborn_bad_target_and_in_progress_merge() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    // HEAD moved since the dialog opened.
+    let (_tmp, root, oids) = linear_repo();
+    let ctx = discover(&root).unwrap();
+    let err = reset(&ctx, ResetMode::Mixed, &oids[0], &oids[1]).expect_err("moved head");
+    assert!(
+        err.to_string().contains("HEAD changed, confirm again"),
+        "{err}"
+    );
+    assert_eq!(
+        git_ok(&root, &["rev-parse", "HEAD"]).trim(),
+        oids[2].as_str()
+    );
+
+    // Bad target.
+    let missing = Oid::new(&"a".repeat(40)).unwrap();
+    let err = reset(&ctx, ResetMode::Hard, &missing, &oids[2]).expect_err("bad target");
+    assert!(
+        err.to_string()
+            .contains("target does not resolve to a commit"),
+        "{err}"
+    );
+    let err = reset_preview(&ctx, &missing).expect_err("bad preview target");
+    assert!(
+        err.to_string()
+            .contains("target does not resolve to a commit"),
+        "{err}"
+    );
+
+    // Unborn HEAD.
+    let tmp = tempfile::tempdir().unwrap();
+    let unborn_root = tmp.path().join("unborn");
+    init_empty_repo(&unborn_root);
+    let unborn = discover(&unborn_root).unwrap();
+    let err = reset_preview(&unborn, &missing).expect_err("unborn preview");
+    assert!(err.to_string().contains("no commits yet"), "{err}");
+    let err = reset(&unborn, ResetMode::Mixed, &missing, &missing).expect_err("unborn reset");
+    assert!(err.to_string().contains("no commits yet"), "{err}");
+
+    // Merge conflict in progress.
+    let tmp = tempfile::tempdir().unwrap();
+    let merge = tmp.path().join("merge");
+    init_empty_repo(&merge);
+    commit_file(&merge, "a.txt", "base\n", "base", 1_704_067_200);
+    git_ok(&merge, &["checkout", "-q", "-b", "feature"]);
+    commit_file(&merge, "a.txt", "feature\n", "feature", 1_704_067_260);
+    git_ok(&merge, &["checkout", "-q", "main"]);
+    commit_file(&merge, "a.txt", "main\n", "main", 1_704_067_320);
+    let out = git_raw(&merge, &["merge", "feature"]);
+    assert!(!out.status.success(), "merge must conflict");
+    let ctx = discover(&merge).unwrap();
+    let head = Oid::new(git_ok(&merge, &["rev-parse", "HEAD"]).trim()).unwrap();
+    let base = Oid::new(git_ok(&merge, &["rev-list", "--max-parents=0", "HEAD"]).trim()).unwrap();
+    let err = reset(&ctx, ResetMode::Hard, &base, &head).expect_err("in-progress merge");
+    let text = err.to_string();
+    assert!(text.contains("refusing to reset"), "{text}");
+    assert!(text.contains("merge in progress"), "{text}");
+}
+
+#[test]
+fn reset_works_on_a_detached_head() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let (_tmp, root, oids) = linear_repo();
+    git_ok(&root, &["checkout", "-q", "--detach", oids[1].as_str()]);
+    let ctx = discover(&root).unwrap();
+    let preview = reset_preview(&ctx, &oids[0]).unwrap();
+    assert_eq!(preview.head, oids[1]);
+    assert_eq!(preview.commits_leaving, 1);
+
+    let previous = reset(&ctx, ResetMode::Hard, &oids[0], &oids[1]).unwrap();
+    assert_eq!(previous, oids[1]);
+    assert_eq!(
+        git_ok(&root, &["rev-parse", "HEAD"]).trim(),
+        oids[0].as_str()
+    );
+    assert_eq!(
+        git_ok(&root, &["rev-parse", "--abbrev-ref", "HEAD"]).trim(),
+        "HEAD",
+        "HEAD stays detached"
+    );
+    assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "A\n");
+}
