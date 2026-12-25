@@ -1,5 +1,7 @@
 use super::*;
 
+use rex_explorer_plugin_api::view::{ViewAction, ViewActionArgs};
+
 /// Set when the pane receives SIGHUP/SIGTERM so the loop exits promptly.
 static TERMINATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -32,6 +34,7 @@ pub(crate) struct ScrollOffsets {
     terminal: usize,
     files: usize,
     git: usize,
+    plugins: usize,
 }
 
 impl ScrollOffsets {
@@ -40,6 +43,7 @@ impl ScrollOffsets {
             PanelView::Terminal => Some(&mut self.terminal),
             PanelView::Files => Some(&mut self.files),
             PanelView::Git => Some(&mut self.git),
+            PanelView::Plugins => Some(&mut self.plugins),
         }
     }
 
@@ -48,6 +52,7 @@ impl ScrollOffsets {
             PanelView::Terminal => self.terminal,
             PanelView::Files => self.files,
             PanelView::Git => self.git,
+            PanelView::Plugins => self.plugins,
         }
     }
 
@@ -119,6 +124,102 @@ fn submit_native_menu(
 ) {
     if let Err(notice) = menu_dialog.submit(worker, job) {
         *action_notice = Some((notice.to_string(), std::time::Instant::now()));
+    }
+}
+
+/// Deferred plugin-menu outcome applied once the frame model is available.
+enum ReadyPluginAction {
+    Chosen {
+        plugin_id: String,
+        view_id: String,
+        row_id: Option<String>,
+        action_id: String,
+    },
+    Run {
+        plugin_id: String,
+        view_id: String,
+        row_id: Option<String>,
+        action_id: String,
+        input_value: Option<String>,
+        choice_id: Option<String>,
+    },
+}
+
+/// Ask for an action's dialogs first when it declares any, otherwise run it.
+#[allow(clippy::too_many_arguments)]
+fn submit_plugin_action(
+    plugin_id: &str,
+    view_id: &str,
+    row_id: Option<&str>,
+    action: &ViewAction,
+    view_worker: &PluginViewWorker,
+    plugin_action_worker: &PluginActionWorker,
+    menu_dialog: &mut MenuDialogState,
+    native_menu_worker: &NativeMenuWorker,
+    action_notice: &mut Option<(String, std::time::Instant)>,
+    plugin_inflight: &mut usize,
+) {
+    if action.confirm.is_some() || action.input.is_some() || action.choices.is_some() {
+        let job = NativeMenuJob::PluginActionDialog {
+            plugin_id: plugin_id.to_string(),
+            view_id: view_id.to_string(),
+            row_id: row_id.map(str::to_string),
+            action: action.clone(),
+        };
+        submit_native_menu(menu_dialog, native_menu_worker, action_notice, job);
+        return;
+    }
+    dispatch_plugin_action(
+        plugin_id,
+        view_id,
+        row_id,
+        &action.id,
+        None,
+        None,
+        view_worker,
+        plugin_action_worker,
+        action_notice,
+        plugin_inflight,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_plugin_action(
+    plugin_id: &str,
+    view_id: &str,
+    row_id: Option<&str>,
+    action_id: &str,
+    input_value: Option<String>,
+    choice_id: Option<String>,
+    view_worker: &PluginViewWorker,
+    plugin_action_worker: &PluginActionWorker,
+    action_notice: &mut Option<(String, std::time::Instant)>,
+    plugin_inflight: &mut usize,
+) {
+    let context = view_worker
+        .shared()
+        .lock()
+        .map(|guard| guard.context.clone())
+        .unwrap_or_default();
+    let args = ViewActionArgs {
+        view_id: view_id.to_string(),
+        row_id: row_id.map(str::to_string),
+        action_id: action_id.to_string(),
+        input_value,
+        choice_id,
+        context,
+    };
+    let job = PluginActionJob {
+        plugin_id: plugin_id.to_string(),
+        args,
+    };
+    if plugin_action_worker.submit(job) {
+        *plugin_inflight += 1;
+    } else {
+        *action_notice = Some((
+            "could not start the plugin action".to_string(),
+            std::time::Instant::now(),
+        ));
     }
 }
 
@@ -295,6 +396,18 @@ pub(crate) fn run_panel_with_client(
                 // disconnect and spin.
                 let (input_tx, input_rx) = std::sync::mpsc::channel::<crate::mouse::PanelInput>();
                 let action_worker = ActionWorker::spawn(rex_client, input_tx.clone());
+                let view_worker = PluginViewWorker::spawn(
+                    session_id.map(str::to_string),
+                    data_dir.to_path_buf(),
+                    data_dir.join("database.sqlite"),
+                    input_tx.clone(),
+                    stop.clone(),
+                );
+                let plugin_action_worker = PluginActionWorker::spawn(
+                    data_dir.to_path_buf(),
+                    data_dir.join("database.sqlite"),
+                    input_tx.clone(),
+                );
                 let dir_size_worker = DirSizeWorker::spawn(input_tx.clone(), stop.clone());
                 let ignore_worker = if files_dim_ignored {
                     Some(IgnoreWorker::spawn(input_tx.clone(), stop.clone()))
@@ -439,6 +552,16 @@ pub(crate) fn run_panel_with_client(
                 let mut history = crate::history::HistoryFeed::default();
                 // Transient footer notice for failed external actions.
                 let mut action_notice: Option<(String, std::time::Instant)> = None;
+                // Tab4 plugin views: selected view index, the last active view
+                // sent to the worker, the last context key, and in-flight
+                // plugin action count ("running…").
+                let mut plugin_view_index: Option<usize> = None;
+                let mut last_plugin_active: Option<Option<(String, String)>> = None;
+                let mut last_plugin_context: Option<Option<String>> = None;
+                let mut plugin_inflight: usize = 0;
+                let mut ready_plugin_actions: Vec<ReadyPluginAction> = Vec::new();
+                view_worker
+                    .context_changed(project_root(registry, effective(&explicit_ref).as_deref()));
                 // Tab3/Files repository resolution and the Git header probe run
                 // on a background worker; the render loop only reads its snapshot.
                 let git_shared: std::sync::Arc<std::sync::Mutex<super::git_view::PanelGitShared>> =
@@ -507,6 +630,63 @@ pub(crate) fn run_panel_with_client(
                             }
                         }
                     }
+                    while let Some(done) = plugin_action_worker.try_recv() {
+                        plugin_inflight = plugin_inflight.saturating_sub(1);
+                        let context = view_worker
+                            .shared()
+                            .lock()
+                            .map(|guard| guard.context.clone())
+                            .unwrap_or_default();
+                        match done.result {
+                            Err(error) => {
+                                eprintln!("panel: plugin action {}: {error}", done.action_id);
+                                action_notice = Some((
+                                    format!("{}: {error}", done.action_id),
+                                    std::time::Instant::now(),
+                                ));
+                            }
+                            Ok(value) => {
+                                let effects =
+                                    validate_action_result(&value, done.pane_launch, &context);
+                                for warning in &effects.warnings {
+                                    eprintln!("panel: {warning}");
+                                }
+                                if let Some(warning) = effects.warnings.first() {
+                                    action_notice =
+                                        Some((warning.clone(), std::time::Instant::now()));
+                                }
+                                for notice in &effects.notices {
+                                    action_notice =
+                                        Some((notice.text.clone(), std::time::Instant::now()));
+                                }
+                                for url in &effects.open_urls {
+                                    if let Err(error) = open_url(url) {
+                                        action_notice = Some((error, std::time::Instant::now()));
+                                    }
+                                }
+                                if effects.refresh {
+                                    view_worker.refresh_now();
+                                }
+                                for request in &effects.run_in_pane {
+                                    let submitted = action_gate.submit(
+                                        &action_worker,
+                                        ActionJob::PluginRunInPane {
+                                            request: request.clone(),
+                                            session_id: session_id.map(str::to_string),
+                                            side,
+                                        },
+                                    );
+                                    if !submitted {
+                                        action_notice = Some((
+                                            "cannot open plugin pane: another action is running"
+                                                .to_string(),
+                                            std::time::Instant::now(),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
                     while let Some(completion) = native_menu_worker.try_recv() {
                         menu_dialog.finish();
                         if let Some(notice) = completion.notice {
@@ -526,6 +706,32 @@ pub(crate) fn run_panel_with_client(
                             Some(NativeMenuEffect::Stash(effect)) => {
                                 ready_stash_effects.push(effect);
                             }
+                            Some(NativeMenuEffect::PluginActionChosen {
+                                plugin_id,
+                                view_id,
+                                row_id,
+                                action_id,
+                            }) => ready_plugin_actions.push(ReadyPluginAction::Chosen {
+                                plugin_id,
+                                view_id,
+                                row_id,
+                                action_id,
+                            }),
+                            Some(NativeMenuEffect::PluginActionArgs {
+                                plugin_id,
+                                view_id,
+                                row_id,
+                                action_id,
+                                input_value,
+                                choice_id,
+                            }) => ready_plugin_actions.push(ReadyPluginAction::Run {
+                                plugin_id,
+                                view_id,
+                                row_id,
+                                action_id,
+                                input_value,
+                                choice_id,
+                            }),
                             None => {}
                         }
                     }
@@ -594,9 +800,23 @@ pub(crate) fn run_panel_with_client(
                             git_worker.trigger();
                         }
                     }
+                    {
+                        let context_key = project_root(registry, project_ref.as_deref())
+                            .map(|root| root.display().to_string());
+                        if last_plugin_context.as_ref() != Some(&context_key) {
+                            view_worker
+                                .context_changed(project_root(registry, project_ref.as_deref()));
+                            last_plugin_context = Some(context_key);
+                        }
+                    }
                     if view != last_bg_view {
                         if matches!(view, PanelView::Files | PanelView::Git) {
                             git_worker.trigger();
+                        }
+                        if view == PanelView::Plugins {
+                            view_worker.reload_catalog();
+                            view_worker
+                                .context_changed(project_root(registry, project_ref.as_deref()));
                         }
                         last_bg_view = view;
                     }
@@ -637,6 +857,56 @@ pub(crate) fn run_panel_with_client(
                     // the person clicked belongs to this tree.
                     let mut tree_root: Option<std::path::PathBuf> = None;
                     model.view = view;
+                    // Tab4: read the background worker's snapshot; the render
+                    // loop never calls a plugin itself.
+                    model.plugin_views = {
+                        let shared_views = view_worker.shared();
+                        let guard = shared_views
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        if guard.views.is_empty() {
+                            plugin_view_index = None;
+                            PluginViewPanel::default()
+                        } else {
+                            let index = plugin_view_index
+                                .unwrap_or(0)
+                                .min(guard.views.len().saturating_sub(1));
+                            plugin_view_index = Some(index);
+                            let installed = &guard.views[index];
+                            let key = ViewKey {
+                                plugin_id: installed.plugin_id.clone(),
+                                view_id: installed.declaration.id.clone(),
+                                repo_root: guard.repo_root.clone(),
+                            };
+                            PluginViewPanel {
+                                views: guard.views.clone(),
+                                selected: Some(index),
+                                entry: guard.entries.get(&key).cloned(),
+                            }
+                        }
+                    };
+                    if view == PanelView::Plugins && !model.plugin_views.has_views() {
+                        view = PanelView::Terminal;
+                    }
+                    {
+                        let desired_active = if view == PanelView::Plugins {
+                            model.plugin_views.selected_view().map(|installed| {
+                                (
+                                    installed.plugin_id.clone(),
+                                    installed.declaration.id.clone(),
+                                )
+                            })
+                        } else {
+                            None
+                        };
+                        if last_plugin_active.as_ref() != Some(&desired_active) {
+                            view_worker.set_active(desired_active.clone());
+                            last_plugin_active = Some(desired_active);
+                            if view == PanelView::Plugins {
+                                view_worker.reload_catalog();
+                            }
+                        }
+                    }
                     let (bg_root, bg_header) = {
                         let guard = git_shared.lock().unwrap_or_else(|e| e.into_inner());
                         (guard.root.clone(), guard.header.clone())
@@ -766,13 +1036,18 @@ pub(crate) fn run_panel_with_client(
                     }
                     let pane_size = crate::viewer::terminal_size();
                     let pane_height = pane_size.map(|(rows, _)| rows);
+                    let status_message: Option<String> = action_notice
+                        .as_ref()
+                        .map(|(message, _)| message.clone())
+                        .or_else(|| (plugin_inflight > 0).then(|| "running…".to_string()));
                     let mut frame = if help_open {
-                        render_help_frame_with_logos(
+                        render_help_frame_with_logos_and_plugins(
                             colorize,
                             rule_width,
                             pane_height,
                             view,
                             kitty_logos,
+                            model.plugin_views.has_views(),
                         )
                     } else {
                         render_panel_frame_with_logos_and_status(
@@ -785,7 +1060,7 @@ pub(crate) fn run_panel_with_client(
                             scroll.get(view),
                             kitty_logos,
                             &history,
-                            action_notice.as_ref().map(|(message, _)| message.as_str()),
+                            status_message.as_deref(),
                             git_palette,
                             mouse_at.map(|click| (click.row, click.col)),
                         )
@@ -821,6 +1096,10 @@ pub(crate) fn run_panel_with_client(
                             }
                             crate::mouse::PanelInput::Focus(true) => {
                                 git_worker.status_now();
+                                view_worker.context_changed(project_root(
+                                    registry,
+                                    project_ref.as_deref(),
+                                ));
                                 if appearance_probe.begin_query(std::time::Instant::now()) {
                                     let _ = out.write_all(crate::appearance::QUERY_BACKGROUND);
                                     let _ = out.flush();
@@ -877,7 +1156,10 @@ pub(crate) fn run_panel_with_client(
                                     crate::mouse::Key::PageUp => {
                                         if matches!(
                                             view,
-                                            PanelView::Terminal | PanelView::Files | PanelView::Git
+                                            PanelView::Terminal
+                                                | PanelView::Files
+                                                | PanelView::Git
+                                                | PanelView::Plugins
                                         ) {
                                             scroll.adjust(view, -10);
                                             needs_redraw = true;
@@ -886,7 +1168,10 @@ pub(crate) fn run_panel_with_client(
                                     crate::mouse::Key::PageDown => {
                                         if matches!(
                                             view,
-                                            PanelView::Terminal | PanelView::Files | PanelView::Git
+                                            PanelView::Terminal
+                                                | PanelView::Files
+                                                | PanelView::Git
+                                                | PanelView::Plugins
                                         ) {
                                             scroll.adjust(view, 10);
                                             needs_redraw = true;
@@ -942,6 +1227,9 @@ pub(crate) fn run_panel_with_client(
                                                             )
                                                         })
                                                 }
+                                                PanelView::Plugins => {
+                                                    plugin_row_menu_job_for_target(target, &model)
+                                                }
                                                 PanelView::Files => None,
                                             });
                                         if let Some(job) = job {
@@ -982,6 +1270,28 @@ pub(crate) fn run_panel_with_client(
                                             &frame,
                                             &PanelTarget::Toolbar { action },
                                         ) {
+                                            actions.push(crate::mouse::PanelInput::Click(click));
+                                            needs_redraw = true;
+                                        }
+                                    }
+                                    crate::mouse::Key::Char(ch) if view == PanelView::Plugins => {
+                                        let selected_row = match selected.as_ref() {
+                                            Some(PanelTarget::PluginRow { row_id, .. }) => {
+                                                Some(row_id.as_str())
+                                            }
+                                            Some(PanelTarget::PluginAction {
+                                                row_id: Some(row_id),
+                                                ..
+                                            }) => Some(row_id.as_str()),
+                                            _ => None,
+                                        };
+                                        if let Some(target) = plugin_action_for_key(
+                                            &model.plugin_views,
+                                            selected_row,
+                                            ch,
+                                        ) && let Some(click) = click_for_target(&frame, &target)
+                                        {
+                                            selected = Some(target);
                                             actions.push(crate::mouse::PanelInput::Click(click));
                                             needs_redraw = true;
                                         }
@@ -1027,6 +1337,21 @@ pub(crate) fn run_panel_with_client(
                                         selected = None;
                                         needs_redraw = true;
                                     }
+                                } else if !help_open && view == PanelView::Plugins {
+                                    let job =
+                                        hit_at(&frame, click.row, click.col).and_then(|target| {
+                                            plugin_row_menu_job_for_target(target, &model)
+                                        });
+                                    if let Some(job) = job {
+                                        submit_native_menu(
+                                            &mut menu_dialog,
+                                            &native_menu_worker,
+                                            &mut action_notice,
+                                            job,
+                                        );
+                                        selected = None;
+                                        needs_redraw = true;
+                                    }
                                 }
                             }
                             crate::mouse::PanelInput::ShiftClick(click) => {
@@ -1035,11 +1360,19 @@ pub(crate) fn run_panel_with_client(
                             }
                             crate::mouse::PanelInput::Wake => {
                                 git_worker.trigger();
+                                view_worker.context_changed(project_root(
+                                    registry,
+                                    project_ref.as_deref(),
+                                ));
                                 actions.push(crate::mouse::PanelInput::Wake);
                                 needs_redraw = true;
                             }
                             crate::mouse::PanelInput::StructuralWake => {
                                 git_worker.trigger();
+                                view_worker.context_changed(project_root(
+                                    registry,
+                                    project_ref.as_deref(),
+                                ));
                                 actions.push(crate::mouse::PanelInput::Wake);
                                 // The session's layout changed: the tab backfill
                                 // runs on this pass instead of waiting out its
@@ -1245,12 +1578,68 @@ pub(crate) fn run_panel_with_client(
                             }
                         }
                     }
+                    for effect in ready_plugin_actions.drain(..) {
+                        needs_redraw = true;
+                        match effect {
+                            ReadyPluginAction::Chosen {
+                                plugin_id,
+                                view_id,
+                                row_id,
+                                action_id,
+                            } => {
+                                let action = match &row_id {
+                                    Some(row_id) => {
+                                        plugin_row_action(&model.plugin_views, row_id, &action_id)
+                                            .cloned()
+                                    }
+                                    None => plugin_toolbar_action(&model.plugin_views, &action_id)
+                                        .cloned(),
+                                };
+                                if let Some(action) = action {
+                                    submit_plugin_action(
+                                        &plugin_id,
+                                        &view_id,
+                                        row_id.as_deref(),
+                                        &action,
+                                        &view_worker,
+                                        &plugin_action_worker,
+                                        &mut menu_dialog,
+                                        &native_menu_worker,
+                                        &mut action_notice,
+                                        &mut plugin_inflight,
+                                    );
+                                }
+                            }
+                            ReadyPluginAction::Run {
+                                plugin_id,
+                                view_id,
+                                row_id,
+                                action_id,
+                                input_value,
+                                choice_id,
+                            } => dispatch_plugin_action(
+                                &plugin_id,
+                                &view_id,
+                                row_id.as_deref(),
+                                &action_id,
+                                input_value,
+                                choice_id,
+                                &view_worker,
+                                &plugin_action_worker,
+                                &mut action_notice,
+                                &mut plugin_inflight,
+                            ),
+                        }
+                    }
                     for input in actions {
                         let crate::mouse::PanelInput::Click(click) = input else {
                             if let crate::mouse::PanelInput::Scroll(direction) = input
                                 && matches!(
                                     view,
-                                    PanelView::Terminal | PanelView::Files | PanelView::Git
+                                    PanelView::Terminal
+                                        | PanelView::Files
+                                        | PanelView::Git
+                                        | PanelView::Plugins
                                 )
                             {
                                 match direction {
@@ -1455,10 +1844,27 @@ pub(crate) fn run_panel_with_client(
                                     view = PanelView::Git;
                                     shown = None;
                                 }
+                                ToolbarAction::ViewPlugins => {
+                                    view = PanelView::Plugins;
+                                    shown = None;
+                                    view_worker.reload_catalog();
+                                    view_worker.context_changed(project_root(
+                                        registry,
+                                        project_ref.as_deref(),
+                                    ));
+                                }
                                 ToolbarAction::Refresh => {
                                     if let Some(root) = &dir_size_root {
                                         dir_size_worker.invalidate(root.clone());
                                     }
+                                    if view == PanelView::Plugins {
+                                        view_worker.reload_catalog();
+                                        view_worker.refresh_now();
+                                    }
+                                    view_worker.context_changed(project_root(
+                                        registry,
+                                        project_ref.as_deref(),
+                                    ));
                                 }
                                 other => {
                                     let _ = action_gate.submit(
@@ -1477,6 +1883,91 @@ pub(crate) fn run_panel_with_client(
                                     // stop for.
                                 }
                             },
+                            Some(PanelTarget::PluginView { plugin_id, view_id }) => {
+                                if let Some(index) =
+                                    model.plugin_views.views.iter().position(|installed| {
+                                        installed.plugin_id == *plugin_id
+                                            && installed.declaration.id == *view_id
+                                    })
+                                {
+                                    plugin_view_index = Some(index);
+                                    needs_redraw = true;
+                                }
+                            }
+                            Some(PanelTarget::PluginToolbar {
+                                plugin_id,
+                                view_id,
+                                action_id,
+                            }) => {
+                                if let Some(action) =
+                                    plugin_toolbar_action(&model.plugin_views, action_id).cloned()
+                                {
+                                    submit_plugin_action(
+                                        plugin_id,
+                                        view_id,
+                                        None,
+                                        &action,
+                                        &view_worker,
+                                        &plugin_action_worker,
+                                        &mut menu_dialog,
+                                        &native_menu_worker,
+                                        &mut action_notice,
+                                        &mut plugin_inflight,
+                                    );
+                                }
+                            }
+                            Some(PanelTarget::PluginRow {
+                                plugin_id,
+                                view_id,
+                                row_id,
+                            }) => {
+                                let action = plugin_row(&model.plugin_views, row_id)
+                                    .and_then(|row| row.actions.first())
+                                    .cloned();
+                                if let Some(action) = action {
+                                    submit_plugin_action(
+                                        plugin_id,
+                                        view_id,
+                                        Some(row_id),
+                                        &action,
+                                        &view_worker,
+                                        &plugin_action_worker,
+                                        &mut menu_dialog,
+                                        &native_menu_worker,
+                                        &mut action_notice,
+                                        &mut plugin_inflight,
+                                    );
+                                }
+                            }
+                            Some(PanelTarget::PluginAction {
+                                plugin_id,
+                                view_id,
+                                row_id,
+                                action_id,
+                            }) => {
+                                let action = match row_id {
+                                    Some(row_id) => {
+                                        plugin_row_action(&model.plugin_views, row_id, action_id)
+                                            .cloned()
+                                    }
+                                    None => plugin_toolbar_action(&model.plugin_views, action_id)
+                                        .cloned(),
+                                };
+                                if let Some(action) = action {
+                                    submit_plugin_action(
+                                        plugin_id,
+                                        view_id,
+                                        row_id.as_deref(),
+                                        &action,
+                                        &view_worker,
+                                        &plugin_action_worker,
+                                        &mut menu_dialog,
+                                        &native_menu_worker,
+                                        &mut action_notice,
+                                        &mut plugin_inflight,
+                                    );
+                                }
+                            }
                             Some(PanelTarget::File { rel, is_dir }) => {
                                 if *is_dir {
                                     // A directory folds; the tree is rebuilt from

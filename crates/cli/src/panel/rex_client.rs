@@ -413,7 +413,6 @@ pub(crate) enum ActionJob {
     CopyPath {
         path: String,
     },
-    #[allow(dead_code)] // constructed by the panel action worker when effects run
     PluginRunInPane {
         request: RunInPaneRequest,
         session_id: Option<String>,

@@ -97,7 +97,16 @@ pub fn validate_action_result(
     context: &ViewContext,
 ) -> ValidatedEffects {
     let mut out = ValidatedEffects::default();
-    if let Some(message) = result.get("message").and_then(Value::as_str) {
+    // v1 plugins wrap their payload as `{ "result": { "message", ... } }`;
+    // v2 plugins may return `message`/`effects` at the top level or nested.
+    let body = if result.get("effects").is_some() || result.get("message").is_some() {
+        result
+    } else if result.get("result").is_some_and(Value::is_object) {
+        &result["result"]
+    } else {
+        result
+    };
+    if let Some(message) = body.get("message").and_then(Value::as_str) {
         let cleaned = crate::render::sanitize_plugin_text(message);
         let text = truncate_chars(cleaned.trim(), MAX_NOTICE_CHARS);
         if !text.is_empty() {
@@ -107,7 +116,7 @@ pub fn validate_action_result(
             });
         }
     }
-    let raw_effects = match result.get("effects") {
+    let raw_effects = match body.get("effects") {
         None => return out,
         Some(Value::Array(items)) => items.clone(),
         Some(_) => {

@@ -124,6 +124,8 @@ pub enum PanelView {
     Files,
     /// Tab3: the Repository header for the focused terminal's repository.
     Git,
+    /// Tab4: enabled plugin v2 views (shown only when at least one is installed).
+    Plugins,
 }
 
 impl std::str::FromStr for PanelView {
@@ -134,7 +136,10 @@ impl std::str::FromStr for PanelView {
             "terminal" => Ok(PanelView::Terminal),
             "files" => Ok(PanelView::Files),
             "git" => Ok(PanelView::Git),
-            other => Err(format!("no such view: {other} (terminal, files, or git)")),
+            "plugins" => Ok(PanelView::Plugins),
+            other => Err(format!(
+                "no such view: {other} (terminal, files, git, or plugins)"
+            )),
         }
     }
 }
@@ -280,6 +285,32 @@ pub struct PanelModel {
     pub files: FileTree,
     /// The Repository header, refreshed only when `view` is `Git`.
     pub git: GitHeader,
+    /// Tab4 plugin views: declarations, the selected view index, and the
+    /// cached entry (rows plus stale reason) for the selected view.
+    pub plugin_views: PluginViewPanel,
+}
+
+/// Declared v2 plugin views and the cached result for the selected one.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PluginViewPanel {
+    pub views: Vec<rex_explorer_plugin_api::InstalledView>,
+    pub selected: Option<usize>,
+    pub entry: Option<ViewEntry>,
+}
+
+impl PluginViewPanel {
+    /// The selected view declaration, falling back to the first view.
+    pub fn selected_view(&self) -> Option<&rex_explorer_plugin_api::InstalledView> {
+        let index = self
+            .selected
+            .filter(|index| *index < self.views.len())
+            .unwrap_or(0);
+        self.views.get(index)
+    }
+
+    pub fn has_views(&self) -> bool {
+        !self.views.is_empty()
+    }
 }
 
 /// The program and built-in state from one block's Program Status reply.
@@ -590,6 +621,7 @@ pub fn build_panel_model(
         view: PanelView::default(),
         files: FileTree::default(),
         git: GitHeader::default(),
+        plugin_views: PluginViewPanel::default(),
     })
 }
 

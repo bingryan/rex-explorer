@@ -1,5 +1,4 @@
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::time::Duration;
 
 use rex_explorer_plugin_api::Capability;
@@ -12,7 +11,7 @@ use rex_explorer_plugin_runtime::{
 };
 use serde_json::json;
 
-static ENV_LOCK: Mutex<()> = Mutex::new(());
+static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn mock_bin() -> String {
     PathBuf::from(env!("CARGO_BIN_EXE_mock-plugin"))
@@ -144,7 +143,7 @@ fn ui_caps() -> Capabilities {
 
 #[tokio::test]
 async fn env_passthrough_reaches_only_declaring_plugin_and_denies_others() {
-    let _guard = ENV_LOCK.lock().unwrap();
+    let _guard = ENV_LOCK.lock().await;
     let name = "REX_TEST_PASSTHROUGH_TOKEN";
     let other = "REX_TEST_UNDECLARED_TOKEN";
     // SAFETY: env lock held; values restored below.

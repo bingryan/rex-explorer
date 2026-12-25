@@ -18,8 +18,12 @@ use std::time::{Duration, Instant};
 use rex_explorer_core::git::repo::Head;
 use rex_explorer_core::git::{self, GitCommand};
 use rex_explorer_plugin_api::manifest::validate_manifest_file;
-use rex_explorer_plugin_api::view::{InstalledView, View, ViewContext, ViewRemote};
-use rex_explorer_plugin_runtime::PluginManager;
+use rex_explorer_plugin_api::view::{
+    InstalledView, View, ViewAction, ViewActionArgs, ViewContext, ViewRemote, ViewRow,
+};
+use rex_explorer_plugin_runtime::{
+    PluginManager, PluginState, VIEW_ACTION_TIMEOUT, VIEW_FETCH_TIMEOUT as RUNTIME_FETCH_TIMEOUT,
+};
 use rex_explorer_storage::Database;
 
 /// Debounce between a context change and the refetch it causes.
@@ -213,6 +217,25 @@ struct RuntimeHost {
     enabled: HashSet<String>,
 }
 
+impl RuntimeHost {
+    fn ensure_started(&mut self, plugin_id: &str) -> Result<(), String> {
+        if !self.enabled.contains(plugin_id) {
+            return Err(format!("plugin {plugin_id} is not enabled"));
+        }
+        match self.manager.state(plugin_id).cloned() {
+            Some(PluginState::Active) => Ok(()),
+            Some(PluginState::Validated) => self
+                .rt
+                .block_on(self.manager.start(plugin_id))
+                .map_err(|error| format!("plugin start failed: {error}")),
+            Some(PluginState::Stopped) => Err(format!("plugin {plugin_id} is stopped")),
+            Some(PluginState::Failed(reason)) => Err(format!("plugin failed: {reason}")),
+            Some(other) => Err(format!("plugin is {}", other.label())),
+            None => Err(format!("plugin {plugin_id} is unavailable")),
+        }
+    }
+}
+
 impl RuntimeFetcher {
     fn new(data_dir: PathBuf, db_path: PathBuf) -> Self {
         Self {
@@ -279,33 +302,14 @@ impl ViewFetcher for RuntimeFetcher {
         context: &ViewContext,
     ) -> Result<View, String> {
         let host = self.host()?;
-        if !host.enabled.contains(plugin_id) {
-            return Err(format!("plugin {plugin_id} is not enabled"));
-        }
-        let state = host.manager.state(plugin_id).cloned();
-        match state {
-            Some(rex_explorer_plugin_runtime::PluginState::Active) => {}
-            Some(rex_explorer_plugin_runtime::PluginState::Validated) => {
-                host.rt
-                    .block_on(host.manager.start(plugin_id))
-                    .map_err(|error| format!("plugin start failed: {error}"))?;
-            }
-            Some(rex_explorer_plugin_runtime::PluginState::Stopped) => {
-                return Err(format!("plugin {plugin_id} is stopped"));
-            }
-            Some(rex_explorer_plugin_runtime::PluginState::Failed(reason)) => {
-                return Err(format!("plugin failed: {reason}"));
-            }
-            Some(other) => return Err(format!("plugin is {}", other.label())),
-            None => return Err(format!("plugin {plugin_id} is unavailable")),
-        }
+        host.ensure_started(plugin_id)?;
         let context = serde_json::to_value(context).map_err(|error| error.to_string())?;
         host.rt
             .block_on(host.manager.fetch_view(
                 plugin_id,
                 view_id,
                 context,
-                Some(VIEW_FETCH_TIMEOUT),
+                Some(RUNTIME_FETCH_TIMEOUT),
             ))
             .map_err(fetch_error_reason)
     }
@@ -316,6 +320,174 @@ fn fetch_error_reason(error: rex_explorer_plugin_runtime::RuntimeError) -> Strin
         rex_explorer_plugin_runtime::RuntimeError::Timeout(_) => "timed out".to_string(),
         other => other.to_string(),
     }
+}
+
+/// One plugin view action handed to the action worker.
+pub struct PluginActionJob {
+    pub plugin_id: String,
+    pub args: ViewActionArgs,
+}
+
+/// Result of one v2 view action, delivered back to the panel loop.
+pub struct PluginActionCompletion {
+    pub plugin_id: String,
+    pub view_id: String,
+    pub row_id: Option<String>,
+    pub action_id: String,
+    pub pane_launch: bool,
+    pub result: Result<serde_json::Value, String>,
+}
+
+/// Background worker for `command.execute` of view actions (60 s budget, so
+/// network writes never block the panel loop). Serializes actions one at a
+/// time.
+pub struct PluginActionWorker {
+    jobs: Sender<PluginActionJob>,
+    results: std::sync::mpsc::Receiver<PluginActionCompletion>,
+}
+
+impl PluginActionWorker {
+    pub fn spawn(
+        data_dir: PathBuf,
+        db_path: PathBuf,
+        wake: Sender<crate::mouse::PanelInput>,
+    ) -> Self {
+        let (job_tx, job_rx) = std::sync::mpsc::channel::<PluginActionJob>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<PluginActionCompletion>();
+        std::thread::spawn(move || {
+            let mut host: Option<RuntimeHost> = None;
+            let mut init_error: Option<String> = None;
+            while let Ok(job) = job_rx.recv() {
+                if host.is_none() && init_error.is_none() {
+                    match build_host(&data_dir, &db_path) {
+                        Ok(built) => host = Some(built),
+                        Err(error) => init_error = Some(error),
+                    }
+                }
+                let (pane_launch, result) = match (host.as_mut(), init_error.as_deref()) {
+                    (Some(host), _) => {
+                        let pane_launch = host.manager.capability_granted(
+                            &job.plugin_id,
+                            rex_explorer_plugin_api::Capability::PaneLaunch,
+                        );
+                        let result = host.ensure_started(&job.plugin_id).and_then(|()| {
+                            host.rt
+                                .block_on(host.manager.execute_view_action(
+                                    &job.plugin_id,
+                                    &job.args,
+                                    Some(VIEW_ACTION_TIMEOUT),
+                                ))
+                                .map_err(fetch_error_reason)
+                        });
+                        (pane_launch, result)
+                    }
+                    (None, Some(error)) => (false, Err(error.to_string())),
+                    (None, None) => (false, Err("plugin host unavailable".to_string())),
+                };
+                let completion = PluginActionCompletion {
+                    plugin_id: job.plugin_id,
+                    view_id: job.args.view_id,
+                    row_id: job.args.row_id,
+                    action_id: job.args.action_id,
+                    pane_launch,
+                    result,
+                };
+                if done_tx.send(completion).is_err() {
+                    break;
+                }
+                let _ = wake.send(crate::mouse::PanelInput::Wake);
+            }
+        });
+        Self {
+            jobs: job_tx,
+            results: done_rx,
+        }
+    }
+
+    pub fn submit(&self, job: PluginActionJob) -> bool {
+        self.jobs.send(job).is_ok()
+    }
+
+    pub fn try_recv(&self) -> Option<PluginActionCompletion> {
+        self.results.try_recv().ok()
+    }
+}
+
+/// The view currently shown in Tab4's cache entry, if one has been fetched.
+pub(crate) fn plugin_view(panel: &super::PluginViewPanel) -> Option<&View> {
+    panel.entry.as_ref().and_then(|entry| entry.view.as_ref())
+}
+
+/// Find one row of the displayed view.
+pub(crate) fn plugin_row<'a>(
+    panel: &'a super::PluginViewPanel,
+    row_id: &str,
+) -> Option<&'a ViewRow> {
+    plugin_view(panel)?
+        .groups
+        .iter()
+        .flat_map(|group| &group.rows)
+        .find(|row| row.id == row_id)
+}
+
+/// Find a row action by id in the displayed view.
+pub(crate) fn plugin_row_action<'a>(
+    panel: &'a super::PluginViewPanel,
+    row_id: &str,
+    action_id: &str,
+) -> Option<&'a ViewAction> {
+    plugin_row(panel, row_id)?
+        .actions
+        .iter()
+        .find(|action| action.id == action_id)
+}
+
+/// Find a toolbar action by id in the displayed view.
+pub(crate) fn plugin_toolbar_action<'a>(
+    panel: &'a super::PluginViewPanel,
+    action_id: &str,
+) -> Option<&'a ViewAction> {
+    plugin_view(panel)?
+        .toolbar
+        .iter()
+        .find(|action| action.id == action_id)
+}
+
+fn key_matches(action: &ViewAction, key: char) -> bool {
+    action.key.as_deref().is_some_and(|bound| {
+        let mut chars = bound.chars();
+        chars.next() == Some(key) && chars.next().is_none()
+    })
+}
+
+/// The action target bound to `key`: the selected row's actions first, then
+/// the view toolbar.
+pub(crate) fn plugin_action_for_key(
+    panel: &super::PluginViewPanel,
+    selected_row: Option<&str>,
+    key: char,
+) -> Option<super::PanelTarget> {
+    let installed = panel.selected_view()?;
+    let view = plugin_view(panel)?;
+    if let Some(row_id) = selected_row
+        && let Some(row) = plugin_row(panel, row_id)
+        && let Some(action) = row.actions.iter().find(|action| key_matches(action, key))
+    {
+        return Some(super::PanelTarget::PluginAction {
+            plugin_id: installed.plugin_id.clone(),
+            view_id: installed.declaration.id.clone(),
+            row_id: Some(row_id.to_string()),
+            action_id: action.id.clone(),
+        });
+    }
+    view.toolbar
+        .iter()
+        .find(|action| key_matches(action, key))
+        .map(|action| super::PanelTarget::PluginToolbar {
+            plugin_id: installed.plugin_id.clone(),
+            view_id: installed.declaration.id.clone(),
+            action_id: action.id.clone(),
+        })
 }
 
 #[derive(Debug)]
