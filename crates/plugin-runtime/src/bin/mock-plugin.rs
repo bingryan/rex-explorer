@@ -54,6 +54,9 @@ fn main() {
     let render_raw: Option<Value> = std::env::var("MOCK_PLUGIN_RENDER_RAW_JSON")
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok());
+    let view_json: Option<Value> = std::env::var("MOCK_PLUGIN_VIEW_JSON")
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok());
 
     if mode == "exit-immediately" {
         process::exit(1);
@@ -162,11 +165,22 @@ fn main() {
                 exit_after_reply = true;
                 Ok(Value::Null)
             }
-            "plugin.get_info" => Ok(json!({
-                "id": plugin_id,
-                "name": "Mock Plugin",
-                "version": "0.1.0"
-            })),
+            "plugin.get_info" => {
+                let mut info = json!({
+                    "id": plugin_id,
+                    "name": "Mock Plugin",
+                    "version": "0.1.0"
+                });
+                if let Ok(names) = std::env::var("MOCK_PLUGIN_ECHO_ENV") {
+                    let mut env = serde_json::Map::new();
+                    for name in names.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+                        let value = std::env::var(name).ok();
+                        env.insert(name.to_string(), json!(value));
+                    }
+                    info["env"] = Value::Object(env);
+                }
+                Ok(info)
+            }
             "plugin.get_capabilities" => Ok(json!({
                 "capabilities": capabilities,
                 "permissions": {
@@ -183,6 +197,12 @@ fn main() {
             }
             "ui.unregister_contributions" => Ok(Value::Null),
             "ui.get_contributions" => Ok(json!({ "contributions": contributions.clone() })),
+            "ui.get_view" => {
+                let view_id = params.get("view_id").and_then(Value::as_str).unwrap_or("");
+                Ok(view_json.clone().unwrap_or_else(
+                    || json!({ "id": view_id, "title": "mock view", "groups": [] }),
+                ))
+            }
             "get_facts" => Ok(json!({ "facts": facts.clone() })),
             "get_sections" => Ok(json!({ "sections": sections.clone() })),
             "ui.render" => Ok(render_raw.clone().unwrap_or_else(

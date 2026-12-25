@@ -129,7 +129,7 @@ fn discover_registers_valid_and_records_invalid() {
 id = "bad-api"
 name = "Bad"
 version = "0.1.0"
-api_version = "2"
+api_version = "3"
 
 [entrypoint]
 command = "whatever"
