@@ -56,7 +56,7 @@ network = false
 | `plugin.views[].id` | `[A-Za-z0-9._:-]{1,128}`, unique within the manifest | `InvalidView` |
 | `plugin.views[].title` | non-empty | `InvalidView` |
 | `plugin.views[].refresh_secs` | `>= 30` (default `120`) | `InvalidView` |
-| `env_passthrough[]` | `^[A-Z][A-Z0-9_]{0,63}$`, not `PATH`/`HOME`/`SHELL`/`TERM`/`LD_*`/`DYLD_*` etc. | `InvalidEnvPassthrough` |
+| `env_passthrough[]` | `^[A-Z][A-Z0-9_]{0,63}$`, not host/shell/loader/runner hooks (`PATH`, `HOME`, `SHELL`, `TERM`, `LD_*`, `DYLD_*`, `GIT_CONFIG_*`, `NODE_OPTIONS`, `PYTHON*`, `PERL5*`, `RUBY*`, `GIT_SSH*`, etc. — see §13.7) | `InvalidEnvPassthrough` |
 | `entrypoint.command` | non-empty, contains no `/` or `\` or `..` | `InvalidEntrypoint` |
 | `capabilities.*` | booleans (default false) | parse error |
 | `permissions.filesystem` | each value in `{project_root, plugin_data}` | `InvalidPermission` |
@@ -90,7 +90,7 @@ Discovered → Validated → Started → Initialized → Active → Stopped
 ```
 
 - A plugin that fails in any state moves to `Failed` with a recorded error string. **It never crashes the host.**
-- Crash policy: no automatic restart. The lifecycle manager marks the plugin `Failed` and continues with other plugins.
+- Crash policy: the runtime manager marks the plugin `Failed` and continues with other plugins. The panel's view/action host retries a `Failed` plugin with 1 s, 5 s, then 30 s backoff (`PluginManager::restart`), reporting the failure in the stale line while waiting; the runtime itself does not auto-restart on direct `start` calls.
 - `shutdown`: host sends the `shutdown` request, waits up to 10 s, then SIGKILLs the process if still alive. `Stopped` either way.
 - Sequence: `Started` (process spawned) → host sends `initialize` → plugin answers → `Initialized` → `Active` (ready to serve other calls). The host may then call `plugin.get_info`, etc.
 
@@ -462,7 +462,16 @@ Result:
   (`[{id, label}]`). Any combination may be declared; the host runs `choices`
   picker, then `input`, then `confirm` in that order before execution, and a
   cancel sends nothing.
+- Action `key` bindings that collide with host keys are rejected (the key is
+  ignored with a warning; the action stays): `n`, `t`, `f`, `r`, `s`, `m`,
+  `j`, `k`, digits `0`–`9`, Enter (`\r`/`\n`/"Enter"), Esc (`\x1b`/"Esc"/"Escape"),
+  arrows, and PageUp/PageDown.
+- `choices`: choice `id`s must match the view-id rule
+  (`[A-Za-z0-9._:-]{1,128}`); invalid ids are filtered out, at most 50 choices
+  are offered, and a picker reply outside the offered list is dropped.
 - The returned `id` must equal the requested `view_id`.
+- `error_text`, when present, is always rendered as its own sanitized line,
+  even when rows are also returned.
 - Unknown JSON fields are ignored (forward compatibility).
 
 Host limits (truncated, never an error): 300 rows total across groups; 8
@@ -519,7 +528,10 @@ envelope):
 ```
 
 Every effect is validated host-side; invalid ones are dropped with a warning
-notice, never failing the action.
+notice, never failing the action. Effects are validated against the
+`ViewContext` captured when the action was dispatched (not the panel's
+current context if the focused terminal changes while the action runs);
+plugin action error notices and effect warnings are sanitized before display.
 
 - `notice` — `text` (sanitized, max 200 chars), optional `tone`; shown with the
   panel's existing five-second footer notice.
@@ -539,7 +551,9 @@ notice, never failing the action.
 `context` is resolved from the focused terminal pane (same source as Tab3):
 `{ cwd, repo_root?, common_git_dir?, branch?, remotes: [{name, url}] }`.
 Outside a repository only `cwd` is present. Remote URLs are sanitized to strip
-credentials before they reach a plugin.
+credentials before they reach a plugin. The panel only resolves this context
+while Tab4 is showing and at least one v2 view is installed; it resolves once
+when Tab4 opens and coalesces queued change triggers into a single resolve.
 
 ### 13.6 Background refresh and cache
 
@@ -548,8 +562,13 @@ path): on opening Tab4, on a context change (debounced 1 s), on `refresh` /
 the `r` key, and every `refresh_secs` while that view is shown. Each fetch has
 a 20-second timeout and there is at most one in-flight fetch per view. Results
 are cached per `(plugin id, view id, repo_root)`; a failure or timeout keeps
-the last good rows and shows a visible `stale · <reason>` line. A timed-out
-view fetch does not kill the plugin.
+the last good rows and shows a visible `stale · <reason>` line (including a
+plugin failure while its restart backoff waits). A timed-out view fetch does
+not kill the plugin. A `refresh` effect received while Tab4 is closed marks
+the cache dirty so the next Tab4 visit fetches immediately. Reloading the
+catalog (opening Tab4, `r` refresh) rebuilds the panel's plugin host so
+enabled plugins and edited manifests are re-scanned, and a host build failure
+is retried on the next trigger instead of being cached.
 
 ### 13.7 Environment passthrough
 
@@ -557,15 +576,25 @@ The root manifest key `env_passthrough = ["GH_TOKEN", ...]` copies named host
 environment variables into that plugin's process only. Names must match
 `^[A-Z][A-Z0-9_]{0,63}$` and must not be in the host denylist (`PATH`, `HOME`,
 `SHELL`, `TERM`, `USER`, `LOGNAME`, `TMPDIR`, `TMP`, `TEMP`, `PWD`, `OLDPWD`,
-`ENV`, `IFS`, `BASH_ENV`, `ZDOTDIR`) or start with `LD_`/`DYLD_`. Values are
-never logged. `plugin install` and `plugin info` disclose the requested names
-alongside capabilities, permissions, and views.
+`ENV`, `IFS`, `BASH_ENV`, `ZDOTDIR`, `NODE_OPTIONS`, `PYTHONPATH`,
+`PYTHONSTARTUP`, `PYTHONHOME`, `PERL5OPT`, `PERL5LIB`, `RUBYOPT`, `RUBYLIB`,
+`GIT_SSH_COMMAND`, `GIT_SSH`, `GIT_EXEC_PATH`) or start with `LD_`, `DYLD_`,
+or `GIT_CONFIG_`. Values are never logged. `plugin install` and `plugin info`
+disclose the requested names alongside capabilities, permissions, and views.
+
+The host stores the approved list at `plugin install` time and refreshes it on
+`plugin enable`; plugin processes receive only the intersection of the
+manifest's current `env_passthrough` and that approved list. Editing an
+installed manifest to add names disables those new names until the user
+reinstalls (`plugin install --force`) or disables and re-enables the plugin.
 
 ### 13.8 Security
 
 Plugin output is untrusted. Before any frame or notice renders plugin text,
 the host drops C0/C1 controls (including ESC and DEL), BiDi overrides/isolates
-(U+202A–U+202E, U+2066–U+2069), and zero-width joiners/format characters
-(U+200B–U+200F, U+2060, U+FEFF). v1 action `message` strings pass through the
-same sanitizer. Permissions remain disclosures, not an OS sandbox; `pane_launch`
+(U+202A–U+202E, U+2066–U+2069), line/paragraph separators (U+2028, U+2029),
+zero-width joiners/format characters (U+200B–U+200F, U+2060, U+FEFF), and
+format characters U+061C, U+180E, U+FFF9–U+FFFB. v1 action `message` strings,
+plugin action error notices, and effect warnings pass through the same
+sanitizer. Permissions remain disclosures, not an OS sandbox; `pane_launch`
 and all effects are host-mediated and validated as above.
