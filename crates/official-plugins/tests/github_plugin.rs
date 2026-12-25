@@ -157,6 +157,14 @@ fn github_origin(fixture: &Fixture) -> Value {
     )
 }
 
+fn repo_key(repo_name: &str) -> String {
+    github::repo_key(&github::Repo {
+        host: "github.com".into(),
+        owner: "owner".into(),
+        name: repo_name.into(),
+    })
+}
+
 fn ago_rfc3339(hours: i64, days: i64) -> String {
     (Utc::now() - ChronoDuration::hours(hours) - ChronoDuration::days(days)).to_rfc3339()
 }
@@ -361,14 +369,9 @@ fn view_issues_mode_and_mine_toggle_args() {
     let _pr = EnvGuard::set("FAKE_GH_PR_OUT", pr_payload());
     let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", issue_payload());
     let settings = fixture.data_dir.path().join("settings.json");
-    fs::write(
-        &settings,
-        json!({
-            "github.com/owner/repo": { "mode": "issues", "mine": true }
-        })
-        .to_string(),
-    )
-    .unwrap();
+    let mut seeded = serde_json::Map::new();
+    seeded.insert(repo_key("repo"), json!({ "mode": "issues", "mine": true }));
+    fs::write(&settings, Value::Object(seeded).to_string()).unwrap();
 
     let view = github::view("github", &github_origin(&fixture)).unwrap();
     assert_eq!(view["toolbar"][0]["label"], "Issues");
@@ -664,7 +667,8 @@ fn mode_and_mine_actions_persist_settings_and_refresh() {
         &fs::read_to_string(fixture.data_dir.path().join("settings.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(settings["github.com/owner/repo"]["mode"], "issues");
+    assert_eq!(settings.get(repo_key("repo")).unwrap()["mode"], "issues");
+    assert!(settings.get("github.com/owner/repo").is_none());
     let view = github::view("github", &github_origin(&fixture)).unwrap();
     assert_eq!(view["toolbar"][0]["label"], "Issues");
 
@@ -674,7 +678,7 @@ fn mode_and_mine_actions_persist_settings_and_refresh() {
         &fs::read_to_string(fixture.data_dir.path().join("settings.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(settings["github.com/owner/repo"]["mine"], true);
+    assert_eq!(settings.get(repo_key("repo")).unwrap()["mine"], true);
     github::view("github", &github_origin(&fixture)).unwrap();
     let log = fs::read_to_string(&fixture.log).unwrap();
     assert!(log.contains("--author @me"), "{log}");
@@ -772,6 +776,108 @@ fn open_action_returns_validated_open_url_and_rejects_bad_urls() {
     let refused = github::execute("open", &action_params(&fixture, "open", Some("pr-1"))).unwrap();
     assert_eq!(effect_types(&refused), ["notice"]);
     assert_eq!(refused["effects"][0]["tone"], "error");
+}
+
+#[test]
+fn settings_lock_preserves_entries_and_corrupt_file_is_kept() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let settings_path = fixture.data_dir.path().join("settings.json");
+    fs::write(&settings_path, "{ not valid json").unwrap();
+    let mut params = action_params(&fixture, "mode", None);
+    params["args"]["choice_id"] = json!("issues");
+    let result = github::execute("mode", &params).unwrap();
+    assert_eq!(effect_types(&result), ["refresh"]);
+    assert_eq!(
+        fs::read_to_string(fixture.data_dir.path().join("settings.json.corrupt")).unwrap(),
+        "{ not valid json"
+    );
+    let settings: Value =
+        serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+    assert_eq!(settings.get(repo_key("repo")).unwrap()["mode"], "issues");
+
+    // Concurrent read-modify-write passes must not drop each other's entries.
+    let root = fixture.repo_root.path().to_string_lossy().to_string();
+    let handles: Vec<_> = (0..8)
+        .map(|index| {
+            let root = root.clone();
+            std::thread::spawn(move || {
+                let name = format!("repo{index}");
+                let params = json!({
+                    "command_id": "mode",
+                    "args": {
+                        "view_id": "github",
+                        "action_id": "mode",
+                        "choice_id": "issues",
+                        "context": {
+                            "cwd": root,
+                            "repo_root": root,
+                            "remotes": [{
+                                "name": "origin",
+                                "url": format!("https://github.com/owner/{name}.git")
+                            }]
+                        }
+                    }
+                });
+                github::execute("mode", &params).unwrap();
+            })
+        })
+        .collect();
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    let settings: Value =
+        serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+    for index in 0..8 {
+        let key = repo_key(&format!("repo{index}"));
+        assert!(
+            settings.get(&key).is_some(),
+            "entry {index} lost from {settings}"
+        );
+    }
+    assert!(!fixture.data_dir.path().join("settings.json.lock").exists());
+}
+
+#[test]
+fn cache_keys_are_hashed_and_separated_by_mine_filter() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", pr_payload());
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", "[]");
+    github::view("github", &github_origin(&fixture)).unwrap();
+    let cache_dir = fixture.data_dir.path().join("cache");
+    let all_name = format!("{}-all.json", repo_key("repo"));
+    let mine_name = format!("{}-mine.json", repo_key("repo"));
+    let mut names: Vec<String> = fs::read_dir(&cache_dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, [all_name.clone()]);
+
+    // Toggle Mine, then fail the fetch: only the all-cache exists, so the
+    // view must not leak rows from the other filter.
+    github::execute("mine", &action_params(&fixture, "mine", None)).unwrap();
+    {
+        let _pr_out = EnvGuard::remove("FAKE_GH_PR_OUT");
+        let _pr_exit = EnvGuard::set("FAKE_GH_PR_EXIT", "1");
+        let _pr_err = EnvGuard::set("FAKE_GH_PR_ERR", "flow failed");
+        let view = github::view("github", &github_origin(&fixture)).unwrap();
+        assert!(view["groups"].as_array().unwrap().is_empty(), "{view}");
+        let error = view["error_text"].as_str().unwrap_or("");
+        assert!(error.contains("flow failed"), "{view}");
+    }
+
+    github::view("github", &github_origin(&fixture)).unwrap();
+    let mut names: Vec<String> = fs::read_dir(&cache_dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, [all_name, mine_name]);
+    assert_eq!(names[0].len(), 64 + "-all.json".len());
 }
 
 #[test]
