@@ -147,7 +147,7 @@ lifecycle details.
 
 `explorer_git_open` forwards `args.view`, `args.sha`, `args.file`, and
 `args.side` to
-`rex-explorer git-workspace-open --session <id> --repo <cwd> --view <changes|file-diff|graph|commit|worktrees|checkout> [--sha <oid>] [--file <path>] [--side staged|unstaged] [--worktree <path>] [--worktree-action remove|new] [--branch <name>] --format json`,
+`rex-explorer git-workspace-open --session <id> --repo <cwd> --view <changes|file-diff|graph|reflog|commit|worktrees|checkout> [--sha <oid>] [--file <path>] [--side staged|unstaged] [--worktree <path>] [--worktree-action remove|new] [--branch <name>] --format json`,
 which finds the active window's floating layer labelled `rex-explorer git`
 whose block id is recorded in a workspace state file for that window (a
 label-only match never reuses a user block): minimized layers are restored

@@ -1,6 +1,6 @@
 //! Workspace pane state: repository context, active view, and the Back stack.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -13,6 +13,7 @@ use rex_explorer_core::git::diff::{DiffPair, DiffSide, LoadedBlob};
 use rex_explorer_core::git::graph::{GraphBuilder, GraphRow};
 use rex_explorer_core::git::history::FileHistoryEntry;
 use rex_explorer_core::git::in_progress::InProgressKind;
+use rex_explorer_core::git::reflog::{ReflogEntry, ReflogHead};
 use rex_explorer_core::git::refs::GitRef;
 use rex_explorer_core::git::repo::{Head, Oid, RepoPath, RepositoryContext};
 use rex_explorer_core::git::stash::{StashDetail, StashPart};
@@ -169,6 +170,11 @@ pub enum ViewState {
         selected: Option<(StashPart, RepoPath)>,
         scroll: usize,
     },
+    Reflog {
+        ref_name: String,
+        selected: Option<usize>,
+        scroll: usize,
+    },
     SessionChanges {
         session_id: String,
         agent: String,
@@ -244,6 +250,7 @@ impl ViewState {
             ViewState::BranchCompare { .. } => "Branch Compare",
             ViewState::Blame { .. } => "Blame",
             ViewState::Stash { .. } => "Stash Detail",
+            ViewState::Reflog { .. } => "Reflog",
             ViewState::SessionChanges { .. } => "Session Changes",
         }
     }
@@ -278,6 +285,7 @@ impl ViewState {
                 None => format!("{} (working tree)", path.display_lossy()),
             },
             ViewState::Stash { index, .. } => format!("stash@{{{index}}}"),
+            ViewState::Reflog { ref_name, .. } => ref_name.clone(),
             ViewState::SessionChanges {
                 agent,
                 session_id,
@@ -545,6 +553,39 @@ pub struct StashState {
     pub error: Option<String>,
     pub generation: Option<u64>,
     pub preview: DiffPreview,
+}
+
+/// Reflog selection captured before a reload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReflogSelection {
+    pub index: usize,
+    pub selector: String,
+    pub sha: String,
+    /// Newest entry identity when the selection was captured.
+    pub newest: Option<ReflogHead>,
+}
+
+/// Reflog view query state (paginated newest-first entries).
+#[derive(Debug, Clone, Default)]
+pub struct ReflogState {
+    pub ref_name: Option<String>,
+    pub entries: Vec<ReflogEntry>,
+    pub has_more: bool,
+    pub loading: bool,
+    pub loading_more: bool,
+    pub error: Option<String>,
+    pub reason: Option<String>,
+    pub note: Option<String>,
+    /// Retry the next page even when the viewport is not near the end.
+    pub retry_load_more: bool,
+    /// Selection to restore after a generation reload.
+    pub pending_selection: Option<ReflogSelection>,
+    pub generation: Option<u64>,
+    /// Newest entry identity from the last loaded page, used to detect a
+    /// reflog that changed between pages.
+    pub newest: Option<ReflogHead>,
+    /// Skip offsets that already returned a successful page in this load.
+    pub answered_pages: HashSet<usize>,
 }
 
 /// A stash action routed from the sidebar, waiting for the pane's dialog.
@@ -854,6 +895,8 @@ pub struct GitWorkspaceState {
     pub blame_cache: LruCache<(PathBuf, Option<Oid>, RepoPath), (u64, Blame)>,
     /// Stash Detail view data.
     pub stash: StashState,
+    /// Reflog view data.
+    pub reflog: ReflogState,
     /// Pending stash action routed from the sidebar.
     pub pending_stash_action: Option<PendingStashAction>,
     /// Session Changes view data.
@@ -899,6 +942,7 @@ impl GitWorkspaceState {
             blame: BlameState::default(),
             blame_cache: LruCache::new(CACHE_CAPACITY),
             stash: StashState::default(),
+            reflog: ReflogState::default(),
             pending_stash_action: None,
             session: SessionChangesState::default(),
             agent: AgentUiState::default(),
@@ -981,6 +1025,7 @@ impl GitWorkspaceState {
         self.branch_compare = BranchCompareState::default();
         self.blame = BlameState::default();
         self.stash = StashState::default();
+        self.reflog = ReflogState::default();
         self.pending_stash_action = None;
         self.session = SessionChangesState::default();
         self.agent = AgentUiState::default();
@@ -1055,6 +1100,7 @@ impl GitWorkspaceState {
             | ViewState::BranchCompare { scroll, .. }
             | ViewState::Blame { scroll, .. }
             | ViewState::Stash { scroll, .. }
+            | ViewState::Reflog { scroll, .. }
             | ViewState::SessionChanges { scroll, .. } => apply(scroll, delta),
             ViewState::Graph { top, .. } => apply(top, delta),
         }
@@ -2468,6 +2514,161 @@ impl GitWorkspaceState {
             *top = row;
         } else if row >= *top + list_height {
             *top = row + 1 - list_height;
+        }
+    }
+
+    /// Selected Reflog entry, when the Reflog view has a selection.
+    pub fn selected_reflog_entry(&self) -> Option<&ReflogEntry> {
+        let ViewState::Reflog { selected, .. } = &self.view else {
+            return None;
+        };
+        selected.and_then(|index| self.reflog.entries.get(index))
+    }
+
+    /// Capture the selected Reflog entry's selector, identity, and index
+    /// before a reload clears the entry list.
+    pub fn capture_reflog_selection(&self) -> Option<ReflogSelection> {
+        let ViewState::Reflog {
+            selected: Some(index),
+            ..
+        } = &self.view
+        else {
+            return None;
+        };
+        let entry = self.reflog.entries.get(*index)?;
+        let newest = self
+            .reflog
+            .newest
+            .clone()
+            .or_else(|| self.reflog.entries.first().map(ReflogHead::from_entry));
+        Some(ReflogSelection {
+            index: *index,
+            selector: entry.selector.clone(),
+            sha: entry.sha.as_str().to_string(),
+            newest,
+        })
+    }
+
+    /// Restore the Reflog selection after a reload. When the reflog grew,
+    /// keep the selection's offset relative to the newest unchanged entry;
+    /// otherwise match by `(selector, sha)` and fall back to the old index.
+    pub fn restore_reflog_selection(&mut self, pending: Option<ReflogSelection>) {
+        if let Some(pending) = pending
+            && !self.reflog.entries.is_empty()
+        {
+            let len = self.reflog.entries.len();
+            let new_newest = self
+                .reflog
+                .newest
+                .clone()
+                .or_else(|| self.reflog.entries.first().map(ReflogHead::from_entry));
+            let grew = matches!(
+                (&pending.newest, &new_newest),
+                (Some(old), Some(new)) if old != new
+            );
+            let found = if grew {
+                pending.newest.as_ref().and_then(|old| {
+                    self.reflog
+                        .entries
+                        .iter()
+                        .position(|entry| ReflogHead::from_entry(entry) == *old)
+                        .map(|anchor| anchor + pending.index)
+                })
+            } else {
+                self.reflog.entries.iter().position(|entry| {
+                    entry.selector == pending.selector && entry.sha.as_str() == pending.sha
+                })
+            };
+            let index = found.unwrap_or(pending.index).min(len - 1);
+            if let ViewState::Reflog { selected, .. } = &mut self.view {
+                *selected = Some(index);
+            }
+        }
+        self.resolve_reflog_selection();
+    }
+
+    /// Append one reflog page, keeping the selectors core returned.
+    pub fn append_reflog_entries(&mut self, entries: Vec<ReflogEntry>) {
+        self.reflog.entries.extend(entries);
+    }
+
+    /// Default/repair the Reflog selection after entries load or change.
+    pub fn resolve_reflog_selection(&mut self) {
+        let len = self.reflog.entries.len();
+        let ViewState::Reflog {
+            selected, scroll, ..
+        } = &mut self.view
+        else {
+            return;
+        };
+        if len == 0 {
+            *selected = None;
+            *scroll = 0;
+            return;
+        }
+        let index = match *selected {
+            Some(index) if index < len => index,
+            Some(_) => len - 1,
+            None => 0,
+        };
+        *selected = Some(index);
+        if *scroll >= len {
+            *scroll = len - 1;
+        }
+    }
+
+    /// Clear a load-more error and request the next page without reloading
+    /// page 0.
+    pub fn retry_reflog_load_more(&mut self) {
+        self.reflog.error = None;
+        self.reflog.loading_more = false;
+        self.reflog.retry_load_more = true;
+    }
+
+    /// Move the Reflog selection by `delta` entries. Returns whether the
+    /// selection changed.
+    pub fn move_reflog_selection(&mut self, delta: isize) -> bool {
+        let len = self.reflog.entries.len();
+        if len == 0 {
+            return false;
+        }
+        let current = match &self.view {
+            ViewState::Reflog { selected, .. } => *selected,
+            _ => return false,
+        };
+        let next = match current {
+            Some(index) if delta < 0 => index.saturating_sub(delta.unsigned_abs()),
+            Some(index) if delta > 0 => (index + delta as usize).min(len - 1),
+            Some(index) => index,
+            None => 0,
+        };
+        if let ViewState::Reflog { selected, .. } = &mut self.view {
+            let changed = *selected != Some(next);
+            *selected = Some(next);
+            changed
+        } else {
+            false
+        }
+    }
+
+    /// Keep the selected Reflog entry inside the visible list window.
+    pub fn reveal_selected_reflog(&mut self, list_height: usize) {
+        if list_height == 0 {
+            return;
+        }
+        let ViewState::Reflog {
+            selected, scroll, ..
+        } = &mut self.view
+        else {
+            return;
+        };
+        let Some(index) = *selected else {
+            return;
+        };
+        if index < *scroll {
+            *scroll = index;
+        } else if index >= *scroll + list_height {
+            *scroll = index + 1 - list_height;
         }
     }
 

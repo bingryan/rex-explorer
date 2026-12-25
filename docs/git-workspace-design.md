@@ -1620,8 +1620,9 @@ adds `detached HEAD moves; no branch changes`.
 `WriteJob::Reset` carries the fingerprint and `reset` re-checks it under the
 repository lock and runs through GitWriter, so a moved HEAD or drifted work
 tree/index aborts with a notice. Success builds `Reset <branch> to <short>
-(was <previous short> — find it in the reflog)` and the generation bump
-refreshes all workspace views. Refused while an operation is in progress.
+(was <previous short> — find it in the reflog · open Reflog with g in Commit
+Graph)` and the generation bump refreshes all workspace views. Refused while
+an operation is in progress.
 Tab3 COMMITS
 rows have no native menu today, so no sidebar write route was added; the
 sidebar never writes Git state.
@@ -1639,3 +1640,68 @@ mode (danger only for hard, conflicted/submodule wording), commit-menu
 routing, hit-testing the Commit Detail entry, the `x` key mapping, the
 success notice with the previous SHA, the hard-overwrite refusal dialog, and
 the stale-HEAD and confirm-step-drift abort notices.
+
+
+## 28. Reflog view (follow-up 10)
+
+After a reset, rebase, or amend, earlier commits may be reachable only from
+the reflog. The reset notice already points at the reflog; this follow-up
+adds a read-only view for it.
+
+**Core** (`crates/core/src/git/reflog.rs`, re-exported from `git/mod.rs`):
+`reflog_page(ctx, ref_name, skip, limit)` returns `ReflogPage { entries,
+has_more, reason }`; entries are `{ sha, selector, action, message, subject,
+committed_at, exists }` newest-first. Allowed refs are `HEAD` and
+`refs/heads/<branch>` (validated with `git check-ref-format --branch`);
+`refs/stash` is refused because Stash Detail covers it. Actions parse the
+verb prefix of the reflog message (`checkout`, `commit`, `amend`, `reset`,
+`rebase`, `merge`, `pull`, `cherry-pick`, `other`). A missing reflog (new
+repository, `core.logAllRefUpdates=false`, or a branch never logged) returns
+an empty page with a reason instead of an error.
+
+The plan prescribed `git log -g --skip --max-count`; in practice `git log
+-g` silently skips reflog entries whose object has been pruned, which would
+make the required `exists = false` rows and Copy-SHA-only behavior
+impossible. The implementation therefore resolves the reflog file with
+`git rev-parse --path-format=absolute --git-path logs/<ref>` (so linked
+worktrees work), streams it to count entries and keep the `skip + limit`
+window, checks object presence in one `git cat-file --batch-check` query,
+and resolves `%s`/`%ct` for surviving commits with one `git log --no-walk
+--stdin` query. Tabs/unicode survive line parsing; missing objects get
+`subject=""`, `committed_at=0`, `exists=false`.
+
+**Workspace** (`crates/cli/src/git_workspace/{state,ops,render,mod,input,
+open,socket}.rs`): new `ViewState::Reflog { ref_name, selected, scroll }`
+with `ReflogState` entries and paging (`ReadJob::ReflogPage`, 200 per page,
+loading more near the end). Rendering: `REFLOG_HEADER_ROW` ref selector
+(`HEAD ▾`), `REFLOG_ACTIONS_ROW` row buttons, `REFLOG_LIST_START` entries
+(selector · coloured action chip through the light/dark-aware palette ·
+short SHA · message · age; gone rows dim with `gone`). `reflog_action_at`,
+`reflog_ref_link_at`, and `reflog_row_at` hit-test the view; row actions
+are `Open commit`, `Create branch here…`, `Checkout`, `Reset current branch
+to here…`, and `Copy SHA`, with gone entries offering only Copy SHA. The
+native row menu (`m` / right-click, `DialogJob::ReflogMenu`) maps to the
+same enum and is dispatched by the pane loop so Copy SHA uses the clipboard
+worker. Actions reuse existing flows unchanged: `DialogJob::CreateBranch`
+with `BranchSource::Commit(sha)`, `DialogJob::CheckoutDetached`,
+`DialogJob::Reset` (and its lock/fingerprint checks), and Commit Detail
+push. The header link opens `DialogJob::ReflogRefPicker` (HEAD + local
+branches); the outcome switches the ref and resets entries. The view is
+read-only: no reflog expire/delete or direct writes.
+
+Entry points: Commit Graph toolbar `Reflog` link (`GraphAction::Reflog`),
+Graph key `g` (`Intent::Reflog`, previously unbound), palette
+`explorer_git_open` with `view = "reflog"` (generic view argument already
+passes through), and `git-workspace-open --view reflog`
+(`OpenView::Reflog`, socket target `{"kind":"reflog","ref"?: ...}`). The
+footer notice system has no links, so the reset success notice extended its
+text with `open Reflog with g in Commit Graph` rather than a clickable link.
+
+Tests: `crates/core/tests/git_reflog.rs` covers commit/amend/reset/checkout/
+rebase actions and selectors, branch reflog and ref validation, skip/limit
+paging with `has_more`, tabs/newlines/unicode messages and subjects, a
+missing object marked `exists=false`, and empty/missing reflogs. Workspace
+tests cover view routing, row action/gone availability and reuse of the
+existing dialog jobs, ref switch outcome, ref picker contents, menu mapping,
+selection movement, rendering and hit-tests (header link, buttons, rows,
+scroll), socket target parsing/state, and the `--view reflog` target.

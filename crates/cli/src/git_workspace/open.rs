@@ -147,6 +147,7 @@ fn target_json(options: OpenOptions<'_>) -> Result<(Value, Option<Oid>, Option<R
             }
             target
         }
+        OpenView::Reflog => json!({ "kind": "reflog" }),
         OpenView::Commit => {
             let sha = validated_sha
                 .as_ref()
@@ -548,6 +549,7 @@ fn open_internal(
             OpenView::Changes => "changes",
             OpenView::FileDiff => "file-diff",
             OpenView::Graph => "graph",
+            OpenView::Reflog => "reflog",
             OpenView::Commit => "commit",
             OpenView::Worktrees => "worktrees",
             OpenView::Checkout => "checkout",
@@ -648,4 +650,26 @@ fn open_internal(
 pub fn run(session: &str, repo: &Path, options: OpenOptions<'_>) -> Result<()> {
     let output = open_internal(session, repo, options, None, None)?;
     crate::output::print_json(&output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reflog_view_targets_the_reflog_kind() {
+        let (target, sha, file) = target_json(OpenOptions {
+            view: OpenView::Reflog,
+            sha: None,
+            file: None,
+            side: OpenSide::Unstaged,
+            worktree: WorktreeOpen::default(),
+            branch: None,
+            block: None,
+        })
+        .unwrap();
+        assert_eq!(target, json!({ "kind": "reflog" }));
+        assert!(sha.is_none());
+        assert!(file.is_none());
+    }
 }

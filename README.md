@@ -219,7 +219,15 @@ everything else is configured through the CLI and Rex pickers at runtime.
     unique files lost (staged/unstaged breakdown), conflicted files, and submodule pointer
     changes while keeping untracked files; a hard reset refuses to overwrite untracked/ignored
     paths tracked by the target; detached HEAD warns that no branch changes; stale HEAD or
-    worktree/index drift aborts; the success notice names the previous SHA for the reflog.
+    worktree/index drift aborts; the success notice names the previous SHA for the reflog and
+    points at the Reflog view (`g` in Commit Graph).
+  - **Reflog** — read-only newest-first reflog for HEAD or a local branch (ref picker in the
+    header; 200 entries per page; colored action chips, short SHA, message, age; pruned objects dim
+    with `gone` and only Copy SHA). Row actions reuse the existing flows: Open commit, Create
+    branch here (start point = entry SHA), Checkout (detached confirm), Reset current branch to
+    here (existing reset flow), and Copy SHA; native `m`/right-click menu. Opened from the Commit
+    Graph `Reflog` link or `g`, the palette (`view = "reflog"`), or
+    `git-workspace-open --view reflog`.
   - **Worktrees view** — list, switch, open in a new Rex tab, new worktree (branch, path, confirm),
     remove (clean, non-main, non-current, unlocked; danger-confirmed, never `--force`), and prune.
   - **Layer controls** — drag the title row, minimize (`—`), maximize/restore (`⤢`), close (`✕`),
@@ -326,7 +334,7 @@ In-panel keys (when the sidebar pane has focus):
 | Esc | close help or clear the selection, else focus the terminal |
 
 The floating Git workspace pane has its own keys (`s` stage, `u` unstage, `c` commit, `d` discard
-or remove worktree, `x` reset to selected commit, `y` copy SHA, `/` find commit, `n` next match or new worktree, `t` open
+or remove worktree, `x` reset to selected commit, `y` copy SHA, `/` find commit, `g` open Reflog (Graph), `n` next match or new worktree, `t` open
 worktree in a new tab, `p` prune, `b`/Backspace back, `r` refresh, `q`/Esc close, arrows/`j`/`k`
 select, Enter open) and mouse controls; see [docs/git-workspace.md](docs/git-workspace.md).
 

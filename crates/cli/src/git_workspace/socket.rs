@@ -235,6 +235,9 @@ pub enum NavigateTarget {
         sha: Oid,
         action: Option<StashAction>,
     },
+    Reflog {
+        ref_name: String,
+    },
     SessionChanges {
         block_id: String,
     },
@@ -525,6 +528,20 @@ pub fn parse_request(line: &str) -> Result<ControlRequest, String> {
                         Some(_) => return Err("target.action must be a string".to_string()),
                     };
                     NavigateTarget::Stash { index, sha, action }
+                }
+                "reflog" => {
+                    let ref_name = match target_object.get("ref") {
+                        Some(Value::String(raw)) => {
+                            let raw = raw.trim();
+                            if raw.is_empty() {
+                                return Err("reflog target ref must not be empty".to_string());
+                            }
+                            raw.to_string()
+                        }
+                        Some(Value::Null) | None => "HEAD".to_string(),
+                        Some(_) => return Err("target.ref must be a string".to_string()),
+                    };
+                    NavigateTarget::Reflog { ref_name }
                 }
                 "branch_compare" | "branch-compare" => {
                     let base = target_object
@@ -829,6 +846,14 @@ pub fn state_json(state: &GitWorkspaceState) -> Value {
             "stash",
             Some(sha.as_str().to_string()),
             selected.as_ref().map(|(_, path)| path.display_lossy()),
+            None,
+        ),
+        ViewState::Reflog { selected, .. } => (
+            "reflog",
+            selected
+                .and_then(|index| state.reflog.entries.get(index))
+                .map(|entry| entry.sha.as_str().to_string()),
+            None,
             None,
         ),
         ViewState::SessionChanges {
@@ -1732,5 +1757,54 @@ mod tests {
         ] {
             assert!(parse(&bad).is_err(), "must reject {bad}");
         }
+    }
+    #[test]
+    fn parses_reflog_targets_and_reports_reflog_view_state() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        init_repo(&root);
+        let root_str = root.to_str().unwrap();
+        let parse = |target: &str| {
+            parse_request(&format!(
+                r#"{{"v":1,"op":"navigate","repo_root":{root_str:?},"target":{target}}}"#
+            ))
+        };
+        match parse(r#"{"kind":"reflog"}"#).unwrap() {
+            ControlRequest::Navigate(nav) => assert_eq!(
+                nav.target,
+                NavigateTarget::Reflog {
+                    ref_name: "HEAD".to_string()
+                }
+            ),
+            other => panic!("expected navigate, got {other:?}"),
+        }
+        match parse(r#"{"kind":"reflog","ref":"refs/heads/main"}"#).unwrap() {
+            ControlRequest::Navigate(nav) => assert_eq!(
+                nav.target,
+                NavigateTarget::Reflog {
+                    ref_name: "refs/heads/main".to_string()
+                }
+            ),
+            other => panic!("expected navigate, got {other:?}"),
+        }
+        for bad in [
+            r#"{"kind":"reflog","ref":""}"#,
+            r#"{"kind":"reflog","ref":3}"#,
+        ] {
+            assert!(parse(bad).is_err(), "must reject {bad}");
+        }
+
+        let mut state = repo_state(&root);
+        state.view = ViewState::Reflog {
+            ref_name: "refs/heads/main".to_string(),
+            selected: None,
+            scroll: 0,
+        };
+        let value = state_json(&state);
+        assert_eq!(value["view"], "reflog");
+        assert!(value["selected_sha"].is_null());
     }
 }
