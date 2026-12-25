@@ -1308,7 +1308,13 @@ pub fn validate_row_url(url: &str, repo_host: &str) -> Result<String, String> {
 
 fn parse_row_id(row_id: &str) -> Option<(&'static str, u64)> {
     let (kind, number) = row_id.split_once('-')?;
+    if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
     let number = number.parse::<u64>().ok()?;
+    if number == 0 {
+        return None;
+    }
     match kind {
         "pr" => Some(("pr", number)),
         "issue" => Some(("issue", number)),
@@ -1625,6 +1631,16 @@ mod tests {
             status_check_badge(&context_failure),
             Some(("Checks failed", "error"))
         );
+    }
+
+    #[test]
+    fn row_ids_require_positive_digits() {
+        assert_eq!(parse_row_id("pr-1"), Some(("pr", 1)));
+        assert_eq!(parse_row_id("pr-42"), Some(("pr", 42)));
+        assert_eq!(parse_row_id("issue-7"), Some(("issue", 7)));
+        for bad in ["pr-0", "issue-0", "pr-+1", "pr- 1", "pr-1x", "pr-", "pr-01-2"] {
+            assert_eq!(parse_row_id(bad), None, "bad: {bad}");
+        }
     }
 
     #[test]
