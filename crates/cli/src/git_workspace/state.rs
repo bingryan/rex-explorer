@@ -709,6 +709,16 @@ impl GraphFilter {
             || self.pickaxe.is_some()
     }
 
+    /// Whether non-path filters are active. Author/date/`-S` filters can
+    /// emit commits without rewriting parents, so parents outside the loaded
+    /// set must be pruned even when a path filter is also active.
+    pub fn prunes_unloaded_parents(&self) -> bool {
+        self.author.is_some()
+            || self.since.is_some()
+            || self.until.is_some()
+            || self.pickaxe.is_some()
+    }
+
     pub fn summary(&self) -> String {
         let mut parts = Vec::new();
         if let Some(author) = &self.author {
@@ -759,6 +769,13 @@ pub struct GraphState {
     pub paused: bool,
     /// Explicit Load more requested after a cancellation.
     pub retry_load_more: bool,
+    /// Parents as returned by Git for each commit in `commits`, kept so
+    /// re-pruning against all loaded commits can reconnect a parent that
+    /// arrived on a later page.
+    raw_parents: Vec<Vec<Oid>>,
+    /// Set when an in-flight filtered search was cancelled because the Graph
+    /// view was hidden; that cancellation is silent.
+    pub hidden_cancel: bool,
     pub cancel: Option<CancelToken>,
 }
 
@@ -768,6 +785,7 @@ impl GraphState {
         let simplified = page.simplified;
         if skip == 0 {
             self.commits.clear();
+            self.raw_parents.clear();
             self.rows.clear();
             self.max_cells = 0;
             self.overflow = false;
@@ -780,27 +798,57 @@ impl GraphState {
             self.loading_more = false;
             self.error = None;
             self.simplified = simplified;
-            self.cancelled = false;
-            self.paused = false;
-            self.retry_load_more = false;
-            self.cancel = None;
         }
         self.simplified = simplified;
         self.cancelled = false;
         self.paused = false;
         self.retry_load_more = false;
+        self.hidden_cancel = false;
         self.cancel = None;
-        let new_rows = self.builder.rows(&page.commits);
-        for row in &new_rows {
-            let cells = row.cells.len();
-            self.max_cells = self.max_cells.max(cells.min(10));
-            if cells > 10 {
-                self.overflow = true;
-            }
-        }
-        self.rows.extend(new_rows);
-        self.commits.extend(page.commits);
         self.has_more = page.has_more;
+        if self.filter.prunes_unloaded_parents() {
+            self.raw_parents
+                .extend(page.commits.iter().map(|commit| commit.parents.clone()));
+            self.commits.extend(page.commits);
+            let loaded: HashSet<Oid> = self
+                .commits
+                .iter()
+                .map(|commit| commit.id.clone())
+                .collect();
+            for (commit, raw) in self.commits.iter_mut().zip(&self.raw_parents) {
+                commit.parents = raw
+                    .iter()
+                    .filter(|parent| loaded.contains(*parent))
+                    .cloned()
+                    .collect();
+            }
+            // A parent loaded on this page may reconnect an earlier commit,
+            // so rebuild lanes from the whole loaded set.
+            self.builder = GraphBuilder::new().with_head(self.head.as_ref());
+            self.rows.clear();
+            self.max_cells = 0;
+            self.overflow = false;
+            let new_rows = self.builder.rows(&self.commits);
+            for row in &new_rows {
+                let cells = row.cells.len();
+                self.max_cells = self.max_cells.max(cells.min(10));
+                if cells > 10 {
+                    self.overflow = true;
+                }
+            }
+            self.rows = new_rows;
+        } else {
+            let new_rows = self.builder.rows(&page.commits);
+            for row in &new_rows {
+                let cells = row.cells.len();
+                self.max_cells = self.max_cells.max(cells.min(10));
+                if cells > 10 {
+                    self.overflow = true;
+                }
+            }
+            self.rows.extend(new_rows);
+            self.commits.extend(page.commits);
+        }
         if skip > 0 {
             self.loading_more = false;
             self.error = None;
@@ -3157,6 +3205,49 @@ mod tests {
         assert_eq!(stitched.rows, one_run.rows);
         assert_eq!(stitched.commits.len(), 3);
         assert!(!stitched.has_more);
+    }
+
+    #[test]
+    fn filtered_pages_reprune_parents_against_all_loaded_commits() {
+        let mut state = GraphState {
+            filter: GraphFilter {
+                author: Some("Bob".into()),
+                paths: vec![path("f1.txt")],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let page0 = CommitPage {
+            commits: vec![graph_commit('c', &['b'], "C")],
+            refs: vec![],
+            head: Some(oid('c' as u32)),
+            has_more: true,
+            simplified: true,
+        };
+        state.apply_page(1, 0, page0, false);
+        assert!(
+            state.commits[0].parents.is_empty(),
+            "a parent not loaded yet is pruned until it arrives"
+        );
+
+        let page1 = CommitPage {
+            commits: vec![graph_commit('b', &['a'], "B"), graph_commit('a', &[], "A")],
+            refs: vec![],
+            head: None,
+            has_more: false,
+            simplified: true,
+        };
+        state.apply_page(1, 1, page1, false);
+        assert_eq!(
+            state.commits[0].parents,
+            vec![oid('b' as u32)],
+            "a parent loaded on a later page reconnects"
+        );
+        assert_eq!(state.commits[1].parents, vec![oid('a' as u32)]);
+        assert!(state.commits[2].parents.is_empty());
+        assert_eq!(state.rows.len(), 3, "stays a connected chain");
+        assert!(state.rows.iter().all(|row| row.cells.len() <= 1));
+        assert!(state.builder.lane_count() <= 1);
     }
 
     #[test]

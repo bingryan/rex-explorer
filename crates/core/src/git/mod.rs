@@ -44,7 +44,8 @@ pub use branch::{
 };
 pub use commit::{
     CommitDetail, CommitPage, FILTERED_LOG_TIMEOUT, GitCommit, LogQuery, SignatureStatus,
-    SignatureValidity, log_page, log_page_with_cancel, show, signature, validate_filter_date,
+    SignatureValidity, log_page, log_page_with_cancel, prune_unloaded_parents, show, signature,
+    validate_filter_date,
 };
 pub use compare::{
     BranchCompare, BranchComparePage, BranchCompareQuery, COMPARE_PAGE_SIZE, CompareTarget,

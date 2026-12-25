@@ -1812,7 +1812,9 @@ supports cooperative cancellation via `log_page_with_cancel`;
 `CommitPage.simplified` marks path-filtered pages, which use Git's default
 history simplification (`--full-history` off) and pass `--parents` so `%P`
 carries rewritten parents. Author/date/pickaxe filters drop parents outside
-the loaded page before lane allocation.
+the loaded commit set before lane allocation, even alongside a path filter;
+the workspace re-prunes against all loaded commits when a page is appended
+so a parent loaded later reconnects (intermediate pages keep raw parents).
 
 **Workspace** (`crates/cli/src/git_workspace/{state,ops,render,mod,input}.rs`):
 `GraphFilter` mirrors the query fields on `GraphState`; `ReadJob::GraphPage`
@@ -1831,7 +1833,11 @@ view leaves Graph or on `switch_repo`. Filtered loading renders `Searching…`
 in the footer with a clickable `Cancel` (reusing `footer_cancel_at` and
 cancelling the graph token); cancelling latches `paused` until refresh, a
 filter change, or a clickable `Search cancelled · Load more` footer row
-(`graph_load_more_at`). The title appends `· filtered view`, and lanes come
+(`graph_load_more_at`). Only an explicit Cancel click latches `paused` /
+`cancelled`: leaving Graph cancels filtered pages silently (the result is
+ignored without latching the generation, so return continues paging or
+reloads the first page), and unfiltered pages are not cancelled on hide.
+The title appends `· filtered view`, and lanes come
 from the filtered parents returned by Git (or the pruned loaded set). The
 client-side `/` search is unchanged. Because a dedicated File History view
 already exists (and Changes/File Diff expose `History`), no duplicate

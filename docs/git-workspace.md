@@ -250,11 +250,15 @@ timeout, shows `Searching…` in the footer with a clickable `Cancel` while
 loading, and displays `Commit Graph · filtered view` in the title.
 Cancelling latches the search paused and shows
 `Search cancelled · Load more`; refresh, a filter change, or clicking
-`Load more` resumes loading. With a path filter Git uses its default
-history simplification (`--full-history` off) and `--parents`, so lanes
-follow the rewritten parents; other filters drop parents outside the
-loaded page so lanes stay narrow. The client-side `/` search still filters
-the loaded pages.
+`Load more` resumes loading. Leaving Graph cancels an in-flight filtered
+page silently: returning continues paging or reloads the first page
+without showing `Search cancelled`; unfiltered pages are left to finish.
+With a path filter Git uses its default history simplification
+(`--full-history` off) and `--parents`, so lanes follow the rewritten
+parents; author/date/`-S` filters (alone or combined with a path) drop
+parents outside the loaded set, re-pruned whenever a page arrives so a
+parent loaded later reconnects and lanes stay narrow. The client-side `/`
+search still filters the loaded pages.
 
 | Key / control | Action |
 |---|---|

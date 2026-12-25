@@ -647,3 +647,66 @@ fn filtered_history_rewrites_or_drops_parents_so_lanes_stay_narrow() {
     );
     assert!(author_builder.lane_count() <= 1);
 }
+
+#[test]
+fn author_with_path_filter_drops_unloaded_parents_so_lanes_stay_narrow() {
+    if !require_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    init_empty_repo(root);
+    let t = 1_704_067_200i64;
+    let base = commit_file_as(
+        root,
+        "f1.txt",
+        "base\n",
+        "base",
+        t,
+        Some(("Ada", "ada@example.com")),
+    );
+    git_ok(root, &["checkout", "-q", "-b", "side"]);
+    let side_bob = commit_file_as(
+        root,
+        "f1.txt",
+        "side\n",
+        "side bob",
+        t + 120,
+        Some(("Bob", "bob@example.com")),
+    );
+    git_ok(root, &["checkout", "-q", "main"]);
+    let main_bob = commit_file_as(
+        root,
+        "f1.txt",
+        "main\n",
+        "main bob",
+        t + 60,
+        Some(("Bob", "bob@example.com")),
+    );
+    assert_ne!(base, side_bob);
+    assert_ne!(side_bob, main_bob);
+    let ctx = discover(root).unwrap();
+
+    let page = log_page(
+        &ctx,
+        LogQuery {
+            all: true,
+            author: Some("Bob".into()),
+            paths: vec![RepoPath::new("f1.txt").unwrap()],
+            ..LogQuery::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(ids(&page), vec![side_bob, main_bob]);
+    assert!(
+        page.commits.iter().all(|commit| commit.parents.is_empty()),
+        "parents outside the loaded filtered set are dropped even with a path filter"
+    );
+    let mut builder = rex_explorer_core::git::graph::GraphBuilder::new();
+    let rows = builder.rows(&page.commits);
+    assert!(
+        rows.iter().all(|row| row.cells.len() <= 1),
+        "author+path history must not grow lanes: {rows:?}"
+    );
+    assert!(builder.lane_count() <= 1);
+}

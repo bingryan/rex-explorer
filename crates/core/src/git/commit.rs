@@ -114,6 +114,25 @@ impl LogQuery {
             || self.until.is_some()
             || self.pickaxe.is_some()
     }
+
+    /// Whether a filter other than paths is active. Those filters can emit
+    /// commits without rewriting their parents, so parents outside the
+    /// loaded filtered set must be pruned before graph lane allocation.
+    pub fn has_non_path_filters(&self) -> bool {
+        self.author.is_some()
+            || self.since.is_some()
+            || self.until.is_some()
+            || self.pickaxe.is_some()
+    }
+}
+
+/// Drop parents that are not present in `commits` (the loaded filtered set).
+pub fn prune_unloaded_parents(commits: &mut [GitCommit]) {
+    let loaded: std::collections::HashSet<Oid> =
+        commits.iter().map(|commit| commit.id.clone()).collect();
+    for commit in commits {
+        commit.parents.retain(|parent| loaded.contains(parent));
+    }
 }
 
 /// Validate a `--since` / `--until` filter: an ISO date (`YYYY-MM-DD`) or a
@@ -361,15 +380,13 @@ pub fn log_page_with_cancel(
     let mut commits = parse_log_output(&out.stdout)?;
     let has_more = commits.len() > query.limit;
     commits.truncate(query.limit);
-    if query.paths.is_empty() && query.has_filters() {
-        // Author/date/pickaxe filters limit commits without rewriting
-        // parents. Drop parents outside the loaded page so the lane builder
-        // never waits on commits that can never arrive.
-        let loaded: std::collections::HashSet<Oid> =
-            commits.iter().map(|commit| commit.id.clone()).collect();
-        for commit in &mut commits {
-            commit.parents.retain(|parent| loaded.contains(parent));
-        }
+    if query.has_non_path_filters() && !has_more && query.skip == 0 {
+        // Author/date/pickaxe filters can leave parents outside the filtered
+        // set, even alongside path rewriting. When this page is the whole
+        // filtered history, drop them so the lane builder never waits on
+        // commits that can never arrive. Paged loads keep raw parents until
+        // the caller prunes against all loaded commits.
+        prune_unloaded_parents(&mut commits);
     }
     Ok(CommitPage {
         commits,
