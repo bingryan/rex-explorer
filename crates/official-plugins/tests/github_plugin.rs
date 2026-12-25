@@ -343,7 +343,7 @@ fn view_groups_prs_and_builds_badges_and_subtitles() {
         "gh args: {log}"
     );
     assert!(
-        log.contains("--repo github.com/owner/repo"),
+        log.contains("--repo=github.com/owner/repo"),
         "gh args: {log}"
     );
     assert!(
@@ -392,7 +392,7 @@ fn view_issues_mode_and_mine_toggle_args() {
     assert!(log.contains("--jq"), "rollups are reduced with --jq: {log}");
     assert!(log.contains("issue list"), "{log}");
     assert!(log.contains("--assignee @me"), "mine issue args: {log}");
-    assert!(log.contains("--repo github.com/owner/repo"), "{log}");
+    assert!(log.contains("--repo=github.com/owner/repo"), "{log}");
     let issue_line = log
         .lines()
         .find(|line| line.starts_with("issue list"))
@@ -520,10 +520,10 @@ fn view_accepts_github_enterprise_host_known_to_gh() {
     assert_eq!(view["empty_text"], "No pull requests");
     let log = fs::read_to_string(&fixture.log).unwrap();
     assert!(
-        log.contains("auth status --hostname ghe.example.com"),
+        log.contains("auth status --hostname=ghe.example.com"),
         "{log}"
     );
-    assert!(log.contains("--repo ghe.example.com/org/tool"), "{log}");
+    assert!(log.contains("--repo=ghe.example.com/org/tool"), "{log}");
 }
 
 #[test]
@@ -765,7 +765,7 @@ fn checkout_success_emits_notice_and_refresh_with_repo_flag() {
     assert_eq!(result["effects"][0]["text"], "Checked out PR #7");
     let log = fs::read_to_string(&fixture.log).unwrap();
     assert!(
-        log.contains("pr checkout 7 --repo github.com/owner/repo"),
+        log.contains("pr checkout 7 --repo=github.com/owner/repo"),
         "{log}"
     );
 
@@ -867,6 +867,6 @@ fn upstream_remote_is_preferred_over_origin() {
     );
     github::view("github", &params).unwrap();
     let log = fs::read_to_string(&fixture.log).unwrap();
-    assert!(log.contains("--repo github.com/org/repo"), "{log}");
-    assert!(!log.contains("--repo github.com/me/repo"), "{log}");
+    assert!(log.contains("--repo=github.com/org/repo"), "{log}");
+    assert!(!log.contains("--repo=github.com/me/repo"), "{log}");
 }

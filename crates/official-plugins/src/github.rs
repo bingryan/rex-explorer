@@ -243,11 +243,7 @@ pub fn parse_remote_url(url: &str) -> Option<Repo> {
         (host, after)
     };
     let host = host.trim().to_ascii_lowercase();
-    if host.is_empty()
-        || host.starts_with('.')
-        || host.ends_with('.')
-        || host.chars().any(char::is_whitespace)
-    {
+    if !valid_host(&host) {
         return None;
     }
     let segments: Vec<&str> = path
@@ -261,11 +257,7 @@ pub fn parse_remote_url(url: &str) -> Option<Repo> {
     let name = segments[segments.len() - 1]
         .strip_suffix(".git")
         .unwrap_or(segments[segments.len() - 1]);
-    if owner.is_empty()
-        || name.is_empty()
-        || owner.chars().any(char::is_whitespace)
-        || name.chars().any(char::is_whitespace)
-    {
+    if !valid_repo_segment(owner) || !valid_repo_segment(name) {
         return None;
     }
     Some(Repo {
@@ -273,6 +265,41 @@ pub fn parse_remote_url(url: &str) -> Option<Repo> {
         owner: owner.to_string(),
         name: name.to_string(),
     })
+}
+
+/// `[a-z0-9.-]+(:\d+)?`, rejecting `.`, `..`, and leading hyphens.
+fn valid_host(host: &str) -> bool {
+    let (name, port) = match host.rsplit_once(':') {
+        Some((name, port)) => (name, Some(port)),
+        None => (host, None),
+    };
+    if let Some(port) = port
+        && (port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        return false;
+    }
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.starts_with('.')
+        || name.ends_with('.')
+        || name.starts_with('-')
+    {
+        return false;
+    }
+    name.bytes()
+        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'-'))
+}
+
+/// `[A-Za-z0-9._-]+`, rejecting `.`, `..`, and leading hyphens.
+fn valid_repo_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && !segment.starts_with('-')
+        && segment
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
 fn strip_scheme(url: &str) -> Option<&str> {
@@ -594,8 +621,7 @@ fn auth_args(host: &str) -> Vec<String> {
     vec![
         "auth".to_string(),
         "status".to_string(),
-        "--hostname".to_string(),
-        host.to_string(),
+        format!("--hostname={host}"),
     ]
 }
 
@@ -636,8 +662,7 @@ fn list_args(kind: &str, repo: &Repo, mine: bool) -> Vec<String> {
         } else {
             ISSUE_JSON_FIELDS.to_string()
         },
-        "--repo".to_string(),
-        repo.slug(),
+        format!("--repo={}", repo.slug()),
     ];
     if kind == "pr" {
         args.push("--jq".to_string());
@@ -1426,8 +1451,7 @@ fn checkout_row(params: &Value) -> Value {
         "pr".to_string(),
         "checkout".to_string(),
         number.to_string(),
-        "--repo".to_string(),
-        repo.slug(),
+        format!("--repo={}", repo.slug()),
     ]
     .into_iter()
     .collect();
@@ -1601,6 +1625,29 @@ mod tests {
             status_check_badge(&context_failure),
             Some(("Checks failed", "error"))
         );
+    }
+
+    #[test]
+    fn repository_fields_are_validated_for_gh_argv() {
+        assert!(parse_remote_url("https://ghe.example.com:8443/org/repo.git").is_some());
+        assert_eq!(
+            parse_remote_url("https://ghe.example.com:8443/org/repo.git")
+                .unwrap()
+                .host,
+            "ghe.example.com:8443"
+        );
+        for bad in [
+            "https://github.com/-owner/repo.git",
+            "https://github.com/owner/-repo.git",
+            "https://github.com/./repo.git",
+            "https://github.com/owner/..",
+            "https://-bad.example.com/owner/repo.git",
+            "https://github.com:abc/owner/repo.git",
+            "https://github.com:/owner/repo.git",
+            "https://owner@/repo.git",
+        ] {
+            assert_eq!(parse_remote_url(bad), None, "bad: {bad}");
+        }
     }
 
     #[test]
