@@ -313,11 +313,12 @@ fn info(db: &Database, plugins_dir: &Path, id: &str, format: Format) -> Result<(
             };
             println!("entrypoint:   {command}");
             println!(
-                "capabilities: project_actions={} project_metadata={} ui_contributions={} lifecycle_hooks={}",
+                "capabilities: project_actions={} project_metadata={} ui_contributions={} lifecycle_hooks={} pane_launch={}",
                 output.capabilities.project_actions,
                 output.capabilities.project_metadata,
                 output.capabilities.ui_contributions,
                 output.capabilities.lifecycle_hooks,
+                output.capabilities.pane_launch,
             );
             println!(
                 "permissions:  filesystem=[{}] process_execution={} network={}",
@@ -407,6 +408,11 @@ struct InstallOutput {
     name: String,
     version: String,
     path: String,
+    api_version: String,
+    capabilities: Capabilities,
+    permissions: Permissions,
+    views: Vec<rex_explorer_plugin_api::view::ViewDeclaration>,
+    env_passthrough: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -515,13 +521,46 @@ fn install(
         name: manifest.plugin.name,
         version: manifest.plugin.version,
         path: destination.display().to_string(),
+        api_version: manifest.plugin.api_version,
+        capabilities: manifest.capabilities,
+        permissions: manifest.permissions,
+        views: manifest.plugin.views,
+        env_passthrough: manifest.env_passthrough,
     };
     match format {
         Format::Json => println!("{}", serde_json::to_string_pretty(&output)?),
-        Format::Table => println!(
-            "installed: {} {} ({})",
-            output.id, output.version, output.path
-        ),
+        Format::Table => {
+            println!(
+                "installed: {} {} ({})",
+                output.id, output.version, output.path
+            );
+            println!("api_version: {}", output.api_version);
+            println!(
+                "capabilities: project_actions={} project_metadata={} ui_contributions={} lifecycle_hooks={} pane_launch={}",
+                output.capabilities.project_actions,
+                output.capabilities.project_metadata,
+                output.capabilities.ui_contributions,
+                output.capabilities.lifecycle_hooks,
+                output.capabilities.pane_launch,
+            );
+            println!(
+                "permissions:  filesystem=[{}] process_execution={} network={}",
+                output.permissions.filesystem.join(", "),
+                output.permissions.process_execution,
+                output.permissions.network,
+            );
+            if !output.views.is_empty() {
+                let views: Vec<String> = output
+                    .views
+                    .iter()
+                    .map(|view| format!("{} ({}s)", view.id, view.refresh_secs))
+                    .collect();
+                println!("views:        {}", views.join(", "));
+            }
+            if !output.env_passthrough.is_empty() {
+                println!("env_passthrough: {}", output.env_passthrough.join(", "));
+            }
+        }
     }
     Ok(())
 }

@@ -413,6 +413,12 @@ pub(crate) enum ActionJob {
     CopyPath {
         path: String,
     },
+    #[allow(dead_code)] // constructed by the panel action worker when effects run
+    PluginRunInPane {
+        request: RunInPaneRequest,
+        session_id: Option<String>,
+        side: PanelSide,
+    },
 }
 
 impl ActionJob {
@@ -457,6 +463,7 @@ impl ActionJob {
             ActionJob::OpenWorktreeTab { .. } => "open worktree tab",
             ActionJob::OpenGitWorktreeRemove { .. } => "open worktree remove",
             ActionJob::CopyPath { .. } => "copy path",
+            ActionJob::PluginRunInPane { .. } => "run plugin pane",
         }
     }
 }
@@ -768,6 +775,13 @@ fn run_job(client: &dyn RexClient, job: ActionJob) -> ActionResult {
                 },
             }
         }
+        ActionJob::PluginRunInPane {
+            request,
+            session_id,
+            side,
+        } => ActionResult::Done {
+            error: result_error(execute_run_in_pane(&request, session_id.as_deref(), side)),
+        },
     }
 }
 

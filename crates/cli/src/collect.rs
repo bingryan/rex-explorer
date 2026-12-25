@@ -191,5 +191,26 @@ pub async fn run_action(
         .execute_action(&action.plugin_id, command_id, params)
         .await;
     manager.stop_all().await;
-    result.map_err(|error| error.to_string())
+    result.map_err(|error| error.to_string()).map(|mut value| {
+        sanitize_action_message(&mut value);
+        value
+    })
+}
+
+/// Sanitize v1 action `message` strings before they reach the terminal or
+/// Rex's notice line. Handles the raw plugin result (`{ "result": { "message" } }`)
+/// and a top-level message.
+fn sanitize_action_message(value: &mut Value) {
+    fn clean(value: &mut Value) {
+        if let Some(message) = value.get("message").and_then(Value::as_str) {
+            let cleaned = crate::render::sanitize_plugin_text(message);
+            if cleaned != message {
+                value["message"] = Value::String(cleaned);
+            }
+        }
+    }
+    clean(value);
+    if let Some(inner) = value.get_mut("result") {
+        clean(inner);
+    }
 }

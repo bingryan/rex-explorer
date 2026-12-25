@@ -234,6 +234,28 @@ pub fn sanitize_terminal_text(text: &str) -> String {
     text.chars().filter(|c| !c.is_control()).collect()
 }
 
+/// Sanitize untrusted text coming from a plugin before it reaches a terminal
+/// frame: drop C0 controls (including ESC), C1 controls, DEL, BiDi overrides
+/// and isolates (U+202A–U+202E, U+2066–U+2069), and zero-width/format
+/// joiners (U+200B–U+200F, U+2060, U+FEFF).
+pub fn sanitize_plugin_text(text: &str) -> String {
+    text.chars()
+        .filter(|c| {
+            let code = *c as u32;
+            if code < 0x20 || (0x7F..=0x9F).contains(&code) {
+                return false;
+            }
+            if (0x202A..=0x202E).contains(&code) || (0x2066..=0x2069).contains(&code) {
+                return false;
+            }
+            if (0x200B..=0x200F).contains(&code) || code == 0x2060 || code == 0xFEFF {
+                return false;
+            }
+            true
+        })
+        .collect()
+}
+
 /// Sanitize one rendered terminal line: expand tabs to four columns first
 /// (the file viewer's convention), then drop control characters.
 pub fn sanitize_terminal_line(line: &str) -> String {
@@ -291,11 +313,11 @@ fn render_extensions(lines: &mut Vec<String>, sections: &[SectionContribution], 
     }
     lines.push(paint(color, "1", "EXTENSIONS"));
     for section in sections {
-        let title = sanitize_terminal_text(&section.title);
+        let title = sanitize_plugin_text(&section.title);
         lines.push(format!("  {}", paint(color, "1", &title)));
         for line in &section.lines {
-            let label = sanitize_terminal_text(&line.label);
-            let value = sanitize_terminal_text(&line.value);
+            let label = sanitize_plugin_text(&line.label);
+            let value = sanitize_plugin_text(&line.value);
             let mut rendered = format!("    {label}");
             if !value.is_empty() {
                 rendered.push_str("  ");
