@@ -383,7 +383,115 @@ enum GhError {
     Failed(String),
 }
 
-fn redact_tokens(text: &str) -> String {
+fn redact_url_userinfo(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0usize;
+    while let Some(relative) = text[index..].find("://") {
+        let auth_start = index + relative + 3;
+        let mut auth_end = auth_start;
+        while auth_end < bytes.len()
+            && !bytes[auth_end].is_ascii_whitespace()
+            && !matches!(
+                bytes[auth_end],
+                b'/' | b'?' | b'#' | b'"' | b'\'' | b'>' | b')'
+            )
+        {
+            auth_end += 1;
+        }
+        if let Some(at) = text[auth_start..auth_end].find('@') {
+            out.push_str(&text[index..auth_start]);
+            out.push_str("[redacted]@");
+            index = auth_start + at + 1;
+        } else {
+            out.push_str(&text[index..auth_end]);
+            index = auth_end;
+        }
+    }
+    out.push_str(&text[index..]);
+    out
+}
+
+fn redact_keyword_values(text: &str) -> String {
+    const PATTERNS: [&str; 4] = [
+        "authorization:",
+        "x-access-token:",
+        "bearer ",
+        "token ",
+    ];
+    let bytes = text.as_bytes();
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    loop {
+        let mut best: Option<(usize, usize)> = None;
+        for pattern in PATTERNS {
+            let mut search = cursor;
+            while let Some(found) = lower[search..].find(pattern) {
+                let start = search + found;
+                let boundary = !pattern.starts_with("token") && !pattern.starts_with("bearer")
+                    || start == 0
+                    || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+                if boundary {
+                    if best.is_none_or(|(best_start, _)| start < best_start) {
+                        best = Some((start, pattern.len()));
+                    }
+                    break;
+                }
+                search = start + 1;
+                if search >= lower.len() {
+                    break;
+                }
+            }
+        }
+        let Some((start, pattern_len)) = best else {
+            break;
+        };
+        let mut value_start = start + pattern_len;
+        while value_start < bytes.len() && matches!(bytes[value_start], b' ' | b'\t') {
+            value_start += 1;
+        }
+        let mut value_end = value_start;
+        loop {
+            let token_start = value_end;
+            while value_end < bytes.len()
+                && !bytes[value_end].is_ascii_whitespace()
+                && !matches!(bytes[value_end], b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}')
+            {
+                value_end += 1;
+            }
+            if value_end == token_start {
+                break;
+            }
+            let token = &lower[token_start..value_end];
+            if matches!(token, "bearer" | "token" | "basic") {
+                let mut next = value_end;
+                while next < bytes.len() && matches!(bytes[next], b' ' | b'\t') {
+                    next += 1;
+                }
+                if next < bytes.len()
+                    && !matches!(bytes[next], b'\n' | b'\r' | b'"' | b'\'')
+                {
+                    value_end = next;
+                    continue;
+                }
+            }
+            break;
+        }
+        out.push_str(&text[cursor..value_start]);
+        if value_end > value_start {
+            out.push_str("[redacted]");
+        }
+        cursor = value_end.max(value_start);
+        if cursor <= start {
+            break;
+        }
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+fn redact_github_tokens(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut index = 0usize;
@@ -422,6 +530,12 @@ fn redact_tokens(text: &str) -> String {
         index += ch.len_utf8();
     }
     out
+}
+
+fn redact_tokens(text: &str) -> String {
+    let urls = redact_url_userinfo(text);
+    let keywords = redact_keyword_values(&urls);
+    redact_github_tokens(&keywords)
 }
 
 fn sanitize_error(message: &str) -> String {
@@ -633,7 +747,7 @@ fn base_view(
         view["empty_text"] = json!(text);
     }
     if let Some(text) = error_text {
-        view["error_text"] = json!(text);
+        view["error_text"] = json!(redact_tokens(text));
     }
     view
 }
@@ -1064,7 +1178,8 @@ fn truncate_notice(text: &str) -> String {
 }
 
 fn notice_result(text: &str, tone: &str) -> Value {
-    json!({ "effects": [{ "type": "notice", "text": truncate_notice(text), "tone": tone }] })
+    let text = redact_tokens(text);
+    json!({ "effects": [{ "type": "notice", "text": truncate_notice(&text), "tone": tone }] })
 }
 
 fn refresh_result() -> Value {
@@ -1072,9 +1187,10 @@ fn refresh_result() -> Value {
 }
 
 fn notice_and_refresh(text: &str, tone: &str) -> Value {
+    let text = redact_tokens(text);
     json!({
         "effects": [
-            { "type": "notice", "text": truncate_notice(text), "tone": tone },
+            { "type": "notice", "text": truncate_notice(&text), "tone": tone },
             { "type": "refresh" }
         ]
     })
@@ -1449,5 +1565,45 @@ mod tests {
         let text = "error ghp_ABC123 and github_pat_xyz_999 plus gho_zzz";
         let redacted = redact_tokens(text);
         assert_eq!(redacted, "error [redacted] and [redacted] plus [redacted]");
+    }
+
+    #[test]
+    fn token_redaction_masks_url_userinfo_and_header_values() {
+        assert_eq!(
+            redact_tokens("fatal https://alice:s3cr3t@ghe.example.com/org/repo.git failed"),
+            "fatal https://[redacted]@ghe.example.com/org/repo.git failed"
+        );
+        assert_eq!(
+            redact_tokens("ssh://token@github.com/owner/repo"),
+            "ssh://[redacted]@github.com/owner/repo"
+        );
+        assert_eq!(
+            redact_tokens("Authorization: Basic c2VjcmV0"),
+            "Authorization: [redacted]"
+        );
+        assert_eq!(
+            redact_tokens("Authorization: Bearer xyz789SECRET"),
+            "Authorization: [redacted]"
+        );
+        assert_eq!(
+            redact_tokens("request failed for token abc123SECRET now"),
+            "request failed for token [redacted] now"
+        );
+        assert_eq!(
+            redact_tokens("header Bearer topsecret"),
+            "header Bearer [redacted]"
+        );
+        assert_eq!(
+            redact_tokens("x-access-token: tok_abcSECRET"),
+            "x-access-token: [redacted]"
+        );
+        let combined = redact_tokens(
+            "url https://u:secret@host/x token t1 bearer t2 ghp_ABC",
+        );
+        assert!(!combined.contains("secret"));
+        assert!(!combined.contains("t1"));
+        assert!(!combined.contains("t2"));
+        assert!(!combined.contains("ghp_ABC"));
+        assert!(combined.contains("[redacted]"));
     }
 }
