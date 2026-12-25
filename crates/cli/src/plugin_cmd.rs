@@ -88,17 +88,12 @@ pub fn bundled_plugins_dirs() -> Vec<PathBuf> {
     bundled_dirs_for_exe(&exe)
 }
 
-/// Bundled plugin directories relative to an executable path: `plugins/` next
-/// to the executable (`<exe>/plugins`), the installed layout's top-level
-/// `plugins/` beside `bin/` (`<dest>/plugins` for `<dest>/bin/rex-explorer`),
-/// and macOS app Resources when present.
-fn bundled_dirs_for_exe(exe: &Path) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
+fn bundled_dirs_for_path(exe: &Path, dirs: &mut Vec<PathBuf>) {
     let Some(exe_dir) = exe.parent() else {
-        return dirs;
+        return;
     };
     let sibling = exe_dir.join("plugins");
-    if sibling.is_dir() {
+    if sibling.is_dir() && !dirs.contains(&sibling) {
         dirs.push(sibling);
     }
     if let Some(parent) = exe_dir.parent() {
@@ -114,6 +109,20 @@ fn bundled_dirs_for_exe(exe: &Path) -> Vec<PathBuf> {
             dirs.push(resources);
         }
     }
+}
+
+/// Bundled plugin directories relative to an executable path: `plugins/` next
+/// to the executable (`<exe>/plugins`), the installed layout's top-level
+/// `plugins/` beside `bin/` (`<dest>/plugins` for `<dest>/bin/rex-explorer`),
+/// and macOS app Resources when present.
+fn bundled_dirs_for_exe(exe: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    // `current_exe()` may be the `~/.local/bin` symlink (macOS), so probe the
+    // real target's layout first and keep the invoked path as a fallback.
+    if let Ok(canonical) = std::fs::canonicalize(exe) {
+        bundled_dirs_for_path(&canonical, &mut dirs);
+    }
+    bundled_dirs_for_path(exe, &mut dirs);
     dirs
 }
 
@@ -903,5 +912,27 @@ mod tests {
         let dirs = bundled_dirs_for_exe(&exe);
         assert_eq!(dirs.first(), Some(&bin.join("plugins")), "{dirs:?}");
         assert!(dirs.contains(&tmp.path().join("plugins")), "{dirs:?}");
+    }
+
+    #[test]
+    fn bundled_dirs_resolve_a_symlinked_installed_exe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let version = tmp.path().join("v0.19.0");
+        std::fs::create_dir_all(version.join("bin")).unwrap();
+        let plugin = version.join("plugins/github");
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::write(plugin.join("plugin.toml"), "[plugin]").unwrap();
+        let real = version.join("bin/rex-explorer");
+        std::fs::write(&real, b"#!/bin/sh\n").unwrap();
+        let link_dir = tmp.path().join("links");
+        std::fs::create_dir_all(&link_dir).unwrap();
+        let link = link_dir.join("rex-explorer");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let dirs = bundled_dirs_for_exe(&link);
+        assert!(
+            dirs.contains(&version.join("plugins")),
+            "canonical target's plugins dir must be found through the link: {dirs:?}"
+        );
     }
 }
