@@ -66,7 +66,7 @@ status re-probes on a 5 s timer and on focus return.
 | `COMMITS` | First 20 commits of HEAD as a compact graph (4-lane cap), 5-row preview | Commit row opens Commit Detail; the dim tail row (`+N more in graph ›`, or `open graph ›` when 5 or fewer; shortened on narrow panes) opens Commit Graph |
 | `BRANCHES` | Local then remote branches, 2-row preview; current bold with `●`; upstream `↑a ↓b` when nonzero | Non-current local branch row routes a checkout confirmation to the workspace; current/remote rows open that tip's Commit Detail; right-click or `m` opens the branch menu (non-current local: Compare with current…, New branch from here…, Rename…, Delete…, Set upstream…, Merge into current…, Rebase current onto…; current local: New branch from here…, Rename…, Set upstream…; remote: New branch from here…). Menu choices only route to the workspace pane |
 | `WORKTREES` | Always shown; 3-row preview (folded by default when the repository has only the main worktree, expanded by default otherwise); expanded content ends with a dim `+ New worktree…` row | Heading folds/unfolds; a row switches the workspace to that worktree (Changes view); `+ New worktree…` opens the workspace Worktrees view and starts its New-worktree dialog chain; right-click or `m` opens the native menu: Open in new tab (`rex window new` in the same session), Remove… (clean, non-main, non-current only; routed to the workspace confirmation), Copy path |
-| `TAGS` | 2-row preview `name short-sha` | Opens Commit Detail |
+| `TAGS` | 2-row preview `name short-sha` | Click opens Commit Detail; right-click or `m` opens the native menu (Open commit, Push tag…, Delete local tag). Menu choices only route to the workspace pane |
 | `STASHES` | Folded by default, `stash@{n} message time` | Click opens Stash Detail; right-click or `m` opens the native menu (Apply, Pop, Drop…, Branch…) |
 
 `+N more` / `◂ show less` rows expand and collapse the BRANCHES, TAGS, and
@@ -234,13 +234,14 @@ The footer reports `loading more…`, `end of history`, or `shallow history`.
 |---|---|
 | `Enter` | Open details (Commit Detail) |
 | `x` | Reset current branch to here… |
-| Right-click a commit row or `m` | Commit row native menu (`Reset current branch to here…`, `Cancel`) |
+| Right-click a commit row or `m` | Commit row native menu (`Create tag here…`, `Reset current branch to here…`, `Cancel`) |
 | `y` | Copy SHA |
 | `/` | Find commit (subject, author, or SHA prefix) |
 | `n` | Next match |
 | `g` | Open Reflog (HEAD) |
 | Click a local branch chip | Route a branch-checkout confirmation to the pane |
-| Click a remote/tag chip | Not a checkout target |
+| Click or right-click a tag chip | Tag menu (`Push tag to <remote>…`, `Delete local tag`, `Copy name`, `Cancel`) |
+| Click a remote chip | Not a checkout target |
 
 The header carries `Open details · Compare… · Copy SHA · New branch here… ·
 Reflog · Fetch · Pull · Push · Fetch all` as width allows. `Reflog` (or
@@ -303,6 +304,20 @@ Actions:
 - Secondary actions: `Compare with HEAD` (`<commit>..HEAD`), `Compare with
   working tree` (`<commit>..working tree`), `Revert…`, `Cherry-pick…`,
   `Checkout…` (detached HEAD).
+- `Create tag here…` (also in the Commit Graph row menu, `m` /
+  right-click): input a tag name, then an optional message (empty creates a
+  lightweight tag; a message creates an annotated tag with the message sent
+  on stdin). The name is validated with `git check-ref-format
+  refs/tags/<name>`; empty, leading `-`, `@{`, and existing tag names are
+  refused. The success notice names the tag and target short SHA.
+- Tag chips on the refs row (and in the Commit Graph) open the tag menu:
+  `Push tag to <remote>…` (the branch's upstream remote, else `origin`;
+  a remote picker ordered with the default first when several remotes
+  exist; runs `git push <remote> refs/tags/<name>:refs/tags/<name>` with
+  progress and a clickable Cancel), `Delete local tag` (danger confirmation
+  naming the commit subject and short SHA and stating that remote copies
+  are not deleted), and `Copy name`. Deleting refuses if the tag moved
+  since the menu opened.
 - `Reset current branch to here…` (also `x`): opens a Soft / Mixed / Hard
   picker with one-line explanations (`keep changes staged`, `keep changes
   unstaged`, `discard all tracked changes`). Soft and Mixed confirm with
@@ -556,9 +571,11 @@ Global workspace keys (pane focused):
 
 Mouse: left-click selects rows and activates links/actions; in Blame,
 clicking the gutter opens Commit Detail; right-click on a Commit Graph
-commit row opens the commit row menu (on a ref chip it opens Branch Compare
-with HEAD); `m` opens the same commit row menu on the selected Graph commit;
-right-click on a Reflog row opens its row menu; right-click on a conflicted
+commit row or Commit Detail view opens the commit row menu (on a branch
+ref chip it opens Branch Compare with HEAD; on a tag chip it opens the tag
+menu; left-clicking a tag chip also opens the tag menu); `m` opens the same
+commit row menu on Commit Graph and Commit Detail; right-click on a Reflog
+row opens its row menu; right-click on a conflicted
 row opens the conflict menu; the wheel and
 PageUp/PageDown scroll three rows per notch
 (selection changes only on click or keys); dragging the title row moves the
@@ -580,6 +597,9 @@ layer; title controls minimize, maximize/restore, and close.
 | Revert / Cherry-pick | Confirmation naming subject and short SHA; a merge commit first asks for the mainline parent (`explorer_git_pick`) | `--no-edit`; refused while another operation is in progress or a dialog is open |
 | Checkout branch / detached | Confirmation naming the branch/branch tip or commit; detached checkout is a danger confirmation | Never forces or discards changes; git's refusal message and overwritten-file list are shown; refused while an operation is in progress |
 | Create / Rename branch | Name input + `Create` / `Create and check out` picker, or rename input | `check-ref-format --branch`; existing local names refused; remote-branch creation uses `--track`; rename uses `branch -m`, never `-M` |
+| Create tag | Name input (`Create tag at <short> <subject>`) → optional message input (empty = lightweight; non-empty = annotated, `-F -` on stdin) → notice | `git check-ref-format refs/tags/<name>`; empty/leading `-`/`@{`/existing tags refused; never `-f`; `GPG_TTY` unset and non-interactive so a signing passphrase prompt fails instead of hanging |
+| Push tag | Tag menu `Push tag to <remote>…` → remote picker only when several remotes (branch upstream remote, else `origin`, listed first) → progress + clickable Cancel | `push <remote> refs/tags/<name>:refs/tags/<name>` through the 120 s non-interactive network path; never `--force`, `+`, `--tags`, or `--follow-tags`; mirror remotes refused; git's rejection message shown with credentials stripped |
+| Delete local tag | Danger confirmation naming the commit subject and short SHA; states remote copies are not deleted | Tag target re-read under the repository lock and compared with the confirmed target (`confirm again` on change); `tag -d -- <name>`; never deletes remote tags |
 | Delete branch | Merged: normal confirmation → `branch -d`; unmerged: danger confirmation naming unreachable commits and tip → `branch -D` | Current branch and branches checked out in any worktree refused; merged state and tip re-checked under the lock (`confirm again` on change); remote deletion out of scope |
 | Set / Unset upstream | Picker of remote branches; `Unset upstream` when one is configured | Sets/unsets `branch.<name>.remote`/`merge` via `branch --set-upstream-to` / `--unset-upstream` |
 | Merge into current | Strategy picker (`ff if possible` / `--no-ff` / `--ff-only`) | `merge --no-edit`; refused during in-progress operations; dirty-tree refusal shown with git's file list; conflicts use the banner; hooks run |
