@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -28,8 +28,10 @@ const GIT_BIN_ENV: &str = crate::git::GIT_BIN_ENV;
 /// View id declared in `plugins/github/plugin.toml`.
 pub const VIEW_ID: &str = "github";
 const VIEW_TITLE: &str = "GitHub";
-/// Per-list fetch budget.
-const FETCH_TIMEOUT: Duration = Duration::from_secs(15);
+/// Whole `ui.get_view` budget.
+const VIEW_DEADLINE: Duration = Duration::from_secs(18);
+/// Auth probe budget (within the view deadline).
+const AUTH_TIMEOUT: Duration = Duration::from_secs(4);
 /// `gh pr checkout` budget.
 const CHECKOUT_TIMEOUT: Duration = Duration::from_secs(30);
 const GIT_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
@@ -599,11 +601,19 @@ fn auth_args(host: &str) -> Vec<String> {
 }
 
 /// `Ok(true)` authenticated, `Ok(false)` not authenticated / host unknown.
-fn gh_auth_status(bin: &str, host: &str, dir: Option<&Path>) -> Result<bool, GhError> {
-    match run_bounded(bin, &auth_args(host), dir, &[], FETCH_TIMEOUT, true) {
+fn gh_auth_status(
+    bin: &str,
+    host: &str,
+    dir: Option<&Path>,
+    timeout: Duration,
+) -> Result<bool, GhError> {
+    if timeout.is_zero() {
+        return Err(GhError::Failed("gh auth status timed out after 0s".into()));
+    }
+    match run_bounded(bin, &auth_args(host), dir, &[], timeout, true) {
         Ok(result) if result.timed_out => Err(GhError::Failed(format!(
             "gh auth status timed out after {}s",
-            FETCH_TIMEOUT.as_secs()
+            timeout.as_secs()
         ))),
         Ok(result) => Ok(result.success()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Err(GhError::Missing),
@@ -654,9 +664,13 @@ fn fetch_list(
     repo: &Repo,
     repo_root: Option<&Path>,
     mine: bool,
+    timeout: Duration,
 ) -> Result<Vec<Value>, GhError> {
+    if timeout.is_zero() {
+        return Err(GhError::Failed("gh timed out after 0s".into()));
+    }
     let args = list_args(kind, repo, mine);
-    let result = run_gh_with_cap(bin, &args, repo_root, FETCH_TIMEOUT, LIST_CAPTURE_BYTES)?;
+    let result = run_gh_with_cap(bin, &args, repo_root, timeout, LIST_CAPTURE_BYTES)?;
     if result.stdout.trim().is_empty() {
         return Ok(Vec::new());
     }
@@ -669,13 +683,22 @@ fn fetch_lists(
     repo: &Repo,
     repo_root: Option<&Path>,
     mine: bool,
+    timeout: Duration,
 ) -> (Result<Vec<Value>, GhError>, Result<Vec<Value>, GhError>) {
     std::thread::scope(|scope| {
         let pr_bin = bin.to_string();
         let pr_repo = repo.clone();
         let pr_root = repo_root.map(Path::to_path_buf);
-        let pr_handle =
-            scope.spawn(move || fetch_list(&pr_bin, "pr", &pr_repo, pr_root.as_deref(), mine));
+        let pr_handle = scope.spawn(move || {
+            fetch_list(
+                &pr_bin,
+                "pr",
+                &pr_repo,
+                pr_root.as_deref(),
+                mine,
+                timeout,
+            )
+        });
         let issue_bin = bin.to_string();
         let issue_repo = repo.clone();
         let issue_root = repo_root.map(Path::to_path_buf);
@@ -686,6 +709,7 @@ fn fetch_lists(
                 &issue_repo,
                 issue_root.as_deref(),
                 mine,
+                timeout,
             )
         });
         let prs = pr_handle
@@ -1049,6 +1073,15 @@ fn issue_groups(issues: &[Value], now: DateTime<Utc>) -> Vec<Value> {
 
 /// `ui.get_view` for the `github` view.
 pub fn view(view_id: &str, params: &Value) -> Result<Value, (i64, String)> {
+    view_before(view_id, params, Instant::now() + VIEW_DEADLINE)
+}
+
+fn view_before(
+    view_id: &str,
+    params: &Value,
+    deadline: Instant,
+) -> Result<Value, (i64, String)> {
+    let remaining = || deadline.saturating_duration_since(Instant::now());
     let context = context_value(params);
     let repo_root = context_repo_root(context);
     let remotes = context_remotes(context);
@@ -1064,7 +1097,12 @@ pub fn view(view_id: &str, params: &Value) -> Result<Value, (i64, String)> {
 
     let mut authenticated = false;
     if repo.host != "github.com" {
-        match gh_auth_status(&bin, &repo.host, root_path) {
+        match gh_auth_status(
+            &bin,
+            &repo.host,
+            root_path,
+            AUTH_TIMEOUT.min(remaining()),
+        ) {
             Ok(true) => authenticated = true,
             Ok(false) => return Ok(empty_hint(view_id, NOT_GITHUB_HINT)),
             Err(GhError::Missing) => return Ok(empty_hint(view_id, INSTALL_HINT)),
@@ -1081,7 +1119,12 @@ pub fn view(view_id: &str, params: &Value) -> Result<Value, (i64, String)> {
         }
     }
     if !authenticated {
-        match gh_auth_status(&bin, &repo.host, root_path) {
+        match gh_auth_status(
+            &bin,
+            &repo.host,
+            root_path,
+            AUTH_TIMEOUT.min(remaining()),
+        ) {
             Ok(true) => {}
             Ok(false) => {
                 return Ok(base_view(
@@ -1109,7 +1152,8 @@ pub fn view(view_id: &str, params: &Value) -> Result<Value, (i64, String)> {
 
     let settings = load_settings(&repo);
     let old_cache = load_cache(&repo);
-    let (pr_result, issue_result) = fetch_lists(&bin, &repo, root_path, settings.mine);
+    let (pr_result, issue_result) =
+        fetch_lists(&bin, &repo, root_path, settings.mine, remaining());
 
     if matches!(pr_result, Err(GhError::Missing)) && matches!(issue_result, Err(GhError::Missing)) {
         return Ok(empty_hint(view_id, INSTALL_HINT));
@@ -1605,5 +1649,116 @@ mod tests {
         assert!(!combined.contains("t2"));
         assert!(!combined.contains("ghp_ABC"));
         assert!(combined.contains("[redacted]"));
+    }
+
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct EnvGuard {
+        key: &'static str,
+        old: Option<String>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, value: &str) -> Self {
+            let old = std::env::var(key).ok();
+            // SAFETY: tests hold ENV_LOCK.
+            unsafe { std::env::set_var(key, value) };
+            Self { key, old }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            // SAFETY: tests hold ENV_LOCK.
+            unsafe {
+                match &self.old {
+                    Some(value) => std::env::set_var(self.key, value),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+    }
+
+    fn slow_gh_fixture(mode: &str) -> (tempfile::TempDir, Vec<EnvGuard>) {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("fake-gh");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+case "$1 $2" in
+  "auth status")
+    [ "${FAKE_GH_SLEEP:-}" = auth ] && sleep 2
+    exit 0 ;;
+  "pr list"|"issue list")
+    [ "${FAKE_GH_SLEEP:-}" = list ] && sleep 2
+    exit 0 ;;
+esac
+exit 0
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let data = tmp.path().join("data");
+        let guards = vec![
+            EnvGuard::set(GH_BIN_ENV, &script.to_string_lossy()),
+            EnvGuard::set(PLUGIN_DATA_DIR_ENV, &data.to_string_lossy()),
+            EnvGuard::set("FAKE_GH_SLEEP", mode),
+        ];
+        (tmp, guards)
+    }
+
+    fn deadline_params(tmp: &tempfile::TempDir) -> Value {
+        json!({
+            "view_id": "github",
+            "context": {
+                "cwd": tmp.path().to_string_lossy(),
+                "repo_root": tmp.path().to_string_lossy(),
+                "remotes": [{ "name": "origin", "url": "https://github.com/owner/repo.git" }]
+            }
+        })
+    }
+
+    #[test]
+    fn view_auth_check_uses_the_shared_deadline() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (tmp, _guards) = slow_gh_fixture("auth");
+        let started = Instant::now();
+        let view = view_before(
+            "github",
+            &deadline_params(&tmp),
+            Instant::now() + Duration::from_millis(250),
+        )
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "auth probe must honour the shared deadline: {elapsed:?}"
+        );
+        let error = view["error_text"].as_str().unwrap_or("");
+        assert!(error.contains("timed out"), "{view}");
+    }
+
+    #[test]
+    fn view_list_fetches_use_the_remaining_deadline() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (tmp, _guards) = slow_gh_fixture("list");
+        let started = Instant::now();
+        let view = view_before(
+            "github",
+            &deadline_params(&tmp),
+            Instant::now() + Duration::from_millis(300),
+        )
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "list fetches must share the view deadline: {elapsed:?}"
+        );
+        let error = view["error_text"].as_str().unwrap_or("");
+        assert!(error.contains("timed out"), "{view}");
     }
 }
