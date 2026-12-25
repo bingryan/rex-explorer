@@ -121,6 +121,30 @@ pub(crate) fn worktree_menu_job_for_target(
     })
 }
 
+/// Map a Tab3 tag row to its native menu job.
+pub(crate) fn tag_menu_job_for_target(
+    target: &PanelTarget,
+    model: &PanelModel,
+) -> Option<NativeMenuJob> {
+    let PanelTarget::TagMenu { repo, name, oid } = target else {
+        return None;
+    };
+    let GitHeader::Repository(info) = &model.git else {
+        return None;
+    };
+    if &info.root != repo {
+        return None;
+    }
+    info.tags
+        .iter()
+        .find(|tag| &tag.name == name && &tag.oid == oid)?;
+    Some(NativeMenuJob::Tag {
+        repo_root: info.root.clone(),
+        name: name.clone(),
+        oid: oid.clone(),
+    })
+}
+
 /// Map a Tab3 stash row to its native menu job.
 pub(crate) fn stash_menu_job_for_target(
     target: &PanelTarget,
@@ -266,6 +290,15 @@ pub(crate) fn branch_row_menu_items(remote: bool, current: bool) -> Vec<PickItem
     branch_menu_items()
 }
 
+pub(crate) fn tag_menu_items() -> Vec<PickItem> {
+    vec![
+        PickItem::plain("open", "Open commit"),
+        PickItem::plain("push", "Push tag…"),
+        PickItem::destructive("delete", "Delete local tag"),
+        PickItem::plain("cancel", "Cancel"),
+    ]
+}
+
 pub(crate) fn stash_menu_items() -> Vec<PickItem> {
     vec![
         PickItem::plain("apply", "Apply"),
@@ -314,6 +347,11 @@ pub(crate) enum NativeMenuJob {
         repo_root: PathBuf,
         index: usize,
         sha: String,
+    },
+    Tag {
+        repo_root: PathBuf,
+        name: String,
+        oid: String,
     },
     /// `m` on a Tab4 plugin row: list every action of that row.
     PluginRowMenu {
@@ -376,12 +414,29 @@ pub(crate) enum StashMenuEffect {
     },
 }
 
+/// What a native tag menu choice asks the panel loop to do. Both routes go
+/// through the workspace pane; the sidebar never writes Git state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TagMenuEffect {
+    OpenCommit {
+        repo_root: PathBuf,
+        oid: String,
+    },
+    Action {
+        repo_root: PathBuf,
+        name: String,
+        oid: String,
+        action: crate::git_workspace::tag_action::TagAction,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum NativeMenuEffect {
     Project(ProjectMenuEffect),
     Worktree(WorktreeMenuEffect),
     Branch(BranchMenuEffect),
     Stash(StashMenuEffect),
+    Tag(TagMenuEffect),
     /// `m` picked an action from a plugin row menu.
     PluginActionChosen {
         plugin_id: String,
@@ -807,6 +862,49 @@ fn branch_row_menu_completion(
     }
 }
 
+fn tag_menu_completion(
+    tracker: &crate::rex_do::ActiveDialog,
+    bin: &str,
+    session: &str,
+    repo_root: PathBuf,
+    name: String,
+    oid: String,
+) -> NativeMenuCompletion {
+    let items = tag_menu_items();
+    let short: String = oid.chars().take(7).collect();
+    let chosen = match run_pick(
+        tracker,
+        bin,
+        session,
+        &format!("Tag · {name}"),
+        &short,
+        &items,
+    ) {
+        Ok(Some(choice)) => choice,
+        Ok(None) => return NativeMenuCompletion::empty(),
+        Err(failure) => return dialog_failure_completion(failure),
+    };
+    match chosen.as_str() {
+        "open" => NativeMenuCompletion::effect(NativeMenuEffect::Tag(TagMenuEffect::OpenCommit {
+            repo_root,
+            oid,
+        })),
+        "push" => NativeMenuCompletion::effect(NativeMenuEffect::Tag(TagMenuEffect::Action {
+            repo_root,
+            name,
+            oid,
+            action: crate::git_workspace::tag_action::TagAction::Push,
+        })),
+        "delete" => NativeMenuCompletion::effect(NativeMenuEffect::Tag(TagMenuEffect::Action {
+            repo_root,
+            name,
+            oid,
+            action: crate::git_workspace::tag_action::TagAction::Delete,
+        })),
+        _ => NativeMenuCompletion::empty(),
+    }
+}
+
 fn stash_menu_completion(
     tracker: &crate::rex_do::ActiveDialog,
     bin: &str,
@@ -1066,6 +1164,11 @@ fn run_native_menu_job_tracked(
             index,
             sha,
         } => stash_menu_completion(tracker, bin, session, repo_root, index, sha),
+        NativeMenuJob::Tag {
+            repo_root,
+            name,
+            oid,
+        } => tag_menu_completion(tracker, bin, session, repo_root, name, oid),
         NativeMenuJob::PluginRowMenu {
             plugin_id,
             view_id,

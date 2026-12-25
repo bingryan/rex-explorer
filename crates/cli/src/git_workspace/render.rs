@@ -7,10 +7,11 @@
 //! through [`sanitize_terminal_line`] before any styling is added.
 
 use rex_explorer_core::git::blame::BlameLine;
-use rex_explorer_core::git::commit::{CommitDetail, GitCommit};
+use rex_explorer_core::git::commit::{CommitDetail, GitCommit, SignatureStatus, SignatureValidity};
 use rex_explorer_core::git::compare::BranchCompare;
 use rex_explorer_core::git::in_progress::InProgressKind;
 use rex_explorer_core::git::patch::{LineRef, PatchSource, WholeFileReason};
+use rex_explorer_core::git::reflog::ReflogAction as ReflogChipAction;
 use rex_explorer_core::git::refs::{GitRef, RefKind};
 use rex_explorer_core::git::repo::{Head, Oid, RepoPath};
 use rex_explorer_core::git::stash::{StashDetail, StashPart};
@@ -23,6 +24,7 @@ use crate::render::sanitize_terminal_line;
 use crate::viewer::DiffRowMark;
 
 use super::conflict_action;
+use super::reset_action;
 use super::state::{
     ChangeRow, ChangesDisplayRow, ChangesSide, CommitAgentLink, CompareTab, GitWorkspaceState,
     Side, ViewState, WorktreeAgentLink, WorktreeRow,
@@ -33,8 +35,10 @@ const LEFT_PAD: &str = "  ";
 const RIGHT_PAD: &str = "  ";
 pub const TITLE_CONTROLS: &str = "—   ⤢   ✕";
 const GRAPH_FOOTER_HINT: &str =
-    "Enter details · y copy SHA · / find · n next · r refresh · q close";
-const COMMIT_FOOTER_HINT: &str = "y copy SHA · Enter diff · b back · r refresh · q close";
+    "Enter details · x reset · f filter · / find · n next · g reflog · r refresh · q close";
+const REFLOG_FOOTER_HINT: &str =
+    "Enter open commit · m menu · y copy SHA · b back · r refresh · q close";
+const COMMIT_FOOTER_HINT: &str = "x reset · y copy SHA · Enter diff · b back · r refresh · q close";
 const HISTORY_FOOTER_HINT: &str =
     "Enter open commit · v view file · h history · b back · r refresh · q close";
 /// Fixed rows of the Changes view (0-based terminal rows).
@@ -44,18 +48,20 @@ pub const CHANGES_ERROR_ROW: usize = 5;
 pub const CHANGES_LIST_START: usize = 6;
 /// Fixed rows of the Commit Graph view.
 pub const GRAPH_ACTIONS_ROW: usize = 3;
-pub const GRAPH_LIST_START: usize = 4;
+pub const GRAPH_FILTER_ROW: usize = 4;
+pub const GRAPH_LIST_START: usize = 5;
 pub const GRAPH_DETAIL_ROWS: usize = 4;
 pub const GRAPH_DETAIL_BLOCK: usize = GRAPH_DETAIL_ROWS + 1;
 pub const GRAPH_MAX_LANES: usize = 10;
 /// Fixed rows of the Commit Detail view.
 pub const COMMIT_ACTIONS_ROW: usize = 3;
 pub const COMMIT_SECONDARY_ACTIONS_ROW: usize = 4;
-pub const COMMIT_SUBJECT_ROW: usize = 5;
-pub const COMMIT_META_ROW: usize = 6;
-pub const COMMIT_REFS_ROW: usize = 7;
-pub const COMMIT_AGENT_ROW: usize = 8;
-pub const COMMIT_CONTENT_START: usize = 9;
+pub const COMMIT_RESET_ACTION_ROW: usize = 5;
+pub const COMMIT_SUBJECT_ROW: usize = 6;
+pub const COMMIT_META_ROW: usize = 7;
+pub const COMMIT_REFS_ROW: usize = 8;
+pub const COMMIT_AGENT_ROW: usize = 9;
+pub const COMMIT_CONTENT_START: usize = 10;
 /// Fixed rows of the Session Changes view (same shape as Compare).
 pub const SESSION_HEADER_ROW: usize = 3;
 pub const SESSION_ACTIONS_ROW: usize = 4;
@@ -91,6 +97,11 @@ pub const BLAME_HEADER_ROW: usize = 3;
 pub const BLAME_ACTIONS_ROW: usize = 4;
 pub const BLAME_ERROR_ROW: usize = 5;
 pub const BLAME_LIST_START: usize = 6;
+
+/// Fixed rows of the Reflog view.
+pub const REFLOG_HEADER_ROW: usize = 3;
+pub const REFLOG_ACTIONS_ROW: usize = 4;
+pub const REFLOG_LIST_START: usize = 5;
 
 pub const STASH_ACTIONS_ROW: usize = 3;
 pub const STASH_HEADER_ROW: usize = 4;
@@ -128,6 +139,28 @@ pub enum GraphAction {
     Compare,
     CopySha,
     NewBranch,
+    Reflog,
+}
+
+/// Hit-testable controls in the active-filter chip row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphFilterAction {
+    RemoveAuthor,
+    RemovePath(usize),
+    RemoveSince,
+    RemoveUntil,
+    RemovePickaxe,
+    Clear,
+}
+
+/// Row actions offered by the Reflog view (buttons and native `m` menu).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReflogAction {
+    OpenCommit,
+    CreateBranch,
+    Checkout,
+    Reset,
+    CopySha,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,6 +176,7 @@ pub enum CommitAction {
     Revert,
     CherryPick,
     Checkout,
+    Reset,
     Back,
     NewBranch,
 }
@@ -421,7 +455,13 @@ fn title_content(state: &GitWorkspaceState, cols: usize, palette: Palette) -> St
     }
     let max_left = width - controls_len - 1;
 
-    let title = state.view.title();
+    let filtered_title;
+    let title = if matches!(state.view, ViewState::Graph { .. }) && state.graph.filter.is_active() {
+        filtered_title = format!("{} · filtered view", state.view.title());
+        filtered_title.as_str()
+    } else {
+        state.view.title()
+    };
     let repo = sanitize_terminal_line(&state.repo_name());
     let branch = sanitize_terminal_line(&state.branch_label());
 
@@ -608,8 +648,28 @@ fn footer_content(state: &GitWorkspaceState, cols: usize, palette: Palette) -> S
         return palette.dim(&truncate_plain(&reason, width));
     }
     if matches!(state.view, ViewState::Graph { .. }) {
+        if state.graph.filter.is_active() && (state.graph.loading || state.graph.loading_more) {
+            let text = "Searching…";
+            let mut out = palette.notice(NoticeKind::Waiting, &truncate_plain(text, width));
+            if state.graph.cancel.is_some() && chars_len(text) + 3 + 6 <= width {
+                out.push_str(&palette.dim(" · "));
+                out.push_str(&palette.accent("Cancel"));
+            }
+            return out;
+        }
         if state.graph.loading_more {
             return palette.dim(&truncate_plain("loading more…", width));
+        }
+        if state.graph.paused || state.graph.cancelled {
+            let text = "Search cancelled";
+            let mut out = palette.dim(&truncate_plain(text, width));
+            let link = "Load more";
+            if truncate_plain(text, width) == text && chars_len(text) + 3 + chars_len(link) <= width
+            {
+                out.push_str(&palette.dim(" · "));
+                out.push_str(&palette.accent(link));
+            }
+            return out;
         }
         if state.graph.generation.is_some() && !state.graph.has_more {
             let text = if state.graph.shallow {
@@ -640,6 +700,7 @@ fn footer_content(state: &GitWorkspaceState, cols: usize, palette: Palette) -> S
             "Enter diff · p parent blame · b back · r refresh · q close".to_string()
         }
         ViewState::Stash { .. } => "Enter diff · b back · r refresh · q close".to_string(),
+        ViewState::Reflog { .. } => REFLOG_FOOTER_HINT.to_string(),
     };
     palette.dim(&truncate_plain(&hint, width))
 }
@@ -865,13 +926,32 @@ pub fn footer_cancel_at(
     row: usize,
     col: usize,
 ) -> bool {
-    if row + 1 != rows.max(1) || state.op.cancel.is_none() {
+    if row + 1 != rows.max(1) {
         return false;
+    }
+    let width = content_width(cols);
+    if state.op.cancel.is_none() {
+        let searching = matches!(state.view, ViewState::Graph { .. })
+            && state.graph.filter.is_active()
+            && (state.graph.loading || state.graph.loading_more)
+            && state.graph.cancel.is_some();
+        if !searching {
+            return false;
+        }
+        let text = "Searching…";
+        if truncate_plain(text, width) != text {
+            return false;
+        }
+        let len = chars_len(text);
+        if len + 3 + 6 > width {
+            return false;
+        }
+        let start = pad_len(cols) + len + 3;
+        return col >= start && col < start + 6;
     }
     let Some(active) = state.op.active_notice() else {
         return false;
     };
-    let width = content_width(cols);
     if truncate_plain(active, width) != active {
         return false;
     }
@@ -881,6 +961,33 @@ pub fn footer_cancel_at(
     }
     let start = pad_len(cols) + len + 3;
     col >= start && col < start + 6
+}
+
+/// Whether the Graph footer's `Load more` link after a cancelled search
+/// occupies `(row, col)`.
+pub fn graph_load_more_at(
+    state: &GitWorkspaceState,
+    cols: usize,
+    rows: usize,
+    row: usize,
+    col: usize,
+) -> bool {
+    if row + 1 != rows.max(1)
+        || !matches!(state.view, ViewState::Graph { .. })
+        || state.graph.loading
+        || state.graph.loading_more
+        || !(state.graph.paused || state.graph.cancelled)
+    {
+        return false;
+    }
+    let width = content_width(cols);
+    let text = "Search cancelled";
+    let link = "Load more";
+    if truncate_plain(text, width) != text || chars_len(text) + 3 + chars_len(link) > width {
+        return false;
+    }
+    let start = pad_len(cols) + chars_len(text) + 3;
+    col >= start && col < start + chars_len(link)
 }
 
 /// Whether a Changes action is enabled for the current selection/state.
@@ -3493,6 +3600,49 @@ fn format_date(timestamp: i64) -> String {
         .unwrap_or_default()
 }
 
+/// Colour role for one Commit Detail signature label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignatureTone {
+    Ok,
+    Error,
+    Warn,
+    Muted,
+}
+
+/// Author-line signature label and colour role; `None` for unsigned commits.
+pub fn signature_summary(status: &SignatureStatus) -> Option<(String, SignatureTone)> {
+    match status.validity {
+        SignatureValidity::Good => {
+            let signer = status
+                .signer
+                .as_deref()
+                .map(sanitize_terminal_line)
+                .filter(|signer| !signer.is_empty());
+            let label = match signer {
+                Some(signer) => format!("signature: Good ({signer})"),
+                None => "signature: Good".to_string(),
+            };
+            Some((label, SignatureTone::Ok))
+        }
+        SignatureValidity::Bad => Some(("signature: Bad".to_string(), SignatureTone::Error)),
+        SignatureValidity::Unknown => Some((
+            "signature: unknown validity".to_string(),
+            SignatureTone::Warn,
+        )),
+        SignatureValidity::Expired => Some(("signature: expired".to_string(), SignatureTone::Warn)),
+        SignatureValidity::ExpiredKey => {
+            Some(("signature: expired key".to_string(), SignatureTone::Warn))
+        }
+        SignatureValidity::Revoked => {
+            Some(("signature: revoked".to_string(), SignatureTone::Error))
+        }
+        SignatureValidity::CannotCheck => {
+            Some(("signature: unavailable".to_string(), SignatureTone::Muted))
+        }
+        SignatureValidity::None => None,
+    }
+}
+
 fn skips_head_chip(refs: &[&GitRef], git_ref: &GitRef) -> bool {
     git_ref.kind == RefKind::Head
         && refs
@@ -3671,7 +3821,7 @@ fn graph_ref_chip_at(
     rows: usize,
     row: usize,
     col: usize,
-    local_only: bool,
+    kind: Option<RefKind>,
 ) -> Option<GitRef> {
     if !shows_refs(cols) || row < GRAPH_LIST_START {
         return None;
@@ -3695,7 +3845,7 @@ fn graph_ref_chip_at(
     spans
         .into_iter()
         .find(|(span_start, span_end, git_ref)| {
-            (!local_only || git_ref.kind == RefKind::LocalBranch)
+            kind.is_none_or(|kind| git_ref.kind == kind)
                 && col >= start + span_start
                 && col < start + span_end
         })
@@ -3710,7 +3860,7 @@ pub fn graph_ref_at(
     row: usize,
     col: usize,
 ) -> Option<GitRef> {
-    graph_ref_chip_at(state, cols, rows, row, col, true)
+    graph_ref_chip_at(state, cols, rows, row, col, Some(RefKind::LocalBranch))
 }
 
 /// Any ref chip (local/remote/tag/HEAD) under `(row, col)` in the Graph.
@@ -3721,7 +3871,49 @@ pub fn graph_any_ref_at(
     row: usize,
     col: usize,
 ) -> Option<GitRef> {
-    graph_ref_chip_at(state, cols, rows, row, col, false)
+    graph_ref_chip_at(state, cols, rows, row, col, None)
+}
+
+/// Tag chip under `(row, col)` in the Graph list.
+pub fn graph_tag_at(
+    state: &GitWorkspaceState,
+    cols: usize,
+    rows: usize,
+    row: usize,
+    col: usize,
+) -> Option<GitRef> {
+    graph_ref_chip_at(state, cols, rows, row, col, Some(RefKind::Tag))
+}
+
+/// Tag chip on the Commit Detail refs row under `(row, col)`.
+pub fn commit_tag_at(
+    state: &GitWorkspaceState,
+    cols: usize,
+    row: usize,
+    col: usize,
+) -> Option<GitRef> {
+    if row != COMMIT_REFS_ROW || !shows_refs(cols) {
+        return None;
+    }
+    let detail = state.commit.detail.as_ref()?;
+    let refs: Vec<&GitRef> = state
+        .commit
+        .refs
+        .iter()
+        .filter(|git_ref| git_ref.target == detail.commit.id)
+        .collect();
+    let spans = ref_chip_spans(&refs, Some(&detail.commit.id));
+    let start = pad_len(cols);
+    let max_col = start + content_width(cols);
+    if col >= max_col {
+        return None;
+    }
+    spans
+        .into_iter()
+        .find(|(span_start, span_end, git_ref)| {
+            git_ref.kind == RefKind::Tag && col >= start + span_start && col < start + span_end
+        })
+        .map(|(_, _, git_ref)| git_ref)
 }
 
 /// The single-cell brand glyph for an agent, when `icons.rs` has a verified
@@ -3864,6 +4056,7 @@ fn graph_action_list(state: &GitWorkspaceState) -> Vec<(GraphAction, &'static st
         (GraphAction::Compare, "Compare…", enabled),
         (GraphAction::CopySha, "Copy SHA", enabled),
         (GraphAction::NewBranch, "New branch here…", enabled),
+        (GraphAction::Reflog, "Reflog", true),
     ]
 }
 
@@ -3871,6 +4064,12 @@ struct GraphHeaderLayout {
     content: String,
     actions: Vec<(GraphAction, usize, usize)>,
     sync: Vec<(SyncAction, usize, usize)>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum GraphHeaderItem {
+    Action(GraphAction, &'static str, bool),
+    Sync(SyncAction),
 }
 
 fn graph_header_layout(
@@ -3885,61 +4084,74 @@ fn graph_header_layout(
     let mut spans = Vec::new();
     let mut sync_spans = Vec::new();
     let mut col = pad;
-    let actions = graph_action_list(state);
-    let sync_actions = [
+    let mut reflog = None;
+    let mut items: Vec<GraphHeaderItem> = Vec::new();
+    for (action, label, enabled) in graph_action_list(state) {
+        if action == GraphAction::Reflog {
+            reflog = Some(GraphHeaderItem::Action(action, label, enabled));
+        } else {
+            items.push(GraphHeaderItem::Action(action, label, enabled));
+        }
+    }
+    for action in [
         SyncAction::Fetch,
         SyncAction::Pull,
         SyncAction::Push,
         SyncAction::FetchAll,
-    ];
-    let total = actions.len() + sync_actions.len();
-    let mut drawn = 0usize;
-    for (action, label, enabled) in &actions {
-        let len = chars_len(label);
-        let sep_len = if drawn + 1 < total { 3 } else { 0 };
-        if col + len + sep_len > max_col {
-            break;
-        }
-        spans.push((*action, col, col + len));
-        if *enabled {
-            if matches!(
-                action,
-                GraphAction::OpenDetails | GraphAction::Compare | GraphAction::NewBranch
-            ) {
-                content.push_str(&palette.accent(label));
-            } else {
-                content.push_str(label);
-            }
-        } else {
-            content.push_str(&palette.dim(label));
-        }
-        col += len;
-        drawn += 1;
-        if drawn < total {
-            content.push_str(&palette.dim(" · "));
-            col += 3;
-        }
+    ] {
+        items.push(GraphHeaderItem::Sync(action));
     }
-    for action in sync_actions {
-        let label = action.label();
+    if let Some(item) = reflog {
+        items.push(item);
+    }
+    let mut drew_any = false;
+    for item in items {
+        let (label, enabled) = match item {
+            GraphHeaderItem::Action(_, label, enabled) => (label, enabled),
+            GraphHeaderItem::Sync(action) => (
+                action.label(),
+                sync_disabled_reason(state, action).is_none(),
+            ),
+        };
         let len = chars_len(label);
-        let sep_len = if drawn + 1 < total { 3 } else { 0 };
-        if col + len + sep_len > max_col {
+        let sep_len = if drew_any { 3 } else { 0 };
+        if col + sep_len + len > max_col {
             break;
         }
-        let enabled = sync_disabled_reason(state, action).is_none();
-        sync_spans.push((action, col, col + len));
-        if enabled {
-            content.push_str(&palette.accent(label));
-        } else {
-            content.push_str(&palette.dim(label));
+        if drew_any {
+            content.push_str(&palette.dim(" · "));
+            col += sep_len;
+        }
+        match item {
+            GraphHeaderItem::Action(action, _, _) => {
+                spans.push((action, col, col + len));
+                if enabled {
+                    if matches!(
+                        action,
+                        GraphAction::OpenDetails
+                            | GraphAction::Compare
+                            | GraphAction::NewBranch
+                            | GraphAction::Reflog
+                    ) {
+                        content.push_str(&palette.accent(label));
+                    } else {
+                        content.push_str(label);
+                    }
+                } else {
+                    content.push_str(&palette.dim(label));
+                }
+            }
+            GraphHeaderItem::Sync(action) => {
+                sync_spans.push((action, col, col + len));
+                if enabled {
+                    content.push_str(&palette.accent(label));
+                } else {
+                    content.push_str(&palette.dim(label));
+                }
+            }
         }
         col += len;
-        drawn += 1;
-        if drawn < total {
-            content.push_str(&palette.dim(" · "));
-            col += 3;
-        }
+        drew_any = true;
     }
     GraphHeaderLayout {
         content,
@@ -4015,6 +4227,110 @@ pub fn graph_row_at(state: &GitWorkspaceState, rows: usize, row: usize) -> Optio
         .commits
         .get(commit_index)
         .map(|commit| commit.id.clone())
+}
+
+fn graph_filter_entries(state: &GitWorkspaceState) -> Vec<(GraphFilterAction, String)> {
+    let filter = &state.graph.filter;
+    let mut entries = Vec::new();
+    if let Some(author) = &filter.author {
+        let value = truncate_plain(&sanitize_terminal_line(author), 24);
+        entries.push((
+            GraphFilterAction::RemoveAuthor,
+            format!("author: {value} ✕"),
+        ));
+    }
+    for (index, path) in filter.paths.iter().enumerate() {
+        let value = truncate_plain(&sanitize_terminal_line(&path.display_lossy()), 24);
+        entries.push((
+            GraphFilterAction::RemovePath(index),
+            format!("path: {value} ✕"),
+        ));
+    }
+    if let Some(since) = &filter.since {
+        let value = truncate_plain(&sanitize_terminal_line(since), 24);
+        entries.push((GraphFilterAction::RemoveSince, format!("since: {value} ✕")));
+    }
+    if let Some(until) = &filter.until {
+        let value = truncate_plain(&sanitize_terminal_line(until), 24);
+        entries.push((GraphFilterAction::RemoveUntil, format!("until: {value} ✕")));
+    }
+    if let Some(pickaxe) = &filter.pickaxe {
+        let value = truncate_plain(&sanitize_terminal_line(pickaxe), 24);
+        entries.push((
+            GraphFilterAction::RemovePickaxe,
+            format!("contains: {value} ✕"),
+        ));
+    }
+    entries
+}
+
+fn graph_filter_layout(
+    state: &GitWorkspaceState,
+    cols: usize,
+    palette: Palette,
+) -> (String, Vec<(GraphFilterAction, usize, usize)>) {
+    let width = content_width(cols);
+    let pad = pad_len(cols);
+    let max_col = pad + width;
+    let mut content = String::new();
+    let mut spans = Vec::new();
+    let mut col = pad;
+    if !state.graph.filter.is_active() {
+        return (content, spans);
+    }
+    let mut drew = false;
+    for (action, raw_label) in graph_filter_entries(state) {
+        let sep = if drew { 2 } else { 0 };
+        let available = max_col.saturating_sub(col + sep);
+        if available < 2 {
+            break;
+        }
+        let raw_len = chars_len(&raw_label);
+        let label = if raw_len > available {
+            let body: String = raw_label.chars().take(raw_len - 1).collect();
+            format!("{}✕", truncate_plain(&body, available - 1))
+        } else {
+            raw_label
+        };
+        let len = chars_len(&label);
+        if drew {
+            content.push_str("  ");
+            col += 2;
+        }
+        let body: String = label.chars().take(len - 1).collect();
+        content.push_str(&palette.meta(&body));
+        content.push_str(&palette.accent("✕"));
+        spans.push((action, col + len - 1, col + len));
+        col += len;
+        drew = true;
+    }
+    if drew {
+        let clear = "Clear";
+        if col + 2 + chars_len(clear) <= max_col {
+            content.push_str("  ");
+            col += 2;
+            spans.push((GraphFilterAction::Clear, col, col + chars_len(clear)));
+            content.push_str(&palette.accent(clear));
+        }
+    }
+    (content, spans)
+}
+
+/// Filter chip ✕ or `Clear` link under `(row, col)` in the Graph view.
+pub fn graph_filter_action_at(
+    state: &GitWorkspaceState,
+    cols: usize,
+    row: usize,
+    col: usize,
+) -> Option<GraphFilterAction> {
+    if row != GRAPH_FILTER_ROW || !state.graph.filter.is_active() {
+        return None;
+    }
+    let (_, spans) = graph_filter_layout(state, cols, Palette::new(ColorDepth::None));
+    spans
+        .into_iter()
+        .find(|(_, start, end)| col >= *start && col < *end)
+        .map(|(action, _, _)| action)
 }
 
 fn graph_detail_rows(state: &GitWorkspaceState, cols: usize, palette: Palette) -> Vec<String> {
@@ -4121,6 +4437,8 @@ fn graph_body(
     let mut out: Vec<(String, bool)> = Vec::with_capacity(target);
     let actions = graph_header_layout(state, cols, palette).content;
     out.push((actions, false));
+    let (filter_row, _) = graph_filter_layout(state, cols, palette);
+    out.push((filter_row, false));
     let list_height = graph_list_height(rows);
     let top = match &state.view {
         ViewState::Graph { top, .. } => *top,
@@ -4128,7 +4446,14 @@ fn graph_body(
     };
     if state.graph.rows.is_empty() {
         let message = if state.graph.loading {
-            palette.dim(&truncate_plain("Loading history…", width))
+            let text = if state.graph.filter.is_active() {
+                "Searching…"
+            } else {
+                "Loading history…"
+            };
+            palette.dim(&truncate_plain(text, width))
+        } else if state.graph.cancelled {
+            palette.dim(&truncate_plain("Search cancelled", width))
         } else if let Some(error) = &state.graph.error {
             palette.notice(
                 NoticeKind::Error,
@@ -4351,6 +4676,7 @@ fn commit_actions_layout(
                     | CommitAction::History
                     | CommitAction::Blame
                     | CommitAction::NewBranch
+                    | CommitAction::Reset
             ) {
                 content.push_str(&palette.accent(label));
             } else {
@@ -4423,6 +4749,41 @@ fn commit_secondary_actions_layout(
     (content, spans)
 }
 
+fn commit_reset_action_list(state: &GitWorkspaceState) -> Vec<(CommitAction, &'static str, bool)> {
+    vec![(
+        CommitAction::Reset,
+        reset_action::RESET_LABEL,
+        state.commit.detail.is_some(),
+    )]
+}
+
+fn commit_reset_actions_layout(
+    state: &GitWorkspaceState,
+    cols: usize,
+    palette: Palette,
+) -> (String, Vec<(CommitAction, usize, usize)>) {
+    let width = content_width(cols);
+    let pad = pad_len(cols);
+    let max_col = pad + width;
+    let mut content = String::new();
+    let mut spans = Vec::new();
+    let mut col = pad;
+    for (action, label, enabled) in commit_reset_action_list(state) {
+        let len = chars_len(label);
+        if col + len > max_col {
+            break;
+        }
+        spans.push((action, col, col + len));
+        if enabled {
+            content.push_str(&palette.accent(label));
+        } else {
+            content.push_str(&palette.dim(label));
+        }
+        col += len;
+    }
+    (content, spans)
+}
+
 pub fn commit_action_at(
     state: &GitWorkspaceState,
     cols: usize,
@@ -4440,6 +4801,13 @@ pub fn commit_action_at(
         let (_, spans) =
             commit_secondary_actions_layout(state, cols, Palette::new(ColorDepth::None));
         let actions = commit_secondary_action_list(state)
+            .into_iter()
+            .map(|(action, _, enabled)| (action, enabled))
+            .collect::<Vec<_>>();
+        (spans, actions)
+    } else if row == COMMIT_RESET_ACTION_ROW {
+        let (_, spans) = commit_reset_actions_layout(state, cols, Palette::new(ColorDepth::None));
+        let actions = commit_reset_action_list(state)
             .into_iter()
             .map(|(action, _, enabled)| (action, enabled))
             .collect::<Vec<_>>();
@@ -4571,6 +4939,8 @@ fn commit_body(
     out.push(actions);
     let (secondary_actions, _) = commit_secondary_actions_layout(state, cols, palette);
     out.push(secondary_actions);
+    let (reset_actions, _) = commit_reset_actions_layout(state, cols, palette);
+    out.push(reset_actions);
     let detail = state.commit.detail.as_ref();
     let subject_line = match detail {
         Some(detail) => palette.bold(&truncate_plain(
@@ -4616,6 +4986,18 @@ fn commit_body(
             push_fitted(palette, &mut meta, &mut used, width, &date, Style::Meta);
             push_fitted(palette, &mut meta, &mut used, width, " · ", Style::Meta);
             push_fitted(palette, &mut meta, &mut used, width, &sha, Style::Sha);
+            if let Some(status) = &state.commit.signature.status
+                && let Some((label, tone)) = signature_summary(status)
+            {
+                let style = match tone {
+                    SignatureTone::Ok => Style::Notice(NoticeKind::Success),
+                    SignatureTone::Error => Style::Notice(NoticeKind::Error),
+                    SignatureTone::Warn => Style::Notice(NoticeKind::Waiting),
+                    SignatureTone::Muted => Style::Meta,
+                };
+                push_fitted(palette, &mut meta, &mut used, width, "  ", Style::Meta);
+                push_fitted(palette, &mut meta, &mut used, width, &label, style);
+            }
             if let Some(link) = state.agent.commits.get(&detail.commit.id) {
                 push_fitted(palette, &mut meta, &mut used, width, "  ", Style::Meta);
                 let remaining = width.saturating_sub(used);
@@ -6058,6 +6440,381 @@ fn stash_body(
     out
 }
 
+fn reflog_short_ref(ref_name: &str) -> String {
+    if ref_name == "HEAD" {
+        "HEAD".to_string()
+    } else {
+        ref_name
+            .strip_prefix("refs/heads/")
+            .unwrap_or(ref_name)
+            .to_string()
+    }
+}
+
+fn reflog_ref_label(state: &GitWorkspaceState) -> String {
+    match &state.view {
+        ViewState::Reflog { ref_name, .. } => {
+            format!("{} ▾", sanitize_terminal_line(&reflog_short_ref(ref_name)))
+        }
+        _ => String::new(),
+    }
+}
+
+fn reflog_header_layout(
+    state: &GitWorkspaceState,
+    cols: usize,
+    palette: Palette,
+) -> (String, usize, usize) {
+    let width = content_width(cols);
+    let pad = pad_len(cols);
+    let label = truncate_plain(&reflog_ref_label(state), width);
+    let label_len = chars_len(&label);
+    let end = pad + label_len;
+    let mut content = palette.accent(&label);
+    if let Some(note) = state
+        .reflog
+        .note
+        .as_deref()
+        .map(sanitize_terminal_line)
+        .filter(|note| !note.is_empty())
+    {
+        let remaining = width.saturating_sub(label_len);
+        if remaining > 2 {
+            content.push_str("  ");
+            content.push_str(&palette.dim(&truncate_plain(&note, remaining - 2)));
+        }
+    }
+    (content, pad, end)
+}
+
+/// Whether `(row, col)` hits the Reflog header ref selector link.
+pub fn reflog_ref_link_at(state: &GitWorkspaceState, cols: usize, row: usize, col: usize) -> bool {
+    if row != REFLOG_HEADER_ROW || !matches!(state.view, ViewState::Reflog { .. }) {
+        return false;
+    }
+    let (_, start, end) = reflog_header_layout(state, cols, Palette::new(ColorDepth::None));
+    col >= start && col < end
+}
+
+fn reflog_error_footer_layout(
+    state: &GitWorkspaceState,
+    cols: usize,
+    palette: Palette,
+) -> Option<(String, usize, usize)> {
+    let error = state.reflog.error.as_ref()?;
+    if state.reflog.entries.is_empty() {
+        return None;
+    }
+    let width = content_width(cols);
+    let pad = pad_len(cols);
+    let retry = "Retry";
+    let sep = " · ";
+    let suffix_len = chars_len(sep) + chars_len(retry);
+    let text = format!("error: {}", sanitize_terminal_line(error));
+    if width <= suffix_len {
+        let content = palette.notice(NoticeKind::Error, &truncate_plain(&text, width));
+        return Some((content, pad, pad));
+    }
+    let truncated = truncate_plain(&text, width - suffix_len);
+    let mut content = palette.notice(NoticeKind::Error, &truncated);
+    let mut col = pad + chars_len(&truncated);
+    content.push_str(&palette.dim(sep));
+    col += chars_len(sep);
+    content.push_str(&palette.accent(retry));
+    Some((content, col, col + chars_len(retry)))
+}
+
+/// Whether the Reflog load-more error footer's `Retry` link occupies
+/// `(row, col)`.
+pub fn reflog_retry_at(
+    state: &GitWorkspaceState,
+    cols: usize,
+    rows: usize,
+    row: usize,
+    col: usize,
+) -> bool {
+    if !matches!(state.view, ViewState::Reflog { .. }) {
+        return false;
+    }
+    let height = reflog_list_height(rows);
+    if height == 0 || row != REFLOG_LIST_START + height - 1 {
+        return false;
+    }
+    let Some((_, start, end)) =
+        reflog_error_footer_layout(state, cols, Palette::new(ColorDepth::None))
+    else {
+        return false;
+    };
+    col >= start && col < end
+}
+
+/// Row actions offered for the currently selected Reflog entry (`(action,
+/// label, enabled)`). A missing object only offers Copy SHA.
+pub fn reflog_action_list(state: &GitWorkspaceState) -> Vec<(ReflogAction, &'static str, bool)> {
+    let selected = state.selected_reflog_entry();
+    let has_selection = selected.is_some();
+    let exists = selected.is_some_and(|entry| entry.exists);
+    vec![
+        (ReflogAction::OpenCommit, "Open commit", exists),
+        (ReflogAction::CreateBranch, "Create branch here…", exists),
+        (ReflogAction::Checkout, "Checkout", exists),
+        (ReflogAction::Reset, "Reset current branch to here…", exists),
+        (ReflogAction::CopySha, "Copy SHA", has_selection),
+    ]
+}
+
+fn reflog_actions_layout(
+    state: &GitWorkspaceState,
+    cols: usize,
+    palette: Palette,
+) -> (String, Vec<(ReflogAction, usize, usize)>) {
+    let width = content_width(cols);
+    let pad = pad_len(cols);
+    let max_col = pad + width;
+    let mut content = String::new();
+    let mut spans = Vec::new();
+    let mut col = pad;
+    let actions = reflog_action_list(state);
+    let total = actions.len();
+    for (index, (action, label, enabled)) in actions.iter().enumerate() {
+        let len = chars_len(label);
+        let sep_len = if index + 1 < total { 3 } else { 0 };
+        if col + len + sep_len > max_col {
+            break;
+        }
+        spans.push((*action, col, col + len));
+        if *enabled {
+            content.push_str(&palette.accent(label));
+        } else {
+            content.push_str(&palette.dim(label));
+        }
+        col += len;
+        if index + 1 < total {
+            content.push_str(&palette.dim(" · "));
+            col += 3;
+        }
+    }
+    (content, spans)
+}
+
+pub fn reflog_action_at(
+    state: &GitWorkspaceState,
+    cols: usize,
+    row: usize,
+    col: usize,
+) -> Option<ReflogAction> {
+    if row != REFLOG_ACTIONS_ROW || !matches!(state.view, ViewState::Reflog { .. }) {
+        return None;
+    }
+    let (_, spans) = reflog_actions_layout(state, cols, Palette::new(ColorDepth::None));
+    let actions = reflog_action_list(state);
+    spans
+        .into_iter()
+        .find(|(action, start, end)| {
+            col >= *start
+                && col < *end
+                && actions
+                    .iter()
+                    .any(|(candidate, _, enabled)| candidate == action && *enabled)
+        })
+        .map(|(action, _, _)| action)
+}
+
+/// Height of the Reflog entry list for a pane `rows` high.
+pub fn reflog_list_height(rows: usize) -> usize {
+    let rows = rows.max(1);
+    let body_rows = if rows >= 2 { rows - 1 } else { rows };
+    body_rows.saturating_sub(REFLOG_LIST_START)
+}
+
+pub fn reflog_row_at(state: &GitWorkspaceState, rows: usize, row: usize) -> Option<usize> {
+    if row < REFLOG_LIST_START {
+        return None;
+    }
+    let height = reflog_list_height(rows);
+    let offset = row - REFLOG_LIST_START;
+    if offset >= height {
+        return None;
+    }
+    let scroll = match &state.view {
+        ViewState::Reflog { scroll, .. } => *scroll,
+        _ => 0,
+    };
+    let index = scroll + offset;
+    (index < state.reflog.entries.len()).then_some(index)
+}
+
+fn reflog_chip_style(action: ReflogChipAction) -> Style<'static> {
+    match action {
+        ReflogChipAction::Commit | ReflogChipAction::Amend | ReflogChipAction::CherryPick => {
+            Style::Plus
+        }
+        ReflogChipAction::Checkout => Style::Accent,
+        ReflogChipAction::Reset => Style::Tag,
+        ReflogChipAction::Rebase => Style::Upstream,
+        ReflogChipAction::Merge | ReflogChipAction::Pull => Style::Remote,
+        ReflogChipAction::Other => Style::Meta,
+    }
+}
+
+fn reflog_row_content(
+    state: &GitWorkspaceState,
+    index: usize,
+    cols: usize,
+    palette: Palette,
+) -> (String, bool) {
+    let width = content_width(cols);
+    let Some(entry) = state.reflog.entries.get(index) else {
+        return (String::new(), false);
+    };
+    let selected = matches!(
+        &state.view,
+        ViewState::Reflog { selected: Some(selected), .. } if *selected == index
+    );
+    let selector_width = state
+        .reflog
+        .entries
+        .iter()
+        .map(|entry| chars_len(&sanitize_terminal_line(&entry.selector)))
+        .max()
+        .unwrap_or(1)
+        .clamp(1, 24);
+    let selector = truncate_plain(&sanitize_terminal_line(&entry.selector), selector_width);
+    let selector_padded = format!(
+        "{selector}{}",
+        " ".repeat(selector_width.saturating_sub(chars_len(&selector)))
+    );
+    let chip_width = 11usize;
+    let chip = truncate_plain(
+        &format!(
+            "{:<chip_width$}",
+            entry.action.label(),
+            chip_width = chip_width
+        ),
+        chip_width,
+    );
+    let sha = short_sha(&entry.sha);
+    let message = sanitize_terminal_line(&entry.message);
+    let now = chrono::Utc::now().timestamp();
+    let right_plain = if entry.exists {
+        rel_time(now, entry.committed_at)
+    } else if entry.present {
+        "not a commit".to_string()
+    } else {
+        "gone".to_string()
+    };
+    let right_len = chars_len(&right_plain);
+    let left_len = selector_width + 2 + chip_width + 2 + 7 + 2;
+    let msg_budget = width.saturating_sub(left_len + right_len + 2).max(1);
+    let message = truncate_plain(&message, msg_budget);
+    let message_len = chars_len(&message);
+    let mut line = String::new();
+    if entry.exists {
+        line.push_str(&palette.branch(false, &selector_padded));
+        line.push_str("  ");
+        line.push_str(&palette.paint(reflog_chip_style(entry.action), &chip));
+        line.push_str("  ");
+        line.push_str(&palette.sha(&sha));
+        line.push_str("  ");
+        if selected {
+            line.push_str(&palette.bold(&message));
+        } else {
+            line.push_str(&message);
+        }
+    } else {
+        line.push_str(&palette.dim(&selector_padded));
+        line.push_str("  ");
+        line.push_str(&palette.dim(&chip));
+        line.push_str("  ");
+        line.push_str(&palette.dim(&sha));
+        line.push_str("  ");
+        line.push_str(&palette.dim(&message));
+    }
+    let line_len = left_len + message_len;
+    if right_len > 0 && line_len + 2 + right_len <= width {
+        line.push_str(&" ".repeat(width - line_len - right_len));
+        if entry.exists {
+            line.push_str(&palette.meta(&right_plain));
+        } else {
+            line.push_str(&palette.dim(&right_plain));
+        }
+    }
+    (line, selected)
+}
+
+fn reflog_body(
+    state: &GitWorkspaceState,
+    cols: usize,
+    rows: usize,
+    palette: Palette,
+) -> Vec<(String, bool)> {
+    let rows = rows.max(1);
+    let body_rows = if rows >= 2 { rows - 1 } else { rows };
+    let target = body_rows.saturating_sub(REFLOG_HEADER_ROW);
+    if target == 0 {
+        return Vec::new();
+    }
+    let width = content_width(cols);
+    let mut out: Vec<(String, bool)> = Vec::with_capacity(target);
+    let (header, _, _) = reflog_header_layout(state, cols, palette);
+    out.push((header, false));
+    let (actions, _) = reflog_actions_layout(state, cols, palette);
+    out.push((actions, false));
+    let list_height = reflog_list_height(rows);
+    let scroll = match &state.view {
+        ViewState::Reflog { scroll, .. } => *scroll,
+        _ => 0,
+    };
+    if state.reflog.entries.is_empty() {
+        let message = if state.reflog.loading {
+            palette.dim(&truncate_plain("Loading reflog…", width))
+        } else if let Some(error) = &state.reflog.error {
+            palette.notice(
+                NoticeKind::Error,
+                &truncate_plain(&format!("error: {}", sanitize_terminal_line(error)), width),
+            )
+        } else if let Some(reason) = &state.reflog.reason {
+            palette.dim(&truncate_plain(&sanitize_terminal_line(reason), width))
+        } else {
+            palette.dim(&truncate_plain("No reflog entries", width))
+        };
+        out.push((message, false));
+    } else {
+        let footer = if list_height > 0 {
+            reflog_error_footer_layout(state, cols, palette)
+        } else {
+            None
+        };
+        let list_rows = if footer.is_some() {
+            list_height.saturating_sub(1)
+        } else {
+            list_height
+        };
+        for offset in 0..list_rows {
+            if out.len() >= target {
+                break;
+            }
+            let index = scroll + offset;
+            if index < state.reflog.entries.len() {
+                let (content, selected) = reflog_row_content(state, index, cols, palette);
+                out.push((crate::viewer::clip_line(&content, width), selected));
+            } else {
+                out.push((String::new(), false));
+            }
+        }
+        if let Some((content, _, _)) = footer
+            && out.len() < target
+        {
+            out.push((crate::viewer::clip_line(&content, width), false));
+        }
+    }
+    while out.len() < target {
+        out.push((String::new(), false));
+    }
+    out.truncate(target);
+    out
+}
+
 /// Render one full frame at `cols` x `rows`. The frame starts with a clear +
 /// home cursor, then one row per line ending in `ESC[K`.
 pub fn render_frame(state: &GitWorkspaceState, cols: usize, rows: usize, color: bool) -> String {
@@ -6118,6 +6875,20 @@ pub fn render_frame_with_palette(
         }
     } else if matches!(state.view, ViewState::Graph { .. }) {
         for (content, selected) in graph_body(state, cols, rows, palette) {
+            if body.len() >= body_rows {
+                break;
+            }
+            if selected {
+                body.push(finish_selected_row(&content, cols, palette));
+            } else {
+                body.push(finish_row(&content, cols));
+            }
+        }
+        while body.len() < body_rows {
+            body.push(finish_row("", cols));
+        }
+    } else if matches!(state.view, ViewState::Reflog { .. }) {
+        for (content, selected) in reflog_body(state, cols, rows, palette) {
             if body.len() >= body_rows {
                 break;
             }
@@ -6237,12 +7008,16 @@ mod tests {
     use super::*;
     use crate::diff::{DiffKind, DiffLine, FileDiff, PatchRow, PatchView};
     use crate::git_workspace::state::{
-        ChangesFilter, ChangesSide, ChangesState, DiffPreview, GitWorkspaceState, Side, ViewState,
+        ChangesFilter, ChangesSide, ChangesState, DiffPreview, GitWorkspaceState, GraphFilter,
+        Side, ViewState,
     };
-    use rex_explorer_core::git::commit::{CommitDetail, CommitPage, GitCommit};
+    use rex_explorer_core::git::commit::{
+        CommitDetail, CommitPage, GitCommit, SignatureStatus, SignatureValidity,
+    };
     use rex_explorer_core::git::compare::CompareTarget;
     use rex_explorer_core::git::conflict::{ConflictEntry, ConflictKind, SideLabels};
     use rex_explorer_core::git::diff::{DiffPair, DiffSide};
+    use rex_explorer_core::git::exec::CancelToken;
     use rex_explorer_core::git::graph::{GraphCell, GraphRow};
     use rex_explorer_core::git::in_progress::InProgressKind;
     use rex_explorer_core::git::patch::{
@@ -6503,6 +7278,8 @@ mod tests {
             additions,
             deletions,
             binary,
+            submodule: false,
+            submodule_commit_changed: false,
         }
     }
 
@@ -6946,6 +7723,7 @@ mod tests {
                 refs,
                 head: head.clone(),
                 has_more: false,
+                simplified: false,
             },
             false,
         );
@@ -7101,6 +7879,7 @@ mod tests {
                 refs: vec![],
                 head: Some(graph_oid('c')),
                 has_more: false,
+                simplified: false,
             },
             false,
         );
@@ -7143,6 +7922,116 @@ mod tests {
     }
 
     #[test]
+    fn graph_filters_render_chips_hit_test_remove_and_filtered_header() {
+        let mut state = graph_state(
+            vec![
+                graph_commit('b', &['a'], "B subject", 1_704_067_200),
+                graph_commit('a', &[], "A subject", 1_704_067_140),
+            ],
+            vec![],
+            Some(graph_oid('b')),
+        );
+        state.graph.filter = GraphFilter {
+            author: Some("Ada".into()),
+            paths: vec![RepoPath::new("src/lib.rs").unwrap()],
+            pickaxe: Some("needle".into()),
+            ..Default::default()
+        };
+        let cols = 100;
+        let rows = 24;
+        let frame = render_frame(&state, cols, rows, true);
+        let frame_rows = rows_of(&frame);
+        let title = strip_ansi(frame_rows[1]);
+        assert!(
+            title.contains("Commit Graph · filtered view"),
+            "filtered header: {title}"
+        );
+        let chips = strip_ansi(frame_rows[GRAPH_FILTER_ROW]);
+        assert!(chips.contains("author: Ada ✕"), "{chips}");
+        assert!(chips.contains("path: src/lib.rs ✕"), "{chips}");
+        assert!(chips.contains("contains: needle ✕"), "{chips}");
+        assert!(chips.contains("Clear"), "{chips}");
+
+        let x_cols: Vec<usize> = chips
+            .char_indices()
+            .filter(|(_, ch)| *ch == '✕')
+            .map(|(byte, _)| chips[..byte].chars().count())
+            .collect();
+        assert_eq!(x_cols.len(), 3, "three remove links: {chips}");
+        assert_eq!(
+            graph_filter_action_at(&state, cols, GRAPH_FILTER_ROW, x_cols[0]),
+            Some(GraphFilterAction::RemoveAuthor)
+        );
+        assert_eq!(
+            graph_filter_action_at(&state, cols, GRAPH_FILTER_ROW, x_cols[1]),
+            Some(GraphFilterAction::RemovePath(0))
+        );
+        assert_eq!(
+            graph_filter_action_at(&state, cols, GRAPH_FILTER_ROW, x_cols[2]),
+            Some(GraphFilterAction::RemovePickaxe)
+        );
+        let clear_col = chips[..chips.find("Clear").unwrap()].chars().count();
+        assert_eq!(
+            graph_filter_action_at(&state, cols, GRAPH_FILTER_ROW, clear_col),
+            Some(GraphFilterAction::Clear)
+        );
+        assert_eq!(
+            graph_filter_action_at(&state, cols, GRAPH_FILTER_ROW, 0),
+            None
+        );
+        assert_eq!(
+            graph_filter_action_at(&state, cols, GRAPH_ACTIONS_ROW, clear_col),
+            None
+        );
+        assert!(strip_ansi(frame_rows[GRAPH_LIST_START]).contains("B subject"));
+    }
+
+    #[test]
+    fn graph_filtered_search_shows_searching_and_clickable_cancel() {
+        let mut state = graph_state(
+            vec![graph_commit('a', &[], "A subject", 1_704_067_200)],
+            vec![],
+            None,
+        );
+        state.graph.filter = GraphFilter {
+            author: Some("Ada".into()),
+            ..Default::default()
+        };
+        state.graph.loading = true;
+        state.graph.cancel = Some(CancelToken::new());
+        let cols = 80;
+        let rows = 16;
+        let frame = render_frame(&state, cols, rows, false);
+        let footer = rows_of(&frame).last().copied().unwrap();
+        assert!(footer.contains("Searching…"), "{footer}");
+        assert!(footer.contains("Cancel"), "{footer}");
+        let cancel_col = footer[..footer.find("Cancel").unwrap()].chars().count();
+        assert!(footer_cancel_at(&state, cols, rows, rows - 1, cancel_col));
+        assert!(!footer_cancel_at(&state, cols, rows, rows - 1, 0));
+    }
+
+    #[test]
+    fn graph_cancelled_search_shows_clickable_load_more() {
+        let mut state = graph_state(
+            vec![graph_commit('a', &[], "A subject", 1_704_067_200)],
+            vec![],
+            None,
+        );
+        state.graph.paused = true;
+        state.graph.cancelled = true;
+        let cols = 80;
+        let rows = 16;
+        let frame = render_frame(&state, cols, rows, false);
+        let footer = rows_of(&frame).last().copied().unwrap();
+        assert!(footer.contains("Search cancelled"), "{footer}");
+        assert!(footer.contains("Load more"), "{footer}");
+        let load_col = footer[..footer.find("Load more").unwrap()].chars().count();
+        assert!(graph_load_more_at(&state, cols, rows, rows - 1, load_col));
+        assert!(!graph_load_more_at(&state, cols, rows, rows - 1, 0));
+        assert!(!footer_cancel_at(&state, cols, rows, rows - 1, load_col));
+    }
+
+    #[test]
     fn graph_hit_testing_finds_rows_and_actions() {
         let state = graph_state(
             vec![
@@ -7175,6 +8064,72 @@ mod tests {
             graph_row_at(&state, rows, GRAPH_LIST_START + 1),
             Some(graph_oid('a'))
         );
+    }
+
+    #[test]
+    fn signature_labels_map_validity_and_render_on_author_line() {
+        let status = |validity, signer: Option<&str>| SignatureStatus {
+            validity,
+            signer: signer.map(str::to_string),
+            key: None,
+            fingerprint: None,
+        };
+        assert_eq!(
+            signature_summary(&status(SignatureValidity::Good, Some("Alice"))),
+            Some(("signature: Good (Alice)".into(), SignatureTone::Ok))
+        );
+        assert_eq!(
+            signature_summary(&status(SignatureValidity::Good, None)),
+            Some(("signature: Good".into(), SignatureTone::Ok))
+        );
+        assert_eq!(
+            signature_summary(&status(SignatureValidity::Bad, None)),
+            Some(("signature: Bad".into(), SignatureTone::Error))
+        );
+        assert_eq!(
+            signature_summary(&status(SignatureValidity::Unknown, None)),
+            Some(("signature: unknown validity".into(), SignatureTone::Warn))
+        );
+        assert_eq!(
+            signature_summary(&status(SignatureValidity::Expired, None)),
+            Some(("signature: expired".into(), SignatureTone::Warn))
+        );
+        assert_eq!(
+            signature_summary(&status(SignatureValidity::ExpiredKey, None)),
+            Some(("signature: expired key".into(), SignatureTone::Warn))
+        );
+        assert_eq!(
+            signature_summary(&status(SignatureValidity::Revoked, None)),
+            Some(("signature: revoked".into(), SignatureTone::Error))
+        );
+        assert_eq!(
+            signature_summary(&status(SignatureValidity::CannotCheck, None)),
+            Some(("signature: unavailable".into(), SignatureTone::Muted))
+        );
+        assert_eq!(
+            signature_summary(&status(SignatureValidity::None, None)),
+            None
+        );
+
+        let mut state = commit_detail_state(
+            graph_commit('c', &[], "signed commit", 1_704_067_200),
+            vec![],
+        );
+        state.commit.signature.status = Some(status(SignatureValidity::Good, Some("Alice")));
+        let frame = render_frame(&state, 100, 20, true);
+        let rows = rows_of(&frame);
+        let meta = strip_ansi(rows[COMMIT_META_ROW]);
+        assert!(meta.contains("signature: Good (Alice)"), "{meta}");
+        assert!(
+            rows[COMMIT_META_ROW].contains("\x1b[32m"),
+            "Good uses the ok colour: {:?}",
+            rows[COMMIT_META_ROW]
+        );
+
+        state.commit.signature.status = Some(status(SignatureValidity::CannotCheck, None));
+        let frame = render_frame(&state, 100, 20, true);
+        let meta = strip_ansi(rows_of(&frame)[COMMIT_META_ROW]);
+        assert!(meta.contains("signature: unavailable"), "{meta}");
     }
 
     fn commit_detail_state(commit: GitCommit, files: Vec<FileChange>) -> GitWorkspaceState {
@@ -8231,6 +9186,41 @@ mod tests {
     }
 
     #[test]
+    fn commit_detail_reset_entry_hit_tests_and_disables_without_detail() {
+        let state = commit_detail_state(
+            graph_commit('c', &['b'], "Commit subject", 1_704_067_200),
+            vec![],
+        );
+        let frame = render_frame(&state, 100, 24, false);
+        let reset_row = strip_ansi(rows_of(&frame)[COMMIT_RESET_ACTION_ROW]);
+        let label = "Reset current branch to here…";
+        assert!(reset_row.contains(label), "{reset_row}");
+        let col = reset_row[..reset_row.find(label).unwrap()].chars().count();
+        assert_eq!(
+            commit_action_at(&state, 100, COMMIT_RESET_ACTION_ROW, col),
+            Some(CommitAction::Reset)
+        );
+
+        let mut missing = state_with("main");
+        missing.view = ViewState::Commit {
+            id: graph_oid('f'),
+            selected_file: None,
+            scroll: 0,
+        };
+        let frame = render_frame(&missing, 100, 20, false);
+        let missing_row = strip_ansi(rows_of(&frame)[COMMIT_RESET_ACTION_ROW]);
+        assert!(missing_row.contains(label), "{missing_row}");
+        let col = missing_row[..missing_row.find(label).unwrap()]
+            .chars()
+            .count();
+        assert_eq!(
+            commit_action_at(&missing, 100, COMMIT_RESET_ACTION_ROW, col),
+            None,
+            "disabled without commit detail"
+        );
+    }
+
+    #[test]
     fn compare_view_renders_header_files_preview_and_hits() {
         let mut state = changes_state();
         state.view = ViewState::Compare {
@@ -8498,6 +9488,61 @@ mod tests {
         assert!(
             graph_ref_at(&state, 100, 24, row_index, tag_col).is_none(),
             "tag chips are not branch checkout targets"
+        );
+        let tag = graph_tag_at(&state, 100, 24, row_index, tag_col).expect("tag chip hit");
+        assert_eq!(tag.name, "v1.0");
+        assert_eq!(tag.kind, RefKind::Tag);
+        assert_eq!(
+            graph_any_ref_at(&state, 100, 24, row_index, tag_col).map(|git_ref| git_ref.kind),
+            Some(RefKind::Tag)
+        );
+        assert!(
+            graph_tag_at(&state, 100, 24, row_index, local_col).is_none(),
+            "local branch chips are not tag chips"
+        );
+    }
+
+    #[test]
+    fn commit_detail_tag_chip_hit_testing_finds_only_tags_on_refs_row() {
+        let commit = graph_commit('e', &['b'], "Tagged commit", 1_704_067_200);
+        let id = commit.id.clone();
+        let mut state = commit_detail_state(commit.clone(), vec![]);
+        let refs = vec![
+            GitRef {
+                name: "main".into(),
+                kind: RefKind::LocalBranch,
+                target: id.clone(),
+            },
+            GitRef {
+                name: "v2.0".into(),
+                kind: RefKind::Tag,
+                target: id.clone(),
+            },
+        ];
+        state.commit.refs = refs.clone();
+        state.apply_commit_detail(
+            CommitDetail {
+                commit,
+                files: vec![],
+            },
+            refs,
+            state.generation,
+        );
+        let frame = render_frame(&state, 100, 24, false);
+        let rows = rows_of(&frame);
+        let refs_row = strip_ansi(rows[COMMIT_REFS_ROW]).to_string();
+        let tag_col = refs_row[..refs_row.find("v2.0").unwrap()].chars().count();
+        let branch_col = refs_row[..refs_row.find("main").unwrap()].chars().count();
+        let tag = commit_tag_at(&state, 100, COMMIT_REFS_ROW, tag_col).expect("tag chip hit");
+        assert_eq!(tag.name, "v2.0");
+        assert_eq!(tag.kind, RefKind::Tag);
+        assert!(
+            commit_tag_at(&state, 100, COMMIT_REFS_ROW, branch_col).is_none(),
+            "branch chips are not tag chips"
+        );
+        assert!(
+            commit_tag_at(&state, 100, COMMIT_ACTIONS_ROW, tag_col).is_none(),
+            "only the refs row has tag chips"
         );
     }
 
@@ -9399,6 +10444,8 @@ mod branch_compare_view_tests {
             additions: Some(additions),
             deletions: Some(deletions),
             binary: false,
+            submodule: false,
+            submodule_commit_changed: false,
         }
     }
 
@@ -9653,6 +10700,8 @@ mod stash_view_tests {
             additions: Some(1),
             deletions: Some(1),
             binary: false,
+            submodule: false,
+            submodule_commit_changed: false,
         }
     }
 
@@ -10194,6 +11243,7 @@ mod blame_view_tests {
                 refs: vec![],
                 head: Some(oid('a')),
                 has_more: false,
+                simplified: false,
             },
             false,
         );
@@ -10330,6 +11380,7 @@ mod agent_ui_tests {
                 refs: Vec::new(),
                 head: Some(id.clone()),
                 has_more: false,
+                simplified: false,
             },
             false,
         );
@@ -10530,6 +11581,7 @@ mod agent_ui_tests {
                 refs: Vec::new(),
                 head: Some(id.clone()),
                 has_more: false,
+                simplified: false,
             },
             false,
         );
@@ -10842,6 +11894,8 @@ mod agent_ui_tests {
             additions: Some(2),
             deletions: Some(1),
             binary: false,
+            submodule: false,
+            submodule_commit_changed: false,
         };
         state.session = SessionChangesState {
             session_id: Some("eb9ebac9-8eda-4e3d-9b12-7c4e5f6a7b8c".to_string()),
@@ -10928,6 +11982,8 @@ mod agent_ui_tests {
             additions: Some(1),
             deletions: Some(0),
             binary: false,
+            submodule: false,
+            submodule_commit_changed: false,
         };
         state.session = SessionChangesState {
             session_id: Some("session-root".to_string()),
@@ -10961,5 +12017,338 @@ mod agent_ui_tests {
         assert!(header.contains("from the first commit"), "{header:?}");
         assert!(!header.contains("..HEAD"), "{header:?}");
         assert!(rows(&frame).iter().any(|line| line.contains("f.txt")));
+    }
+}
+
+#[cfg(test)]
+mod reflog_render_tests {
+    use super::*;
+    use crate::git_workspace::state::{ReflogState, ViewState};
+    use rex_explorer_core::git::reflog::{ReflogAction as ChipAction, ReflogEntry};
+    use rex_explorer_core::git::repo::{Head, Oid, RepositoryContext};
+    use std::path::PathBuf;
+
+    fn entry(selector: &str, sha: char, action: ChipAction, exists: bool) -> ReflogEntry {
+        ReflogEntry {
+            sha: Oid::new(&sha.to_string().repeat(40)).unwrap(),
+            selector: selector.to_string(),
+            action,
+            message: format!("{action:?}: moving to HEAD~1").to_lowercase(),
+            subject: "lost work".to_string(),
+            committed_at: 1_704_067_200,
+            reflog_at: 1_704_067_200,
+            reflog_tz: "+0000".to_string(),
+            exists,
+            present: exists,
+        }
+    }
+
+    fn reflog_state(selected: Option<usize>) -> GitWorkspaceState {
+        let repo = RepositoryContext {
+            root: PathBuf::from("/tmp/myrepo"),
+            git_dir: PathBuf::from("/tmp/myrepo/.git"),
+            head: Head::Branch("main".to_string()),
+            upstream: None,
+        };
+        let mut state = GitWorkspaceState::with_view(
+            repo,
+            ViewState::Reflog {
+                ref_name: "HEAD".to_string(),
+                selected,
+                scroll: 0,
+            },
+        );
+        state.reflog = ReflogState {
+            ref_name: Some("HEAD".to_string()),
+            entries: vec![
+                entry("HEAD@{0}", 'a', ChipAction::Reset, true),
+                entry("HEAD@{1}", 'b', ChipAction::Commit, false),
+            ],
+            has_more: false,
+            loading: false,
+            loading_more: false,
+            error: None,
+            reason: None,
+            note: None,
+            retry_load_more: false,
+            pending_selection: None,
+            generation: Some(0),
+            newest: None,
+            answered_pages: Default::default(),
+        };
+        state
+    }
+
+    fn rows(frame: &str) -> Vec<&str> {
+        frame
+            .strip_prefix(CLEAR)
+            .unwrap_or(frame)
+            .split("\r\n")
+            .collect()
+    }
+
+    fn col_in(row: &str, needle: &str) -> usize {
+        row[..row.find(needle).unwrap()].chars().count()
+    }
+
+    #[test]
+    fn reflog_renders_selector_chip_sha_message_age_and_gone_rows() {
+        let state = reflog_state(Some(0));
+        let frame = render_frame(&state, 120, 24, false);
+        let lines = rows(&frame);
+        let header = lines[REFLOG_HEADER_ROW];
+        assert!(header.contains("HEAD ▾"), "{header:?}");
+        let actions = lines[REFLOG_ACTIONS_ROW];
+        for label in [
+            "Open commit",
+            "Create branch here…",
+            "Checkout",
+            "Reset current branch to here…",
+            "Copy SHA",
+        ] {
+            assert!(actions.contains(label), "{actions:?}");
+        }
+        let live = lines[REFLOG_LIST_START];
+        assert!(live.contains("HEAD@{0}"), "{live:?}");
+        assert!(live.contains("reset"), "{live:?}");
+        assert!(live.contains("aaaaaaa"), "{live:?}");
+        assert!(live.contains("reset: moving to head~1"), "{live:?}");
+        let age = rel_time(chrono::Utc::now().timestamp(), 1_704_067_200);
+        assert!(live.contains(&age), "{live:?} missing age {age:?}");
+        let gone = lines[REFLOG_LIST_START + 1];
+        assert!(gone.contains("HEAD@{1}"), "{gone:?}");
+        assert!(gone.contains("commit"), "{gone:?}");
+        assert!(gone.contains("bbbbbbb"), "{gone:?}");
+        assert!(gone.contains("gone"), "{gone:?}");
+    }
+
+    #[test]
+    fn reflog_hit_tests_header_actions_rows_and_gone_availability() {
+        let mut state = reflog_state(Some(0));
+        let lines = {
+            let frame = render_frame(&state, 120, 24, false);
+            rows(&frame)
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        let cols = 120usize;
+        let header = &lines[REFLOG_HEADER_ROW];
+        assert!(reflog_ref_link_at(
+            &state,
+            cols,
+            REFLOG_HEADER_ROW,
+            col_in(header, "HEAD")
+        ));
+        assert!(!reflog_ref_link_at(
+            &state,
+            cols,
+            REFLOG_ACTIONS_ROW,
+            col_in(header, "HEAD")
+        ));
+        let actions = &lines[REFLOG_ACTIONS_ROW];
+        assert_eq!(
+            reflog_action_at(
+                &state,
+                cols,
+                REFLOG_ACTIONS_ROW,
+                col_in(actions, "Open commit")
+            ),
+            Some(ReflogAction::OpenCommit)
+        );
+        assert_eq!(
+            reflog_action_at(
+                &state,
+                cols,
+                REFLOG_ACTIONS_ROW,
+                col_in(actions, "Copy SHA")
+            ),
+            Some(ReflogAction::CopySha)
+        );
+        assert_eq!(reflog_action_at(&state, cols, REFLOG_LIST_START, 0), None);
+
+        assert_eq!(reflog_row_at(&state, 24, REFLOG_LIST_START), Some(0));
+        assert_eq!(reflog_row_at(&state, 24, REFLOG_LIST_START + 1), Some(1));
+        assert_eq!(reflog_row_at(&state, 24, REFLOG_LIST_START + 2), None);
+
+        // A gone object disables every row action except Copy SHA.
+        if let ViewState::Reflog { selected, .. } = &mut state.view {
+            *selected = Some(1);
+        }
+        let list = reflog_action_list(&state);
+        for (action, _, enabled) in &list {
+            match action {
+                ReflogAction::CopySha => assert!(*enabled),
+                _ => assert!(!*enabled, "{action:?} must be disabled for a gone object"),
+            }
+        }
+        assert_eq!(
+            reflog_action_at(
+                &state,
+                cols,
+                REFLOG_ACTIONS_ROW,
+                col_in(actions, "Open commit")
+            ),
+            None
+        );
+        assert_eq!(
+            reflog_action_at(
+                &state,
+                cols,
+                REFLOG_ACTIONS_ROW,
+                col_in(actions, "Copy SHA")
+            ),
+            Some(ReflogAction::CopySha)
+        );
+
+        // Scrolling maps visible rows to entry indexes.
+        if let ViewState::Reflog { scroll, .. } = &mut state.view {
+            *scroll = 1;
+        }
+        assert_eq!(reflog_row_at(&state, 24, REFLOG_LIST_START), Some(1));
+        assert_eq!(reflog_row_at(&state, 24, REFLOG_LIST_START + 1), None);
+    }
+
+    #[test]
+    fn reflog_non_commit_present_rows_are_dim_copy_only_and_labelled() {
+        let mut state = reflog_state(Some(1));
+        state.reflog.entries[1].present = true;
+        let frame = render_frame(&state, 120, 24, false);
+        let lines = rows(&frame);
+        let row = lines[REFLOG_LIST_START + 1];
+        assert!(row.contains("not a commit"), "{row:?}");
+        assert!(!row.contains("gone"), "{row:?}");
+        let list = reflog_action_list(&state);
+        for (action, _, enabled) in &list {
+            match action {
+                ReflogAction::CopySha => assert!(*enabled),
+                _ => assert!(!*enabled, "{action:?} must be disabled for a non-commit"),
+            }
+        }
+    }
+
+    #[test]
+    fn reflog_load_more_error_renders_footer_with_retry() {
+        let mut state = reflog_state(Some(0));
+        state.reflog.error = Some("git failed".to_string());
+        state.reflog.has_more = true;
+        let cols = 120usize;
+        let row_count = 24usize;
+        let frame = render_frame(&state, cols, row_count, false);
+        let lines = rows(&frame);
+        let height = reflog_list_height(row_count);
+        let footer_row = REFLOG_LIST_START + height - 1;
+        let footer = lines[footer_row];
+        assert!(footer.contains("error: git failed"), "{footer:?}");
+        assert!(footer.contains("Retry"), "{footer:?}");
+        let retry_col = col_in(footer, "Retry");
+        assert!(reflog_retry_at(
+            &state, cols, row_count, footer_row, retry_col
+        ));
+        assert!(!reflog_retry_at(
+            &state,
+            cols,
+            row_count,
+            footer_row,
+            retry_col + "Retry".len()
+        ));
+        let first = lines[REFLOG_LIST_START];
+        assert!(first.contains("HEAD@{0}"), "{first:?}");
+        let second = lines[REFLOG_LIST_START + 1];
+        assert!(second.contains("HEAD@{1}"), "{second:?}");
+
+        state.retry_reflog_load_more();
+        assert_eq!(state.reflog.error, None);
+        assert!(state.reflog.retry_load_more);
+        let frame = render_frame(&state, cols, row_count, false);
+        assert!(!frame.contains("Retry"), "{frame}");
+    }
+
+    #[test]
+    fn reflog_empty_reason_and_loading_states_render() {
+        let mut state = reflog_state(None);
+        state.reflog.entries.clear();
+        state.reflog.loading = false;
+        state.reflog.reason = Some("no reflog for HEAD".to_string());
+        let frame = render_frame(&state, 100, 24, false);
+        assert!(frame.contains("no reflog for HEAD"), "{frame}");
+
+        state.reflog.reason = None;
+        state.reflog.loading = true;
+        let frame = render_frame(&state, 100, 24, false);
+        assert!(frame.contains("Loading reflog…"), "{frame}");
+    }
+    #[test]
+    fn graph_toolbar_exposes_the_reflog_link() {
+        let repo = RepositoryContext {
+            root: PathBuf::from("/tmp/myrepo"),
+            git_dir: PathBuf::from("/tmp/myrepo/.git"),
+            head: Head::Branch("main".to_string()),
+            upstream: None,
+        };
+        let state = GitWorkspaceState::with_view(
+            repo,
+            ViewState::Graph {
+                selected: None,
+                top: 0,
+            },
+        );
+        let frame = render_frame(&state, 140, 24, false);
+        let actions = rows(&frame)[GRAPH_ACTIONS_ROW];
+        assert!(actions.contains("Reflog"), "{actions:?}");
+        assert_eq!(
+            graph_action_at(&state, 140, GRAPH_ACTIONS_ROW, col_in(actions, "Reflog")),
+            Some(GraphAction::Reflog)
+        );
+    }
+
+    #[test]
+    fn graph_toolbar_keeps_sync_links_visible_and_drops_reflog_first() {
+        let repo = RepositoryContext {
+            root: PathBuf::from("/tmp/myrepo"),
+            git_dir: PathBuf::from("/tmp/myrepo/.git"),
+            head: Head::Branch("main".to_string()),
+            upstream: None,
+        };
+        let state = GitWorkspaceState::with_view(
+            repo,
+            ViewState::Graph {
+                selected: None,
+                top: 0,
+            },
+        );
+        for content_cols in 87..=95 {
+            let cols = content_cols + 4;
+            let frame = render_frame(&state, cols, 24, false);
+            let actions = rows(&frame)[GRAPH_ACTIONS_ROW];
+            for label in ["Fetch", "Pull", "Push", "Fetch all"] {
+                assert!(
+                    actions.contains(label),
+                    "content {content_cols}: missing {label:?} in {actions:?}"
+                );
+            }
+            assert!(
+                !actions.contains("Reflog"),
+                "content {content_cols}: Reflog should drop first in {actions:?}"
+            );
+            let push_col = col_in(actions, "Push");
+            assert_eq!(
+                graph_sync_action_at(&state, cols, GRAPH_ACTIONS_ROW, push_col),
+                Some(SyncAction::Push)
+            );
+            let fetch_all_col = col_in(actions, "Fetch all");
+            assert_eq!(
+                graph_sync_action_at(&state, cols, GRAPH_ACTIONS_ROW, fetch_all_col),
+                Some(SyncAction::FetchAll)
+            );
+        }
+        let cols = 96 + 4;
+        let frame = render_frame(&state, cols, 24, false);
+        let actions = rows(&frame)[GRAPH_ACTIONS_ROW];
+        assert!(actions.contains("Reflog"), "{actions:?}");
+        assert_eq!(
+            graph_action_at(&state, cols, GRAPH_ACTIONS_ROW, col_in(actions, "Reflog")),
+            Some(GraphAction::Reflog)
+        );
     }
 }

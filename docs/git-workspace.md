@@ -17,7 +17,7 @@ Three entry points open or reuse the same floating layer:
 - **Palette**: `explorer_git_open` ("Git: Open Workspace") opens the floating
   workspace for the focused terminal's repository (any path inside the work
   tree). The optional `args.view` chooses the initial view (default
-  `changes`; for example `graph` or `worktrees`), and optional `args.sha`,
+  `changes`; for example `graph`, `reflog`, or `worktrees`), and optional `args.sha`,
   `args.file`, and `args.side` supply the commit/file/side arguments for
   views such as `commit` and `file-diff` (the CLI validates the oid, path,
   and side). Views needing a branch (`checkout`) are opened with
@@ -66,7 +66,7 @@ status re-probes on a 5 s timer and on focus return.
 | `COMMITS` | First 20 commits of HEAD as a compact graph (4-lane cap), 5-row preview | Commit row opens Commit Detail; the dim tail row (`+N more in graph ›`, or `open graph ›` when 5 or fewer; shortened on narrow panes) opens Commit Graph |
 | `BRANCHES` | Local then remote branches, 2-row preview; current bold with `●`; upstream `↑a ↓b` when nonzero | Non-current local branch row routes a checkout confirmation to the workspace; current/remote rows open that tip's Commit Detail; right-click or `m` opens the branch menu (non-current local: Compare with current…, New branch from here…, Rename…, Delete…, Set upstream…, Merge into current…, Rebase current onto…; current local: New branch from here…, Rename…, Set upstream…; remote: New branch from here…). Menu choices only route to the workspace pane |
 | `WORKTREES` | Always shown; 3-row preview (folded by default when the repository has only the main worktree, expanded by default otherwise); expanded content ends with a dim `+ New worktree…` row | Heading folds/unfolds; a row switches the workspace to that worktree (Changes view); `+ New worktree…` opens the workspace Worktrees view and starts its New-worktree dialog chain; right-click or `m` opens the native menu: Open in new tab (`rex window new` in the same session), Remove… (clean, non-main, non-current only; routed to the workspace confirmation), Copy path |
-| `TAGS` | 2-row preview `name short-sha` | Opens Commit Detail |
+| `TAGS` | 2-row preview `name short-sha` | Click opens Commit Detail; right-click or `m` opens the native menu (Open commit, Push tag…, Delete local tag). Menu choices only route to the workspace pane |
 | `STASHES` | Folded by default, `stash@{n} message time` | Click opens Stash Detail; right-click or `m` opens the native menu (Apply, Pop, Drop…, Branch…) |
 
 `+N more` / `◂ show less` rows expand and collapse the BRANCHES, TAGS, and
@@ -230,17 +230,55 @@ real DAG lanes (up to 10 lanes, gap columns when deeper), inline ref chips
 short SHA on wide panes, and a bottom detail strip for the selected commit.
 The footer reports `loading more…`, `end of history`, or `shallow history`.
 
+Filters narrow the history with Git-side commit limiting: `f` opens a
+picker for `Author…`, `Path…`, `Since…`, `Until…`, `Contains text (-S)…`,
+and `Clear all`; each choice (except Clear all) opens a text input (Path
+expects a repo-relative path). Author matching is case-insensitive and
+literal (regex characters such as `.` and `[x]` match themselves); `-S`
+searches literal added/removed text and never enables `--pickaxe-regex`;
+paths are passed literally after `--`; dates must be `YYYY-MM-DD` or a
+relative `N days|weeks|months ago` expression (at most four digits) and are
+validated before querying; ISO dates cover the whole day (`00:00:00` for
+since, `23:59:59` for until), and author/`-S` values reject newlines. The
+Path input prefills the file selected in the previous view (Changes or File
+Diff), falling back to the existing path filter. Active filters render as
+a chip row under the toolbar (`author: x ✕`, `path: a/b ✕`, `since: … ✕`,
+`until: … ✕`, `contains: … ✕`, with a `Clear` link); clicking a chip's `✕`
+removes that filter and `Clear` removes all. Changing a filter resets
+paging to the first page. A filtered page runs with the longer 20 s query
+timeout, shows `Searching…` in the footer with a clickable `Cancel` while
+loading, and displays `Commit Graph · filtered view` in the title.
+Cancelling latches the search paused and shows
+`Search cancelled · Load more`; refresh, a filter change, or clicking
+`Load more` resumes loading. Leaving Graph cancels an in-flight filtered
+page silently: returning continues paging or reloads the first page
+without showing `Search cancelled`; unfiltered pages are left to finish.
+With a path filter Git uses its default history simplification
+(`--full-history` off) and `--parents`, so lanes follow the rewritten
+parents; author/date/`-S` filters (alone or combined with a path) drop
+parents outside the loaded set, re-pruned whenever a page arrives so a
+parent loaded later reconnects and lanes stay narrow. The client-side `/`
+search still filters the loaded pages.
+
 | Key / control | Action |
 |---|---|
 | `Enter` | Open details (Commit Detail) |
+| `x` | Reset current branch to here… |
+| `f` | Filter graph (Author / Path / Since / Until / Contains text / Clear all) |
+| Click a filter chip `✕` / `Clear` | Remove that filter / clear all filters |
+| Right-click a commit row or `m` | Commit row native menu (`Create tag here…`, `Tag <name>…` for each tag on the commit, `Reset current branch to here…`, `Cancel`) |
 | `y` | Copy SHA |
 | `/` | Find commit (subject, author, or SHA prefix) |
 | `n` | Next match |
+| `g` | Open Reflog (HEAD) |
 | Click a local branch chip | Route a branch-checkout confirmation to the pane |
-| Click a remote/tag chip | Not a checkout target |
+| Click or right-click a tag chip | Tag menu (`Push tag to <remote>…`, `Delete local tag`, `Copy name`, `Cancel`) |
+| Click a remote chip | Not a checkout target |
 
-The header carries `Open details · Compare… · Copy SHA · New branch here… ·
-Fetch · Pull · Push · Fetch all` as width allows. An attributed commit
+The header carries `Open details · Compare… · Copy SHA · New branch here…
+· Reflog · Fetch · Pull · Push · Fetch all` as width allows. Filtered views
+add `· filtered view` to the title. `Reflog` (or
+`g`) opens the Reflog view for HEAD. An attributed commit
 shows an agent badge after the subject: the agent's brand glyph and name in
 its brand colour when the agent has a verified mark (name only otherwise),
 then the 8-character session label in dim metadata colour; bold while the
@@ -249,15 +287,55 @@ unattributed commits show nothing. Under width pressure the badge drops the
 glyph first, then the session label, then `(closed)`, keeping the agent name
 last. Clicking the badge opens Session Changes.
 
+### Reflog
+
+Newest-first reflog for `HEAD` or a local branch, 200 entries per page
+(loading the next page as the list nears the end). The header shows the ref
+selector (`HEAD ▾`); clicking it opens a picker of `HEAD` plus the local
+branches. Rows carry the selector (`HEAD@{0}`), a coloured action chip
+(`checkout`, `commit`, `amend`, `reset`, `rebase`, `merge`, `pull`,
+`cherry-pick`, or `other`, parsed from the reflog message), short SHA,
+reflog message, and relative age on wide panes. Entries whose object has
+been pruned render dim with `gone` and only offer Copy SHA. A missing
+reflog (new repository or `core.logAllRefUpdates=false`) shows the reason
+instead of rows. Stash reflogs are excluded (`refs/stash` is refusal, the
+Stash Detail view covers them).
+
+| Key / control | Action |
+|---|---|
+| `Enter` / `Open commit` | Open the entry's commit in Commit Detail |
+| `Create branch here…` | Existing branch-create dialog with the entry SHA as start point |
+| `Checkout` | Existing detached-checkout confirmation for the entry SHA |
+| `Reset current branch to here…` | Existing Soft / Mixed / Hard reset flow (same safety and confirms) |
+| `y` / `Copy SHA` | Copy the full entry SHA |
+| `m` or right-click a row | Native row menu with the same available actions |
+| Click the header `HEAD ▾` | Picker of `HEAD` and local branches |
+| `b` / Backspace | Back along the navigation stack |
+
+The view is read-only; branch creation, checkout, and reset only run through
+the existing locked dialog flows, and there is no reflog expire/delete
+operation. Entry points: the Commit Graph toolbar `Reflog` link and `g` key,
+the palette (`explorer_git_open` with `view = "reflog"`), and
+`git-workspace-open --view reflog`.
+
 ### Commit Detail
 
 Subject, author/date/SHA, refs, parents as links, body, changed files with
 stats (merge commits diff against the first parent with a `changes vs first
-parent` note), and a read-only diff preview of the selected file. An
-attributed commit also carries an agent badge after the SHA (with the same
-session label) and an `Agent` line with the agent's brand glyph and name
-(when the agent has a verified mark), the 8-character session label, and
-`live`/`closed`; clicking either opens Session Changes.
+parent` note), and a read-only diff preview of the selected file. A
+separate asynchronous signature check runs when Commit Detail opens
+(`git log --no-show-signature -1 --format=%G?%x00%GS%x00%GK%x00%GF%x00%GG
+<sha>`, 5 s timeout; cached by commit oid across refreshes) and adds a
+label to the author line: Good (`G`, ok colour, with the signer), Bad
+(`B`, error), unknown validity (`U`, warn), expired signature/key
+(`X`/`Y`, warn), revoked (`R`, error), or muted `signature: unavailable`
+for a signature that cannot be checked (`E`, a `B` without verifier
+output, or a missing/failing gpg/ssh verifier); unsigned commits show
+nothing. An attributed commit also
+carries an agent badge after the SHA (with the same session label) and an
+`Agent` line with the agent's brand glyph and name (when the agent has a
+verified mark), the 8-character session label, and `live`/`closed`;
+clicking either opens Session Changes.
 
 Actions:
 
@@ -268,6 +346,50 @@ Actions:
 - Secondary actions: `Compare with HEAD` (`<commit>..HEAD`), `Compare with
   working tree` (`<commit>..working tree`), `Revert…`, `Cherry-pick…`,
   `Checkout…` (detached HEAD).
+- `Create tag here…` (also in the Commit Graph row menu, `m` /
+  right-click): input a tag name, then an optional message (empty creates a
+  lightweight tag; a message creates an annotated tag with the message sent
+  on stdin with `--cleanup=verbatim` so `#` lines are kept). The name is
+  validated with `git check-ref-format refs/tags/<name>`; empty, leading `-`,
+  `@{`, and existing tag names are refused. Under `tag.gpgSign=true`, a
+  lightweight (empty-message) create is refused with a hint to enter a
+  message for a signed annotated tag. The success notice names the tag and
+  target short SHA. When the commit already has tags, the same `m` /
+  right-click Commit menu lists a `Tag <name>…` entry for each tag that opens
+  that tag's action menu (push, delete, copy).
+- Tag chips on the refs row (and in the Commit Graph) open the tag menu:
+  `Push tag to <remote>…` (the branch's upstream remote, else `origin`;
+  a remote picker ordered with the default first when several remotes
+  exist; runs `git push --no-follow-tags <remote>
+  refs/tags/<name>:refs/tags/<name>` with progress and a clickable Cancel),
+  `Delete local tag` (danger confirmation
+  naming the commit subject and short SHA and stating that remote copies
+  are not deleted), and `Copy name`. Deleting reads the raw
+  `refs/tags/<name>` object id when the confirmation opens and deletes with
+  an atomic compare-and-delete (`git update-ref -d refs/tags/<name>
+  <old-oid>`); it refuses if the tag moved or was re-annotated at the same
+  commit (`confirm again`).
+- `Reset current branch to here…` (also `x`): opens a Soft / Mixed / Hard
+  picker with one-line explanations (`keep changes staged`, `keep changes
+  unstaged`, `discard all tracked changes`). Soft and Mixed confirm with
+  the branch (or `detached HEAD`), target short SHA, subject, and how many
+  commits leave the branch. Hard is a danger confirmation listing how many
+  unique files are lost (staged/unstaged breakdown), plus conflicted file
+  count and any resolution in them lost, `N submodule changes: recorded
+  commits reset, submodule work trees untouched.`, and stating that
+  untracked files are kept; detached HEAD confirms say `detached HEAD moves;
+  no branch changes`. The preview is recomputed after the mode pick, then
+  HEAD/status/index and work-tree hashes of modified/conflicted files are
+  fingerprinted (HEAD only for Soft) before confirmation. A hard reset is
+  refused when the target tracks an untracked or ignored worktree path
+  (including file/directory swaps and `core.ignorecase` matches), with the
+  notice `these untracked files would be overwritten: … — move them first`
+  (listing up to 5 paths). On success the notice reads `Reset <branch> to
+  <short> (was <previous short> — find it in the reflog · open Reflog with
+  g in Commit Graph)` and all views refresh; if HEAD, the work tree, or the index changed while the dialog
+  was open the write aborts with `HEAD changed, confirm again` or `Working
+  tree changed — confirm again`. Refused while an operation is in
+  progress, on an unborn HEAD, or when the target is not a commit.
 
 ### Stash Detail
 
@@ -463,8 +585,8 @@ Resolving the last conflicted path shows `all conflicts resolved — Continue
 is available`; the banner's Continue link unlocks on the next status
 refresh.
 
-Revert, cherry-pick, checkout, amend, merge, rebase, and sync refuse to
-start while any operation is in progress.
+Revert, cherry-pick, checkout, amend, reset, merge, rebase, and sync refuse
+to start while any operation is in progress.
 
 ## Keys and mouse
 
@@ -488,18 +610,26 @@ Global workspace keys (pane focused):
 | `u` | Unstage (Changes/File Diff), same hunk/selection rule |
 | `c` | Commit… (Changes) |
 | `d` | Discard… (Changes/File Diff, unstaged only; danger confirm lists lost lines for hunk/line selections) or Remove… (Worktrees) |
-| `y` | Copy SHA (Commit Graph and Commit Detail) |
+| `x` | Reset current branch to here… (Commit Graph and Commit Detail) |
+| `y` | Copy SHA (Commit Graph, Commit Detail, and Reflog) |
+| `f` | Filter commit graph (Author / Path / Since / Until / Contains text / Clear all) |
 | `/` | Find commit (Commit Graph) |
 | `n` | Next match (Commit Graph) or New worktree… (Worktrees) |
+| `g` | Open Reflog (Commit Graph) |
 | `t` | Open in new tab (Worktrees) |
 | `h` | File History for the selected file (Changes) or current file (File Diff) |
 | `v` | View file at this revision (File History) |
 | `p` | Blame the parent revision of the selected line (Blame) or Prune (Worktrees) |
 
 Mouse: left-click selects rows and activates links/actions; in Blame,
-clicking the gutter opens Commit Detail; right-click on a Commit Graph ref
-chip opens Branch Compare with HEAD; right-click on a conflicted row opens
-the conflict menu; the wheel and PageUp/PageDown scroll three rows per notch
+clicking the gutter opens Commit Detail; right-click on a Commit Graph
+commit row or Commit Detail view opens the commit row menu (on a branch
+ref chip it opens Branch Compare with HEAD; on a tag chip it opens the tag
+menu; left-clicking a tag chip also opens the tag menu); `m` opens the same
+commit row menu on Commit Graph and Commit Detail; right-click on a Reflog
+row opens its row menu; right-click on a conflicted
+row opens the conflict menu; the wheel and
+PageUp/PageDown scroll three rows per notch
 (selection changes only on click or keys); dragging the title row moves the
 layer; title controls minimize, maximize/restore, and close.
 
@@ -515,9 +645,13 @@ layer; title controls minimize, maximize/restore, and close.
 | Open in editor | `$VISUAL` then `$EDITOR` (whitespace split, no shell; first word must resolve on PATH) launched in a Rex split beside the workspace with the absolute path and cwd = worktree root | Working-tree file opens in the read-only viewer split with `no usable $VISUAL/$EDITOR` when no usable editor is set; missing file shows a notice only |
 | Commit | Message input (empty message does nothing) → confirmation naming staged count and subject; hooks run | `commit --cleanup=whitespace -F -`; nothing staged fails before writing |
 | Amend | Message input prefilled with HEAD's full message → confirmation naming the commit, staged files, and detached warning | `commit --amend --no-reset-author --cleanup=whitespace -F -`; hidden for unborn/merge/in-progress; disabled when pushed/tagged; re-checks HEAD, staged set, detached state, publish state and in-progress under the lock |
+| Reset | Soft / Mixed / Hard picker → confirmation naming the branch (or detached HEAD), target short SHA and subject, and commits leaving the branch; Hard is a danger confirmation listing unique files lost (staged/unstaged breakdown), conflicted file count, submodule changes (recorded commits reset, submodule work trees untouched), and keeping untracked files; success notice names the previous HEAD and the reflog | Preview recomputed after the mode pick (overwrite check only for Hard); HEAD/status/index/work-tree-hash fingerprint (HEAD only for Soft) re-checked under the lock (`HEAD changed, confirm again` / `Working tree changed — confirm again`); refused while an operation is in progress, on an unborn HEAD, when the target is not a commit, when a hard reset would overwrite untracked/ignored files tracked by the target, including directory/file swaps and `core.ignorecase` matches (`these untracked files would be overwritten: … — move them first`), or when HEAD moved since the dialog opened; runs `git -c submodule.recurse=false reset --soft\|--mixed\|--hard <full-sha> --`; never `--force`/`--merge`/`--keep` and never `git clean` |
 | Revert / Cherry-pick | Confirmation naming subject and short SHA; a merge commit first asks for the mainline parent (`explorer_git_pick`) | `--no-edit`; refused while another operation is in progress or a dialog is open |
 | Checkout branch / detached | Confirmation naming the branch/branch tip or commit; detached checkout is a danger confirmation | Never forces or discards changes; git's refusal message and overwritten-file list are shown; refused while an operation is in progress |
 | Create / Rename branch | Name input + `Create` / `Create and check out` picker, or rename input | `check-ref-format --branch`; existing local names refused; remote-branch creation uses `--track`; rename uses `branch -m`, never `-M` |
+| Create tag | Name input (`Create tag at <short> <subject>`) → optional message input (empty = lightweight; non-empty = annotated, `--cleanup=verbatim -F -` on stdin) → notice | `git check-ref-format refs/tags/<name>`; empty/leading `-`/`@{`/existing tags refused; never `-f`; `#` lines kept; lightweight create refused when `tag.gpgSign=true` (`tag.gpgSign is on: enter a message to create a signed annotated tag`); `GPG_TTY` unset and non-interactive so a signing passphrase prompt fails instead of hanging |
+| Push tag | Tag menu `Push tag to <remote>…` → remote picker only when several remotes (branch upstream remote, else `origin`, listed first) → progress + clickable Cancel | `push --no-follow-tags <remote> refs/tags/<name>:refs/tags/<name>` through the 120 s non-interactive network path; never `--force`, `+`, `--tags`, or `--follow-tags`, and `--no-follow-tags` overrides `push.followTags=true`; mirror remotes refused; git's rejection message shown with credentials stripped |
+| Delete local tag | Danger confirmation naming the commit subject and short SHA; states remote copies are not deleted | Raw `refs/tags/<name>` object id read when the confirm opens, re-checked under the repository lock (`confirm again` on change, including a re-annotated tag at the same commit), then deleted atomically with `update-ref -d refs/tags/<name> <old-oid>`; never deletes remote tags |
 | Delete branch | Merged: normal confirmation → `branch -d`; unmerged: danger confirmation naming unreachable commits and tip → `branch -D` | Current branch and branches checked out in any worktree refused; merged state and tip re-checked under the lock (`confirm again` on change); remote deletion out of scope |
 | Set / Unset upstream | Picker of remote branches; `Unset upstream` when one is configured | Sets/unsets `branch.<name>.remote`/`merge` via `branch --set-upstream-to` / `--unset-upstream` |
 | Merge into current | Strategy picker (`ff if possible` / `--no-ff` / `--ff-only`) | `merge --no-edit`; refused during in-progress operations; dirty-tree refusal shown with git's file list; conflicts use the banner; hooks run |
@@ -612,7 +746,7 @@ Open or reuse the floating workspace layer (always prints JSON with
 `layer_id`, `block_id`, `created`):
 
 ```sh
-rex-explorer git-workspace-open --session <id> --repo <path> [--view changes|file-diff|graph|commit|worktrees|checkout|session-changes] [--sha <oid>] [--file <path>] [--side staged|unstaged] [--worktree <path>] [--worktree-action remove|new] [--branch <name>] [--block <block-id>]
+rex-explorer git-workspace-open --session <id> --repo <path> [--view changes|file-diff|graph|reflog|commit|worktrees|checkout|session-changes] [--sha <oid>] [--file <path>] [--side staged|unstaged] [--worktree <path>] [--worktree-action remove|new] [--branch <name>] [--block <block-id>]
 ```
 
 `--view file-diff` requires `--file`; `--view commit` requires `--sha`;
@@ -766,7 +900,12 @@ as a Lua error and the Rust caller treats the failed call as "no".
   the workspace.
 - **Graph search and paging are capped** at 2,000 loaded commits (200 per
   page); the footer reports `end of history` or `shallow history` at the
-  boundary.
+  boundary. Graph filters query Git server-side (`--author`, `--since`,
+  `--until`, `-S`, and `-- <paths>`) with literal matching and validated
+  dates; filtered pages use a 20 s timeout, are cancellable while showing
+  `Searching…`, and path filters use Git's default history simplification
+  (the title says `filtered view`). The signature check never fails the
+  view: missing or failing gpg/ssh shows `signature: unavailable`.
 - **Blame flags are exact attribution**: `--porcelain` only, without
   `-M`/`-C`/`-w`. Lines moved within a file are attributed to the move commit
   and whitespace-only edits are attributed normally. Blame refuses binary
@@ -776,6 +915,10 @@ as a Lua error and the Rust caller treats the failed call as "no".
 - **Branch Compare has no merge base** for unrelated histories: the view
   reports that and shows only the direct diff. Commit lists load 200 per
   page as you scroll the Commits tab.
+- **Reflog is read-only and paged**: only `HEAD` and `refs/heads/*` are
+  allowed (`refs/stash` belongs to Stash Detail); 200 entries load per page,
+  and `git log -g` is not used because it skips pruned entries — the reflog
+  file is read directly and object presence checked with `cat-file`.
 - **Stash creation never includes ignored files**: `-a` is not offered;
   `Stash staged only` is hidden when the repository's git is older than
   2.35. Stash detail addresses the entry by `(stash@{n}, sha)`; if the

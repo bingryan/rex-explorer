@@ -18,7 +18,10 @@ use rex_explorer_core::git::blame::{BLAME_TIMEOUT, Blame, blame_with_timeout};
 use rex_explorer_core::git::branch::{
     self, BranchSource, DeleteBranchExpectation, MergeStrategy, RebaseOutcome,
 };
-use rex_explorer_core::git::commit::{CommitDetail, CommitPage, LogQuery, log_page, show};
+use rex_explorer_core::git::commit::{
+    CommitDetail, CommitPage, LogQuery, SignatureStatus, log_page_with_cancel, show, signature,
+    validate_filter_date,
+};
 use rex_explorer_core::git::compare::{
     BranchCompare, BranchComparePage, BranchCompareQuery, CompareTarget, compare_changes,
     compare_commit_page, compare_with,
@@ -33,15 +36,18 @@ use rex_explorer_core::git::in_progress::{self, InProgressKind};
 use rex_explorer_core::git::patch::{
     LineRef, PatchOp, PatchSource, WholeFileReason, apply_mode_change, apply_selection,
 };
+use rex_explorer_core::git::reflog::{ReflogEntry, ReflogPage, reflog_page};
 use rex_explorer_core::git::refs::{GitRef, refs};
 use rex_explorer_core::git::repo::{
     Head, Oid, RepoPath, RepositoryContext, discover, is_shallow, locate_worktree,
 };
+use rex_explorer_core::git::reset::{self, ResetFingerprint, ResetMode};
 use rex_explorer_core::git::stash::{
     self, StashApplyOutcome, StashCreateKind, StashDetail, StashPopOutcome, StashRef,
 };
 use rex_explorer_core::git::status::{FileChange, GitStatus, status};
 use rex_explorer_core::git::sync::{self, PullOutcome, PullStrategy, SyncOptions};
+use rex_explorer_core::git::tag;
 use rex_explorer_core::git::worktree::{
     IgnoredDigest, IgnoredEntries, NewWorktree, WorktreeSummary, add_worktree, ignored_entries,
     ignored_walk_limit_label, list_worktrees, prune_worktrees, remove_worktree, worktree_summary,
@@ -56,9 +62,10 @@ use super::conflict_action::{self, ConflictWriteKind};
 use super::socket;
 use super::stash_action::StashAction;
 use super::state::{
-    ChangesSide, CommitAgentLink, GitWorkspaceState, GraphSearch, ViewState, WorktreeAgentLink,
-    WorktreeRow, short_oid,
+    ChangesSide, CommitAgentLink, GitWorkspaceState, GraphFilter, GraphSearch, ViewState,
+    WorktreeAgentLink, WorktreeRow, short_oid,
 };
+use super::tag_action::{self, TagAction};
 use crate::lock;
 use crate::rex_do::{kill_dialog_child, read_pipe, rex_do_json, why_set};
 use crate::spawn::{output_with_txtbsy_retry, spawn_with_txtbsy_retry};
@@ -177,6 +184,12 @@ pub enum WriteJob {
         repo: RepositoryContext,
         message: String,
         expected: write::AmendExpectation,
+    },
+    Reset {
+        repo: RepositoryContext,
+        mode: ResetMode,
+        target: Oid,
+        fingerprint: ResetFingerprint,
     },
     AddWorktree {
         repo: RepositoryContext,
@@ -304,6 +317,23 @@ pub enum WriteJob {
         action: ConflictWriteKind,
         expected: ConflictExpectation,
     },
+    CreateTag {
+        repo: RepositoryContext,
+        name: String,
+        target: Oid,
+        message: Option<String>,
+    },
+    DeleteTag {
+        repo: RepositoryContext,
+        name: String,
+        expected_oid: Oid,
+    },
+    PushTag {
+        repo: RepositoryContext,
+        remote: String,
+        name: String,
+        cancel: Option<CancelToken>,
+    },
 }
 
 /// Follow-up the pane should start after a completed write.
@@ -341,6 +371,7 @@ impl WriteJob {
             | WriteJob::Mode { repo, .. }
             | WriteJob::Commit { repo, .. }
             | WriteJob::Amend { repo, .. }
+            | WriteJob::Reset { repo, .. }
             | WriteJob::AddWorktree { repo, .. }
             | WriteJob::RemoveWorktree { repo, .. }
             | WriteJob::PruneWorktrees { repo }
@@ -366,7 +397,10 @@ impl WriteJob {
             | WriteJob::PopStash { repo, .. }
             | WriteJob::DropStash { repo, .. }
             | WriteJob::BranchFromStash { repo, .. }
-            | WriteJob::Conflict { repo, .. } => &repo.root,
+            | WriteJob::Conflict { repo, .. }
+            | WriteJob::CreateTag { repo, .. }
+            | WriteJob::DeleteTag { repo, .. }
+            | WriteJob::PushTag { repo, .. } => &repo.root,
         }
     }
 
@@ -386,7 +420,7 @@ impl WriteJob {
         match self {
             WriteJob::Fetch { .. } => Some(FETCHING_NOTICE),
             WriteJob::Pull { .. } => Some(PULLING_NOTICE),
-            WriteJob::Push { .. } => Some(PUSHING_NOTICE),
+            WriteJob::Push { .. } | WriteJob::PushTag { .. } => Some(PUSHING_NOTICE),
             _ => None,
         }
     }
@@ -395,7 +429,8 @@ impl WriteJob {
         match self {
             WriteJob::Fetch { cancel, .. }
             | WriteJob::Pull { cancel, .. }
-            | WriteJob::Push { cancel, .. } => cancel.clone(),
+            | WriteJob::Push { cancel, .. }
+            | WriteJob::PushTag { cancel, .. } => cancel.clone(),
             _ => None,
         }
     }
@@ -404,7 +439,8 @@ impl WriteJob {
         match self {
             WriteJob::Fetch { cancel, .. }
             | WriteJob::Pull { cancel, .. }
-            | WriteJob::Push { cancel, .. } => *cancel = Some(token),
+            | WriteJob::Push { cancel, .. }
+            | WriteJob::PushTag { cancel, .. } => *cancel = Some(token),
             _ => {}
         }
     }
@@ -437,6 +473,7 @@ impl WriteJob {
             WriteJob::Amend { expected, .. } => {
                 format!("amended {}", short_oid(&expected.head))
             }
+            WriteJob::Reset { mode, .. } => format!("reset {}", mode.label()),
             WriteJob::AddWorktree { path, .. } => format!(
                 "created worktree {} · Open in new tab (t)",
                 worktree_name(path)
@@ -522,6 +559,11 @@ impl WriteJob {
                 format!("created branch {name} from {}", expected.name())
             }
             WriteJob::Conflict { path, action, .. } => action.success_label(path),
+            WriteJob::CreateTag { name, target, .. } => {
+                format!("created tag {name} at {}", short_oid(target))
+            }
+            WriteJob::DeleteTag { name, .. } => format!("deleted tag {name}"),
+            WriteJob::PushTag { remote, name, .. } => format!("pushed tag {name} to {remote}"),
         }
     }
 
@@ -562,6 +604,23 @@ impl WriteJob {
                     ),
                     None => "amended last commit (old commit is in the reflog)".to_string(),
                 })
+            }
+            WriteJob::Reset {
+                repo,
+                mode,
+                target,
+                fingerprint,
+            } => {
+                let previous = reset::reset(&repo, mode, &target, &fingerprint)
+                    .map_err(|error| WriteError::Message(format_plain_error(error)))?;
+                let mut current = repo.clone();
+                let _ = current.refresh();
+                let label = super::reset_action::head_label(&current);
+                Ok(format!(
+                    "Reset {label} to {} (was {} — find it in the reflog · open Reflog with g in Commit Graph)",
+                    short_oid(&target),
+                    short_oid(&previous)
+                ))
             }
             WriteJob::Fetch {
                 repo,
@@ -707,6 +766,34 @@ impl WriteJob {
                 .map(|()| action.success_label(&path))
                 .map_err(|error| WriteError::Message(format_plain_error(error)))
             }
+            WriteJob::CreateTag {
+                repo,
+                name,
+                target,
+                message,
+            } => tag::create_tag(&repo, &name, &target, message.as_deref())
+                .map(|()| label.clone())
+                .map_err(|error| WriteError::Message(format_plain_error(error))),
+            WriteJob::DeleteTag {
+                repo,
+                name,
+                expected_oid,
+            } => tag::delete_local_tag(&repo, &name, &expected_oid)
+                .map(|()| label.clone())
+                .map_err(|error| WriteError::Message(format_plain_error(error))),
+            WriteJob::PushTag {
+                repo,
+                remote,
+                name,
+                cancel,
+            } => match tag::push_tag(&repo, &remote, &name, cancel) {
+                Ok(()) => Ok(label.clone()),
+                Err(GitError::Cancelled { .. }) => {
+                    Err(WriteError::Message("push cancelled".to_string()))
+                }
+                Err(GitError::Failed { stderr, .. }) => Err(WriteError::Message(stderr)),
+                Err(error) => Err(WriteError::Message(error.to_string())),
+            },
             WriteJob::Push {
                 repo,
                 remote,
@@ -789,6 +876,7 @@ impl WriteJob {
                 WriteJob::SkipOperation { repo, kind } => in_progress::skip_operation(&repo, kind),
                 WriteJob::Discard { .. }
                 | WriteJob::Amend { .. }
+                | WriteJob::Reset { .. }
                 | WriteJob::Fetch { .. }
                 | WriteJob::Pull { .. }
                 | WriteJob::Push { .. }
@@ -804,7 +892,10 @@ impl WriteJob {
                 | WriteJob::PopStash { .. }
                 | WriteJob::DropStash { .. }
                 | WriteJob::BranchFromStash { .. }
-                | WriteJob::Conflict { .. } => unreachable!("handled above"),
+                | WriteJob::Conflict { .. }
+                | WriteJob::CreateTag { .. }
+                | WriteJob::DeleteTag { .. }
+                | WriteJob::PushTag { .. } => unreachable!("handled above"),
             }),
         }
     }
@@ -1087,8 +1178,15 @@ pub enum ReadJob {
         repo: RepositoryContext,
         skip: usize,
         limit: usize,
+        filter: GraphFilter,
+        cancel: CancelToken,
     },
     CommitDetail {
+        generation: u64,
+        repo: RepositoryContext,
+        oid: Oid,
+    },
+    CommitSignature {
         generation: u64,
         repo: RepositoryContext,
         oid: Oid,
@@ -1153,6 +1251,13 @@ pub enum ReadJob {
         repo: RepositoryContext,
         index: usize,
     },
+    ReflogPage {
+        generation: u64,
+        repo: RepositoryContext,
+        ref_name: String,
+        skip: usize,
+        limit: usize,
+    },
     AgentSnapshot {
         generation: u64,
         repo_root: PathBuf,
@@ -1181,6 +1286,13 @@ pub struct ChangesData {
     pub side_labels: SideLabels,
 }
 
+/// Why a filtered/paged graph read did not return a page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GraphPageError {
+    Cancelled,
+    Failed(String),
+}
+
 /// Result of one background read.
 #[derive(Debug, Clone)]
 pub enum ReadResult {
@@ -1202,13 +1314,19 @@ pub enum ReadResult {
         generation: u64,
         repo_root: PathBuf,
         skip: usize,
-        result: Result<(CommitPage, bool), String>,
+        result: Result<(CommitPage, bool), GraphPageError>,
     },
     CommitDetail {
         generation: u64,
         repo_root: PathBuf,
         oid: Oid,
         result: Result<(CommitDetail, Vec<GitRef>), String>,
+    },
+    CommitSignature {
+        generation: u64,
+        repo_root: PathBuf,
+        oid: Oid,
+        result: SignatureStatus,
     },
     Worktrees {
         generation: u64,
@@ -1274,6 +1392,13 @@ pub enum ReadResult {
         repo_root: PathBuf,
         index: usize,
         result: Result<StashDetail, String>,
+    },
+    ReflogPage {
+        generation: u64,
+        repo_root: PathBuf,
+        ref_name: String,
+        skip: usize,
+        result: Result<ReflogPage, String>,
     },
     AgentSnapshot {
         generation: u64,
@@ -1423,41 +1548,96 @@ fn load_diff(
 
 /// One background reader thread per pane; reads never run on the render
 /// loop. The writer is separate, so reads keep working during writes.
-/// Blame runs on its own worker so a slow blame never delays other reads.
+/// Blame and filtered graph pages run on their own workers so a slow query
+/// never delays other reads.
 pub struct GitReader {
     tx: mpsc::Sender<ReadJob>,
     blame_tx: mpsc::Sender<ReadJob>,
+    graph_tx: mpsc::Sender<ReadJob>,
+    commit_target: std::sync::Arc<std::sync::Mutex<Option<Oid>>>,
     rx: mpsc::Receiver<ReadResult>,
 }
 
 impl GitReader {
     pub fn spawn() -> Self {
+        Self::spawn_with(run_read_job)
+    }
+
+    fn spawn_with<F>(runner: F) -> Self
+    where
+        F: Fn(ReadJob) -> ReadResult + Send + Sync + 'static,
+    {
+        let runner = std::sync::Arc::new(runner);
         let (tx, job_rx) = mpsc::channel::<ReadJob>();
         let (blame_tx, blame_job_rx) = mpsc::channel::<ReadJob>();
+        let (graph_tx, graph_job_rx) = mpsc::channel::<ReadJob>();
         let (result_tx, rx) = mpsc::channel::<ReadResult>();
-        let normal_results = result_tx.clone();
-        std::thread::spawn(move || {
-            while let Ok(job) = job_rx.recv() {
-                if normal_results.send(run_read_job(job)).is_err() {
-                    break;
-                }
-            }
-        });
-        std::thread::spawn(move || {
-            while let Ok(job) = blame_job_rx.recv() {
-                if result_tx.send(run_read_job(job)).is_err() {
-                    break;
-                }
-            }
-        });
-        Self { tx, blame_tx, rx }
+        let commit_target = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let spawn_worker =
+            |job_rx: mpsc::Receiver<ReadJob>,
+             runner: std::sync::Arc<F>,
+             commit_target: std::sync::Arc<std::sync::Mutex<Option<Oid>>>| {
+                let results = result_tx.clone();
+                std::thread::spawn(move || {
+                    while let Ok(job) = job_rx.recv() {
+                        if let ReadJob::CommitDetail { oid, .. }
+                        | ReadJob::CommitSignature { oid, .. } = &job
+                        {
+                            let target = commit_target
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner());
+                            if target.as_ref() != Some(oid) {
+                                // The commit is no longer shown; drop the
+                                // queued detail/signature read.
+                                continue;
+                            }
+                        }
+                        if results.send(runner(job)).is_err() {
+                            break;
+                        }
+                    }
+                });
+            };
+        spawn_worker(
+            job_rx,
+            std::sync::Arc::clone(&runner),
+            std::sync::Arc::clone(&commit_target),
+        );
+        spawn_worker(
+            blame_job_rx,
+            std::sync::Arc::clone(&runner),
+            std::sync::Arc::clone(&commit_target),
+        );
+        spawn_worker(graph_job_rx, runner, std::sync::Arc::clone(&commit_target));
+        Self {
+            tx,
+            blame_tx,
+            graph_tx,
+            commit_target,
+            rx,
+        }
+    }
+
+    /// Commit Detail currently on screen; queued detail/signature reads for
+    /// any other commit are dropped.
+    pub fn set_commit_target(&self, oid: Option<Oid>) {
+        *self
+            .commit_target
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = oid;
     }
 
     pub fn submit(&self, job: ReadJob) -> bool {
-        if matches!(job, ReadJob::Blame { .. }) {
-            self.blame_tx.send(job).is_ok()
-        } else {
-            self.tx.send(job).is_ok()
+        match &job {
+            ReadJob::CommitDetail { oid, .. } | ReadJob::CommitSignature { oid, .. } => {
+                self.set_commit_target(Some(oid.clone()));
+                self.tx.send(job).is_ok()
+            }
+            ReadJob::Blame { .. } => self.blame_tx.send(job).is_ok(),
+            ReadJob::GraphPage { filter, .. } if filter.is_active() => {
+                self.graph_tx.send(job).is_ok()
+            }
+            _ => self.tx.send(job).is_ok(),
         }
     }
 
@@ -1511,6 +1691,20 @@ fn run_read_job(job: ReadJob) -> ReadResult {
                 .map(|detail| (detail, refs(&repo).unwrap_or_default()))
                 .map_err(|error| error.to_string());
             ReadResult::CommitDetail {
+                generation,
+                repo_root,
+                oid,
+                result,
+            }
+        }
+        ReadJob::CommitSignature {
+            generation,
+            repo,
+            oid,
+        } => {
+            let repo_root = repo.root.clone();
+            let result = signature(&repo, &oid);
+            ReadResult::CommitSignature {
                 generation,
                 repo_root,
                 oid,
@@ -1599,6 +1793,24 @@ fn run_read_job(job: ReadJob) -> ReadResult {
                 generation,
                 repo_root,
                 index,
+                result,
+            }
+        }
+        ReadJob::ReflogPage {
+            generation,
+            repo,
+            ref_name,
+            skip,
+            limit,
+        } => {
+            let repo_root = repo.root.clone();
+            let result =
+                reflog_page(&repo, &ref_name, skip, limit).map_err(|error| error.to_string());
+            ReadResult::ReflogPage {
+                generation,
+                repo_root,
+                ref_name,
+                skip,
                 result,
             }
         }
@@ -1709,18 +1921,26 @@ fn run_read_job(job: ReadJob) -> ReadResult {
             repo,
             skip,
             limit,
+            filter,
+            cancel,
         } => {
             let repo_root = repo.root.clone();
-            let result = log_page(
-                &repo,
-                LogQuery {
-                    all: true,
-                    limit,
-                    skip,
-                },
-            )
-            .map(|page| (page, is_shallow(&repo.root)))
-            .map_err(|error| error.to_string());
+            let query = LogQuery {
+                all: true,
+                limit,
+                skip,
+                author: filter.author.clone(),
+                paths: filter.paths.clone(),
+                since: filter.since.clone(),
+                until: filter.until.clone(),
+                pickaxe: filter.pickaxe.clone(),
+            };
+            let result = log_page_with_cancel(&repo, query, Some(cancel))
+                .map(|page| (page, is_shallow(&repo.root)))
+                .map_err(|error| match error {
+                    GitError::Cancelled { .. } => GraphPageError::Cancelled,
+                    other => GraphPageError::Failed(other.to_string()),
+                });
             ReadResult::GraphPage {
                 generation,
                 repo_root,
@@ -3078,7 +3298,7 @@ pub struct ClipboardNotice {
 /// Serial worker for Copy SHA so a slow clipboard helper never blocks the
 /// render/input thread.
 pub struct ClipboardWorker {
-    tx: mpsc::Sender<String>,
+    tx: mpsc::Sender<(String, String)>,
     rx: mpsc::Receiver<ClipboardNotice>,
 }
 
@@ -3088,16 +3308,15 @@ impl ClipboardWorker {
     }
 
     pub(crate) fn spawn_with(copy: impl Fn(&str) -> bool + Send + 'static) -> Self {
-        let (tx, job_rx) = mpsc::channel::<String>();
+        let (tx, job_rx) = mpsc::channel::<(String, String)>();
         let (result_tx, rx) = mpsc::channel::<ClipboardNotice>();
         std::thread::spawn(move || {
-            while let Ok(sha) = job_rx.recv() {
-                let copied = copy(&sha);
+            while let Ok((text, label)) = job_rx.recv() {
+                let copied = copy(&text);
                 let message = if copied {
-                    let short: String = sha.chars().take(7).collect();
-                    format!("copied {short}")
+                    format!("copied {label}")
                 } else {
-                    format!("SHA {sha}")
+                    format!("could not copy {label}: {text}")
                 };
                 if result_tx.send(ClipboardNotice { message }).is_err() {
                     break;
@@ -3108,7 +3327,13 @@ impl ClipboardWorker {
     }
 
     pub fn submit(&self, sha: String) -> bool {
-        self.tx.send(sha).is_ok()
+        let label: String = sha.chars().take(7).collect();
+        self.tx.send((sha, label)).is_ok()
+    }
+
+    /// Copy arbitrary text (a tag name) with a custom success label.
+    pub fn submit_named(&self, text: String, label: String) -> bool {
+        self.tx.send((text, label)).is_ok()
     }
 
     pub fn try_recv(&self) -> Option<ClipboardNotice> {
@@ -3219,7 +3444,7 @@ pub fn run_pick(session: &str, request: &PickRequest) -> Option<String> {
     run_pick_with_bin(&resolve_rex_bin(), session, request)
 }
 
-fn commit_subject(repo: &RepositoryContext, oid: &Oid) -> Option<String> {
+pub(crate) fn commit_subject(repo: &RepositoryContext, oid: &Oid) -> Option<String> {
     let out = GitCommand::read(
         &repo.root,
         [
@@ -3674,6 +3899,16 @@ pub enum DialogJob {
     Amend {
         repo: RepositoryContext,
     },
+    Reset {
+        repo: RepositoryContext,
+        oid: Oid,
+        subject: String,
+    },
+    CommitMenu {
+        repo: RepositoryContext,
+        oid: Oid,
+        subject: String,
+    },
     FindCommit,
     CompareBranches {
         repo: RepositoryContext,
@@ -3745,6 +3980,17 @@ pub enum DialogJob {
         repo: RepositoryContext,
         expected: StashRef,
     },
+    ReflogMenu {
+        entry: ReflogEntry,
+    },
+    ReflogRefPicker {
+        repo: RepositoryContext,
+        current_ref: String,
+    },
+    GraphFilterPicker {
+        current: GraphFilter,
+        suggested_path: Option<RepoPath>,
+    },
     Conflict {
         repo: RepositoryContext,
         path: RepoPath,
@@ -3758,6 +4004,21 @@ pub enum DialogJob {
         kind: ConflictKind,
         labels: SideLabels,
         expected: ConflictExpectation,
+    },
+    CreateTag {
+        repo: RepositoryContext,
+        oid: Oid,
+        subject: String,
+    },
+    TagMenu {
+        repo: RepositoryContext,
+        name: String,
+    },
+    TagAction {
+        repo: RepositoryContext,
+        name: String,
+        target: Oid,
+        action: TagAction,
     },
 }
 
@@ -3813,6 +4074,12 @@ pub enum DialogOutcome {
         repo: RepositoryContext,
         message: String,
         expected: write::AmendExpectation,
+    },
+    Reset {
+        repo: RepositoryContext,
+        mode: ResetMode,
+        target: Oid,
+        fingerprint: ResetFingerprint,
     },
     FindCommit {
         query: String,
@@ -3905,6 +4172,16 @@ pub enum DialogOutcome {
         name: String,
         expected: StashRef,
     },
+    ReflogMenu {
+        entry: ReflogEntry,
+        action: Option<super::render::ReflogAction>,
+    },
+    ReflogRef {
+        ref_name: String,
+    },
+    GraphFilter {
+        filter: GraphFilter,
+    },
     Conflict {
         repo: RepositoryContext,
         path: RepoPath,
@@ -3913,6 +4190,25 @@ pub enum DialogOutcome {
     },
     OpenEditor {
         path: RepoPath,
+    },
+    CreateTag {
+        repo: RepositoryContext,
+        name: String,
+        target: Oid,
+        message: Option<String>,
+    },
+    DeleteTag {
+        repo: RepositoryContext,
+        name: String,
+        expected_oid: Oid,
+    },
+    PushTag {
+        repo: RepositoryContext,
+        name: String,
+        remote: String,
+    },
+    CopyTagName {
+        name: String,
     },
     Cancelled,
     Failed(String),
@@ -4296,6 +4592,51 @@ pub fn dialog_job_for_stash_action(
     }
 }
 
+/// Native row menu request for a Reflog entry.
+pub fn reflog_menu_request(entry: &ReflogEntry) -> PickRequest {
+    let mut options = Vec::new();
+    if entry.exists {
+        options.push(("open".to_string(), "Open commit".to_string()));
+        options.push(("branch".to_string(), "Create branch here…".to_string()));
+        options.push(("checkout".to_string(), "Checkout (detached)".to_string()));
+        options.push((
+            "reset".to_string(),
+            super::reset_action::RESET_LABEL.to_string(),
+        ));
+    }
+    options.push(("copy".to_string(), "Copy SHA".to_string()));
+    options.push(("cancel".to_string(), "Cancel".to_string()));
+    let detail = if entry.exists {
+        if entry.subject.is_empty() {
+            clean_text(&entry.message)
+        } else {
+            format!(
+                "{} · {}",
+                clean_text(&entry.subject),
+                clean_text(&entry.message)
+            )
+        }
+    } else {
+        "object missing — only Copy SHA is available".to_string()
+    };
+    PickRequest {
+        title: format!("Reflog {}", clean_text(&entry.selector)),
+        detail: Some(detail),
+        options,
+    }
+}
+
+fn reflog_menu_action(choice: &str) -> Option<super::render::ReflogAction> {
+    match choice {
+        "open" => Some(super::render::ReflogAction::OpenCommit),
+        "branch" => Some(super::render::ReflogAction::CreateBranch),
+        "checkout" => Some(super::render::ReflogAction::Checkout),
+        "reset" => Some(super::render::ReflogAction::Reset),
+        "copy" => Some(super::render::ReflogAction::CopySha),
+        _ => None,
+    }
+}
+
 /// Execute one dialog flow with an explicit rex binary (test seam).
 pub fn run_dialog_job_with_bin(bin: &str, session: &str, job: DialogJob) -> DialogOutcome {
     match job {
@@ -4449,6 +4790,12 @@ pub fn run_dialog_job_with_bin(bin: &str, session: &str, job: DialogJob) -> Dial
             }
         }
         DialogJob::Amend { repo } => amend_dialog_with_bin(bin, session, repo),
+        DialogJob::Reset { repo, oid, subject } => {
+            super::reset_action::run_dialog_with_bin(bin, session, repo, &oid, &subject)
+        }
+        DialogJob::CommitMenu { repo, oid, subject } => {
+            super::reset_action::run_commit_menu_with_bin(bin, session, repo, &oid, &subject)
+        }
         DialogJob::Commit { repo } => {
             let staged = match status(&repo) {
                 Ok(status) => status.staged.len(),
@@ -4705,7 +5052,140 @@ pub fn run_dialog_job_with_bin(bin: &str, session: &str, job: DialogJob) -> Dial
         DialogJob::StashBranch { repo, expected } => {
             stash_branch_dialog_with_bin(bin, session, repo, expected)
         }
+        DialogJob::ReflogMenu { entry } => {
+            let action = run_pick_with_bin(bin, session, &reflog_menu_request(&entry))
+                .and_then(|choice| reflog_menu_action(&choice));
+            DialogOutcome::ReflogMenu { entry, action }
+        }
+        DialogJob::CreateTag { repo, oid, subject } => {
+            tag_action::run_create_tag_dialog_with_bin(bin, session, repo, &oid, &subject)
+        }
+        DialogJob::TagMenu { repo, name } => {
+            tag_action::run_tag_menu_dialog_with_bin(bin, session, repo, &name)
+        }
+        DialogJob::TagAction {
+            repo,
+            name,
+            target,
+            action,
+        } => tag_action::run_tag_action_with_bin(bin, session, repo, &name, &target, action),
+        DialogJob::ReflogRefPicker { repo, current_ref } => {
+            let mut options = vec![("HEAD".to_string(), "HEAD".to_string())];
+            let branches = refs(&repo).unwrap_or_default();
+            for git_ref in branches.into_iter().filter(|git_ref| {
+                git_ref.kind == rex_explorer_core::git::refs::RefKind::LocalBranch
+            }) {
+                options.push((format!("refs/heads/{}", git_ref.name), git_ref.name.clone()));
+            }
+            let request = PickRequest {
+                title: "Reflog ref".to_string(),
+                detail: Some(format!("Current: {}", clean_text(&current_ref))),
+                options,
+            };
+            match run_pick_with_bin(bin, session, &request) {
+                Some(choice) if choice == "HEAD" || choice.starts_with("refs/heads/") => {
+                    DialogOutcome::ReflogRef { ref_name: choice }
+                }
+                _ => DialogOutcome::Cancelled,
+            }
+        }
+        DialogJob::GraphFilterPicker {
+            current,
+            suggested_path,
+        } => graph_filter_picker_dialog_with_bin(bin, session, current, suggested_path),
     }
+}
+
+fn graph_filter_picker_dialog_with_bin(
+    bin: &str,
+    session: &str,
+    current: GraphFilter,
+    suggested_path: Option<RepoPath>,
+) -> DialogOutcome {
+    let request = PickRequest {
+        title: "Filter commit graph".to_string(),
+        detail: Some(if current.is_active() {
+            format!("Active: {}", clean_text(&current.summary()))
+        } else {
+            "No active filters".to_string()
+        }),
+        options: vec![
+            ("author".to_string(), "Author…".to_string()),
+            ("path".to_string(), "Path…".to_string()),
+            ("since".to_string(), "Since…".to_string()),
+            ("until".to_string(), "Until…".to_string()),
+            ("pickaxe".to_string(), "Contains text (-S)…".to_string()),
+            ("clear".to_string(), "Clear all".to_string()),
+        ],
+    };
+    let Some(choice) = run_pick_with_bin(bin, session, &request) else {
+        return DialogOutcome::Cancelled;
+    };
+    if choice == "clear" {
+        return DialogOutcome::GraphFilter {
+            filter: GraphFilter::default(),
+        };
+    }
+    let (title, placeholder, value) = match choice.as_str() {
+        "author" => (
+            "Filter by author",
+            "Exact author name or email",
+            current.author.clone(),
+        ),
+        "path" => (
+            "Filter by path",
+            "Repo-relative file or directory",
+            suggested_path
+                .or_else(|| current.paths.first().cloned())
+                .map(|path| path.display_lossy()),
+        ),
+        "since" => (
+            "Show commits since",
+            "YYYY-MM-DD or N days ago",
+            current.since.clone(),
+        ),
+        "until" => (
+            "Show commits until",
+            "YYYY-MM-DD or N days ago",
+            current.until.clone(),
+        ),
+        "pickaxe" => (
+            "Contains text (-S)",
+            "Literal text added or removed",
+            current.pickaxe.clone(),
+        ),
+        _ => return DialogOutcome::Cancelled,
+    };
+    let request = InputRequest {
+        title: title.to_string(),
+        placeholder: Some(placeholder.to_string()),
+        value,
+    };
+    let Some(text) = run_input_with_bin(bin, session, &request) else {
+        return DialogOutcome::Cancelled;
+    };
+    let mut filter = current;
+    match choice.as_str() {
+        "author" => filter.author = Some(text),
+        "path" => match RepoPath::new(&text) {
+            Ok(path) => filter.paths = vec![path],
+            Err(error) => return DialogOutcome::Failed(format!("invalid path: {error}")),
+        },
+        "since" | "until" => {
+            let text = text.trim().to_string();
+            if let Err(error) = validate_filter_date(&text) {
+                return DialogOutcome::Failed(error.to_string());
+            }
+            if choice == "since" {
+                filter.since = Some(text);
+            } else {
+                filter.until = Some(text);
+            }
+        }
+        "pickaxe" => filter.pickaxe = Some(text),
+        _ => return DialogOutcome::Cancelled,
+    }
+    DialogOutcome::GraphFilter { filter }
 }
 
 /// Resolve the remote for a fetch, asking only when the branch has no
@@ -5036,6 +5516,24 @@ pub fn finish_dialog_with_session(
                     repo,
                     message,
                     expected,
+                },
+                now,
+            );
+        }
+        DialogOutcome::Reset {
+            repo,
+            mode,
+            target,
+            fingerprint,
+        } => {
+            let _ = submit_write(
+                state,
+                writer,
+                WriteJob::Reset {
+                    repo,
+                    mode,
+                    target,
+                    fingerprint,
                 },
                 now,
             );
@@ -5387,6 +5885,86 @@ pub fn finish_dialog_with_session(
         DialogOutcome::OpenEditor { path } => {
             conflict_action::open_in_editor(state, session, &path, now);
         }
+        DialogOutcome::CreateTag {
+            repo,
+            name,
+            target,
+            message,
+        } => {
+            let _ = submit_write(
+                state,
+                writer,
+                WriteJob::CreateTag {
+                    repo,
+                    name,
+                    target,
+                    message,
+                },
+                now,
+            );
+        }
+        DialogOutcome::DeleteTag {
+            repo,
+            name,
+            expected_oid,
+        } => {
+            let _ = submit_write(
+                state,
+                writer,
+                WriteJob::DeleteTag {
+                    repo,
+                    name,
+                    expected_oid,
+                },
+                now,
+            );
+        }
+        DialogOutcome::PushTag { repo, name, remote } => {
+            let _ = submit_write(
+                state,
+                writer,
+                WriteJob::PushTag {
+                    repo,
+                    remote,
+                    name,
+                    cancel: None,
+                },
+                now,
+            );
+        }
+        DialogOutcome::ReflogRef { ref_name } => {
+            let same = matches!(
+                &state.view,
+                ViewState::Reflog { ref_name: current, .. } if current == &ref_name
+            );
+            if !same {
+                state.reflog = super::state::ReflogState::default();
+                if let ViewState::Reflog {
+                    ref_name: current,
+                    selected,
+                    scroll,
+                } = &mut state.view
+                {
+                    *current = ref_name;
+                    *selected = None;
+                    *scroll = 0;
+                } else {
+                    state.push_view(ViewState::Reflog {
+                        ref_name,
+                        selected: None,
+                        scroll: 0,
+                    });
+                }
+            }
+        }
+        DialogOutcome::GraphFilter { filter } => {
+            if matches!(state.view, ViewState::Graph { .. }) {
+                let _ = state.set_graph_filter(filter);
+            }
+        }
+        DialogOutcome::ReflogMenu { .. } | DialogOutcome::CopyTagName { .. } => {
+            // Consumed by the pane loop, which owns the clipboard worker.
+        }
         DialogOutcome::Cancelled => {}
         DialogOutcome::Failed(error) => state.op.set_notice(false, error, now),
     }
@@ -5481,6 +6059,203 @@ mod tests {
                 scroll: 0,
             },
         )
+    }
+
+    #[test]
+    fn slow_filtered_graph_page_does_not_delay_changes_reads() {
+        let repo = || RepositoryContext {
+            root: PathBuf::from("/tmp/test-repo"),
+            git_dir: PathBuf::from("/tmp/test-repo/.git"),
+            head: Head::Branch("main".into()),
+            upstream: None,
+        };
+        let reader = GitReader::spawn_with(|job| match job {
+            ReadJob::GraphPage {
+                generation,
+                repo,
+                skip,
+                ..
+            } => {
+                std::thread::sleep(Duration::from_millis(600));
+                ReadResult::GraphPage {
+                    generation,
+                    repo_root: repo.root,
+                    skip,
+                    result: Err(GraphPageError::Failed("slow".into())),
+                }
+            }
+            ReadJob::Changes { generation, repo } => ReadResult::Changes {
+                generation,
+                repo_root: repo.root,
+                result: Err("fast".into()),
+            },
+            other => panic!("unexpected job: {other:?}"),
+        });
+        let cancel = CancelToken::new();
+        assert!(reader.submit(ReadJob::GraphPage {
+            generation: 1,
+            repo: repo(),
+            skip: 0,
+            limit: 200,
+            filter: GraphFilter {
+                author: Some("Ada".into()),
+                ..Default::default()
+            },
+            cancel,
+        }));
+        assert!(reader.submit(ReadJob::Changes {
+            generation: 1,
+            repo: repo(),
+        }));
+        let started = Instant::now();
+        let result = reader
+            .recv_timeout(Duration::from_millis(300))
+            .expect("changes result must not wait for the filtered graph page");
+        assert!(
+            matches!(result, ReadResult::Changes { .. }),
+            "expected Changes result, got {result:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "changes read was delayed: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn queued_commit_reads_for_commits_no_longer_shown_are_dropped() {
+        use std::sync::{Arc, Mutex};
+        let repo = || RepositoryContext {
+            root: PathBuf::from("/tmp/test-repo"),
+            git_dir: PathBuf::from("/tmp/test-repo/.git"),
+            head: Head::Branch("main".into()),
+            upstream: None,
+        };
+        let ran = Arc::new(Mutex::new(Vec::<String>::new()));
+        let ran_for_runner = Arc::clone(&ran);
+        let reader = GitReader::spawn_with(move |job| match job {
+            ReadJob::Changes { generation, repo } => {
+                std::thread::sleep(Duration::from_millis(120));
+                ReadResult::Changes {
+                    generation,
+                    repo_root: repo.root,
+                    result: Err("blocker done".into()),
+                }
+            }
+            ReadJob::CommitDetail {
+                generation,
+                repo,
+                oid,
+            } => {
+                ran_for_runner
+                    .lock()
+                    .unwrap()
+                    .push(format!("detail:{}", oid.as_str()));
+                ReadResult::CommitDetail {
+                    generation,
+                    repo_root: repo.root,
+                    oid,
+                    result: Err("ran".into()),
+                }
+            }
+            ReadJob::CommitSignature {
+                generation,
+                repo,
+                oid,
+            } => {
+                ran_for_runner
+                    .lock()
+                    .unwrap()
+                    .push(format!("signature:{}", oid.as_str()));
+                ReadResult::CommitSignature {
+                    generation,
+                    repo_root: repo.root,
+                    oid,
+                    result: SignatureStatus::unavailable(),
+                }
+            }
+            other => panic!("unexpected job: {other:?}"),
+        });
+        let a = Oid::new(&"a".repeat(40)).unwrap();
+        let b = Oid::new(&"b".repeat(40)).unwrap();
+        assert!(reader.submit(ReadJob::Changes {
+            generation: 1,
+            repo: repo(),
+        }));
+        assert!(reader.submit(ReadJob::CommitDetail {
+            generation: 1,
+            repo: repo(),
+            oid: a.clone(),
+        }));
+        assert!(reader.submit(ReadJob::CommitSignature {
+            generation: 1,
+            repo: repo(),
+            oid: a.clone(),
+        }));
+        assert!(reader.submit(ReadJob::CommitDetail {
+            generation: 1,
+            repo: repo(),
+            oid: b.clone(),
+        }));
+        let first = reader
+            .recv_timeout(Duration::from_secs(2))
+            .expect("blocker result");
+        assert!(matches!(first, ReadResult::Changes { .. }));
+        let second = reader
+            .recv_timeout(Duration::from_secs(2))
+            .expect("current commit result");
+        assert!(
+            matches!(
+                &second,
+                ReadResult::CommitDetail { oid, .. } if oid == &b
+            ),
+            "only the current commit detail may run: {second:?}"
+        );
+        assert_eq!(
+            *ran.lock().unwrap(),
+            vec![format!("detail:{}", b.as_str())],
+            "queued reads for the previous commit must be dropped"
+        );
+
+        let signature_ran = Arc::new(Mutex::new(Vec::<String>::new()));
+        let ran_for_runner = Arc::clone(&signature_ran);
+        let reader = GitReader::spawn_with(move |job| match job {
+            ReadJob::Changes { generation, repo } => {
+                std::thread::sleep(Duration::from_millis(120));
+                ReadResult::Changes {
+                    generation,
+                    repo_root: repo.root,
+                    result: Err("blocker done".into()),
+                }
+            }
+            ReadJob::CommitSignature { oid, .. } => {
+                ran_for_runner
+                    .lock()
+                    .unwrap()
+                    .push(format!("signature:{}", oid.as_str()));
+                panic!("queued signature read must be dropped");
+            }
+            other => panic!("unexpected job: {other:?}"),
+        });
+        assert!(reader.submit(ReadJob::Changes {
+            generation: 1,
+            repo: repo(),
+        }));
+        assert!(reader.submit(ReadJob::CommitSignature {
+            generation: 1,
+            repo: repo(),
+            oid: a.clone(),
+        }));
+        reader.set_commit_target(None);
+        let first = reader
+            .recv_timeout(Duration::from_secs(2))
+            .expect("blocker result");
+        assert!(matches!(first, ReadResult::Changes { .. }));
+        assert!(signature_ran.lock().unwrap().is_empty());
+        assert!(
+            reader.recv_timeout(Duration::from_millis(100)).is_err(),
+            "dropped signature job must produce no result"
+        );
     }
 
     #[test]
@@ -8804,6 +9579,345 @@ esac
     }
 
     #[test]
+    fn reset_dialog_refuses_hard_when_untracked_files_would_be_overwritten() {
+        if !git_available() {
+            return;
+        }
+        let (tmp, ctx) = test_repo();
+        let root = ctx.root.clone();
+        let target = Oid::new(git_stdout(&root, &["rev-parse", "HEAD"]).trim()).unwrap();
+        git_ok(&root, &["rm", "-q", "a.txt"]);
+        commit_file(&root, "b.txt", "B\n", "remove a");
+        std::fs::write(root.join("a.txt"), "untracked replacement\n").unwrap();
+        let ctx = discover(&root).unwrap();
+        let log = tmp.path().join("reset.log");
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$@" >> {log:?}
+case " $* " in
+  *" explorer_git_pick "*) printf '{{"id":"hard"}}\n' ;;
+  *" explorer_git_confirm "*) printf '{{"confirmed":true}}\n' ;;
+  *) exit 1 ;;
+esac
+"#
+        );
+        let bin = fake_rex(tmp.path(), &script);
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::Reset {
+                repo: ctx,
+                oid: target,
+                subject: "init".to_string(),
+            },
+        );
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(!logged.contains("explorer_git_confirm"), "{logged}");
+        match outcome {
+            DialogOutcome::Failed(message) => {
+                assert!(
+                    message.contains("these untracked files would be overwritten: a.txt"),
+                    "{message}"
+                );
+                assert!(message.ends_with(" — move them first"), "{message}");
+            }
+            other => panic!("expected refusal notice, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.txt")).unwrap(),
+            "untracked replacement\n"
+        );
+    }
+
+    #[test]
+    fn reset_dialog_aborts_when_tracked_file_changes_during_confirm() {
+        if !git_available() {
+            return;
+        }
+        let (tmp, ctx) = test_repo();
+        let root = ctx.root.clone();
+        let a = Oid::new(git_stdout(&root, &["rev-parse", "HEAD"]).trim()).unwrap();
+        commit_file(&root, "b.txt", "B\n", "B");
+        let b = Oid::new(git_stdout(&root, &["rev-parse", "HEAD"]).trim()).unwrap();
+        let ctx = discover(&root).unwrap();
+        let edited = root.join("a.txt");
+        let script = format!(
+            r#"#!/bin/sh
+case " $* " in
+  *" explorer_git_pick "*) printf '{{"id":"mixed"}}\n' ;;
+  *" explorer_git_confirm "*)
+    printf 'changed during confirm\n' > {edited:?}
+    printf '{{"confirmed":true}}\n' ;;
+  *) exit 1 ;;
+esac
+"#
+        );
+        let bin = fake_rex(tmp.path(), &script);
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::Reset {
+                repo: ctx.clone(),
+                oid: a.clone(),
+                subject: "init".to_string(),
+            },
+        );
+        assert!(
+            matches!(outcome, DialogOutcome::Reset { .. }),
+            "{outcome:?}"
+        );
+        let writer = GitWriter::spawn();
+        let mut state = test_state(ctx);
+        let now = Instant::now();
+        finish_dialog(&mut state, outcome, &writer, now);
+        let completion = writer.recv_timeout(Duration::from_secs(15)).unwrap();
+        assert_eq!(
+            completion.result,
+            Err("Working tree changed — confirm again".to_string())
+        );
+        finish_write(&mut state, completion, now);
+        let notice = state.op.last_result.as_ref().expect("notice");
+        assert!(!notice.ok);
+        assert_eq!(notice.message, "Working tree changed — confirm again");
+        assert_eq!(
+            git_stdout(&root, &["rev-parse", "HEAD"]).trim(),
+            b.as_str(),
+            "drifted reset must not move HEAD"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&edited).unwrap(),
+            "changed during confirm\n",
+            "drifted reset must not touch the work tree"
+        );
+    }
+
+    #[test]
+    fn reset_dialog_per_mode_confirms_and_writer_reports_previous_head() {
+        if !git_available() {
+            return;
+        }
+        for (pick_id, expected_mode, danger) in [
+            ("soft", ResetMode::Soft, false),
+            ("mixed", ResetMode::Mixed, false),
+            ("hard", ResetMode::Hard, true),
+        ] {
+            let (tmp, ctx) = test_repo();
+            let root = ctx.root.clone();
+            let a = Oid::new(git_stdout(&root, &["rev-parse", "HEAD"]).trim()).unwrap();
+            commit_file(&root, "b.txt", "B\n", "B");
+            let b = Oid::new(git_stdout(&root, &["rev-parse", "HEAD"]).trim()).unwrap();
+            std::fs::write(root.join("a.txt"), "A edited\n").unwrap();
+            std::fs::write(root.join("b.txt"), "B edited\n").unwrap();
+            git_ok(&root, &["add", "b.txt"]);
+            std::fs::write(root.join("u.txt"), "untracked\n").unwrap();
+            let ctx = discover(&root).unwrap();
+
+            let log = tmp.path().join("args.log");
+            let script = format!(
+                r#"#!/bin/sh
+printf '%s\n' "$@" >> {log:?}
+case " $* " in
+  *" explorer_git_pick "*) printf '{{"id":"{pick_id}"}}\n' ;;
+  *" explorer_git_confirm "*) printf '{{"confirmed":true}}\n' ;;
+  *) exit 1 ;;
+esac
+"#
+            );
+            let bin = fake_rex(tmp.path(), &script);
+            let outcome = run_dialog_job_with_bin(
+                bin.to_str().unwrap(),
+                "session:s",
+                DialogJob::Reset {
+                    repo: ctx.clone(),
+                    oid: a.clone(),
+                    subject: "B subject".to_string(),
+                },
+            );
+            let logged = std::fs::read_to_string(&log).unwrap();
+            for explanation in [
+                "Soft — keep changes staged",
+                "Mixed — keep changes unstaged",
+                "Hard — discard all tracked changes",
+            ] {
+                assert!(logged.contains(explanation), "{pick_id}: {logged}");
+            }
+            assert!(
+                logged.contains("1 commit leaves the branch"),
+                "{pick_id}: {logged}"
+            );
+            assert_eq!(
+                logged.contains("\"danger\":true"),
+                danger,
+                "{pick_id}: {logged}"
+            );
+            if danger {
+                assert!(
+                    logged.contains("Hard discards changes in 2 files (1 staged, 1 unstaged)"),
+                    "{logged}"
+                );
+                assert!(logged.contains("untracked files are kept"), "{logged}");
+            }
+            let (mode, target, fingerprint) = match outcome {
+                DialogOutcome::Reset {
+                    repo: _,
+                    mode,
+                    target,
+                    fingerprint,
+                } => (mode, target, fingerprint),
+                other => panic!("{pick_id}: expected reset outcome, got {other:?}"),
+            };
+            assert_eq!(mode, expected_mode);
+            assert_eq!(target, a);
+            assert_eq!(fingerprint.head, b);
+
+            let writer = GitWriter::spawn();
+            let mut state = test_state(ctx.clone());
+            let now = Instant::now();
+            finish_dialog(
+                &mut state,
+                DialogOutcome::Reset {
+                    repo: ctx.clone(),
+                    mode,
+                    target: target.clone(),
+                    fingerprint: fingerprint.clone(),
+                },
+                &writer,
+                now,
+            );
+            let completion = writer.recv_timeout(Duration::from_secs(15)).unwrap();
+            let expected_label = format!(
+                "Reset main to {} (was {} — find it in the reflog · open Reflog with g in Commit Graph)",
+                short_oid(&a),
+                short_oid(&b)
+            );
+            assert!(completion.result.is_ok(), "{pick_id}: {completion:?}");
+            assert_eq!(completion.label, expected_label);
+            finish_write(&mut state, completion, now);
+            let notice = state.op.last_result.as_ref().expect("notice");
+            assert!(notice.ok, "{pick_id}: {notice:?}");
+            assert_eq!(notice.message, expected_label);
+            assert_eq!(
+                git_stdout(&root, &["rev-parse", "HEAD"]).trim(),
+                a.as_str(),
+                "{pick_id}: HEAD moved to target"
+            );
+            assert_eq!(
+                std::fs::read_to_string(root.join("u.txt")).unwrap(),
+                "untracked\n",
+                "{pick_id}: untracked file survives"
+            );
+        }
+    }
+
+    #[test]
+    fn commit_menu_routes_to_reset_and_stale_head_aborts_with_notice() {
+        if !git_available() {
+            return;
+        }
+        // Graph row menu: pick reset, then soft, then confirm.
+        let (tmp, ctx) = test_repo();
+        let root = ctx.root.clone();
+        commit_file(&root, "b.txt", "B\n", "B");
+        let a =
+            Oid::new(git_stdout(&root, &["rev-list", "--max-parents=0", "HEAD"]).trim()).unwrap();
+        let b = Oid::new(git_stdout(&root, &["rev-parse", "HEAD"]).trim()).unwrap();
+        let ctx = discover(&root).unwrap();
+        let log = tmp.path().join("menu.log");
+        let count = tmp.path().join("menu.count");
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$@" >> {log:?}
+n=$(cat {count:?} 2>/dev/null || echo 0)
+n=$((n+1))
+echo "$n" > {count:?}
+case " $* " in
+  *" explorer_git_pick "*)
+    if [ "$n" = 1 ]; then printf '{{"id":"reset"}}\n'; else printf '{{"id":"soft"}}\n'; fi ;;
+  *" explorer_git_confirm "*) printf '{{"confirmed":true}}\n' ;;
+  *) exit 1 ;;
+esac
+"#
+        );
+        let bin = fake_rex(tmp.path(), &script);
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::CommitMenu {
+                repo: ctx.clone(),
+                oid: a.clone(),
+                subject: "B subject".to_string(),
+            },
+        );
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(logged.contains("Reset current branch to here…"), "{logged}");
+        assert!(logged.contains("Soft — keep changes staged"), "{logged}");
+        assert!(
+            matches!(
+                &outcome,
+                DialogOutcome::Reset {
+                    mode: ResetMode::Soft,
+                    target,
+                    fingerprint,
+                    ..
+                } if target == &a && fingerprint.head == b
+            ),
+            "{outcome:?}"
+        );
+
+        // HEAD moves while the confirm dialog is open: the write aborts with
+        // a notice instead of resetting the new HEAD.
+        let (tmp2, ctx2) = test_repo();
+        let root2 = ctx2.root.clone();
+        commit_file(&root2, "b.txt", "B\n", "B");
+        let a2 =
+            Oid::new(git_stdout(&root2, &["rev-list", "--max-parents=0", "HEAD"]).trim()).unwrap();
+        let ctx2 = discover(&root2).unwrap();
+        let script = format!(
+            r#"#!/bin/sh
+case " $* " in
+  *" explorer_git_pick "*) printf '{{"id":"mixed"}}\n' ;;
+  *" explorer_git_confirm "*)
+    git -C {root2:?} -c user.name=Test -c user.email=test@example.com -c commit.gpgsign=false commit -q --allow-empty -m moved
+    printf '{{"confirmed":true}}\n' ;;
+  *) exit 1 ;;
+esac
+"#
+        );
+        let bin = fake_rex(tmp2.path(), &script);
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::Reset {
+                repo: ctx2.clone(),
+                oid: a2.clone(),
+                subject: "B subject".to_string(),
+            },
+        );
+        assert!(
+            matches!(outcome, DialogOutcome::Reset { .. }),
+            "{outcome:?}"
+        );
+        let writer = GitWriter::spawn();
+        let mut state = test_state(ctx2.clone());
+        let now = Instant::now();
+        finish_dialog(&mut state, outcome, &writer, now);
+        let completion = writer.recv_timeout(Duration::from_secs(15)).unwrap();
+        assert_eq!(
+            completion.result,
+            Err("HEAD changed, confirm again".to_string())
+        );
+        finish_write(&mut state, completion, now);
+        let notice = state.op.last_result.as_ref().expect("notice");
+        assert!(!notice.ok);
+        assert_eq!(notice.message, "HEAD changed, confirm again");
+        assert_ne!(
+            git_stdout(&root2, &["rev-parse", "HEAD"]).trim(),
+            a2.as_str(),
+            "stale reset must not move HEAD"
+        );
+    }
+
+    #[test]
     fn amend_confirmation_says_when_staged_changes_join_and_warns_detached() {
         if !git_available() {
             return;
@@ -10729,5 +11843,1038 @@ mod agent_repo_identity_tests {
                 .iter()
                 .any(|change| change.path.to_string() == "f.txt")
         );
+    }
+}
+
+#[cfg(test)]
+mod reflog_dialog_tests {
+    use super::*;
+    use crate::spawn::write_script;
+    use rex_explorer_core::git::reflog::{ReflogAction as ChipAction, ReflogEntry};
+    use rex_explorer_core::git::repo::{Oid, discover};
+    use std::process::Command;
+
+    fn entry(exists: bool) -> ReflogEntry {
+        ReflogEntry {
+            sha: Oid::new(&"a".repeat(40)).unwrap(),
+            selector: "HEAD@{2}".to_string(),
+            action: ChipAction::Reset,
+            message: "reset: moving to HEAD~1".to_string(),
+            subject: "lost work".to_string(),
+            committed_at: 1_704_067_200,
+            reflog_at: 1_704_067_200,
+            reflog_tz: "+0000".to_string(),
+            exists,
+            present: exists,
+        }
+    }
+
+    fn fake_rex(dir: &Path, body: &str) -> PathBuf {
+        let script = dir.join("fake-rex");
+        write_script(&script, body);
+        script
+    }
+
+    fn repo_with_branch() -> (tempfile::TempDir, RepositoryContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let run = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(&root)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {:?}", out);
+        };
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "user.name", "Test"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(root.join("a.txt"), "A\n").unwrap();
+        run(&["add", "a.txt"]);
+        run(&["commit", "-qm", "init"]);
+        run(&["branch", "feature"]);
+        let ctx = discover(&root).unwrap();
+        (tmp, ctx)
+    }
+
+    #[test]
+    fn reflog_menu_offers_full_actions_for_live_objects_and_copy_only_for_gone() {
+        let live = reflog_menu_request(&entry(true));
+        let ids: Vec<&str> = live.options.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["open", "branch", "checkout", "reset", "copy", "cancel"]
+        );
+        assert!(live.title.contains("HEAD@{2}"));
+        let gone = reflog_menu_request(&entry(false));
+        let ids: Vec<&str> = gone.options.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, ["copy", "cancel"]);
+    }
+
+    #[test]
+    fn reflog_menu_job_maps_picker_choice_to_action() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = fake_rex(tmp.path(), "#!/bin/sh\nprintf '{\"id\":\"reset\"}\\n'\n");
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::ReflogMenu { entry: entry(true) },
+        );
+        match outcome {
+            DialogOutcome::ReflogMenu { action, .. } => {
+                assert_eq!(action, Some(super::super::render::ReflogAction::Reset));
+            }
+            other => panic!("expected ReflogMenu outcome, got {other:?}"),
+        }
+
+        let cancel = fake_rex(tmp.path(), "#!/bin/sh\nprintf '{\"id\":\"cancel\"}\\n'\n");
+        let outcome = run_dialog_job_with_bin(
+            cancel.to_str().unwrap(),
+            "session:s",
+            DialogJob::ReflogMenu {
+                entry: entry(false),
+            },
+        );
+        match outcome {
+            DialogOutcome::ReflogMenu { action, .. } => assert_eq!(action, None),
+            other => panic!("expected ReflogMenu outcome, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reflog_ref_picker_offers_head_and_local_branches() {
+        if !Command::new("git")
+            .arg("--version")
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let (_repo_tmp, ctx) = repo_with_branch();
+        let log = tmp.path().join("args.log");
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> {log:?}
+case " $* " in
+  *" explorer_git_pick "*) printf '{{"id":"refs/heads/feature"}}\n' ;;
+  *) exit 1 ;;
+esac
+"#
+        );
+        let bin = fake_rex(tmp.path(), &script);
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::ReflogRefPicker {
+                repo: ctx.clone(),
+                current_ref: "HEAD".to_string(),
+            },
+        );
+        match outcome {
+            DialogOutcome::ReflogRef { ref_name } => {
+                assert_eq!(ref_name, "refs/heads/feature");
+            }
+            other => panic!("expected ReflogRef outcome, got {other:?}"),
+        }
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(logged.contains("HEAD"), "{logged}");
+        assert!(logged.contains("refs/heads/feature"), "{logged}");
+        assert!(logged.contains("refs/heads/main"), "{logged}");
+
+        // Cancelling the picker keeps the view unchanged.
+        let cancel = fake_rex(tmp.path(), "#!/bin/sh\nexit 1\n");
+        let outcome = run_dialog_job_with_bin(
+            cancel.to_str().unwrap(),
+            "session:s",
+            DialogJob::ReflogRefPicker {
+                repo: discover(&ctx.root).unwrap(),
+                current_ref: "HEAD".to_string(),
+            },
+        );
+        assert!(matches!(outcome, DialogOutcome::Cancelled));
+    }
+}
+
+#[cfg(test)]
+mod tag_dialog_tests {
+    use super::*;
+    use crate::spawn::write_script;
+    use rex_explorer_core::git::repo::{Oid, discover};
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    fn git_available() -> bool {
+        Command::new("git")
+            .arg("--version")
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false)
+    }
+
+    fn run_git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "init.defaultBranch=main",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .expect("git spawns");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    struct TagRepo {
+        _tmp: tempfile::TempDir,
+        root: PathBuf,
+        bare: PathBuf,
+        backup: PathBuf,
+        first: Oid,
+        second: Oid,
+        ctx: RepositoryContext,
+    }
+
+    fn tag_repo(annotated: bool) -> TagRepo {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        run_git(&root, &["init", "-q", "-b", "main"]);
+        run_git(&root, &["config", "user.name", "Test"]);
+        run_git(&root, &["config", "user.email", "test@example.com"]);
+        std::fs::write(root.join("a.txt"), "a\n").unwrap();
+        run_git(&root, &["add", "a.txt"]);
+        run_git(&root, &["commit", "-q", "-m", "first commit subject"]);
+        let first = Oid::new(run_git(&root, &["rev-parse", "HEAD"]).trim()).unwrap();
+        std::fs::write(root.join("b.txt"), "b\n").unwrap();
+        run_git(&root, &["add", "b.txt"]);
+        run_git(&root, &["commit", "-q", "-m", "second commit subject"]);
+        let second = Oid::new(run_git(&root, &["rev-parse", "HEAD"]).trim()).unwrap();
+        if annotated {
+            run_git(&root, &["tag", "-a", "-m", "release notes", "v1.0"]);
+        } else {
+            run_git(&root, &["tag", "v1.0"]);
+        }
+        let bare = tmp.path().join("origin.git");
+        let backup = tmp.path().join("backup.git");
+        for path in [&bare, &backup] {
+            std::fs::create_dir_all(path).unwrap();
+            run_git(path, &["init", "-q", "--bare", "-b", "main"]);
+        }
+        run_git(&root, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        let ctx = discover(&root).unwrap();
+        TagRepo {
+            _tmp: tmp,
+            root,
+            bare,
+            backup,
+            first,
+            second,
+            ctx,
+        }
+    }
+
+    fn add_backup_remote(repo: &TagRepo) {
+        run_git(
+            &repo.root,
+            &["remote", "add", "backup", repo.backup.to_str().unwrap()],
+        );
+        run_git(&repo.root, &["config", "branch.main.remote", "origin"]);
+    }
+
+    fn fake_rex(dir: &Path, body: &str) -> PathBuf {
+        let script = dir.join("fake-rex");
+        write_script(&script, body);
+        script
+    }
+
+    #[test]
+    fn create_tag_dialog_asks_name_and_message_and_maps_empty_to_lightweight() {
+        if !git_available() {
+            return;
+        }
+        let repo = tag_repo(false);
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("args.log");
+
+        let annotated = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+case " $* " in
+  *"Create tag at"*) printf '%s\n' '{{"text":"v2.0"}}' ;;
+  *"Tag message"*) printf '%s\n' '{{"text":"line one\nline two"}}' ;;
+  *) exit 1 ;;
+esac
+"#,
+            log = log.display()
+        );
+        let bin = fake_rex(tmp.path(), &annotated);
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::CreateTag {
+                repo: repo.ctx.clone(),
+                oid: repo.first.clone(),
+                subject: "first commit subject".to_string(),
+            },
+        );
+        match outcome {
+            DialogOutcome::CreateTag {
+                name,
+                target,
+                message,
+                ..
+            } => {
+                assert_eq!(name, "v2.0");
+                assert_eq!(target, repo.first);
+                assert_eq!(message.as_deref(), Some("line one\nline two"));
+            }
+            other => panic!("expected CreateTag, got {other:?}"),
+        }
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(logged.contains("Create tag at"), "{logged}");
+        assert!(logged.contains("first commit subject"), "{logged}");
+        assert!(logged.contains("Tag message for v2.0"), "{logged}");
+        assert!(!logged.contains("explorer_git_confirm"), "{logged}");
+
+        // Empty message means lightweight.
+        let lightweight = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+case " $* " in
+  *"Create tag at"*) printf '%s\n' '{{"text":"v3.0"}}' ;;
+  *"Tag message"*) printf '%s\n' '{{"text":""}}' ;;
+  *) exit 1 ;;
+esac
+"#,
+            log = log.display()
+        );
+        let bin = fake_rex(tmp.path(), &lightweight);
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::CreateTag {
+                repo: repo.ctx.clone(),
+                oid: repo.second.clone(),
+                subject: "second commit subject".to_string(),
+            },
+        );
+        match outcome {
+            DialogOutcome::CreateTag { message, .. } => assert!(message.is_none()),
+            other => panic!("expected CreateTag, got {other:?}"),
+        }
+
+        // Invalid tag names fail before asking for a message.
+        let invalid = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+printf '%s\n' '{{"text":"a..b"}}'
+"#,
+            log = log.display()
+        );
+        let bin = fake_rex(tmp.path(), &invalid);
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::CreateTag {
+                repo: repo.ctx.clone(),
+                oid: repo.first.clone(),
+                subject: "first".to_string(),
+            },
+        );
+        match outcome {
+            DialogOutcome::Failed(message) => {
+                assert!(message.contains("invalid tag name"), "{message}")
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tag_menu_routes_push_delete_and_copy_with_confirm_text() {
+        if !git_available() {
+            return;
+        }
+        let repo = tag_repo(true);
+        add_backup_remote(&repo);
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("args.log");
+
+        // Push with two remotes opens the remote picker (default origin first).
+        let push = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+case " $* " in
+  *"which remote"*) printf '%s\n' '{{"id":"backup"}}' ;;
+  *explorer_git_pick*) printf '%s\n' '{{"id":"push"}}' ;;
+  *) exit 1 ;;
+esac
+"#,
+            log = log.display()
+        );
+        let bin = fake_rex(tmp.path(), &push);
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::TagMenu {
+                repo: repo.ctx.clone(),
+                name: "v1.0".to_string(),
+            },
+        );
+        match outcome {
+            DialogOutcome::PushTag { name, remote, .. } => {
+                assert_eq!(name, "v1.0");
+                assert_eq!(remote, "backup");
+            }
+            other => panic!("expected PushTag, got {other:?}"),
+        }
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(logged.contains("Push tag to origin"), "{logged}");
+        assert!(logged.contains("Delete local tag"), "{logged}");
+        assert!(logged.contains("Copy name"), "{logged}");
+        assert!(logged.contains("which remote"), "{logged}");
+
+        // Delete goes through the danger confirm naming subject, short SHA,
+        // and that remote copies survive.
+        let delete = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+case " $* " in
+  *explorer_git_pick*) printf '%s\n' '{{"id":"delete"}}' ;;
+  *explorer_git_confirm*) printf '%s\n' '{{"confirmed":true}}' ;;
+  *) exit 1 ;;
+esac
+"#,
+            log = log.display()
+        );
+        let bin = fake_rex(tmp.path(), &delete);
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::TagMenu {
+                repo: repo.ctx.clone(),
+                name: "v1.0".to_string(),
+            },
+        );
+        match outcome {
+            DialogOutcome::DeleteTag {
+                name, expected_oid, ..
+            } => {
+                assert_eq!(name, "v1.0");
+                let raw =
+                    Oid::new(run_git(&repo.root, &["rev-parse", "refs/tags/v1.0"]).trim()).unwrap();
+                assert_eq!(expected_oid, raw);
+                assert_ne!(expected_oid, repo.second);
+            }
+            other => panic!("expected DeleteTag, got {other:?}"),
+        }
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(logged.contains("Delete local tag v1.0?"), "{logged}");
+        assert!(logged.contains("remote copies are not deleted"), "{logged}");
+        assert!(logged.contains("second commit subject"), "{logged}");
+        let short = &repo.second.as_str()[..7];
+        assert!(logged.contains(short), "{logged}");
+        assert!(logged.contains("\"danger\":true"), "{logged}");
+
+        // Copy name returns the tag name for the pane's clipboard worker.
+        let copy = r#"#!/bin/sh
+case " $* " in
+  *explorer_git_pick*) printf '%s\n' '{"id":"copy"}' ;;
+  *) exit 1 ;;
+esac
+"#;
+        let bin = fake_rex(tmp.path(), copy);
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::TagMenu {
+                repo: repo.ctx.clone(),
+                name: "v1.0".to_string(),
+            },
+        );
+        assert!(
+            matches!(&outcome, DialogOutcome::CopyTagName { name } if name == "v1.0"),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn commit_menu_lists_commit_tags_and_opens_tag_menu() {
+        if !git_available() {
+            return;
+        }
+        let repo = tag_repo(false);
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("args.log");
+        let count = tmp.path().join("menu.count");
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+n=$(cat '{count}' 2>/dev/null || echo 0)
+n=$((n+1))
+echo "$n" > '{count}'
+if [ "$n" = 1 ]; then
+  printf '%s\n' '{{"id":"tag:v1.0"}}'
+else
+  printf '%s\n' '{{"id":"copy"}}'
+fi
+"#,
+            log = log.display(),
+            count = count.display()
+        );
+        let bin = fake_rex(tmp.path(), &script);
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::CommitMenu {
+                repo: repo.ctx.clone(),
+                oid: repo.second.clone(),
+                subject: "second commit subject".to_string(),
+            },
+        );
+        assert!(
+            matches!(&outcome, DialogOutcome::CopyTagName { name } if name == "v1.0"),
+            "{outcome:?}"
+        );
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(logged.contains("Create tag here…"), "{logged}");
+        assert!(logged.contains("Tag v1.0…"), "{logged}");
+        assert!(logged.contains("Copy name"), "{logged}");
+    }
+
+    #[test]
+    fn tag_action_from_sidebar_checks_target_and_single_remote_skips_picker() {
+        if !git_available() {
+            return;
+        }
+        let repo = tag_repo(false);
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("args.log");
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+case " $* " in
+  *explorer_git_pick*) printf '%s\n' '{{"id":"push"}}' ;;
+  *explorer_git_confirm*) printf '%s\n' '{{"confirmed":true}}' ;;
+  *) exit 1 ;;
+esac
+"#,
+            log = log.display()
+        );
+        let bin = fake_rex(tmp.path(), &script);
+        std::fs::write(&log, "").unwrap();
+
+        // Stale target (tag points at `second`, sidebar said `first`) refuses.
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::TagAction {
+                repo: repo.ctx.clone(),
+                name: "v1.0".to_string(),
+                target: repo.first.clone(),
+                action: tag_action::TagAction::Push,
+            },
+        );
+        assert!(
+            matches!(&outcome, DialogOutcome::Failed(message) if message.contains("moved")),
+            "{outcome:?}"
+        );
+
+        // Single remote pushes directly without a remote picker.
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::TagAction {
+                repo: repo.ctx.clone(),
+                name: "v1.0".to_string(),
+                target: repo.second.clone(),
+                action: tag_action::TagAction::Push,
+            },
+        );
+        match outcome {
+            DialogOutcome::PushTag { remote, .. } => assert_eq!(remote, "origin"),
+            other => panic!("expected PushTag, got {other:?}"),
+        }
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(!logged.contains("which remote"), "{logged}");
+
+        // Delete from the sidebar still asks the danger confirm.
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::TagAction {
+                repo: repo.ctx.clone(),
+                name: "v1.0".to_string(),
+                target: repo.second.clone(),
+                action: tag_action::TagAction::Delete,
+            },
+        );
+        assert!(
+            matches!(outcome, DialogOutcome::DeleteTag { .. }),
+            "{outcome:?}"
+        );
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(logged.contains("Delete local tag v1.0?"), "{logged}");
+    }
+
+    #[test]
+    fn writer_creates_pushes_and_deletes_tags_with_progress_and_cancel() {
+        if !git_available() {
+            return;
+        }
+        let repo = tag_repo(false);
+        let writer = GitWriter::spawn();
+        let now = Instant::now();
+
+        // CreateTag write job creates the annotated tag.
+        assert!(writer.submit(WriteJob::CreateTag {
+            repo: repo.ctx.clone(),
+            name: "v2.0".to_string(),
+            target: repo.first.clone(),
+            message: Some("two\nlines".to_string()),
+        }));
+        let created = writer.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(created.result.is_ok(), "{created:?}");
+        assert_eq!(
+            created.label,
+            format!("created tag v2.0 at {}", &repo.first.as_str()[..7])
+        );
+        assert_eq!(
+            run_git(&repo.root, &["cat-file", "-t", "refs/tags/v2.0"]).trim(),
+            "tag"
+        );
+
+        // PushTag runs the network path with progress/cancel fields.
+        let mut job = WriteJob::PushTag {
+            repo: repo.ctx.clone(),
+            remote: "origin".to_string(),
+            name: "v2.0".to_string(),
+            cancel: None,
+        };
+        assert_eq!(job.progress_notice(), Some(PUSHING_NOTICE));
+        let token = CancelToken::new();
+        job.set_cancel(token.clone());
+        assert!(job.cancel_token().is_some());
+        assert!(writer.submit(job));
+        let pushed = writer.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(pushed.result.is_ok(), "{pushed:?}");
+        assert_eq!(pushed.label, "pushed tag v2.0 to origin");
+        assert_eq!(
+            run_git(&repo.bare, &["rev-parse", "refs/tags/v2.0^{commit}"]).trim(),
+            repo.first.as_str()
+        );
+
+        // A cancelled push writes nothing.
+        run_git(&repo.root, &["tag", "v3.0"]);
+        let cancelled = CancelToken::new();
+        cancelled.cancel();
+        assert!(writer.submit(WriteJob::PushTag {
+            repo: repo.ctx.clone(),
+            remote: "origin".to_string(),
+            name: "v3.0".to_string(),
+            cancel: Some(cancelled),
+        }));
+        let completion = writer.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(completion.result, Err("push cancelled".to_string()));
+        let remote = run_git(&repo.bare, &["tag", "-l", "v3.0"]);
+        assert!(remote.trim().is_empty(), "{remote:?}");
+
+        // DeleteTag refuses a moved raw ref and then deletes when it matches.
+        let raw_v1 =
+            Oid::new(run_git(&repo.root, &["rev-parse", "refs/tags/v1.0"]).trim()).unwrap();
+        assert!(writer.submit(WriteJob::DeleteTag {
+            repo: repo.ctx.clone(),
+            name: "v1.0".to_string(),
+            expected_oid: repo.first.clone(),
+        }));
+        let completion = writer.recv_timeout(Duration::from_secs(10)).unwrap();
+        let error = completion.result.expect_err("moved target must fail");
+        assert!(error.contains("now points to"), "{error}");
+        assert!(
+            !run_git(&repo.root, &["tag", "-l", "v1.0"])
+                .trim()
+                .is_empty(),
+            "tag must still exist"
+        );
+        assert!(writer.submit(WriteJob::DeleteTag {
+            repo: repo.ctx.clone(),
+            name: "v1.0".to_string(),
+            expected_oid: raw_v1,
+        }));
+        let completion = writer.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(completion.result.is_ok(), "{completion:?}");
+        assert_eq!(completion.label, "deleted tag v1.0");
+        assert!(
+            run_git(&repo.root, &["tag", "-l", "v1.0"])
+                .trim()
+                .is_empty()
+        );
+
+        // A rejected remote update surfaces git's message plainly.
+        let mut state = GitWorkspaceState::new(repo.ctx.clone());
+        assert!(writer.submit(WriteJob::CreateTag {
+            repo: repo.ctx.clone(),
+            name: "v4.0".to_string(),
+            target: repo.first.clone(),
+            message: None,
+        }));
+        let _ = writer.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(writer.submit(WriteJob::PushTag {
+            repo: repo.ctx.clone(),
+            remote: "origin".to_string(),
+            name: "v4.0".to_string(),
+            cancel: None,
+        }));
+        let _ = writer.recv_timeout(Duration::from_secs(10)).unwrap();
+        run_git(&repo.root, &["tag", "-d", "v4.0"]);
+        run_git(&repo.root, &["tag", "v4.0", repo.second.as_str()]);
+        submit_write(
+            &mut state,
+            &writer,
+            WriteJob::PushTag {
+                repo: repo.ctx.clone(),
+                remote: "origin".to_string(),
+                name: "v4.0".to_string(),
+                cancel: None,
+            },
+            now,
+        )
+        .unwrap();
+        let completion = writer.recv_timeout(Duration::from_secs(10)).unwrap();
+        let error = completion
+            .result
+            .expect_err("tag mismatch must be rejected");
+        assert!(
+            error.contains("rejected") || error.contains("already exists"),
+            "{error}"
+        );
+        assert_eq!(
+            run_git(&repo.bare, &["rev-parse", "refs/tags/v4.0"]).trim(),
+            repo.first.as_str(),
+            "remote tag must not be overwritten"
+        );
+    }
+}
+
+#[cfg(test)]
+mod graph_filter_dialog_tests {
+    use super::*;
+    use crate::git_workspace::state::{GitWorkspaceState, GraphFilter, ViewState};
+    use crate::spawn::write_script;
+    use rex_explorer_core::git::commit::{CommitPage, GitCommit};
+    use rex_explorer_core::git::repo::{Head, Oid, RepositoryContext};
+    use std::path::{Path, PathBuf};
+
+    fn fake_rex(dir: &Path, body: &str) -> PathBuf {
+        let script = dir.join("fake-rex");
+        write_script(&script, body);
+        script
+    }
+
+    fn state_with_graph() -> GitWorkspaceState {
+        let repo = RepositoryContext {
+            root: PathBuf::from("/tmp/myrepo"),
+            git_dir: PathBuf::from("/tmp/myrepo/.git"),
+            head: Head::Branch("main".into()),
+            upstream: None,
+        };
+        let oid = Oid::new(&"a".repeat(40)).unwrap();
+        let mut state = GitWorkspaceState::with_view(
+            repo,
+            ViewState::Graph {
+                selected: Some(oid.clone()),
+                top: 3,
+            },
+        );
+        state.graph.apply_page(
+            0,
+            0,
+            CommitPage {
+                commits: vec![GitCommit {
+                    id: oid,
+                    parents: vec![],
+                    author_name: "Ada".into(),
+                    author_email: None,
+                    author_time: 1_704_067_200,
+                    subject: "subject".into(),
+                    body: None,
+                }],
+                refs: vec![],
+                head: None,
+                has_more: false,
+                simplified: false,
+            },
+            false,
+        );
+        state
+    }
+
+    #[test]
+    fn picker_author_and_path_inputs_become_graph_filters() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = fake_rex(
+            tmp.path(),
+            r#"#!/bin/sh
+case " $* " in
+  *" explorer_git_pick "*) printf '{"id":"author"}\n' ;;
+  *" explorer_git_input "*) printf '{"text":"a.b"}\n' ;;
+  *) exit 1 ;;
+esac
+"#,
+        );
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::GraphFilterPicker {
+                current: GraphFilter::default(),
+                suggested_path: None,
+            },
+        );
+        match outcome {
+            DialogOutcome::GraphFilter { filter } => {
+                assert_eq!(filter.author.as_deref(), Some("a.b"));
+                assert!(filter.is_active());
+            }
+            other => panic!("expected GraphFilter, got {other:?}"),
+        }
+
+        let bin = fake_rex(
+            tmp.path(),
+            r#"#!/bin/sh
+case " $* " in
+  *" explorer_git_pick "*) printf '{"id":"path"}\n' ;;
+  *" explorer_git_input "*) printf '{"text":"with space.txt"}\n' ;;
+  *) exit 1 ;;
+esac
+"#,
+        );
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::GraphFilterPicker {
+                current: GraphFilter::default(),
+                suggested_path: None,
+            },
+        );
+        match outcome {
+            DialogOutcome::GraphFilter { filter } => {
+                assert_eq!(filter.paths, vec![RepoPath::new("with space.txt").unwrap()]);
+            }
+            other => panic!("expected GraphFilter, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn picker_dates_are_validated_and_clear_resets_all() {
+        let tmp = tempfile::tempdir().unwrap();
+        let invalid = fake_rex(
+            tmp.path(),
+            r#"#!/bin/sh
+case " $* " in
+  *" explorer_git_pick "*) printf '{"id":"since"}\n' ;;
+  *" explorer_git_input "*) printf '{"text":"yesterday"}\n' ;;
+  *) exit 1 ;;
+esac
+"#,
+        );
+        let outcome = run_dialog_job_with_bin(
+            invalid.to_str().unwrap(),
+            "session:s",
+            DialogJob::GraphFilterPicker {
+                current: GraphFilter::default(),
+                suggested_path: None,
+            },
+        );
+        match outcome {
+            DialogOutcome::Failed(message) => assert!(
+                message.contains("invalid date"),
+                "expected date validation error: {message}"
+            ),
+            other => panic!("expected Failed, got {other:?}"),
+        }
+
+        let valid = fake_rex(
+            tmp.path(),
+            r#"#!/bin/sh
+case " $* " in
+  *" explorer_git_pick "*) printf '{"id":"until"}\n' ;;
+  *" explorer_git_input "*) printf '{"text":"2024-01-02"}\n' ;;
+  *) exit 1 ;;
+esac
+"#,
+        );
+        let outcome = run_dialog_job_with_bin(
+            valid.to_str().unwrap(),
+            "session:s",
+            DialogJob::GraphFilterPicker {
+                current: GraphFilter::default(),
+                suggested_path: None,
+            },
+        );
+        match outcome {
+            DialogOutcome::GraphFilter { filter } => {
+                assert_eq!(filter.until.as_deref(), Some("2024-01-02"));
+            }
+            other => panic!("expected GraphFilter, got {other:?}"),
+        }
+
+        let clear = fake_rex(
+            tmp.path(),
+            r#"#!/bin/sh
+case " $* " in
+  *" explorer_git_pick "*) printf '{"id":"clear"}\n' ;;
+  *) exit 1 ;;
+esac
+"#,
+        );
+        let outcome = run_dialog_job_with_bin(
+            clear.to_str().unwrap(),
+            "session:s",
+            DialogJob::GraphFilterPicker {
+                current: GraphFilter {
+                    author: Some("Ada".into()),
+                    paths: vec![RepoPath::new("a.rs").unwrap()],
+                    ..Default::default()
+                },
+                suggested_path: None,
+            },
+        );
+        match outcome {
+            DialogOutcome::GraphFilter { filter } => assert_eq!(filter, GraphFilter::default()),
+            other => panic!("expected cleared GraphFilter, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn finishing_filter_dialog_resets_paging_and_bumps_generation() {
+        let mut state = state_with_graph();
+        let writer = GitWriter::spawn();
+        let now = Instant::now();
+        assert!(!state.graph.commits.is_empty());
+        assert_eq!(state.graph.generation, Some(0));
+        assert_eq!(state.generation, 0);
+        finish_dialog(
+            &mut state,
+            DialogOutcome::GraphFilter {
+                filter: GraphFilter {
+                    author: Some("Ada".into()),
+                    ..Default::default()
+                },
+            },
+            &writer,
+            now,
+        );
+        assert_eq!(state.generation, 1);
+        assert_eq!(state.graph.filter.author.as_deref(), Some("Ada"));
+        assert!(state.graph.commits.is_empty());
+        assert!(state.graph.rows.is_empty());
+        assert_eq!(state.graph.generation, None);
+        assert!(matches!(
+            state.view,
+            ViewState::Graph {
+                selected: None,
+                top: 0
+            }
+        ));
+
+        // Re-applying the same filter is a no-op and does not bump.
+        let same = state.graph.filter.clone();
+        finish_dialog(
+            &mut state,
+            DialogOutcome::GraphFilter { filter: same },
+            &writer,
+            now,
+        );
+        assert_eq!(state.generation, 1);
+    }
+
+    #[test]
+    fn path_input_prefills_selected_file_then_existing_filter() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("input.log");
+        let body = format!(
+            r#"#!/bin/sh
+case " $* " in
+  *" explorer_git_pick "*) printf '{{"id":"path"}}\n' ;;
+  *" explorer_git_input "*) printf '%s\n' "$*" > "{}"; printf '{{"text":"src/lib.rs"}}\n' ;;
+  *) exit 1 ;;
+esac
+"#,
+            log.display()
+        );
+        let bin = fake_rex(tmp.path(), &body);
+        let suggested = RepoPath::new("crates/core/src/git/commit.rs").unwrap();
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::GraphFilterPicker {
+                current: GraphFilter::default(),
+                suggested_path: Some(suggested.clone()),
+            },
+        );
+        match outcome {
+            DialogOutcome::GraphFilter { filter } => {
+                assert_eq!(filter.paths, vec![RepoPath::new("src/lib.rs").unwrap()]);
+            }
+            other => panic!("expected GraphFilter, got {other:?}"),
+        }
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            logged.contains(suggested.display_lossy().as_str()),
+            "selected file must prefill path input: {logged}"
+        );
+
+        let existing = RepoPath::new("old/filter.rs").unwrap();
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::GraphFilterPicker {
+                current: GraphFilter {
+                    paths: vec![existing.clone()],
+                    ..Default::default()
+                },
+                suggested_path: None,
+            },
+        );
+        assert!(matches!(outcome, DialogOutcome::GraphFilter { .. }));
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            logged.contains(existing.display_lossy().as_str()),
+            "existing filter must prefill path input: {logged}"
+        );
+
+        let preferred = RepoPath::new("newer/file.rs").unwrap();
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::GraphFilterPicker {
+                current: GraphFilter {
+                    paths: vec![existing.clone()],
+                    ..Default::default()
+                },
+                suggested_path: Some(preferred.clone()),
+            },
+        );
+        assert!(matches!(outcome, DialogOutcome::GraphFilter { .. }));
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            logged.contains(preferred.display_lossy().as_str()),
+            "selected file wins over the existing filter: {logged}"
+        );
+        assert!(!logged.contains(existing.display_lossy().as_str()));
     }
 }

@@ -1,18 +1,20 @@
 //! Workspace pane state: repository context, active view, and the Back stack.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use rex_explorer_core::git::blame::{Blame, BlameLine};
-use rex_explorer_core::git::commit::{CommitDetail, CommitPage, GitCommit};
+use rex_explorer_core::git::commit::{CommitDetail, CommitPage, GitCommit, SignatureStatus};
 use rex_explorer_core::git::compare::{BranchCompare, CompareTarget};
 use rex_explorer_core::git::conflict::{ConflictEntry, ConflictKind, SideLabels};
 use rex_explorer_core::git::diff::{DiffPair, DiffSide, LoadedBlob};
+use rex_explorer_core::git::exec::CancelToken;
 use rex_explorer_core::git::graph::{GraphBuilder, GraphRow};
 use rex_explorer_core::git::history::FileHistoryEntry;
 use rex_explorer_core::git::in_progress::InProgressKind;
+use rex_explorer_core::git::reflog::{ReflogEntry, ReflogHead};
 use rex_explorer_core::git::refs::GitRef;
 use rex_explorer_core::git::repo::{Head, Oid, RepoPath, RepositoryContext};
 use rex_explorer_core::git::stash::{StashDetail, StashPart};
@@ -169,6 +171,11 @@ pub enum ViewState {
         selected: Option<(StashPart, RepoPath)>,
         scroll: usize,
     },
+    Reflog {
+        ref_name: String,
+        selected: Option<usize>,
+        scroll: usize,
+    },
     SessionChanges {
         session_id: String,
         agent: String,
@@ -244,6 +251,7 @@ impl ViewState {
             ViewState::BranchCompare { .. } => "Branch Compare",
             ViewState::Blame { .. } => "Blame",
             ViewState::Stash { .. } => "Stash Detail",
+            ViewState::Reflog { .. } => "Reflog",
             ViewState::SessionChanges { .. } => "Session Changes",
         }
     }
@@ -278,6 +286,7 @@ impl ViewState {
                 None => format!("{} (working tree)", path.display_lossy()),
             },
             ViewState::Stash { index, .. } => format!("stash@{{{index}}}"),
+            ViewState::Reflog { ref_name, .. } => ref_name.clone(),
             ViewState::SessionChanges {
                 agent,
                 session_id,
@@ -456,6 +465,15 @@ pub struct DiffPreview {
     pub path: Option<RepoPath>,
 }
 
+/// Separate async signature query state for the open Commit Detail commit.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SignatureState {
+    pub oid: Option<Oid>,
+    pub loading: bool,
+    pub status: Option<SignatureStatus>,
+    pub generation: Option<u64>,
+}
+
 /// Commit Detail query/preview state (last good detail kept across errors).
 #[derive(Debug, Clone, Default)]
 pub struct CommitViewState {
@@ -465,6 +483,7 @@ pub struct CommitViewState {
     pub error: Option<String>,
     pub generation: Option<u64>,
     pub preview: DiffPreview,
+    pub signature: SignatureState,
 }
 
 /// Loaded File Diff view state.
@@ -547,12 +566,53 @@ pub struct StashState {
     pub preview: DiffPreview,
 }
 
+/// Reflog selection captured before a reload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReflogSelection {
+    pub index: usize,
+    pub selector: String,
+    pub sha: String,
+    /// Newest entry identity when the selection was captured.
+    pub newest: Option<ReflogHead>,
+}
+
+/// Reflog view query state (paginated newest-first entries).
+#[derive(Debug, Clone, Default)]
+pub struct ReflogState {
+    pub ref_name: Option<String>,
+    pub entries: Vec<ReflogEntry>,
+    pub has_more: bool,
+    pub loading: bool,
+    pub loading_more: bool,
+    pub error: Option<String>,
+    pub reason: Option<String>,
+    pub note: Option<String>,
+    /// Retry the next page even when the viewport is not near the end.
+    pub retry_load_more: bool,
+    /// Selection to restore after a generation reload.
+    pub pending_selection: Option<ReflogSelection>,
+    pub generation: Option<u64>,
+    /// Newest entry identity from the last loaded page, used to detect a
+    /// reflog that changed between pages.
+    pub newest: Option<ReflogHead>,
+    /// Skip offsets that already returned a successful page in this load.
+    pub answered_pages: HashSet<usize>,
+}
+
 /// A stash action routed from the sidebar, waiting for the pane's dialog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingStashAction {
     pub index: usize,
     pub sha: Oid,
     pub action: StashAction,
+}
+
+/// A tag action routed from the sidebar, waiting for the pane's dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingTagAction {
+    pub name: String,
+    pub target: Oid,
+    pub action: super::tag_action::TagAction,
 }
 
 /// Branch Compare view query/preview state.
@@ -630,6 +690,60 @@ pub struct AgentUiState {
     pub worktrees: HashMap<PathBuf, WorktreeAgentLink>,
 }
 
+/// Active commit graph filter. Mirrors the core `LogQuery` filter fields.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GraphFilter {
+    pub author: Option<String>,
+    pub paths: Vec<RepoPath>,
+    pub since: Option<String>,
+    pub until: Option<String>,
+    pub pickaxe: Option<String>,
+}
+
+impl GraphFilter {
+    pub fn is_active(&self) -> bool {
+        self.author.is_some()
+            || !self.paths.is_empty()
+            || self.since.is_some()
+            || self.until.is_some()
+            || self.pickaxe.is_some()
+    }
+
+    /// Whether non-path filters are active. Author/date/`-S` filters can
+    /// emit commits without rewriting parents, so parents outside the loaded
+    /// set must be pruned even when a path filter is also active.
+    pub fn prunes_unloaded_parents(&self) -> bool {
+        self.author.is_some()
+            || self.since.is_some()
+            || self.until.is_some()
+            || self.pickaxe.is_some()
+    }
+
+    pub fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(author) = &self.author {
+            parts.push(format!("author: {author}"));
+        }
+        for path in &self.paths {
+            parts.push(format!("path: {}", path.display_lossy()));
+        }
+        if let Some(since) = &self.since {
+            parts.push(format!("since: {since}"));
+        }
+        if let Some(until) = &self.until {
+            parts.push(format!("until: {until}"));
+        }
+        if let Some(pickaxe) = &self.pickaxe {
+            parts.push(format!("contains: {pickaxe}"));
+        }
+        if parts.is_empty() {
+            "none".to_string()
+        } else {
+            parts.join(", ")
+        }
+    }
+}
+
 /// Commit Graph query state: pages stitched incrementally with one carried
 /// [`GraphBuilder`], plus refs/HEAD for decorations.
 #[derive(Debug, Clone, Default)]
@@ -647,13 +761,35 @@ pub struct GraphState {
     pub generation: Option<u64>,
     pub max_cells: usize,
     pub overflow: bool,
+    pub filter: GraphFilter,
+    pub simplified: bool,
+    pub cancelled: bool,
+    /// Set when the user cancelled a filtered search; suppresses automatic
+    /// retries until refresh, a filter change, or an explicit Load more.
+    pub paused: bool,
+    /// Generation at which the user cancelled. A first-page cancel leaves
+    /// `generation` unset, so this pins the cancel latch until a generation
+    /// bump moves past it.
+    pub paused_at: Option<u64>,
+    /// Explicit Load more requested after a cancellation.
+    pub retry_load_more: bool,
+    /// Parents as returned by Git for each commit in `commits`, kept so
+    /// re-pruning against all loaded commits can reconnect a parent that
+    /// arrived on a later page.
+    raw_parents: Vec<Vec<Oid>>,
+    /// Set when an in-flight filtered search was cancelled because the Graph
+    /// view was hidden; that cancellation is silent.
+    pub hidden_cancel: bool,
+    pub cancel: Option<CancelToken>,
 }
 
 impl GraphState {
     /// Append one loaded page (skip 0 resets the accumulated history).
     pub fn apply_page(&mut self, generation: u64, skip: usize, page: CommitPage, shallow: bool) {
+        let simplified = page.simplified;
         if skip == 0 {
             self.commits.clear();
+            self.raw_parents.clear();
             self.rows.clear();
             self.max_cells = 0;
             self.overflow = false;
@@ -665,18 +801,59 @@ impl GraphState {
             self.loading = false;
             self.loading_more = false;
             self.error = None;
+            self.simplified = simplified;
         }
-        let new_rows = self.builder.rows(&page.commits);
-        for row in &new_rows {
-            let cells = row.cells.len();
-            self.max_cells = self.max_cells.max(cells.min(10));
-            if cells > 10 {
-                self.overflow = true;
-            }
-        }
-        self.rows.extend(new_rows);
-        self.commits.extend(page.commits);
+        self.simplified = simplified;
+        self.cancelled = false;
+        self.paused = false;
+        self.paused_at = None;
+        self.retry_load_more = false;
+        self.hidden_cancel = false;
+        self.cancel = None;
         self.has_more = page.has_more;
+        if self.filter.prunes_unloaded_parents() {
+            self.raw_parents
+                .extend(page.commits.iter().map(|commit| commit.parents.clone()));
+            self.commits.extend(page.commits);
+            let loaded: HashSet<Oid> = self
+                .commits
+                .iter()
+                .map(|commit| commit.id.clone())
+                .collect();
+            for (commit, raw) in self.commits.iter_mut().zip(&self.raw_parents) {
+                commit.parents = raw
+                    .iter()
+                    .filter(|parent| loaded.contains(*parent))
+                    .cloned()
+                    .collect();
+            }
+            // A parent loaded on this page may reconnect an earlier commit,
+            // so rebuild lanes from the whole loaded set.
+            self.builder = GraphBuilder::new().with_head(self.head.as_ref());
+            self.rows.clear();
+            self.max_cells = 0;
+            self.overflow = false;
+            let new_rows = self.builder.rows(&self.commits);
+            for row in &new_rows {
+                let cells = row.cells.len();
+                self.max_cells = self.max_cells.max(cells.min(10));
+                if cells > 10 {
+                    self.overflow = true;
+                }
+            }
+            self.rows = new_rows;
+        } else {
+            let new_rows = self.builder.rows(&page.commits);
+            for row in &new_rows {
+                let cells = row.cells.len();
+                self.max_cells = self.max_cells.max(cells.min(10));
+                if cells > 10 {
+                    self.overflow = true;
+                }
+            }
+            self.rows.extend(new_rows);
+            self.commits.extend(page.commits);
+        }
         if skip > 0 {
             self.loading_more = false;
             self.error = None;
@@ -854,8 +1031,12 @@ pub struct GitWorkspaceState {
     pub blame_cache: LruCache<(PathBuf, Option<Oid>, RepoPath), (u64, Blame)>,
     /// Stash Detail view data.
     pub stash: StashState,
+    /// Reflog view data.
+    pub reflog: ReflogState,
     /// Pending stash action routed from the sidebar.
     pub pending_stash_action: Option<PendingStashAction>,
+    /// Pending tag action routed from the sidebar.
+    pub pending_tag_action: Option<PendingTagAction>,
     /// Session Changes view data.
     pub session: SessionChangesState,
     /// Agent attribution and worktree pane cache.
@@ -899,7 +1080,9 @@ impl GitWorkspaceState {
             blame: BlameState::default(),
             blame_cache: LruCache::new(CACHE_CAPACITY),
             stash: StashState::default(),
+            reflog: ReflogState::default(),
             pending_stash_action: None,
+            pending_tag_action: None,
             session: SessionChangesState::default(),
             agent: AgentUiState::default(),
             pending_session_block: None,
@@ -960,6 +1143,9 @@ impl GitWorkspaceState {
 
     /// Switch to another repository: the Back stack no longer applies.
     pub fn switch_repo(&mut self, repo: RepositoryContext) {
+        if let Some(token) = self.graph.cancel.take() {
+            token.cancel();
+        }
         self.repo = repo;
         self.generation = self.generation.wrapping_add(1);
         self.back.clear();
@@ -981,6 +1167,7 @@ impl GitWorkspaceState {
         self.branch_compare = BranchCompareState::default();
         self.blame = BlameState::default();
         self.stash = StashState::default();
+        self.reflog = ReflogState::default();
         self.pending_stash_action = None;
         self.session = SessionChangesState::default();
         self.agent = AgentUiState::default();
@@ -991,6 +1178,27 @@ impl GitWorkspaceState {
         self.generation = self.generation.wrapping_add(1);
         let _ = self.repo.refresh();
         self.generation
+    }
+
+    /// Replace the active commit graph filter, reset paging/selection, and
+    /// bump the generation so stale pages are dropped.
+    pub fn set_graph_filter(&mut self, filter: GraphFilter) -> bool {
+        if self.graph.filter == filter {
+            return false;
+        }
+        if let Some(token) = self.graph.cancel.take() {
+            token.cancel();
+        }
+        self.graph = GraphState {
+            filter,
+            ..Default::default()
+        };
+        if let ViewState::Graph { selected, top, .. } = &mut self.view {
+            *selected = None;
+            *top = 0;
+        }
+        self.bump_generation();
+        true
     }
 
     /// Amend facts for the current repository generation, if loaded.
@@ -1055,6 +1263,7 @@ impl GitWorkspaceState {
             | ViewState::BranchCompare { scroll, .. }
             | ViewState::Blame { scroll, .. }
             | ViewState::Stash { scroll, .. }
+            | ViewState::Reflog { scroll, .. }
             | ViewState::SessionChanges { scroll, .. } => apply(scroll, delta),
             ViewState::Graph { top, .. } => apply(top, delta),
         }
@@ -1332,6 +1541,15 @@ impl GitWorkspaceState {
         generation: u64,
     ) {
         let oid = detail.commit.id.clone();
+        if self
+            .commit
+            .signature
+            .oid
+            .as_ref()
+            .is_some_and(|sig_oid| sig_oid != &oid)
+        {
+            self.commit.signature = SignatureState::default();
+        }
         self.commit_cache
             .insert((self.repo.root.clone(), oid.clone()), detail.clone());
         let previous = match &self.view {
@@ -2471,6 +2689,161 @@ impl GitWorkspaceState {
         }
     }
 
+    /// Selected Reflog entry, when the Reflog view has a selection.
+    pub fn selected_reflog_entry(&self) -> Option<&ReflogEntry> {
+        let ViewState::Reflog { selected, .. } = &self.view else {
+            return None;
+        };
+        selected.and_then(|index| self.reflog.entries.get(index))
+    }
+
+    /// Capture the selected Reflog entry's selector, identity, and index
+    /// before a reload clears the entry list.
+    pub fn capture_reflog_selection(&self) -> Option<ReflogSelection> {
+        let ViewState::Reflog {
+            selected: Some(index),
+            ..
+        } = &self.view
+        else {
+            return None;
+        };
+        let entry = self.reflog.entries.get(*index)?;
+        let newest = self
+            .reflog
+            .newest
+            .clone()
+            .or_else(|| self.reflog.entries.first().map(ReflogHead::from_entry));
+        Some(ReflogSelection {
+            index: *index,
+            selector: entry.selector.clone(),
+            sha: entry.sha.as_str().to_string(),
+            newest,
+        })
+    }
+
+    /// Restore the Reflog selection after a reload. When the reflog grew,
+    /// keep the selection's offset relative to the newest unchanged entry;
+    /// otherwise match by `(selector, sha)` and fall back to the old index.
+    pub fn restore_reflog_selection(&mut self, pending: Option<ReflogSelection>) {
+        if let Some(pending) = pending
+            && !self.reflog.entries.is_empty()
+        {
+            let len = self.reflog.entries.len();
+            let new_newest = self
+                .reflog
+                .newest
+                .clone()
+                .or_else(|| self.reflog.entries.first().map(ReflogHead::from_entry));
+            let grew = matches!(
+                (&pending.newest, &new_newest),
+                (Some(old), Some(new)) if old != new
+            );
+            let found = if grew {
+                pending.newest.as_ref().and_then(|old| {
+                    self.reflog
+                        .entries
+                        .iter()
+                        .position(|entry| ReflogHead::from_entry(entry) == *old)
+                        .map(|anchor| anchor + pending.index)
+                })
+            } else {
+                self.reflog.entries.iter().position(|entry| {
+                    entry.selector == pending.selector && entry.sha.as_str() == pending.sha
+                })
+            };
+            let index = found.unwrap_or(pending.index).min(len - 1);
+            if let ViewState::Reflog { selected, .. } = &mut self.view {
+                *selected = Some(index);
+            }
+        }
+        self.resolve_reflog_selection();
+    }
+
+    /// Append one reflog page, keeping the selectors core returned.
+    pub fn append_reflog_entries(&mut self, entries: Vec<ReflogEntry>) {
+        self.reflog.entries.extend(entries);
+    }
+
+    /// Default/repair the Reflog selection after entries load or change.
+    pub fn resolve_reflog_selection(&mut self) {
+        let len = self.reflog.entries.len();
+        let ViewState::Reflog {
+            selected, scroll, ..
+        } = &mut self.view
+        else {
+            return;
+        };
+        if len == 0 {
+            *selected = None;
+            *scroll = 0;
+            return;
+        }
+        let index = match *selected {
+            Some(index) if index < len => index,
+            Some(_) => len - 1,
+            None => 0,
+        };
+        *selected = Some(index);
+        if *scroll >= len {
+            *scroll = len - 1;
+        }
+    }
+
+    /// Clear a load-more error and request the next page without reloading
+    /// page 0.
+    pub fn retry_reflog_load_more(&mut self) {
+        self.reflog.error = None;
+        self.reflog.loading_more = false;
+        self.reflog.retry_load_more = true;
+    }
+
+    /// Move the Reflog selection by `delta` entries. Returns whether the
+    /// selection changed.
+    pub fn move_reflog_selection(&mut self, delta: isize) -> bool {
+        let len = self.reflog.entries.len();
+        if len == 0 {
+            return false;
+        }
+        let current = match &self.view {
+            ViewState::Reflog { selected, .. } => *selected,
+            _ => return false,
+        };
+        let next = match current {
+            Some(index) if delta < 0 => index.saturating_sub(delta.unsigned_abs()),
+            Some(index) if delta > 0 => (index + delta as usize).min(len - 1),
+            Some(index) => index,
+            None => 0,
+        };
+        if let ViewState::Reflog { selected, .. } = &mut self.view {
+            let changed = *selected != Some(next);
+            *selected = Some(next);
+            changed
+        } else {
+            false
+        }
+    }
+
+    /// Keep the selected Reflog entry inside the visible list window.
+    pub fn reveal_selected_reflog(&mut self, list_height: usize) {
+        if list_height == 0 {
+            return;
+        }
+        let ViewState::Reflog {
+            selected, scroll, ..
+        } = &mut self.view
+        else {
+            return;
+        };
+        let Some(index) = *selected else {
+            return;
+        };
+        if index < *scroll {
+            *scroll = index;
+        } else if index >= *scroll + list_height {
+            *scroll = index + 1 - list_height;
+        }
+    }
+
     /// Move the Changes selection by `delta` file rows. Returns whether the
     /// selection changed.
     pub fn move_selection(&mut self, delta: isize) -> bool {
@@ -2805,6 +3178,7 @@ mod tests {
                 refs: vec![],
                 head: Some(oid('c' as u32)),
                 has_more: true,
+                simplified: false,
             },
             false,
         );
@@ -2816,6 +3190,7 @@ mod tests {
                 refs: vec![],
                 head: Some(oid('c' as u32)),
                 has_more: false,
+                simplified: false,
             },
             false,
         );
@@ -2828,12 +3203,56 @@ mod tests {
                 refs: vec![],
                 head: Some(oid('c' as u32)),
                 has_more: false,
+                simplified: false,
             },
             false,
         );
         assert_eq!(stitched.rows, one_run.rows);
         assert_eq!(stitched.commits.len(), 3);
         assert!(!stitched.has_more);
+    }
+
+    #[test]
+    fn filtered_pages_reprune_parents_against_all_loaded_commits() {
+        let mut state = GraphState {
+            filter: GraphFilter {
+                author: Some("Bob".into()),
+                paths: vec![path("f1.txt")],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let page0 = CommitPage {
+            commits: vec![graph_commit('c', &['b'], "C")],
+            refs: vec![],
+            head: Some(oid('c' as u32)),
+            has_more: true,
+            simplified: true,
+        };
+        state.apply_page(1, 0, page0, false);
+        assert!(
+            state.commits[0].parents.is_empty(),
+            "a parent not loaded yet is pruned until it arrives"
+        );
+
+        let page1 = CommitPage {
+            commits: vec![graph_commit('b', &['a'], "B"), graph_commit('a', &[], "A")],
+            refs: vec![],
+            head: None,
+            has_more: false,
+            simplified: true,
+        };
+        state.apply_page(1, 1, page1, false);
+        assert_eq!(
+            state.commits[0].parents,
+            vec![oid('b' as u32)],
+            "a parent loaded on a later page reconnects"
+        );
+        assert_eq!(state.commits[1].parents, vec![oid('a' as u32)]);
+        assert!(state.commits[2].parents.is_empty());
+        assert_eq!(state.rows.len(), 3, "stays a connected chain");
+        assert!(state.rows.iter().all(|row| row.cells.len() <= 1));
+        assert!(state.builder.lane_count() <= 1);
     }
 
     #[test]
@@ -2844,6 +3263,7 @@ mod tests {
             refs: vec![],
             head: Some(oid('b' as u32)),
             has_more: false,
+            simplified: false,
         };
         state.graph.apply_page(1, 0, page, false);
         state.view = ViewState::Graph {
@@ -2867,6 +3287,7 @@ mod tests {
             refs: vec![],
             head: Some(oid('c' as u32)),
             has_more: false,
+            simplified: false,
         };
         state.graph.apply_page(2, 0, refresh, false);
         state.resolve_graph_selection();
@@ -2890,6 +3311,7 @@ mod tests {
             refs: vec![],
             head: Some(oid('d' as u32)),
             has_more: false,
+            simplified: false,
         };
         state.graph.apply_page(1, 0, page, false);
         state.view = ViewState::Graph {
@@ -2936,6 +3358,7 @@ mod tests {
                 refs: vec![],
                 head: None,
                 has_more: false,
+                simplified: false,
             },
             false,
         );
@@ -2963,6 +3386,8 @@ mod tests {
             additions: Some(1),
             deletions: Some(1),
             binary: false,
+            submodule: false,
+            submodule_commit_changed: false,
         };
         let mut state = GitWorkspaceState::new(repo("r", "main"));
         state.view = ViewState::Commit {
@@ -3070,6 +3495,8 @@ mod tests {
                 additions: Some(1),
                 deletions: Some(0),
                 binary: false,
+                submodule: false,
+                submodule_commit_changed: false,
             }],
             untracked: vec![],
             conflicted: vec![],
@@ -3267,6 +3694,8 @@ mod branch_compare_state_tests {
             additions: Some(1),
             deletions: Some(0),
             binary: false,
+            submodule: false,
+            submodule_commit_changed: false,
         }
     }
 
@@ -3533,5 +3962,35 @@ mod worktree_agent_canonical_tests {
             .insert(canonical.clone(), link.clone());
         assert_eq!(state.worktree_agent(&variant), Some(&link));
         assert_eq!(state.worktree_agent(&canonical), Some(&link));
+    }
+}
+
+#[cfg(test)]
+mod cancel_tests {
+    use super::*;
+
+    fn repo(name: &str) -> RepositoryContext {
+        RepositoryContext {
+            root: PathBuf::from("/tmp").join(name),
+            git_dir: PathBuf::from("/tmp").join(name).join(".git"),
+            head: Head::Branch("main".to_string()),
+            upstream: None,
+        }
+    }
+
+    #[test]
+    fn switching_repo_cancels_an_in_flight_graph_search() {
+        let mut state = GitWorkspaceState::with_view(
+            repo("first"),
+            ViewState::Graph {
+                selected: None,
+                top: 0,
+            },
+        );
+        let token = CancelToken::new();
+        state.graph.cancel = Some(token.clone());
+        state.switch_repo(repo("second"));
+        assert!(token.is_cancelled());
+        assert!(state.graph.cancel.is_none());
     }
 }

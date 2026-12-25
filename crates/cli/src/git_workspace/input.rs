@@ -15,6 +15,7 @@ pub enum Intent {
     Unstage,
     Commit,
     Discard,
+    Reset,
     KeepOurs,
     KeepTheirs,
     OpenEditor,
@@ -25,6 +26,8 @@ pub enum Intent {
     NewTab,
     Prune,
     History,
+    Reflog,
+    Filter,
     ViewFile,
     ToggleLine,
     SelectHunk,
@@ -69,6 +72,7 @@ pub fn map_input(input: PanelInput) -> Intent {
             Key::Char('u') => Intent::Unstage,
             Key::Char('c') => Intent::Commit,
             Key::Char('d') => Intent::Discard,
+            Key::Char('x') => Intent::Reset,
             // `a` stays SelectHunk here; on a conflicted row the pane treats
             // it as Mark resolved (hunk selection has no meaning there).
             Key::Char('o') => Intent::KeepOurs,
@@ -81,6 +85,8 @@ pub fn map_input(input: PanelInput) -> Intent {
             Key::Char('t') => Intent::NewTab,
             Key::Char('p') => Intent::Prune,
             Key::Char('h') => Intent::History,
+            Key::Char('g') => Intent::Reflog,
+            Key::Char('f') => Intent::Filter,
             Key::Char('v') => Intent::ViewFile,
             Key::Char(' ') => Intent::ToggleLine,
             Key::Char('a') => Intent::SelectHunk,
@@ -114,6 +120,7 @@ mod tests {
         assert_eq!(key('u'), Intent::Unstage);
         assert_eq!(key('c'), Intent::Commit);
         assert_eq!(key('d'), Intent::Discard);
+        assert_eq!(key('x'), Intent::Reset);
         assert_eq!(key('o'), Intent::KeepOurs);
         assert_eq!(key('O'), Intent::KeepTheirs);
         assert_eq!(key('e'), Intent::OpenEditor);
@@ -124,10 +131,11 @@ mod tests {
         assert_eq!(key('t'), Intent::NewTab);
         assert_eq!(key('p'), Intent::Prune);
         assert_eq!(key('h'), Intent::History);
+        assert_eq!(key('g'), Intent::Reflog);
+        assert_eq!(key('f'), Intent::Filter);
         assert_eq!(key('v'), Intent::ViewFile);
         assert_eq!(key(' '), Intent::ToggleLine);
         assert_eq!(key('a'), Intent::SelectHunk);
-        assert_eq!(key('x'), Intent::None);
     }
 
     #[test]

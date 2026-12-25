@@ -43,7 +43,7 @@ pub fn run_split_block(launch: &SplitRun<'_>) -> Option<String> {
         .arg("--")
         .arg(launch.program)
         .args(launch.args);
-    let output = command.output().ok()?;
+    let output = crate::spawn::output_with_txtbsy_retry(&mut command).ok()?;
     if !output.status.success() {
         return None;
     }

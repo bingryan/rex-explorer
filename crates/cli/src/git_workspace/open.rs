@@ -147,6 +147,7 @@ fn target_json(options: OpenOptions<'_>) -> Result<(Value, Option<Oid>, Option<R
             }
             target
         }
+        OpenView::Reflog => json!({ "kind": "reflog" }),
         OpenView::Commit => {
             let sha = validated_sha
                 .as_ref()
@@ -440,6 +441,42 @@ pub fn open_stash_action(
     )
 }
 
+/// Open or reuse the workspace and route a tag action to it. The sidebar
+/// never writes; the pane runs the tag dialogs and GitWriter jobs.
+pub fn open_tag_action(
+    session: &str,
+    repo: &Path,
+    name: &str,
+    sha: &str,
+    action: super::tag_action::TagAction,
+) -> Result<OpenOutput> {
+    let name = name.trim();
+    if name.is_empty() {
+        bail!("tag action requires a tag name");
+    }
+    let target = Oid::new(sha).map_err(|error| anyhow::anyhow!("invalid tag sha: {error}"))?;
+    open_internal(
+        session,
+        repo,
+        OpenOptions {
+            view: OpenView::Changes,
+            sha: None,
+            file: None,
+            side: OpenSide::Unstaged,
+            worktree: WorktreeOpen::default(),
+            branch: None,
+            block: None,
+        },
+        None,
+        Some(json!({
+            "kind": "tag",
+            "name": name,
+            "sha": target.as_str(),
+            "action": action.as_str(),
+        })),
+    )
+}
+
 /// Open or reuse the workspace and route a branch-management action to it.
 /// The sidebar never writes; the pane runs the dialogs and GitWriter jobs.
 pub fn open_branch_action(session: &str, repo: &Path, action: BranchAction) -> Result<OpenOutput> {
@@ -548,6 +585,7 @@ fn open_internal(
             OpenView::Changes => "changes",
             OpenView::FileDiff => "file-diff",
             OpenView::Graph => "graph",
+            OpenView::Reflog => "reflog",
             OpenView::Commit => "commit",
             OpenView::Worktrees => "worktrees",
             OpenView::Checkout => "checkout",
@@ -648,4 +686,26 @@ fn open_internal(
 pub fn run(session: &str, repo: &Path, options: OpenOptions<'_>) -> Result<()> {
     let output = open_internal(session, repo, options, None, None)?;
     crate::output::print_json(&output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reflog_view_targets_the_reflog_kind() {
+        let (target, sha, file) = target_json(OpenOptions {
+            view: OpenView::Reflog,
+            sha: None,
+            file: None,
+            side: OpenSide::Unstaged,
+            worktree: WorktreeOpen::default(),
+            branch: None,
+            block: None,
+        })
+        .unwrap();
+        assert_eq!(target, json!({ "kind": "reflog" }));
+        assert!(sha.is_none());
+        assert!(file.is_none());
+    }
 }

@@ -23,6 +23,8 @@ use rex_explorer_core::git::exec::CancelToken;
 use rex_explorer_core::git::history::FileHistoryPage;
 use rex_explorer_core::git::in_progress::detect as detect_in_progress;
 use rex_explorer_core::git::patch::{LineRef, PatchOp, PatchSource};
+use rex_explorer_core::git::reflog::{ReflogEntry, ReflogPage};
+use rex_explorer_core::git::refs::RefKind;
 use rex_explorer_core::git::repo::{Head, Oid, RepoPath, RepoStamp, RepositoryContext, discover};
 use rex_explorer_core::git::sync::{self, PullStrategy};
 
@@ -33,15 +35,19 @@ pub mod layer;
 pub mod open;
 pub mod ops;
 pub mod render;
+pub mod reset_action;
 pub mod socket;
 pub mod stash_action;
 pub mod state;
+pub mod tag_action;
 
 use state::{ChangesFilter, GitWorkspaceState, Side, ViewState};
 
 /// How often the pane re-runs the bounded status query while visible and
 /// showing a work-tree view (same interval as the sidebar's dirty marker).
 const STATUS_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+/// Reflog view page size.
+pub const REFLOG_PAGE_SIZE: usize = 200;
 
 fn view_needs_status(state: &GitWorkspaceState) -> bool {
     match &state.view {
@@ -82,6 +88,7 @@ pub enum OpenView {
     Changes,
     FileDiff,
     Graph,
+    Reflog,
     Commit,
     Worktrees,
     Checkout,
@@ -198,6 +205,11 @@ fn initial_view(
             selected: sha.map(Oid::new).transpose()?,
             top: 0,
         }),
+        OpenView::Reflog => Ok(ViewState::Reflog {
+            ref_name: "HEAD".to_string(),
+            selected: None,
+            scroll: 0,
+        }),
         OpenView::Commit => {
             let sha = sha.ok_or_else(|| anyhow::anyhow!("--view commit requires --sha"))?;
             let selected_file = file.map(RepoPath::new).transpose()?;
@@ -254,6 +266,11 @@ fn view_for_target(target: &socket::NavigateTarget) -> ViewState {
             selected: selected.clone(),
             top: 0,
         },
+        socket::NavigateTarget::Reflog { ref_name } => ViewState::Reflog {
+            ref_name: ref_name.clone(),
+            selected: None,
+            scroll: 0,
+        },
         socket::NavigateTarget::Commit { id } => ViewState::Commit {
             id: id.clone(),
             selected_file: None,
@@ -295,6 +312,11 @@ fn view_for_target(target: &socket::NavigateTarget) -> ViewState {
             index: *index,
             sha: sha.clone(),
             selected: None,
+            scroll: 0,
+        },
+        socket::NavigateTarget::Tag { target, .. } => ViewState::Commit {
+            id: target.clone(),
+            selected_file: None,
             scroll: 0,
         },
         socket::NavigateTarget::SessionChanges { .. } => ViewState::SessionChanges {
@@ -386,6 +408,18 @@ fn apply_navigate(
         }),
         _ => None,
     };
+    let pending_tag_action = match &nav.target {
+        socket::NavigateTarget::Tag {
+            name,
+            target,
+            action,
+        } => Some(state::PendingTagAction {
+            name: name.clone(),
+            target: target.clone(),
+            action: *action,
+        }),
+        _ => None,
+    };
     let target_view = view_for_target(&nav.target);
     if let socket::NavigateTarget::SessionChanges { block_id } = &nav.target {
         state.pending_session_block = Some(block_id.clone());
@@ -400,10 +434,16 @@ fn apply_navigate(
     if matches!(state.view, ViewState::Worktrees { .. }) {
         state.worktrees.generation = None;
     }
+    if let ViewState::Reflog { ref_name, .. } = &state.view
+        && state.reflog.ref_name.as_deref() != Some(ref_name.as_str())
+    {
+        state.reflog = state::ReflogState::default();
+    }
     state.pending_file_diff = None;
     state.pending_checkout = pending_checkout;
     state.pending_branch_action = pending_branch_action;
     state.pending_stash_action = pending_stash_action;
+    state.pending_tag_action = pending_tag_action;
     if let Some(path) = pending {
         let generation = state.bump_generation();
         state.pending_file_diff = Some(state::PendingFileDiff { path, generation });
@@ -2187,6 +2227,255 @@ fn perform_sync_action(
     }
 }
 
+/// Selected file path carried by a view, used to prefill the Graph path filter.
+fn selected_file_in_view(view: &ViewState) -> Option<RepoPath> {
+    match view {
+        ViewState::Changes {
+            selected: Some((_, path)),
+            ..
+        } => Some(path.clone()),
+        ViewState::FileDiff { path, .. } => Some(path.clone()),
+        ViewState::Commit {
+            selected_file: Some(path),
+            ..
+        } => Some(path.clone()),
+        ViewState::Compare {
+            selected: Some(path),
+            ..
+        } => Some(path.clone()),
+        ViewState::History { path, .. } => Some(path.clone()),
+        ViewState::Blob { path, .. } => Some(path.clone()),
+        ViewState::BranchCompare {
+            selected_file: Some(path),
+            ..
+        } => Some(path.clone()),
+        ViewState::Blame { path, .. } => Some(path.clone()),
+        ViewState::Stash {
+            selected: Some((_, path)),
+            ..
+        } => Some(path.clone()),
+        ViewState::SessionChanges {
+            selected: Some(path),
+            ..
+        } => Some(path.clone()),
+        _ => None,
+    }
+}
+
+fn previous_view_file(state: &GitWorkspaceState) -> Option<RepoPath> {
+    state.back.last().and_then(selected_file_in_view)
+}
+
+fn perform_graph_filter_action(
+    state: &mut GitWorkspaceState,
+    action: render::GraphFilterAction,
+) -> bool {
+    let mut filter = state.graph.filter.clone();
+    match action {
+        render::GraphFilterAction::RemoveAuthor => filter.author = None,
+        render::GraphFilterAction::RemovePath(index) => {
+            if index >= filter.paths.len() {
+                return false;
+            }
+            filter.paths.remove(index);
+        }
+        render::GraphFilterAction::RemoveSince => filter.since = None,
+        render::GraphFilterAction::RemoveUntil => filter.until = None,
+        render::GraphFilterAction::RemovePickaxe => filter.pickaxe = None,
+        render::GraphFilterAction::Clear => filter = state::GraphFilter::default(),
+    }
+    state.set_graph_filter(filter)
+}
+
+/// Whether the signature already loaded for `target` can be reused. Signature
+/// validity depends only on the immutable commit oid, not the generation.
+fn signature_cached(state: &GitWorkspaceState, target: &Oid) -> bool {
+    state.commit.signature.oid.as_ref() == Some(target) && state.commit.signature.status.is_some()
+}
+
+fn cancel_graph_search(state: &mut GitWorkspaceState) -> bool {
+    let Some(token) = state.graph.cancel.take() else {
+        return false;
+    };
+    state.graph.hidden_cancel = false;
+    token.cancel();
+    true
+}
+
+/// Cancel an in-flight filtered graph page when the Graph view is no longer
+/// showing. The cancellation is silent: hiding the view never shows the
+/// user-cancelled "Search cancelled" state or discards the first page's
+/// pending generation. Unfiltered pages are fast and left to complete.
+fn cancel_graph_when_hidden(
+    state: &mut GitWorkspaceState,
+    submitted_graph: &mut Option<(u64, usize)>,
+) {
+    if matches!(state.view, ViewState::Graph { .. }) {
+        return;
+    }
+    if !state.graph.filter.is_active() {
+        return;
+    }
+    if let Some(token) = state.graph.cancel.take() {
+        token.cancel();
+        state.graph.hidden_cancel = true;
+    }
+    if submitted_graph.is_some() {
+        state.graph.loading = false;
+        state.graph.loading_more = false;
+    }
+}
+
+/// Apply one background GraphPage result, returning whether to redraw.
+fn apply_graph_page_result(
+    state: &mut GitWorkspaceState,
+    submitted_graph: &mut Option<(u64, usize)>,
+    generation: u64,
+    repo_root: &Path,
+    skip: usize,
+    result: Result<(rex_explorer_core::git::commit::CommitPage, bool), ops::GraphPageError>,
+) -> bool {
+    let submitted = *submitted_graph == Some((generation, skip));
+    if submitted {
+        *submitted_graph = None;
+    }
+    if generation != state.generation || repo_root != state.repo.root {
+        return false;
+    }
+    match result {
+        Ok((page, shallow)) => {
+            let simplified = page.simplified;
+            state.graph.apply_page(generation, skip, page, shallow);
+            state.graph.simplified = simplified;
+            if skip == 0 {
+                state.graph.loading = false;
+                state.resolve_graph_selection();
+            } else {
+                state.graph.loading_more = false;
+            }
+            if state
+                .graph_search
+                .as_ref()
+                .is_some_and(|search| search.pending)
+                && matches!(state.view, ViewState::Graph { .. })
+            {
+                let initial = state
+                    .graph_search
+                    .as_ref()
+                    .is_some_and(|search| search.cursor.is_none());
+                let now = Instant::now();
+                if advance_graph_search(state, initial, now) {
+                    let (rows, _) = crate::viewer::terminal_size().unwrap_or((24, 80));
+                    state.reveal_selected_graph(render::graph_list_height(rows));
+                }
+            }
+            true
+        }
+        Err(ops::GraphPageError::Cancelled) => {
+            if !submitted {
+                return false;
+            }
+            let hidden = std::mem::take(&mut state.graph.hidden_cancel);
+            state.graph.cancel = None;
+            if skip == 0 {
+                state.graph.loading = false;
+            } else {
+                state.graph.loading_more = false;
+            }
+            if hidden {
+                return true;
+            }
+            state.graph.paused = true;
+            state.graph.paused_at = Some(generation);
+            state.graph.cancelled = true;
+            state.graph.retry_load_more = false;
+            if let Some(search) = &mut state.graph_search {
+                search.pending = false;
+            }
+            true
+        }
+        Err(ops::GraphPageError::Failed(error)) => {
+            state.graph.cancel = None;
+            state.graph.hidden_cancel = false;
+            state.graph.paused = false;
+            state.graph.paused_at = None;
+            state.graph.retry_load_more = false;
+            if skip == 0 {
+                state.graph.loading = false;
+                state.graph.generation = Some(generation);
+                state.graph.cancelled = false;
+            } else {
+                state.graph.loading_more = false;
+            }
+            state.graph.error = Some(error);
+            if let Some(search) = &mut state.graph_search {
+                search.pending = false;
+            }
+            true
+        }
+    }
+}
+
+/// Clear the paused-after-cancel latch once a refresh, filter change, or repo
+/// switch bumps the generation past the one that was cancelled. A first-page
+/// cancel has no latched `generation`, so `paused_at` keeps the latch held
+/// until the user actually moves on.
+fn sync_graph_generation(state: &mut GitWorkspaceState) {
+    if state.graph.generation != Some(state.generation) {
+        let user_paused = state
+            .graph
+            .paused_at
+            .is_some_and(|paused_at| state.generation == paused_at);
+        if !user_paused {
+            state.graph.paused = false;
+            state.graph.paused_at = None;
+            state.graph.retry_load_more = false;
+        }
+    }
+}
+
+/// Skip offset for the next automatic or requested graph page, if any.
+fn graph_want_skip(state: &GitWorkspaceState, size: Option<(usize, usize)>) -> Option<usize> {
+    if state.graph.paused {
+        return None;
+    }
+    if state.graph.generation != Some(state.generation) {
+        return Some(0);
+    }
+    if state.graph.retry_load_more {
+        return Some(state.graph.commits.len());
+    }
+    if !(state.graph.has_more && !state.graph.loading_more && state.graph.error.is_none()) {
+        return None;
+    }
+    let search_pending = state
+        .graph_search
+        .as_ref()
+        .is_some_and(|search| search.pending);
+    let top = match &state.view {
+        ViewState::Graph { top, .. } => *top,
+        _ => 0,
+    };
+    let near_end = list_near_end(size, render::graph_list_height, top, state.graph.rows.len());
+    if (search_pending && state.graph.commits.len() < 2000) || near_end {
+        Some(state.graph.commits.len())
+    } else {
+        None
+    }
+}
+
+/// Clicking `Load more` after a cancelled search resumes loading once.
+fn resume_graph_load_more(state: &mut GitWorkspaceState) -> bool {
+    if !(state.graph.paused || state.graph.cancelled) {
+        return false;
+    }
+    state.graph.paused = false;
+    state.graph.paused_at = None;
+    state.graph.cancelled = false;
+    state.graph.retry_load_more = true;
+    true
+}
+
 fn perform_graph_action(
     state: &mut GitWorkspaceState,
     action: render::GraphAction,
@@ -2209,6 +2498,7 @@ fn perform_graph_action(
             });
             true
         }
+        render::GraphAction::Reflog => open_reflog_view(state),
         render::GraphAction::Compare => false,
         render::GraphAction::NewBranch => false,
         render::GraphAction::CopySha => {
@@ -2432,6 +2722,7 @@ fn perform_commit_action(
         | render::CommitAction::CherryPick
         | render::CommitAction::Checkout
         | render::CommitAction::Amend
+        | render::CommitAction::Reset
         | render::CommitAction::NewBranch => false,
     }
 }
@@ -2452,6 +2743,91 @@ fn refuse_in_progress_action(state: &mut GitWorkspaceState, now: Instant) -> boo
         format!("{} in progress; {next}", operation.kind.command()),
         now,
     );
+    true
+}
+
+/// The commit selected in the Graph or open in Commit Detail, with its
+/// subject for the reset dialogs.
+fn reset_target_for_view(state: &GitWorkspaceState) -> Option<(Oid, String)> {
+    match &state.view {
+        ViewState::Graph { .. } => state
+            .selected_graph_commit()
+            .map(|commit| (commit.id.clone(), commit.subject.clone())),
+        ViewState::Commit { .. } => state
+            .commit
+            .detail
+            .as_ref()
+            .map(|detail| (detail.commit.id.clone(), detail.commit.subject.clone())),
+        _ => None,
+    }
+}
+
+fn start_reset_dialog(
+    state: &mut GitWorkspaceState,
+    dialog_tx: &std::sync::mpsc::Sender<ops::DialogOutcome>,
+    session: &str,
+    oid: Oid,
+    subject: String,
+    now: Instant,
+) -> bool {
+    if refuse_in_progress_action(state, now) {
+        return true;
+    }
+    let job = ops::DialogJob::Reset {
+        repo: state.repo.clone(),
+        oid,
+        subject,
+    };
+    let _ = ops::start_dialog(state, dialog_tx, session, job, now);
+    true
+}
+
+/// `x`: reset the current branch to the selected commit (Graph) or the
+/// commit shown in Commit Detail.
+fn perform_reset_action(
+    state: &mut GitWorkspaceState,
+    dialog_tx: &std::sync::mpsc::Sender<ops::DialogOutcome>,
+    session: &str,
+    now: Instant,
+) -> bool {
+    let Some((oid, subject)) = reset_target_for_view(state) else {
+        return false;
+    };
+    start_reset_dialog(state, dialog_tx, session, oid, subject, now)
+}
+
+/// Open the Commit row native menu (Graph right-click or `m`).
+fn open_commit_menu(
+    state: &mut GitWorkspaceState,
+    dialog_tx: &std::sync::mpsc::Sender<ops::DialogOutcome>,
+    session: &str,
+    now: Instant,
+) -> bool {
+    let Some((oid, subject)) = reset_target_for_view(state) else {
+        return false;
+    };
+    let job = ops::DialogJob::CommitMenu {
+        repo: state.repo.clone(),
+        oid,
+        subject,
+    };
+    let _ = ops::start_dialog(state, dialog_tx, session, job, now);
+    true
+}
+
+/// Open the tag action menu (push / delete / copy) for a tag chip.
+fn open_tag_menu(
+    state: &mut GitWorkspaceState,
+    dialog_tx: &std::sync::mpsc::Sender<ops::DialogOutcome>,
+    session: &str,
+    name: &str,
+    now: Instant,
+) -> bool {
+    let job = ops::DialogJob::TagMenu {
+        repo: state.repo.clone(),
+        name: name.to_string(),
+    };
+    let _ = ops::start_dialog(state, dialog_tx, session, job, now);
     true
 }
 
@@ -2534,6 +2910,9 @@ fn perform_commit_git_action(
             let _ = ops::start_dialog(state, dialog_tx, session, job, now);
             true
         }
+        render::CommitAction::Reset => {
+            start_reset_dialog(state, dialog_tx, session, oid, subject, now)
+        }
         render::CommitAction::NewBranch => {
             let job = ops::DialogJob::CreateBranch {
                 repo: state.repo.clone(),
@@ -2586,6 +2965,216 @@ fn perform_stash_action(
             true
         }
     }
+}
+
+/// Apply a loaded Reflog page. Returns `true` when the reflog changed
+/// between pages and the view must reload from page 0.
+fn apply_reflog_page(
+    state: &mut GitWorkspaceState,
+    generation: u64,
+    skip: usize,
+    page: ReflogPage,
+) -> bool {
+    state.reflog.answered_pages.insert(skip);
+    if skip == 0 {
+        let pending = state.reflog.pending_selection.take();
+        let has_more = page.has_more && !page.entries.is_empty();
+        state.reflog.entries = page.entries;
+        state.reflog.has_more = has_more;
+        state.reflog.reason = page.reason;
+        state.reflog.note = page.note;
+        state.reflog.newest = page.newest;
+        state.reflog.loading = false;
+        state.reflog.loading_more = false;
+        state.reflog.error = None;
+        state.reflog.generation = Some(generation);
+        state.restore_reflog_selection(pending);
+        let (rows, _) = crate::viewer::terminal_size().unwrap_or((24, 80));
+        state.reveal_selected_reflog(render::reflog_list_height(rows));
+        return false;
+    }
+    if state.reflog.newest.is_none() || page.newest != state.reflog.newest {
+        return true;
+    }
+    if page.entries.is_empty() {
+        state.reflog.has_more = false;
+        state.reflog.loading_more = false;
+        state.reflog.note = page.note;
+        state.reflog.error = None;
+        state.reflog.generation = Some(generation);
+        return false;
+    }
+    state.append_reflog_entries(page.entries);
+    state.reflog.has_more = page.has_more;
+    state.reflog.note = page.note;
+    state.reflog.loading_more = false;
+    state.reflog.error = None;
+    state.reflog.generation = Some(generation);
+    state.resolve_reflog_selection();
+    false
+}
+
+/// Push the Reflog view for HEAD (Graph toolbar link and `g`).
+fn open_reflog_view(state: &mut GitWorkspaceState) -> bool {
+    state.reflog = state::ReflogState::default();
+    state.push_view(ViewState::Reflog {
+        ref_name: "HEAD".to_string(),
+        selected: None,
+        scroll: 0,
+    });
+    true
+}
+
+/// Open the Reflog row native menu (`m` or right-click).
+fn open_reflog_menu(
+    state: &mut GitWorkspaceState,
+    dialog_tx: &std::sync::mpsc::Sender<ops::DialogOutcome>,
+    session: &str,
+    now: Instant,
+) -> bool {
+    let Some(entry) = state.selected_reflog_entry().cloned() else {
+        return false;
+    };
+    let job = ops::DialogJob::ReflogMenu { entry };
+    let _ = ops::start_dialog(state, dialog_tx, session, job, now);
+    true
+}
+
+/// Open the Reflog ref picker (header `HEAD ▾` link).
+fn open_reflog_ref_picker(
+    state: &mut GitWorkspaceState,
+    dialog_tx: &std::sync::mpsc::Sender<ops::DialogOutcome>,
+    session: &str,
+    now: Instant,
+) -> bool {
+    let ViewState::Reflog { ref_name, .. } = &state.view else {
+        return false;
+    };
+    let current_ref = ref_name.clone();
+    let job = ops::DialogJob::ReflogRefPicker {
+        repo: state.repo.clone(),
+        current_ref,
+    };
+    let _ = ops::start_dialog(state, dialog_tx, session, job, now);
+    true
+}
+
+/// Existing dialog flow job for a Reflog row action that writes (Create
+/// branch / Checkout detached / Reset). Read-only and Copy SHA return None.
+fn reflog_action_job(
+    state: &GitWorkspaceState,
+    entry: &ReflogEntry,
+    action: render::ReflogAction,
+) -> Option<ops::DialogJob> {
+    let repo = state.repo.clone();
+    match action {
+        render::ReflogAction::CreateBranch => Some(ops::DialogJob::CreateBranch {
+            repo,
+            source: BranchSource::Commit(entry.sha.clone()),
+        }),
+        render::ReflogAction::Checkout => Some(ops::DialogJob::CheckoutDetached {
+            repo,
+            oid: entry.sha.clone(),
+            subject: entry.subject.clone(),
+        }),
+        render::ReflogAction::Reset => Some(ops::DialogJob::Reset {
+            repo,
+            oid: entry.sha.clone(),
+            subject: entry.subject.clone(),
+        }),
+        _ => None,
+    }
+}
+
+fn reflog_row_action_allowed(entry: &ReflogEntry, action: render::ReflogAction) -> bool {
+    entry.exists || action == render::ReflogAction::CopySha
+}
+
+/// Run one Reflog row action against `entry`, reusing the existing branch,
+/// checkout, and reset dialog flows.
+#[allow(clippy::too_many_arguments)]
+fn perform_reflog_entry_action(
+    state: &mut GitWorkspaceState,
+    dialog_tx: &std::sync::mpsc::Sender<ops::DialogOutcome>,
+    session: &str,
+    clipboard: &ops::ClipboardWorker,
+    entry: &ReflogEntry,
+    action: render::ReflogAction,
+    now: Instant,
+) -> bool {
+    if !reflog_row_action_allowed(entry, action) {
+        return false;
+    }
+    match action {
+        render::ReflogAction::CopySha => {
+            clipboard.submit(entry.sha.as_str().to_string());
+            false
+        }
+        render::ReflogAction::OpenCommit => {
+            if !entry.exists {
+                return false;
+            }
+            state.commit = state::CommitViewState::default();
+            state.commit.loading = true;
+            state.push_view(ViewState::Commit {
+                id: entry.sha.clone(),
+                selected_file: None,
+                scroll: 0,
+            });
+            true
+        }
+        render::ReflogAction::CreateBranch => {
+            if !entry.exists {
+                return false;
+            }
+            let Some(job) = reflog_action_job(state, entry, action) else {
+                return false;
+            };
+            let _ = ops::start_dialog(state, dialog_tx, session, job, now);
+            true
+        }
+        render::ReflogAction::Checkout => {
+            if !entry.exists {
+                return false;
+            }
+            if refuse_in_progress_action(state, now) {
+                return true;
+            }
+            let Some(job) = reflog_action_job(state, entry, action) else {
+                return false;
+            };
+            let _ = ops::start_dialog(state, dialog_tx, session, job, now);
+            true
+        }
+        render::ReflogAction::Reset => {
+            if !entry.exists {
+                return false;
+            }
+            if refuse_in_progress_action(state, now) {
+                return true;
+            }
+            let Some(job) = reflog_action_job(state, entry, action) else {
+                return false;
+            };
+            let _ = ops::start_dialog(state, dialog_tx, session, job, now);
+            true
+        }
+    }
+}
+
+/// Run a Reflog row action for the selected entry (buttons, Enter, `y`).
+fn perform_reflog_action(
+    state: &mut GitWorkspaceState,
+    dialog_tx: &std::sync::mpsc::Sender<ops::DialogOutcome>,
+    session: &str,
+    clipboard: &ops::ClipboardWorker,
+    action: render::ReflogAction,
+    now: Instant,
+) -> bool {
+    let Some(entry) = state.selected_reflog_entry().cloned() else {
+        return false;
+    };
+    perform_reflog_entry_action(state, dialog_tx, session, clipboard, &entry, action, now)
 }
 
 fn perform_checkout_branch(
@@ -3137,6 +3726,7 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
     let mut loaded_diff: Option<DiffKey> = None;
     let mut submitted_graph: Option<(u64, usize)> = None;
     let mut submitted_commit: Option<(u64, Oid)> = None;
+    let mut submitted_signature: Option<Oid> = None;
     let mut submitted_compare: Option<(u64, Oid, CompareTarget)> = None;
     let mut submitted_operation: Option<u64> = None;
     let mut submitted_amend: Option<u64> = None;
@@ -3147,6 +3737,7 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
     let mut submitted_blame: Option<(u64, Option<Oid>, RepoPath)> = None;
     let mut blame_cancel: Option<CancelToken> = None;
     let mut submitted_stash: Option<(u64, usize)> = None;
+    let mut submitted_reflog: Option<(u64, String, usize)> = None;
     let mut submitted_agent: Option<(u64, PathBuf)> = None;
     let mut submitted_session: Option<(u64, Option<String>, String)> = None;
     let mut submitted_session_diff: Option<(u64, Oid, RepoPath)> = None;
@@ -3315,6 +3906,14 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                 }
             }
         }
+        match &state.view {
+            ViewState::Commit { id, .. } => reader.set_commit_target(Some(id.clone())),
+            _ => {
+                reader.set_commit_target(None);
+                submitted_commit = None;
+                submitted_signature = None;
+            }
+        }
         if matches!(state.view, ViewState::Commit { .. }) {
             let target_id = match &state.view {
                 ViewState::Commit { id, .. } => Some(id.clone()),
@@ -3364,9 +3963,28 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                         repo: state.repo.clone(),
                         oid: target_id.clone(),
                     }) {
-                        submitted_commit = Some((generation, target_id));
+                        submitted_commit = Some((generation, target_id.clone()));
                         state.commit.loading = true;
                         state.commit.error = None;
+                        query_redraw = true;
+                    }
+                }
+                if !signature_cached(&state, &target_id)
+                    && submitted_signature.as_ref() != Some(&target_id)
+                {
+                    let generation = state.generation;
+                    if reader.submit(ops::ReadJob::CommitSignature {
+                        generation,
+                        repo: state.repo.clone(),
+                        oid: target_id.clone(),
+                    }) {
+                        submitted_signature = Some(target_id.clone());
+                        if state.commit.signature.oid.as_ref() != Some(&target_id) {
+                            state.commit.signature = state::SignatureState::default();
+                        }
+                        state.commit.signature.oid = Some(target_id);
+                        state.commit.signature.loading = true;
+                        state.commit.signature.generation = None;
                         query_redraw = true;
                     }
                 }
@@ -3660,36 +4278,109 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
             state.worktrees.error = None;
             query_redraw = true;
         }
+        if let ViewState::Reflog { ref_name, .. } = &state.view {
+            let ref_name = ref_name.clone();
+            let active_key_matches =
+                submitted_reflog
+                    .as_ref()
+                    .is_some_and(|(generation, submitted_ref, skip)| {
+                        *generation == state.generation && submitted_ref == &ref_name && *skip == 0
+                    });
+            let needs_reset = state.reflog.ref_name.as_deref() != Some(ref_name.as_str())
+                || state.reflog.generation != Some(state.generation);
+            if needs_reset && !active_key_matches {
+                let pending_selection =
+                    if state.reflog.ref_name.as_deref() == Some(ref_name.as_str()) {
+                        state
+                            .capture_reflog_selection()
+                            .or_else(|| state.reflog.pending_selection.clone())
+                    } else {
+                        None
+                    };
+                state.reflog = state::ReflogState {
+                    ref_name: Some(ref_name.clone()),
+                    loading: true,
+                    pending_selection,
+                    ..Default::default()
+                };
+                query_redraw = true;
+            }
+            if state.reflog.ref_name.as_deref() == Some(ref_name.as_str()) && state.reflog.loading {
+                let key = (state.generation, ref_name.clone(), 0);
+                if submitted_reflog.as_ref() != Some(&key)
+                    && reader.submit(ops::ReadJob::ReflogPage {
+                        generation: state.generation,
+                        repo: state.repo.clone(),
+                        ref_name: ref_name.clone(),
+                        skip: 0,
+                        limit: REFLOG_PAGE_SIZE,
+                    })
+                {
+                    submitted_reflog = Some(key);
+                    query_redraw = true;
+                }
+            } else if state.reflog.ref_name.as_deref() == Some(ref_name.as_str())
+                && state.reflog.generation == Some(state.generation)
+                && state.reflog.has_more
+                && !state.reflog.loading_more
+                && state.reflog.error.is_none()
+            {
+                let scroll = match &state.view {
+                    ViewState::Reflog { scroll, .. } => *scroll,
+                    _ => 0,
+                };
+                let near_end = state.reflog.retry_load_more
+                    || list_near_end(
+                        crate::viewer::terminal_size(),
+                        render::reflog_list_height,
+                        scroll,
+                        state.reflog.entries.len(),
+                    );
+                if near_end {
+                    let skip = state.reflog.entries.len();
+                    let key = (state.generation, ref_name.clone(), skip);
+                    if submitted_reflog.as_ref() != Some(&key)
+                        && !state.reflog.answered_pages.contains(&skip)
+                        && reader.submit(ops::ReadJob::ReflogPage {
+                            generation: state.generation,
+                            repo: state.repo.clone(),
+                            ref_name: ref_name.clone(),
+                            skip,
+                            limit: REFLOG_PAGE_SIZE,
+                        })
+                    {
+                        submitted_reflog = Some(key);
+                        state.reflog.loading_more = true;
+                        state.reflog.retry_load_more = false;
+                        query_redraw = true;
+                    }
+                }
+            }
+            if state.reflog.generation == Some(state.generation)
+                && state.reflog.ref_name.as_deref() == Some(ref_name.as_str())
+                && !state.reflog.loading
+            {
+                state.resolve_reflog_selection();
+            }
+        }
+        cancel_graph_when_hidden(&mut state, &mut submitted_graph);
+        if matches!(state.view, ViewState::Graph { .. }) {
+            sync_graph_generation(&mut state);
+        }
+        if matches!(state.view, ViewState::Graph { .. })
+            && submitted_graph.is_some_and(|(generation, _)| generation != state.generation)
+        {
+            if let Some(token) = state.graph.cancel.take() {
+                token.cancel();
+            }
+            submitted_graph = None;
+        }
         if matches!(state.view, ViewState::Graph { .. }) && submitted_graph.is_none() {
             let search_pending = state
                 .graph_search
                 .as_ref()
                 .is_some_and(|search| search.pending);
-            let want_skip = if state.graph.generation != Some(state.generation) {
-                Some(0usize)
-            } else if state.graph.has_more
-                && !state.graph.loading_more
-                && state.graph.error.is_none()
-            {
-                let top = match &state.view {
-                    ViewState::Graph { top, .. } => *top,
-                    _ => 0,
-                };
-                let total = state.graph.rows.len();
-                let near_end = list_near_end(
-                    crate::viewer::terminal_size(),
-                    render::graph_list_height,
-                    top,
-                    total,
-                );
-                if (search_pending && state.graph.commits.len() < 2000) || near_end {
-                    Some(state.graph.commits.len())
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
+            let want_skip = graph_want_skip(&state, crate::viewer::terminal_size());
             if let Some(skip) = want_skip {
                 let limit = if skip > 0 && search_pending {
                     2000usize.saturating_sub(state.graph.commits.len()).min(200)
@@ -3697,14 +4388,24 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                     200
                 };
                 let generation = state.generation;
+                let filter = state.graph.filter.clone();
+                let cancel = CancelToken::new();
                 if reader.submit(ops::ReadJob::GraphPage {
                     generation,
                     repo: state.repo.clone(),
                     skip,
                     limit,
+                    filter,
+                    cancel: cancel.clone(),
                 }) {
+                    state.graph.cancel = Some(cancel);
+                    state.graph.cancelled = false;
+                    state.graph.hidden_cancel = false;
+                    state.graph.retry_load_more = false;
                     if skip == 0 {
                         state.graph.loading = true;
+                        state.graph.paused = false;
+                        state.graph.paused_at = None;
                         state.graph.error = None;
                     } else {
                         state.graph.loading_more = true;
@@ -3796,51 +4497,52 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                     skip,
                     result,
                 } => {
-                    if submitted_graph == Some((generation, skip)) {
-                        submitted_graph = None;
+                    if apply_graph_page_result(
+                        &mut state,
+                        &mut submitted_graph,
+                        generation,
+                        &repo_root,
+                        skip,
+                        result,
+                    ) {
+                        query_redraw = true;
+                    }
+                }
+                ops::ReadResult::ReflogPage {
+                    generation,
+                    repo_root,
+                    ref_name,
+                    skip,
+                    result,
+                } => {
+                    if submitted_reflog.as_ref() == Some(&(generation, ref_name.clone(), skip)) {
+                        submitted_reflog = None;
                     }
                     if generation != state.generation || repo_root != state.repo.root {
                         continue;
                     }
+                    if !matches!(
+                        &state.view,
+                        ViewState::Reflog { ref_name: current, .. } if current == &ref_name
+                    ) || state.reflog.ref_name.as_deref() != Some(ref_name.as_str())
+                    {
+                        continue;
+                    }
                     match result {
-                        Ok((page, shallow)) => {
-                            state.graph.apply_page(generation, skip, page, shallow);
-                            if skip == 0 {
-                                state.graph.loading = false;
-                                state.resolve_graph_selection();
-                            } else {
-                                state.graph.loading_more = false;
-                            }
-                            if state
-                                .graph_search
-                                .as_ref()
-                                .is_some_and(|search| search.pending)
-                                && matches!(state.view, ViewState::Graph { .. })
-                            {
-                                let initial = state
-                                    .graph_search
-                                    .as_ref()
-                                    .is_some_and(|search| search.cursor.is_none());
-                                let now = Instant::now();
-                                if advance_graph_search(&mut state, initial, now) {
-                                    let (rows, _) =
-                                        crate::viewer::terminal_size().unwrap_or((24, 80));
-                                    state.reveal_selected_graph(render::graph_list_height(rows));
-                                }
+                        Ok(page) => {
+                            if apply_reflog_page(&mut state, generation, skip, page) {
+                                state.bump_generation();
                             }
                             query_redraw = true;
                         }
                         Err(error) => {
                             if skip == 0 {
-                                state.graph.loading = false;
-                                state.graph.generation = Some(generation);
+                                state.reflog.loading = false;
+                                state.reflog.generation = Some(generation);
                             } else {
-                                state.graph.loading_more = false;
+                                state.reflog.loading_more = false;
                             }
-                            state.graph.error = Some(error);
-                            if let Some(search) = &mut state.graph_search {
-                                search.pending = false;
-                            }
+                            state.reflog.error = Some(error);
                             query_redraw = true;
                         }
                     }
@@ -3905,6 +4607,29 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                             query_redraw = true;
                         }
                     }
+                }
+                ops::ReadResult::CommitSignature {
+                    generation: _generation,
+                    repo_root,
+                    oid,
+                    result,
+                } => {
+                    if submitted_signature.as_ref() == Some(&oid) {
+                        submitted_signature = None;
+                    }
+                    if repo_root != state.repo.root {
+                        continue;
+                    }
+                    if !matches!(&state.view, ViewState::Commit { id, .. } if id == &oid) {
+                        continue;
+                    }
+                    state.commit.signature = state::SignatureState {
+                        oid: Some(oid),
+                        loading: false,
+                        status: Some(result),
+                        generation: Some(state.generation),
+                    };
+                    query_redraw = true;
                 }
                 ops::ReadResult::AmendStatus {
                     generation,
@@ -4404,6 +5129,20 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
             let _ = ops::start_dialog(&mut state, &dialog_tx, &session, job, Instant::now());
             query_redraw = true;
         }
+        if let Some(pending) = state.pending_tag_action.clone()
+            && !state.op.dialog_open
+            && !state.op.running
+        {
+            state.pending_tag_action = None;
+            let job = ops::DialogJob::TagAction {
+                repo: state.repo.clone(),
+                name: pending.name,
+                target: pending.target,
+                action: pending.action,
+            };
+            let _ = ops::start_dialog(&mut state, &dialog_tx, &session, job, Instant::now());
+            query_redraw = true;
+        }
         clear_pending_worktree_outside_worktrees(&state, &mut pending_worktree);
         if !state.op.dialog_open
             && !state.op.running
@@ -4591,7 +5330,27 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
         }
         while let Ok(outcome) = dialog_rx.try_recv() {
             let now = Instant::now();
-            ops::finish_dialog_with_session(&mut state, outcome, &writer, &session, now);
+            match outcome {
+                ops::DialogOutcome::ReflogMenu { entry, action } => {
+                    state.op.dialog_open = false;
+                    state.op.last_result = None;
+                    state.op.result_at = None;
+                    if let Some(action) = action {
+                        let _ = perform_reflog_entry_action(
+                            &mut state, &dialog_tx, &session, &clipboard, &entry, action, now,
+                        );
+                    }
+                }
+                ops::DialogOutcome::CopyTagName { name } => {
+                    state.op.dialog_open = false;
+                    state.op.last_result = None;
+                    state.op.result_at = None;
+                    clipboard.submit_named(name.clone(), name);
+                }
+                other => {
+                    ops::finish_dialog_with_session(&mut state, other, &writer, &session, now);
+                }
+            }
             if state
                 .graph_search
                 .as_ref()
@@ -4794,7 +5553,11 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                             }
                         } else if render::footer_cancel_at(&state, cols, rows, click.row, click.col)
                         {
-                            redraw = ops::cancel_running(&mut state);
+                            redraw = if ops::cancel_running(&mut state) {
+                                true
+                            } else {
+                                cancel_graph_search(&mut state)
+                            };
                         } else if let Some(action) =
                             render::banner_action_at(&state, cols, click.row, click.col)
                         {
@@ -4949,7 +5712,14 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                                 redraw = true;
                             }
                         } else if matches!(state.view, ViewState::Graph { .. }) {
-                            if let Some(action) =
+                            if render::graph_load_more_at(&state, cols, rows, click.row, click.col)
+                            {
+                                redraw = resume_graph_load_more(&mut state);
+                            } else if let Some(action) =
+                                render::graph_filter_action_at(&state, cols, click.row, click.col)
+                            {
+                                redraw = perform_graph_filter_action(&mut state, action);
+                            } else if let Some(action) =
                                 render::graph_sync_action_at(&state, cols, click.row, click.col)
                             {
                                 redraw = perform_sync_action(
@@ -5003,6 +5773,16 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                                 render::graph_agent_at(&state, cols, rows, click.row, click.col)
                             {
                                 redraw = open_session_changes_from_link(&mut state, &link);
+                            } else if let Some(tag) =
+                                render::graph_tag_at(&state, cols, rows, click.row, click.col)
+                            {
+                                redraw = open_tag_menu(
+                                    &mut state,
+                                    &dialog_tx,
+                                    &session,
+                                    &tag.name,
+                                    Instant::now(),
+                                );
                             } else if let Some(git_ref) =
                                 render::graph_ref_at(&state, cols, rows, click.row, click.col)
                             {
@@ -5031,6 +5811,7 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                                     | render::CommitAction::CherryPick
                                     | render::CommitAction::Checkout
                                     | render::CommitAction::Amend
+                                    | render::CommitAction::Reset
                                     | render::CommitAction::NewBranch => perform_commit_git_action(
                                         &mut state,
                                         &dialog_tx,
@@ -5042,6 +5823,16 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                                 };
                             } else if let Some(link) = render::commit_agent_at(&state, click.row) {
                                 redraw = open_session_changes_from_link(&mut state, &link);
+                            } else if let Some(tag) =
+                                render::commit_tag_at(&state, cols, click.row, click.col)
+                            {
+                                redraw = open_tag_menu(
+                                    &mut state,
+                                    &dialog_tx,
+                                    &session,
+                                    &tag.name,
+                                    Instant::now(),
+                                );
                             } else if let Some(path) =
                                 render::commit_file_at(&state, cols, rows, click.row)
                                 && let ViewState::Commit { selected_file, .. } = &mut state.view
@@ -5162,6 +5953,38 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                                 state.stash.preview = state::DiffPreview::default();
                                 redraw = true;
                             }
+                        } else if matches!(state.view, ViewState::Reflog { .. }) {
+                            if render::reflog_ref_link_at(&state, cols, click.row, click.col) {
+                                redraw = open_reflog_ref_picker(
+                                    &mut state,
+                                    &dialog_tx,
+                                    &session,
+                                    Instant::now(),
+                                );
+                            } else if let Some(action) =
+                                render::reflog_action_at(&state, cols, click.row, click.col)
+                            {
+                                redraw = perform_reflog_action(
+                                    &mut state,
+                                    &dialog_tx,
+                                    &session,
+                                    &clipboard,
+                                    action,
+                                    Instant::now(),
+                                );
+                            } else if render::reflog_retry_at(
+                                &state, cols, rows, click.row, click.col,
+                            ) {
+                                state.retry_reflog_load_more();
+                                redraw = true;
+                            } else if let Some(index) =
+                                render::reflog_row_at(&state, rows, click.row)
+                                && let ViewState::Reflog { selected, .. } = &mut state.view
+                                && *selected != Some(index)
+                            {
+                                *selected = Some(index);
+                                redraw = true;
+                            }
                         } else if matches!(state.view, ViewState::Blame { .. }) {
                             if let Some(action) =
                                 render::blame_action_at(&state, cols, click.row, click.col)
@@ -5255,11 +6078,57 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                     input::Intent::Back => state.back(),
                     input::Intent::RightClick(click) => {
                         let (rows, cols) = crate::viewer::terminal_size().unwrap_or((24, 80));
-                        if matches!(state.view, ViewState::Graph { .. })
-                            && let Some(git_ref) =
+                        if matches!(state.view, ViewState::Reflog { .. }) {
+                            if let Some(index) = render::reflog_row_at(&state, rows, click.row) {
+                                if let ViewState::Reflog { selected, .. } = &mut state.view {
+                                    *selected = Some(index);
+                                }
+                                open_reflog_menu(&mut state, &dialog_tx, &session, Instant::now())
+                            } else {
+                                false
+                            }
+                        } else if matches!(state.view, ViewState::Graph { .. }) {
+                            if let Some(git_ref) =
                                 render::graph_any_ref_at(&state, cols, rows, click.row, click.col)
-                        {
-                            open_branch_compare(&mut state, git_ref.name, "HEAD".to_string())
+                            {
+                                if git_ref.kind == RefKind::Tag {
+                                    open_tag_menu(
+                                        &mut state,
+                                        &dialog_tx,
+                                        &session,
+                                        &git_ref.name,
+                                        Instant::now(),
+                                    )
+                                } else {
+                                    open_branch_compare(
+                                        &mut state,
+                                        git_ref.name,
+                                        "HEAD".to_string(),
+                                    )
+                                }
+                            } else if let Some(oid) = render::graph_row_at(&state, rows, click.row)
+                            {
+                                if let ViewState::Graph { selected, .. } = &mut state.view {
+                                    *selected = Some(oid);
+                                }
+                                open_commit_menu(&mut state, &dialog_tx, &session, Instant::now())
+                            } else {
+                                false
+                            }
+                        } else if matches!(state.view, ViewState::Commit { .. }) {
+                            if let Some(tag) =
+                                render::commit_tag_at(&state, cols, click.row, click.col)
+                            {
+                                open_tag_menu(
+                                    &mut state,
+                                    &dialog_tx,
+                                    &session,
+                                    &tag.name,
+                                    Instant::now(),
+                                )
+                            } else {
+                                open_commit_menu(&mut state, &dialog_tx, &session, Instant::now())
+                            }
                         } else {
                             let clicked_conflict = match &state.view {
                                 ViewState::Changes { .. } => {
@@ -5358,6 +6227,10 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                                 *current = scroll;
                             }
                             changed
+                        } else if matches!(state.view, ViewState::Reflog { .. }) {
+                            let changed = state.move_reflog_selection(delta);
+                            state.reveal_selected_reflog(render::reflog_list_height(rows));
+                            changed
                         } else if matches!(state.view, ViewState::Blob { .. }) {
                             state.scroll_by(delta);
                             true
@@ -5420,6 +6293,15 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                             perform_history_action(&mut state, render::HistoryAction::OpenCommit)
                         } else if matches!(state.view, ViewState::Blame { .. }) {
                             perform_blame_action(&mut state, render::BlameAction::OpenDiff)
+                        } else if matches!(state.view, ViewState::Reflog { .. }) {
+                            perform_reflog_action(
+                                &mut state,
+                                &dialog_tx,
+                                &session,
+                                &clipboard,
+                                render::ReflogAction::OpenCommit,
+                                Instant::now(),
+                            )
                         } else if matches!(state.view, ViewState::Stash { .. }) {
                             perform_stash_action(
                                 &mut state,
@@ -5448,12 +6330,47 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                                 render::GraphAction::CopySha,
                                 &clipboard,
                             )
+                        } else if matches!(state.view, ViewState::Reflog { .. }) {
+                            perform_reflog_action(
+                                &mut state,
+                                &dialog_tx,
+                                &session,
+                                &clipboard,
+                                render::ReflogAction::CopySha,
+                                Instant::now(),
+                            )
                         } else if matches!(state.view, ViewState::Commit { .. }) {
                             perform_commit_action(
                                 &mut state,
                                 render::CommitAction::CopySha,
                                 &clipboard,
                             )
+                        } else {
+                            false
+                        }
+                    }
+                    input::Intent::Reflog => {
+                        if matches!(state.view, ViewState::Graph { .. }) {
+                            open_reflog_view(&mut state)
+                        } else {
+                            false
+                        }
+                    }
+                    input::Intent::Filter => {
+                        if matches!(state.view, ViewState::Graph { .. }) {
+                            let current = state.graph.filter.clone();
+                            let suggested_path = previous_view_file(&state);
+                            let _ = ops::start_dialog(
+                                &mut state,
+                                &dialog_tx,
+                                &session,
+                                ops::DialogJob::GraphFilterPicker {
+                                    current,
+                                    suggested_path,
+                                },
+                                Instant::now(),
+                            );
+                            true
                         } else {
                             false
                         }
@@ -5573,7 +6490,15 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                         perform_conflict_editor(&mut state, &session, Instant::now())
                     }
                     input::Intent::ConflictMenu => {
-                        open_conflict_menu(&mut state, &dialog_tx, &session, Instant::now())
+                        if matches!(state.view, ViewState::Reflog { .. }) {
+                            open_reflog_menu(&mut state, &dialog_tx, &session, Instant::now())
+                        } else if matches!(state.view, ViewState::Graph { .. })
+                            || matches!(state.view, ViewState::Commit { .. })
+                        {
+                            open_commit_menu(&mut state, &dialog_tx, &session, Instant::now())
+                        } else {
+                            open_conflict_menu(&mut state, &dialog_tx, &session, Instant::now())
+                        }
                     }
                     input::Intent::Stage => perform_diff_or_whole_file_action(
                         &mut state,
@@ -5599,6 +6524,9 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                         render::ChangesAction::Commit,
                         Instant::now(),
                     ),
+                    input::Intent::Reset => {
+                        perform_reset_action(&mut state, &dialog_tx, &session, Instant::now())
+                    }
                     input::Intent::Discard => {
                         if matches!(state.view, ViewState::Worktrees { .. }) {
                             perform_worktrees_action(
@@ -5696,7 +6624,9 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
 mod tests {
     use super::*;
     use crate::diff::{DiffKind, DiffLine, FileDiff};
-    use rex_explorer_core::git::commit::{CommitDetail, CommitPage, GitCommit};
+    use rex_explorer_core::git::commit::{
+        CommitDetail, CommitPage, GitCommit, SignatureStatus, SignatureValidity,
+    };
     use rex_explorer_core::git::diff::{DiffPair, DiffSide};
     use rex_explorer_core::git::repo::{Head, Oid, RepositoryContext};
     use rex_explorer_core::git::status::{ChangeKind, FileChange, GitStatus};
@@ -5754,6 +6684,8 @@ mod tests {
                 additions: Some(1),
                 deletions: Some(0),
                 binary: false,
+                submodule: false,
+                submodule_commit_changed: false,
             }],
             untracked: vec![],
             conflicted: vec![],
@@ -5839,6 +6771,141 @@ mod tests {
     }
 
     #[test]
+    fn graph_filter_chip_actions_remove_fields_and_clear_all() {
+        let mut state = test_state();
+        state.view = ViewState::Graph {
+            selected: None,
+            top: 0,
+        };
+        state.graph.filter = state::GraphFilter {
+            author: Some("Ada".into()),
+            paths: vec![
+                RepoPath::new("a.rs").unwrap(),
+                RepoPath::new("b.rs").unwrap(),
+            ],
+            pickaxe: Some("needle".into()),
+            ..Default::default()
+        };
+        let generation = state.generation;
+        assert!(perform_graph_filter_action(
+            &mut state,
+            render::GraphFilterAction::RemoveAuthor
+        ));
+        assert_eq!(state.graph.filter.author, None);
+        assert_eq!(state.graph.filter.paths.len(), 2);
+        assert_eq!(state.generation, generation + 1);
+
+        assert!(perform_graph_filter_action(
+            &mut state,
+            render::GraphFilterAction::RemovePath(0)
+        ));
+        assert_eq!(
+            state.graph.filter.paths,
+            vec![RepoPath::new("b.rs").unwrap()]
+        );
+        assert!(!perform_graph_filter_action(
+            &mut state,
+            render::GraphFilterAction::RemovePath(5)
+        ));
+        assert_eq!(state.generation, generation + 2);
+
+        assert!(perform_graph_filter_action(
+            &mut state,
+            render::GraphFilterAction::Clear
+        ));
+        assert!(!state.graph.filter.is_active());
+        assert_eq!(state.generation, generation + 3);
+        assert!(!perform_graph_filter_action(
+            &mut state,
+            render::GraphFilterAction::RemoveAuthor
+        ));
+    }
+
+    #[test]
+    fn graph_path_filter_prefills_the_previous_views_selected_file() {
+        let mut state = test_state();
+        assert_eq!(
+            previous_view_file(&state),
+            None,
+            "no back entry means no suggested file"
+        );
+        state.navigate(ViewState::Graph {
+            selected: None,
+            top: 0,
+        });
+        assert_eq!(
+            previous_view_file(&state),
+            Some(RepoPath::new("a.rs").unwrap())
+        );
+
+        let mut state = test_state();
+        state.back.push(ViewState::Commit {
+            id: oid('a'),
+            selected_file: Some(RepoPath::new("src/lib.rs").unwrap()),
+            scroll: 0,
+        });
+        state.view = ViewState::Graph {
+            selected: None,
+            top: 0,
+        };
+        assert_eq!(
+            previous_view_file(&state),
+            Some(RepoPath::new("src/lib.rs").unwrap())
+        );
+
+        state.back = vec![ViewState::Changes {
+            filter: ChangesFilter::All,
+            selected: None,
+            scroll: 0,
+        }];
+        assert_eq!(previous_view_file(&state), None);
+    }
+
+    #[test]
+    fn cancelled_graph_search_stays_paused_until_refresh_or_load_more() {
+        let mut state = test_state();
+        state.view = ViewState::Graph {
+            selected: None,
+            top: 0,
+        };
+        state.generation = 2;
+        state.graph.generation = Some(2);
+        state.graph.has_more = true;
+        state.graph.commits = vec![commit_with('a', "A")];
+        state.graph.paused = true;
+        assert_eq!(
+            graph_want_skip(&state, Some((24, 80))),
+            None,
+            "a cancelled search must not auto-retry load-more"
+        );
+        assert!(resume_graph_load_more(&mut state));
+        assert_eq!(
+            graph_want_skip(&state, Some((24, 80))),
+            Some(1),
+            "Load more resumes from the loaded commit count"
+        );
+
+        state.graph.retry_load_more = false;
+        state.graph.paused = true;
+        state.graph.paused_at = Some(2);
+        state.graph.cancelled = true;
+        sync_graph_generation(&mut state);
+        assert!(
+            state.graph.paused,
+            "the cancelled generation keeps the latch"
+        );
+        state.bump_generation();
+        sync_graph_generation(&mut state);
+        assert!(!state.graph.paused, "refresh clears the cancel latch");
+        assert_eq!(state.graph.paused_at, None);
+        assert_eq!(
+            graph_want_skip(&state, Some((24, 80))),
+            Some(0),
+            "refresh reloads the first page"
+        );
+    }
+
+    #[test]
     fn graph_search_selects_next_and_reports_not_found() {
         let mut state = test_state();
         state.view = ViewState::Graph {
@@ -5850,6 +6917,7 @@ mod tests {
             refs: vec![],
             head: None,
             has_more: true,
+            simplified: false,
         };
         state.graph.apply_page(state.generation, 0, page, false);
         let now = Instant::now();
@@ -5872,6 +6940,7 @@ mod tests {
             refs: vec![],
             head: None,
             has_more: false,
+            simplified: false,
         };
         state.graph.apply_page(state.generation, 1, page, false);
         assert!(advance_graph_search(&mut state, true, now));
@@ -5923,6 +6992,8 @@ mod tests {
             additions: Some(1),
             deletions: Some(0),
             binary: false,
+            submodule: false,
+            submodule_commit_changed: false,
         };
         state.graph.apply_page(
             state.generation,
@@ -5932,6 +7003,7 @@ mod tests {
                 refs: vec![],
                 head: Some(oid('c')),
                 has_more: false,
+                simplified: false,
             },
             false,
         );
@@ -6092,6 +7164,48 @@ mod tests {
     }
 
     #[test]
+    fn tag_navigation_maps_commit_view_and_pending_action() {
+        let sha = Oid::new(&"b".repeat(40)).unwrap();
+        let view = view_for_target(&socket::NavigateTarget::Tag {
+            name: "v1.0".to_string(),
+            target: sha.clone(),
+            action: super::tag_action::TagAction::Push,
+        });
+        assert!(matches!(&view, ViewState::Commit { id, .. } if id == &sha));
+        let mut state = test_state();
+        let mut stamp = None;
+        let nav = socket::NavigateRequest {
+            repo: state.repo.clone(),
+            target: socket::NavigateTarget::Tag {
+                name: "v1.0".to_string(),
+                target: sha.clone(),
+                action: super::tag_action::TagAction::Delete,
+            },
+        };
+        assert!(apply_navigate(&mut state, nav, &mut stamp).is_none());
+        assert!(matches!(
+            &state.view,
+            ViewState::Commit { id, .. } if id == &sha
+        ));
+        assert_eq!(
+            state
+                .pending_tag_action
+                .as_ref()
+                .map(|pending| (pending.name.as_str(), pending.action)),
+            Some(("v1.0", super::tag_action::TagAction::Delete))
+        );
+        let away = socket::NavigateRequest {
+            repo: state.repo.clone(),
+            target: socket::NavigateTarget::Changes {
+                file: None,
+                side: Side::Unstaged,
+            },
+        };
+        apply_navigate(&mut state, away, &mut stamp);
+        assert!(state.pending_tag_action.is_none());
+    }
+
+    #[test]
     fn stash_navigation_maps_view_and_pending_action() {
         let sha = Oid::new(&"a".repeat(40)).unwrap();
         let view = view_for_target(&socket::NavigateTarget::Stash {
@@ -6237,6 +7351,282 @@ mod tests {
         assert!(failed);
         assert_eq!(state.changes.error.as_deref(), Some("status timed out"));
         assert!(state.changes.status.is_some(), "last good data kept");
+    }
+
+    #[test]
+    fn signature_cache_ignores_generation_bumps() {
+        let mut state = test_state();
+        let target = oid('a');
+        state.commit.signature = state::SignatureState {
+            oid: Some(target.clone()),
+            loading: false,
+            status: Some(SignatureStatus {
+                validity: SignatureValidity::Good,
+                ..Default::default()
+            }),
+            generation: Some(state.generation),
+        };
+        assert!(signature_cached(&state, &target));
+        state.bump_generation();
+        assert!(
+            signature_cached(&state, &target),
+            "generation bumps must not re-verify an immutable commit"
+        );
+        assert!(!signature_cached(&state, &oid('b')));
+        state.commit.signature.status = None;
+        assert!(!signature_cached(&state, &target));
+    }
+
+    fn changes_view() -> ViewState {
+        ViewState::Changes {
+            filter: ChangesFilter::All,
+            selected: None,
+            scroll: 0,
+        }
+    }
+
+    #[test]
+    fn leaving_graph_view_cancels_the_in_flight_filtered_page() {
+        let mut state = test_state();
+        state.graph.filter.author = Some("Ada".into());
+        state.view = ViewState::Graph {
+            selected: None,
+            top: 0,
+        };
+        state.graph.loading = true;
+        let token = CancelToken::new();
+        state.graph.cancel = Some(token.clone());
+        let mut submitted = Some((state.generation, 0));
+        cancel_graph_when_hidden(&mut state, &mut submitted);
+        assert!(!token.is_cancelled(), "still on Graph must keep the read");
+        assert!(submitted.is_some());
+
+        state.view = changes_view();
+        cancel_graph_when_hidden(&mut state, &mut submitted);
+        assert!(token.is_cancelled(), "leaving Graph must cancel the read");
+        assert!(state.graph.hidden_cancel);
+        assert!(
+            submitted.is_some(),
+            "keep the submitted slot until the cancelled result arrives"
+        );
+        assert!(!state.graph.loading);
+        assert!(!state.graph.loading_more);
+    }
+
+    #[test]
+    fn leaving_graph_keeps_an_unfiltered_page_running() {
+        let mut state = test_state();
+        state.view = ViewState::Graph {
+            selected: None,
+            top: 0,
+        };
+        state.graph.loading = true;
+        let token = CancelToken::new();
+        state.graph.cancel = Some(token.clone());
+        let mut submitted = Some((state.generation, 0));
+
+        state.view = changes_view();
+        cancel_graph_when_hidden(&mut state, &mut submitted);
+        assert!(
+            !token.is_cancelled(),
+            "unfiltered pages are fast and must be left to finish"
+        );
+        assert!(submitted.is_some());
+        assert!(!state.graph.hidden_cancel);
+        assert!(state.graph.loading);
+    }
+
+    #[test]
+    fn hidden_cancel_during_first_page_reloads_on_return() {
+        let mut state = test_state();
+        let generation = state.generation;
+        let repo_root = state.repo.root.clone();
+        state.graph.filter.author = Some("Ada".into());
+        state.view = ViewState::Graph {
+            selected: None,
+            top: 0,
+        };
+        state.graph.loading = true;
+        let token = CancelToken::new();
+        state.graph.cancel = Some(token.clone());
+        let mut submitted = Some((generation, 0));
+
+        state.view = changes_view();
+        cancel_graph_when_hidden(&mut state, &mut submitted);
+        assert!(token.is_cancelled());
+        assert!(apply_graph_page_result(
+            &mut state,
+            &mut submitted,
+            generation,
+            &repo_root,
+            0,
+            Err(ops::GraphPageError::Cancelled),
+        ));
+        assert!(submitted.is_none());
+        assert!(
+            !state.graph.paused,
+            "hidden cancel must not pause the search"
+        );
+        assert!(
+            !state.graph.cancelled,
+            "hidden cancel must not show Search cancelled"
+        );
+        assert_eq!(
+            state.graph.generation, None,
+            "a cancelled first page must not latch its generation"
+        );
+        assert!(!state.graph.loading);
+
+        state.view = ViewState::Graph {
+            selected: None,
+            top: 0,
+        };
+        assert_eq!(
+            graph_want_skip(&state, Some((24, 80))),
+            Some(0),
+            "returning to Graph reloads the first page"
+        );
+    }
+
+    #[test]
+    fn hidden_cancel_during_load_more_resumes_paging_on_return() {
+        let mut state = test_state();
+        let generation = state.generation;
+        let repo_root = state.repo.root.clone();
+        state.graph.filter.author = Some("Ada".into());
+        state.graph.apply_page(
+            generation,
+            0,
+            CommitPage {
+                commits: vec![commit_with('a', "A")],
+                refs: vec![],
+                head: None,
+                has_more: true,
+                simplified: false,
+            },
+            false,
+        );
+        assert_eq!(state.graph.generation, Some(generation));
+        state.view = ViewState::Graph {
+            selected: None,
+            top: 0,
+        };
+        state.graph.loading_more = true;
+        let token = CancelToken::new();
+        state.graph.cancel = Some(token.clone());
+        let mut submitted = Some((generation, 1));
+
+        state.view = changes_view();
+        cancel_graph_when_hidden(&mut state, &mut submitted);
+        assert!(token.is_cancelled());
+        assert!(!state.graph.loading_more);
+        assert!(apply_graph_page_result(
+            &mut state,
+            &mut submitted,
+            generation,
+            &repo_root,
+            1,
+            Err(ops::GraphPageError::Cancelled),
+        ));
+        assert!(submitted.is_none());
+        assert!(!state.graph.paused);
+        assert!(!state.graph.cancelled);
+        assert_eq!(state.graph.generation, Some(generation));
+        assert!(state.graph.has_more);
+
+        state.view = ViewState::Graph {
+            selected: None,
+            top: 0,
+        };
+        assert_eq!(
+            graph_want_skip(&state, Some((24, 80))),
+            Some(1),
+            "returning to Graph continues paging from the loaded commit count"
+        );
+    }
+
+    #[test]
+    fn user_cancelled_first_page_stays_paused_until_filter_change() {
+        let mut state = test_state();
+        let generation = state.generation;
+        let repo_root = state.repo.root.clone();
+        state.view = ViewState::Graph {
+            selected: None,
+            top: 0,
+        };
+        state.graph.filter.author = Some("Ada".into());
+        state.graph.loading = true;
+        let token = CancelToken::new();
+        state.graph.cancel = Some(token.clone());
+        let mut submitted = Some((generation, 0));
+
+        assert!(cancel_graph_search(&mut state));
+        assert!(apply_graph_page_result(
+            &mut state,
+            &mut submitted,
+            generation,
+            &repo_root,
+            0,
+            Err(ops::GraphPageError::Cancelled),
+        ));
+        assert_eq!(state.graph.generation, None);
+        assert_eq!(state.graph.paused_at, Some(generation));
+
+        for _ in 0..3 {
+            sync_graph_generation(&mut state);
+            assert!(
+                state.graph.paused,
+                "loop steps must keep the user cancel latched"
+            );
+            assert_eq!(
+                graph_want_skip(&state, Some((24, 80))),
+                None,
+                "a cancelled first page must not resubmit the search"
+            );
+        }
+
+        let mut filter = state.graph.filter.clone();
+        filter.author = Some("Grace".into());
+        assert!(state.set_graph_filter(filter));
+        sync_graph_generation(&mut state);
+        assert!(!state.graph.paused);
+        assert_eq!(
+            graph_want_skip(&state, Some((24, 80))),
+            Some(0),
+            "changing the filter starts a fresh search"
+        );
+    }
+
+    #[test]
+    fn user_cancel_marks_search_cancelled_without_latching_generation() {
+        let mut state = test_state();
+        let generation = state.generation;
+        let repo_root = state.repo.root.clone();
+        state.graph.filter.author = Some("Ada".into());
+        state.graph.loading = true;
+        let token = CancelToken::new();
+        state.graph.cancel = Some(token.clone());
+        let mut submitted = Some((generation, 0));
+
+        assert!(cancel_graph_search(&mut state));
+        assert!(token.is_cancelled());
+        assert!(apply_graph_page_result(
+            &mut state,
+            &mut submitted,
+            generation,
+            &repo_root,
+            0,
+            Err(ops::GraphPageError::Cancelled),
+        ));
+        assert!(submitted.is_none());
+        assert!(state.graph.paused);
+        assert_eq!(state.graph.paused_at, Some(generation));
+        assert!(state.graph.cancelled);
+        assert_eq!(
+            state.graph.generation, None,
+            "a cancelled first page must not latch its generation"
+        );
+        assert!(!state.graph.loading);
     }
 
     #[test]
@@ -6804,6 +8194,8 @@ mod tests {
             additions: Some(2),
             deletions: Some(1),
             binary: false,
+            submodule: false,
+            submodule_commit_changed: false,
         };
         let pair = DiffPair {
             old: DiffSide::Rev(oid('c')),
@@ -7417,6 +8809,8 @@ mod tests {
                 additions: Some(1),
                 deletions: Some(1),
                 binary: false,
+                submodule: false,
+                submodule_commit_changed: false,
             }],
             untracked: vec![],
             conflicted: vec![],
@@ -7606,6 +9000,8 @@ mod branch_compare_mod_tests {
                     additions: Some(1),
                     deletions: Some(0),
                     binary: false,
+                    submodule: false,
+                    submodule_commit_changed: false,
                 }]),
                 direct_changes: vec![],
                 target_only: vec![],
@@ -7888,5 +9284,460 @@ mod agent_workspace_tests {
         ));
         assert!(matches!(state.view, ViewState::Changes { .. }));
         assert_eq!(state.pending_session_block, None);
+    }
+}
+
+#[cfg(test)]
+mod reflog_workspace_tests {
+    use super::*;
+    use rex_explorer_core::git::reflog::{ReflogAction as ChipAction, ReflogEntry, ReflogHead};
+    use rex_explorer_core::git::repo::{Head, Oid, RepositoryContext};
+    use std::path::PathBuf;
+
+    fn repo() -> RepositoryContext {
+        RepositoryContext {
+            root: PathBuf::from("/tmp/myrepo"),
+            git_dir: PathBuf::from("/tmp/myrepo/.git"),
+            head: Head::Branch("main".to_string()),
+            upstream: None,
+        }
+    }
+
+    fn entry(sha: char, exists: bool) -> ReflogEntry {
+        ReflogEntry {
+            sha: Oid::new(&sha.to_string().repeat(40)).unwrap(),
+            selector: "HEAD@{0}".to_string(),
+            action: ChipAction::Reset,
+            message: "reset: moving to HEAD~1".to_string(),
+            subject: "lost work".to_string(),
+            committed_at: 1_704_067_200,
+            reflog_at: 1_704_067_200,
+            reflog_tz: "+0000".to_string(),
+            exists,
+            present: exists,
+        }
+    }
+
+    fn head(entry: &ReflogEntry) -> ReflogHead {
+        ReflogHead::from_entry(entry)
+    }
+
+    fn page(entries: Vec<ReflogEntry>, has_more: bool, newest: Option<ReflogHead>) -> ReflogPage {
+        ReflogPage {
+            entries,
+            has_more,
+            reason: None,
+            note: None,
+            newest,
+        }
+    }
+
+    fn reflog_state(selected: Option<usize>, entries: Vec<ReflogEntry>) -> GitWorkspaceState {
+        let mut state = GitWorkspaceState::with_view(
+            repo(),
+            ViewState::Reflog {
+                ref_name: "HEAD".to_string(),
+                selected,
+                scroll: 0,
+            },
+        );
+        state.reflog = state::ReflogState {
+            ref_name: Some("HEAD".to_string()),
+            entries,
+            generation: Some(0),
+            ..Default::default()
+        };
+        state
+    }
+
+    #[test]
+    fn reflog_view_routing_and_entry_point_helpers() {
+        let view = view_for_target(&socket::NavigateTarget::Reflog {
+            ref_name: "HEAD".to_string(),
+        });
+        assert_eq!(
+            view,
+            ViewState::Reflog {
+                ref_name: "HEAD".to_string(),
+                selected: None,
+                scroll: 0
+            }
+        );
+        let initial =
+            initial_view(OpenView::Reflog, None, None, OpenSide::Unstaged, None, None).unwrap();
+        assert!(matches!(
+            initial,
+            ViewState::Reflog { ref_name, selected: None, scroll: 0 } if ref_name == "HEAD"
+        ));
+
+        let mut state = GitWorkspaceState::with_view(
+            repo(),
+            ViewState::Graph {
+                selected: None,
+                top: 0,
+            },
+        );
+        assert!(open_reflog_view(&mut state));
+        assert!(matches!(
+            &state.view,
+            ViewState::Reflog { ref_name, selected: None, scroll: 0 } if ref_name == "HEAD"
+        ));
+        assert!(state.back(), "Reflog opens as a pushed view");
+        assert!(matches!(state.view, ViewState::Graph { .. }));
+    }
+
+    #[test]
+    fn reflog_actions_reuse_existing_flows_with_row_targets() {
+        let live = entry('a', true);
+        let state = reflog_state(Some(0), vec![live.clone()]);
+
+        match reflog_action_job(&state, &live, render::ReflogAction::CreateBranch) {
+            Some(ops::DialogJob::CreateBranch { source, .. }) => {
+                assert_eq!(source, BranchSource::Commit(live.sha.clone()));
+            }
+            other => panic!("expected CreateBranch dialog job, got {other:?}"),
+        }
+        match reflog_action_job(&state, &live, render::ReflogAction::Reset) {
+            Some(ops::DialogJob::Reset { oid, subject, .. }) => {
+                assert_eq!(oid, live.sha);
+                assert_eq!(subject, "lost work");
+            }
+            other => panic!("expected Reset dialog job, got {other:?}"),
+        }
+        match reflog_action_job(&state, &live, render::ReflogAction::Checkout) {
+            Some(ops::DialogJob::CheckoutDetached { oid, subject, .. }) => {
+                assert_eq!(oid, live.sha);
+                assert_eq!(subject, "lost work");
+            }
+            other => panic!("expected CheckoutDetached dialog job, got {other:?}"),
+        }
+        assert!(reflog_action_job(&state, &live, render::ReflogAction::OpenCommit).is_none());
+        assert!(reflog_action_job(&state, &live, render::ReflogAction::CopySha).is_none());
+    }
+
+    #[test]
+    fn reflog_open_commit_pushes_commit_detail_and_gone_rows_only_copy() {
+        let live = entry('a', true);
+        let gone = entry('b', false);
+        let mut state = reflog_state(Some(0), vec![live.clone(), gone.clone()]);
+        let copied = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let copied_for_worker = Arc::clone(&copied);
+        let clipboard = ops::ClipboardWorker::spawn_with(move |sha| {
+            copied_for_worker.lock().unwrap().push(sha.to_string());
+            true
+        });
+        let (dialog_tx, _dialog_rx) = std::sync::mpsc::channel();
+        let now = Instant::now();
+
+        assert!(perform_reflog_action(
+            &mut state,
+            &dialog_tx,
+            "session:s",
+            &clipboard,
+            render::ReflogAction::OpenCommit,
+            now,
+        ));
+        assert!(matches!(
+            &state.view,
+            ViewState::Commit { id, selected_file: None, scroll: 0 } if id == &live.sha
+        ));
+        assert!(state.commit.loading);
+
+        // Gone row: every write/open action is refused, only Copy SHA runs.
+        state.view = ViewState::Reflog {
+            ref_name: "HEAD".to_string(),
+            selected: Some(1),
+            scroll: 0,
+        };
+        for action in [
+            render::ReflogAction::OpenCommit,
+            render::ReflogAction::CreateBranch,
+            render::ReflogAction::Checkout,
+            render::ReflogAction::Reset,
+        ] {
+            assert!(
+                !perform_reflog_action(
+                    &mut state,
+                    &dialog_tx,
+                    "session:s",
+                    &clipboard,
+                    action,
+                    now,
+                ),
+                "{action:?} must be refused for a missing object"
+            );
+            assert!(!state.op.dialog_open, "{action:?} must not open a dialog");
+        }
+        assert!(!perform_reflog_action(
+            &mut state,
+            &dialog_tx,
+            "session:s",
+            &clipboard,
+            render::ReflogAction::CopySha,
+            now,
+        ));
+        let mut notified = false;
+        for _ in 0..200 {
+            if clipboard.try_recv().is_some() {
+                notified = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(notified, "copy SHA should notify");
+        assert_eq!(
+            copied.lock().unwrap().first().map(String::as_str),
+            Some(gone.sha.as_str())
+        );
+        assert_eq!(state.reflog.entries.len(), 2);
+    }
+
+    #[test]
+    fn reflog_selection_moves_clamps_and_reveals() {
+        let mut state = reflog_state(None, vec![entry('a', true), entry('b', true)]);
+        state.resolve_reflog_selection();
+        assert!(matches!(
+            state.view,
+            ViewState::Reflog {
+                selected: Some(0),
+                ..
+            }
+        ));
+        assert!(state.move_reflog_selection(1));
+        state.reveal_selected_reflog(1);
+        assert!(matches!(
+            state.view,
+            ViewState::Reflog {
+                selected: Some(1),
+                scroll: 1,
+                ..
+            }
+        ));
+        assert!(!state.move_reflog_selection(1));
+        state.move_reflog_selection(-5);
+        state.reveal_selected_reflog(4);
+        assert!(matches!(
+            state.view,
+            ViewState::Reflog {
+                selected: Some(0),
+                scroll: 0,
+                ..
+            }
+        ));
+        state.reflog.entries.clear();
+        state.resolve_reflog_selection();
+        assert!(matches!(
+            state.view,
+            ViewState::Reflog {
+                selected: None,
+                scroll: 0,
+                ..
+            }
+        ));
+    }
+    #[test]
+    fn reflog_reload_reselects_by_selector_and_growth_offset() {
+        let mut a = entry('a', true);
+        a.selector = "HEAD@{0}".to_string();
+        let mut b = entry('b', true);
+        b.selector = "HEAD@{1}".to_string();
+        let mut state = reflog_state(Some(1), vec![a.clone(), b.clone()]);
+        state.reflog.newest = Some(head(&a));
+        let pending = state.capture_reflog_selection().unwrap();
+        assert!(pending.sha.starts_with("bbbb"));
+        assert_eq!(pending.index, 1);
+
+        // Reflog grew: old newest `a` moved to index 1, so the selected
+        // offset 1 relative to `a` is now index 2.
+        let mut c = entry('c', true);
+        c.selector = "HEAD@{0}".to_string();
+        let mut a_new = a.clone();
+        a_new.selector = "HEAD@{1}".to_string();
+        let mut b_new = b.clone();
+        b_new.selector = "HEAD@{2}".to_string();
+        state.reflog.newest = Some(head(&c));
+        state.reflog.entries = vec![c, a_new, b_new];
+        state.restore_reflog_selection(Some(pending));
+        assert!(matches!(
+            state.view,
+            ViewState::Reflog {
+                selected: Some(2),
+                ..
+            }
+        ));
+
+        // Rewritten reflog: old newest is gone, fall back to the old index.
+        let mut state = reflog_state(Some(1), vec![a.clone(), b]);
+        state.reflog.newest = Some(head(&a));
+        let pending = state.capture_reflog_selection();
+        let mut c = entry('c', true);
+        c.selector = "HEAD@{0}".to_string();
+        let mut d = entry('d', true);
+        d.selector = "HEAD@{1}".to_string();
+        let mut e = entry('e', true);
+        e.selector = "HEAD@{2}".to_string();
+        state.reflog.newest = Some(head(&c));
+        state.reflog.entries = vec![c, d, e];
+        state.restore_reflog_selection(pending);
+        assert!(matches!(
+            state.view,
+            ViewState::Reflog {
+                selected: Some(1),
+                ..
+            }
+        ));
+
+        // Unchanged reflog with identical entries: match by (selector, sha)
+        // rather than the first (sha, message) row.
+        let mut identical: Vec<ReflogEntry> = (0..4)
+            .map(|index| {
+                let mut item = entry('a', true);
+                item.selector = format!("HEAD@{{{index}}}");
+                item
+            })
+            .collect();
+        let mut state = reflog_state(Some(2), identical.clone());
+        state.reflog.newest = Some(head(&identical[0]));
+        let pending = state.capture_reflog_selection().unwrap();
+        state.reflog.entries = std::mem::take(&mut identical);
+        state.restore_reflog_selection(Some(pending));
+        assert!(matches!(
+            state.view,
+            ViewState::Reflog {
+                selected: Some(2),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn reflog_append_keeps_duplicates_and_selectors_as_returned() {
+        let mut state = reflog_state(Some(0), vec![entry('a', true)]);
+        let mut duplicate = entry('a', true);
+        duplicate.selector = "HEAD@{1}".to_string();
+        let mut next = entry('a', true);
+        next.selector = "HEAD@{2}".to_string();
+        state.append_reflog_entries(vec![duplicate, next]);
+        assert_eq!(state.reflog.entries.len(), 3);
+        assert_eq!(state.reflog.entries[0].selector, "HEAD@{0}");
+        assert_eq!(state.reflog.entries[1].selector, "HEAD@{1}");
+        assert_eq!(state.reflog.entries[2].selector, "HEAD@{2}");
+        assert!(
+            state
+                .reflog
+                .entries
+                .iter()
+                .all(|e| e.sha == state.reflog.entries[0].sha)
+        );
+    }
+
+    #[test]
+    fn reflog_append_between_pages_reloads_without_duplicates_or_gaps() {
+        let mut a = entry('a', true);
+        a.selector = "HEAD@{0}".to_string();
+        let mut b = entry('b', true);
+        b.selector = "HEAD@{1}".to_string();
+        let mut state = reflog_state(Some(1), vec![a.clone(), b.clone()]);
+        state.reflog.newest = Some(head(&a));
+        state.reflog.has_more = true;
+        let pending = state.capture_reflog_selection();
+
+        // A new commit `c` lands while the page at skip 2 is in flight.
+        let mut c = entry('c', true);
+        c.selector = "HEAD@{0}".to_string();
+        let mut a_new = a.clone();
+        a_new.selector = "HEAD@{1}".to_string();
+        let mut b_new = b.clone();
+        b_new.selector = "HEAD@{2}".to_string();
+        let stale = page(vec![b_new.clone()], false, Some(head(&c)));
+        assert!(
+            apply_reflog_page(&mut state, 0, 2, stale),
+            "a changed newest entry must request a page-0 reload"
+        );
+        assert_eq!(state.reflog.entries.len(), 2, "stale page must not append");
+        assert!(state.reflog.answered_pages.contains(&2));
+
+        state.bump_generation();
+        state.reflog.pending_selection = pending;
+        let generation = state.generation;
+        let fresh = page(
+            vec![c.clone(), a_new.clone(), b_new.clone()],
+            false,
+            Some(head(&c)),
+        );
+        assert!(!apply_reflog_page(&mut state, generation, 0, fresh));
+        let shas: Vec<&str> = state
+            .reflog
+            .entries
+            .iter()
+            .map(|entry| entry.sha.as_str())
+            .collect();
+        assert_eq!(
+            shas,
+            vec![c.sha.as_str(), a.sha.as_str(), b.sha.as_str()],
+            "reload replaces the list without duplicates or gaps"
+        );
+        let selectors: Vec<&str> = state
+            .reflog
+            .entries
+            .iter()
+            .map(|entry| entry.selector.as_str())
+            .collect();
+        assert_eq!(selectors, vec!["HEAD@{0}", "HEAD@{1}", "HEAD@{2}"]);
+        assert!(matches!(
+            state.view,
+            ViewState::Reflog {
+                selected: Some(2),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn reflog_empty_page_stops_paging_and_preserves_selectors() {
+        let mut a = entry('a', true);
+        a.selector = "HEAD@{0}".to_string();
+        let mut state = reflog_state(Some(0), vec![a.clone()]);
+        state.reflog.newest = Some(head(&a));
+        state.reflog.has_more = true;
+
+        let empty = page(Vec::new(), true, Some(head(&a)));
+        assert!(!apply_reflog_page(&mut state, 0, 1, empty));
+        assert!(!state.reflog.has_more, "an empty page stops load-more");
+        assert!(state.reflog.answered_pages.contains(&1));
+        assert!(state.reflog.error.is_none());
+
+        let mut b = entry('b', true);
+        b.selector = "HEAD@{1}".to_string();
+        let next = page(vec![b.clone()], true, Some(head(&a)));
+        assert!(!apply_reflog_page(&mut state, 0, 2, next));
+        let selectors: Vec<&str> = state
+            .reflog
+            .entries
+            .iter()
+            .map(|entry| entry.selector.as_str())
+            .collect();
+        assert_eq!(selectors, vec!["HEAD@{0}", "HEAD@{1}"]);
+    }
+
+    #[test]
+    fn reflog_ref_outcome_switches_ref_and_resets_entries() {
+        let mut state = reflog_state(Some(1), vec![entry('a', true), entry('b', true)]);
+        let writer = ops::GitWriter::spawn();
+        ops::finish_dialog(
+            &mut state,
+            ops::DialogOutcome::ReflogRef {
+                ref_name: "refs/heads/main".to_string(),
+            },
+            &writer,
+            Instant::now(),
+        );
+        assert!(matches!(
+            &state.view,
+            ViewState::Reflog { ref_name, selected: None, scroll: 0 }
+                if ref_name == "refs/heads/main"
+        ));
+        assert!(state.reflog.entries.is_empty());
+        assert_eq!(state.reflog.ref_name, None);
     }
 }

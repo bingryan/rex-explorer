@@ -24,11 +24,14 @@ pub mod graph;
 pub mod history;
 pub mod in_progress;
 pub mod patch;
+pub mod reflog;
 pub mod refs;
 pub mod repo;
+pub mod reset;
 pub mod stash;
 pub mod status;
 pub mod sync;
+pub mod tag;
 pub mod worktree;
 pub mod write;
 
@@ -39,7 +42,11 @@ pub use branch::{
     rebase_plan, remote_branches, rename_branch, set_upstream, unset_upstream, upstream_of,
     validate_branch_name, validate_new_branch_name,
 };
-pub use commit::{CommitDetail, CommitPage, GitCommit, LogQuery, log_page, show};
+pub use commit::{
+    CommitDetail, CommitPage, FILTERED_LOG_TIMEOUT, GitCommit, LogQuery, SignatureStatus,
+    SignatureValidity, log_page, log_page_with_cancel, prune_unloaded_parents, show, signature,
+    validate_filter_date,
+};
 pub use compare::{
     BranchCompare, BranchComparePage, BranchCompareQuery, COMPARE_PAGE_SIZE, CompareTarget,
     compare, compare_changes, compare_commit_page, compare_with, head_oid, resolve_compare_ref,
@@ -66,10 +73,14 @@ pub use patch::{
     PatchOp, PatchSource, WholeFileReason, apply_mode_change, apply_selection, build_patch,
     diff_hash, load_pair_patch, load_patch, parse_diff,
 };
+pub use reflog::{ReflogAction, ReflogEntry, ReflogHead, ReflogPage, reflog_page};
 pub use refs::{GitRef, GitStash, RefKind};
 pub use repo::{
     Head, Oid, RepoPath, RepoStamp, RepositoryContext, Upstream, WorktreeLocation, decorations,
     discover, locate_worktree,
+};
+pub use reset::{
+    ResetFingerprint, ResetMode, ResetPreview, reset, reset_fingerprint, reset_preview,
 };
 pub use stash::{
     StashApplyOutcome, StashCreateKind, StashDetail, StashPart, StashPopOutcome, StashRef,
@@ -81,6 +92,9 @@ pub use sync::{
     PullOutcome, PullStrategy, PushResult, SyncOptions, branch_remote, default_push_remote, fetch,
     fetch_all, preferred_pull_strategy, pull, push, push_destination, push_prefers_upstream,
     push_with_destination, remotes,
+};
+pub use tag::{
+    TagDetails, TagKind, create_tag, delete_local_tag, push_tag, tag_details, validate_tag_name,
 };
 pub use worktree::{
     IGNORED_DISPLAY_CAP, IGNORED_WALK_MAX_ENTRIES, IgnoredDigest, IgnoredEntries, IgnoredExample,

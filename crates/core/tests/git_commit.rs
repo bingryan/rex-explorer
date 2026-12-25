@@ -29,6 +29,7 @@ fn log_page_orders_commits_and_reports_merge_parents() {
             all: true,
             limit: 200,
             skip: 0,
+            ..LogQuery::default()
         },
     )
     .expect("log page");
@@ -104,6 +105,7 @@ fn log_page_pagination_stitches_without_gaps() {
             all: true,
             limit: 200,
             skip: 0,
+            ..LogQuery::default()
         },
     )
     .unwrap();
@@ -123,6 +125,7 @@ fn log_page_pagination_stitches_without_gaps() {
                 all: true,
                 limit: 7,
                 skip,
+                ..LogQuery::default()
             },
         )
         .unwrap();
@@ -148,6 +151,7 @@ fn log_page_pagination_stitches_without_gaps() {
             all: true,
             limit: 17,
             skip: 0,
+            ..LogQuery::default()
         },
     )
     .unwrap();

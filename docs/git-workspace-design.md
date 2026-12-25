@@ -1564,3 +1564,306 @@ both-added, marker detection, paths with spaces and a leading dash
 button hit-testing, key mapping, label-bearing confirmations, dialog
 cancels, menu picks, stale HEAD/index aborts, editor argv/fallback, marker
 highlighting, and the last-conflict notice.
+
+## 27. Reset soft / mixed / hard (follow-up 9)
+
+Core (`crates/core/src/git/reset.rs`) adds `ResetMode { Soft, Mixed, Hard }`,
+`ResetFingerprint`, `reset_preview`, `reset_fingerprint`, and `reset`.
+`reset_preview(ctx, target, mode)` resolves HEAD and the target commit
+(refusing an unborn HEAD or a target that is not a commit) and reports
+`head`, `target`, `staged_files`, `unstaged_files`, `lost_files` (unique
+non-submodule paths; an `MM` file counts once), `untracked_files`,
+`untracked_overwritten`, `conflicted_files`, `submodule_changes` (paths
+whose status record marks a submodule, counted separately),
+`commits_leaving` (`rev-list --count target..HEAD`), `commits_gained`
+(`rev-list --count HEAD..target`), and `target_reachable_from_head`
+(`merge-base --is-ancestor`). Soft/Mixed previews read only status,
+reachability, and the two `rev-list` counts; Hard previews also run the
+overwrite check. `untracked_overwritten` starts from
+`git diff --cached --name-only -z --no-renames --diff-filter=DT <target>`
+(paths the reset creates or changes type at, including ignored paths) and
+stats each candidate and ancestor in the work tree: an existing file or
+symlink at the candidate not tracked by the index, a non-directory parent
+not tracked by the index, or any untracked entry beneath a candidate
+directory is refused (directory/file swaps included). Index comparisons are
+case-insensitive when `core.ignorecase` is true. A hard reset that would
+overwrite them is refused with `these untracked files would be overwritten:
+… — move them first` (up to 5 paths). `reset_fingerprint` captures HEAD
+alone for Soft and HEAD plus raw
+`status --porcelain=v2 -z --untracked-files=all`, `ls-files -s -z`, and
+work-tree content hashes (`hash-object -- …`) of modified and conflicted
+paths for Mixed/Hard, so an already-modified file edited again drifts.
+`reset` refuses while an operation is in progress
+(`refuse_in_progress`), on an unborn HEAD, when HEAD is no longer the
+expected one (`HEAD changed, confirm again`), when the work tree or index
+differs from the fingerprint (`Working tree changed — confirm again`), when
+the target does not resolve to a commit, or when a hard reset would overwrite
+untracked files; it then runs `git -c submodule.recurse=false reset
+--soft|--mixed|--hard <resolved full sha> --` (options first, full SHA
+positional, `--` before paths, submodule work trees never touched) through
+the bounded write executor and returns the previous HEAD. It never passes
+`--force`/`--merge`/`--keep` and never runs `git clean`.
+
+Workspace (`crates/cli/src/git_workspace/reset_action.rs`, `ops.rs`,
+`render.rs`, `mod.rs`, `input.rs`) offers `Reset current branch to here…`
+on Commit Detail (a dedicated action row) and in the Commit Graph commit row
+native menu (right-click or `m`), plus the `x` key in both views. The dialog
+previews the target, offers Soft / Mixed / Hard with one-line explanations,
+recomputes the preview after the mode pick, checks for untracked overwrite
+paths on Hard, and captures the mode's fingerprint before confirming:
+Soft/Mixed name the branch (or detached HEAD), target short SHA and subject,
+and commits leaving the branch; Hard is a danger confirm listing unique
+files lost (staged/unstaged breakdown), conflicted file count and any
+resolution lost, `N submodule changes: recorded commits reset, submodule
+work trees untouched.`, and noting untracked files are kept; detached HEAD
+adds `detached HEAD moves; no branch changes`.
+`WriteJob::Reset` carries the fingerprint and `reset` re-checks it under the
+repository lock and runs through GitWriter, so a moved HEAD or drifted work
+tree/index aborts with a notice. Success builds `Reset <branch> to <short>
+(was <previous short> — find it in the reflog · open Reflog with g in Commit
+Graph)` and the generation bump refreshes all workspace views. Refused while
+an operation is in progress.
+Tab3 COMMITS
+rows have no native menu today, so no sidebar write route was added; the
+sidebar never writes Git state.
+
+Tests: `crates/core/tests/git_reset.rs` covers soft/mixed/hard index and
+work-tree results, untracked survival across hard, untracked/ignored exact
+and symlink overwrite refusal, directory/file swaps, `core.ignorecase`
+matching, path-list cap, unique lost-file counts, conflicted files from a
+conflicting stash pop, submodule pointer changes and untouched submodule work
+trees, a file named like the target SHA, fingerprint drift (work tree/index
+and edits to already-modified files, not Soft), preview counts and
+reachability, moved HEAD, unborn HEAD, in-progress merge, bad target,
+detached HEAD, and resetting forward to a descendant. Workspace tests cover the picker/confirm text per
+mode (danger only for hard, conflicted/submodule wording), commit-menu
+routing, hit-testing the Commit Detail entry, the `x` key mapping, the
+success notice with the previous SHA, the hard-overwrite refusal dialog, and
+the stale-HEAD and confirm-step-drift abort notices.
+
+
+## 28. Reflog view (follow-up 10)
+
+After a reset, rebase, or amend, earlier commits may be reachable only from
+the reflog. The reset notice already points at the reflog; this follow-up
+adds a read-only view for it.
+
+**Core** (`crates/core/src/git/reflog.rs`, re-exported from `git/mod.rs`):
+`reflog_page(ctx, ref_name, skip, limit)` returns `ReflogPage { entries,
+has_more, reason }`; entries are `{ sha, selector, action, message, subject,
+committed_at, exists }` newest-first. Allowed refs are `HEAD` and
+`refs/heads/<branch>` (validated with `git check-ref-format --branch`);
+`refs/stash` is refused because Stash Detail covers it. Actions parse the
+verb prefix of the reflog message (`checkout`, `commit`, `amend`, `reset`,
+`rebase`, `merge`, `pull`, `cherry-pick`, `other`). A missing reflog (new
+repository, `core.logAllRefUpdates=false`, or a branch never logged) returns
+an empty page with a reason instead of an error.
+
+The plan prescribed `git log -g --skip --max-count`; in practice `git log
+-g` silently skips reflog entries whose object has been pruned, which would
+make the required `exists = false` rows and Copy-SHA-only behavior
+impossible. The implementation therefore resolves the reflog file with
+`git rev-parse --path-format=absolute --git-path logs/<ref>` (so linked
+worktrees work), streams it to count entries and keep the `skip + limit`
+window, checks object presence in one `git cat-file --batch-check` query,
+and resolves `%s`/`%ct` for surviving commits with one `git log --no-walk
+--stdin` query. Tabs/unicode survive line parsing; missing objects get
+`subject=""`, `committed_at=0`, `exists=false`.
+
+**Workspace** (`crates/cli/src/git_workspace/{state,ops,render,mod,input,
+open,socket}.rs`): new `ViewState::Reflog { ref_name, selected, scroll }`
+with `ReflogState` entries and paging (`ReadJob::ReflogPage`, 200 per page,
+loading more near the end). Rendering: `REFLOG_HEADER_ROW` ref selector
+(`HEAD ▾`), `REFLOG_ACTIONS_ROW` row buttons, `REFLOG_LIST_START` entries
+(selector · coloured action chip through the light/dark-aware palette ·
+short SHA · message · age; gone rows dim with `gone`). `reflog_action_at`,
+`reflog_ref_link_at`, and `reflog_row_at` hit-test the view; row actions
+are `Open commit`, `Create branch here…`, `Checkout`, `Reset current branch
+to here…`, and `Copy SHA`, with gone entries offering only Copy SHA. The
+native row menu (`m` / right-click, `DialogJob::ReflogMenu`) maps to the
+same enum and is dispatched by the pane loop so Copy SHA uses the clipboard
+worker. Actions reuse existing flows unchanged: `DialogJob::CreateBranch`
+with `BranchSource::Commit(sha)`, `DialogJob::CheckoutDetached`,
+`DialogJob::Reset` (and its lock/fingerprint checks), and Commit Detail
+push. The header link opens `DialogJob::ReflogRefPicker` (HEAD + local
+branches); the outcome switches the ref and resets entries. The view is
+read-only: no reflog expire/delete or direct writes.
+
+Entry points: Commit Graph toolbar `Reflog` link (`GraphAction::Reflog`),
+Graph key `g` (`Intent::Reflog`, previously unbound), palette
+`explorer_git_open` with `view = "reflog"` (generic view argument already
+passes through), and `git-workspace-open --view reflog`
+(`OpenView::Reflog`, socket target `{"kind":"reflog","ref"?: ...}`). The
+footer notice system has no links, so the reset success notice extended its
+text with `open Reflog with g in Commit Graph` rather than a clickable link.
+
+Tests: `crates/core/tests/git_reflog.rs` covers commit/amend/reset/checkout/
+rebase actions and selectors, branch reflog and ref validation, skip/limit
+paging with `has_more`, tabs/newlines/unicode messages and subjects, a
+missing object marked `exists=false`, and empty/missing reflogs. Workspace
+tests cover view routing, row action/gone availability and reuse of the
+existing dialog jobs, ref switch outcome, ref picker contents, menu mapping,
+selection movement, rendering and hit-tests (header link, buttons, rows,
+scroll), socket target parsing/state, and the `--view reflog` target.
+
+## 29. Tags (follow-up 11)
+
+**Core** (`crates/core/src/git/tag.rs`, re-exported from `git/mod.rs`):
+`create_tag(ctx, name, target_sha, message: Option<&str>)`,
+`delete_local_tag(ctx, name, expected_target)`,
+`push_tag(ctx, remote, name, cancel)`, `tag_details(ctx, name)`, and
+`validate_tag_name`. Names are validated with `git check-ref-format
+refs/tags/<name>` and explicit refusals for empty names, surrounding
+whitespace, leading `-`, `@{`, whitespace/control, and existing refs
+(`create_tag` never passes `-f`). The target must resolve to a commit. An
+annotated message is written to `git tag -a --cleanup=verbatim -F - -- <name>
+<sha>` on stdin (multi-line and long messages never touch argv; only one
+trailing newline is trimmed here, and `#` lines are stored verbatim); no
+message runs `git tag -- <name> <sha>`, except that a lightweight create is refused first
+when `tag.gpgSign` is true (`tag.gpgSign is on: enter a message to create a
+signed annotated tag`) rather than silently passing `--no-sign`. `GPG_TTY`
+is removed and the executor's non-interactive environment stays active, so a
+configured but unavailable signer fails fast instead of prompting.
+`delete_local_tag` re-reads the raw `refs/tags/<name>` object id and
+refuses when it moved (`tag <name> now points to … — confirm again`,
+including a re-annotated tag at the same commit), then deletes atomically
+with `git update-ref -d refs/tags/<name> <old-oid>`. `tag_details` reads the
+raw ref oid, ref object type, and annotated tag object (`cat-file -t` /
+`cat-file tag`) without any network query, returning kind
+(lightweight/annotated), raw ref oid, target commit, tagger header, and
+message.
+
+`push_tag` delegates to `sync::push_tag_ref`, which reuses `validate_remote`,
+`refuse_mirror_push`, and `run_network` (120 s timeout, `SyncOptions`
+cancel token, non-interactive SSH/credential handling, and the executor's
+URL credential stripping) with the explicit refspec
+`refs/tags/<name>:refs/tags/<name>`. It passes `--no-follow-tags` before the
+remote so `push.followTags=true` cannot push extra tags; it never forces,
+never adds `+` to the refspec, and never runs `--tags`/`--follow-tags`; a
+rejected update returns Git's stderr plainly.
+
+**Workspace** (`crates/cli/src/git_workspace/tag_action.rs`,
+`{ops,mod,render,state,socket,open}.rs`): the Commit row native menu
+(Graph or Commit Detail, `m` / right-click) gains `Create tag here…`, plus
+a `Tag <name>…` entry for every tag on the commit, which opens that tag's
+action menu. `DialogJob::CreateTag` asks for the name, validates it and
+checks for an existing tag, then asks for an optional message (empty =
+lightweight) and
+returns `DialogOutcome::CreateTag`; `WriteJob::CreateTag` runs the core
+call under `run_locked`. Tag chips in the Graph list and on the Commit
+Detail refs row are hit-tested by `graph_tag_at` / `commit_tag_at`; click
+or right-click opens `DialogJob::TagMenu`:
+`tag_menu_request` offers `Push tag to <remote>…` (default remote =
+branch upstream remote, else `origin`, else sole remote),
+`Delete local tag`, `Copy name`, and `Cancel`. With several remotes,
+`push_tag_remote_request` orders the default first; one remote pushes
+directly. Delete uses `tag_delete_confirmation`, a danger confirm naming
+the subject and short SHA and stating remote copies are not deleted.
+`DialogOutcome::PushTag` submits `WriteJob::PushTag` with the shared network
+progress (`pushing…`) and Cancel token; `DeleteTag` submits
+`WriteJob::DeleteTag`; `CopyTagName` is consumed by the pane loop through
+the clipboard worker (`submit_named`).
+
+The sidebar Tab3 TAGS rows keep left-click open-commit and add a native
+`m` / right-click menu (`panel/native_menu.rs`,
+`panel/{render,run,actions,rex_client}.rs`): Open commit, Push tag…,
+Delete local tag. The sidebar completes only a picker and emits
+`TagMenuEffect`; `OpenCommit` routes through `ActionJob::OpenGitCommit` and
+Push/Delete route through `ActionJob::OpenGitTagAction` to
+`open_tag_action`, sending socket target `{"kind":"tag","name":…,"sha":…,
+"action":"push"|"delete"}`. The workspace navigates to the tag's Commit
+Detail and starts `DialogJob::TagAction`, which re-checks the tag target
+against the sidebar row SHA (`tag <name> moved to … — try again`), then
+runs the same remote picker or danger confirm as the workspace tag menu.
+Delete reads the raw ref oid when the confirm opens and carries it through
+`DialogOutcome::DeleteTag` / `WriteJob::DeleteTag` for the atomic
+compare-and-delete.
+The sidebar never writes Git state.
+
+Tests: `crates/core/tests/git_tag.rs` covers lightweight/annotated and
+multi-line create (including `#` lines), invalid/existing names,
+`tag.gpgSign` lightweight refusal, moved-target and re-annotated delete
+refusal, `push.followTags` isolation, push to a bare remote, rejected remote
+overwrite without force, mirror refusal, credential stripping, fast signing
+failure, and cancel tokens.
+Workspace tests cover request/menu/confirm text, create and tag-menu
+dialog args, commit menu tag entries routing into the tag menu, sidebar
+target re-check and single-remote skip, writer
+progress/cancel/apply/delete/rejection, tag chip hit-tests on Graph and
+Commit Detail rows, socket target parsing, and navigation into Commit
+Detail. Sidebar tests cover TAGS row menu targets, all tag menu effects
+and routing through the action worker without any Git write.
+
+## 30. Graph filters and signature status (follow-up 12)
+
+**Core filters** (`crates/core/src/git/commit.rs`): `LogQuery` gains
+`author: Option<String>`, `paths: Vec<RepoPath>`, `since: Option<String>`,
+`until: Option<String>`, and `pickaxe: Option<String>` (no longer `Copy`).
+`log_page` builds argv items directly: `--author=<v>` with
+`--regexp-ignore-case` and `--fixed-strings` so author text is literal,
+`--since=<v>` / `--until=<v>` validated by `validate_filter_date`
+(`YYYY-MM-DD` or `N days|weeks|months ago`, at most four digits), `-S<v>`
+literal (never `--pickaxe-regex`), and `-- <paths>` last with
+`GIT_LITERAL_PATHSPECS=1` from the shared executor. ISO dates expand to
+`YYYY-MM-DD 00:00:00` (since) and `YYYY-MM-DD 23:59:59` (until), and
+author/`-S` values with newlines are rejected. Any filtered query keeps
+`--date-order`, gets a 20 s query timeout (`FILTERED_LOG_TIMEOUT`), and
+supports cooperative cancellation via `log_page_with_cancel`;
+`CommitPage.simplified` marks path-filtered pages, which use Git's default
+history simplification (`--full-history` off) and pass `--parents` so `%P`
+carries rewritten parents. Author/date/pickaxe filters drop parents outside
+the loaded commit set before lane allocation, even alongside a path filter;
+the workspace re-prunes against all loaded commits when a page is appended
+so a parent loaded later reconnects (intermediate pages keep raw parents).
+
+**Workspace** (`crates/cli/src/git_workspace/{state,ops,render,mod,input}.rs`):
+`GraphFilter` mirrors the query fields on `GraphState`; `ReadJob::GraphPage`
+carries it plus a `CancelToken`, and changing it through
+`set_graph_filter` cancels an in-flight search, resets paging/selection, and
+bumps the generation. `f` (`Intent::Filter`) opens
+`DialogJob::GraphFilterPicker` (`Author…`, `Path…`, `Since…`, `Until…`,
+`Contains text (-S)…`, `Clear all`); each non-clear choice runs
+`DialogJob`'s input step and returns `DialogOutcome::GraphFilter` after
+validating dates/paths; the Path input prefills the file selected in the
+previous view, falling back to the existing filter. Active filters render
+in `GRAPH_FILTER_ROW` as chips with hit-testable `✕` remove links and a
+`Clear` link (`graph_filter_action_at`, `GraphFilterAction`). Filtered
+pages run on their own reader worker and their token is cancelled when the
+view leaves Graph or on `switch_repo`. Filtered loading renders `Searching…`
+in the footer with a clickable `Cancel` (reusing `footer_cancel_at` and
+cancelling the graph token); cancelling latches `paused` until refresh, a
+filter change, or a clickable `Search cancelled · Load more` footer row
+(`graph_load_more_at`). Only an explicit Cancel click latches `paused` /
+`cancelled`: leaving Graph cancels filtered pages silently (the result is
+ignored without latching the generation, so return continues paging or
+reloads the first page), and unfiltered pages are not cancelled on hide.
+The title appends `· filtered view`, and lanes come
+from the filtered parents returned by Git (or the pruned loaded set). The
+client-side `/` search is unchanged. Because a dedicated File History view
+already exists (and Changes/File Diff expose `History`), no duplicate
+"History of this file" file-menu entry was added.
+
+**Signature status**: `signature(ctx, oid)` runs
+`git log --no-show-signature -1 --format=%G?%x00%GS%x00%GK%x00%GF%x00%GG
+<sha>` with the 5 s query timeout. `%G?` must be exactly one known
+character; `SignatureValidity` maps `G/B/U/X/Y/R/E/N`, and any non-zero
+exit, timeout, non-empty verifier stderr, empty `%GG` on a `B` code, or `N`
+on a commit whose raw object still carries a `gpgsig`/`gpgsig-sha256`
+header degrades to `CannotCheck` (unavailable) rather than an error.
+Workspace Commit Detail issues a separate `ReadJob::CommitSignature` when
+the view opens, caches it by immutable commit oid across generation bumps,
+drops queued detail/signature jobs for commits no longer shown, and renders
+`signature_summary` on the author line: Good (ok colour, signer),
+Bad/Revoked (error), Unknown/Expired/Expired key (warn), Can't check
+(muted `signature: unavailable`), and nothing for unsigned commits.
+
+Tests: `crates/core/tests/git_log_filters.rs` covers each filter alone and
+combined, literal author/pickaxe/path handling (including regex/glob
+characters, spaces, and a leading `-`), date validation, and filtered
+paging; `crates/core/tests/git_signature.rs` covers unsigned (`None`),
+SSH-signed with allowed signers (`Good`), without allowed signers
+(`U`/`E` mapped), and a failing gpg program (`unavailable`, no error).
+Workspace tests cover picker dialogs, chip hit-tests/remove/clear, paging
+reset and generation bump on filter change, header `filtered view`,
+`Searching…`/Cancel, and signature label mapping/rendering on the author
+line.
