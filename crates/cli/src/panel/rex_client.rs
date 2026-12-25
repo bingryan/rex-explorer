@@ -75,6 +75,14 @@ pub(crate) trait RexClient: Send + Sync {
         session_id: Option<&str>,
         action: crate::git_workspace::branch_action::BranchAction,
     ) -> anyhow::Result<()>;
+    fn open_git_add_ignore(
+        &self,
+        repo: &std::path::Path,
+        session_id: Option<&str>,
+        path: &str,
+        kind: rex_explorer_core::git::ignore::IgnoreKind,
+        target: rex_explorer_core::git::ignore::IgnoreTarget,
+    ) -> anyhow::Result<()>;
     fn open_git_tag_action(
         &self,
         repo: &std::path::Path,
@@ -242,6 +250,17 @@ impl RexClient for SystemRexClient {
         open_git_branch_action(repo, session_id, action)
     }
 
+    fn open_git_add_ignore(
+        &self,
+        repo: &std::path::Path,
+        session_id: Option<&str>,
+        path: &str,
+        kind: rex_explorer_core::git::ignore::IgnoreKind,
+        target: rex_explorer_core::git::ignore::IgnoreTarget,
+    ) -> anyhow::Result<()> {
+        open_git_add_ignore(repo, session_id, path, kind, target)
+    }
+
     fn open_git_tag_action(
         &self,
         repo: &std::path::Path,
@@ -389,6 +408,13 @@ pub(crate) enum ActionJob {
         session_id: Option<String>,
         action: crate::git_workspace::branch_action::BranchAction,
     },
+    OpenGitAddIgnore {
+        repo: std::path::PathBuf,
+        session_id: Option<String>,
+        path: String,
+        kind: rex_explorer_core::git::ignore::IgnoreKind,
+        target: rex_explorer_core::git::ignore::IgnoreTarget,
+    },
     OpenGitTagAction {
         repo: std::path::PathBuf,
         session_id: Option<String>,
@@ -479,6 +505,7 @@ impl ActionJob {
             ActionJob::OpenGitGraph { .. } => "open git graph",
             ActionJob::OpenGitCompareBranches { .. } => "compare git branches",
             ActionJob::OpenGitBranchAction { .. } => "branch action",
+            ActionJob::OpenGitAddIgnore { .. } => "add to ignore",
             ActionJob::OpenGitTagAction { .. } => "tag action",
             ActionJob::OpenGitStash { .. } => "open git stash",
             ActionJob::OpenGitStashAction { .. } => "stash action",
@@ -723,6 +750,21 @@ fn run_job(client: &dyn RexClient, job: ActionJob) -> ActionResult {
                 &repo,
                 session_id.as_deref(),
                 action,
+            )),
+        },
+        ActionJob::OpenGitAddIgnore {
+            repo,
+            session_id,
+            path,
+            kind,
+            target,
+        } => ActionResult::Done {
+            error: result_error(client.open_git_add_ignore(
+                &repo,
+                session_id.as_deref(),
+                &path,
+                kind,
+                target,
             )),
         },
         ActionJob::OpenGitTagAction {

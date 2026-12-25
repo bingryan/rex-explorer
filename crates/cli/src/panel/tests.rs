@@ -2005,6 +2005,21 @@ impl RexClient for FakeRex {
         Ok(())
     }
 
+    fn open_git_add_ignore(
+        &self,
+        repo: &std::path::Path,
+        session_id: Option<&str>,
+        path: &str,
+        kind: rex_explorer_core::git::ignore::IgnoreKind,
+        target: rex_explorer_core::git::ignore::IgnoreTarget,
+    ) -> anyhow::Result<()> {
+        self.log(format!(
+            "open-git-add-ignore {} {session_id:?} {path} {kind:?} {target:?}",
+            repo.display()
+        ));
+        Ok(())
+    }
+
     fn open_git_stash(
         &self,
         repo: &std::path::Path,
@@ -6629,6 +6644,300 @@ fn tag_action_jobs_dispatch_through_the_action_worker() {
                 "open-git-tag-action /work/sandx Some(\"session:s\") v1.0 {} Delete",
                 "c".repeat(40)
             )),
+        "calls: {:?}",
+        fake.calls()
+    );
+}
+
+fn file_menu_model(root: &std::path::Path) -> PanelModel {
+    let mut model = files_panel_model(root.to_path_buf(), &HashSet::new());
+    for row in &mut model.files.rows {
+        if row.rel == "secret.txt" || row.rel == "cache" {
+            row.ignored = true;
+        }
+    }
+    model
+}
+
+#[test]
+fn file_menu_job_maps_rows_and_menu_entries_follow_kind_and_ignore_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join(".git")).unwrap();
+    std::fs::create_dir(root.join("docs")).unwrap();
+    std::fs::create_dir(root.join("cache")).unwrap();
+    std::fs::write(root.join("notes.txt"), "x\n").unwrap();
+    std::fs::write(root.join("Makefile"), "x\n").unwrap();
+    std::fs::write(root.join("secret.txt"), "x\n").unwrap();
+    let model = file_menu_model(root);
+    let canonical_root = root.canonicalize().unwrap();
+
+    let notes = file_menu_job_for_target(
+        &PanelTarget::File {
+            rel: "notes.txt".into(),
+            is_dir: false,
+        },
+        &model,
+    )
+    .expect("notes file is in the repo");
+    match &notes {
+        NativeMenuJob::File {
+            repo_root,
+            path,
+            is_dir,
+            ignored,
+            ..
+        } => {
+            assert_eq!(repo_root, &canonical_root);
+            assert_eq!(
+                path,
+                &rex_explorer_core::git::repo::RepoPath::new("notes.txt").unwrap()
+            );
+            assert!(!is_dir);
+            assert!(!ignored);
+        }
+        other => panic!("expected File job, got {other:?}"),
+    }
+    let labels = |items: &[PickItem]| -> Vec<String> {
+        items.iter().map(|item| item.title.clone()).collect()
+    };
+    let notes_items = file_menu_items(
+        &rex_explorer_core::git::repo::RepoPath::new("notes.txt").unwrap(),
+        false,
+        false,
+    );
+    assert_eq!(
+        labels(&notes_items),
+        vec![
+            "Open",
+            "Add to .gitignore…",
+            "Add to local exclude…",
+            "Copy path",
+            "Cancel",
+        ]
+    );
+    let notes_options = file_ignore_options(
+        &rex_explorer_core::git::repo::RepoPath::new("notes.txt").unwrap(),
+        false,
+        false,
+    );
+    assert_eq!(
+        notes_options
+            .iter()
+            .map(|(kind, label)| (*kind, label.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            (
+                rex_explorer_core::git::ignore::IgnoreKind::File,
+                "This file"
+            ),
+            (
+                rex_explorer_core::git::ignore::IgnoreKind::Extension,
+                "All `*.txt`"
+            ),
+        ]
+    );
+
+    // A directory offers only "this folder"; a file without an extension has
+    // no "all *.ext" option; an ignored file hides the add entries entirely;
+    // an ignored directory keeps only its "this folder" choice.
+    let dir_options = file_ignore_options(
+        &rex_explorer_core::git::repo::RepoPath::new("docs").unwrap(),
+        true,
+        false,
+    );
+    assert_eq!(
+        dir_options
+            .iter()
+            .map(|(kind, label)| (*kind, label.as_str()))
+            .collect::<Vec<_>>(),
+        vec![(
+            rex_explorer_core::git::ignore::IgnoreKind::Folder,
+            "This folder"
+        )]
+    );
+    let no_ext = file_ignore_options(
+        &rex_explorer_core::git::repo::RepoPath::new("Makefile").unwrap(),
+        false,
+        false,
+    );
+    assert_eq!(no_ext.len(), 1);
+    assert_eq!(
+        no_ext[0].0,
+        rex_explorer_core::git::ignore::IgnoreKind::File
+    );
+    let ignored_file = file_menu_items(
+        &rex_explorer_core::git::repo::RepoPath::new("secret.txt").unwrap(),
+        false,
+        true,
+    );
+    assert_eq!(labels(&ignored_file), vec!["Open", "Copy path", "Cancel"]);
+    let ignored_dir = file_menu_items(
+        &rex_explorer_core::git::repo::RepoPath::new("cache").unwrap(),
+        true,
+        true,
+    );
+    assert!(labels(&ignored_dir).contains(&"Add to .gitignore…".to_string()));
+    let ignored_dir_options = file_ignore_options(
+        &rex_explorer_core::git::repo::RepoPath::new("cache").unwrap(),
+        true,
+        true,
+    );
+    assert_eq!(ignored_dir_options.len(), 1);
+    assert_eq!(ignored_dir_options[0].1, "This folder");
+
+    assert!(
+        file_menu_job_for_target(
+            &PanelTarget::File {
+                rel: "docs".into(),
+                is_dir: true,
+            },
+            &model
+        )
+        .is_some()
+    );
+    assert_eq!(
+        file_menu_job_for_target(&PanelTarget::FileBack, &model),
+        None
+    );
+}
+
+#[test]
+fn ignore_cache_rebuilds_and_dims_the_row_after_a_gitignore_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join(".git")).unwrap();
+    std::fs::write(root.join("notes.txt"), "x\n").unwrap();
+    let mut cache = IgnoreCache::new();
+    let rules = cache.refresh(&root, &[]).expect("repository");
+    assert!(!rules.is_ignored(&root.join("notes.txt"), false));
+    let mut tree = build_file_tree(root.clone(), &HashSet::new());
+    apply_ignored(&mut tree.rows, Some(&rules), &root);
+    assert!(
+        !tree
+            .rows
+            .iter()
+            .find(|row| row.rel == "notes.txt")
+            .unwrap()
+            .ignored
+    );
+
+    std::fs::write(root.join(".gitignore"), "/notes.txt\n").unwrap();
+    let rules = cache.refresh(&root, &[]).expect("repository");
+    assert!(rules.is_ignored(&root.join("notes.txt"), false));
+    let mut tree = build_file_tree(root.clone(), &HashSet::new());
+    apply_ignored(&mut tree.rows, Some(&rules), &root);
+    assert!(
+        tree.rows
+            .iter()
+            .find(|row| row.rel == "notes.txt")
+            .unwrap()
+            .ignored
+    );
+    assert!(cache.rebuilds() >= 2);
+}
+
+#[test]
+fn file_menu_is_hidden_outside_a_git_repo() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("notes.txt"), "x\n").unwrap();
+    let model = files_panel_model(dir.path().to_path_buf(), &HashSet::new());
+    assert_eq!(
+        file_menu_job_for_target(
+            &PanelTarget::File {
+                rel: "notes.txt".into(),
+                is_dir: false,
+            },
+            &model
+        ),
+        None
+    );
+}
+
+#[test]
+fn file_menu_completion_routes_add_ignore_and_never_writes_from_the_sidebar() {
+    let _lock = REX_BIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    std::fs::write(root.join("notes.txt"), "x\n").unwrap();
+    let model = files_panel_model(root.clone(), &HashSet::new());
+    let job = file_menu_job_for_target(
+        &PanelTarget::File {
+            rel: "notes.txt".into(),
+            is_dir: false,
+        },
+        &model,
+    )
+    .expect("file row job");
+
+    let script_root = tempfile::tempdir().unwrap();
+    let body = r#"#!/bin/sh
+dir=$(dirname "$0")
+printf '%s\n' "$*" >> "$dir/calls"
+case " $* " in
+  *" explorer_pick "*) ;;
+  *) exit 1 ;;
+esac
+case " $* " in
+  *"File · notes.txt"*) cat "$dir/pick1" ;;
+  *"Add to .gitignore"*) cat "$dir/pick2" ;;
+  *) exit 1 ;;
+esac
+"#;
+    let script = write_fake_rex_script(script_root.path(), body);
+    std::fs::write(
+        script_root.path().join("pick1"),
+        r#"{"id":"add-gitignore"}"#,
+    )
+    .unwrap();
+    std::fs::write(script_root.path().join("pick2"), r#"{"id":"extension"}"#).unwrap();
+    let (registry, _registry_dir) = test_panel_registry();
+    let completion =
+        run_native_menu_job_with_bin(&registry, script.to_str().unwrap(), Some("session:s"), job);
+    assert_eq!(
+        completion.effect,
+        Some(NativeMenuEffect::File(FileMenuEffect::AddIgnore {
+            repo_root: root.canonicalize().unwrap(),
+            path: rex_explorer_core::git::repo::RepoPath::new("notes.txt").unwrap(),
+            kind: rex_explorer_core::git::ignore::IgnoreKind::Extension,
+            target: rex_explorer_core::git::ignore::IgnoreTarget::RepoGitignore,
+        }))
+    );
+    assert!(
+        !root.join(".gitignore").exists(),
+        "the sidebar menu never writes ignore state itself"
+    );
+    let calls = std::fs::read_to_string(script_root.path().join("calls")).unwrap();
+    assert!(calls.contains("All `*.txt`"), "{calls}");
+    assert!(calls.contains("Add to local exclude"), "{calls}");
+}
+
+#[test]
+fn file_menu_add_ignore_dispatches_through_the_action_worker() {
+    let fake = std::sync::Arc::new(FakeRex::new());
+    let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+    let worker = ActionWorker::spawn(fake.clone(), wake_tx);
+    let mut gate = ActionGate::new();
+    assert!(gate.submit(
+        &worker,
+        ActionJob::OpenGitAddIgnore {
+            repo: std::path::PathBuf::from("/work/repo"),
+            session_id: Some("session:s".to_string()),
+            path: "src/a.txt".to_string(),
+            kind: rex_explorer_core::git::ignore::IgnoreKind::File,
+            target: rex_explorer_core::git::ignore::IgnoreTarget::RepoGitignore,
+        }
+    ));
+    let done = wait_completion(&worker, &wake_rx);
+    assert!(!done.navigation);
+    gate.complete(&done, std::time::Instant::now());
+    assert_eq!(
+        fake.calls(),
+        vec![
+            "open-git-add-ignore /work/repo Some(\"session:s\") src/a.txt File RepoGitignore"
+                .to_string()
+        ],
         "calls: {:?}",
         fake.calls()
     );
