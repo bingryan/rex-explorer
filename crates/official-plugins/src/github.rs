@@ -123,10 +123,10 @@ fn sha256_hex(input: &[u8]) -> String {
         data.push(0);
     }
     data.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in data.chunks_exact(64) {
+    for chunk in data.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
-        for (index, word) in chunk.chunks_exact(4).enumerate() {
-            w[index] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        for (index, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[index] = u32::from_be_bytes(*word);
         }
         for index in 16..64 {
             let s0 = w[index - 15].rotate_right(7)
@@ -252,7 +252,7 @@ fn load_settings(repo: &Repo) -> RepoSettings {
     let Some(value) = read_json(&settings_path()) else {
         return RepoSettings::default();
     };
-    let Some(entry) = value.get(&repo_key(repo)) else {
+    let Some(entry) = value.get(repo_key(repo)) else {
         return RepoSettings::default();
     };
     RepoSettings {

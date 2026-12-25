@@ -945,8 +945,9 @@ mod tests {
         std::os::unix::fs::symlink(&real, &link).unwrap();
 
         let dirs = bundled_dirs_for_exe(&link);
+        let expected = std::fs::canonicalize(&version).unwrap().join("plugins");
         assert!(
-            dirs.contains(&version.join("plugins")),
+            dirs.contains(&expected),
             "canonical target's plugins dir must be found through the link: {dirs:?}"
         );
     }

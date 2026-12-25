@@ -851,7 +851,7 @@ fn cache_keys_are_hashed_and_separated_by_mine_filter() {
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .collect();
     names.sort();
-    assert_eq!(names, [all_name.clone()]);
+    assert_eq!(names, vec![all_name.clone()]);
 
     // Toggle Mine, then fail the fetch: only the all-cache exists, so the
     // view must not leak rows from the other filter.
