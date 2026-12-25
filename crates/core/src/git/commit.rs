@@ -1,15 +1,21 @@
 //! Commit log pages and commit detail (`show`).
 
+use std::ffi::OsString;
+use std::time::Duration;
+
 use super::error::GitError;
-use super::exec::GitCommand;
+use super::exec::{CancelToken, GitCommand, TIMEOUT_QUERY};
 use super::refs::{GitRef, RefKind, refs};
-use super::repo::{Oid, RepositoryContext};
+use super::repo::{Oid, RepoPath, RepositoryContext};
 use super::status::{
     ChangeKind, FileChange, Numstat, apply_stats, parse_numstat, repo_path_from_bytes,
 };
 
 pub(crate) const LOG_FORMAT: &str = "--format=%H%x00%P%x00%an%x00%ae%x00%at%x00%D%x00%s";
 pub(crate) const LOG_FIELDS: usize = 7;
+/// Filtered log pages (author/date/path/pickaxe) may scan history and get
+/// more time than a plain page; cancellable from the workspace.
+pub const FILTERED_LOG_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitCommit {
@@ -28,6 +34,9 @@ pub struct CommitPage {
     pub refs: Vec<GitRef>,
     pub head: Option<Oid>,
     pub has_more: bool,
+    /// True when a path filter made Git simplify the history (default
+    /// history simplification, `--full-history` off).
+    pub simplified: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,11 +45,16 @@ pub struct CommitDetail {
     pub files: Vec<FileChange>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogQuery {
     pub all: bool,
     pub limit: usize,
     pub skip: usize,
+    pub author: Option<String>,
+    pub paths: Vec<RepoPath>,
+    pub since: Option<String>,
+    pub until: Option<String>,
+    pub pickaxe: Option<String>,
 }
 
 impl Default for LogQuery {
@@ -49,8 +63,63 @@ impl Default for LogQuery {
             all: false,
             limit: 200,
             skip: 0,
+            author: None,
+            paths: Vec::new(),
+            since: None,
+            until: None,
+            pickaxe: None,
         }
     }
+}
+
+impl LogQuery {
+    pub fn has_filters(&self) -> bool {
+        self.author.is_some()
+            || !self.paths.is_empty()
+            || self.since.is_some()
+            || self.until.is_some()
+            || self.pickaxe.is_some()
+    }
+}
+
+/// Validate a `--since` / `--until` filter: an ISO date (`YYYY-MM-DD`) or a
+/// relative `N days|weeks|months ago` expression. Anything else is rejected
+/// before Git runs.
+pub fn validate_filter_date(value: &str) -> Result<(), GitError> {
+    let trimmed = value.trim();
+    let invalid = || GitError::Parse {
+        what: "log filter date",
+        detail: format!("invalid date {value:?}: expected YYYY-MM-DD or N days|weeks|months ago"),
+    };
+    if trimmed.is_empty() {
+        return Err(invalid());
+    }
+    if trimmed.len() == 10 {
+        let bytes = trimmed.as_bytes();
+        let digits = |range: std::ops::Range<usize>| bytes[range].iter().all(u8::is_ascii_digit);
+        if bytes[4] == b'-'
+            && bytes[7] == b'-'
+            && digits(0..4)
+            && digits(5..7)
+            && digits(8..10)
+            && chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").is_ok()
+        {
+            return Ok(());
+        }
+    }
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    if parts.len() == 3
+        && parts[2] == "ago"
+        && !parts[0].is_empty()
+        && parts[0].bytes().all(|byte| byte.is_ascii_digit())
+        && matches!(
+            parts[1],
+            "day" | "days" | "week" | "weeks" | "month" | "months"
+        )
+    {
+        return Ok(());
+    }
+    Err(invalid())
 }
 
 fn parse_error(what: &'static str, detail: impl Into<String>) -> GitError {
@@ -127,37 +196,95 @@ pub(crate) fn parse_log_output(raw: &[u8]) -> Result<Vec<GitCommit>, GitError> {
 
 /// Load one page of commits in `--date-order` (children before parents).
 pub fn log_page(ctx: &RepositoryContext, query: LogQuery) -> Result<CommitPage, GitError> {
+    log_page_with_cancel(ctx, query, None)
+}
+
+/// [`log_page`] with an optional cooperative cancellation token. Filtered
+/// pages use a longer query timeout; cancellation kills the process group.
+pub fn log_page_with_cancel(
+    ctx: &RepositoryContext,
+    query: LogQuery,
+    cancel: Option<CancelToken>,
+) -> Result<CommitPage, GitError> {
     let all_refs = refs(ctx)?;
     let head = all_refs
         .iter()
         .find(|r| r.kind == RefKind::Head)
         .map(|r| r.target.clone());
+    let simplified = !query.paths.is_empty();
     if head.is_none() && !query.all && matches!(ctx.head, super::repo::Head::Unborn(_)) {
         return Ok(CommitPage {
             commits: Vec::new(),
             refs: all_refs,
             head: None,
             has_more: false,
+            simplified,
         });
     }
+    for (name, value) in [
+        ("author", query.author.as_deref()),
+        ("since", query.since.as_deref()),
+        ("until", query.until.as_deref()),
+        ("pickaxe", query.pickaxe.as_deref()),
+    ] {
+        if value.is_some_and(str::is_empty) {
+            return Err(parse_error("log filter", format!("{name} filter is empty")));
+        }
+    }
+    if let Some(since) = &query.since {
+        validate_filter_date(since)?;
+    }
+    if let Some(until) = &query.until {
+        validate_filter_date(until)?;
+    }
     let fetch = query.limit.saturating_add(1);
-    let mut args: Vec<String> = vec![
-        "log".to_string(),
-        "--no-show-signature".to_string(),
-        "--date-order".to_string(),
-        "-z".to_string(),
-        LOG_FORMAT.to_string(),
-        "-n".to_string(),
-        fetch.to_string(),
+    let mut args: Vec<OsString> = vec![
+        "log".into(),
+        "--no-show-signature".into(),
+        "--date-order".into(),
+        "-z".into(),
+        LOG_FORMAT.into(),
+        "-n".into(),
+        fetch.to_string().into(),
     ];
     if query.skip > 0 {
-        args.push("--skip".to_string());
-        args.push(query.skip.to_string());
+        args.push("--skip".into());
+        args.push(query.skip.to_string().into());
     }
     if query.all {
-        args.push("--all".to_string());
+        args.push("--all".into());
     }
-    let out = GitCommand::read(&ctx.root, args).run()?;
+    if let Some(author) = &query.author {
+        args.push("--regexp-ignore-case".into());
+        args.push("--fixed-strings".into());
+        args.push(format!("--author={author}").into());
+    }
+    if let Some(since) = &query.since {
+        args.push(format!("--since={since}").into());
+    }
+    if let Some(until) = &query.until {
+        args.push(format!("--until={until}").into());
+    }
+    if let Some(pickaxe) = &query.pickaxe {
+        // `-S` is literal; `--pickaxe-regex` is never passed.
+        args.push(format!("-S{pickaxe}").into());
+    }
+    if !query.paths.is_empty() {
+        args.push("--".into());
+        for path in &query.paths {
+            args.push(path.as_path().as_os_str().to_os_string());
+        }
+    }
+    let timeout = if query.has_filters() {
+        FILTERED_LOG_TIMEOUT
+    } else {
+        TIMEOUT_QUERY
+    };
+    let mut command = GitCommand::read(&ctx.root, args).timeout(timeout);
+    if let Some(token) = cancel {
+        command = command.cancel_token(token);
+    }
+    let out = command.run()?;
     if out.truncated {
         return Err(parse_error("log", "log output truncated"));
     }
@@ -169,6 +296,7 @@ pub fn log_page(ctx: &RepositoryContext, query: LogQuery) -> Result<CommitPage, 
         refs: all_refs,
         head,
         has_more,
+        simplified,
     })
 }
 

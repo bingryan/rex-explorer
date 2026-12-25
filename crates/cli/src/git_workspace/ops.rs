@@ -1837,6 +1837,7 @@ fn run_read_job(job: ReadJob) -> ReadResult {
                     all: true,
                     limit,
                     skip,
+                    ..LogQuery::default()
                 },
             )
             .map(|page| (page, is_shallow(&repo.root)))

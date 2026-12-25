@@ -3017,6 +3017,7 @@ mod tests {
                 refs: vec![],
                 head: Some(oid('c' as u32)),
                 has_more: true,
+                simplified: false,
             },
             false,
         );
@@ -3028,6 +3029,7 @@ mod tests {
                 refs: vec![],
                 head: Some(oid('c' as u32)),
                 has_more: false,
+                simplified: false,
             },
             false,
         );
@@ -3040,6 +3042,7 @@ mod tests {
                 refs: vec![],
                 head: Some(oid('c' as u32)),
                 has_more: false,
+                simplified: false,
             },
             false,
         );
@@ -3056,6 +3059,7 @@ mod tests {
             refs: vec![],
             head: Some(oid('b' as u32)),
             has_more: false,
+            simplified: false,
         };
         state.graph.apply_page(1, 0, page, false);
         state.view = ViewState::Graph {
@@ -3079,6 +3083,7 @@ mod tests {
             refs: vec![],
             head: Some(oid('c' as u32)),
             has_more: false,
+            simplified: false,
         };
         state.graph.apply_page(2, 0, refresh, false);
         state.resolve_graph_selection();
@@ -3102,6 +3107,7 @@ mod tests {
             refs: vec![],
             head: Some(oid('d' as u32)),
             has_more: false,
+            simplified: false,
         };
         state.graph.apply_page(1, 0, page, false);
         state.view = ViewState::Graph {
@@ -3148,6 +3154,7 @@ mod tests {
                 refs: vec![],
                 head: None,
                 has_more: false,
+                simplified: false,
             },
             false,
         );

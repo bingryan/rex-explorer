@@ -200,8 +200,16 @@ pub fn run(cmd: GitCommands, format: Format) -> Result<()> {
             all,
         } => {
             let ctx = discover(&repo).map_err(|e| git_error("log", e))?;
-            let page =
-                log_page(&ctx, LogQuery { all, limit, skip }).map_err(|e| git_error("log", e))?;
+            let page = log_page(
+                &ctx,
+                LogQuery {
+                    all,
+                    limit,
+                    skip,
+                    ..LogQuery::default()
+                },
+            )
+            .map_err(|e| git_error("log", e))?;
             match format {
                 Format::Json => {
                     let value = json!({

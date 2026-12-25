@@ -723,6 +723,7 @@ fn load_sections(ctx: &RepositoryContext, worktrees_active: bool) -> GitSections
             all: false,
             limit: 20,
             skip: 0,
+            ..LogQuery::default()
         },
     )
     .ok();

@@ -6490,6 +6490,7 @@ mod tests {
             refs: vec![],
             head: None,
             has_more: true,
+            simplified: false,
         };
         state.graph.apply_page(state.generation, 0, page, false);
         let now = Instant::now();
@@ -6512,6 +6513,7 @@ mod tests {
             refs: vec![],
             head: None,
             has_more: false,
+            simplified: false,
         };
         state.graph.apply_page(state.generation, 1, page, false);
         assert!(advance_graph_search(&mut state, true, now));
@@ -6574,6 +6576,7 @@ mod tests {
                 refs: vec![],
                 head: Some(oid('c')),
                 has_more: false,
+                simplified: false,
             },
             false,
         );

@@ -7467,6 +7467,7 @@ mod tests {
                 refs,
                 head: head.clone(),
                 has_more: false,
+                simplified: false,
             },
             false,
         );
@@ -7622,6 +7623,7 @@ mod tests {
                 refs: vec![],
                 head: Some(graph_oid('c')),
                 has_more: false,
+                simplified: false,
             },
             false,
         );
@@ -10809,6 +10811,7 @@ mod blame_view_tests {
                 refs: vec![],
                 head: Some(oid('a')),
                 has_more: false,
+                simplified: false,
             },
             false,
         );
@@ -10945,6 +10948,7 @@ mod agent_ui_tests {
                 refs: Vec::new(),
                 head: Some(id.clone()),
                 has_more: false,
+                simplified: false,
             },
             false,
         );
@@ -11145,6 +11149,7 @@ mod agent_ui_tests {
                 refs: Vec::new(),
                 head: Some(id.clone()),
                 has_more: false,
+                simplified: false,
             },
             false,
         );
