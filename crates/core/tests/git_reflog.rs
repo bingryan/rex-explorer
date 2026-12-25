@@ -336,6 +336,10 @@ fn reftable_reflog_reads_entries_through_reflog_show() {
     assert!(!second.has_more);
     assert_eq!(second.entries[0].selector, "HEAD@{1}");
     assert_eq!(second.entries[0].sha.as_str(), a.as_str());
+    assert_eq!(
+        second.newest, first.newest,
+        "pages share the newest identity"
+    );
 
     let branch = reflog_page(&ctx, "refs/heads/main", 0, 10).unwrap();
     assert_eq!(branch.entries.len(), 2);
@@ -371,6 +375,73 @@ fn reftable_reflog_reads_entries_through_reflog_show() {
         );
         assert!(page.note.is_some());
     }
+}
+
+#[test]
+fn repeated_identical_resets_are_preserved_across_pages() {
+    let _lock = env_lock();
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_empty_repo(&root);
+    let head = commit_file(&root, "a.txt", "A\n", "A", 1_704_067_200);
+    let log_path = root.join(".git/logs/HEAD");
+    let mut log = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&log_path)
+        .unwrap();
+    use std::io::Write;
+    for _ in 0..300 {
+        writeln!(
+            log,
+            "{head} {head} T <t@e> 1704067300 +0000\treset: moving to HEAD"
+        )
+        .unwrap();
+    }
+    drop(log);
+
+    let ctx = discover(&root).unwrap();
+    let mut all = Vec::new();
+    let mut skip = 0usize;
+    let mut pages = 0usize;
+    loop {
+        let page = reflog_page(&ctx, "HEAD", skip, 100).unwrap();
+        assert!(page.reason.is_none());
+        let newest = page.newest.expect("newest reflog identity");
+        assert_eq!(newest.sha.as_str(), head);
+        let count = page.entries.len();
+        if count == 0 {
+            assert!(!page.has_more);
+            break;
+        }
+        let has_more = page.has_more;
+        all.extend(page.entries);
+        skip += count;
+        pages += 1;
+        assert!(pages < 10, "paging did not terminate");
+        if !has_more {
+            break;
+        }
+    }
+
+    assert_eq!(
+        all.len(),
+        301,
+        "300 identical resets plus the initial commit"
+    );
+    for (index, entry) in all.iter().enumerate() {
+        assert_eq!(entry.selector, format!("HEAD@{{{index}}}"));
+        assert_eq!(entry.sha.as_str(), head);
+        assert!(entry.exists);
+        if index < 300 {
+            assert_eq!(entry.message, "reset: moving to HEAD");
+            assert_eq!(entry.reflog_at, 1_704_067_300);
+            assert_eq!(entry.reflog_tz, "+0000");
+        }
+    }
+    assert_eq!(all[300].message, "commit (initial): A");
 }
 
 #[test]

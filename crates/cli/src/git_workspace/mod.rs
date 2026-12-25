@@ -8464,6 +8464,20 @@ mod reflog_workspace_tests {
         }
     }
 
+    fn head(entry: &ReflogEntry) -> ReflogHead {
+        ReflogHead::from_entry(entry)
+    }
+
+    fn page(entries: Vec<ReflogEntry>, has_more: bool, newest: Option<ReflogHead>) -> ReflogPage {
+        ReflogPage {
+            entries,
+            has_more,
+            reason: None,
+            note: None,
+            newest,
+        }
+    }
+
     fn reflog_state(selected: Option<usize>, entries: Vec<ReflogEntry>) -> GitWorkspaceState {
         let mut state = GitWorkspaceState::with_view(
             repo(),
@@ -8753,6 +8767,14 @@ mod reflog_workspace_tests {
         assert_eq!(state.reflog.entries.len(), 3);
         assert_eq!(state.reflog.entries[0].selector, "HEAD@{0}");
         assert_eq!(state.reflog.entries[1].selector, "HEAD@{1}");
+        assert_eq!(state.reflog.entries[2].selector, "HEAD@{2}");
+        assert!(
+            state
+                .reflog
+                .entries
+                .iter()
+                .all(|e| e.sha == state.reflog.entries[0].sha)
+        );
     }
 
     #[test]

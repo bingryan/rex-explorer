@@ -231,9 +231,33 @@ fn ref_storage(ctx: &RepositoryContext) -> Result<RefStorage, GitError> {
     }
 }
 
-fn is_missing_reflog_error(error: &GitError) -> bool {
-    let GitError::Failed { stderr, .. } = error else {
-        return false;
+fn no_reflog_reason(short_ref: &str) -> String {
+    format!("no reflog for {short_ref} (a new repository or core.logAllRefUpdates=false)")
+}
+
+/// Whether `<ref>` resolves to an existing ref or commit.
+fn ref_exists(ctx: &RepositoryContext, ref_name: &str) -> Result<bool, GitError> {
+    let probe = GitCommand::read(&ctx.root, ["rev-parse", "--verify", "--quiet", ref_name])
+        .timeout(TIMEOUT_PROBE)
+        .run();
+    match probe {
+        Ok(_) => Ok(true),
+        Err(GitError::Failed { .. }) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// Parse the reflog timestamp and timezone out of `%gd` with `--date=raw`
+/// (e.g. `main@{1704067200 +0000}`).
+fn parse_reftable_reflog_date(raw: &str) -> Result<(i64, String), GitError> {
+    let inner = raw
+        .rsplit_once("@{")
+        .and_then(|(_, rest)| rest.strip_suffix('}'));
+    let Some(inner) = inner else {
+        return Err(GitError::Parse {
+            what: "reftable reflog",
+            detail: format!("expected raw reflog date, got {raw:?}"),
+        });
     };
     let mut parts = inner.split_whitespace();
     let raw_time = parts.next().unwrap_or("");
@@ -802,9 +826,14 @@ mod tests {
     #[test]
     fn parse_line_handles_tabs_in_message() {
         let line = "0000000000000000000000000000000000000000 1111111111111111111111111111111111111111 T <t@e> 1 +0000\tcommit: a\tb 日本\n";
-        let (sha, message) = parse_reflog_line(line).unwrap();
-        assert_eq!(sha.as_str(), "1111111111111111111111111111111111111111");
-        assert_eq!(message, "commit: a\tb 日本");
+        let parsed = parse_reflog_line(line).unwrap();
+        assert_eq!(
+            parsed.sha.as_str(),
+            "1111111111111111111111111111111111111111"
+        );
+        assert_eq!(parsed.message, "commit: a\tb 日本");
+        assert_eq!(parsed.reflog_at, 1);
+        assert_eq!(parsed.reflog_tz, "+0000");
     }
 
     #[test]
