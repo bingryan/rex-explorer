@@ -272,6 +272,7 @@ fn date_filters_validate_and_limit() {
         "3 weeks ago",
         "1 month ago",
         "6 months ago",
+        "9999 days ago",
     ] {
         assert!(validate_filter_date(valid).is_ok(), "{valid} must be valid");
     }
@@ -285,6 +286,8 @@ fn date_filters_validate_and_limit() {
         "1 days",
         "a days ago",
         "2 days ago extra",
+        "10000 days ago",
+        "12345 weeks ago",
     ] {
         assert!(
             validate_filter_date(invalid).is_err(),
@@ -345,6 +348,7 @@ fn date_filters_validate_and_limit() {
     .unwrap();
     let got = ids(&page);
     assert!(got.contains(&jan1), "until includes jan1: {got:?}");
+    assert!(got.contains(&jan2), "until includes the whole day: {got:?}");
     assert!(!got.contains(&jan3), "until excludes jan3: {got:?}");
 
     let page = log_page(
@@ -353,6 +357,22 @@ fn date_filters_validate_and_limit() {
             all: true,
             since: Some("2024-01-01".into()),
             until: Some("2024-01-03".into()),
+            ..LogQuery::default()
+        },
+    )
+    .unwrap();
+    let got = ids(&page);
+    assert!(
+        got.contains(&jan1) && got.contains(&jan2) && got.contains(&jan3),
+        "until includes the whole end date: {got:?}"
+    );
+
+    let page = log_page(
+        &ctx,
+        LogQuery {
+            all: true,
+            since: Some("2024-01-01".into()),
+            until: Some("2024-01-02".into()),
             ..LogQuery::default()
         },
     )
@@ -392,6 +412,29 @@ fn date_filters_validate_and_limit() {
                 }
             ),
             "unexpected error: {err:?}"
+        );
+    }
+
+    for (field, value) in [("author", "Ada\nBob"), ("pickaxe", "line\r\nbreak")] {
+        let mut query = LogQuery {
+            all: true,
+            ..LogQuery::default()
+        };
+        if field == "author" {
+            query.author = Some(value.into());
+        } else {
+            query.pickaxe = Some(value.into());
+        }
+        let err = log_page(&ctx, query).expect_err("control characters must be rejected");
+        assert!(
+            matches!(
+                err,
+                rex_explorer_core::git::GitError::Parse {
+                    what: "log filter",
+                    ..
+                }
+            ),
+            "unexpected error for {field}: {err:?}"
         );
     }
 }

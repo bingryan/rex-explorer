@@ -145,6 +145,7 @@ pub fn validate_filter_date(value: &str) -> Result<(), GitError> {
     if parts.len() == 3
         && parts[2] == "ago"
         && !parts[0].is_empty()
+        && parts[0].len() <= 4
         && parts[0].bytes().all(|byte| byte.is_ascii_digit())
         && matches!(
             parts[1],
@@ -160,6 +161,28 @@ fn parse_error(what: &'static str, detail: impl Into<String>) -> GitError {
     GitError::Parse {
         what,
         detail: detail.into(),
+    }
+}
+
+/// Expand an ISO date filter to the start or end of that day so Git does not
+/// substitute a time of day. Relative expressions pass through unchanged.
+fn filter_date_arg(value: &str, end_of_day: bool) -> String {
+    let trimmed = value.trim();
+    let is_iso_date = trimmed.len() == 10
+        && trimmed.as_bytes()[4] == b'-'
+        && trimmed.as_bytes()[7] == b'-'
+        && trimmed.bytes().enumerate().all(|(index, byte)| {
+            if index == 4 || index == 7 {
+                byte == b'-'
+            } else {
+                byte.is_ascii_digit()
+            }
+        });
+    if is_iso_date {
+        let time = if end_of_day { "23:59:59" } else { "00:00:00" };
+        format!("{trimmed} {time}")
+    } else {
+        trimmed.to_string()
     }
 }
 
@@ -264,6 +287,14 @@ pub fn log_page_with_cancel(
         if value.is_some_and(str::is_empty) {
             return Err(parse_error("log filter", format!("{name} filter is empty")));
         }
+        if matches!(name, "author" | "pickaxe")
+            && value.is_some_and(|text| text.contains(['\n', '\r']))
+        {
+            return Err(parse_error(
+                "log filter",
+                format!("{name} filter must not contain newlines"),
+            ));
+        }
     }
     if let Some(since) = &query.since {
         validate_filter_date(since)?;
@@ -299,10 +330,10 @@ pub fn log_page_with_cancel(
         args.push(format!("--author={author}").into());
     }
     if let Some(since) = &query.since {
-        args.push(format!("--since={since}").into());
+        args.push(format!("--since={}", filter_date_arg(since, false)).into());
     }
     if let Some(until) = &query.until {
-        args.push(format!("--until={until}").into());
+        args.push(format!("--until={}", filter_date_arg(until, true)).into());
     }
     if let Some(pickaxe) = &query.pickaxe {
         // `-S` is literal; `--pickaxe-regex` is never passed.
