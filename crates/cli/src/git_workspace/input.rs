@@ -17,6 +17,7 @@ pub enum Intent {
     Discard,
     KeepOurs,
     KeepTheirs,
+    OpenEditor,
     ConflictMenu,
     CopySha,
     Search,
@@ -72,6 +73,7 @@ pub fn map_input(input: PanelInput) -> Intent {
             // it as Mark resolved (hunk selection has no meaning there).
             Key::Char('o') => Intent::KeepOurs,
             Key::Char('O') => Intent::KeepTheirs,
+            Key::Char('e') => Intent::OpenEditor,
             Key::Char('m') => Intent::ConflictMenu,
             Key::Char('y') => Intent::CopySha,
             Key::Char('/') => Intent::Search,
@@ -114,6 +116,7 @@ mod tests {
         assert_eq!(key('d'), Intent::Discard);
         assert_eq!(key('o'), Intent::KeepOurs);
         assert_eq!(key('O'), Intent::KeepTheirs);
+        assert_eq!(key('e'), Intent::OpenEditor);
         assert_eq!(key('m'), Intent::ConflictMenu);
         assert_eq!(key('y'), Intent::CopySha);
         assert_eq!(key('/'), Intent::Search);

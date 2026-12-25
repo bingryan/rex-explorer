@@ -931,6 +931,8 @@ pub struct WriteCompletion {
     pub result: Result<(), String>,
     pub switch_to: Option<PathBuf>,
     pub follow_up: Option<WriteFollowUp>,
+    /// Remaining unmerged paths after a successful conflict write.
+    pub conflicts_remaining: Option<usize>,
 }
 
 /// One background writer thread per pane.
@@ -948,6 +950,10 @@ impl GitWriter {
                 let fallback = job.label();
                 let switch_to = job.switch_target();
                 let success_follow_up = job.follow_up();
+                let conflict_repo = match &job {
+                    WriteJob::Conflict { repo, .. } => Some(repo.clone()),
+                    _ => None,
+                };
                 let (label, result, follow_up) = match run_locked(job) {
                     Ok(label) => (label.clone(), Ok(()), success_follow_up),
                     Err(WriteError::Diverged { ahead, behind }) => (
@@ -958,11 +964,18 @@ impl GitWriter {
                     Err(WriteError::Message(message)) => (fallback, Err(message), None),
                 };
                 let ok = result.is_ok();
+                let conflicts_remaining = if ok {
+                    conflict_repo
+                        .and_then(|repo| status(&repo).ok().map(|status| status.conflicted.len()))
+                } else {
+                    None
+                };
                 let completion = WriteCompletion {
                     label,
                     result,
                     switch_to: if ok { switch_to } else { None },
                     follow_up,
+                    conflicts_remaining,
                 };
                 if result_tx.send(completion).is_err() {
                     break;
@@ -2195,7 +2208,20 @@ pub fn finish_write(state: &mut GitWorkspaceState, completion: WriteCompletion, 
     state.op.cancel = None;
     let ok = completion.result.is_ok();
     match completion.result {
-        Ok(()) => state.op.set_notice(true, completion.label, now),
+        Ok(()) => {
+            if completion.conflicts_remaining == Some(0)
+                && state
+                    .in_progress
+                    .kind
+                    .is_some_and(|kind| kind.continue_available())
+            {
+                state
+                    .op
+                    .set_notice(true, "all conflicts resolved — Continue is available", now);
+            } else {
+                state.op.set_notice(true, completion.label, now);
+            }
+        }
         Err(error) => state.op.set_notice(false, error, now),
     }
     match completion.follow_up {
@@ -2685,7 +2711,7 @@ fn amend_dialog_with_bin(bin: &str, session: &str, repo: RepositoryContext) -> D
     }
 }
 
-fn resolve_rex_bin() -> String {
+pub(crate) fn resolve_rex_bin() -> String {
     crate::panel::resolve_rex_bin()
 }
 
@@ -3885,6 +3911,9 @@ pub enum DialogOutcome {
         action: ConflictWriteKind,
         expected: ConflictExpectation,
     },
+    OpenEditor {
+        path: RepoPath,
+    },
     Cancelled,
     Failed(String),
 }
@@ -4588,6 +4617,9 @@ pub fn run_dialog_job_with_bin(bin: &str, session: &str, job: DialogJob) -> Dial
             let Some(id) = run_pick_with_bin(bin, session, &request) else {
                 return DialogOutcome::Cancelled;
             };
+            if id == conflict_action::EDITOR_PICK_ID {
+                return DialogOutcome::OpenEditor { path };
+            }
             let Some(action) = conflict_action::action_from_pick(&id, kind, &labels) else {
                 return DialogOutcome::Cancelled;
             };
@@ -4932,6 +4964,17 @@ pub fn finish_dialog(
     state: &mut GitWorkspaceState,
     outcome: DialogOutcome,
     writer: &GitWriter,
+    now: Instant,
+) {
+    finish_dialog_with_session(state, outcome, writer, "", now);
+}
+
+/// Same as [`finish_dialog`] with the Rex session used by editor actions.
+pub fn finish_dialog_with_session(
+    state: &mut GitWorkspaceState,
+    outcome: DialogOutcome,
+    writer: &GitWriter,
+    session: &str,
     now: Instant,
 ) {
     state.op.dialog_open = false;
@@ -5338,6 +5381,9 @@ pub fn finish_dialog(
                 now,
             );
         }
+        DialogOutcome::OpenEditor { path } => {
+            conflict_action::open_in_editor(state, session, &path, now);
+        }
         DialogOutcome::Cancelled => {}
         DialogOutcome::Failed(error) => state.op.set_notice(false, error, now),
     }
@@ -5602,6 +5648,7 @@ mod tests {
                 result: Ok(()),
                 switch_to: None,
                 follow_up: None,
+                conflicts_remaining: None,
             },
             now,
         );
@@ -10371,6 +10418,118 @@ esac
             std::fs::read_to_string(ctx2.root.join("a.txt")).unwrap(),
             "feature\n"
         );
+    }
+
+    #[test]
+    fn conflict_menu_editor_choice_returns_open_editor_outcome() {
+        let Some((tmp, ctx, path)) = conflict_repo(ConflictKind::BothModified) else {
+            return;
+        };
+        let expected = conflict_expectation(&ctx, &path);
+        let labels = conflict::side_labels(&ctx, Some(InProgressKind::Merge));
+        let pick = fake_rex(
+            tmp.path(),
+            r#"#!/bin/sh
+case " $* " in
+  *" explorer_git_pick "*) printf '{"id":"editor"}\n' ;;
+  *) exit 1 ;;
+esac
+"#,
+        );
+        let outcome = run_dialog_job_with_bin(
+            pick.to_str().unwrap(),
+            "session:s",
+            DialogJob::ConflictMenu {
+                repo: ctx.clone(),
+                path: path.clone(),
+                kind: ConflictKind::BothModified,
+                labels,
+                expected,
+            },
+        );
+        assert!(
+            matches!(&outcome, DialogOutcome::OpenEditor { path: p } if p == &path),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn resolving_last_conflict_shows_continue_notice() {
+        let Some((_tmp, ctx, path)) = conflict_repo(ConflictKind::BothModified) else {
+            return;
+        };
+        let expected = conflict_expectation(&ctx, &path);
+        let mut state = test_state(ctx.clone());
+        state.in_progress = crate::git_workspace::state::InProgressState {
+            kind: Some(InProgressKind::Merge),
+            conflicts: Some(1),
+            empty: false,
+            generation: None,
+            loading: false,
+        };
+        let writer = GitWriter::spawn();
+        let now = Instant::now();
+        submit_write(
+            &mut state,
+            &writer,
+            WriteJob::Conflict {
+                repo: ctx.clone(),
+                path: path.clone(),
+                action: ConflictWriteKind::TakeSide {
+                    side: conflict::Side::Ours,
+                    side_label: "main".to_string(),
+                },
+                expected,
+            },
+            now,
+        )
+        .unwrap();
+        let completion = writer
+            .recv_timeout(Duration::from_secs(10))
+            .expect("conflict write completes");
+        assert_eq!(completion.conflicts_remaining, Some(0));
+        finish_write(&mut state, completion, now);
+        assert_eq!(
+            state
+                .op
+                .last_result
+                .as_ref()
+                .map(|result| result.message.as_str()),
+            Some("all conflicts resolved — Continue is available")
+        );
+    }
+
+    #[test]
+    fn conflicted_preview_loads_working_file_lines_with_markers() {
+        let Some((_tmp, ctx, path)) = conflict_repo(ConflictKind::BothModified) else {
+            return;
+        };
+        let pair = DiffPair {
+            old: DiffSide::Index,
+            new: DiffSide::WorkTree,
+        };
+        let loaded = load_diff(
+            &ctx.root,
+            Some(ChangesSide::Conflicted),
+            &pair,
+            &path,
+            None,
+            None,
+        )
+        .unwrap();
+        let file = loaded.file.expect("conflicted preview file");
+        let lines: Vec<&str> = file.lines.iter().map(|line| line.text.as_str()).collect();
+        assert!(
+            lines.iter().any(|line| line.starts_with("<<<<<<< ")),
+            "{lines:?}"
+        );
+        assert!(lines.contains(&"======="), "{lines:?}");
+        assert!(
+            lines.iter().any(|line| line.starts_with(">>>>>>> ")),
+            "{lines:?}"
+        );
+        assert!(lines.contains(&"main"), "{lines:?}");
+        assert!(lines.contains(&"feature"), "{lines:?}");
     }
 }
 

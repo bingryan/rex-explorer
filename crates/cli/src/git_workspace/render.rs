@@ -113,6 +113,7 @@ pub enum ChangesAction {
     KeepFile,
     DeleteFile,
     MarkResolved,
+    OpenEditor,
     Commit,
     Amend,
     OpenDiff,
@@ -675,6 +676,7 @@ fn action_hints(actions: &[(ChangesAction, String, bool)]) -> String {
             ChangesAction::KeepOurs => "o keep ours",
             ChangesAction::KeepTheirs => "O keep theirs",
             ChangesAction::MarkResolved => "a resolve",
+            ChangesAction::OpenEditor => "e edit",
             ChangesAction::KeepFile | ChangesAction::DeleteFile => "m menu",
             ChangesAction::Commit => "c commit",
             ChangesAction::OpenDiff => "Enter diff",
@@ -898,7 +900,8 @@ pub fn changes_action_enabled(state: &GitWorkspaceState, action: ChangesAction) 
         | ChangesAction::KeepTheirs
         | ChangesAction::KeepFile
         | ChangesAction::DeleteFile
-        | ChangesAction::MarkResolved => conflict_actions_for_state(state)
+        | ChangesAction::MarkResolved
+        | ChangesAction::OpenEditor => conflict_actions_for_state(state)
             .iter()
             .any(|(candidate, _, enabled)| *enabled && *candidate == action),
         ChangesAction::StageMode => {
@@ -1039,6 +1042,13 @@ fn conflict_actions_for_state(state: &GitWorkspaceState) -> Vec<(ChangesAction, 
         list.push((ChangesAction::DeleteFile, "Delete file".to_string(), true));
     } else {
         list.push((ChangesAction::DeleteFile, "Delete file".to_string(), true));
+    }
+    if entry.kind.has_ours() || entry.kind.has_theirs() {
+        list.push((
+            ChangesAction::OpenEditor,
+            "Open in editor".to_string(),
+            true,
+        ));
     }
     list
 }
@@ -1325,6 +1335,10 @@ fn paint_hunk_links(palette: Palette, spans: &[(HunkLink, &'static str, usize, u
     out
 }
 
+fn is_conflict_marker_line(text: &str) -> bool {
+    text.starts_with("<<<<<<< ") || text.starts_with("=======") || text.starts_with(">>>>>>> ")
+}
+
 fn diff_marks(
     file: &FileDiff,
     patch: Option<&PatchView>,
@@ -1333,6 +1347,14 @@ fn diff_marks(
     interactive: bool,
 ) -> Vec<DiffRowMark> {
     let mut marks = vec![DiffRowMark::default(); file.lines.len()];
+    if patch.and_then(|patch| patch.whole_file) == Some(WholeFileReason::Conflicted) {
+        for (index, line) in file.lines.iter().enumerate() {
+            if is_conflict_marker_line(&line.text) {
+                marks[index].body = Some(palette.warn(&line.text));
+                marks[index].gutter = Some(palette.warn("▎"));
+            }
+        }
+    }
     let Some(patch) = patch else {
         return marks;
     };
@@ -7458,6 +7480,12 @@ mod tests {
             "{actions:?}"
         );
         assert!(actions.contains("Mark resolved"), "{actions:?}");
+        assert!(actions.contains("Open in editor"), "{actions:?}");
+        let editor_col = actions.find("Open in editor").unwrap();
+        assert_eq!(
+            file_diff_action_at(&state, 120, CHANGES_ACTIONS_ROW, editor_col),
+            Some(ChangesAction::OpenEditor)
+        );
         let ours_col = actions.find("Keep main").unwrap();
         assert_eq!(
             file_diff_action_at(&state, 120, CHANGES_ACTIONS_ROW, ours_col),
@@ -7477,6 +7505,7 @@ mod tests {
         assert!(footer.contains("o keep ours"), "{footer:?}");
         assert!(footer.contains("O keep theirs"), "{footer:?}");
         assert!(footer.contains("a resolve"), "{footer:?}");
+        assert!(footer.contains("e edit"), "{footer:?}");
         assert!(footer.contains("b back"), "{footer:?}");
         assert!(!footer.contains("s stage"), "{footer:?}");
         assert!(!footer.contains("d discard"), "{footer:?}");
@@ -7529,6 +7558,7 @@ mod tests {
         let actions = strip_ansi(rows_of(&frame)[CHANGES_ACTIONS_ROW]);
         assert!(actions.contains("Keep file"), "{actions:?}");
         assert!(actions.contains("Delete file"), "{actions:?}");
+        assert!(actions.contains("Open in editor"), "{actions:?}");
         assert!(!actions.contains("Keep main"), "{actions:?}");
         let keep_col = actions.find("Keep file").unwrap();
         assert_eq!(
@@ -7555,6 +7585,70 @@ mod tests {
         let actions = strip_ansi(rows_of(&frame)[CHANGES_ACTIONS_ROW]);
         assert!(actions.contains("Delete file"), "{actions:?}");
         assert!(!actions.contains("Keep file"), "{actions:?}");
+        assert!(!actions.contains("Open in editor"), "{actions:?}");
+    }
+
+    #[test]
+    fn conflicted_preview_highlights_marker_lines_in_warn_colour() {
+        let mut state = changes_state();
+        set_conflict(
+            &mut state,
+            "conflict.txt",
+            ConflictKind::BothModified,
+            "main",
+            "feature/x",
+        );
+        state.view = ViewState::Changes {
+            filter: ChangesFilter::All,
+            selected: Some((Side::Unstaged, RepoPath::new("conflict.txt").unwrap())),
+            scroll: 0,
+        };
+        let line = |text: &str, number: usize| DiffLine {
+            kind: DiffKind::Added,
+            old_no: None,
+            new_no: Some(number),
+            text: text.to_string(),
+        };
+        state.changes.preview = DiffPreview {
+            file: Some(FileDiff {
+                rel: "conflict.txt".to_string(),
+                old_rel: None,
+                lines: vec![
+                    line("<<<<<<< HEAD", 1),
+                    line("ours", 2),
+                    line("=======", 3),
+                    line("theirs", 4),
+                    line(">>>>>>> feature/x", 5),
+                ],
+                additions: 5,
+                deletions: 0,
+            }),
+            patch: Some(PatchView::placeholder(
+                PatchSource::Unstaged,
+                WholeFileReason::Conflicted,
+            )),
+            loading: false,
+            error: None,
+            side: Some(ChangesSide::Conflicted),
+            path: Some(RepoPath::new("conflict.txt").unwrap()),
+        };
+        let palette = Palette::new(ColorDepth::TrueColor);
+        let frame = render_frame_with_palette(&state, 120, 30, palette);
+        assert!(
+            frame.contains(&palette.warn("<<<<<<< HEAD")),
+            "start marker should use the warn colour"
+        );
+        assert!(
+            frame.contains(&palette.warn("=======")),
+            "middle marker should use the warn colour"
+        );
+        assert!(
+            frame.contains(&palette.warn(">>>>>>> feature/x")),
+            "end marker should use the warn colour"
+        );
+        let plain = strip_ansi(&frame);
+        assert!(plain.contains("<<<<<<< HEAD"), "{plain}");
+        assert!(plain.contains(">>>>>>> feature/x"), "{plain}");
     }
 
     #[test]

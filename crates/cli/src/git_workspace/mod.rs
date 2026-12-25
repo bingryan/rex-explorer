@@ -1439,6 +1439,7 @@ fn perform_action(
         | render::ChangesAction::MarkResolved => {
             perform_conflict_action(state, writer, dialog_tx, session, action, now)
         }
+        render::ChangesAction::OpenEditor => perform_conflict_editor(state, session, now),
         render::ChangesAction::Stage => {
             let Some((side, path)) = target else {
                 return false;
@@ -1662,6 +1663,13 @@ fn perform_conflict_action(
         return false;
     };
     start_conflict_write(state, writer, dialog_tx, session, kind, now)
+}
+
+fn perform_conflict_editor(state: &mut GitWorkspaceState, session: &str, now: Instant) -> bool {
+    let Some(entry) = state.selected_conflict_entry().cloned() else {
+        return false;
+    };
+    conflict_action::open_in_editor(state, session, &entry.path, now)
 }
 
 fn perform_conflict_side(
@@ -4526,7 +4534,7 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
         }
         while let Ok(outcome) = dialog_rx.try_recv() {
             let now = Instant::now();
-            ops::finish_dialog(&mut state, outcome, &writer, now);
+            ops::finish_dialog_with_session(&mut state, outcome, &writer, &session, now);
             if state
                 .graph_search
                 .as_ref()
@@ -5504,6 +5512,9 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                         conflict::Side::Theirs,
                         Instant::now(),
                     ),
+                    input::Intent::OpenEditor => {
+                        perform_conflict_editor(&mut state, &session, Instant::now())
+                    }
                     input::Intent::ConflictMenu => {
                         open_conflict_menu(&mut state, &dialog_tx, &session, Instant::now())
                     }

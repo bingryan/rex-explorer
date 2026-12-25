@@ -420,35 +420,25 @@ struct ViewerLaunch<'a> {
 }
 
 fn launch_viewer_block(launch: &ViewerLaunch<'_>) -> Option<String> {
-    std::process::Command::new(launch.rex)
-        .args([
-            "--autostart=false",
-            "-s",
-            launch.session,
-            "run",
-            "--json",
-            "--focus=false",
-            "--label",
-            crate::viewer::VIEWER_LABEL,
-            "--shell=none",
-            "-b",
-            launch.anchor,
-            "--split",
-            launch.split,
-            "--ratio",
-            launch.ratio,
-            "-c",
-        ])
-        .arg(launch.root)
-        .arg("--")
-        .arg(launch.exe)
-        .args(["view", "--diff", "--root"])
-        .arg(launch.root)
-        .arg(launch.path)
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .and_then(|output| parse_run_block(&String::from_utf8_lossy(&output.stdout)))
+    let args: Vec<std::ffi::OsString> = [
+        std::ffi::OsString::from("view"),
+        std::ffi::OsString::from("--diff"),
+        std::ffi::OsString::from("--root"),
+        launch.root.as_os_str().to_os_string(),
+        launch.path.as_os_str().to_os_string(),
+    ]
+    .to_vec();
+    crate::rex_run::run_split_block(&crate::rex_run::SplitRun {
+        rex: launch.rex,
+        session: launch.session,
+        anchor: launch.anchor,
+        split: launch.split,
+        ratio: Some(launch.ratio),
+        label: crate::viewer::VIEWER_LABEL,
+        cwd: launch.root,
+        program: launch.exe,
+        args: &args,
+    })
 }
 
 fn restore_terminal_after_failed_viewer_open(

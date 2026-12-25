@@ -3,10 +3,18 @@
 //! Shared by the workspace renderer (action buttons), the key handler, and
 //! the dialog runner in `ops.rs`.
 
-use rex_explorer_core::git::conflict::{ConflictKind, Side, SideLabels};
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use rex_explorer_core::git::conflict::{self, ConflictKind, Side, SideLabels};
 use rex_explorer_core::git::repo::RepoPath;
 
-use super::ops::{ConfirmRequest, PickRequest};
+use super::ops::{self, ConfirmRequest, PickRequest};
+use super::state::{GitWorkspaceState, ViewState};
+
+/// Stable menu id for the editor action.
+pub const EDITOR_PICK_ID: &str = "editor";
 
 /// Maximum characters shown for a conflict side label (branch names are
 /// truncated in the middle with an ellipsis).
@@ -133,10 +141,13 @@ pub fn action_for_side(
 /// Build the full conflict menu request (native picker).
 pub fn menu_request(path: &RepoPath, kind: ConflictKind, labels: &SideLabels) -> PickRequest {
     let path_text = crate::render::sanitize_terminal_line(&path.display_lossy());
-    let options = available_actions(kind, labels)
+    let mut options: Vec<(String, String)> = available_actions(kind, labels)
         .into_iter()
         .map(|action| (action.pick_id().to_string(), action.label()))
         .collect();
+    if kind.has_ours() || kind.has_theirs() {
+        options.push((EDITOR_PICK_ID.to_string(), "Open in editor".to_string()));
+    }
     PickRequest {
         title: "Resolve conflict".to_string(),
         detail: Some(format!(
@@ -197,6 +208,150 @@ pub fn confirm_request(
         }),
         ConflictWriteKind::KeepFile | ConflictWriteKind::MarkResolved => None,
     }
+}
+
+/// Resolved editor program and fixed arguments (split on whitespace, no shell).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditorCommand {
+    pub program: PathBuf,
+    pub args: Vec<OsString>,
+}
+
+fn is_executable(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn resolve_on_path(program: &str, path_env: Option<&OsStr>) -> Option<PathBuf> {
+    if program.is_empty() {
+        return None;
+    }
+    let path_env = path_env?;
+    std::env::split_paths(path_env)
+        .map(|dir| dir.join(program))
+        .find(|candidate| is_executable(candidate))
+}
+
+/// Split one editor setting on whitespace without a shell and resolve the
+/// first word on PATH. Returns `None` when the first word is not executable.
+pub fn split_editor_command(value: &str, path_env: Option<&OsStr>) -> Option<EditorCommand> {
+    let mut words = value.split_whitespace();
+    let program_word = words.next()?;
+    let program = resolve_on_path(program_word, path_env)?;
+    Some(EditorCommand {
+        program,
+        args: words.map(OsString::from).collect(),
+    })
+}
+
+/// Resolve `$VISUAL` first, then `$EDITOR`. Unusable values fall through.
+pub fn resolve_editor_command(
+    visual: Option<&str>,
+    editor: Option<&str>,
+    path_env: Option<&OsStr>,
+) -> Option<EditorCommand> {
+    for candidate in [visual, editor].into_iter().flatten() {
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(command) = split_editor_command(trimmed, path_env) {
+            return Some(command);
+        }
+    }
+    None
+}
+
+fn open_read_only_fallback(state: &mut GitWorkspaceState, path: &RepoPath, now: Instant) -> bool {
+    ops::show_notice(state, false, "set $EDITOR to edit here", now);
+    let head = state
+        .changes
+        .head_oid
+        .clone()
+        .or_else(|| conflict::conflict_head_oid(&state.repo).ok().flatten());
+    if let Some(rev) = head {
+        state.push_view(ViewState::Blob {
+            rev,
+            path: path.clone(),
+            scroll: 0,
+        });
+    }
+    true
+}
+
+/// Open the conflicted working-tree file in `$VISUAL`/`$EDITOR` through a
+/// Rex split beside the workspace. Without a usable editor, open the
+/// read-only Blob view and say how to configure one.
+pub fn open_in_editor(
+    state: &mut GitWorkspaceState,
+    session: &str,
+    path: &RepoPath,
+    now: Instant,
+) -> bool {
+    let visual = std::env::var("VISUAL").ok();
+    let editor = std::env::var("EDITOR").ok();
+    let path_env = std::env::var_os("PATH");
+    let command = resolve_editor_command(visual.as_deref(), editor.as_deref(), path_env.as_deref());
+    let rex = ops::resolve_rex_bin();
+    open_in_editor_with(state, session, path, command, &rex, now)
+}
+
+/// Test seam for [`open_in_editor`] with an explicit editor and rex binary.
+pub fn open_in_editor_with(
+    state: &mut GitWorkspaceState,
+    session: &str,
+    path: &RepoPath,
+    command: Option<EditorCommand>,
+    rex_bin: &str,
+    now: Instant,
+) -> bool {
+    let Some(command) = command else {
+        return open_read_only_fallback(state, path, now);
+    };
+    let Some(anchor) = state.block_id.clone() else {
+        ops::show_notice(
+            state,
+            false,
+            "couldn't open editor: workspace block unknown",
+            now,
+        );
+        return true;
+    };
+    let absolute = state.repo.root.join(path.as_path());
+    let mut args = command.args;
+    args.push(absolute.as_os_str().to_os_string());
+    let path_text = crate::render::sanitize_terminal_line(&path.display_lossy());
+    let label = format!("edit {path_text}");
+    let launched = crate::rex_run::run_split_block(&crate::rex_run::SplitRun {
+        rex: rex_bin,
+        session,
+        anchor: &anchor,
+        split: "right",
+        ratio: Some("50"),
+        label: &label,
+        cwd: &state.repo.root,
+        program: &command.program,
+        args: &args,
+    });
+    if launched.is_some() {
+        ops::show_notice(state, true, format!("opened {path_text} in editor"), now);
+    } else {
+        ops::show_notice(state, false, "couldn't open editor pane", now);
+    }
+    true
 }
 
 #[cfg(test)]
@@ -323,7 +478,17 @@ mod tests {
         let request = menu_request(&path(), ConflictKind::BothModified, &labels);
         assert_eq!(request.title, "Resolve conflict");
         let ids: Vec<&str> = request.options.iter().map(|(id, _)| id.as_str()).collect();
-        assert_eq!(ids, vec!["ours", "theirs", "mark"]);
+        assert_eq!(ids, vec!["ours", "theirs", "mark", "editor"]);
+        let one = menu_request(&path(), ConflictKind::DeletedByThem, &labels);
+        let ids: Vec<&str> = one.options.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, vec!["keep", "delete", "editor"]);
+        let both_deleted = menu_request(&path(), ConflictKind::BothDeleted, &labels);
+        let ids: Vec<&str> = both_deleted
+            .options
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["delete"]);
         assert_eq!(
             action_from_pick("ours", ConflictKind::BothModified, &labels),
             Some(ConflictWriteKind::TakeSide {
@@ -334,6 +499,177 @@ mod tests {
         assert_eq!(
             action_from_pick("theirs", ConflictKind::DeletedByUs, &labels),
             None
+        );
+    }
+
+    #[test]
+    fn editor_command_prefers_visual_splits_whitespace_and_requires_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        crate::spawn::write_script(&tmp.path().join("vis"), "#!/bin/sh\n");
+        crate::spawn::write_script(&tmp.path().join("ed"), "#!/bin/sh\n");
+        let path_env = std::env::join_paths([tmp.path()]).unwrap();
+
+        let visual =
+            resolve_editor_command(Some("vis --wait"), Some("ed"), Some(path_env.as_os_str()))
+                .unwrap();
+        assert_eq!(visual.program, tmp.path().join("vis"));
+        assert_eq!(visual.args, vec![OsString::from("--wait")]);
+
+        let editor =
+            resolve_editor_command(None, Some("ed -n +1"), Some(path_env.as_os_str())).unwrap();
+        assert_eq!(editor.program, tmp.path().join("ed"));
+        assert_eq!(
+            editor.args,
+            vec![OsString::from("-n"), OsString::from("+1")]
+        );
+
+        // Quoting is not interpreted: split on whitespace only.
+        let quoted = split_editor_command(r#"ed "two words""#, Some(path_env.as_os_str())).unwrap();
+        assert_eq!(
+            quoted.args,
+            vec![OsString::from("\"two"), OsString::from("words\"")]
+        );
+
+        // An unusable VISUAL falls through to EDITOR.
+        let fallback =
+            resolve_editor_command(Some("missing"), Some("ed"), Some(path_env.as_os_str()))
+                .unwrap();
+        assert_eq!(fallback.program, tmp.path().join("ed"));
+
+        // Neither set, or first word not on PATH: no editor.
+        assert!(resolve_editor_command(None, None, Some(path_env.as_os_str())).is_none());
+        assert!(
+            resolve_editor_command(
+                Some("missing --wait"),
+                Some("  "),
+                Some(path_env.as_os_str())
+            )
+            .is_none()
+        );
+    }
+
+    fn editor_state() -> GitWorkspaceState {
+        let repo = rex_explorer_core::git::repo::RepositoryContext {
+            root: PathBuf::from("/tmp/myrepo"),
+            git_dir: PathBuf::from("/tmp/myrepo/.git"),
+            head: rex_explorer_core::git::repo::Head::Branch("main".to_string()),
+            upstream: None,
+        };
+        let mut state = GitWorkspaceState::with_view(
+            repo,
+            ViewState::Changes {
+                filter: super::super::state::ChangesFilter::All,
+                selected: Some((
+                    super::super::state::Side::Unstaged,
+                    RepoPath::new("src/file.rs").unwrap(),
+                )),
+                scroll: 0,
+            },
+        );
+        state.changes.head_oid =
+            Some(rex_explorer_core::git::repo::Oid::new(&"a".repeat(40)).unwrap());
+        state.block_id = Some("block:ws".to_string());
+        state
+    }
+
+    #[test]
+    fn open_editor_falls_back_to_read_only_blob_without_editor() {
+        let mut state = editor_state();
+        let path = RepoPath::new("src/file.rs").unwrap();
+        let now = Instant::now();
+        assert!(open_in_editor_with(
+            &mut state,
+            "session:s",
+            &path,
+            None,
+            "rex",
+            now
+        ));
+        assert_eq!(
+            state
+                .op
+                .last_result
+                .as_ref()
+                .map(|result| result.message.as_str()),
+            Some("set $EDITOR to edit here")
+        );
+        let ViewState::Blob {
+            rev,
+            path: view_path,
+            ..
+        } = &state.view
+        else {
+            panic!("expected Blob fallback, got {:?}", state.view);
+        };
+        assert_eq!(rev.as_str(), "a".repeat(40));
+        assert_eq!(view_path, &path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_editor_launches_rex_split_with_exact_argv() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("rex.log");
+        let script = format!(
+            r#"#!/bin/sh
+for arg in "$@"; do printf '%s\n' "$arg" >> {log:?}; done
+printf '{{"block_ids":["block:edit"]}}\n'
+"#
+        );
+        let rex = tmp.path().join("fake-rex");
+        crate::spawn::write_script(&rex, &script);
+        let mut state = editor_state();
+        let path = RepoPath::new("src/file.rs").unwrap();
+        let command = EditorCommand {
+            program: PathBuf::from("/usr/bin/editor"),
+            args: vec![OsString::from("--wait"), OsString::from("two words")],
+        };
+        let now = Instant::now();
+        assert!(open_in_editor_with(
+            &mut state,
+            "session:s",
+            &path,
+            Some(command),
+            rex.to_str().unwrap(),
+            now
+        ));
+        assert!(
+            state
+                .op
+                .last_result
+                .as_ref()
+                .is_some_and(|r| r.ok && r.message == "opened src/file.rs in editor"),
+            "{:?}",
+            state.op.last_result
+        );
+        let logged = std::fs::read_to_string(&log).unwrap();
+        let args: Vec<&str> = logged.lines().collect();
+        assert_eq!(
+            args,
+            vec![
+                "--autostart=false",
+                "-s",
+                "session:s",
+                "run",
+                "--json",
+                "--focus=false",
+                "--label",
+                "edit src/file.rs",
+                "--shell=none",
+                "-b",
+                "block:ws",
+                "--split",
+                "right",
+                "--ratio",
+                "50",
+                "-c",
+                "/tmp/myrepo",
+                "--",
+                "/usr/bin/editor",
+                "--wait",
+                "two words",
+                "/tmp/myrepo/src/file.rs",
+            ]
         );
     }
 }
