@@ -123,7 +123,9 @@ fn branch_reflog_and_ref_validation() {
         "refs/stash",
         "refs/heads/",
         "refs/heads/bad..name",
+        "refs/heads/-",
         "refs/heads/-x",
+        "refs/heads/@{-1}",
     ] {
         assert!(
             reflog_page(&ctx, bad, 0, 10).is_err(),

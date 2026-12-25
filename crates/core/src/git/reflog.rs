@@ -138,10 +138,11 @@ fn validate_ref_name(ctx: &RepositoryContext, ref_name: &str) -> Result<(), GitE
             "unsupported reflog ref (expected HEAD or refs/heads/<branch>): {ref_name}"
         )));
     };
-    if branch.is_empty() {
+    if branch.is_empty() || branch.starts_with('-') || branch.contains("@{") {
         return Err(failed(format!("invalid ref name: {ref_name}")));
     }
-    match GitCommand::read(&ctx.root, ["check-ref-format", "--branch", branch])
+    let full_ref = format!("refs/heads/{branch}");
+    match GitCommand::read(&ctx.root, ["check-ref-format", full_ref.as_str()])
         .timeout(TIMEOUT_PROBE)
         .run()
     {
