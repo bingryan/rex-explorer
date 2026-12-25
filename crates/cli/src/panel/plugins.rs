@@ -587,6 +587,14 @@ pub(crate) struct ViewWorkerCore {
     active: Option<ActiveView>,
     /// Deadline of a pending context-change debounce.
     debounce_until: Option<Instant>,
+    /// Resolve context once when Tab4 opens with at least one view.
+    context_due: bool,
+    /// Latest queued context trigger while a view is active; later triggers
+    /// overwrite earlier ones so a burst resolves once.
+    pending_context: Option<Option<PathBuf>>,
+    /// A refresh arrived while no view was active; the next Tab4 visit must
+    /// fetch immediately instead of waiting out the refresh interval.
+    dirty: bool,
 }
 
 impl ViewWorkerCore {
@@ -599,7 +607,32 @@ impl ViewWorkerCore {
             shared,
             active: None,
             debounce_until: None,
+            context_due: false,
+            pending_context: None,
+            dirty: false,
         }
+    }
+
+    /// Context is only resolved while Tab4 shows a view and views exist.
+    pub(crate) fn needs_context(&self) -> bool {
+        let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        self.active.is_some() && !guard.views.is_empty()
+    }
+
+    /// Queue a context change; ignored while no view is active and coalesced
+    /// into a single pending request while active.
+    pub(crate) fn request_context(&mut self, fallback: Option<PathBuf>) {
+        if self.needs_context() {
+            self.pending_context = Some(fallback);
+        }
+    }
+
+    pub(crate) fn take_context_request(&mut self) -> Option<Option<PathBuf>> {
+        self.pending_context.take()
+    }
+
+    pub(crate) fn take_context_due(&mut self) -> bool {
+        std::mem::take(&mut self.context_due)
     }
 
     pub(crate) fn reload_catalog(&mut self, catalog: Vec<InstalledView>) {
@@ -618,17 +651,30 @@ impl ViewWorkerCore {
     /// Resolve and store the context for `cwd`; a real change schedules a
     /// refetch after the 1 s debounce.
     pub(crate) fn set_context(&mut self, cwd: Option<&Path>, now: Instant) {
+        self.resolve_context(cwd, now, true);
+    }
+
+    /// Like [`set_context`], but a fresh Tab4 open resolves without waiting
+    /// out the change debounce.
+    pub(crate) fn resolve_context(&mut self, cwd: Option<&Path>, now: Instant, debounce: bool) {
         let (context, repo_root) = resolve_view_context(cwd);
         let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         let changed = guard.context != context || guard.repo_root != repo_root;
         if !changed {
+            if !debounce {
+                self.debounce_until = None;
+            }
             return;
         }
         guard.context = context;
         guard.repo_root = repo_root;
         guard.context_seq = guard.context_seq.wrapping_add(1);
         drop(guard);
-        self.debounce_until = Some(now + VIEW_CONTEXT_DEBOUNCE);
+        self.debounce_until = if debounce {
+            Some(now + VIEW_CONTEXT_DEBOUNCE)
+        } else {
+            None
+        };
     }
 
     /// Tab4 opened on a view, or left Tab4 (`None`). Opening a different view
@@ -636,6 +682,8 @@ impl ViewWorkerCore {
     pub(crate) fn set_active(&mut self, view: Option<(String, String)>, now: Instant) {
         let Some((plugin_id, view_id)) = view else {
             self.active = None;
+            self.context_due = false;
+            self.pending_context = None;
             return;
         };
         if self
@@ -645,15 +693,24 @@ impl ViewWorkerCore {
         {
             return;
         }
+        if self.active.is_none() {
+            self.context_due = true;
+            self.pending_context = None;
+        }
         let refresh = {
             let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             lookup_view(&guard.views, &plugin_id, &view_id)
                 .map(|declaration| Duration::from_secs(declaration.refresh_secs.max(30)))
                 .unwrap_or(Duration::from_secs(120))
         };
-        let due = match self.debounce_until {
-            Some(deadline) if deadline > now => deadline,
-            _ => now,
+        let due = if std::mem::take(&mut self.dirty) {
+            self.debounce_until = None;
+            now
+        } else {
+            match self.debounce_until {
+                Some(deadline) if deadline > now => deadline,
+                _ => now,
+            }
         };
         self.active = Some(ActiveView {
             plugin_id,
@@ -666,6 +723,8 @@ impl ViewWorkerCore {
     pub(crate) fn refresh_now(&mut self, now: Instant) {
         if let Some(active) = &mut self.active {
             active.due = now;
+        } else {
+            self.dirty = true;
         }
     }
 
@@ -752,9 +811,6 @@ impl PluginViewWorker {
             let loaded = !catalog.is_empty();
             let mut core = ViewWorkerCore::new(Arc::clone(&thread_shared), catalog);
             let mut fetcher = RuntimeFetcher::new(data_dir.clone(), db_path.clone());
-            let initial = super::viewer_bridge::live_terminal_dir(session_id.as_deref())
-                .or_else(|| std::env::current_dir().ok());
-            core.set_context(initial.as_deref(), Instant::now());
             if loaded {
                 let _ = wake.send(crate::mouse::PanelInput::Wake);
             }
@@ -768,12 +824,7 @@ impl PluginViewWorker {
                         loop {
                             match trigger {
                                 ViewTrigger::Context(fallback) => {
-                                    let cwd = super::viewer_bridge::live_terminal_dir(
-                                        session_id.as_deref(),
-                                    )
-                                    .or(fallback)
-                                    .or_else(|| std::env::current_dir().ok());
-                                    core.set_context(cwd.as_deref(), now);
+                                    core.request_context(fallback);
                                 }
                                 ViewTrigger::Active(view) => core.set_active(view, now),
                                 ViewTrigger::Refresh => core.refresh_now(now),
@@ -787,6 +838,19 @@ impl PluginViewWorker {
                                 Ok(next) => trigger = next,
                                 Err(_) => break,
                             }
+                        }
+                        // Resolve context at most once per batch, and only while
+                        // Tab4 shows a view with views installed.
+                        let due = core.take_context_due();
+                        let pending = core.take_context_request();
+                        if (due || pending.is_some()) && core.needs_context() {
+                            let fallback = pending.flatten();
+                            let cwd = super::viewer_bridge::live_terminal_dir(
+                                session_id.as_deref(),
+                            )
+                            .or(fallback)
+                            .or_else(|| std::env::current_dir().ok());
+                            core.resolve_context(cwd.as_deref(), now, !due);
                         }
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
@@ -1073,6 +1137,59 @@ upstream\tgit@github.com:org/upstream.git (push)
         assert!(!core.tick(last + Duration::from_secs(29), &mut fetcher));
         assert!(core.tick(last + Duration::from_secs(30), &mut fetcher));
         assert_eq!(fetcher.calls.len(), 4);
+    }
+
+    #[test]
+    fn context_resolution_is_gated_on_active_tab4_and_coalesced() {
+        let shared = Arc::new(Mutex::new(PluginViewState::default()));
+        let mut core = ViewWorkerCore::new(shared.clone(), vec![declaration("prs", 30)]);
+        let now = Instant::now();
+
+        assert!(!core.needs_context(), "no active view means no resolve");
+        core.request_context(Some(PathBuf::from("/ignored")));
+        assert_eq!(
+            core.take_context_request(),
+            None,
+            "triggers while Tab4 is closed are dropped"
+        );
+        let _ = core.take_context_due();
+
+        core.set_active(Some(("p".to_string(), "prs".to_string())), now);
+        assert!(core.needs_context());
+        assert!(core.take_context_due(), "opening Tab4 resolves once");
+        assert!(!core.take_context_due(), "the open resolve is one-shot");
+
+        core.request_context(Some(PathBuf::from("/a")));
+        core.request_context(Some(PathBuf::from("/b")));
+        assert_eq!(
+            core.take_context_request(),
+            Some(Some(PathBuf::from("/b"))),
+            "a burst coalesces into the latest trigger"
+        );
+        assert_eq!(core.take_context_request(), None);
+
+        core.set_active(None, now);
+        assert!(!core.needs_context());
+        core.request_context(Some(PathBuf::from("/c")));
+        assert_eq!(core.take_context_request(), None);
+    }
+
+    #[test]
+    fn refresh_while_tab4_closed_fetches_immediately_on_next_visit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shared = Arc::new(Mutex::new(PluginViewState::default()));
+        let mut core = ViewWorkerCore::new(shared.clone(), vec![declaration("prs", 30)]);
+        let mut fetcher = FakeFetcher::new(vec![Ok(sample_view("p", "prs", "refreshed"))]);
+        let t0 = Instant::now();
+        // A pending context debounce would otherwise defer the first fetch.
+        core.set_context(Some(tmp.path()), t0);
+        core.refresh_now(t0);
+        core.set_active(Some(("p".to_string(), "prs".to_string())), t0);
+        assert!(
+            core.tick(t0, &mut fetcher),
+            "dirty cache fetches on the next Tab4 visit without waiting"
+        );
+        assert_eq!(fetcher.calls.len(), 1);
     }
 
     #[test]

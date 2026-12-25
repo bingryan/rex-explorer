@@ -127,6 +127,17 @@ fn submit_native_menu(
     }
 }
 
+/// True while Tab4 is showing and at least one v2 view is installed; only then
+/// is the focused-terminal context worth resolving.
+fn plugin_context_active(view: PanelView, view_worker: &PluginViewWorker) -> bool {
+    if view != PanelView::Plugins {
+        return false;
+    }
+    let shared = view_worker.shared();
+    let guard = shared.lock().unwrap_or_else(|error| error.into_inner());
+    !guard.views.is_empty()
+}
+
 /// Deferred plugin-menu outcome applied once the frame model is available.
 enum ReadyPluginAction {
     Chosen {
@@ -571,8 +582,6 @@ pub(crate) fn run_panel_with_client(
                 let mut last_plugin_context: Option<Option<String>> = None;
                 let mut plugin_inflight: usize = 0;
                 let mut ready_plugin_actions: Vec<ReadyPluginAction> = Vec::new();
-                view_worker
-                    .context_changed(project_root(registry, effective(&explicit_ref).as_deref()));
                 // Tab3/Files repository resolution and the Git header probe run
                 // on a background worker; the render loop only reads its snapshot.
                 let git_shared: std::sync::Arc<std::sync::Mutex<super::git_view::PanelGitShared>> =
@@ -815,8 +824,10 @@ pub(crate) fn run_panel_with_client(
                         let context_key = project_root(registry, project_ref.as_deref())
                             .map(|root| root.display().to_string());
                         if last_plugin_context.as_ref() != Some(&context_key) {
-                            view_worker
-                                .context_changed(project_root(registry, project_ref.as_deref()));
+                            if plugin_context_active(view, &view_worker) {
+                                view_worker
+                                    .context_changed(project_root(registry, project_ref.as_deref()));
+                            }
                             last_plugin_context = Some(context_key);
                         }
                     }
@@ -827,8 +838,6 @@ pub(crate) fn run_panel_with_client(
                         if view == PanelView::Plugins {
                             view_worker.reload_catalog();
                             plugin_action_worker.reload_catalog();
-                            view_worker
-                                .context_changed(project_root(registry, project_ref.as_deref()));
                         }
                         last_bg_view = view;
                     }
@@ -1109,10 +1118,12 @@ pub(crate) fn run_panel_with_client(
                             }
                             crate::mouse::PanelInput::Focus(true) => {
                                 git_worker.status_now();
-                                view_worker.context_changed(project_root(
-                                    registry,
-                                    project_ref.as_deref(),
-                                ));
+                                if plugin_context_active(view, &view_worker) {
+                                    view_worker.context_changed(project_root(
+                                        registry,
+                                        project_ref.as_deref(),
+                                    ));
+                                }
                                 if appearance_probe.begin_query(std::time::Instant::now()) {
                                     let _ = out.write_all(crate::appearance::QUERY_BACKGROUND);
                                     let _ = out.flush();
@@ -1373,19 +1384,23 @@ pub(crate) fn run_panel_with_client(
                             }
                             crate::mouse::PanelInput::Wake => {
                                 git_worker.trigger();
-                                view_worker.context_changed(project_root(
-                                    registry,
-                                    project_ref.as_deref(),
-                                ));
+                                if plugin_context_active(view, &view_worker) {
+                                    view_worker.context_changed(project_root(
+                                        registry,
+                                        project_ref.as_deref(),
+                                    ));
+                                }
                                 actions.push(crate::mouse::PanelInput::Wake);
                                 needs_redraw = true;
                             }
                             crate::mouse::PanelInput::StructuralWake => {
                                 git_worker.trigger();
-                                view_worker.context_changed(project_root(
-                                    registry,
-                                    project_ref.as_deref(),
-                                ));
+                                if plugin_context_active(view, &view_worker) {
+                                    view_worker.context_changed(project_root(
+                                        registry,
+                                        project_ref.as_deref(),
+                                    ));
+                                }
                                 actions.push(crate::mouse::PanelInput::Wake);
                                 // The session's layout changed: the tab backfill
                                 // runs on this pass instead of waiting out its
@@ -1862,10 +1877,6 @@ pub(crate) fn run_panel_with_client(
                                     shown = None;
                                     view_worker.reload_catalog();
                                     plugin_action_worker.reload_catalog();
-                                    view_worker.context_changed(project_root(
-                                        registry,
-                                        project_ref.as_deref(),
-                                    ));
                                 }
                                 ToolbarAction::Refresh => {
                                     if let Some(root) = &dir_size_root {
@@ -1875,11 +1886,13 @@ pub(crate) fn run_panel_with_client(
                                         view_worker.reload_catalog();
                                         plugin_action_worker.reload_catalog();
                                         view_worker.refresh_now();
+                                        if plugin_context_active(view, &view_worker) {
+                                            view_worker.context_changed(project_root(
+                                                registry,
+                                                project_ref.as_deref(),
+                                            ));
+                                        }
                                     }
-                                    view_worker.context_changed(project_root(
-                                        registry,
-                                        project_ref.as_deref(),
-                                    ));
                                 }
                                 other => {
                                     let _ = action_gate.submit(
