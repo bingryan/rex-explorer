@@ -22,6 +22,7 @@ pub mod error;
 pub mod exec;
 pub mod graph;
 pub mod history;
+pub mod ignore;
 pub mod in_progress;
 pub mod patch;
 pub mod reflog;
@@ -64,6 +65,9 @@ pub use graph::{GraphBuilder, GraphCell, GraphRow, graph_rows};
 pub use history::{
     FILE_HISTORY_PAGE_SIZE, FileHistoryEntry, FileHistoryPage, file_history,
     file_history_with_generation,
+};
+pub use ignore::{
+    AddOutcome, AddStatus, IgnoreKind, IgnoreTarget, add_ignore_rule, ignore_pattern,
 };
 pub use in_progress::{
     InProgress, InProgressKind, abort_operation, conflict_count, continue_operation, detect,
