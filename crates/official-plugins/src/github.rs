@@ -1294,14 +1294,40 @@ pub fn validate_row_url(url: &str, repo_host: &str) -> Result<String, String> {
     if authority.contains('@') {
         return Err("URL must not contain credentials".to_string());
     }
-    let host = authority.split(':').next().unwrap_or("");
-    let expected = repo_host
-        .split(':')
-        .next()
-        .unwrap_or(repo_host)
-        .to_ascii_lowercase();
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => {
+            if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err("URL has an invalid port".to_string());
+            }
+            (host, Some(port))
+        }
+        None => (authority, None),
+    };
+    let (expected_host, expected_port) = match repo_host.rsplit_once(':') {
+        Some((host, port))
+            if !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            (host, Some(port))
+        }
+        _ => (repo_host, None),
+    };
+    let expected = expected_host.to_ascii_lowercase();
     if host.is_empty() || !host.eq_ignore_ascii_case(&expected) {
         return Err(format!("URL host {host:?} is not {expected:?}"));
+    }
+    if port != expected_port {
+        return Err(match (port, expected_port) {
+            (Some(port), Some(expected)) => {
+                format!("URL port {port} does not match repository host port {expected}")
+            }
+            (Some(port), None) => {
+                format!("URL port {port} is not allowed for repository host {expected:?}")
+            }
+            (None, Some(expected)) => {
+                format!("URL must use repository host port {expected}")
+            }
+            (None, None) => unreachable!(),
+        });
     }
     Ok(trimmed.to_string())
 }

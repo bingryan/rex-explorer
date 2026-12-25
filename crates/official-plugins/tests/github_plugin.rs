@@ -712,6 +712,7 @@ fn open_action_returns_validated_open_url_and_rejects_bad_urls() {
         "https://evil.example.com/owner/repo/pull/1",
         "https://user:pw@github.com/owner/repo/pull/1",
         "https://github.com.evil.example/owner/repo/pull/1",
+        "https://github.com:8443/owner/repo/pull/1",
         "not a url",
     ] {
         assert!(
@@ -719,6 +720,43 @@ fn open_action_returns_validated_open_url_and_rejects_bad_urls() {
             "should reject {bad}"
         );
     }
+    assert_eq!(
+        github::validate_row_url(
+            "https://ghe.example.com:8443/org/tool/pull/1",
+            "ghe.example.com:8443"
+        )
+        .unwrap(),
+        "https://ghe.example.com:8443/org/tool/pull/1"
+    );
+    for bad in [
+        "https://ghe.example.com:9443/org/tool/pull/1",
+        "https://ghe.example.com:abc/org/tool/pull/1",
+    ] {
+        assert!(
+            github::validate_row_url(bad, "ghe.example.com:8443").is_err(),
+            "should reject {bad}"
+        );
+        assert!(
+            github::validate_row_url(bad, "ghe.example.com").is_err(),
+            "should reject {bad}"
+        );
+    }
+    assert!(
+        github::validate_row_url(
+            "https://ghe.example.com/org/tool/pull/1",
+            "ghe.example.com:8443"
+        )
+        .is_err(),
+        "repository port requires the matching URL port"
+    );
+    assert_eq!(
+        github::validate_row_url(
+            "https://ghe.example.com/org/tool/pull/1",
+            "ghe.example.com"
+        )
+        .unwrap(),
+        "https://ghe.example.com/org/tool/pull/1"
+    );
 
     // A poisoned cache URL is refused with a notice, never opened.
     let cache_dir = fixture.data_dir.path().join("cache");
