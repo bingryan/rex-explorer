@@ -1824,7 +1824,7 @@ mod tests {
         }
         for bad in [
             format!(r#"{{"kind":"tag","sha":"{sha}","action":"push"}}"#),
-            format!(r#"{{"kind":"tag","name":"v1.0","action":"push"}}"#),
+            r#"{"kind":"tag","name":"v1.0","action":"push"}"#.to_string(),
             r#"{"kind":"tag","name":"v1.0","sha":"abc","action":"push"}"#.to_string(),
             format!(r#"{{"kind":"tag","name":"v1.0","sha":"{sha}"}}"#),
             format!(r#"{{"kind":"tag","name":"v1.0","sha":"{sha}","action":"explode"}}"#),

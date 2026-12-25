@@ -11883,15 +11883,13 @@ esac
         assert!(logged.contains("\"danger\":true"), "{logged}");
 
         // Copy name returns the tag name for the pane's clipboard worker.
-        let copy = format!(
-            r#"#!/bin/sh
+        let copy = r#"#!/bin/sh
 case " $* " in
-  *explorer_git_pick*) printf '%s\n' '{{"id":"copy"}}' ;;
+  *explorer_git_pick*) printf '%s\n' '{"id":"copy"}' ;;
   *) exit 1 ;;
 esac
-"#
-        );
-        let bin = fake_rex(tmp.path(), &copy);
+"#;
+        let bin = fake_rex(tmp.path(), copy);
         let outcome = run_dialog_job_with_bin(
             bin.to_str().unwrap(),
             "session:s",
