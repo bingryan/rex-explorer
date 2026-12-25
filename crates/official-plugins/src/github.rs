@@ -416,8 +416,9 @@ fn valid_host(host: &str) -> bool {
     {
         return false;
     }
-    name.bytes()
-        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'-'))
+    name.bytes().all(|byte| {
+        byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'-')
+    })
 }
 
 /// `[A-Za-z0-9._-]+`, rejecting `.`, `..`, and leading hyphens.
@@ -570,12 +571,7 @@ fn redact_url_userinfo(text: &str) -> String {
 }
 
 fn redact_keyword_values(text: &str) -> String {
-    const PATTERNS: [&str; 4] = [
-        "authorization:",
-        "x-access-token:",
-        "bearer ",
-        "token ",
-    ];
+    const PATTERNS: [&str; 4] = ["authorization:", "x-access-token:", "bearer ", "token "];
     let bytes = text.as_bytes();
     let lower = text.to_ascii_lowercase();
     let mut out = String::with_capacity(text.len());
@@ -613,7 +609,10 @@ fn redact_keyword_values(text: &str) -> String {
             let token_start = value_end;
             while value_end < bytes.len()
                 && !bytes[value_end].is_ascii_whitespace()
-                && !matches!(bytes[value_end], b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}')
+                && !matches!(
+                    bytes[value_end],
+                    b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}'
+                )
             {
                 value_end += 1;
             }
@@ -626,9 +625,7 @@ fn redact_keyword_values(text: &str) -> String {
                 while next < bytes.len() && matches!(bytes[next], b' ' | b'\t') {
                     next += 1;
                 }
-                if next < bytes.len()
-                    && !matches!(bytes[next], b'\n' | b'\r' | b'"' | b'\'')
-                {
+                if next < bytes.len() && !matches!(bytes[next], b'\n' | b'\r' | b'"' | b'\'') {
                     value_end = next;
                     continue;
                 }
@@ -842,16 +839,8 @@ fn fetch_lists(
         let pr_bin = bin.to_string();
         let pr_repo = repo.clone();
         let pr_root = repo_root.map(Path::to_path_buf);
-        let pr_handle = scope.spawn(move || {
-            fetch_list(
-                &pr_bin,
-                "pr",
-                &pr_repo,
-                pr_root.as_deref(),
-                mine,
-                timeout,
-            )
-        });
+        let pr_handle = scope
+            .spawn(move || fetch_list(&pr_bin, "pr", &pr_repo, pr_root.as_deref(), mine, timeout));
         let issue_bin = bin.to_string();
         let issue_repo = repo.clone();
         let issue_root = repo_root.map(Path::to_path_buf);
@@ -1229,11 +1218,7 @@ pub fn view(view_id: &str, params: &Value) -> Result<Value, (i64, String)> {
     view_before(view_id, params, Instant::now() + VIEW_DEADLINE)
 }
 
-fn view_before(
-    view_id: &str,
-    params: &Value,
-    deadline: Instant,
-) -> Result<Value, (i64, String)> {
+fn view_before(view_id: &str, params: &Value, deadline: Instant) -> Result<Value, (i64, String)> {
     let remaining = || deadline.saturating_duration_since(Instant::now());
     let context = context_value(params);
     let repo_root = context_repo_root(context);
@@ -1250,12 +1235,7 @@ fn view_before(
 
     let mut authenticated = false;
     if repo.host != "github.com" {
-        match gh_auth_status(
-            &bin,
-            &repo.host,
-            root_path,
-            AUTH_TIMEOUT.min(remaining()),
-        ) {
+        match gh_auth_status(&bin, &repo.host, root_path, AUTH_TIMEOUT.min(remaining())) {
             Ok(true) => authenticated = true,
             Ok(false) => return Ok(empty_hint(view_id, NOT_GITHUB_HINT)),
             Err(GhError::Missing) => return Ok(empty_hint(view_id, INSTALL_HINT)),
@@ -1272,12 +1252,7 @@ fn view_before(
         }
     }
     if !authenticated {
-        match gh_auth_status(
-            &bin,
-            &repo.host,
-            root_path,
-            AUTH_TIMEOUT.min(remaining()),
-        ) {
+        match gh_auth_status(&bin, &repo.host, root_path, AUTH_TIMEOUT.min(remaining())) {
             Ok(true) => {}
             Ok(false) => {
                 return Ok(base_view(
@@ -1305,8 +1280,7 @@ fn view_before(
 
     let settings = load_settings(&repo);
     let old_cache = load_cache(&repo, settings.mine);
-    let (pr_result, issue_result) =
-        fetch_lists(&bin, &repo, root_path, settings.mine, remaining());
+    let (pr_result, issue_result) = fetch_lists(&bin, &repo, root_path, settings.mine, remaining());
 
     if matches!(pr_result, Err(GhError::Missing)) && matches!(issue_result, Err(GhError::Missing)) {
         return Ok(empty_hint(view_id, INSTALL_HINT));
@@ -1552,19 +1526,17 @@ fn worktree_git_dir(root: &Path) -> Result<PathBuf, String> {
 
 fn operation_in_progress(root: &Path) -> Result<Option<&'static str>, String> {
     let git_dir = worktree_git_dir(root)?;
-    Ok(
-        [
-            "MERGE_HEAD",
-            "rebase-merge",
-            "rebase-apply",
-            "CHERRY_PICK_HEAD",
-            "REVERT_HEAD",
-            "BISECT_LOG",
-            "sequencer",
-        ]
-        .into_iter()
-        .find(|marker| git_dir.join(marker).exists()),
-    )
+    Ok([
+        "MERGE_HEAD",
+        "rebase-merge",
+        "rebase-apply",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "BISECT_LOG",
+        "sequencer",
+    ]
+    .into_iter()
+    .find(|marker| git_dir.join(marker).exists()))
 }
 
 fn worktree_dirty(root: &Path) -> Result<bool, String> {
@@ -1866,7 +1838,9 @@ mod tests {
         assert_eq!(parse_row_id("pr-1"), Some(("pr", 1)));
         assert_eq!(parse_row_id("pr-42"), Some(("pr", 42)));
         assert_eq!(parse_row_id("issue-7"), Some(("issue", 7)));
-        for bad in ["pr-0", "issue-0", "pr-+1", "pr- 1", "pr-1x", "pr-", "pr-01-2"] {
+        for bad in [
+            "pr-0", "issue-0", "pr-+1", "pr- 1", "pr-1x", "pr-", "pr-01-2",
+        ] {
             assert_eq!(parse_row_id(bad), None, "bad: {bad}");
         }
     }
@@ -1931,9 +1905,7 @@ mod tests {
             redact_tokens("x-access-token: tok_abcSECRET"),
             "x-access-token: [redacted]"
         );
-        let combined = redact_tokens(
-            "url https://u:secret@host/x token t1 bearer t2 ghp_ABC",
-        );
+        let combined = redact_tokens("url https://u:secret@host/x token t1 bearer t2 ghp_ABC");
         assert!(!combined.contains("secret"));
         assert!(!combined.contains("t1"));
         assert!(!combined.contains("t2"));

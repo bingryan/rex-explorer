@@ -576,10 +576,7 @@ fn relink(bin_dir: &Path, version_dir: &Path) -> Result<usize> {
                 relinked += 1;
             }
             Ok(_) => {
-                println!(
-                    "skipping {}: a real file is in the way",
-                    link.display()
-                );
+                println!("skipping {}: a real file is in the way", link.display());
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 std::os::unix::fs::symlink(&target, &link).with_context(|| {
@@ -588,8 +585,7 @@ fn relink(bin_dir: &Path, version_dir: &Path) -> Result<usize> {
                 relinked += 1;
             }
             Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("cannot inspect {}", link.display()));
+                return Err(error).with_context(|| format!("cannot inspect {}", link.display()));
             }
         }
     }

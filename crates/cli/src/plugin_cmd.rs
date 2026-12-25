@@ -570,9 +570,7 @@ fn resolve_install_source(path: &Path, plugins_dir: &Path) -> Result<(PathBuf, P
             return Ok((found.plugin_dir, manifest_path));
         }
         if path.is_dir() {
-            anyhow::bail!(
-                "no bundled plugin named {raw}; use ./{raw} to install from a path"
-            );
+            anyhow::bail!("no bundled plugin named {raw}; use ./{raw} to install from a path");
         }
         anyhow::bail!("plugin path not found: {}", path.display());
     }
@@ -633,8 +631,7 @@ fn install(
     }
     if destination.exists() {
         let data_root = plugins_dir.parent().unwrap_or(plugins_dir);
-        if let Err(error) =
-            rex_explorer_plugin_runtime::migrate_legacy_plugin_data(data_root, &id)
+        if let Err(error) = rex_explorer_plugin_runtime::migrate_legacy_plugin_data(data_root, &id)
         {
             let _ = std::fs::remove_dir_all(&staging);
             return Err(error.into());

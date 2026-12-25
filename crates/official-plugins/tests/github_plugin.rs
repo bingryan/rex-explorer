@@ -754,11 +754,8 @@ fn open_action_returns_validated_open_url_and_rejects_bad_urls() {
         "repository port requires the matching URL port"
     );
     assert_eq!(
-        github::validate_row_url(
-            "https://ghe.example.com/org/tool/pull/1",
-            "ghe.example.com"
-        )
-        .unwrap(),
+        github::validate_row_url("https://ghe.example.com/org/tool/pull/1", "ghe.example.com")
+            .unwrap(),
         "https://ghe.example.com/org/tool/pull/1"
     );
 

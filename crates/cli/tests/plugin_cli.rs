@@ -39,12 +39,7 @@ fn run_with_env(home: &Path, args: &[&str], envs: &[(&str, &str)]) -> Run {
     run_in_with_env(home, None, args, envs)
 }
 
-fn run_in_with_env(
-    home: &Path,
-    cwd: Option<&Path>,
-    args: &[&str],
-    envs: &[(&str, &str)],
-) -> Run {
+fn run_in_with_env(home: &Path, cwd: Option<&Path>, args: &[&str], envs: &[(&str, &str)]) -> Run {
     let mut command = bin();
     command
         .env("HOME", home)
@@ -1235,11 +1230,7 @@ fn install_bare_name_prefers_bundled_and_requires_dot_slash_for_a_local_dir() {
     // A bare name with no bundled match but a local dir refuses clearly.
     let local_only = scratch.path().join("localonly");
     std::fs::create_dir_all(&local_only).unwrap();
-    std::fs::write(
-        local_only.join("plugin.toml"),
-        valid_manifest("localonly"),
-    )
-    .unwrap();
+    std::fs::write(local_only.join("plugin.toml"), valid_manifest("localonly")).unwrap();
     let refused = run_in_with_env(
         home.path(),
         Some(scratch.path()),
