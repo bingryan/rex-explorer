@@ -233,6 +233,8 @@ The footer reports `loading more…`, `end of history`, or `shallow history`.
 | Key / control | Action |
 |---|---|
 | `Enter` | Open details (Commit Detail) |
+| `x` | Reset current branch to here… |
+| Right-click a commit row or `m` | Commit row native menu (`Reset current branch to here…`, `Cancel`) |
 | `y` | Copy SHA |
 | `/` | Find commit (subject, author, or SHA prefix) |
 | `n` | Next match |
@@ -268,6 +270,27 @@ Actions:
 - Secondary actions: `Compare with HEAD` (`<commit>..HEAD`), `Compare with
   working tree` (`<commit>..working tree`), `Revert…`, `Cherry-pick…`,
   `Checkout…` (detached HEAD).
+- `Reset current branch to here…` (also `x`): opens a Soft / Mixed / Hard
+  picker with one-line explanations (`keep changes staged`, `keep changes
+  unstaged`, `discard all tracked changes`). Soft and Mixed confirm with
+  the branch (or `detached HEAD`), target short SHA, subject, and how many
+  commits leave the branch. Hard is a danger confirmation listing how many
+  unique files are lost (staged/unstaged breakdown), plus conflicted file
+  count and any resolution in them lost, `N submodule changes: recorded
+  commits reset, submodule work trees untouched.`, and stating that
+  untracked files are kept; detached HEAD confirms say `detached HEAD moves;
+  no branch changes`. The preview is recomputed after the mode pick, then
+  HEAD/status/index and work-tree hashes of modified/conflicted files are
+  fingerprinted (HEAD only for Soft) before confirmation. A hard reset is
+  refused when the target tracks an untracked or ignored worktree path
+  (including file/directory swaps and `core.ignorecase` matches), with the
+  notice `these untracked files would be overwritten: … — move them first`
+  (listing up to 5 paths). On success the notice reads `Reset <branch> to
+  <short> (was <previous short> — find it in the reflog)` and all views
+  refresh; if HEAD, the work tree, or the index changed while the dialog
+  was open the write aborts with `HEAD changed, confirm again` or `Working
+  tree changed — confirm again`. Refused while an operation is in
+  progress, on an unborn HEAD, or when the target is not a commit.
 
 ### Stash Detail
 
@@ -463,8 +486,8 @@ Resolving the last conflicted path shows `all conflicts resolved — Continue
 is available`; the banner's Continue link unlocks on the next status
 refresh.
 
-Revert, cherry-pick, checkout, amend, merge, rebase, and sync refuse to
-start while any operation is in progress.
+Revert, cherry-pick, checkout, amend, reset, merge, rebase, and sync refuse
+to start while any operation is in progress.
 
 ## Keys and mouse
 
@@ -488,6 +511,7 @@ Global workspace keys (pane focused):
 | `u` | Unstage (Changes/File Diff), same hunk/selection rule |
 | `c` | Commit… (Changes) |
 | `d` | Discard… (Changes/File Diff, unstaged only; danger confirm lists lost lines for hunk/line selections) or Remove… (Worktrees) |
+| `x` | Reset current branch to here… (Commit Graph and Commit Detail) |
 | `y` | Copy SHA (Commit Graph and Commit Detail) |
 | `/` | Find commit (Commit Graph) |
 | `n` | Next match (Commit Graph) or New worktree… (Worktrees) |
@@ -497,9 +521,11 @@ Global workspace keys (pane focused):
 | `p` | Blame the parent revision of the selected line (Blame) or Prune (Worktrees) |
 
 Mouse: left-click selects rows and activates links/actions; in Blame,
-clicking the gutter opens Commit Detail; right-click on a Commit Graph ref
-chip opens Branch Compare with HEAD; right-click on a conflicted row opens
-the conflict menu; the wheel and PageUp/PageDown scroll three rows per notch
+clicking the gutter opens Commit Detail; right-click on a Commit Graph
+commit row opens the commit row menu (on a ref chip it opens Branch Compare
+with HEAD); `m` opens the same commit row menu on the selected Graph commit;
+right-click on a conflicted row opens the conflict menu; the wheel and
+PageUp/PageDown scroll three rows per notch
 (selection changes only on click or keys); dragging the title row moves the
 layer; title controls minimize, maximize/restore, and close.
 
@@ -515,6 +541,7 @@ layer; title controls minimize, maximize/restore, and close.
 | Open in editor | `$VISUAL` then `$EDITOR` (whitespace split, no shell; first word must resolve on PATH) launched in a Rex split beside the workspace with the absolute path and cwd = worktree root | Working-tree file opens in the read-only viewer split with `no usable $VISUAL/$EDITOR` when no usable editor is set; missing file shows a notice only |
 | Commit | Message input (empty message does nothing) → confirmation naming staged count and subject; hooks run | `commit --cleanup=whitespace -F -`; nothing staged fails before writing |
 | Amend | Message input prefilled with HEAD's full message → confirmation naming the commit, staged files, and detached warning | `commit --amend --no-reset-author --cleanup=whitespace -F -`; hidden for unborn/merge/in-progress; disabled when pushed/tagged; re-checks HEAD, staged set, detached state, publish state and in-progress under the lock |
+| Reset | Soft / Mixed / Hard picker → confirmation naming the branch (or detached HEAD), target short SHA and subject, and commits leaving the branch; Hard is a danger confirmation listing unique files lost (staged/unstaged breakdown), conflicted file count, submodule changes (recorded commits reset, submodule work trees untouched), and keeping untracked files; success notice names the previous HEAD and the reflog | Preview recomputed after the mode pick (overwrite check only for Hard); HEAD/status/index/work-tree-hash fingerprint (HEAD only for Soft) re-checked under the lock (`HEAD changed, confirm again` / `Working tree changed — confirm again`); refused while an operation is in progress, on an unborn HEAD, when the target is not a commit, when a hard reset would overwrite untracked/ignored files tracked by the target, including directory/file swaps and `core.ignorecase` matches (`these untracked files would be overwritten: … — move them first`), or when HEAD moved since the dialog opened; runs `git -c submodule.recurse=false reset --soft\|--mixed\|--hard <full-sha> --`; never `--force`/`--merge`/`--keep` and never `git clean` |
 | Revert / Cherry-pick | Confirmation naming subject and short SHA; a merge commit first asks for the mainline parent (`explorer_git_pick`) | `--no-edit`; refused while another operation is in progress or a dialog is open |
 | Checkout branch / detached | Confirmation naming the branch/branch tip or commit; detached checkout is a danger confirmation | Never forces or discards changes; git's refusal message and overwritten-file list are shown; refused while an operation is in progress |
 | Create / Rename branch | Name input + `Create` / `Create and check out` picker, or rename input | `check-ref-format --branch`; existing local names refused; remote-branch creation uses `--track`; rename uses `branch -m`, never `-M` |

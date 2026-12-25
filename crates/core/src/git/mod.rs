@@ -26,6 +26,7 @@ pub mod in_progress;
 pub mod patch;
 pub mod refs;
 pub mod repo;
+pub mod reset;
 pub mod stash;
 pub mod status;
 pub mod sync;
@@ -70,6 +71,9 @@ pub use refs::{GitRef, GitStash, RefKind};
 pub use repo::{
     Head, Oid, RepoPath, RepoStamp, RepositoryContext, Upstream, WorktreeLocation, decorations,
     discover, locate_worktree,
+};
+pub use reset::{
+    ResetFingerprint, ResetMode, ResetPreview, reset, reset_fingerprint, reset_preview,
 };
 pub use stash::{
     StashApplyOutcome, StashCreateKind, StashDetail, StashPart, StashPopOutcome, StashRef,

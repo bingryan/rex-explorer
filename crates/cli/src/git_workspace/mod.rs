@@ -33,6 +33,7 @@ pub mod layer;
 pub mod open;
 pub mod ops;
 pub mod render;
+pub mod reset_action;
 pub mod socket;
 pub mod stash_action;
 pub mod state;
@@ -2432,6 +2433,7 @@ fn perform_commit_action(
         | render::CommitAction::CherryPick
         | render::CommitAction::Checkout
         | render::CommitAction::Amend
+        | render::CommitAction::Reset
         | render::CommitAction::NewBranch => false,
     }
 }
@@ -2452,6 +2454,75 @@ fn refuse_in_progress_action(state: &mut GitWorkspaceState, now: Instant) -> boo
         format!("{} in progress; {next}", operation.kind.command()),
         now,
     );
+    true
+}
+
+/// The commit selected in the Graph or open in Commit Detail, with its
+/// subject for the reset dialogs.
+fn reset_target_for_view(state: &GitWorkspaceState) -> Option<(Oid, String)> {
+    match &state.view {
+        ViewState::Graph { .. } => state
+            .selected_graph_commit()
+            .map(|commit| (commit.id.clone(), commit.subject.clone())),
+        ViewState::Commit { .. } => state
+            .commit
+            .detail
+            .as_ref()
+            .map(|detail| (detail.commit.id.clone(), detail.commit.subject.clone())),
+        _ => None,
+    }
+}
+
+fn start_reset_dialog(
+    state: &mut GitWorkspaceState,
+    dialog_tx: &std::sync::mpsc::Sender<ops::DialogOutcome>,
+    session: &str,
+    oid: Oid,
+    subject: String,
+    now: Instant,
+) -> bool {
+    if refuse_in_progress_action(state, now) {
+        return true;
+    }
+    let job = ops::DialogJob::Reset {
+        repo: state.repo.clone(),
+        oid,
+        subject,
+    };
+    let _ = ops::start_dialog(state, dialog_tx, session, job, now);
+    true
+}
+
+/// `x`: reset the current branch to the selected commit (Graph) or the
+/// commit shown in Commit Detail.
+fn perform_reset_action(
+    state: &mut GitWorkspaceState,
+    dialog_tx: &std::sync::mpsc::Sender<ops::DialogOutcome>,
+    session: &str,
+    now: Instant,
+) -> bool {
+    let Some((oid, subject)) = reset_target_for_view(state) else {
+        return false;
+    };
+    start_reset_dialog(state, dialog_tx, session, oid, subject, now)
+}
+
+/// Open the Commit row native menu (Graph right-click or `m`).
+fn open_commit_menu(
+    state: &mut GitWorkspaceState,
+    dialog_tx: &std::sync::mpsc::Sender<ops::DialogOutcome>,
+    session: &str,
+    now: Instant,
+) -> bool {
+    let Some((oid, subject)) = reset_target_for_view(state) else {
+        return false;
+    };
+    let job = ops::DialogJob::CommitMenu {
+        repo: state.repo.clone(),
+        oid,
+        subject,
+    };
+    let _ = ops::start_dialog(state, dialog_tx, session, job, now);
     true
 }
 
@@ -2533,6 +2604,9 @@ fn perform_commit_git_action(
             };
             let _ = ops::start_dialog(state, dialog_tx, session, job, now);
             true
+        }
+        render::CommitAction::Reset => {
+            start_reset_dialog(state, dialog_tx, session, oid, subject, now)
         }
         render::CommitAction::NewBranch => {
             let job = ops::DialogJob::CreateBranch {
@@ -5031,6 +5105,7 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                                     | render::CommitAction::CherryPick
                                     | render::CommitAction::Checkout
                                     | render::CommitAction::Amend
+                                    | render::CommitAction::Reset
                                     | render::CommitAction::NewBranch => perform_commit_git_action(
                                         &mut state,
                                         &dialog_tx,
@@ -5255,11 +5330,20 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                     input::Intent::Back => state.back(),
                     input::Intent::RightClick(click) => {
                         let (rows, cols) = crate::viewer::terminal_size().unwrap_or((24, 80));
-                        if matches!(state.view, ViewState::Graph { .. })
-                            && let Some(git_ref) =
+                        if matches!(state.view, ViewState::Graph { .. }) {
+                            if let Some(git_ref) =
                                 render::graph_any_ref_at(&state, cols, rows, click.row, click.col)
-                        {
-                            open_branch_compare(&mut state, git_ref.name, "HEAD".to_string())
+                            {
+                                open_branch_compare(&mut state, git_ref.name, "HEAD".to_string())
+                            } else if let Some(oid) = render::graph_row_at(&state, rows, click.row)
+                            {
+                                if let ViewState::Graph { selected, .. } = &mut state.view {
+                                    *selected = Some(oid);
+                                }
+                                open_commit_menu(&mut state, &dialog_tx, &session, Instant::now())
+                            } else {
+                                false
+                            }
                         } else {
                             let clicked_conflict = match &state.view {
                                 ViewState::Changes { .. } => {
@@ -5573,7 +5657,11 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                         perform_conflict_editor(&mut state, &session, Instant::now())
                     }
                     input::Intent::ConflictMenu => {
-                        open_conflict_menu(&mut state, &dialog_tx, &session, Instant::now())
+                        if matches!(state.view, ViewState::Graph { .. }) {
+                            open_commit_menu(&mut state, &dialog_tx, &session, Instant::now())
+                        } else {
+                            open_conflict_menu(&mut state, &dialog_tx, &session, Instant::now())
+                        }
                     }
                     input::Intent::Stage => perform_diff_or_whole_file_action(
                         &mut state,
@@ -5599,6 +5687,9 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                         render::ChangesAction::Commit,
                         Instant::now(),
                     ),
+                    input::Intent::Reset => {
+                        perform_reset_action(&mut state, &dialog_tx, &session, Instant::now())
+                    }
                     input::Intent::Discard => {
                         if matches!(state.view, ViewState::Worktrees { .. }) {
                             perform_worktrees_action(
@@ -5754,6 +5845,8 @@ mod tests {
                 additions: Some(1),
                 deletions: Some(0),
                 binary: false,
+                submodule: false,
+                submodule_commit_changed: false,
             }],
             untracked: vec![],
             conflicted: vec![],
@@ -5923,6 +6016,8 @@ mod tests {
             additions: Some(1),
             deletions: Some(0),
             binary: false,
+            submodule: false,
+            submodule_commit_changed: false,
         };
         state.graph.apply_page(
             state.generation,
@@ -6804,6 +6899,8 @@ mod tests {
             additions: Some(2),
             deletions: Some(1),
             binary: false,
+            submodule: false,
+            submodule_commit_changed: false,
         };
         let pair = DiffPair {
             old: DiffSide::Rev(oid('c')),
@@ -7417,6 +7514,8 @@ mod tests {
                 additions: Some(1),
                 deletions: Some(1),
                 binary: false,
+                submodule: false,
+                submodule_commit_changed: false,
             }],
             untracked: vec![],
             conflicted: vec![],
@@ -7606,6 +7705,8 @@ mod branch_compare_mod_tests {
                     additions: Some(1),
                     deletions: Some(0),
                     binary: false,
+                    submodule: false,
+                    submodule_commit_changed: false,
                 }]),
                 direct_changes: vec![],
                 target_only: vec![],

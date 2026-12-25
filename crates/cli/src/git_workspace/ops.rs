@@ -37,6 +37,7 @@ use rex_explorer_core::git::refs::{GitRef, refs};
 use rex_explorer_core::git::repo::{
     Head, Oid, RepoPath, RepositoryContext, discover, is_shallow, locate_worktree,
 };
+use rex_explorer_core::git::reset::{self, ResetFingerprint, ResetMode};
 use rex_explorer_core::git::stash::{
     self, StashApplyOutcome, StashCreateKind, StashDetail, StashPopOutcome, StashRef,
 };
@@ -177,6 +178,12 @@ pub enum WriteJob {
         repo: RepositoryContext,
         message: String,
         expected: write::AmendExpectation,
+    },
+    Reset {
+        repo: RepositoryContext,
+        mode: ResetMode,
+        target: Oid,
+        fingerprint: ResetFingerprint,
     },
     AddWorktree {
         repo: RepositoryContext,
@@ -341,6 +348,7 @@ impl WriteJob {
             | WriteJob::Mode { repo, .. }
             | WriteJob::Commit { repo, .. }
             | WriteJob::Amend { repo, .. }
+            | WriteJob::Reset { repo, .. }
             | WriteJob::AddWorktree { repo, .. }
             | WriteJob::RemoveWorktree { repo, .. }
             | WriteJob::PruneWorktrees { repo }
@@ -437,6 +445,7 @@ impl WriteJob {
             WriteJob::Amend { expected, .. } => {
                 format!("amended {}", short_oid(&expected.head))
             }
+            WriteJob::Reset { mode, .. } => format!("reset {}", mode.label()),
             WriteJob::AddWorktree { path, .. } => format!(
                 "created worktree {} · Open in new tab (t)",
                 worktree_name(path)
@@ -562,6 +571,23 @@ impl WriteJob {
                     ),
                     None => "amended last commit (old commit is in the reflog)".to_string(),
                 })
+            }
+            WriteJob::Reset {
+                repo,
+                mode,
+                target,
+                fingerprint,
+            } => {
+                let previous = reset::reset(&repo, mode, &target, &fingerprint)
+                    .map_err(|error| WriteError::Message(format_plain_error(error)))?;
+                let mut current = repo.clone();
+                let _ = current.refresh();
+                let label = super::reset_action::head_label(&current);
+                Ok(format!(
+                    "Reset {label} to {} (was {} — find it in the reflog)",
+                    short_oid(&target),
+                    short_oid(&previous)
+                ))
             }
             WriteJob::Fetch {
                 repo,
@@ -789,6 +815,7 @@ impl WriteJob {
                 WriteJob::SkipOperation { repo, kind } => in_progress::skip_operation(&repo, kind),
                 WriteJob::Discard { .. }
                 | WriteJob::Amend { .. }
+                | WriteJob::Reset { .. }
                 | WriteJob::Fetch { .. }
                 | WriteJob::Pull { .. }
                 | WriteJob::Push { .. }
@@ -3674,6 +3701,16 @@ pub enum DialogJob {
     Amend {
         repo: RepositoryContext,
     },
+    Reset {
+        repo: RepositoryContext,
+        oid: Oid,
+        subject: String,
+    },
+    CommitMenu {
+        repo: RepositoryContext,
+        oid: Oid,
+        subject: String,
+    },
     FindCommit,
     CompareBranches {
         repo: RepositoryContext,
@@ -3813,6 +3850,12 @@ pub enum DialogOutcome {
         repo: RepositoryContext,
         message: String,
         expected: write::AmendExpectation,
+    },
+    Reset {
+        repo: RepositoryContext,
+        mode: ResetMode,
+        target: Oid,
+        fingerprint: ResetFingerprint,
     },
     FindCommit {
         query: String,
@@ -4449,6 +4492,12 @@ pub fn run_dialog_job_with_bin(bin: &str, session: &str, job: DialogJob) -> Dial
             }
         }
         DialogJob::Amend { repo } => amend_dialog_with_bin(bin, session, repo),
+        DialogJob::Reset { repo, oid, subject } => {
+            super::reset_action::run_dialog_with_bin(bin, session, repo, &oid, &subject)
+        }
+        DialogJob::CommitMenu { repo, oid, subject } => {
+            super::reset_action::run_commit_menu_with_bin(bin, session, repo, &oid, &subject)
+        }
         DialogJob::Commit { repo } => {
             let staged = match status(&repo) {
                 Ok(status) => status.staged.len(),
@@ -5036,6 +5085,24 @@ pub fn finish_dialog_with_session(
                     repo,
                     message,
                     expected,
+                },
+                now,
+            );
+        }
+        DialogOutcome::Reset {
+            repo,
+            mode,
+            target,
+            fingerprint,
+        } => {
+            let _ = submit_write(
+                state,
+                writer,
+                WriteJob::Reset {
+                    repo,
+                    mode,
+                    target,
+                    fingerprint,
                 },
                 now,
             );
@@ -8800,6 +8867,345 @@ esac
             git_stdout(&ctx.root, &["rev-parse", "HEAD"]).trim(),
             before,
             "HEAD unchanged when the staged set changed"
+        );
+    }
+
+    #[test]
+    fn reset_dialog_refuses_hard_when_untracked_files_would_be_overwritten() {
+        if !git_available() {
+            return;
+        }
+        let (tmp, ctx) = test_repo();
+        let root = ctx.root.clone();
+        let target = Oid::new(git_stdout(&root, &["rev-parse", "HEAD"]).trim()).unwrap();
+        git_ok(&root, &["rm", "-q", "a.txt"]);
+        commit_file(&root, "b.txt", "B\n", "remove a");
+        std::fs::write(root.join("a.txt"), "untracked replacement\n").unwrap();
+        let ctx = discover(&root).unwrap();
+        let log = tmp.path().join("reset.log");
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$@" >> {log:?}
+case " $* " in
+  *" explorer_git_pick "*) printf '{{"id":"hard"}}\n' ;;
+  *" explorer_git_confirm "*) printf '{{"confirmed":true}}\n' ;;
+  *) exit 1 ;;
+esac
+"#
+        );
+        let bin = fake_rex(tmp.path(), &script);
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::Reset {
+                repo: ctx,
+                oid: target,
+                subject: "init".to_string(),
+            },
+        );
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(!logged.contains("explorer_git_confirm"), "{logged}");
+        match outcome {
+            DialogOutcome::Failed(message) => {
+                assert!(
+                    message.contains("these untracked files would be overwritten: a.txt"),
+                    "{message}"
+                );
+                assert!(message.ends_with(" — move them first"), "{message}");
+            }
+            other => panic!("expected refusal notice, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.txt")).unwrap(),
+            "untracked replacement\n"
+        );
+    }
+
+    #[test]
+    fn reset_dialog_aborts_when_tracked_file_changes_during_confirm() {
+        if !git_available() {
+            return;
+        }
+        let (tmp, ctx) = test_repo();
+        let root = ctx.root.clone();
+        let a = Oid::new(git_stdout(&root, &["rev-parse", "HEAD"]).trim()).unwrap();
+        commit_file(&root, "b.txt", "B\n", "B");
+        let b = Oid::new(git_stdout(&root, &["rev-parse", "HEAD"]).trim()).unwrap();
+        let ctx = discover(&root).unwrap();
+        let edited = root.join("a.txt");
+        let script = format!(
+            r#"#!/bin/sh
+case " $* " in
+  *" explorer_git_pick "*) printf '{{"id":"mixed"}}\n' ;;
+  *" explorer_git_confirm "*)
+    printf 'changed during confirm\n' > {edited:?}
+    printf '{{"confirmed":true}}\n' ;;
+  *) exit 1 ;;
+esac
+"#
+        );
+        let bin = fake_rex(tmp.path(), &script);
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::Reset {
+                repo: ctx.clone(),
+                oid: a.clone(),
+                subject: "init".to_string(),
+            },
+        );
+        assert!(
+            matches!(outcome, DialogOutcome::Reset { .. }),
+            "{outcome:?}"
+        );
+        let writer = GitWriter::spawn();
+        let mut state = test_state(ctx);
+        let now = Instant::now();
+        finish_dialog(&mut state, outcome, &writer, now);
+        let completion = writer.recv_timeout(Duration::from_secs(15)).unwrap();
+        assert_eq!(
+            completion.result,
+            Err("Working tree changed — confirm again".to_string())
+        );
+        finish_write(&mut state, completion, now);
+        let notice = state.op.last_result.as_ref().expect("notice");
+        assert!(!notice.ok);
+        assert_eq!(notice.message, "Working tree changed — confirm again");
+        assert_eq!(
+            git_stdout(&root, &["rev-parse", "HEAD"]).trim(),
+            b.as_str(),
+            "drifted reset must not move HEAD"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&edited).unwrap(),
+            "changed during confirm\n",
+            "drifted reset must not touch the work tree"
+        );
+    }
+
+    #[test]
+    fn reset_dialog_per_mode_confirms_and_writer_reports_previous_head() {
+        if !git_available() {
+            return;
+        }
+        for (pick_id, expected_mode, danger) in [
+            ("soft", ResetMode::Soft, false),
+            ("mixed", ResetMode::Mixed, false),
+            ("hard", ResetMode::Hard, true),
+        ] {
+            let (tmp, ctx) = test_repo();
+            let root = ctx.root.clone();
+            let a = Oid::new(git_stdout(&root, &["rev-parse", "HEAD"]).trim()).unwrap();
+            commit_file(&root, "b.txt", "B\n", "B");
+            let b = Oid::new(git_stdout(&root, &["rev-parse", "HEAD"]).trim()).unwrap();
+            std::fs::write(root.join("a.txt"), "A edited\n").unwrap();
+            std::fs::write(root.join("b.txt"), "B edited\n").unwrap();
+            git_ok(&root, &["add", "b.txt"]);
+            std::fs::write(root.join("u.txt"), "untracked\n").unwrap();
+            let ctx = discover(&root).unwrap();
+
+            let log = tmp.path().join("args.log");
+            let script = format!(
+                r#"#!/bin/sh
+printf '%s\n' "$@" >> {log:?}
+case " $* " in
+  *" explorer_git_pick "*) printf '{{"id":"{pick_id}"}}\n' ;;
+  *" explorer_git_confirm "*) printf '{{"confirmed":true}}\n' ;;
+  *) exit 1 ;;
+esac
+"#
+            );
+            let bin = fake_rex(tmp.path(), &script);
+            let outcome = run_dialog_job_with_bin(
+                bin.to_str().unwrap(),
+                "session:s",
+                DialogJob::Reset {
+                    repo: ctx.clone(),
+                    oid: a.clone(),
+                    subject: "B subject".to_string(),
+                },
+            );
+            let logged = std::fs::read_to_string(&log).unwrap();
+            for explanation in [
+                "Soft — keep changes staged",
+                "Mixed — keep changes unstaged",
+                "Hard — discard all tracked changes",
+            ] {
+                assert!(logged.contains(explanation), "{pick_id}: {logged}");
+            }
+            assert!(
+                logged.contains("1 commit leaves the branch"),
+                "{pick_id}: {logged}"
+            );
+            assert_eq!(
+                logged.contains("\"danger\":true"),
+                danger,
+                "{pick_id}: {logged}"
+            );
+            if danger {
+                assert!(
+                    logged.contains("Hard discards changes in 2 files (1 staged, 1 unstaged)"),
+                    "{logged}"
+                );
+                assert!(logged.contains("untracked files are kept"), "{logged}");
+            }
+            let (mode, target, fingerprint) = match outcome {
+                DialogOutcome::Reset {
+                    repo: _,
+                    mode,
+                    target,
+                    fingerprint,
+                } => (mode, target, fingerprint),
+                other => panic!("{pick_id}: expected reset outcome, got {other:?}"),
+            };
+            assert_eq!(mode, expected_mode);
+            assert_eq!(target, a);
+            assert_eq!(fingerprint.head, b);
+
+            let writer = GitWriter::spawn();
+            let mut state = test_state(ctx.clone());
+            let now = Instant::now();
+            finish_dialog(
+                &mut state,
+                DialogOutcome::Reset {
+                    repo: ctx.clone(),
+                    mode,
+                    target: target.clone(),
+                    fingerprint: fingerprint.clone(),
+                },
+                &writer,
+                now,
+            );
+            let completion = writer.recv_timeout(Duration::from_secs(15)).unwrap();
+            let expected_label = format!(
+                "Reset main to {} (was {} — find it in the reflog)",
+                short_oid(&a),
+                short_oid(&b)
+            );
+            assert!(completion.result.is_ok(), "{pick_id}: {completion:?}");
+            assert_eq!(completion.label, expected_label);
+            finish_write(&mut state, completion, now);
+            let notice = state.op.last_result.as_ref().expect("notice");
+            assert!(notice.ok, "{pick_id}: {notice:?}");
+            assert_eq!(notice.message, expected_label);
+            assert_eq!(
+                git_stdout(&root, &["rev-parse", "HEAD"]).trim(),
+                a.as_str(),
+                "{pick_id}: HEAD moved to target"
+            );
+            assert_eq!(
+                std::fs::read_to_string(root.join("u.txt")).unwrap(),
+                "untracked\n",
+                "{pick_id}: untracked file survives"
+            );
+        }
+    }
+
+    #[test]
+    fn commit_menu_routes_to_reset_and_stale_head_aborts_with_notice() {
+        if !git_available() {
+            return;
+        }
+        // Graph row menu: pick reset, then soft, then confirm.
+        let (tmp, ctx) = test_repo();
+        let root = ctx.root.clone();
+        commit_file(&root, "b.txt", "B\n", "B");
+        let a =
+            Oid::new(git_stdout(&root, &["rev-list", "--max-parents=0", "HEAD"]).trim()).unwrap();
+        let b = Oid::new(git_stdout(&root, &["rev-parse", "HEAD"]).trim()).unwrap();
+        let ctx = discover(&root).unwrap();
+        let log = tmp.path().join("menu.log");
+        let count = tmp.path().join("menu.count");
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$@" >> {log:?}
+n=$(cat {count:?} 2>/dev/null || echo 0)
+n=$((n+1))
+echo "$n" > {count:?}
+case " $* " in
+  *" explorer_git_pick "*)
+    if [ "$n" = 1 ]; then printf '{{"id":"reset"}}\n'; else printf '{{"id":"soft"}}\n'; fi ;;
+  *" explorer_git_confirm "*) printf '{{"confirmed":true}}\n' ;;
+  *) exit 1 ;;
+esac
+"#
+        );
+        let bin = fake_rex(tmp.path(), &script);
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::CommitMenu {
+                repo: ctx.clone(),
+                oid: a.clone(),
+                subject: "B subject".to_string(),
+            },
+        );
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(logged.contains("Reset current branch to here…"), "{logged}");
+        assert!(logged.contains("Soft — keep changes staged"), "{logged}");
+        assert!(
+            matches!(
+                &outcome,
+                DialogOutcome::Reset {
+                    mode: ResetMode::Soft,
+                    target,
+                    fingerprint,
+                    ..
+                } if target == &a && fingerprint.head == b
+            ),
+            "{outcome:?}"
+        );
+
+        // HEAD moves while the confirm dialog is open: the write aborts with
+        // a notice instead of resetting the new HEAD.
+        let (tmp2, ctx2) = test_repo();
+        let root2 = ctx2.root.clone();
+        commit_file(&root2, "b.txt", "B\n", "B");
+        let a2 =
+            Oid::new(git_stdout(&root2, &["rev-list", "--max-parents=0", "HEAD"]).trim()).unwrap();
+        let ctx2 = discover(&root2).unwrap();
+        let script = format!(
+            r#"#!/bin/sh
+case " $* " in
+  *" explorer_git_pick "*) printf '{{"id":"mixed"}}\n' ;;
+  *" explorer_git_confirm "*)
+    git -C {root2:?} -c user.name=Test -c user.email=test@example.com -c commit.gpgsign=false commit -q --allow-empty -m moved
+    printf '{{"confirmed":true}}\n' ;;
+  *) exit 1 ;;
+esac
+"#
+        );
+        let bin = fake_rex(tmp2.path(), &script);
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::Reset {
+                repo: ctx2.clone(),
+                oid: a2.clone(),
+                subject: "B subject".to_string(),
+            },
+        );
+        assert!(
+            matches!(outcome, DialogOutcome::Reset { .. }),
+            "{outcome:?}"
+        );
+        let writer = GitWriter::spawn();
+        let mut state = test_state(ctx2.clone());
+        let now = Instant::now();
+        finish_dialog(&mut state, outcome, &writer, now);
+        let completion = writer.recv_timeout(Duration::from_secs(15)).unwrap();
+        assert_eq!(
+            completion.result,
+            Err("HEAD changed, confirm again".to_string())
+        );
+        finish_write(&mut state, completion, now);
+        let notice = state.op.last_result.as_ref().expect("notice");
+        assert!(!notice.ok);
+        assert_eq!(notice.message, "HEAD changed, confirm again");
+        assert_ne!(
+            git_stdout(&root2, &["rev-parse", "HEAD"]).trim(),
+            a2.as_str(),
+            "stale reset must not move HEAD"
         );
     }
 

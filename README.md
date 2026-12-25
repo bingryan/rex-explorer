@@ -202,8 +202,8 @@ everything else is configured through the CLI and Rex pickers at runtime.
     pairs offer the Changes actions; revision pairs are read-only); paged Commit Graph with real
     DAG lanes, inline ref chips, search (`/` find, `n` next) and Open details; Commit Detail with
     body, parents, changed files, read-only diff preview, compare with HEAD / working tree, revert,
-    cherry-pick, checkout (detached), and amend on HEAD; Compare view for `<commit>..HEAD` or
-    `<commit>..working tree`.
+    cherry-pick, checkout (detached), reset current branch to here (`x` or the Commit Graph row
+    menu), and amend on HEAD; Compare view for `<commit>..HEAD` or `<commit>..working tree`.
   - **Commit actions and in-progress banner** — confirmations name the commit subject and short
     SHA; a merge commit asks for its mainline parent; an in-progress revert, cherry-pick, merge or
     rebase shows a banner with Continue (only with no conflicts), Skip (empty cherry-pick/revert)
@@ -214,6 +214,12 @@ everything else is configured through the CLI and Rex pickers at runtime.
     credentials from URLs in any message.
   - **Amend** — offered only when HEAD is born, not a merge, and neither pushed nor tagged; detached
     HEAD warns in the confirm; HEAD movement since the dialog aborts and asks to confirm again.
+  - **Reset** — `Reset current branch to here…` on Commit Detail and the Commit Graph row menu
+    (right-click or `m`), or `x`: Soft / Mixed / Hard picker; Hard is a danger confirm listing
+    unique files lost (staged/unstaged breakdown), conflicted files, and submodule pointer
+    changes while keeping untracked files; a hard reset refuses to overwrite untracked/ignored
+    paths tracked by the target; detached HEAD warns that no branch changes; stale HEAD or
+    worktree/index drift aborts; the success notice names the previous SHA for the reflog.
   - **Worktrees view** — list, switch, open in a new Rex tab, new worktree (branch, path, confirm),
     remove (clean, non-main, non-current, unlocked; danger-confirmed, never `--force`), and prune.
   - **Layer controls** — drag the title row, minimize (`—`), maximize/restore (`⤢`), close (`✕`),
@@ -320,7 +326,7 @@ In-panel keys (when the sidebar pane has focus):
 | Esc | close help or clear the selection, else focus the terminal |
 
 The floating Git workspace pane has its own keys (`s` stage, `u` unstage, `c` commit, `d` discard
-or remove worktree, `y` copy SHA, `/` find commit, `n` next match or new worktree, `t` open
+or remove worktree, `x` reset to selected commit, `y` copy SHA, `/` find commit, `n` next match or new worktree, `t` open
 worktree in a new tab, `p` prune, `b`/Backspace back, `r` refresh, `q`/Esc close, arrows/`j`/`k`
 select, Enter open) and mouse controls; see [docs/git-workspace.md](docs/git-workspace.md).
 

@@ -25,6 +25,10 @@ pub struct FileChange {
     pub additions: Option<u32>,
     pub deletions: Option<u32>,
     pub binary: bool,
+    /// Whether the path is a gitlink (submodule) rather than a file.
+    pub submodule: bool,
+    /// Whether a submodule's recorded commit changed (porcelain-v2 `C`).
+    pub submodule_commit_changed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,7 +185,12 @@ fn kind_for(code: u8) -> Result<Option<ChangeKind>, GitError> {
     })
 }
 
-fn plain_change(path: RepoPath, kind: ChangeKind) -> FileChange {
+fn plain_change(
+    path: RepoPath,
+    kind: ChangeKind,
+    submodule: bool,
+    submodule_commit_changed: bool,
+) -> FileChange {
     FileChange {
         path,
         old_path: None,
@@ -189,6 +198,8 @@ fn plain_change(path: RepoPath, kind: ChangeKind) -> FileChange {
         additions: None,
         deletions: None,
         binary: false,
+        submodule,
+        submodule_commit_changed,
     }
 }
 
@@ -236,13 +247,25 @@ pub fn parse_status(raw: &[u8]) -> Result<GitStatus, GitError> {
                     return Err(parse_error("malformed ordinary status record"));
                 }
                 let path = repo_path(fields[8])?;
+                let submodule = fields[2].starts_with(b"S");
+                let submodule_commit_changed = fields[2].starts_with(b"SC");
                 let x = kind_for(fields[1][0])?;
                 let y = kind_for(fields[1][1])?;
                 if let Some(kind) = x {
-                    status.staged.push(plain_change(path.clone(), kind));
+                    status.staged.push(plain_change(
+                        path.clone(),
+                        kind,
+                        submodule,
+                        submodule_commit_changed,
+                    ));
                 }
                 if let Some(kind) = y {
-                    status.unstaged.push(plain_change(path, kind));
+                    status.unstaged.push(plain_change(
+                        path,
+                        kind,
+                        submodule,
+                        submodule_commit_changed,
+                    ));
                 }
             }
             b'2' => {
@@ -254,6 +277,8 @@ pub fn parse_status(raw: &[u8]) -> Result<GitStatus, GitError> {
                 i += 1;
                 let path = repo_path(fields[9])?;
                 let old_path = repo_path(old_bytes)?;
+                let submodule = fields[2].starts_with(b"S");
+                let submodule_commit_changed = fields[2].starts_with(b"SC");
                 let x = kind_for(fields[1][0])?;
                 let y = kind_for(fields[1][1])?;
                 if let Some(kind) = x {
@@ -264,6 +289,8 @@ pub fn parse_status(raw: &[u8]) -> Result<GitStatus, GitError> {
                         additions: None,
                         deletions: None,
                         binary: false,
+                        submodule,
+                        submodule_commit_changed,
                     });
                 }
                 if let Some(kind) = y {
@@ -279,6 +306,8 @@ pub fn parse_status(raw: &[u8]) -> Result<GitStatus, GitError> {
                         additions: None,
                         deletions: None,
                         binary: false,
+                        submodule,
+                        submodule_commit_changed,
                     });
                 }
             }
