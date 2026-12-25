@@ -2227,6 +2227,35 @@ fn perform_sync_action(
     }
 }
 
+fn perform_graph_filter_action(
+    state: &mut GitWorkspaceState,
+    action: render::GraphFilterAction,
+) -> bool {
+    let mut filter = state.graph.filter.clone();
+    match action {
+        render::GraphFilterAction::RemoveAuthor => filter.author = None,
+        render::GraphFilterAction::RemovePath(index) => {
+            if index >= filter.paths.len() {
+                return false;
+            }
+            filter.paths.remove(index);
+        }
+        render::GraphFilterAction::RemoveSince => filter.since = None,
+        render::GraphFilterAction::RemoveUntil => filter.until = None,
+        render::GraphFilterAction::RemovePickaxe => filter.pickaxe = None,
+        render::GraphFilterAction::Clear => filter = state::GraphFilter::default(),
+    }
+    state.set_graph_filter(filter)
+}
+
+fn cancel_graph_search(state: &mut GitWorkspaceState) -> bool {
+    let Some(token) = state.graph.cancel.take() else {
+        return false;
+    };
+    token.cancel();
+    true
+}
+
 fn perform_graph_action(
     state: &mut GitWorkspaceState,
     action: render::GraphAction,
@@ -4086,6 +4115,14 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                 state.resolve_reflog_selection();
             }
         }
+        if matches!(state.view, ViewState::Graph { .. })
+            && submitted_graph.is_some_and(|(generation, _)| generation != state.generation)
+        {
+            if let Some(token) = state.graph.cancel.take() {
+                token.cancel();
+            }
+            submitted_graph = None;
+        }
         if matches!(state.view, ViewState::Graph { .. }) && submitted_graph.is_none() {
             let search_pending = state
                 .graph_search
@@ -4123,12 +4160,18 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                     200
                 };
                 let generation = state.generation;
+                let filter = state.graph.filter.clone();
+                let cancel = CancelToken::new();
                 if reader.submit(ops::ReadJob::GraphPage {
                     generation,
                     repo: state.repo.clone(),
                     skip,
                     limit,
+                    filter,
+                    cancel: cancel.clone(),
                 }) {
+                    state.graph.cancel = Some(cancel);
+                    state.graph.cancelled = false;
                     if skip == 0 {
                         state.graph.loading = true;
                         state.graph.error = None;
@@ -4230,7 +4273,9 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                     }
                     match result {
                         Ok((page, shallow)) => {
+                            let simplified = page.simplified;
                             state.graph.apply_page(generation, skip, page, shallow);
+                            state.graph.simplified = simplified;
                             if skip == 0 {
                                 state.graph.loading = false;
                                 state.resolve_graph_selection();
@@ -4256,10 +4301,26 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                             }
                             query_redraw = true;
                         }
-                        Err(error) => {
+                        Err(ops::GraphPageError::Cancelled) => {
+                            state.graph.cancel = None;
                             if skip == 0 {
                                 state.graph.loading = false;
                                 state.graph.generation = Some(generation);
+                                state.graph.cancelled = true;
+                            } else {
+                                state.graph.loading_more = false;
+                            }
+                            if let Some(search) = &mut state.graph_search {
+                                search.pending = false;
+                            }
+                            query_redraw = true;
+                        }
+                        Err(ops::GraphPageError::Failed(error)) => {
+                            state.graph.cancel = None;
+                            if skip == 0 {
+                                state.graph.loading = false;
+                                state.graph.generation = Some(generation);
+                                state.graph.cancelled = false;
                             } else {
                                 state.graph.loading_more = false;
                             }
@@ -5293,7 +5354,11 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                             }
                         } else if render::footer_cancel_at(&state, cols, rows, click.row, click.col)
                         {
-                            redraw = ops::cancel_running(&mut state);
+                            redraw = if ops::cancel_running(&mut state) {
+                                true
+                            } else {
+                                cancel_graph_search(&mut state)
+                            };
                         } else if let Some(action) =
                             render::banner_action_at(&state, cols, click.row, click.col)
                         {
@@ -5449,6 +5514,10 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                             }
                         } else if matches!(state.view, ViewState::Graph { .. }) {
                             if let Some(action) =
+                                render::graph_filter_action_at(&state, cols, click.row, click.col)
+                            {
+                                redraw = perform_graph_filter_action(&mut state, action);
+                            } else if let Some(action) =
                                 render::graph_sync_action_at(&state, cols, click.row, click.col)
                             {
                                 redraw = perform_sync_action(
@@ -6085,6 +6154,21 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                             false
                         }
                     }
+                    input::Intent::Filter => {
+                        if matches!(state.view, ViewState::Graph { .. }) {
+                            let current = state.graph.filter.clone();
+                            let _ = ops::start_dialog(
+                                &mut state,
+                                &dialog_tx,
+                                &session,
+                                ops::DialogJob::GraphFilterPicker { current },
+                                Instant::now(),
+                            );
+                            true
+                        } else {
+                            false
+                        }
+                    }
                     input::Intent::Search => {
                         if matches!(state.view, ViewState::Graph { .. }) {
                             let _ = ops::start_dialog(
@@ -6476,6 +6560,57 @@ mod tests {
             scroll: 0,
         });
         assert!(!view_needs_status(&state));
+    }
+
+    #[test]
+    fn graph_filter_chip_actions_remove_fields_and_clear_all() {
+        let mut state = test_state();
+        state.view = ViewState::Graph {
+            selected: None,
+            top: 0,
+        };
+        state.graph.filter = state::GraphFilter {
+            author: Some("Ada".into()),
+            paths: vec![
+                RepoPath::new("a.rs").unwrap(),
+                RepoPath::new("b.rs").unwrap(),
+            ],
+            pickaxe: Some("needle".into()),
+            ..Default::default()
+        };
+        let generation = state.generation;
+        assert!(perform_graph_filter_action(
+            &mut state,
+            render::GraphFilterAction::RemoveAuthor
+        ));
+        assert_eq!(state.graph.filter.author, None);
+        assert_eq!(state.graph.filter.paths.len(), 2);
+        assert_eq!(state.generation, generation + 1);
+
+        assert!(perform_graph_filter_action(
+            &mut state,
+            render::GraphFilterAction::RemovePath(0)
+        ));
+        assert_eq!(
+            state.graph.filter.paths,
+            vec![RepoPath::new("b.rs").unwrap()]
+        );
+        assert!(!perform_graph_filter_action(
+            &mut state,
+            render::GraphFilterAction::RemovePath(5)
+        ));
+        assert_eq!(state.generation, generation + 2);
+
+        assert!(perform_graph_filter_action(
+            &mut state,
+            render::GraphFilterAction::Clear
+        ));
+        assert!(!state.graph.filter.is_active());
+        assert_eq!(state.generation, generation + 3);
+        assert!(!perform_graph_filter_action(
+            &mut state,
+            render::GraphFilterAction::RemoveAuthor
+        ));
     }
 
     #[test]

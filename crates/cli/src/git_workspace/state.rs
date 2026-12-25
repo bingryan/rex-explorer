@@ -10,6 +10,7 @@ use rex_explorer_core::git::commit::{CommitDetail, CommitPage, GitCommit};
 use rex_explorer_core::git::compare::{BranchCompare, CompareTarget};
 use rex_explorer_core::git::conflict::{ConflictEntry, ConflictKind, SideLabels};
 use rex_explorer_core::git::diff::{DiffPair, DiffSide, LoadedBlob};
+use rex_explorer_core::git::exec::CancelToken;
 use rex_explorer_core::git::graph::{GraphBuilder, GraphRow};
 use rex_explorer_core::git::history::FileHistoryEntry;
 use rex_explorer_core::git::in_progress::InProgressKind;
@@ -679,6 +680,50 @@ pub struct AgentUiState {
     pub worktrees: HashMap<PathBuf, WorktreeAgentLink>,
 }
 
+/// Active commit graph filter. Mirrors the core `LogQuery` filter fields.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GraphFilter {
+    pub author: Option<String>,
+    pub paths: Vec<RepoPath>,
+    pub since: Option<String>,
+    pub until: Option<String>,
+    pub pickaxe: Option<String>,
+}
+
+impl GraphFilter {
+    pub fn is_active(&self) -> bool {
+        self.author.is_some()
+            || !self.paths.is_empty()
+            || self.since.is_some()
+            || self.until.is_some()
+            || self.pickaxe.is_some()
+    }
+
+    pub fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(author) = &self.author {
+            parts.push(format!("author: {author}"));
+        }
+        for path in &self.paths {
+            parts.push(format!("path: {}", path.display_lossy()));
+        }
+        if let Some(since) = &self.since {
+            parts.push(format!("since: {since}"));
+        }
+        if let Some(until) = &self.until {
+            parts.push(format!("until: {until}"));
+        }
+        if let Some(pickaxe) = &self.pickaxe {
+            parts.push(format!("contains: {pickaxe}"));
+        }
+        if parts.is_empty() {
+            "none".to_string()
+        } else {
+            parts.join(", ")
+        }
+    }
+}
+
 /// Commit Graph query state: pages stitched incrementally with one carried
 /// [`GraphBuilder`], plus refs/HEAD for decorations.
 #[derive(Debug, Clone, Default)]
@@ -696,11 +741,16 @@ pub struct GraphState {
     pub generation: Option<u64>,
     pub max_cells: usize,
     pub overflow: bool,
+    pub filter: GraphFilter,
+    pub simplified: bool,
+    pub cancelled: bool,
+    pub cancel: Option<CancelToken>,
 }
 
 impl GraphState {
     /// Append one loaded page (skip 0 resets the accumulated history).
     pub fn apply_page(&mut self, generation: u64, skip: usize, page: CommitPage, shallow: bool) {
+        let simplified = page.simplified;
         if skip == 0 {
             self.commits.clear();
             self.rows.clear();
@@ -714,7 +764,13 @@ impl GraphState {
             self.loading = false;
             self.loading_more = false;
             self.error = None;
+            self.simplified = simplified;
+            self.cancelled = false;
+            self.cancel = None;
         }
+        self.simplified = simplified;
+        self.cancelled = false;
+        self.cancel = None;
         let new_rows = self.builder.rows(&page.commits);
         for row in &new_rows {
             let cells = row.cells.len();
@@ -1047,6 +1103,27 @@ impl GitWorkspaceState {
         self.generation = self.generation.wrapping_add(1);
         let _ = self.repo.refresh();
         self.generation
+    }
+
+    /// Replace the active commit graph filter, reset paging/selection, and
+    /// bump the generation so stale pages are dropped.
+    pub fn set_graph_filter(&mut self, filter: GraphFilter) -> bool {
+        if self.graph.filter == filter {
+            return false;
+        }
+        if let Some(token) = self.graph.cancel.take() {
+            token.cancel();
+        }
+        self.graph = GraphState {
+            filter,
+            ..Default::default()
+        };
+        if let ViewState::Graph { selected, top, .. } = &mut self.view {
+            *selected = None;
+            *top = 0;
+        }
+        self.bump_generation();
+        true
     }
 
     /// Amend facts for the current repository generation, if loaded.

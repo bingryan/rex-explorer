@@ -35,7 +35,7 @@ const LEFT_PAD: &str = "  ";
 const RIGHT_PAD: &str = "  ";
 pub const TITLE_CONTROLS: &str = "—   ⤢   ✕";
 const GRAPH_FOOTER_HINT: &str =
-    "Enter details · x reset · y copy SHA · / find · n next · g reflog · r refresh · q close";
+    "Enter details · x reset · f filter · / find · n next · g reflog · r refresh · q close";
 const REFLOG_FOOTER_HINT: &str =
     "Enter open commit · m menu · y copy SHA · b back · r refresh · q close";
 const COMMIT_FOOTER_HINT: &str = "x reset · y copy SHA · Enter diff · b back · r refresh · q close";
@@ -48,7 +48,8 @@ pub const CHANGES_ERROR_ROW: usize = 5;
 pub const CHANGES_LIST_START: usize = 6;
 /// Fixed rows of the Commit Graph view.
 pub const GRAPH_ACTIONS_ROW: usize = 3;
-pub const GRAPH_LIST_START: usize = 4;
+pub const GRAPH_FILTER_ROW: usize = 4;
+pub const GRAPH_LIST_START: usize = 5;
 pub const GRAPH_DETAIL_ROWS: usize = 4;
 pub const GRAPH_DETAIL_BLOCK: usize = GRAPH_DETAIL_ROWS + 1;
 pub const GRAPH_MAX_LANES: usize = 10;
@@ -139,6 +140,17 @@ pub enum GraphAction {
     CopySha,
     NewBranch,
     Reflog,
+}
+
+/// Hit-testable controls in the active-filter chip row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphFilterAction {
+    RemoveAuthor,
+    RemovePath(usize),
+    RemoveSince,
+    RemoveUntil,
+    RemovePickaxe,
+    Clear,
 }
 
 /// Row actions offered by the Reflog view (buttons and native `m` menu).
@@ -443,7 +455,13 @@ fn title_content(state: &GitWorkspaceState, cols: usize, palette: Palette) -> St
     }
     let max_left = width - controls_len - 1;
 
-    let title = state.view.title();
+    let filtered_title;
+    let title = if matches!(state.view, ViewState::Graph { .. }) && state.graph.filter.is_active() {
+        filtered_title = format!("{} · filtered view", state.view.title());
+        filtered_title.as_str()
+    } else {
+        state.view.title()
+    };
     let repo = sanitize_terminal_line(&state.repo_name());
     let branch = sanitize_terminal_line(&state.branch_label());
 
@@ -630,6 +648,15 @@ fn footer_content(state: &GitWorkspaceState, cols: usize, palette: Palette) -> S
         return palette.dim(&truncate_plain(&reason, width));
     }
     if matches!(state.view, ViewState::Graph { .. }) {
+        if state.graph.filter.is_active() && (state.graph.loading || state.graph.loading_more) {
+            let text = "Searching…";
+            let mut out = palette.notice(NoticeKind::Waiting, &truncate_plain(text, width));
+            if state.graph.cancel.is_some() && chars_len(text) + 3 + 6 <= width {
+                out.push_str(&palette.dim(" · "));
+                out.push_str(&palette.accent("Cancel"));
+            }
+            return out;
+        }
         if state.graph.loading_more {
             return palette.dim(&truncate_plain("loading more…", width));
         }
@@ -888,13 +915,32 @@ pub fn footer_cancel_at(
     row: usize,
     col: usize,
 ) -> bool {
-    if row + 1 != rows.max(1) || state.op.cancel.is_none() {
+    if row + 1 != rows.max(1) {
         return false;
+    }
+    let width = content_width(cols);
+    if state.op.cancel.is_none() {
+        let searching = matches!(state.view, ViewState::Graph { .. })
+            && state.graph.filter.is_active()
+            && (state.graph.loading || state.graph.loading_more)
+            && state.graph.cancel.is_some();
+        if !searching {
+            return false;
+        }
+        let text = "Searching…";
+        if truncate_plain(text, width) != text {
+            return false;
+        }
+        let len = chars_len(text);
+        if len + 3 + 6 > width {
+            return false;
+        }
+        let start = pad_len(cols) + len + 3;
+        return col >= start && col < start + 6;
     }
     let Some(active) = state.op.active_notice() else {
         return false;
     };
-    let width = content_width(cols);
     if truncate_plain(active, width) != active {
         return false;
     }
@@ -4102,6 +4148,110 @@ pub fn graph_row_at(state: &GitWorkspaceState, rows: usize, row: usize) -> Optio
         .map(|commit| commit.id.clone())
 }
 
+fn graph_filter_entries(state: &GitWorkspaceState) -> Vec<(GraphFilterAction, String)> {
+    let filter = &state.graph.filter;
+    let mut entries = Vec::new();
+    if let Some(author) = &filter.author {
+        let value = truncate_plain(&sanitize_terminal_line(author), 24);
+        entries.push((
+            GraphFilterAction::RemoveAuthor,
+            format!("author: {value} ✕"),
+        ));
+    }
+    for (index, path) in filter.paths.iter().enumerate() {
+        let value = truncate_plain(&sanitize_terminal_line(&path.display_lossy()), 24);
+        entries.push((
+            GraphFilterAction::RemovePath(index),
+            format!("path: {value} ✕"),
+        ));
+    }
+    if let Some(since) = &filter.since {
+        let value = truncate_plain(&sanitize_terminal_line(since), 24);
+        entries.push((GraphFilterAction::RemoveSince, format!("since: {value} ✕")));
+    }
+    if let Some(until) = &filter.until {
+        let value = truncate_plain(&sanitize_terminal_line(until), 24);
+        entries.push((GraphFilterAction::RemoveUntil, format!("until: {value} ✕")));
+    }
+    if let Some(pickaxe) = &filter.pickaxe {
+        let value = truncate_plain(&sanitize_terminal_line(pickaxe), 24);
+        entries.push((
+            GraphFilterAction::RemovePickaxe,
+            format!("contains: {value} ✕"),
+        ));
+    }
+    entries
+}
+
+fn graph_filter_layout(
+    state: &GitWorkspaceState,
+    cols: usize,
+    palette: Palette,
+) -> (String, Vec<(GraphFilterAction, usize, usize)>) {
+    let width = content_width(cols);
+    let pad = pad_len(cols);
+    let max_col = pad + width;
+    let mut content = String::new();
+    let mut spans = Vec::new();
+    let mut col = pad;
+    if !state.graph.filter.is_active() {
+        return (content, spans);
+    }
+    let mut drew = false;
+    for (action, raw_label) in graph_filter_entries(state) {
+        let sep = if drew { 2 } else { 0 };
+        let available = max_col.saturating_sub(col + sep);
+        if available < 2 {
+            break;
+        }
+        let raw_len = chars_len(&raw_label);
+        let label = if raw_len > available {
+            let body: String = raw_label.chars().take(raw_len - 1).collect();
+            format!("{}✕", truncate_plain(&body, available - 1))
+        } else {
+            raw_label
+        };
+        let len = chars_len(&label);
+        if drew {
+            content.push_str("  ");
+            col += 2;
+        }
+        let body: String = label.chars().take(len - 1).collect();
+        content.push_str(&palette.meta(&body));
+        content.push_str(&palette.accent("✕"));
+        spans.push((action, col + len - 1, col + len));
+        col += len;
+        drew = true;
+    }
+    if drew {
+        let clear = "Clear";
+        if col + 2 + chars_len(clear) <= max_col {
+            content.push_str("  ");
+            col += 2;
+            spans.push((GraphFilterAction::Clear, col, col + chars_len(clear)));
+            content.push_str(&palette.accent(clear));
+        }
+    }
+    (content, spans)
+}
+
+/// Filter chip ✕ or `Clear` link under `(row, col)` in the Graph view.
+pub fn graph_filter_action_at(
+    state: &GitWorkspaceState,
+    cols: usize,
+    row: usize,
+    col: usize,
+) -> Option<GraphFilterAction> {
+    if row != GRAPH_FILTER_ROW || !state.graph.filter.is_active() {
+        return None;
+    }
+    let (_, spans) = graph_filter_layout(state, cols, Palette::new(ColorDepth::None));
+    spans
+        .into_iter()
+        .find(|(_, start, end)| col >= *start && col < *end)
+        .map(|(action, _, _)| action)
+}
+
 fn graph_detail_rows(state: &GitWorkspaceState, cols: usize, palette: Palette) -> Vec<String> {
     let width = content_width(cols);
     let Some(commit) = state.selected_graph_commit() else {
@@ -4206,6 +4356,8 @@ fn graph_body(
     let mut out: Vec<(String, bool)> = Vec::with_capacity(target);
     let actions = graph_header_layout(state, cols, palette).content;
     out.push((actions, false));
+    let (filter_row, _) = graph_filter_layout(state, cols, palette);
+    out.push((filter_row, false));
     let list_height = graph_list_height(rows);
     let top = match &state.view {
         ViewState::Graph { top, .. } => *top,
@@ -4213,7 +4365,14 @@ fn graph_body(
     };
     if state.graph.rows.is_empty() {
         let message = if state.graph.loading {
-            palette.dim(&truncate_plain("Loading history…", width))
+            let text = if state.graph.filter.is_active() {
+                "Searching…"
+            } else {
+                "Loading history…"
+            };
+            palette.dim(&truncate_plain(text, width))
+        } else if state.graph.cancelled {
+            palette.dim(&truncate_plain("Search cancelled", width))
         } else if let Some(error) = &state.graph.error {
             palette.notice(
                 NoticeKind::Error,
@@ -6756,12 +6915,14 @@ mod tests {
     use super::*;
     use crate::diff::{DiffKind, DiffLine, FileDiff, PatchRow, PatchView};
     use crate::git_workspace::state::{
-        ChangesFilter, ChangesSide, ChangesState, DiffPreview, GitWorkspaceState, Side, ViewState,
+        ChangesFilter, ChangesSide, ChangesState, DiffPreview, GitWorkspaceState, GraphFilter,
+        Side, ViewState,
     };
     use rex_explorer_core::git::commit::{CommitDetail, CommitPage, GitCommit};
     use rex_explorer_core::git::compare::CompareTarget;
     use rex_explorer_core::git::conflict::{ConflictEntry, ConflictKind, SideLabels};
     use rex_explorer_core::git::diff::{DiffPair, DiffSide};
+    use rex_explorer_core::git::exec::CancelToken;
     use rex_explorer_core::git::graph::{GraphCell, GraphRow};
     use rex_explorer_core::git::in_progress::InProgressKind;
     use rex_explorer_core::git::patch::{
@@ -7663,6 +7824,95 @@ mod tests {
             rows_of(&frame).last().unwrap().contains("shallow history"),
             "{frame}"
         );
+    }
+
+    #[test]
+    fn graph_filters_render_chips_hit_test_remove_and_filtered_header() {
+        let mut state = graph_state(
+            vec![
+                graph_commit('b', &['a'], "B subject", 1_704_067_200),
+                graph_commit('a', &[], "A subject", 1_704_067_140),
+            ],
+            vec![],
+            Some(graph_oid('b')),
+        );
+        state.graph.filter = GraphFilter {
+            author: Some("Ada".into()),
+            paths: vec![RepoPath::new("src/lib.rs").unwrap()],
+            pickaxe: Some("needle".into()),
+            ..Default::default()
+        };
+        let cols = 100;
+        let rows = 24;
+        let frame = render_frame(&state, cols, rows, true);
+        let frame_rows = rows_of(&frame);
+        let title = strip_ansi(frame_rows[1]);
+        assert!(
+            title.contains("Commit Graph · filtered view"),
+            "filtered header: {title}"
+        );
+        let chips = strip_ansi(frame_rows[GRAPH_FILTER_ROW]);
+        assert!(chips.contains("author: Ada ✕"), "{chips}");
+        assert!(chips.contains("path: src/lib.rs ✕"), "{chips}");
+        assert!(chips.contains("contains: needle ✕"), "{chips}");
+        assert!(chips.contains("Clear"), "{chips}");
+
+        let x_cols: Vec<usize> = chips
+            .char_indices()
+            .filter(|(_, ch)| *ch == '✕')
+            .map(|(byte, _)| chips[..byte].chars().count())
+            .collect();
+        assert_eq!(x_cols.len(), 3, "three remove links: {chips}");
+        assert_eq!(
+            graph_filter_action_at(&state, cols, GRAPH_FILTER_ROW, x_cols[0]),
+            Some(GraphFilterAction::RemoveAuthor)
+        );
+        assert_eq!(
+            graph_filter_action_at(&state, cols, GRAPH_FILTER_ROW, x_cols[1]),
+            Some(GraphFilterAction::RemovePath(0))
+        );
+        assert_eq!(
+            graph_filter_action_at(&state, cols, GRAPH_FILTER_ROW, x_cols[2]),
+            Some(GraphFilterAction::RemovePickaxe)
+        );
+        let clear_col = chips[..chips.find("Clear").unwrap()].chars().count();
+        assert_eq!(
+            graph_filter_action_at(&state, cols, GRAPH_FILTER_ROW, clear_col),
+            Some(GraphFilterAction::Clear)
+        );
+        assert_eq!(
+            graph_filter_action_at(&state, cols, GRAPH_FILTER_ROW, 0),
+            None
+        );
+        assert_eq!(
+            graph_filter_action_at(&state, cols, GRAPH_ACTIONS_ROW, clear_col),
+            None
+        );
+        assert!(strip_ansi(frame_rows[GRAPH_LIST_START]).contains("B subject"));
+    }
+
+    #[test]
+    fn graph_filtered_search_shows_searching_and_clickable_cancel() {
+        let mut state = graph_state(
+            vec![graph_commit('a', &[], "A subject", 1_704_067_200)],
+            vec![],
+            None,
+        );
+        state.graph.filter = GraphFilter {
+            author: Some("Ada".into()),
+            ..Default::default()
+        };
+        state.graph.loading = true;
+        state.graph.cancel = Some(CancelToken::new());
+        let cols = 80;
+        let rows = 16;
+        let frame = render_frame(&state, cols, rows, false);
+        let footer = rows_of(&frame).last().copied().unwrap();
+        assert!(footer.contains("Searching…"), "{footer}");
+        assert!(footer.contains("Cancel"), "{footer}");
+        let cancel_col = footer[..footer.find("Cancel").unwrap()].chars().count();
+        assert!(footer_cancel_at(&state, cols, rows, rows - 1, cancel_col));
+        assert!(!footer_cancel_at(&state, cols, rows, rows - 1, 0));
     }
 
     #[test]

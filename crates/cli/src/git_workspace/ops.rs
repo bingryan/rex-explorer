@@ -18,7 +18,9 @@ use rex_explorer_core::git::blame::{BLAME_TIMEOUT, Blame, blame_with_timeout};
 use rex_explorer_core::git::branch::{
     self, BranchSource, DeleteBranchExpectation, MergeStrategy, RebaseOutcome,
 };
-use rex_explorer_core::git::commit::{CommitDetail, CommitPage, LogQuery, log_page, show};
+use rex_explorer_core::git::commit::{
+    CommitDetail, CommitPage, LogQuery, log_page_with_cancel, show, validate_filter_date,
+};
 use rex_explorer_core::git::compare::{
     BranchCompare, BranchComparePage, BranchCompareQuery, CompareTarget, compare_changes,
     compare_commit_page, compare_with,
@@ -59,8 +61,8 @@ use super::conflict_action::{self, ConflictWriteKind};
 use super::socket;
 use super::stash_action::StashAction;
 use super::state::{
-    ChangesSide, CommitAgentLink, GitWorkspaceState, GraphSearch, ViewState, WorktreeAgentLink,
-    WorktreeRow, short_oid,
+    ChangesSide, CommitAgentLink, GitWorkspaceState, GraphFilter, GraphSearch, ViewState,
+    WorktreeAgentLink, WorktreeRow, short_oid,
 };
 use super::tag_action::{self, TagAction};
 use crate::lock;
@@ -1175,6 +1177,8 @@ pub enum ReadJob {
         repo: RepositoryContext,
         skip: usize,
         limit: usize,
+        filter: GraphFilter,
+        cancel: CancelToken,
     },
     CommitDetail {
         generation: u64,
@@ -1276,6 +1280,13 @@ pub struct ChangesData {
     pub side_labels: SideLabels,
 }
 
+/// Why a filtered/paged graph read did not return a page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GraphPageError {
+    Cancelled,
+    Failed(String),
+}
+
 /// Result of one background read.
 #[derive(Debug, Clone)]
 pub enum ReadResult {
@@ -1297,7 +1308,7 @@ pub enum ReadResult {
         generation: u64,
         repo_root: PathBuf,
         skip: usize,
-        result: Result<(CommitPage, bool), String>,
+        result: Result<(CommitPage, bool), GraphPageError>,
     },
     CommitDetail {
         generation: u64,
@@ -1829,19 +1840,26 @@ fn run_read_job(job: ReadJob) -> ReadResult {
             repo,
             skip,
             limit,
+            filter,
+            cancel,
         } => {
             let repo_root = repo.root.clone();
-            let result = log_page(
-                &repo,
-                LogQuery {
-                    all: true,
-                    limit,
-                    skip,
-                    ..LogQuery::default()
-                },
-            )
-            .map(|page| (page, is_shallow(&repo.root)))
-            .map_err(|error| error.to_string());
+            let query = LogQuery {
+                all: true,
+                limit,
+                skip,
+                author: filter.author.clone(),
+                paths: filter.paths.clone(),
+                since: filter.since.clone(),
+                until: filter.until.clone(),
+                pickaxe: filter.pickaxe.clone(),
+            };
+            let result = log_page_with_cancel(&repo, query, Some(cancel))
+                .map(|page| (page, is_shallow(&repo.root)))
+                .map_err(|error| match error {
+                    GitError::Cancelled { .. } => GraphPageError::Cancelled,
+                    other => GraphPageError::Failed(other.to_string()),
+                });
             ReadResult::GraphPage {
                 generation,
                 repo_root,
@@ -3888,6 +3906,9 @@ pub enum DialogJob {
         repo: RepositoryContext,
         current_ref: String,
     },
+    GraphFilterPicker {
+        current: GraphFilter,
+    },
     Conflict {
         repo: RepositoryContext,
         path: RepoPath,
@@ -4075,6 +4096,9 @@ pub enum DialogOutcome {
     },
     ReflogRef {
         ref_name: String,
+    },
+    GraphFilter {
+        filter: GraphFilter,
     },
     Conflict {
         repo: RepositoryContext,
@@ -4983,7 +5007,99 @@ pub fn run_dialog_job_with_bin(bin: &str, session: &str, job: DialogJob) -> Dial
                 _ => DialogOutcome::Cancelled,
             }
         }
+        DialogJob::GraphFilterPicker { current } => {
+            graph_filter_picker_dialog_with_bin(bin, session, current)
+        }
     }
+}
+
+fn graph_filter_picker_dialog_with_bin(
+    bin: &str,
+    session: &str,
+    current: GraphFilter,
+) -> DialogOutcome {
+    let request = PickRequest {
+        title: "Filter commit graph".to_string(),
+        detail: Some(if current.is_active() {
+            format!("Active: {}", clean_text(&current.summary()))
+        } else {
+            "No active filters".to_string()
+        }),
+        options: vec![
+            ("author".to_string(), "Author…".to_string()),
+            ("path".to_string(), "Path…".to_string()),
+            ("since".to_string(), "Since…".to_string()),
+            ("until".to_string(), "Until…".to_string()),
+            ("pickaxe".to_string(), "Contains text (-S)…".to_string()),
+            ("clear".to_string(), "Clear all".to_string()),
+        ],
+    };
+    let Some(choice) = run_pick_with_bin(bin, session, &request) else {
+        return DialogOutcome::Cancelled;
+    };
+    if choice == "clear" {
+        return DialogOutcome::GraphFilter {
+            filter: GraphFilter::default(),
+        };
+    }
+    let (title, placeholder, value) = match choice.as_str() {
+        "author" => (
+            "Filter by author",
+            "Exact author name or email",
+            current.author.clone(),
+        ),
+        "path" => (
+            "Filter by path",
+            "Repo-relative file or directory",
+            current.paths.first().map(RepoPath::display_lossy),
+        ),
+        "since" => (
+            "Show commits since",
+            "YYYY-MM-DD or N days ago",
+            current.since.clone(),
+        ),
+        "until" => (
+            "Show commits until",
+            "YYYY-MM-DD or N days ago",
+            current.until.clone(),
+        ),
+        "pickaxe" => (
+            "Contains text (-S)",
+            "Literal text added or removed",
+            current.pickaxe.clone(),
+        ),
+        _ => return DialogOutcome::Cancelled,
+    };
+    let request = InputRequest {
+        title: title.to_string(),
+        placeholder: Some(placeholder.to_string()),
+        value,
+    };
+    let Some(text) = run_input_with_bin(bin, session, &request) else {
+        return DialogOutcome::Cancelled;
+    };
+    let mut filter = current;
+    match choice.as_str() {
+        "author" => filter.author = Some(text),
+        "path" => match RepoPath::new(&text) {
+            Ok(path) => filter.paths = vec![path],
+            Err(error) => return DialogOutcome::Failed(format!("invalid path: {error}")),
+        },
+        "since" | "until" => {
+            let text = text.trim().to_string();
+            if let Err(error) = validate_filter_date(&text) {
+                return DialogOutcome::Failed(error.to_string());
+            }
+            if choice == "since" {
+                filter.since = Some(text);
+            } else {
+                filter.until = Some(text);
+            }
+        }
+        "pickaxe" => filter.pickaxe = Some(text),
+        _ => return DialogOutcome::Cancelled,
+    }
+    DialogOutcome::GraphFilter { filter }
 }
 
 /// Resolve the remote for a fetch, asking only when the branch has no
@@ -5753,6 +5869,11 @@ pub fn finish_dialog_with_session(
                         scroll: 0,
                     });
                 }
+            }
+        }
+        DialogOutcome::GraphFilter { filter } => {
+            if matches!(state.view, ViewState::Graph { .. }) {
+                let _ = state.set_graph_filter(filter);
             }
         }
         DialogOutcome::ReflogMenu { .. } | DialogOutcome::CopyTagName { .. } => {
@@ -12163,5 +12284,233 @@ esac
             repo.first.as_str(),
             "remote tag must not be overwritten"
         );
+    }
+}
+
+#[cfg(test)]
+mod graph_filter_dialog_tests {
+    use super::*;
+    use crate::git_workspace::state::{GitWorkspaceState, GraphFilter, ViewState};
+    use crate::spawn::write_script;
+    use rex_explorer_core::git::commit::{CommitPage, GitCommit};
+    use rex_explorer_core::git::repo::{Head, Oid, RepositoryContext};
+    use std::path::{Path, PathBuf};
+
+    fn fake_rex(dir: &Path, body: &str) -> PathBuf {
+        let script = dir.join("fake-rex");
+        write_script(&script, body);
+        script
+    }
+
+    fn state_with_graph() -> GitWorkspaceState {
+        let repo = RepositoryContext {
+            root: PathBuf::from("/tmp/myrepo"),
+            git_dir: PathBuf::from("/tmp/myrepo/.git"),
+            head: Head::Branch("main".into()),
+            upstream: None,
+        };
+        let oid = Oid::new(&"a".repeat(40)).unwrap();
+        let mut state = GitWorkspaceState::with_view(
+            repo,
+            ViewState::Graph {
+                selected: Some(oid.clone()),
+                top: 3,
+            },
+        );
+        state.graph.apply_page(
+            0,
+            0,
+            CommitPage {
+                commits: vec![GitCommit {
+                    id: oid,
+                    parents: vec![],
+                    author_name: "Ada".into(),
+                    author_email: None,
+                    author_time: 1_704_067_200,
+                    subject: "subject".into(),
+                    body: None,
+                }],
+                refs: vec![],
+                head: None,
+                has_more: false,
+                simplified: false,
+            },
+            false,
+        );
+        state
+    }
+
+    #[test]
+    fn picker_author_and_path_inputs_become_graph_filters() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = fake_rex(
+            tmp.path(),
+            r#"#!/bin/sh
+case " $* " in
+  *" explorer_git_pick "*) printf '{"id":"author"}\n' ;;
+  *" explorer_git_input "*) printf '{"text":"a.b"}\n' ;;
+  *) exit 1 ;;
+esac
+"#,
+        );
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::GraphFilterPicker {
+                current: GraphFilter::default(),
+            },
+        );
+        match outcome {
+            DialogOutcome::GraphFilter { filter } => {
+                assert_eq!(filter.author.as_deref(), Some("a.b"));
+                assert!(filter.is_active());
+            }
+            other => panic!("expected GraphFilter, got {other:?}"),
+        }
+
+        let bin = fake_rex(
+            tmp.path(),
+            r#"#!/bin/sh
+case " $* " in
+  *" explorer_git_pick "*) printf '{"id":"path"}\n' ;;
+  *" explorer_git_input "*) printf '{"text":"with space.txt"}\n' ;;
+  *) exit 1 ;;
+esac
+"#,
+        );
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::GraphFilterPicker {
+                current: GraphFilter::default(),
+            },
+        );
+        match outcome {
+            DialogOutcome::GraphFilter { filter } => {
+                assert_eq!(filter.paths, vec![RepoPath::new("with space.txt").unwrap()]);
+            }
+            other => panic!("expected GraphFilter, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn picker_dates_are_validated_and_clear_resets_all() {
+        let tmp = tempfile::tempdir().unwrap();
+        let invalid = fake_rex(
+            tmp.path(),
+            r#"#!/bin/sh
+case " $* " in
+  *" explorer_git_pick "*) printf '{"id":"since"}\n' ;;
+  *" explorer_git_input "*) printf '{"text":"yesterday"}\n' ;;
+  *) exit 1 ;;
+esac
+"#,
+        );
+        let outcome = run_dialog_job_with_bin(
+            invalid.to_str().unwrap(),
+            "session:s",
+            DialogJob::GraphFilterPicker {
+                current: GraphFilter::default(),
+            },
+        );
+        match outcome {
+            DialogOutcome::Failed(message) => assert!(
+                message.contains("invalid date"),
+                "expected date validation error: {message}"
+            ),
+            other => panic!("expected Failed, got {other:?}"),
+        }
+
+        let valid = fake_rex(
+            tmp.path(),
+            r#"#!/bin/sh
+case " $* " in
+  *" explorer_git_pick "*) printf '{"id":"until"}\n' ;;
+  *" explorer_git_input "*) printf '{"text":"2024-01-02"}\n' ;;
+  *) exit 1 ;;
+esac
+"#,
+        );
+        let outcome = run_dialog_job_with_bin(
+            valid.to_str().unwrap(),
+            "session:s",
+            DialogJob::GraphFilterPicker {
+                current: GraphFilter::default(),
+            },
+        );
+        match outcome {
+            DialogOutcome::GraphFilter { filter } => {
+                assert_eq!(filter.until.as_deref(), Some("2024-01-02"));
+            }
+            other => panic!("expected GraphFilter, got {other:?}"),
+        }
+
+        let clear = fake_rex(
+            tmp.path(),
+            r#"#!/bin/sh
+case " $* " in
+  *" explorer_git_pick "*) printf '{"id":"clear"}\n' ;;
+  *) exit 1 ;;
+esac
+"#,
+        );
+        let outcome = run_dialog_job_with_bin(
+            clear.to_str().unwrap(),
+            "session:s",
+            DialogJob::GraphFilterPicker {
+                current: GraphFilter {
+                    author: Some("Ada".into()),
+                    paths: vec![RepoPath::new("a.rs").unwrap()],
+                    ..Default::default()
+                },
+            },
+        );
+        match outcome {
+            DialogOutcome::GraphFilter { filter } => assert_eq!(filter, GraphFilter::default()),
+            other => panic!("expected cleared GraphFilter, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn finishing_filter_dialog_resets_paging_and_bumps_generation() {
+        let mut state = state_with_graph();
+        let writer = GitWriter::spawn();
+        let now = Instant::now();
+        assert!(!state.graph.commits.is_empty());
+        assert_eq!(state.graph.generation, Some(0));
+        assert_eq!(state.generation, 0);
+        finish_dialog(
+            &mut state,
+            DialogOutcome::GraphFilter {
+                filter: GraphFilter {
+                    author: Some("Ada".into()),
+                    ..Default::default()
+                },
+            },
+            &writer,
+            now,
+        );
+        assert_eq!(state.generation, 1);
+        assert_eq!(state.graph.filter.author.as_deref(), Some("Ada"));
+        assert!(state.graph.commits.is_empty());
+        assert!(state.graph.rows.is_empty());
+        assert_eq!(state.graph.generation, None);
+        assert!(matches!(
+            state.view,
+            ViewState::Graph {
+                selected: None,
+                top: 0
+            }
+        ));
+
+        // Re-applying the same filter is a no-op and does not bump.
+        let same = state.graph.filter.clone();
+        finish_dialog(
+            &mut state,
+            DialogOutcome::GraphFilter { filter: same },
+            &writer,
+            now,
+        );
+        assert_eq!(state.generation, 1);
     }
 }
