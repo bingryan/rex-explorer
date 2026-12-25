@@ -609,7 +609,13 @@ repository, and no commit author or email is ever used.**
   witness's agent, session, cwd, branch, and timestamps, and records the
   witnessed sha in `alias_of`; a real witness for the reachable sha
   replaces it. The commit badge then renders from the reachable sha, so
-  squashed commits keep their agent attribution.
+  squashed commits keep their agent attribution. Repositories are
+  reconciled in ascending unmatched-row order with their own budget slice
+  (remaining time divided by remaining repositories, 1 s floor), and
+  in-flight progress (head, rev-list index, matched targets, processed
+  witness patch ids) persists under `reconcile_progress:<repo_root>` so an
+  expensive repository resumes on later sync calls instead of starving
+  smaller ones.
 - **Writer**: the panel leader's poll path (never the render thread) scans
   and writes witnesses and panes in its own background thread. Only the
   **panel leader** records panes, so a second panel in the same session

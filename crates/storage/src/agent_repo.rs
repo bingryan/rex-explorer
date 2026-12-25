@@ -339,6 +339,12 @@ impl<'a> AgentRepo<'a> {
         )?;
         Ok(())
     }
+
+    pub fn meta_delete(&self, key: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM agent_meta WHERE key = ?1", params![key])?;
+        Ok(())
+    }
 }
 
 fn row_to_pane(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentPane> {
