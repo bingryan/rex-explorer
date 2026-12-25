@@ -160,7 +160,12 @@ pub(crate) fn light_tint(bright: bool, theme: Theme) -> Rgb {
 pub(crate) fn decode_rgba(png: &[u8]) -> (u32, u32, Vec<u8>) {
     let decoder = png::Decoder::new(std::io::Cursor::new(png));
     let mut reader = decoder.read_info().expect("bundled PNG header");
-    let mut buffer = vec![0; reader.output_buffer_size()];
+    let mut buffer = vec![
+        0;
+        reader
+            .output_buffer_size()
+            .expect("bundled PNG buffer size")
+    ];
     let info = reader.next_frame(&mut buffer).expect("bundled PNG frame");
     assert_eq!(info.color_type, png::ColorType::Rgba, "bundled PNG is RGBA");
     assert_eq!(info.bit_depth, png::BitDepth::Eight, "bundled PNG is 8-bit");
@@ -174,9 +179,8 @@ fn encode_rgba(width: u32, height: u32, pixels: &[u8]) -> Vec<u8> {
         let mut encoder = png::Encoder::new(&mut out, width, height);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
-        encoder.set_compression(png::Compression::Best);
-        encoder.set_filter(png::FilterType::Paeth);
-        encoder.set_adaptive_filter(png::AdaptiveFilterType::Adaptive);
+        encoder.set_compression(png::Compression::High);
+        encoder.set_filter(png::Filter::Adaptive);
         let mut writer = encoder.write_header().expect("PNG header");
         writer.write_image_data(pixels).expect("PNG data");
     }
