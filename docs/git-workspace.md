@@ -234,7 +234,7 @@ The footer reports `loading more…`, `end of history`, or `shallow history`.
 |---|---|
 | `Enter` | Open details (Commit Detail) |
 | `x` | Reset current branch to here… |
-| Right-click a commit row or `m` | Commit row native menu (`Create tag here…`, `Reset current branch to here…`, `Cancel`) |
+| Right-click a commit row or `m` | Commit row native menu (`Create tag here…`, `Tag <name>…` for each tag on the commit, `Reset current branch to here…`, `Cancel`) |
 | `y` | Copy SHA |
 | `/` | Find commit (subject, author, or SHA prefix) |
 | `n` | Next match |
@@ -312,7 +312,9 @@ Actions:
   `@{`, and existing tag names are refused. Under `tag.gpgSign=true`, a
   lightweight (empty-message) create is refused with a hint to enter a
   message for a signed annotated tag. The success notice names the tag and
-  target short SHA.
+  target short SHA. When the commit already has tags, the same `m` /
+  right-click Commit menu lists a `Tag <name>…` entry for each tag that opens
+  that tag's action menu (push, delete, copy).
 - Tag chips on the refs row (and in the Commit Graph) open the tag menu:
   `Push tag to <remote>…` (the branch's upstream remote, else `origin`;
   a remote picker ordered with the default first when several remotes

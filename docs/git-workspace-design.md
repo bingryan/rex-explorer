@@ -1744,9 +1744,11 @@ rejected update returns Git's stderr plainly.
 
 **Workspace** (`crates/cli/src/git_workspace/tag_action.rs`,
 `{ops,mod,render,state,socket,open}.rs`): the Commit row native menu
-(Graph or Commit Detail, `m` / right-click) gains `Create tag here…`.
-`DialogJob::CreateTag` asks for the name, validates it and checks for an
-existing tag, then asks for an optional message (empty = lightweight) and
+(Graph or Commit Detail, `m` / right-click) gains `Create tag here…`, plus
+a `Tag <name>…` entry for every tag on the commit, which opens that tag's
+action menu. `DialogJob::CreateTag` asks for the name, validates it and
+checks for an existing tag, then asks for an optional message (empty =
+lightweight) and
 returns `DialogOutcome::CreateTag`; `WriteJob::CreateTag` runs the core
 call under `run_locked`. Tag chips in the Graph list and on the Commit
 Detail refs row are hit-tested by `graph_tag_at` / `commit_tag_at`; click
@@ -1785,7 +1787,8 @@ refusal, `push.followTags` isolation, push to a bare remote, rejected remote
 overwrite without force, mirror refusal, credential stripping, fast signing
 failure, and cancel tokens.
 Workspace tests cover request/menu/confirm text, create and tag-menu
-dialog args, sidebar target re-check and single-remote skip, writer
+dialog args, commit menu tag entries routing into the tag menu, sidebar
+target re-check and single-remote skip, writer
 progress/cancel/apply/delete/rejection, tag chip hit-tests on Graph and
 Commit Detail rows, socket target parsing, and navigation into Commit
 Detail. Sidebar tests cover TAGS row menu targets, all tag menu effects

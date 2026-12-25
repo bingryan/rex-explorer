@@ -2,6 +2,7 @@
 //! menu that routes into it.
 
 use rex_explorer_core::git::in_progress;
+use rex_explorer_core::git::refs::{RefKind, refs};
 use rex_explorer_core::git::repo::{Head, Oid, RepositoryContext};
 use rex_explorer_core::git::reset::{self, ResetMode, ResetPreview};
 
@@ -20,6 +21,8 @@ pub const PICK_HARD: &str = "hard";
 pub const MENU_RESET: &str = "reset";
 /// Menu id for creating a tag at the selected commit.
 pub const MENU_CREATE_TAG: &str = "create_tag";
+/// Prefix for menu ids that open the tag menu for an existing tag.
+pub const TAG_MENU_PREFIX: &str = "tag:";
 pub const MENU_CANCEL: &str = "cancel";
 
 /// Human label for the current HEAD: the branch name, or `detached HEAD`.
@@ -149,19 +152,25 @@ pub fn reset_confirmation(
     }
 }
 
-/// Graph row native menu request.
-pub fn commit_menu_request(oid: &Oid, subject: &str) -> PickRequest {
+/// Graph row native menu request. Existing tags on the commit are listed as
+/// `Tag <name>…` entries that open the tag menu.
+pub fn commit_menu_request(oid: &Oid, subject: &str, tags: &[String]) -> PickRequest {
+    let mut options = vec![(
+        MENU_CREATE_TAG.to_string(),
+        super::tag_action::CREATE_TAG_LABEL.to_string(),
+    )];
+    for tag in tags {
+        options.push((
+            format!("{TAG_MENU_PREFIX}{tag}"),
+            format!("Tag {}…", clean(tag)),
+        ));
+    }
+    options.push((MENU_RESET.to_string(), RESET_LABEL.to_string()));
+    options.push((MENU_CANCEL.to_string(), "Cancel".to_string()));
     PickRequest {
         title: format!("Commit {}", short_oid(oid)),
         detail: Some(clean(subject)),
-        options: vec![
-            (
-                MENU_CREATE_TAG.to_string(),
-                super::tag_action::CREATE_TAG_LABEL.to_string(),
-            ),
-            (MENU_RESET.to_string(), RESET_LABEL.to_string()),
-            (MENU_CANCEL.to_string(), "Cancel".to_string()),
-        ],
+        options,
     }
 }
 
@@ -232,10 +241,25 @@ pub fn run_commit_menu_with_bin(
     target: &Oid,
     subject: &str,
 ) -> ops::DialogOutcome {
-    let Some(choice) = ops::run_pick_with_bin(bin, session, &commit_menu_request(target, subject))
+    let tags: Vec<String> = match refs(&repo) {
+        Ok(refs) => refs
+            .into_iter()
+            .filter(|git_ref| git_ref.kind == RefKind::Tag && git_ref.target == *target)
+            .map(|git_ref| git_ref.name)
+            .collect(),
+        Err(error) => return ops::DialogOutcome::Failed(ops::format_plain_error(error)),
+    };
+    let Some(choice) =
+        ops::run_pick_with_bin(bin, session, &commit_menu_request(target, subject, &tags))
     else {
         return ops::DialogOutcome::Cancelled;
     };
+    if let Some(name) = choice.strip_prefix(TAG_MENU_PREFIX) {
+        if !tags.iter().any(|tag| tag == name) {
+            return ops::DialogOutcome::Cancelled;
+        }
+        return super::tag_action::run_tag_menu_dialog_with_bin(bin, session, repo, name);
+    }
     match choice.as_str() {
         MENU_CREATE_TAG => {
             super::tag_action::run_create_tag_dialog_with_bin(bin, session, repo, target, subject)
@@ -404,7 +428,7 @@ mod tests {
 
     #[test]
     fn commit_menu_offers_create_tag_reset_and_cancel() {
-        let menu = commit_menu_request(&oid('a'), "Subject");
+        let menu = commit_menu_request(&oid('a'), "Subject", &[]);
         assert_eq!(menu.title, "Commit aaaaaaa");
         let ids: Vec<&str> = menu.options.iter().map(|(id, _)| id.as_str()).collect();
         assert_eq!(ids, vec!["create_tag", "reset", "cancel"]);
@@ -413,5 +437,18 @@ mod tests {
             super::super::tag_action::CREATE_TAG_LABEL
         );
         assert_eq!(menu.options[1].1, RESET_LABEL);
+    }
+
+    #[test]
+    fn commit_menu_lists_tags_on_the_commit() {
+        let tags = vec!["release".to_string(), "v1.0".to_string()];
+        let menu = commit_menu_request(&oid('a'), "Subject", &tags);
+        let ids: Vec<&str> = menu.options.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["create_tag", "tag:release", "tag:v1.0", "reset", "cancel"]
+        );
+        assert_eq!(menu.options[1].1, "Tag release…");
+        assert_eq!(menu.options[2].1, "Tag v1.0…");
     }
 }

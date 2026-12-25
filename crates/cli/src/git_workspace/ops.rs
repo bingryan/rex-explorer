@@ -11910,6 +11910,50 @@ esac
     }
 
     #[test]
+    fn commit_menu_lists_commit_tags_and_opens_tag_menu() {
+        if !git_available() {
+            return;
+        }
+        let repo = tag_repo(false);
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("args.log");
+        let count = tmp.path().join("menu.count");
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+n=$(cat '{count}' 2>/dev/null || echo 0)
+n=$((n+1))
+echo "$n" > '{count}'
+if [ "$n" = 1 ]; then
+  printf '%s\n' '{{"id":"tag:v1.0"}}'
+else
+  printf '%s\n' '{{"id":"copy"}}'
+fi
+"#,
+            log = log.display(),
+            count = count.display()
+        );
+        let bin = fake_rex(tmp.path(), &script);
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::CommitMenu {
+                repo: repo.ctx.clone(),
+                oid: repo.second.clone(),
+                subject: "second commit subject".to_string(),
+            },
+        );
+        assert!(
+            matches!(&outcome, DialogOutcome::CopyTagName { name } if name == "v1.0"),
+            "{outcome:?}"
+        );
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(logged.contains("Create tag here…"), "{logged}");
+        assert!(logged.contains("Tag v1.0…"), "{logged}");
+        assert!(logged.contains("Copy name"), "{logged}");
+    }
+
+    #[test]
     fn tag_action_from_sidebar_checks_target_and_single_remote_skips_picker() {
         if !git_available() {
             return;
