@@ -1554,6 +1554,7 @@ pub struct GitReader {
     tx: mpsc::Sender<ReadJob>,
     blame_tx: mpsc::Sender<ReadJob>,
     graph_tx: mpsc::Sender<ReadJob>,
+    commit_target: std::sync::Arc<std::sync::Mutex<Option<Oid>>>,
     rx: mpsc::Receiver<ReadResult>,
 }
 
@@ -1571,29 +1572,67 @@ impl GitReader {
         let (blame_tx, blame_job_rx) = mpsc::channel::<ReadJob>();
         let (graph_tx, graph_job_rx) = mpsc::channel::<ReadJob>();
         let (result_tx, rx) = mpsc::channel::<ReadResult>();
-        let spawn_worker = |job_rx: mpsc::Receiver<ReadJob>, runner: std::sync::Arc<F>| {
-            let results = result_tx.clone();
-            std::thread::spawn(move || {
-                while let Ok(job) = job_rx.recv() {
-                    if results.send(runner(job)).is_err() {
-                        break;
+        let commit_target = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let spawn_worker =
+            |job_rx: mpsc::Receiver<ReadJob>,
+             runner: std::sync::Arc<F>,
+             commit_target: std::sync::Arc<std::sync::Mutex<Option<Oid>>>| {
+                let results = result_tx.clone();
+                std::thread::spawn(move || {
+                    while let Ok(job) = job_rx.recv() {
+                        if let ReadJob::CommitDetail { oid, .. }
+                        | ReadJob::CommitSignature { oid, .. } = &job
+                        {
+                            let target = commit_target
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner());
+                            if target.as_ref() != Some(oid) {
+                                // The commit is no longer shown; drop the
+                                // queued detail/signature read.
+                                continue;
+                            }
+                        }
+                        if results.send(runner(job)).is_err() {
+                            break;
+                        }
                     }
-                }
-            });
-        };
-        spawn_worker(job_rx, std::sync::Arc::clone(&runner));
-        spawn_worker(blame_job_rx, std::sync::Arc::clone(&runner));
-        spawn_worker(graph_job_rx, runner);
+                });
+            };
+        spawn_worker(
+            job_rx,
+            std::sync::Arc::clone(&runner),
+            std::sync::Arc::clone(&commit_target),
+        );
+        spawn_worker(
+            blame_job_rx,
+            std::sync::Arc::clone(&runner),
+            std::sync::Arc::clone(&commit_target),
+        );
+        spawn_worker(graph_job_rx, runner, std::sync::Arc::clone(&commit_target));
         Self {
             tx,
             blame_tx,
             graph_tx,
+            commit_target,
             rx,
         }
     }
 
+    /// Commit Detail currently on screen; queued detail/signature reads for
+    /// any other commit are dropped.
+    pub fn set_commit_target(&self, oid: Option<Oid>) {
+        *self
+            .commit_target
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = oid;
+    }
+
     pub fn submit(&self, job: ReadJob) -> bool {
         match &job {
+            ReadJob::CommitDetail { oid, .. } | ReadJob::CommitSignature { oid, .. } => {
+                self.set_commit_target(Some(oid.clone()));
+                self.tx.send(job).is_ok()
+            }
             ReadJob::Blame { .. } => self.blame_tx.send(job).is_ok(),
             ReadJob::GraphPage { filter, .. } if filter.is_active() => {
                 self.graph_tx.send(job).is_ok()
@@ -6075,6 +6114,142 @@ mod tests {
             started.elapsed() < Duration::from_millis(500),
             "changes read was delayed: {:?}",
             started.elapsed()
+        );
+    }
+
+    #[test]
+    fn queued_commit_reads_for_commits_no_longer_shown_are_dropped() {
+        use std::sync::{Arc, Mutex};
+        let repo = || RepositoryContext {
+            root: PathBuf::from("/tmp/test-repo"),
+            git_dir: PathBuf::from("/tmp/test-repo/.git"),
+            head: Head::Branch("main".into()),
+            upstream: None,
+        };
+        let ran = Arc::new(Mutex::new(Vec::<String>::new()));
+        let ran_for_runner = Arc::clone(&ran);
+        let reader = GitReader::spawn_with(move |job| match job {
+            ReadJob::Changes { generation, repo } => {
+                std::thread::sleep(Duration::from_millis(120));
+                ReadResult::Changes {
+                    generation,
+                    repo_root: repo.root,
+                    result: Err("blocker done".into()),
+                }
+            }
+            ReadJob::CommitDetail {
+                generation,
+                repo,
+                oid,
+            } => {
+                ran_for_runner
+                    .lock()
+                    .unwrap()
+                    .push(format!("detail:{}", oid.as_str()));
+                ReadResult::CommitDetail {
+                    generation,
+                    repo_root: repo.root,
+                    oid,
+                    result: Err("ran".into()),
+                }
+            }
+            ReadJob::CommitSignature {
+                generation,
+                repo,
+                oid,
+            } => {
+                ran_for_runner
+                    .lock()
+                    .unwrap()
+                    .push(format!("signature:{}", oid.as_str()));
+                ReadResult::CommitSignature {
+                    generation,
+                    repo_root: repo.root,
+                    oid,
+                    result: SignatureStatus::unavailable(),
+                }
+            }
+            other => panic!("unexpected job: {other:?}"),
+        });
+        let a = Oid::new(&"a".repeat(40)).unwrap();
+        let b = Oid::new(&"b".repeat(40)).unwrap();
+        assert!(reader.submit(ReadJob::Changes {
+            generation: 1,
+            repo: repo(),
+        }));
+        assert!(reader.submit(ReadJob::CommitDetail {
+            generation: 1,
+            repo: repo(),
+            oid: a.clone(),
+        }));
+        assert!(reader.submit(ReadJob::CommitSignature {
+            generation: 1,
+            repo: repo(),
+            oid: a.clone(),
+        }));
+        assert!(reader.submit(ReadJob::CommitDetail {
+            generation: 1,
+            repo: repo(),
+            oid: b.clone(),
+        }));
+        let first = reader
+            .recv_timeout(Duration::from_secs(2))
+            .expect("blocker result");
+        assert!(matches!(first, ReadResult::Changes { .. }));
+        let second = reader
+            .recv_timeout(Duration::from_secs(2))
+            .expect("current commit result");
+        assert!(
+            matches!(
+                &second,
+                ReadResult::CommitDetail { oid, .. } if oid == &b
+            ),
+            "only the current commit detail may run: {second:?}"
+        );
+        assert_eq!(
+            *ran.lock().unwrap(),
+            vec![format!("detail:{}", b.as_str())],
+            "queued reads for the previous commit must be dropped"
+        );
+
+        let signature_ran = Arc::new(Mutex::new(Vec::<String>::new()));
+        let ran_for_runner = Arc::clone(&signature_ran);
+        let reader = GitReader::spawn_with(move |job| match job {
+            ReadJob::Changes { generation, repo } => {
+                std::thread::sleep(Duration::from_millis(120));
+                ReadResult::Changes {
+                    generation,
+                    repo_root: repo.root,
+                    result: Err("blocker done".into()),
+                }
+            }
+            ReadJob::CommitSignature { oid, .. } => {
+                ran_for_runner
+                    .lock()
+                    .unwrap()
+                    .push(format!("signature:{}", oid.as_str()));
+                panic!("queued signature read must be dropped");
+            }
+            other => panic!("unexpected job: {other:?}"),
+        });
+        assert!(reader.submit(ReadJob::Changes {
+            generation: 1,
+            repo: repo(),
+        }));
+        assert!(reader.submit(ReadJob::CommitSignature {
+            generation: 1,
+            repo: repo(),
+            oid: a.clone(),
+        }));
+        reader.set_commit_target(None);
+        let first = reader
+            .recv_timeout(Duration::from_secs(2))
+            .expect("blocker result");
+        assert!(matches!(first, ReadResult::Changes { .. }));
+        assert!(signature_ran.lock().unwrap().is_empty());
+        assert!(
+            reader.recv_timeout(Duration::from_millis(100)).is_err(),
+            "dropped signature job must produce no result"
         );
     }
 

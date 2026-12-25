@@ -2248,6 +2248,12 @@ fn perform_graph_filter_action(
     state.set_graph_filter(filter)
 }
 
+/// Whether the signature already loaded for `target` can be reused. Signature
+/// validity depends only on the immutable commit oid, not the generation.
+fn signature_cached(state: &GitWorkspaceState, target: &Oid) -> bool {
+    state.commit.signature.oid.as_ref() == Some(target) && state.commit.signature.status.is_some()
+}
+
 fn cancel_graph_search(state: &mut GitWorkspaceState) -> bool {
     let Some(token) = state.graph.cancel.take() else {
         return false;
@@ -3523,7 +3529,7 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
     let mut loaded_diff: Option<DiffKey> = None;
     let mut submitted_graph: Option<(u64, usize)> = None;
     let mut submitted_commit: Option<(u64, Oid)> = None;
-    let mut submitted_signature: Option<(u64, Oid)> = None;
+    let mut submitted_signature: Option<Oid> = None;
     let mut submitted_compare: Option<(u64, Oid, CompareTarget)> = None;
     let mut submitted_operation: Option<u64> = None;
     let mut submitted_amend: Option<u64> = None;
@@ -3703,6 +3709,14 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                 }
             }
         }
+        match &state.view {
+            ViewState::Commit { id, .. } => reader.set_commit_target(Some(id.clone())),
+            _ => {
+                reader.set_commit_target(None);
+                submitted_commit = None;
+                submitted_signature = None;
+            }
+        }
         if matches!(state.view, ViewState::Commit { .. }) {
             let target_id = match &state.view {
                 ViewState::Commit { id, .. } => Some(id.clone()),
@@ -3758,10 +3772,8 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                         query_redraw = true;
                     }
                 }
-                let signature_same = state.commit.signature.oid.as_ref() == Some(&target_id)
-                    && state.commit.signature.generation == Some(state.generation);
-                if !signature_same
-                    && submitted_signature.as_ref() != Some(&(state.generation, target_id.clone()))
+                if !signature_cached(&state, &target_id)
+                    && submitted_signature.as_ref() != Some(&target_id)
                 {
                     let generation = state.generation;
                     if reader.submit(ops::ReadJob::CommitSignature {
@@ -3769,7 +3781,7 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                         repo: state.repo.clone(),
                         oid: target_id.clone(),
                     }) {
-                        submitted_signature = Some((generation, target_id.clone()));
+                        submitted_signature = Some(target_id.clone());
                         if state.commit.signature.oid.as_ref() != Some(&target_id) {
                             state.commit.signature = state::SignatureState::default();
                         }
@@ -4473,15 +4485,15 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                     }
                 }
                 ops::ReadResult::CommitSignature {
-                    generation,
+                    generation: _generation,
                     repo_root,
                     oid,
                     result,
                 } => {
-                    if submitted_signature.as_ref() == Some(&(generation, oid.clone())) {
+                    if submitted_signature.as_ref() == Some(&oid) {
                         submitted_signature = None;
                     }
-                    if generation != state.generation || repo_root != state.repo.root {
+                    if repo_root != state.repo.root {
                         continue;
                     }
                     if !matches!(&state.view, ViewState::Commit { id, .. } if id == &oid) {
@@ -4491,7 +4503,7 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                         oid: Some(oid),
                         loading: false,
                         status: Some(result),
-                        generation: Some(generation),
+                        generation: Some(state.generation),
                     };
                     query_redraw = true;
                 }
@@ -6481,7 +6493,9 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
 mod tests {
     use super::*;
     use crate::diff::{DiffKind, DiffLine, FileDiff};
-    use rex_explorer_core::git::commit::{CommitDetail, CommitPage, GitCommit};
+    use rex_explorer_core::git::commit::{
+        CommitDetail, CommitPage, GitCommit, SignatureStatus, SignatureValidity,
+    };
     use rex_explorer_core::git::diff::{DiffPair, DiffSide};
     use rex_explorer_core::git::repo::{Head, Oid, RepositoryContext};
     use rex_explorer_core::git::status::{ChangeKind, FileChange, GitStatus};
@@ -7122,6 +7136,30 @@ mod tests {
         assert!(failed);
         assert_eq!(state.changes.error.as_deref(), Some("status timed out"));
         assert!(state.changes.status.is_some(), "last good data kept");
+    }
+
+    #[test]
+    fn signature_cache_ignores_generation_bumps() {
+        let mut state = test_state();
+        let target = oid('a');
+        state.commit.signature = state::SignatureState {
+            oid: Some(target.clone()),
+            loading: false,
+            status: Some(SignatureStatus {
+                validity: SignatureValidity::Good,
+                ..Default::default()
+            }),
+            generation: Some(state.generation),
+        };
+        assert!(signature_cached(&state, &target));
+        state.bump_generation();
+        assert!(
+            signature_cached(&state, &target),
+            "generation bumps must not re-verify an immutable commit"
+        );
+        assert!(!signature_cached(&state, &oid('b')));
+        state.commit.signature.status = None;
+        assert!(!signature_cached(&state, &target));
     }
 
     #[test]
