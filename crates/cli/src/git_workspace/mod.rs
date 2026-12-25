@@ -2227,6 +2227,255 @@ fn perform_sync_action(
     }
 }
 
+/// Selected file path carried by a view, used to prefill the Graph path filter.
+fn selected_file_in_view(view: &ViewState) -> Option<RepoPath> {
+    match view {
+        ViewState::Changes {
+            selected: Some((_, path)),
+            ..
+        } => Some(path.clone()),
+        ViewState::FileDiff { path, .. } => Some(path.clone()),
+        ViewState::Commit {
+            selected_file: Some(path),
+            ..
+        } => Some(path.clone()),
+        ViewState::Compare {
+            selected: Some(path),
+            ..
+        } => Some(path.clone()),
+        ViewState::History { path, .. } => Some(path.clone()),
+        ViewState::Blob { path, .. } => Some(path.clone()),
+        ViewState::BranchCompare {
+            selected_file: Some(path),
+            ..
+        } => Some(path.clone()),
+        ViewState::Blame { path, .. } => Some(path.clone()),
+        ViewState::Stash {
+            selected: Some((_, path)),
+            ..
+        } => Some(path.clone()),
+        ViewState::SessionChanges {
+            selected: Some(path),
+            ..
+        } => Some(path.clone()),
+        _ => None,
+    }
+}
+
+fn previous_view_file(state: &GitWorkspaceState) -> Option<RepoPath> {
+    state.back.last().and_then(selected_file_in_view)
+}
+
+fn perform_graph_filter_action(
+    state: &mut GitWorkspaceState,
+    action: render::GraphFilterAction,
+) -> bool {
+    let mut filter = state.graph.filter.clone();
+    match action {
+        render::GraphFilterAction::RemoveAuthor => filter.author = None,
+        render::GraphFilterAction::RemovePath(index) => {
+            if index >= filter.paths.len() {
+                return false;
+            }
+            filter.paths.remove(index);
+        }
+        render::GraphFilterAction::RemoveSince => filter.since = None,
+        render::GraphFilterAction::RemoveUntil => filter.until = None,
+        render::GraphFilterAction::RemovePickaxe => filter.pickaxe = None,
+        render::GraphFilterAction::Clear => filter = state::GraphFilter::default(),
+    }
+    state.set_graph_filter(filter)
+}
+
+/// Whether the signature already loaded for `target` can be reused. Signature
+/// validity depends only on the immutable commit oid, not the generation.
+fn signature_cached(state: &GitWorkspaceState, target: &Oid) -> bool {
+    state.commit.signature.oid.as_ref() == Some(target) && state.commit.signature.status.is_some()
+}
+
+fn cancel_graph_search(state: &mut GitWorkspaceState) -> bool {
+    let Some(token) = state.graph.cancel.take() else {
+        return false;
+    };
+    state.graph.hidden_cancel = false;
+    token.cancel();
+    true
+}
+
+/// Cancel an in-flight filtered graph page when the Graph view is no longer
+/// showing. The cancellation is silent: hiding the view never shows the
+/// user-cancelled "Search cancelled" state or discards the first page's
+/// pending generation. Unfiltered pages are fast and left to complete.
+fn cancel_graph_when_hidden(
+    state: &mut GitWorkspaceState,
+    submitted_graph: &mut Option<(u64, usize)>,
+) {
+    if matches!(state.view, ViewState::Graph { .. }) {
+        return;
+    }
+    if !state.graph.filter.is_active() {
+        return;
+    }
+    if let Some(token) = state.graph.cancel.take() {
+        token.cancel();
+        state.graph.hidden_cancel = true;
+    }
+    if submitted_graph.is_some() {
+        state.graph.loading = false;
+        state.graph.loading_more = false;
+    }
+}
+
+/// Apply one background GraphPage result, returning whether to redraw.
+fn apply_graph_page_result(
+    state: &mut GitWorkspaceState,
+    submitted_graph: &mut Option<(u64, usize)>,
+    generation: u64,
+    repo_root: &Path,
+    skip: usize,
+    result: Result<(rex_explorer_core::git::commit::CommitPage, bool), ops::GraphPageError>,
+) -> bool {
+    let submitted = *submitted_graph == Some((generation, skip));
+    if submitted {
+        *submitted_graph = None;
+    }
+    if generation != state.generation || repo_root != state.repo.root {
+        return false;
+    }
+    match result {
+        Ok((page, shallow)) => {
+            let simplified = page.simplified;
+            state.graph.apply_page(generation, skip, page, shallow);
+            state.graph.simplified = simplified;
+            if skip == 0 {
+                state.graph.loading = false;
+                state.resolve_graph_selection();
+            } else {
+                state.graph.loading_more = false;
+            }
+            if state
+                .graph_search
+                .as_ref()
+                .is_some_and(|search| search.pending)
+                && matches!(state.view, ViewState::Graph { .. })
+            {
+                let initial = state
+                    .graph_search
+                    .as_ref()
+                    .is_some_and(|search| search.cursor.is_none());
+                let now = Instant::now();
+                if advance_graph_search(state, initial, now) {
+                    let (rows, _) = crate::viewer::terminal_size().unwrap_or((24, 80));
+                    state.reveal_selected_graph(render::graph_list_height(rows));
+                }
+            }
+            true
+        }
+        Err(ops::GraphPageError::Cancelled) => {
+            if !submitted {
+                return false;
+            }
+            let hidden = std::mem::take(&mut state.graph.hidden_cancel);
+            state.graph.cancel = None;
+            if skip == 0 {
+                state.graph.loading = false;
+            } else {
+                state.graph.loading_more = false;
+            }
+            if hidden {
+                return true;
+            }
+            state.graph.paused = true;
+            state.graph.paused_at = Some(generation);
+            state.graph.cancelled = true;
+            state.graph.retry_load_more = false;
+            if let Some(search) = &mut state.graph_search {
+                search.pending = false;
+            }
+            true
+        }
+        Err(ops::GraphPageError::Failed(error)) => {
+            state.graph.cancel = None;
+            state.graph.hidden_cancel = false;
+            state.graph.paused = false;
+            state.graph.paused_at = None;
+            state.graph.retry_load_more = false;
+            if skip == 0 {
+                state.graph.loading = false;
+                state.graph.generation = Some(generation);
+                state.graph.cancelled = false;
+            } else {
+                state.graph.loading_more = false;
+            }
+            state.graph.error = Some(error);
+            if let Some(search) = &mut state.graph_search {
+                search.pending = false;
+            }
+            true
+        }
+    }
+}
+
+/// Clear the paused-after-cancel latch once a refresh, filter change, or repo
+/// switch bumps the generation past the one that was cancelled. A first-page
+/// cancel has no latched `generation`, so `paused_at` keeps the latch held
+/// until the user actually moves on.
+fn sync_graph_generation(state: &mut GitWorkspaceState) {
+    if state.graph.generation != Some(state.generation) {
+        let user_paused = state
+            .graph
+            .paused_at
+            .is_some_and(|paused_at| state.generation == paused_at);
+        if !user_paused {
+            state.graph.paused = false;
+            state.graph.paused_at = None;
+            state.graph.retry_load_more = false;
+        }
+    }
+}
+
+/// Skip offset for the next automatic or requested graph page, if any.
+fn graph_want_skip(state: &GitWorkspaceState, size: Option<(usize, usize)>) -> Option<usize> {
+    if state.graph.paused {
+        return None;
+    }
+    if state.graph.generation != Some(state.generation) {
+        return Some(0);
+    }
+    if state.graph.retry_load_more {
+        return Some(state.graph.commits.len());
+    }
+    if !(state.graph.has_more && !state.graph.loading_more && state.graph.error.is_none()) {
+        return None;
+    }
+    let search_pending = state
+        .graph_search
+        .as_ref()
+        .is_some_and(|search| search.pending);
+    let top = match &state.view {
+        ViewState::Graph { top, .. } => *top,
+        _ => 0,
+    };
+    let near_end = list_near_end(size, render::graph_list_height, top, state.graph.rows.len());
+    if (search_pending && state.graph.commits.len() < 2000) || near_end {
+        Some(state.graph.commits.len())
+    } else {
+        None
+    }
+}
+
+/// Clicking `Load more` after a cancelled search resumes loading once.
+fn resume_graph_load_more(state: &mut GitWorkspaceState) -> bool {
+    if !(state.graph.paused || state.graph.cancelled) {
+        return false;
+    }
+    state.graph.paused = false;
+    state.graph.paused_at = None;
+    state.graph.cancelled = false;
+    state.graph.retry_load_more = true;
+    true
+}
+
 fn perform_graph_action(
     state: &mut GitWorkspaceState,
     action: render::GraphAction,
@@ -3477,6 +3726,7 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
     let mut loaded_diff: Option<DiffKey> = None;
     let mut submitted_graph: Option<(u64, usize)> = None;
     let mut submitted_commit: Option<(u64, Oid)> = None;
+    let mut submitted_signature: Option<Oid> = None;
     let mut submitted_compare: Option<(u64, Oid, CompareTarget)> = None;
     let mut submitted_operation: Option<u64> = None;
     let mut submitted_amend: Option<u64> = None;
@@ -3656,6 +3906,14 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                 }
             }
         }
+        match &state.view {
+            ViewState::Commit { id, .. } => reader.set_commit_target(Some(id.clone())),
+            _ => {
+                reader.set_commit_target(None);
+                submitted_commit = None;
+                submitted_signature = None;
+            }
+        }
         if matches!(state.view, ViewState::Commit { .. }) {
             let target_id = match &state.view {
                 ViewState::Commit { id, .. } => Some(id.clone()),
@@ -3705,9 +3963,28 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                         repo: state.repo.clone(),
                         oid: target_id.clone(),
                     }) {
-                        submitted_commit = Some((generation, target_id));
+                        submitted_commit = Some((generation, target_id.clone()));
                         state.commit.loading = true;
                         state.commit.error = None;
+                        query_redraw = true;
+                    }
+                }
+                if !signature_cached(&state, &target_id)
+                    && submitted_signature.as_ref() != Some(&target_id)
+                {
+                    let generation = state.generation;
+                    if reader.submit(ops::ReadJob::CommitSignature {
+                        generation,
+                        repo: state.repo.clone(),
+                        oid: target_id.clone(),
+                    }) {
+                        submitted_signature = Some(target_id.clone());
+                        if state.commit.signature.oid.as_ref() != Some(&target_id) {
+                            state.commit.signature = state::SignatureState::default();
+                        }
+                        state.commit.signature.oid = Some(target_id);
+                        state.commit.signature.loading = true;
+                        state.commit.signature.generation = None;
                         query_redraw = true;
                     }
                 }
@@ -4086,36 +4363,24 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                 state.resolve_reflog_selection();
             }
         }
+        cancel_graph_when_hidden(&mut state, &mut submitted_graph);
+        if matches!(state.view, ViewState::Graph { .. }) {
+            sync_graph_generation(&mut state);
+        }
+        if matches!(state.view, ViewState::Graph { .. })
+            && submitted_graph.is_some_and(|(generation, _)| generation != state.generation)
+        {
+            if let Some(token) = state.graph.cancel.take() {
+                token.cancel();
+            }
+            submitted_graph = None;
+        }
         if matches!(state.view, ViewState::Graph { .. }) && submitted_graph.is_none() {
             let search_pending = state
                 .graph_search
                 .as_ref()
                 .is_some_and(|search| search.pending);
-            let want_skip = if state.graph.generation != Some(state.generation) {
-                Some(0usize)
-            } else if state.graph.has_more
-                && !state.graph.loading_more
-                && state.graph.error.is_none()
-            {
-                let top = match &state.view {
-                    ViewState::Graph { top, .. } => *top,
-                    _ => 0,
-                };
-                let total = state.graph.rows.len();
-                let near_end = list_near_end(
-                    crate::viewer::terminal_size(),
-                    render::graph_list_height,
-                    top,
-                    total,
-                );
-                if (search_pending && state.graph.commits.len() < 2000) || near_end {
-                    Some(state.graph.commits.len())
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
+            let want_skip = graph_want_skip(&state, crate::viewer::terminal_size());
             if let Some(skip) = want_skip {
                 let limit = if skip > 0 && search_pending {
                     2000usize.saturating_sub(state.graph.commits.len()).min(200)
@@ -4123,14 +4388,24 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                     200
                 };
                 let generation = state.generation;
+                let filter = state.graph.filter.clone();
+                let cancel = CancelToken::new();
                 if reader.submit(ops::ReadJob::GraphPage {
                     generation,
                     repo: state.repo.clone(),
                     skip,
                     limit,
+                    filter,
+                    cancel: cancel.clone(),
                 }) {
+                    state.graph.cancel = Some(cancel);
+                    state.graph.cancelled = false;
+                    state.graph.hidden_cancel = false;
+                    state.graph.retry_load_more = false;
                     if skip == 0 {
                         state.graph.loading = true;
+                        state.graph.paused = false;
+                        state.graph.paused_at = None;
                         state.graph.error = None;
                     } else {
                         state.graph.loading_more = true;
@@ -4222,53 +4497,15 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                     skip,
                     result,
                 } => {
-                    if submitted_graph == Some((generation, skip)) {
-                        submitted_graph = None;
-                    }
-                    if generation != state.generation || repo_root != state.repo.root {
-                        continue;
-                    }
-                    match result {
-                        Ok((page, shallow)) => {
-                            state.graph.apply_page(generation, skip, page, shallow);
-                            if skip == 0 {
-                                state.graph.loading = false;
-                                state.resolve_graph_selection();
-                            } else {
-                                state.graph.loading_more = false;
-                            }
-                            if state
-                                .graph_search
-                                .as_ref()
-                                .is_some_and(|search| search.pending)
-                                && matches!(state.view, ViewState::Graph { .. })
-                            {
-                                let initial = state
-                                    .graph_search
-                                    .as_ref()
-                                    .is_some_and(|search| search.cursor.is_none());
-                                let now = Instant::now();
-                                if advance_graph_search(&mut state, initial, now) {
-                                    let (rows, _) =
-                                        crate::viewer::terminal_size().unwrap_or((24, 80));
-                                    state.reveal_selected_graph(render::graph_list_height(rows));
-                                }
-                            }
-                            query_redraw = true;
-                        }
-                        Err(error) => {
-                            if skip == 0 {
-                                state.graph.loading = false;
-                                state.graph.generation = Some(generation);
-                            } else {
-                                state.graph.loading_more = false;
-                            }
-                            state.graph.error = Some(error);
-                            if let Some(search) = &mut state.graph_search {
-                                search.pending = false;
-                            }
-                            query_redraw = true;
-                        }
+                    if apply_graph_page_result(
+                        &mut state,
+                        &mut submitted_graph,
+                        generation,
+                        &repo_root,
+                        skip,
+                        result,
+                    ) {
+                        query_redraw = true;
                     }
                 }
                 ops::ReadResult::ReflogPage {
@@ -4370,6 +4607,29 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                             query_redraw = true;
                         }
                     }
+                }
+                ops::ReadResult::CommitSignature {
+                    generation: _generation,
+                    repo_root,
+                    oid,
+                    result,
+                } => {
+                    if submitted_signature.as_ref() == Some(&oid) {
+                        submitted_signature = None;
+                    }
+                    if repo_root != state.repo.root {
+                        continue;
+                    }
+                    if !matches!(&state.view, ViewState::Commit { id, .. } if id == &oid) {
+                        continue;
+                    }
+                    state.commit.signature = state::SignatureState {
+                        oid: Some(oid),
+                        loading: false,
+                        status: Some(result),
+                        generation: Some(state.generation),
+                    };
+                    query_redraw = true;
                 }
                 ops::ReadResult::AmendStatus {
                     generation,
@@ -5293,7 +5553,11 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                             }
                         } else if render::footer_cancel_at(&state, cols, rows, click.row, click.col)
                         {
-                            redraw = ops::cancel_running(&mut state);
+                            redraw = if ops::cancel_running(&mut state) {
+                                true
+                            } else {
+                                cancel_graph_search(&mut state)
+                            };
                         } else if let Some(action) =
                             render::banner_action_at(&state, cols, click.row, click.col)
                         {
@@ -5448,7 +5712,14 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                                 redraw = true;
                             }
                         } else if matches!(state.view, ViewState::Graph { .. }) {
-                            if let Some(action) =
+                            if render::graph_load_more_at(&state, cols, rows, click.row, click.col)
+                            {
+                                redraw = resume_graph_load_more(&mut state);
+                            } else if let Some(action) =
+                                render::graph_filter_action_at(&state, cols, click.row, click.col)
+                            {
+                                redraw = perform_graph_filter_action(&mut state, action);
+                            } else if let Some(action) =
                                 render::graph_sync_action_at(&state, cols, click.row, click.col)
                             {
                                 redraw = perform_sync_action(
@@ -6085,6 +6356,25 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                             false
                         }
                     }
+                    input::Intent::Filter => {
+                        if matches!(state.view, ViewState::Graph { .. }) {
+                            let current = state.graph.filter.clone();
+                            let suggested_path = previous_view_file(&state);
+                            let _ = ops::start_dialog(
+                                &mut state,
+                                &dialog_tx,
+                                &session,
+                                ops::DialogJob::GraphFilterPicker {
+                                    current,
+                                    suggested_path,
+                                },
+                                Instant::now(),
+                            );
+                            true
+                        } else {
+                            false
+                        }
+                    }
                     input::Intent::Search => {
                         if matches!(state.view, ViewState::Graph { .. }) {
                             let _ = ops::start_dialog(
@@ -6334,7 +6624,9 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
 mod tests {
     use super::*;
     use crate::diff::{DiffKind, DiffLine, FileDiff};
-    use rex_explorer_core::git::commit::{CommitDetail, CommitPage, GitCommit};
+    use rex_explorer_core::git::commit::{
+        CommitDetail, CommitPage, GitCommit, SignatureStatus, SignatureValidity,
+    };
     use rex_explorer_core::git::diff::{DiffPair, DiffSide};
     use rex_explorer_core::git::repo::{Head, Oid, RepositoryContext};
     use rex_explorer_core::git::status::{ChangeKind, FileChange, GitStatus};
@@ -6479,6 +6771,141 @@ mod tests {
     }
 
     #[test]
+    fn graph_filter_chip_actions_remove_fields_and_clear_all() {
+        let mut state = test_state();
+        state.view = ViewState::Graph {
+            selected: None,
+            top: 0,
+        };
+        state.graph.filter = state::GraphFilter {
+            author: Some("Ada".into()),
+            paths: vec![
+                RepoPath::new("a.rs").unwrap(),
+                RepoPath::new("b.rs").unwrap(),
+            ],
+            pickaxe: Some("needle".into()),
+            ..Default::default()
+        };
+        let generation = state.generation;
+        assert!(perform_graph_filter_action(
+            &mut state,
+            render::GraphFilterAction::RemoveAuthor
+        ));
+        assert_eq!(state.graph.filter.author, None);
+        assert_eq!(state.graph.filter.paths.len(), 2);
+        assert_eq!(state.generation, generation + 1);
+
+        assert!(perform_graph_filter_action(
+            &mut state,
+            render::GraphFilterAction::RemovePath(0)
+        ));
+        assert_eq!(
+            state.graph.filter.paths,
+            vec![RepoPath::new("b.rs").unwrap()]
+        );
+        assert!(!perform_graph_filter_action(
+            &mut state,
+            render::GraphFilterAction::RemovePath(5)
+        ));
+        assert_eq!(state.generation, generation + 2);
+
+        assert!(perform_graph_filter_action(
+            &mut state,
+            render::GraphFilterAction::Clear
+        ));
+        assert!(!state.graph.filter.is_active());
+        assert_eq!(state.generation, generation + 3);
+        assert!(!perform_graph_filter_action(
+            &mut state,
+            render::GraphFilterAction::RemoveAuthor
+        ));
+    }
+
+    #[test]
+    fn graph_path_filter_prefills_the_previous_views_selected_file() {
+        let mut state = test_state();
+        assert_eq!(
+            previous_view_file(&state),
+            None,
+            "no back entry means no suggested file"
+        );
+        state.navigate(ViewState::Graph {
+            selected: None,
+            top: 0,
+        });
+        assert_eq!(
+            previous_view_file(&state),
+            Some(RepoPath::new("a.rs").unwrap())
+        );
+
+        let mut state = test_state();
+        state.back.push(ViewState::Commit {
+            id: oid('a'),
+            selected_file: Some(RepoPath::new("src/lib.rs").unwrap()),
+            scroll: 0,
+        });
+        state.view = ViewState::Graph {
+            selected: None,
+            top: 0,
+        };
+        assert_eq!(
+            previous_view_file(&state),
+            Some(RepoPath::new("src/lib.rs").unwrap())
+        );
+
+        state.back = vec![ViewState::Changes {
+            filter: ChangesFilter::All,
+            selected: None,
+            scroll: 0,
+        }];
+        assert_eq!(previous_view_file(&state), None);
+    }
+
+    #[test]
+    fn cancelled_graph_search_stays_paused_until_refresh_or_load_more() {
+        let mut state = test_state();
+        state.view = ViewState::Graph {
+            selected: None,
+            top: 0,
+        };
+        state.generation = 2;
+        state.graph.generation = Some(2);
+        state.graph.has_more = true;
+        state.graph.commits = vec![commit_with('a', "A")];
+        state.graph.paused = true;
+        assert_eq!(
+            graph_want_skip(&state, Some((24, 80))),
+            None,
+            "a cancelled search must not auto-retry load-more"
+        );
+        assert!(resume_graph_load_more(&mut state));
+        assert_eq!(
+            graph_want_skip(&state, Some((24, 80))),
+            Some(1),
+            "Load more resumes from the loaded commit count"
+        );
+
+        state.graph.retry_load_more = false;
+        state.graph.paused = true;
+        state.graph.paused_at = Some(2);
+        state.graph.cancelled = true;
+        sync_graph_generation(&mut state);
+        assert!(
+            state.graph.paused,
+            "the cancelled generation keeps the latch"
+        );
+        state.bump_generation();
+        sync_graph_generation(&mut state);
+        assert!(!state.graph.paused, "refresh clears the cancel latch");
+        assert_eq!(state.graph.paused_at, None);
+        assert_eq!(
+            graph_want_skip(&state, Some((24, 80))),
+            Some(0),
+            "refresh reloads the first page"
+        );
+    }
+
+    #[test]
     fn graph_search_selects_next_and_reports_not_found() {
         let mut state = test_state();
         state.view = ViewState::Graph {
@@ -6490,6 +6917,7 @@ mod tests {
             refs: vec![],
             head: None,
             has_more: true,
+            simplified: false,
         };
         state.graph.apply_page(state.generation, 0, page, false);
         let now = Instant::now();
@@ -6512,6 +6940,7 @@ mod tests {
             refs: vec![],
             head: None,
             has_more: false,
+            simplified: false,
         };
         state.graph.apply_page(state.generation, 1, page, false);
         assert!(advance_graph_search(&mut state, true, now));
@@ -6574,6 +7003,7 @@ mod tests {
                 refs: vec![],
                 head: Some(oid('c')),
                 has_more: false,
+                simplified: false,
             },
             false,
         );
@@ -6921,6 +7351,282 @@ mod tests {
         assert!(failed);
         assert_eq!(state.changes.error.as_deref(), Some("status timed out"));
         assert!(state.changes.status.is_some(), "last good data kept");
+    }
+
+    #[test]
+    fn signature_cache_ignores_generation_bumps() {
+        let mut state = test_state();
+        let target = oid('a');
+        state.commit.signature = state::SignatureState {
+            oid: Some(target.clone()),
+            loading: false,
+            status: Some(SignatureStatus {
+                validity: SignatureValidity::Good,
+                ..Default::default()
+            }),
+            generation: Some(state.generation),
+        };
+        assert!(signature_cached(&state, &target));
+        state.bump_generation();
+        assert!(
+            signature_cached(&state, &target),
+            "generation bumps must not re-verify an immutable commit"
+        );
+        assert!(!signature_cached(&state, &oid('b')));
+        state.commit.signature.status = None;
+        assert!(!signature_cached(&state, &target));
+    }
+
+    fn changes_view() -> ViewState {
+        ViewState::Changes {
+            filter: ChangesFilter::All,
+            selected: None,
+            scroll: 0,
+        }
+    }
+
+    #[test]
+    fn leaving_graph_view_cancels_the_in_flight_filtered_page() {
+        let mut state = test_state();
+        state.graph.filter.author = Some("Ada".into());
+        state.view = ViewState::Graph {
+            selected: None,
+            top: 0,
+        };
+        state.graph.loading = true;
+        let token = CancelToken::new();
+        state.graph.cancel = Some(token.clone());
+        let mut submitted = Some((state.generation, 0));
+        cancel_graph_when_hidden(&mut state, &mut submitted);
+        assert!(!token.is_cancelled(), "still on Graph must keep the read");
+        assert!(submitted.is_some());
+
+        state.view = changes_view();
+        cancel_graph_when_hidden(&mut state, &mut submitted);
+        assert!(token.is_cancelled(), "leaving Graph must cancel the read");
+        assert!(state.graph.hidden_cancel);
+        assert!(
+            submitted.is_some(),
+            "keep the submitted slot until the cancelled result arrives"
+        );
+        assert!(!state.graph.loading);
+        assert!(!state.graph.loading_more);
+    }
+
+    #[test]
+    fn leaving_graph_keeps_an_unfiltered_page_running() {
+        let mut state = test_state();
+        state.view = ViewState::Graph {
+            selected: None,
+            top: 0,
+        };
+        state.graph.loading = true;
+        let token = CancelToken::new();
+        state.graph.cancel = Some(token.clone());
+        let mut submitted = Some((state.generation, 0));
+
+        state.view = changes_view();
+        cancel_graph_when_hidden(&mut state, &mut submitted);
+        assert!(
+            !token.is_cancelled(),
+            "unfiltered pages are fast and must be left to finish"
+        );
+        assert!(submitted.is_some());
+        assert!(!state.graph.hidden_cancel);
+        assert!(state.graph.loading);
+    }
+
+    #[test]
+    fn hidden_cancel_during_first_page_reloads_on_return() {
+        let mut state = test_state();
+        let generation = state.generation;
+        let repo_root = state.repo.root.clone();
+        state.graph.filter.author = Some("Ada".into());
+        state.view = ViewState::Graph {
+            selected: None,
+            top: 0,
+        };
+        state.graph.loading = true;
+        let token = CancelToken::new();
+        state.graph.cancel = Some(token.clone());
+        let mut submitted = Some((generation, 0));
+
+        state.view = changes_view();
+        cancel_graph_when_hidden(&mut state, &mut submitted);
+        assert!(token.is_cancelled());
+        assert!(apply_graph_page_result(
+            &mut state,
+            &mut submitted,
+            generation,
+            &repo_root,
+            0,
+            Err(ops::GraphPageError::Cancelled),
+        ));
+        assert!(submitted.is_none());
+        assert!(
+            !state.graph.paused,
+            "hidden cancel must not pause the search"
+        );
+        assert!(
+            !state.graph.cancelled,
+            "hidden cancel must not show Search cancelled"
+        );
+        assert_eq!(
+            state.graph.generation, None,
+            "a cancelled first page must not latch its generation"
+        );
+        assert!(!state.graph.loading);
+
+        state.view = ViewState::Graph {
+            selected: None,
+            top: 0,
+        };
+        assert_eq!(
+            graph_want_skip(&state, Some((24, 80))),
+            Some(0),
+            "returning to Graph reloads the first page"
+        );
+    }
+
+    #[test]
+    fn hidden_cancel_during_load_more_resumes_paging_on_return() {
+        let mut state = test_state();
+        let generation = state.generation;
+        let repo_root = state.repo.root.clone();
+        state.graph.filter.author = Some("Ada".into());
+        state.graph.apply_page(
+            generation,
+            0,
+            CommitPage {
+                commits: vec![commit_with('a', "A")],
+                refs: vec![],
+                head: None,
+                has_more: true,
+                simplified: false,
+            },
+            false,
+        );
+        assert_eq!(state.graph.generation, Some(generation));
+        state.view = ViewState::Graph {
+            selected: None,
+            top: 0,
+        };
+        state.graph.loading_more = true;
+        let token = CancelToken::new();
+        state.graph.cancel = Some(token.clone());
+        let mut submitted = Some((generation, 1));
+
+        state.view = changes_view();
+        cancel_graph_when_hidden(&mut state, &mut submitted);
+        assert!(token.is_cancelled());
+        assert!(!state.graph.loading_more);
+        assert!(apply_graph_page_result(
+            &mut state,
+            &mut submitted,
+            generation,
+            &repo_root,
+            1,
+            Err(ops::GraphPageError::Cancelled),
+        ));
+        assert!(submitted.is_none());
+        assert!(!state.graph.paused);
+        assert!(!state.graph.cancelled);
+        assert_eq!(state.graph.generation, Some(generation));
+        assert!(state.graph.has_more);
+
+        state.view = ViewState::Graph {
+            selected: None,
+            top: 0,
+        };
+        assert_eq!(
+            graph_want_skip(&state, Some((24, 80))),
+            Some(1),
+            "returning to Graph continues paging from the loaded commit count"
+        );
+    }
+
+    #[test]
+    fn user_cancelled_first_page_stays_paused_until_filter_change() {
+        let mut state = test_state();
+        let generation = state.generation;
+        let repo_root = state.repo.root.clone();
+        state.view = ViewState::Graph {
+            selected: None,
+            top: 0,
+        };
+        state.graph.filter.author = Some("Ada".into());
+        state.graph.loading = true;
+        let token = CancelToken::new();
+        state.graph.cancel = Some(token.clone());
+        let mut submitted = Some((generation, 0));
+
+        assert!(cancel_graph_search(&mut state));
+        assert!(apply_graph_page_result(
+            &mut state,
+            &mut submitted,
+            generation,
+            &repo_root,
+            0,
+            Err(ops::GraphPageError::Cancelled),
+        ));
+        assert_eq!(state.graph.generation, None);
+        assert_eq!(state.graph.paused_at, Some(generation));
+
+        for _ in 0..3 {
+            sync_graph_generation(&mut state);
+            assert!(
+                state.graph.paused,
+                "loop steps must keep the user cancel latched"
+            );
+            assert_eq!(
+                graph_want_skip(&state, Some((24, 80))),
+                None,
+                "a cancelled first page must not resubmit the search"
+            );
+        }
+
+        let mut filter = state.graph.filter.clone();
+        filter.author = Some("Grace".into());
+        assert!(state.set_graph_filter(filter));
+        sync_graph_generation(&mut state);
+        assert!(!state.graph.paused);
+        assert_eq!(
+            graph_want_skip(&state, Some((24, 80))),
+            Some(0),
+            "changing the filter starts a fresh search"
+        );
+    }
+
+    #[test]
+    fn user_cancel_marks_search_cancelled_without_latching_generation() {
+        let mut state = test_state();
+        let generation = state.generation;
+        let repo_root = state.repo.root.clone();
+        state.graph.filter.author = Some("Ada".into());
+        state.graph.loading = true;
+        let token = CancelToken::new();
+        state.graph.cancel = Some(token.clone());
+        let mut submitted = Some((generation, 0));
+
+        assert!(cancel_graph_search(&mut state));
+        assert!(token.is_cancelled());
+        assert!(apply_graph_page_result(
+            &mut state,
+            &mut submitted,
+            generation,
+            &repo_root,
+            0,
+            Err(ops::GraphPageError::Cancelled),
+        ));
+        assert!(submitted.is_none());
+        assert!(state.graph.paused);
+        assert_eq!(state.graph.paused_at, Some(generation));
+        assert!(state.graph.cancelled);
+        assert_eq!(
+            state.graph.generation, None,
+            "a cancelled first page must not latch its generation"
+        );
+        assert!(!state.graph.loading);
     }
 
     #[test]

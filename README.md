@@ -202,11 +202,14 @@ everything else is configured through the CLI and Rex pickers at runtime.
     and the last resolution announces that Continue is available.
   - **File Diff, Commit Graph, Commit Detail, Compare** — full scrollable File Diff (work-tree
     pairs offer the Changes actions; revision pairs are read-only); paged Commit Graph with real
-    DAG lanes, inline ref chips, search (`/` find, `n` next) and Open details; Commit Detail with
-    body, parents, changed files, read-only diff preview, compare with HEAD / working tree, revert,
-    cherry-pick, checkout (detached), create tag here (Commit Graph / Commit Detail row menu),
-    reset current branch to here (`x` or the Commit Graph row menu), and amend on HEAD; Compare
-    view for `<commit>..HEAD` or `<commit>..working tree`.
+    DAG lanes, inline ref chips, search (`/` find, `n` next), server-side filters (`f`: author,
+    path, since, until, literal `-S`, clear all; chip row with remove/Clear, filtered-view
+    header, cancellable `Searching…`, lanes from the filtered parents) and Open details;
+    Commit Detail with body, parents, changed files, read-only diff preview, author-line
+    signature status (Good/Bad/Unknown/Expired/Revoked/unavailable), compare with HEAD /
+    working tree, revert, cherry-pick, checkout (detached), create tag here (Commit Graph /
+    Commit Detail row menu), reset current branch to here (`x` or the Commit Graph row menu),
+    and amend on HEAD; Compare view for `<commit>..HEAD` or `<commit>..working tree`.
   - **Commit actions and in-progress banner** — confirmations name the commit subject and short
     SHA; a merge commit asks for its mainline parent; an in-progress revert, cherry-pick, merge or
     rebase shows a banner with Continue (only with no conflicts), Skip (empty cherry-pick/revert)
@@ -346,7 +349,8 @@ In-panel keys (when the sidebar pane has focus):
 | Esc | close help or clear the selection, else focus the terminal |
 
 The floating Git workspace pane has its own keys (`s` stage, `u` unstage, `c` commit, `d` discard
-or remove worktree, `x` reset to selected commit, `y` copy SHA, `/` find commit, `g` open Reflog (Graph), `n` next match or new worktree, `t` open
+or remove worktree, `x` reset to selected commit, `y` copy SHA, `f` filter commit graph, `/` find
+commit, `g` open Reflog (Graph), `n` next match or new worktree, `t` open
 worktree in a new tab, `p` prune, `b`/Backspace back, `r` refresh, `q`/Esc close, arrows/`j`/`k`
 select, Enter open) and mouse controls; see [docs/git-workspace.md](docs/git-workspace.md).
 

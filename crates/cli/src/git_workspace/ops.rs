@@ -18,7 +18,10 @@ use rex_explorer_core::git::blame::{BLAME_TIMEOUT, Blame, blame_with_timeout};
 use rex_explorer_core::git::branch::{
     self, BranchSource, DeleteBranchExpectation, MergeStrategy, RebaseOutcome,
 };
-use rex_explorer_core::git::commit::{CommitDetail, CommitPage, LogQuery, log_page, show};
+use rex_explorer_core::git::commit::{
+    CommitDetail, CommitPage, LogQuery, SignatureStatus, log_page_with_cancel, show, signature,
+    validate_filter_date,
+};
 use rex_explorer_core::git::compare::{
     BranchCompare, BranchComparePage, BranchCompareQuery, CompareTarget, compare_changes,
     compare_commit_page, compare_with,
@@ -59,8 +62,8 @@ use super::conflict_action::{self, ConflictWriteKind};
 use super::socket;
 use super::stash_action::StashAction;
 use super::state::{
-    ChangesSide, CommitAgentLink, GitWorkspaceState, GraphSearch, ViewState, WorktreeAgentLink,
-    WorktreeRow, short_oid,
+    ChangesSide, CommitAgentLink, GitWorkspaceState, GraphFilter, GraphSearch, ViewState,
+    WorktreeAgentLink, WorktreeRow, short_oid,
 };
 use super::tag_action::{self, TagAction};
 use crate::lock;
@@ -1175,8 +1178,15 @@ pub enum ReadJob {
         repo: RepositoryContext,
         skip: usize,
         limit: usize,
+        filter: GraphFilter,
+        cancel: CancelToken,
     },
     CommitDetail {
+        generation: u64,
+        repo: RepositoryContext,
+        oid: Oid,
+    },
+    CommitSignature {
         generation: u64,
         repo: RepositoryContext,
         oid: Oid,
@@ -1276,6 +1286,13 @@ pub struct ChangesData {
     pub side_labels: SideLabels,
 }
 
+/// Why a filtered/paged graph read did not return a page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GraphPageError {
+    Cancelled,
+    Failed(String),
+}
+
 /// Result of one background read.
 #[derive(Debug, Clone)]
 pub enum ReadResult {
@@ -1297,13 +1314,19 @@ pub enum ReadResult {
         generation: u64,
         repo_root: PathBuf,
         skip: usize,
-        result: Result<(CommitPage, bool), String>,
+        result: Result<(CommitPage, bool), GraphPageError>,
     },
     CommitDetail {
         generation: u64,
         repo_root: PathBuf,
         oid: Oid,
         result: Result<(CommitDetail, Vec<GitRef>), String>,
+    },
+    CommitSignature {
+        generation: u64,
+        repo_root: PathBuf,
+        oid: Oid,
+        result: SignatureStatus,
     },
     Worktrees {
         generation: u64,
@@ -1525,41 +1548,96 @@ fn load_diff(
 
 /// One background reader thread per pane; reads never run on the render
 /// loop. The writer is separate, so reads keep working during writes.
-/// Blame runs on its own worker so a slow blame never delays other reads.
+/// Blame and filtered graph pages run on their own workers so a slow query
+/// never delays other reads.
 pub struct GitReader {
     tx: mpsc::Sender<ReadJob>,
     blame_tx: mpsc::Sender<ReadJob>,
+    graph_tx: mpsc::Sender<ReadJob>,
+    commit_target: std::sync::Arc<std::sync::Mutex<Option<Oid>>>,
     rx: mpsc::Receiver<ReadResult>,
 }
 
 impl GitReader {
     pub fn spawn() -> Self {
+        Self::spawn_with(run_read_job)
+    }
+
+    fn spawn_with<F>(runner: F) -> Self
+    where
+        F: Fn(ReadJob) -> ReadResult + Send + Sync + 'static,
+    {
+        let runner = std::sync::Arc::new(runner);
         let (tx, job_rx) = mpsc::channel::<ReadJob>();
         let (blame_tx, blame_job_rx) = mpsc::channel::<ReadJob>();
+        let (graph_tx, graph_job_rx) = mpsc::channel::<ReadJob>();
         let (result_tx, rx) = mpsc::channel::<ReadResult>();
-        let normal_results = result_tx.clone();
-        std::thread::spawn(move || {
-            while let Ok(job) = job_rx.recv() {
-                if normal_results.send(run_read_job(job)).is_err() {
-                    break;
-                }
-            }
-        });
-        std::thread::spawn(move || {
-            while let Ok(job) = blame_job_rx.recv() {
-                if result_tx.send(run_read_job(job)).is_err() {
-                    break;
-                }
-            }
-        });
-        Self { tx, blame_tx, rx }
+        let commit_target = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let spawn_worker =
+            |job_rx: mpsc::Receiver<ReadJob>,
+             runner: std::sync::Arc<F>,
+             commit_target: std::sync::Arc<std::sync::Mutex<Option<Oid>>>| {
+                let results = result_tx.clone();
+                std::thread::spawn(move || {
+                    while let Ok(job) = job_rx.recv() {
+                        if let ReadJob::CommitDetail { oid, .. }
+                        | ReadJob::CommitSignature { oid, .. } = &job
+                        {
+                            let target = commit_target
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner());
+                            if target.as_ref() != Some(oid) {
+                                // The commit is no longer shown; drop the
+                                // queued detail/signature read.
+                                continue;
+                            }
+                        }
+                        if results.send(runner(job)).is_err() {
+                            break;
+                        }
+                    }
+                });
+            };
+        spawn_worker(
+            job_rx,
+            std::sync::Arc::clone(&runner),
+            std::sync::Arc::clone(&commit_target),
+        );
+        spawn_worker(
+            blame_job_rx,
+            std::sync::Arc::clone(&runner),
+            std::sync::Arc::clone(&commit_target),
+        );
+        spawn_worker(graph_job_rx, runner, std::sync::Arc::clone(&commit_target));
+        Self {
+            tx,
+            blame_tx,
+            graph_tx,
+            commit_target,
+            rx,
+        }
+    }
+
+    /// Commit Detail currently on screen; queued detail/signature reads for
+    /// any other commit are dropped.
+    pub fn set_commit_target(&self, oid: Option<Oid>) {
+        *self
+            .commit_target
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = oid;
     }
 
     pub fn submit(&self, job: ReadJob) -> bool {
-        if matches!(job, ReadJob::Blame { .. }) {
-            self.blame_tx.send(job).is_ok()
-        } else {
-            self.tx.send(job).is_ok()
+        match &job {
+            ReadJob::CommitDetail { oid, .. } | ReadJob::CommitSignature { oid, .. } => {
+                self.set_commit_target(Some(oid.clone()));
+                self.tx.send(job).is_ok()
+            }
+            ReadJob::Blame { .. } => self.blame_tx.send(job).is_ok(),
+            ReadJob::GraphPage { filter, .. } if filter.is_active() => {
+                self.graph_tx.send(job).is_ok()
+            }
+            _ => self.tx.send(job).is_ok(),
         }
     }
 
@@ -1613,6 +1691,20 @@ fn run_read_job(job: ReadJob) -> ReadResult {
                 .map(|detail| (detail, refs(&repo).unwrap_or_default()))
                 .map_err(|error| error.to_string());
             ReadResult::CommitDetail {
+                generation,
+                repo_root,
+                oid,
+                result,
+            }
+        }
+        ReadJob::CommitSignature {
+            generation,
+            repo,
+            oid,
+        } => {
+            let repo_root = repo.root.clone();
+            let result = signature(&repo, &oid);
+            ReadResult::CommitSignature {
                 generation,
                 repo_root,
                 oid,
@@ -1829,18 +1921,26 @@ fn run_read_job(job: ReadJob) -> ReadResult {
             repo,
             skip,
             limit,
+            filter,
+            cancel,
         } => {
             let repo_root = repo.root.clone();
-            let result = log_page(
-                &repo,
-                LogQuery {
-                    all: true,
-                    limit,
-                    skip,
-                },
-            )
-            .map(|page| (page, is_shallow(&repo.root)))
-            .map_err(|error| error.to_string());
+            let query = LogQuery {
+                all: true,
+                limit,
+                skip,
+                author: filter.author.clone(),
+                paths: filter.paths.clone(),
+                since: filter.since.clone(),
+                until: filter.until.clone(),
+                pickaxe: filter.pickaxe.clone(),
+            };
+            let result = log_page_with_cancel(&repo, query, Some(cancel))
+                .map(|page| (page, is_shallow(&repo.root)))
+                .map_err(|error| match error {
+                    GitError::Cancelled { .. } => GraphPageError::Cancelled,
+                    other => GraphPageError::Failed(other.to_string()),
+                });
             ReadResult::GraphPage {
                 generation,
                 repo_root,
@@ -3887,6 +3987,10 @@ pub enum DialogJob {
         repo: RepositoryContext,
         current_ref: String,
     },
+    GraphFilterPicker {
+        current: GraphFilter,
+        suggested_path: Option<RepoPath>,
+    },
     Conflict {
         repo: RepositoryContext,
         path: RepoPath,
@@ -4074,6 +4178,9 @@ pub enum DialogOutcome {
     },
     ReflogRef {
         ref_name: String,
+    },
+    GraphFilter {
+        filter: GraphFilter,
     },
     Conflict {
         repo: RepositoryContext,
@@ -4982,7 +5089,103 @@ pub fn run_dialog_job_with_bin(bin: &str, session: &str, job: DialogJob) -> Dial
                 _ => DialogOutcome::Cancelled,
             }
         }
+        DialogJob::GraphFilterPicker {
+            current,
+            suggested_path,
+        } => graph_filter_picker_dialog_with_bin(bin, session, current, suggested_path),
     }
+}
+
+fn graph_filter_picker_dialog_with_bin(
+    bin: &str,
+    session: &str,
+    current: GraphFilter,
+    suggested_path: Option<RepoPath>,
+) -> DialogOutcome {
+    let request = PickRequest {
+        title: "Filter commit graph".to_string(),
+        detail: Some(if current.is_active() {
+            format!("Active: {}", clean_text(&current.summary()))
+        } else {
+            "No active filters".to_string()
+        }),
+        options: vec![
+            ("author".to_string(), "Author…".to_string()),
+            ("path".to_string(), "Path…".to_string()),
+            ("since".to_string(), "Since…".to_string()),
+            ("until".to_string(), "Until…".to_string()),
+            ("pickaxe".to_string(), "Contains text (-S)…".to_string()),
+            ("clear".to_string(), "Clear all".to_string()),
+        ],
+    };
+    let Some(choice) = run_pick_with_bin(bin, session, &request) else {
+        return DialogOutcome::Cancelled;
+    };
+    if choice == "clear" {
+        return DialogOutcome::GraphFilter {
+            filter: GraphFilter::default(),
+        };
+    }
+    let (title, placeholder, value) = match choice.as_str() {
+        "author" => (
+            "Filter by author",
+            "Exact author name or email",
+            current.author.clone(),
+        ),
+        "path" => (
+            "Filter by path",
+            "Repo-relative file or directory",
+            suggested_path
+                .or_else(|| current.paths.first().cloned())
+                .map(|path| path.display_lossy()),
+        ),
+        "since" => (
+            "Show commits since",
+            "YYYY-MM-DD or N days ago",
+            current.since.clone(),
+        ),
+        "until" => (
+            "Show commits until",
+            "YYYY-MM-DD or N days ago",
+            current.until.clone(),
+        ),
+        "pickaxe" => (
+            "Contains text (-S)",
+            "Literal text added or removed",
+            current.pickaxe.clone(),
+        ),
+        _ => return DialogOutcome::Cancelled,
+    };
+    let request = InputRequest {
+        title: title.to_string(),
+        placeholder: Some(placeholder.to_string()),
+        value,
+    };
+    let Some(text) = run_input_with_bin(bin, session, &request) else {
+        return DialogOutcome::Cancelled;
+    };
+    let mut filter = current;
+    match choice.as_str() {
+        "author" => filter.author = Some(text),
+        "path" => match RepoPath::new(&text) {
+            Ok(path) => filter.paths = vec![path],
+            Err(error) => return DialogOutcome::Failed(format!("invalid path: {error}")),
+        },
+        "since" | "until" => {
+            let text = text.trim().to_string();
+            if let Err(error) = validate_filter_date(&text) {
+                return DialogOutcome::Failed(error.to_string());
+            }
+            if choice == "since" {
+                filter.since = Some(text);
+            } else {
+                filter.until = Some(text);
+            }
+        }
+        "pickaxe" => filter.pickaxe = Some(text),
+        _ => return DialogOutcome::Cancelled,
+    }
+    DialogOutcome::GraphFilter { filter }
 }
 
 /// Resolve the remote for a fetch, asking only when the branch has no
@@ -5754,6 +5957,11 @@ pub fn finish_dialog_with_session(
                 }
             }
         }
+        DialogOutcome::GraphFilter { filter } => {
+            if matches!(state.view, ViewState::Graph { .. }) {
+                let _ = state.set_graph_filter(filter);
+            }
+        }
         DialogOutcome::ReflogMenu { .. } | DialogOutcome::CopyTagName { .. } => {
             // Consumed by the pane loop, which owns the clipboard worker.
         }
@@ -5851,6 +6059,203 @@ mod tests {
                 scroll: 0,
             },
         )
+    }
+
+    #[test]
+    fn slow_filtered_graph_page_does_not_delay_changes_reads() {
+        let repo = || RepositoryContext {
+            root: PathBuf::from("/tmp/test-repo"),
+            git_dir: PathBuf::from("/tmp/test-repo/.git"),
+            head: Head::Branch("main".into()),
+            upstream: None,
+        };
+        let reader = GitReader::spawn_with(|job| match job {
+            ReadJob::GraphPage {
+                generation,
+                repo,
+                skip,
+                ..
+            } => {
+                std::thread::sleep(Duration::from_millis(600));
+                ReadResult::GraphPage {
+                    generation,
+                    repo_root: repo.root,
+                    skip,
+                    result: Err(GraphPageError::Failed("slow".into())),
+                }
+            }
+            ReadJob::Changes { generation, repo } => ReadResult::Changes {
+                generation,
+                repo_root: repo.root,
+                result: Err("fast".into()),
+            },
+            other => panic!("unexpected job: {other:?}"),
+        });
+        let cancel = CancelToken::new();
+        assert!(reader.submit(ReadJob::GraphPage {
+            generation: 1,
+            repo: repo(),
+            skip: 0,
+            limit: 200,
+            filter: GraphFilter {
+                author: Some("Ada".into()),
+                ..Default::default()
+            },
+            cancel,
+        }));
+        assert!(reader.submit(ReadJob::Changes {
+            generation: 1,
+            repo: repo(),
+        }));
+        let started = Instant::now();
+        let result = reader
+            .recv_timeout(Duration::from_millis(300))
+            .expect("changes result must not wait for the filtered graph page");
+        assert!(
+            matches!(result, ReadResult::Changes { .. }),
+            "expected Changes result, got {result:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "changes read was delayed: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn queued_commit_reads_for_commits_no_longer_shown_are_dropped() {
+        use std::sync::{Arc, Mutex};
+        let repo = || RepositoryContext {
+            root: PathBuf::from("/tmp/test-repo"),
+            git_dir: PathBuf::from("/tmp/test-repo/.git"),
+            head: Head::Branch("main".into()),
+            upstream: None,
+        };
+        let ran = Arc::new(Mutex::new(Vec::<String>::new()));
+        let ran_for_runner = Arc::clone(&ran);
+        let reader = GitReader::spawn_with(move |job| match job {
+            ReadJob::Changes { generation, repo } => {
+                std::thread::sleep(Duration::from_millis(120));
+                ReadResult::Changes {
+                    generation,
+                    repo_root: repo.root,
+                    result: Err("blocker done".into()),
+                }
+            }
+            ReadJob::CommitDetail {
+                generation,
+                repo,
+                oid,
+            } => {
+                ran_for_runner
+                    .lock()
+                    .unwrap()
+                    .push(format!("detail:{}", oid.as_str()));
+                ReadResult::CommitDetail {
+                    generation,
+                    repo_root: repo.root,
+                    oid,
+                    result: Err("ran".into()),
+                }
+            }
+            ReadJob::CommitSignature {
+                generation,
+                repo,
+                oid,
+            } => {
+                ran_for_runner
+                    .lock()
+                    .unwrap()
+                    .push(format!("signature:{}", oid.as_str()));
+                ReadResult::CommitSignature {
+                    generation,
+                    repo_root: repo.root,
+                    oid,
+                    result: SignatureStatus::unavailable(),
+                }
+            }
+            other => panic!("unexpected job: {other:?}"),
+        });
+        let a = Oid::new(&"a".repeat(40)).unwrap();
+        let b = Oid::new(&"b".repeat(40)).unwrap();
+        assert!(reader.submit(ReadJob::Changes {
+            generation: 1,
+            repo: repo(),
+        }));
+        assert!(reader.submit(ReadJob::CommitDetail {
+            generation: 1,
+            repo: repo(),
+            oid: a.clone(),
+        }));
+        assert!(reader.submit(ReadJob::CommitSignature {
+            generation: 1,
+            repo: repo(),
+            oid: a.clone(),
+        }));
+        assert!(reader.submit(ReadJob::CommitDetail {
+            generation: 1,
+            repo: repo(),
+            oid: b.clone(),
+        }));
+        let first = reader
+            .recv_timeout(Duration::from_secs(2))
+            .expect("blocker result");
+        assert!(matches!(first, ReadResult::Changes { .. }));
+        let second = reader
+            .recv_timeout(Duration::from_secs(2))
+            .expect("current commit result");
+        assert!(
+            matches!(
+                &second,
+                ReadResult::CommitDetail { oid, .. } if oid == &b
+            ),
+            "only the current commit detail may run: {second:?}"
+        );
+        assert_eq!(
+            *ran.lock().unwrap(),
+            vec![format!("detail:{}", b.as_str())],
+            "queued reads for the previous commit must be dropped"
+        );
+
+        let signature_ran = Arc::new(Mutex::new(Vec::<String>::new()));
+        let ran_for_runner = Arc::clone(&signature_ran);
+        let reader = GitReader::spawn_with(move |job| match job {
+            ReadJob::Changes { generation, repo } => {
+                std::thread::sleep(Duration::from_millis(120));
+                ReadResult::Changes {
+                    generation,
+                    repo_root: repo.root,
+                    result: Err("blocker done".into()),
+                }
+            }
+            ReadJob::CommitSignature { oid, .. } => {
+                ran_for_runner
+                    .lock()
+                    .unwrap()
+                    .push(format!("signature:{}", oid.as_str()));
+                panic!("queued signature read must be dropped");
+            }
+            other => panic!("unexpected job: {other:?}"),
+        });
+        assert!(reader.submit(ReadJob::Changes {
+            generation: 1,
+            repo: repo(),
+        }));
+        assert!(reader.submit(ReadJob::CommitSignature {
+            generation: 1,
+            repo: repo(),
+            oid: a.clone(),
+        }));
+        reader.set_commit_target(None);
+        let first = reader
+            .recv_timeout(Duration::from_secs(2))
+            .expect("blocker result");
+        assert!(matches!(first, ReadResult::Changes { .. }));
+        assert!(signature_ran.lock().unwrap().is_empty());
+        assert!(
+            reader.recv_timeout(Duration::from_millis(100)).is_err(),
+            "dropped signature job must produce no result"
+        );
     }
 
     #[test]
@@ -12162,5 +12567,314 @@ esac
             repo.first.as_str(),
             "remote tag must not be overwritten"
         );
+    }
+}
+
+#[cfg(test)]
+mod graph_filter_dialog_tests {
+    use super::*;
+    use crate::git_workspace::state::{GitWorkspaceState, GraphFilter, ViewState};
+    use crate::spawn::write_script;
+    use rex_explorer_core::git::commit::{CommitPage, GitCommit};
+    use rex_explorer_core::git::repo::{Head, Oid, RepositoryContext};
+    use std::path::{Path, PathBuf};
+
+    fn fake_rex(dir: &Path, body: &str) -> PathBuf {
+        let script = dir.join("fake-rex");
+        write_script(&script, body);
+        script
+    }
+
+    fn state_with_graph() -> GitWorkspaceState {
+        let repo = RepositoryContext {
+            root: PathBuf::from("/tmp/myrepo"),
+            git_dir: PathBuf::from("/tmp/myrepo/.git"),
+            head: Head::Branch("main".into()),
+            upstream: None,
+        };
+        let oid = Oid::new(&"a".repeat(40)).unwrap();
+        let mut state = GitWorkspaceState::with_view(
+            repo,
+            ViewState::Graph {
+                selected: Some(oid.clone()),
+                top: 3,
+            },
+        );
+        state.graph.apply_page(
+            0,
+            0,
+            CommitPage {
+                commits: vec![GitCommit {
+                    id: oid,
+                    parents: vec![],
+                    author_name: "Ada".into(),
+                    author_email: None,
+                    author_time: 1_704_067_200,
+                    subject: "subject".into(),
+                    body: None,
+                }],
+                refs: vec![],
+                head: None,
+                has_more: false,
+                simplified: false,
+            },
+            false,
+        );
+        state
+    }
+
+    #[test]
+    fn picker_author_and_path_inputs_become_graph_filters() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = fake_rex(
+            tmp.path(),
+            r#"#!/bin/sh
+case " $* " in
+  *" explorer_git_pick "*) printf '{"id":"author"}\n' ;;
+  *" explorer_git_input "*) printf '{"text":"a.b"}\n' ;;
+  *) exit 1 ;;
+esac
+"#,
+        );
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::GraphFilterPicker {
+                current: GraphFilter::default(),
+                suggested_path: None,
+            },
+        );
+        match outcome {
+            DialogOutcome::GraphFilter { filter } => {
+                assert_eq!(filter.author.as_deref(), Some("a.b"));
+                assert!(filter.is_active());
+            }
+            other => panic!("expected GraphFilter, got {other:?}"),
+        }
+
+        let bin = fake_rex(
+            tmp.path(),
+            r#"#!/bin/sh
+case " $* " in
+  *" explorer_git_pick "*) printf '{"id":"path"}\n' ;;
+  *" explorer_git_input "*) printf '{"text":"with space.txt"}\n' ;;
+  *) exit 1 ;;
+esac
+"#,
+        );
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::GraphFilterPicker {
+                current: GraphFilter::default(),
+                suggested_path: None,
+            },
+        );
+        match outcome {
+            DialogOutcome::GraphFilter { filter } => {
+                assert_eq!(filter.paths, vec![RepoPath::new("with space.txt").unwrap()]);
+            }
+            other => panic!("expected GraphFilter, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn picker_dates_are_validated_and_clear_resets_all() {
+        let tmp = tempfile::tempdir().unwrap();
+        let invalid = fake_rex(
+            tmp.path(),
+            r#"#!/bin/sh
+case " $* " in
+  *" explorer_git_pick "*) printf '{"id":"since"}\n' ;;
+  *" explorer_git_input "*) printf '{"text":"yesterday"}\n' ;;
+  *) exit 1 ;;
+esac
+"#,
+        );
+        let outcome = run_dialog_job_with_bin(
+            invalid.to_str().unwrap(),
+            "session:s",
+            DialogJob::GraphFilterPicker {
+                current: GraphFilter::default(),
+                suggested_path: None,
+            },
+        );
+        match outcome {
+            DialogOutcome::Failed(message) => assert!(
+                message.contains("invalid date"),
+                "expected date validation error: {message}"
+            ),
+            other => panic!("expected Failed, got {other:?}"),
+        }
+
+        let valid = fake_rex(
+            tmp.path(),
+            r#"#!/bin/sh
+case " $* " in
+  *" explorer_git_pick "*) printf '{"id":"until"}\n' ;;
+  *" explorer_git_input "*) printf '{"text":"2024-01-02"}\n' ;;
+  *) exit 1 ;;
+esac
+"#,
+        );
+        let outcome = run_dialog_job_with_bin(
+            valid.to_str().unwrap(),
+            "session:s",
+            DialogJob::GraphFilterPicker {
+                current: GraphFilter::default(),
+                suggested_path: None,
+            },
+        );
+        match outcome {
+            DialogOutcome::GraphFilter { filter } => {
+                assert_eq!(filter.until.as_deref(), Some("2024-01-02"));
+            }
+            other => panic!("expected GraphFilter, got {other:?}"),
+        }
+
+        let clear = fake_rex(
+            tmp.path(),
+            r#"#!/bin/sh
+case " $* " in
+  *" explorer_git_pick "*) printf '{"id":"clear"}\n' ;;
+  *) exit 1 ;;
+esac
+"#,
+        );
+        let outcome = run_dialog_job_with_bin(
+            clear.to_str().unwrap(),
+            "session:s",
+            DialogJob::GraphFilterPicker {
+                current: GraphFilter {
+                    author: Some("Ada".into()),
+                    paths: vec![RepoPath::new("a.rs").unwrap()],
+                    ..Default::default()
+                },
+                suggested_path: None,
+            },
+        );
+        match outcome {
+            DialogOutcome::GraphFilter { filter } => assert_eq!(filter, GraphFilter::default()),
+            other => panic!("expected cleared GraphFilter, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn finishing_filter_dialog_resets_paging_and_bumps_generation() {
+        let mut state = state_with_graph();
+        let writer = GitWriter::spawn();
+        let now = Instant::now();
+        assert!(!state.graph.commits.is_empty());
+        assert_eq!(state.graph.generation, Some(0));
+        assert_eq!(state.generation, 0);
+        finish_dialog(
+            &mut state,
+            DialogOutcome::GraphFilter {
+                filter: GraphFilter {
+                    author: Some("Ada".into()),
+                    ..Default::default()
+                },
+            },
+            &writer,
+            now,
+        );
+        assert_eq!(state.generation, 1);
+        assert_eq!(state.graph.filter.author.as_deref(), Some("Ada"));
+        assert!(state.graph.commits.is_empty());
+        assert!(state.graph.rows.is_empty());
+        assert_eq!(state.graph.generation, None);
+        assert!(matches!(
+            state.view,
+            ViewState::Graph {
+                selected: None,
+                top: 0
+            }
+        ));
+
+        // Re-applying the same filter is a no-op and does not bump.
+        let same = state.graph.filter.clone();
+        finish_dialog(
+            &mut state,
+            DialogOutcome::GraphFilter { filter: same },
+            &writer,
+            now,
+        );
+        assert_eq!(state.generation, 1);
+    }
+
+    #[test]
+    fn path_input_prefills_selected_file_then_existing_filter() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("input.log");
+        let body = format!(
+            r#"#!/bin/sh
+case " $* " in
+  *" explorer_git_pick "*) printf '{{"id":"path"}}\n' ;;
+  *" explorer_git_input "*) printf '%s\n' "$*" > "{}"; printf '{{"text":"src/lib.rs"}}\n' ;;
+  *) exit 1 ;;
+esac
+"#,
+            log.display()
+        );
+        let bin = fake_rex(tmp.path(), &body);
+        let suggested = RepoPath::new("crates/core/src/git/commit.rs").unwrap();
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::GraphFilterPicker {
+                current: GraphFilter::default(),
+                suggested_path: Some(suggested.clone()),
+            },
+        );
+        match outcome {
+            DialogOutcome::GraphFilter { filter } => {
+                assert_eq!(filter.paths, vec![RepoPath::new("src/lib.rs").unwrap()]);
+            }
+            other => panic!("expected GraphFilter, got {other:?}"),
+        }
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            logged.contains(suggested.display_lossy().as_str()),
+            "selected file must prefill path input: {logged}"
+        );
+
+        let existing = RepoPath::new("old/filter.rs").unwrap();
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::GraphFilterPicker {
+                current: GraphFilter {
+                    paths: vec![existing.clone()],
+                    ..Default::default()
+                },
+                suggested_path: None,
+            },
+        );
+        assert!(matches!(outcome, DialogOutcome::GraphFilter { .. }));
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            logged.contains(existing.display_lossy().as_str()),
+            "existing filter must prefill path input: {logged}"
+        );
+
+        let preferred = RepoPath::new("newer/file.rs").unwrap();
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::GraphFilterPicker {
+                current: GraphFilter {
+                    paths: vec![existing.clone()],
+                    ..Default::default()
+                },
+                suggested_path: Some(preferred.clone()),
+            },
+        );
+        assert!(matches!(outcome, DialogOutcome::GraphFilter { .. }));
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            logged.contains(preferred.display_lossy().as_str()),
+            "selected file wins over the existing filter: {logged}"
+        );
+        assert!(!logged.contains(existing.display_lossy().as_str()));
     }
 }

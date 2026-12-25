@@ -42,7 +42,11 @@ pub use branch::{
     rebase_plan, remote_branches, rename_branch, set_upstream, unset_upstream, upstream_of,
     validate_branch_name, validate_new_branch_name,
 };
-pub use commit::{CommitDetail, CommitPage, GitCommit, LogQuery, log_page, show};
+pub use commit::{
+    CommitDetail, CommitPage, FILTERED_LOG_TIMEOUT, GitCommit, LogQuery, SignatureStatus,
+    SignatureValidity, log_page, log_page_with_cancel, prune_unloaded_parents, show, signature,
+    validate_filter_date,
+};
 pub use compare::{
     BranchCompare, BranchComparePage, BranchCompareQuery, COMPARE_PAGE_SIZE, CompareTarget,
     compare, compare_changes, compare_commit_page, compare_with, head_oid, resolve_compare_ref,

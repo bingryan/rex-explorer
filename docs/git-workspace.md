@@ -230,10 +230,42 @@ real DAG lanes (up to 10 lanes, gap columns when deeper), inline ref chips
 short SHA on wide panes, and a bottom detail strip for the selected commit.
 The footer reports `loading more…`, `end of history`, or `shallow history`.
 
+Filters narrow the history with Git-side commit limiting: `f` opens a
+picker for `Author…`, `Path…`, `Since…`, `Until…`, `Contains text (-S)…`,
+and `Clear all`; each choice (except Clear all) opens a text input (Path
+expects a repo-relative path). Author matching is case-insensitive and
+literal (regex characters such as `.` and `[x]` match themselves); `-S`
+searches literal added/removed text and never enables `--pickaxe-regex`;
+paths are passed literally after `--`; dates must be `YYYY-MM-DD` or a
+relative `N days|weeks|months ago` expression (at most four digits) and are
+validated before querying; ISO dates cover the whole day (`00:00:00` for
+since, `23:59:59` for until), and author/`-S` values reject newlines. The
+Path input prefills the file selected in the previous view (Changes or File
+Diff), falling back to the existing path filter. Active filters render as
+a chip row under the toolbar (`author: x ✕`, `path: a/b ✕`, `since: … ✕`,
+`until: … ✕`, `contains: … ✕`, with a `Clear` link); clicking a chip's `✕`
+removes that filter and `Clear` removes all. Changing a filter resets
+paging to the first page. A filtered page runs with the longer 20 s query
+timeout, shows `Searching…` in the footer with a clickable `Cancel` while
+loading, and displays `Commit Graph · filtered view` in the title.
+Cancelling latches the search paused and shows
+`Search cancelled · Load more`; refresh, a filter change, or clicking
+`Load more` resumes loading. Leaving Graph cancels an in-flight filtered
+page silently: returning continues paging or reloads the first page
+without showing `Search cancelled`; unfiltered pages are left to finish.
+With a path filter Git uses its default history simplification
+(`--full-history` off) and `--parents`, so lanes follow the rewritten
+parents; author/date/`-S` filters (alone or combined with a path) drop
+parents outside the loaded set, re-pruned whenever a page arrives so a
+parent loaded later reconnects and lanes stay narrow. The client-side `/`
+search still filters the loaded pages.
+
 | Key / control | Action |
 |---|---|
 | `Enter` | Open details (Commit Detail) |
 | `x` | Reset current branch to here… |
+| `f` | Filter graph (Author / Path / Since / Until / Contains text / Clear all) |
+| Click a filter chip `✕` / `Clear` | Remove that filter / clear all filters |
 | Right-click a commit row or `m` | Commit row native menu (`Create tag here…`, `Tag <name>…` for each tag on the commit, `Reset current branch to here…`, `Cancel`) |
 | `y` | Copy SHA |
 | `/` | Find commit (subject, author, or SHA prefix) |
@@ -243,8 +275,9 @@ The footer reports `loading more…`, `end of history`, or `shallow history`.
 | Click or right-click a tag chip | Tag menu (`Push tag to <remote>…`, `Delete local tag`, `Copy name`, `Cancel`) |
 | Click a remote chip | Not a checkout target |
 
-The header carries `Open details · Compare… · Copy SHA · New branch here… ·
-Reflog · Fetch · Pull · Push · Fetch all` as width allows. `Reflog` (or
+The header carries `Open details · Compare… · Copy SHA · New branch here…
+· Reflog · Fetch · Pull · Push · Fetch all` as width allows. Filtered views
+add `· filtered view` to the title. `Reflog` (or
 `g`) opens the Reflog view for HEAD. An attributed commit
 shows an agent badge after the subject: the agent's brand glyph and name in
 its brand colour when the agent has a verified mark (name only otherwise),
@@ -289,11 +322,20 @@ the palette (`explorer_git_open` with `view = "reflog"`), and
 
 Subject, author/date/SHA, refs, parents as links, body, changed files with
 stats (merge commits diff against the first parent with a `changes vs first
-parent` note), and a read-only diff preview of the selected file. An
-attributed commit also carries an agent badge after the SHA (with the same
-session label) and an `Agent` line with the agent's brand glyph and name
-(when the agent has a verified mark), the 8-character session label, and
-`live`/`closed`; clicking either opens Session Changes.
+parent` note), and a read-only diff preview of the selected file. A
+separate asynchronous signature check runs when Commit Detail opens
+(`git log --no-show-signature -1 --format=%G?%x00%GS%x00%GK%x00%GF%x00%GG
+<sha>`, 5 s timeout; cached by commit oid across refreshes) and adds a
+label to the author line: Good (`G`, ok colour, with the signer), Bad
+(`B`, error), unknown validity (`U`, warn), expired signature/key
+(`X`/`Y`, warn), revoked (`R`, error), or muted `signature: unavailable`
+for a signature that cannot be checked (`E`, a `B` without verifier
+output, or a missing/failing gpg/ssh verifier); unsigned commits show
+nothing. An attributed commit also
+carries an agent badge after the SHA (with the same session label) and an
+`Agent` line with the agent's brand glyph and name (when the agent has a
+verified mark), the 8-character session label, and `live`/`closed`;
+clicking either opens Session Changes.
 
 Actions:
 
@@ -570,6 +612,7 @@ Global workspace keys (pane focused):
 | `d` | Discard… (Changes/File Diff, unstaged only; danger confirm lists lost lines for hunk/line selections) or Remove… (Worktrees) |
 | `x` | Reset current branch to here… (Commit Graph and Commit Detail) |
 | `y` | Copy SHA (Commit Graph, Commit Detail, and Reflog) |
+| `f` | Filter commit graph (Author / Path / Since / Until / Contains text / Clear all) |
 | `/` | Find commit (Commit Graph) |
 | `n` | Next match (Commit Graph) or New worktree… (Worktrees) |
 | `g` | Open Reflog (Commit Graph) |
@@ -857,7 +900,12 @@ as a Lua error and the Rust caller treats the failed call as "no".
   the workspace.
 - **Graph search and paging are capped** at 2,000 loaded commits (200 per
   page); the footer reports `end of history` or `shallow history` at the
-  boundary.
+  boundary. Graph filters query Git server-side (`--author`, `--since`,
+  `--until`, `-S`, and `-- <paths>`) with literal matching and validated
+  dates; filtered pages use a 20 s timeout, are cancellable while showing
+  `Searching…`, and path filters use Git's default history simplification
+  (the title says `filtered view`). The signature check never fails the
+  view: missing or failing gpg/ssh shows `signature: unavailable`.
 - **Blame flags are exact attribution**: `--porcelain` only, without
   `-M`/`-C`/`-w`. Lines moved within a file are attributed to the move commit
   and whitespace-only edits are attributed normally. Blame refuses binary

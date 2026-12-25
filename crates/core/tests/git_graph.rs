@@ -234,6 +234,7 @@ fn golden_demo_repo_graph() {
             all: true,
             limit: 200,
             skip: 0,
+            ..LogQuery::default()
         },
     )
     .unwrap();
@@ -290,6 +291,7 @@ fn golden_demo_repo_graph_with_gap_columns() {
             all: true,
             limit: 200,
             skip: 0,
+            ..LogQuery::default()
         },
     )
     .unwrap();
