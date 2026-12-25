@@ -928,7 +928,7 @@ end
 
 --- `explorer_git_open`: open or reuse the floating Git workspace layer for
 --- the focused terminal's repository. `args.view` optionally chooses the
---- initial view (for example changes/graph/commit/file-diff) and optional
+--- initial view (for example changes/graph/reflog/commit/file-diff) and optional
 --- `args.sha`, `args.file`, `args.side` pass its view arguments to the CLI,
 --- which validates them. Returns { ok, layer_id, block_id, created, repo,
 --- session_id, view } or { ok = false, error }. Never raises.
@@ -1940,7 +1940,7 @@ function M.setup(opts)
     name = "explorer_git_open",
     title = "Git: Open Workspace",
     description = "Open or reuse the floating Git workspace for the focused terminal's repository",
-    keywords = "git workspace diff graph rex-explorer",
+    keywords = "git workspace diff graph reflog rex-explorer",
     category = opts.category,
     args = { view = "string?", sha = "string?", file = "string?", side = "string?" },
     run = function(ctx, args)

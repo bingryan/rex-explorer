@@ -17,7 +17,7 @@ Three entry points open or reuse the same floating layer:
 - **Palette**: `explorer_git_open` ("Git: Open Workspace") opens the floating
   workspace for the focused terminal's repository (any path inside the work
   tree). The optional `args.view` chooses the initial view (default
-  `changes`; for example `graph` or `worktrees`), and optional `args.sha`,
+  `changes`; for example `graph`, `reflog`, or `worktrees`), and optional `args.sha`,
   `args.file`, and `args.side` supply the commit/file/side arguments for
   views such as `commit` and `file-diff` (the CLI validates the oid, path,
   and side). Views needing a branch (`checkout`) are opened with
@@ -238,11 +238,13 @@ The footer reports `loading more…`, `end of history`, or `shallow history`.
 | `y` | Copy SHA |
 | `/` | Find commit (subject, author, or SHA prefix) |
 | `n` | Next match |
+| `g` | Open Reflog (HEAD) |
 | Click a local branch chip | Route a branch-checkout confirmation to the pane |
 | Click a remote/tag chip | Not a checkout target |
 
 The header carries `Open details · Compare… · Copy SHA · New branch here… ·
-Fetch · Pull · Push · Fetch all` as width allows. An attributed commit
+Reflog · Fetch · Pull · Push · Fetch all` as width allows. `Reflog` (or
+`g`) opens the Reflog view for HEAD. An attributed commit
 shows an agent badge after the subject: the agent's brand glyph and name in
 its brand colour when the agent has a verified mark (name only otherwise),
 then the 8-character session label in dim metadata colour; bold while the
@@ -250,6 +252,37 @@ session is live, dim with `(closed)` after the session once it is not;
 unattributed commits show nothing. Under width pressure the badge drops the
 glyph first, then the session label, then `(closed)`, keeping the agent name
 last. Clicking the badge opens Session Changes.
+
+### Reflog
+
+Newest-first reflog for `HEAD` or a local branch, 200 entries per page
+(loading the next page as the list nears the end). The header shows the ref
+selector (`HEAD ▾`); clicking it opens a picker of `HEAD` plus the local
+branches. Rows carry the selector (`HEAD@{0}`), a coloured action chip
+(`checkout`, `commit`, `amend`, `reset`, `rebase`, `merge`, `pull`,
+`cherry-pick`, or `other`, parsed from the reflog message), short SHA,
+reflog message, and relative age on wide panes. Entries whose object has
+been pruned render dim with `gone` and only offer Copy SHA. A missing
+reflog (new repository or `core.logAllRefUpdates=false`) shows the reason
+instead of rows. Stash reflogs are excluded (`refs/stash` is refusal, the
+Stash Detail view covers them).
+
+| Key / control | Action |
+|---|---|
+| `Enter` / `Open commit` | Open the entry's commit in Commit Detail |
+| `Create branch here…` | Existing branch-create dialog with the entry SHA as start point |
+| `Checkout` | Existing detached-checkout confirmation for the entry SHA |
+| `Reset current branch to here…` | Existing Soft / Mixed / Hard reset flow (same safety and confirms) |
+| `y` / `Copy SHA` | Copy the full entry SHA |
+| `m` or right-click a row | Native row menu with the same available actions |
+| Click the header `HEAD ▾` | Picker of `HEAD` and local branches |
+| `b` / Backspace | Back along the navigation stack |
+
+The view is read-only; branch creation, checkout, and reset only run through
+the existing locked dialog flows, and there is no reflog expire/delete
+operation. Entry points: the Commit Graph toolbar `Reflog` link and `g` key,
+the palette (`explorer_git_open` with `view = "reflog"`), and
+`git-workspace-open --view reflog`.
 
 ### Commit Detail
 
@@ -286,8 +319,8 @@ Actions:
   (including file/directory swaps and `core.ignorecase` matches), with the
   notice `these untracked files would be overwritten: … — move them first`
   (listing up to 5 paths). On success the notice reads `Reset <branch> to
-  <short> (was <previous short> — find it in the reflog)` and all views
-  refresh; if HEAD, the work tree, or the index changed while the dialog
+  <short> (was <previous short> — find it in the reflog · open Reflog with
+  g in Commit Graph)` and all views refresh; if HEAD, the work tree, or the index changed while the dialog
   was open the write aborts with `HEAD changed, confirm again` or `Working
   tree changed — confirm again`. Refused while an operation is in
   progress, on an unborn HEAD, or when the target is not a commit.
@@ -512,9 +545,10 @@ Global workspace keys (pane focused):
 | `c` | Commit… (Changes) |
 | `d` | Discard… (Changes/File Diff, unstaged only; danger confirm lists lost lines for hunk/line selections) or Remove… (Worktrees) |
 | `x` | Reset current branch to here… (Commit Graph and Commit Detail) |
-| `y` | Copy SHA (Commit Graph and Commit Detail) |
+| `y` | Copy SHA (Commit Graph, Commit Detail, and Reflog) |
 | `/` | Find commit (Commit Graph) |
 | `n` | Next match (Commit Graph) or New worktree… (Worktrees) |
+| `g` | Open Reflog (Commit Graph) |
 | `t` | Open in new tab (Worktrees) |
 | `h` | File History for the selected file (Changes) or current file (File Diff) |
 | `v` | View file at this revision (File History) |
@@ -524,7 +558,8 @@ Mouse: left-click selects rows and activates links/actions; in Blame,
 clicking the gutter opens Commit Detail; right-click on a Commit Graph
 commit row opens the commit row menu (on a ref chip it opens Branch Compare
 with HEAD); `m` opens the same commit row menu on the selected Graph commit;
-right-click on a conflicted row opens the conflict menu; the wheel and
+right-click on a Reflog row opens its row menu; right-click on a conflicted
+row opens the conflict menu; the wheel and
 PageUp/PageDown scroll three rows per notch
 (selection changes only on click or keys); dragging the title row moves the
 layer; title controls minimize, maximize/restore, and close.
@@ -639,7 +674,7 @@ Open or reuse the floating workspace layer (always prints JSON with
 `layer_id`, `block_id`, `created`):
 
 ```sh
-rex-explorer git-workspace-open --session <id> --repo <path> [--view changes|file-diff|graph|commit|worktrees|checkout|session-changes] [--sha <oid>] [--file <path>] [--side staged|unstaged] [--worktree <path>] [--worktree-action remove|new] [--branch <name>] [--block <block-id>]
+rex-explorer git-workspace-open --session <id> --repo <path> [--view changes|file-diff|graph|reflog|commit|worktrees|checkout|session-changes] [--sha <oid>] [--file <path>] [--side staged|unstaged] [--worktree <path>] [--worktree-action remove|new] [--branch <name>] [--block <block-id>]
 ```
 
 `--view file-diff` requires `--file`; `--view commit` requires `--sha`;
@@ -803,6 +838,10 @@ as a Lua error and the Rust caller treats the failed call as "no".
 - **Branch Compare has no merge base** for unrelated histories: the view
   reports that and shows only the direct diff. Commit lists load 200 per
   page as you scroll the Commits tab.
+- **Reflog is read-only and paged**: only `HEAD` and `refs/heads/*` are
+  allowed (`refs/stash` belongs to Stash Detail); 200 entries load per page,
+  and `git log -g` is not used because it skips pruned entries — the reflog
+  file is read directly and object presence checked with `cat-file`.
 - **Stash creation never includes ignored files**: `-a` is not offered;
   `Stash staged only` is hidden when the repository's git is older than
   2.35. Stash detail addresses the entry by `(stash@{n}, sha)`; if the
