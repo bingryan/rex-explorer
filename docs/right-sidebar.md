@@ -509,7 +509,8 @@ words so the terms match what the app shows.
   Tab2's file tree, Tab3's repository sections — three rows per notch. The
   panel also takes pointer motion (hand cursor only) and the small key set
   documented in `docs/panel-mouse.md` (selection with arrows/`j`/`k` + Enter,
-  `1`-`9`, PageUp/PageDown, `n`/`t`/`f`/`r`, `m`, Esc); there is no drag.
+  `1`-`9`, PageUp/PageDown, `n`/`t`/`f`/`r`, `m`, Esc, plus plugin action keys
+  in Tab4); there is no drag.
   (The content-area viewer is a separate pane and handles wheel to scroll
   its file.) The design and verification are in `docs/panel-mouse.md`.
 
@@ -640,6 +641,7 @@ file tree's rows are the one exception (see below).
 | `\u{f120}` terminal | Show **Workspace Explorer (Tab1)** — sessions, agents, history and projects — and put the terminal back in the content area (closing the viewer pane if it was open). **The default view.** |
 | `\u{f07b}` folder | Show **Files Explorer (Tab2)**: the file tree of the terminal's current working directory (the focused terminal's cwd, like frex's tree; falls back to the selected project's root, then the panel process's cwd). A file left open is dropped, so the icon always lands on the tree |
 | `\u{e702}` git | Show **Git (Tab3)**: the Repository header for the focused terminal's repository. Clicking the header opens or reuses the floating Git workspace in the Changes view |
+| `\u{f12e}` puzzle | Show **Plugins (Tab4)**: enabled API v2 plugin views. Only present when at least one enabled plugin declares a view (glyph fallback; no Kitty asset) |
 | `\u{f067}` plus | Create a new session with the layout (`explorer_session_new`) |
 | `\u{f0c9}` menu | Hide the panel (`explorer_panel`; the block detaches and the process keeps running) |
 | `\u{f021}` refresh | Redraw now, without waiting for the next tick |
@@ -652,9 +654,10 @@ file tree's rows are the one exception (see below).
 | A tree row (files view) | A directory expands/collapses (closed/open folder icon); a file opens its content in a viewer pane in the content area (above the terminal, like frex) |
 | The shown file's `◂ back` row | Fallback only (no Rex): return from the inline file view to the tree |
 
-### The three views
+### The views
 
-The content area has three views, and the first three icons pick between them.
+The content area has four views (Tab4 appears only with plugin views), and the
+first three icons plus the conditional plugin icon pick between them.
 The current view's icon is bold foreground while the other view and utility
 icons are dim, matching the logos used in `SPACES`/`HISTORY`; the 3-column
 slot's padding stays uncoloured (no filled/reversed hover box).
@@ -664,6 +667,21 @@ slot's padding stays uncoloured (no filled/reversed hover box).
   now the Workspace Explorer: sessions, agents, history, projects and nested
   repositories (see **The Workspace Explorer (Tab1)** above). It contains no
   file tree, filenames or previews.
+- **Plugins (Tab4):** enabled API v2 plugin views. When several views are
+  declared a selector row switches between them; otherwise the first view
+  shows directly. The content area renders the view title, its toolbar
+  actions, an optional `stale · <reason>` line, and each group's rows (title,
+  colored `[badge]` chips, dim subtitle, clickable action labels with key
+  hints). Hit targets are `PluginView`, `PluginToolbar`, `PluginRow` (the row
+  title/badge span), and `PluginAction` spans; a row click or Enter runs the
+  row's first action. Action `key`s run bound actions on the selected row
+  (then the toolbar); `m`/right-click opens a native picker of the row's
+  actions. Actions declaring `confirm`/`input`/`choices` run the native Rex
+  dialogs first (cancel sends nothing). `r` refreshes the view and reloads the
+  catalog. A `run_in_pane` split opens beside the panel and a tab effect
+  reuses the history-resume tab path. All plugin fetches and actions run on
+  background workers; the footer shows `running…` while an action is in flight
+  and five-second notices for results/errors/invalid effects.
 - **Git (Tab3)** shows the Repository header and the CHANGES section:
   repository name, branch (detached short SHA or `unborn <branch>`),
   `↑ahead ↓behind` when an upstream exists, and a dirty marker (`●`). The

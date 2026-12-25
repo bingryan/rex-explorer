@@ -43,8 +43,28 @@ fn manifest_with(mutator: impl FnOnce(&mut Manifest)) -> Manifest {
 }
 
 #[test]
+fn accepts_api_version_one_and_two_and_rejects_others() {
+    for good in ["1", "2"] {
+        let toml = format!(
+            r#"
+[plugin]
+id = "docker"
+name = "Docker Integration"
+version = "0.1.0"
+api_version = "{good}"
+
+[entrypoint]
+command = "rex-explorer-plugin-docker"
+"#
+        );
+        let manifest = parse_manifest(&toml).expect("api_version {good} must parse");
+        assert_eq!(manifest.plugin.api_version, good);
+    }
+}
+
+#[test]
 fn rejects_wrong_or_junk_api_version_before_spawn() {
-    for bad in ["2", "banana", "1.0", ""] {
+    for bad in ["3", "banana", "1.0", ""] {
         let toml = format!(
             r#"
 [plugin]
@@ -75,8 +95,8 @@ fn wrong_api_version_wins_over_other_invalid_fields() {
 [plugin]
 id = "BAD ID"
 name = ""
-version = "nope"
-api_version = "2"
+    version = "nope"
+    api_version = "3"
 
 [entrypoint]
 command = "../evil"
@@ -84,9 +104,27 @@ command = "../evil"
     assert_eq!(
         parse_manifest(toml).unwrap_err(),
         ValidationError::IncompatibleApiVersion {
-            found: "2".to_string()
+            found: "3".to_string()
         }
     );
+}
+
+#[test]
+fn api_version_defaults_to_one_when_omitted() {
+    let toml = r#"
+[plugin]
+id = "a"
+name = "A"
+version = "1.2.3"
+
+[entrypoint]
+command = "plugin-a"
+"#;
+    let m = parse_manifest(toml).unwrap();
+    assert_eq!(m.plugin.api_version, "1");
+    assert!(m.plugin.views.is_empty());
+    assert!(m.env_passthrough.is_empty());
+    assert!(!m.capabilities.pane_launch);
 }
 
 #[test]
@@ -389,6 +427,7 @@ fn capabilities_has_and_granted_respect_each_flag() {
         Capability::ProjectMetadata,
         Capability::UiContributions,
         Capability::LifecycleHooks,
+        Capability::PaneLaunch,
     ] {
         assert!(!empty.has(c));
     }
@@ -399,6 +438,7 @@ fn capabilities_has_and_granted_respect_each_flag() {
         project_metadata: true,
         ui_contributions: true,
         lifecycle_hooks: true,
+        pane_launch: true,
     };
     assert_eq!(
         all.granted(),
@@ -407,10 +447,12 @@ fn capabilities_has_and_granted_respect_each_flag() {
             Capability::ProjectMetadata,
             Capability::UiContributions,
             Capability::LifecycleHooks,
+            Capability::PaneLaunch,
         ]
     );
     assert!(all.has(Capability::ProjectActions));
     assert!(all.has(Capability::LifecycleHooks));
+    assert!(all.has(Capability::PaneLaunch));
 
     let partial = Capabilities {
         project_metadata: true,
@@ -430,6 +472,7 @@ fn capabilities_has_and_granted_respect_each_flag() {
     assert_eq!(Capability::ProjectMetadata.as_str(), "project_metadata");
     assert_eq!(Capability::UiContributions.as_str(), "ui_contributions");
     assert_eq!(Capability::LifecycleHooks.as_str(), "lifecycle_hooks");
+    assert_eq!(Capability::PaneLaunch.as_str(), "pane_launch");
     assert_eq!(
         serde_json::to_value(Capability::UiContributions).unwrap(),
         json!("ui_contributions")

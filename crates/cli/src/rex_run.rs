@@ -30,14 +30,10 @@ pub fn run_split_block(launch: &SplitRun<'_>) -> Option<String> {
         "run",
         "--json",
         "--focus=false",
-        "--label",
-        launch.label,
         "--shell=none",
-        "-b",
-        launch.anchor,
-        "--split",
-        launch.split,
     ]);
+    command.arg(format!("--label={}", launch.label));
+    command.args(["-b", launch.anchor, "--split", launch.split]);
     if let Some(ratio) = launch.ratio {
         command.args(["--ratio", ratio]);
     }

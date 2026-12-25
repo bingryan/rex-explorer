@@ -290,44 +290,47 @@ pub(crate) fn open_project_session(
 /// recorded cwd when that directory still exists; the panel then asks the
 /// Rex app to select that new window and focuses its terminal block, so a
 /// click jumps straight to the resumed session instead of only opening it.
-pub(crate) fn open_history_session(
-    agent: &str,
-    id: &str,
-    cwd: Option<&str>,
-    session_id: Option<&str>,
-) -> anyhow::Result<()> {
-    let session = session_id
-        .filter(|sid| !sid.trim().is_empty())
-        .ok_or_else(|| anyhow::anyhow!("opening a history row needs a Rex session id"))?;
-    let argv = history_resume_command(agent, id)
-        .ok_or_else(|| anyhow::anyhow!("don't know how to resume a {agent} session"))?;
-    let program = resolve_rex_bin();
-    let mut command = std::process::Command::new(&program);
-    command
-        .args([
-            "run",
-            "--autostart=false",
-            "-s",
-            session,
-            "--json",
-            "--label",
-        ])
-        .arg(format!("{agent} resume"));
-    if let Some(dir) = cwd
-        .map(str::trim)
-        .filter(|dir| !dir.is_empty() && std::path::Path::new(dir).is_dir())
-    {
-        command.arg("--cwd").arg(dir);
+/// Build the `rex run` argv for a new tab: args are passed as separate
+/// `OsString`s after `--`, never through a shell.
+pub(crate) fn run_tab_argv(
+    session: &str,
+    cwd: Option<&std::path::Path>,
+    label: &str,
+    argv: &[String],
+) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = vec![
+        "run".into(),
+        "--autostart=false".into(),
+        "-s".into(),
+        session.into(),
+        "--json".into(),
+        "--shell=none".into(),
+        format!("--label={label}").into(),
+    ];
+    if let Some(cwd) = cwd {
+        args.push("--cwd".into());
+        args.push(cwd.as_os_str().to_os_string());
     }
-    command.arg("--");
-    command.args(&argv);
-    let out = command
+    args.push("--".into());
+    args.extend(argv.iter().map(std::ffi::OsString::from));
+    args
+}
+
+fn run_in_tab(
+    rex: &str,
+    session: &str,
+    argv: &[String],
+    cwd: Option<&std::path::Path>,
+    label: &str,
+) -> anyhow::Result<()> {
+    let out = std::process::Command::new(rex)
+        .args(run_tab_argv(session, cwd, label, argv))
         .output()
-        .map_err(|e| anyhow::anyhow!("failed to run `{program}`: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("failed to run `{rex}`: {e}"))?;
     if !out.status.success() {
         let detail = String::from_utf8_lossy(&out.stderr).trim().to_string();
         anyhow::bail!(
-            "can't resume the history session: {}",
+            "can't open the {label} tab: {}",
             if detail.is_empty() {
                 format!("exit status {}", out.status)
             } else {
@@ -344,6 +347,46 @@ pub(crate) fn open_history_session(
         let _ = focus_terminal_in_window(session, window_id.as_deref());
     }
     Ok(())
+}
+
+pub(crate) fn open_history_session(
+    agent: &str,
+    id: &str,
+    cwd: Option<&str>,
+    session_id: Option<&str>,
+) -> anyhow::Result<()> {
+    let session = session_id
+        .filter(|sid| !sid.trim().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("opening a history row needs a Rex session id"))?;
+    let argv = history_resume_command(agent, id)
+        .ok_or_else(|| anyhow::anyhow!("don't know how to resume a {agent} session"))?;
+    let dir = cwd
+        .map(str::trim)
+        .filter(|dir| !dir.is_empty())
+        .map(std::path::Path::new)
+        .filter(|dir| dir.is_dir());
+    run_in_tab(
+        &resolve_rex_bin(),
+        session,
+        &argv,
+        dir,
+        &format!("{agent} resume"),
+    )
+}
+
+/// Run a plugin-requested argv in a new Rex tab of the session (`run_in_pane`
+/// effect, `placement = tab`). Same flow as resuming a history row; argv is
+/// passed through verbatim, never through a shell.
+pub(crate) fn open_command_tab(
+    argv: &[String],
+    cwd: &std::path::Path,
+    label: &str,
+    session_id: Option<&str>,
+) -> anyhow::Result<()> {
+    let session = session_id
+        .filter(|sid| !sid.trim().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("opening a plugin tab needs a Rex session id"))?;
+    run_in_tab(&resolve_rex_bin(), session, argv, Some(cwd), label)
 }
 
 /// The terminal block to focus in a window, from `rex window ls --json`.
@@ -1045,4 +1088,53 @@ pub fn resolve_rex_bin() -> String {
         return bundled.display().to_string();
     }
     "rex".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_tab_argv_keeps_plugin_argv_separate_after_dashdash() {
+        let argv = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            "echo a b; touch /tmp/x".to_string(),
+        ];
+        let args = run_tab_argv(
+            "session-1",
+            Some(std::path::Path::new("/tmp/repo")),
+            "My pane",
+            &argv,
+        );
+        let args: Vec<String> = args
+            .into_iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let dash = args.iter().position(|arg| arg == "--").unwrap();
+        assert_eq!(&args[dash + 1..], argv.as_slice());
+        assert_eq!(
+            &args[..6],
+            [
+                "run",
+                "--autostart=false",
+                "-s",
+                "session-1",
+                "--json",
+                "--shell=none"
+            ]
+        );
+        assert!(args.contains(&"--cwd".to_string()));
+        assert!(args.contains(&"/tmp/repo".to_string()));
+        assert!(args.contains(&"--label=My pane".to_string()));
+
+        // A label starting with '-' stays a value, never a flag.
+        let args = run_tab_argv("session-1", None, "-danger", &argv);
+        let args: Vec<String> = args
+            .into_iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.contains(&"--label=-danger".to_string()));
+        assert!(!args.iter().any(|arg| arg == "-danger"));
+    }
 }

@@ -107,6 +107,68 @@ actions  = ["my.open"]
   `{ "contributions": [{ "type": "action", "id": "my.open", "title": "My: Open", "priority": 100 }] }`,
   and handle the id in `command.execute`.
 
+### API v2: views, row actions, and effects
+
+Opt in with `api_version = "2"`, declare one or more `[[plugin.views]]`, and
+serve them through `ui.get_view`. Each view renders in the sidebar's **Plugins**
+tab (Tab4) with its toolbar, grouped rows, badges, and row/toolbar actions.
+
+```toml
+env_passthrough = ["GH_TOKEN"]   # root key, before [plugin]
+
+[plugin]
+id = "my-view-plugin"
+name = "My View Plugin"
+version = "0.1.0"
+api_version = "2"
+
+[[plugin.views]]
+id = "my.view"
+title = "My View"
+refresh_secs = 60                # default 120, minimum 30
+
+[entrypoint]
+command = "rex-explorer-plugin-my"
+
+[capabilities]
+project_actions = true
+ui_contributions = true
+pane_launch = false              # set true only if you emit run_in_pane effects
+```
+
+`ui.get_view` receives `{ "view_id": "my.view", "context": { ... } }` where
+context is `{ cwd, repo_root?, common_git_dir?, branch?, remotes }` for the
+focused terminal. Return `{ "id": "my.view", "title", "toolbar", "groups":
+[{ "id", "title", "rows": [{ "id", "title", "subtitle"?, "badges", "actions" }] }],
+"empty_text"?, "error_text"? }`.
+
+Actions may declare `confirm`, `input`, and/or `choices`; the host runs those
+native dialogs first (cancel sends nothing) and then calls `command.execute`
+with `command_id = action.id` and
+`args: { view_id, row_id?, action_id, input_value?, choice_id?, context }`.
+
+Return `message` and/or `effects` from the action result:
+
+```json
+{
+  "message": "Merged PR #1",
+  "effects": [
+    { "type": "notice", "text": "Merged PR #1", "tone": "ok" },
+    { "type": "open_url", "url": "https://github.com/org/repo/pull/1" },
+    { "type": "refresh" }
+  ]
+}
+```
+
+`run_in_pane` (`argv`, `cwd` inside `context.repo_root`, `label`,
+`placement: "split" | "tab"`) additionally requires `pane_launch = true`.
+Effects are validated host-side; invalid ones are dropped with a warning.
+Action execution has a 60 s timeout; view refreshes run on a background worker
+(on Tab4 open, after a 1 s context debounce, every `refresh_secs`, and on `r` /
+a `refresh` effect) with a 20 s timeout. A failed refresh keeps the old rows and
+shows `stale · <reason>`. See `docs/plugin-api.md` §13 for the full schema,
+limits, security rules, and env passthrough denylist.
+
 Example `get_sections` result:
 
 ```json
@@ -141,7 +203,9 @@ facts, sections, and actions.
 - **Example plugin** (`examples/plugins/example/plugin.toml`,
   `crates/cli/src/bin/rex-explorer-plugin-example.rs`): demonstrates
   initialization, facts/sections, action declarations, legacy contributions,
-  project metadata, command execution, and shutdown.
+  project metadata, command execution, shutdown, and an API v2 view
+  (`example.view`) with confirm/input actions and notice/open_url/refresh
+  effects.
 - **Official plugins** (`crates/official-plugins`): shared `Plugin` spec and
   `run_plugin` stdio server in `src/lib.rs`, plus `git.rs` and `tasks.rs`.
   They show bounded subprocess execution via `run_bounded` (process group,
@@ -153,8 +217,8 @@ facts, sections, and actions.
 
 1. `rex-explorer plugin validate my-plugin/plugin.toml` — manifest rules.
 2. Test the binary directly with newline JSON-RPC requests (`initialize`,
-   `get_facts`, `get_sections`, `ui.get_contributions`, `command.execute`,
-   `shutdown`).
+   `get_facts`, `get_sections`, `ui.get_contributions`, `ui.get_view`,
+   `command.execute`, `shutdown`).
 3. `rex-explorer plugin install <path-to-plugin-dir>`, ensure the binary is on
    `PATH`, and check `rex-explorer plugin list`, `plugin info <id>`, and
    `plugin actions --format json`.

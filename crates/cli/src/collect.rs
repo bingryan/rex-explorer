@@ -67,7 +67,7 @@ async fn start_manager(
         return None;
     }
 
-    let mut manager = PluginManager::new();
+    let mut manager = PluginManager::new().require_env_approval();
     for dir in &bundled {
         manager.discover(dir);
     }
@@ -75,6 +75,10 @@ async fn start_manager(
     for id in &enabled {
         let timeout = setting_ms(&db, id, timeout_setting).unwrap_or(default_timeout_ms);
         manager = manager.with_contribution_timeout(id.clone(), Duration::from_millis(timeout));
+        manager = manager.with_approved_env_passthrough(
+            id.clone(),
+            plugin_cmd::approved_env_passthrough(&db, id),
+        );
         if let Err(error) = manager.start(id).await {
             warn!(plugin_id = %id, %error, "plugin failed to start; skipping its contribution");
         }
@@ -191,5 +195,26 @@ pub async fn run_action(
         .execute_action(&action.plugin_id, command_id, params)
         .await;
     manager.stop_all().await;
-    result.map_err(|error| error.to_string())
+    result.map_err(|error| error.to_string()).map(|mut value| {
+        sanitize_action_message(&mut value);
+        value
+    })
+}
+
+/// Sanitize v1 action `message` strings before they reach the terminal or
+/// Rex's notice line. Handles the raw plugin result (`{ "result": { "message" } }`)
+/// and a top-level message.
+fn sanitize_action_message(value: &mut Value) {
+    fn clean(value: &mut Value) {
+        if let Some(message) = value.get("message").and_then(Value::as_str) {
+            let cleaned = crate::render::sanitize_plugin_text(message);
+            if cleaned != message {
+                value["message"] = Value::String(cleaned);
+            }
+        }
+    }
+    clean(value);
+    if let Some(inner) = value.get_mut("result") {
+        clean(inner);
+    }
 }

@@ -65,6 +65,7 @@ fn fixture_model() -> PanelModel {
         view: panel::PanelView::default(),
         files: panel::FileTree::default(),
         git: Default::default(),
+        plugin_views: panel::PluginViewPanel::default(),
     }
 }
 
@@ -124,6 +125,7 @@ fn empty_registry_renders_placeholder_without_selected_block() {
         view: panel::PanelView::default(),
         files: panel::FileTree::default(),
         git: Default::default(),
+        plugin_views: panel::PluginViewPanel::default(),
     };
     let text = panel::render_panel(&model, false, 56);
     assert_eq!(
@@ -243,6 +245,7 @@ fn fit_columns_tracks_content_and_clamps() {
         view: panel::PanelView::default(),
         files: panel::FileTree::default(),
         git: Default::default(),
+        plugin_views: panel::PluginViewPanel::default(),
     };
     assert_eq!(
         panel::fit_columns(&narrow),
@@ -407,6 +410,7 @@ fn sessions_model(sessions: Option<Vec<panel::PanelSession>>) -> PanelModel {
         view: panel::PanelView::default(),
         files: panel::FileTree::default(),
         git: Default::default(),
+        plugin_views: panel::PluginViewPanel::default(),
     }
 }
 
@@ -706,6 +710,7 @@ fn clickable_model() -> PanelModel {
         view: panel::PanelView::default(),
         files: panel::FileTree::default(),
         git: Default::default(),
+        plugin_views: panel::PluginViewPanel::default(),
     }
 }
 
@@ -1089,6 +1094,7 @@ fn files_model(
         view: panel::PanelView::Files,
         files: tree,
         git: Default::default(),
+        plugin_views: panel::PluginViewPanel::default(),
     }
 }
 
@@ -1537,6 +1543,7 @@ fn panel_frames_strip_terminal_controls_from_external_text() {
         view: panel::PanelView::default(),
         files: panel::FileTree::default(),
         git: Default::default(),
+        plugin_views: panel::PluginViewPanel::default(),
     };
     let frame = panel::render_panel_frame(&model, false, 100, &Default::default());
     for line in frame.text.lines() {
@@ -1569,6 +1576,7 @@ fn file_path_header_is_home_relative() {
             ..Default::default()
         },
         git: Default::default(),
+        plugin_views: panel::PluginViewPanel::default(),
     };
     let frame = panel::render_panel_frame(&model, false, 56, &Default::default());
     assert_eq!(
@@ -1652,6 +1660,7 @@ fn no_project_root_says_so_instead_of_an_empty_tree() {
         view: panel::PanelView::Files,
         files: panel::FileTree::default(),
         git: Default::default(),
+        plugin_views: panel::PluginViewPanel::default(),
     };
     let frame = panel::render_panel_frame(&model, false, 56, &Default::default());
     assert!(
@@ -2027,6 +2036,7 @@ fn symlinked_directories_are_dirs_and_markers_are_display_only() {
         view: panel::PanelView::Files,
         files: tree,
         git: Default::default(),
+        plugin_views: panel::PluginViewPanel::default(),
     };
     let frame = panel::render_panel_frame(&model, false, 56, &Default::default());
     assert!(frame.text.contains("\u{e5fe} link_dir@"), "{}", frame.text);
@@ -2101,6 +2111,7 @@ fn a_failed_refresh_keeps_the_last_good_tree_and_expanded_set() {
         view: panel::PanelView::Files,
         files: failed,
         git: Default::default(),
+        plugin_views: panel::PluginViewPanel::default(),
     };
     let frame = panel::render_panel_frame(&model, false, 56, &Default::default());
     assert!(frame.text.contains("lib.rs"), "{}", frame.text);
@@ -2198,6 +2209,7 @@ fn nested_long_rows_with_icons_and_markers_stay_within_the_pane() {
         view: panel::PanelView::Files,
         files: tree,
         git: Default::default(),
+        plugin_views: panel::PluginViewPanel::default(),
     };
     let frame = panel::render_panel_frame(&model, false, 36, &Default::default());
     for line in frame.text.lines() {
@@ -3057,6 +3069,7 @@ fn workspace_empty_states_keep_project_selectable_and_new_session_clickable() {
         view: panel::PanelView::default(),
         files: panel::FileTree::default(),
         git: Default::default(),
+        plugin_views: panel::PluginViewPanel::default(),
     };
     let frame = panel::render_panel_frame(&model, false, 56, &Default::default());
     let lines: Vec<&str> = frame.text.lines().collect();

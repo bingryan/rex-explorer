@@ -181,6 +181,7 @@ mod tests {
                 description: None,
                 author: None,
                 contributions: Default::default(),
+                views: Vec::new(),
             },
             entrypoint: Entrypoint {
                 command: "test-plugin".to_string(),
@@ -188,6 +189,7 @@ mod tests {
             },
             capabilities,
             permissions: Default::default(),
+            env_passthrough: Vec::new(),
         }
     }
 

@@ -13,7 +13,8 @@ pub use error::{Result, RuntimeError};
 pub use lifecycle::{Lifecycle, LifecycleError, PluginState};
 pub use manager::{
     ContributionContext, DEFAULT_CONTRIBUTION_TIMEOUT, DiscoveryFailure, MAX_FACTS_PER_PLUGIN,
-    MAX_SECTIONS_PER_PLUGIN, ManagedPlugin, PluginManager, PluginTimeouts,
+    MAX_SECTIONS_PER_PLUGIN, ManagedPlugin, PluginManager, PluginTimeouts, VIEW_ACTION_TIMEOUT,
+    VIEW_FETCH_TIMEOUT,
 };
 pub use permissions::{
     AutoApprove, CapabilityCheckError, ConfirmationHook, DenyAll, PermissionPolicy,

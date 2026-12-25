@@ -53,6 +53,8 @@ pub struct PluginInfoOutput {
     pub entrypoint: Entrypoint,
     pub capabilities: Capabilities,
     pub permissions: Permissions,
+    pub views: Vec<rex_explorer_plugin_api::view::ViewDeclaration>,
+    pub env_passthrough: Vec<String>,
     pub manifest_path: String,
     pub enabled: bool,
 }
@@ -209,6 +211,33 @@ struct ToggleOutput<'a> {
     enabled: bool,
 }
 
+/// Plugin-setting key holding the JSON list of approved `env_passthrough`
+/// names captured at install or enable time.
+pub(crate) const ENV_PASSTHROUGH_APPROVED_KEY: &str = "env_passthrough_approved";
+
+/// Record the manifest's current `env_passthrough` names as approved.
+pub(crate) fn approve_env_passthrough(
+    db: &Database,
+    plugin_id: &str,
+    names: &[String],
+) -> Result<()> {
+    let value = serde_json::to_string(names)?;
+    db.plugin_settings_repo()
+        .set(plugin_id, ENV_PASSTHROUGH_APPROVED_KEY, &value)?;
+    Ok(())
+}
+
+/// Names the user previously approved for this plugin (empty when none were
+/// recorded, so a new or changed manifest passes nothing until re-approved).
+pub(crate) fn approved_env_passthrough(db: &Database, plugin_id: &str) -> Vec<String> {
+    db.plugin_settings_repo()
+        .get(plugin_id, ENV_PASSTHROUGH_APPROVED_KEY)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+        .unwrap_or_default()
+}
+
 /// Sync valid discovered plugins into the `plugins` table, returning entries
 /// with `enabled` merged from the database.
 pub(crate) fn sync_plugins(
@@ -284,6 +313,8 @@ fn info(db: &Database, plugins_dir: &Path, id: &str, format: Format) -> Result<(
         entrypoint: manifest.entrypoint,
         capabilities: manifest.capabilities,
         permissions: manifest.permissions,
+        views: manifest.plugin.views,
+        env_passthrough: manifest.env_passthrough,
         manifest_path: entry.manifest_path,
         enabled: entry.enabled,
     };
@@ -313,11 +344,12 @@ fn info(db: &Database, plugins_dir: &Path, id: &str, format: Format) -> Result<(
             };
             println!("entrypoint:   {command}");
             println!(
-                "capabilities: project_actions={} project_metadata={} ui_contributions={} lifecycle_hooks={}",
+                "capabilities: project_actions={} project_metadata={} ui_contributions={} lifecycle_hooks={} pane_launch={}",
                 output.capabilities.project_actions,
                 output.capabilities.project_metadata,
                 output.capabilities.ui_contributions,
                 output.capabilities.lifecycle_hooks,
+                output.capabilities.pane_launch,
             );
             println!(
                 "permissions:  filesystem=[{}] process_execution={} network={}",
@@ -325,6 +357,17 @@ fn info(db: &Database, plugins_dir: &Path, id: &str, format: Format) -> Result<(
                 output.permissions.process_execution,
                 output.permissions.network,
             );
+            if !output.views.is_empty() {
+                let views: Vec<String> = output
+                    .views
+                    .iter()
+                    .map(|view| format!("{} ({}s)", view.id, view.refresh_secs))
+                    .collect();
+                println!("views:        {}", views.join(", "));
+            }
+            if !output.env_passthrough.is_empty() {
+                println!("env_passthrough: {}", output.env_passthrough.join(", "));
+            }
         }
     }
     Ok(())
@@ -388,11 +431,22 @@ fn set_enabled(
     if !db.plugin_repo().set_enabled(id, enabled)? {
         anyhow::bail!("plugin not found: {id}");
     }
+    let mut approved = Vec::new();
+    if enabled
+        && let Some(entry) = entries.iter().find(|e| e.id == id)
+        && let Ok(manifest) = validate_manifest_file(Path::new(&entry.manifest_path))
+    {
+        approved = manifest.env_passthrough;
+        approve_env_passthrough(db, id, &approved)?;
+    }
     match format {
         Format::Json => println!("{}", serde_json::to_string(&ToggleOutput { id, enabled })?),
         Format::Table => {
             if enabled {
                 println!("enabled: {id}");
+                if !approved.is_empty() {
+                    println!("env_passthrough: {}", approved.join(", "));
+                }
             } else {
                 println!("disabled: {id}");
             }
@@ -407,6 +461,11 @@ struct InstallOutput {
     name: String,
     version: String,
     path: String,
+    api_version: String,
+    capabilities: Capabilities,
+    permissions: Permissions,
+    views: Vec<rex_explorer_plugin_api::view::ViewDeclaration>,
+    env_passthrough: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -509,19 +568,53 @@ fn install(
     }
 
     sync_plugins(db, scan_all_entries(plugins_dir))?;
+    approve_env_passthrough(db, &id, &manifest.env_passthrough)?;
 
     let output = InstallOutput {
         id: id.clone(),
         name: manifest.plugin.name,
         version: manifest.plugin.version,
         path: destination.display().to_string(),
+        api_version: manifest.plugin.api_version,
+        capabilities: manifest.capabilities,
+        permissions: manifest.permissions,
+        views: manifest.plugin.views,
+        env_passthrough: manifest.env_passthrough,
     };
     match format {
         Format::Json => println!("{}", serde_json::to_string_pretty(&output)?),
-        Format::Table => println!(
-            "installed: {} {} ({})",
-            output.id, output.version, output.path
-        ),
+        Format::Table => {
+            println!(
+                "installed: {} {} ({})",
+                output.id, output.version, output.path
+            );
+            println!("api_version: {}", output.api_version);
+            println!(
+                "capabilities: project_actions={} project_metadata={} ui_contributions={} lifecycle_hooks={} pane_launch={}",
+                output.capabilities.project_actions,
+                output.capabilities.project_metadata,
+                output.capabilities.ui_contributions,
+                output.capabilities.lifecycle_hooks,
+                output.capabilities.pane_launch,
+            );
+            println!(
+                "permissions:  filesystem=[{}] process_execution={} network={}",
+                output.permissions.filesystem.join(", "),
+                output.permissions.process_execution,
+                output.permissions.network,
+            );
+            if !output.views.is_empty() {
+                let views: Vec<String> = output
+                    .views
+                    .iter()
+                    .map(|view| format!("{} ({}s)", view.id, view.refresh_secs))
+                    .collect();
+                println!("views:        {}", views.join(", "));
+            }
+            if !output.env_passthrough.is_empty() {
+                println!("env_passthrough: {}", output.env_passthrough.join(", "));
+            }
+        }
     }
     Ok(())
 }

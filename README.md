@@ -175,6 +175,15 @@ everything else is configured through the CLI and Rex pickers at runtime.
   worktree, expanded with a `+ New worktree…` row otherwise; right-click or `m` for a native
   menu), `TAGS`, and display-only `STASHES`. Click-through opens
   the floating Git workspace on the matching view; the sections scroll with the wheel.
+- **Plugins view** (`Tab4`): enabled API v2 plugin views (the toolbar tab appears only when at least
+  one is installed). Background worker fetches `ui.get_view` on open, after a 1 s context debounce,
+  on `r`/refresh, and every `refresh_secs`; rows show title, dim subtitle, and colored badges, with
+  toolbar/row action spans. Enter runs a row's first action, action keys run bound actions, `m`
+  lists all row actions in a native picker; actions with `confirm`/`input`/`choices` run native
+  dialogs first, then execute with a 60 s timeout and a `running…` notice. Action effects
+  (`notice`, `open_url`, `run_in_pane`, `refresh`) are validated host-side; failures keep the last
+  rows and show a visible `stale · <reason>` line. Plugin strings are sanitized for control/BiDi
+  characters before rendering.
 - **Git workspace** (floating layer, one per Rex window): opened from the palette, Tab3, the sidebar
   `Fetch · Pull · Push` links, or `git-workspace-open`.
   - **Changes** — grouped Staged / Unstaged / Untracked / Conflicted rows, selected-file diff
@@ -224,7 +233,9 @@ everything else is configured through the CLI and Rex pickers at runtime.
   cline sessions, run in the background with mtime/size-keyed per-file and per-database caches,
   incremental Claude usage accounting, and incremental magpie gateway usage when installed.
 - **Plugin runtime**: process-isolated JSON-RPC 2.0 plugins with manifest validation, capability
-  checks, crash isolation, and declarative facts/sections/actions.
+  checks, crash isolation, declarative facts/sections/actions, and API v2 views, row actions,
+  host-validated effects (`notice`, `open_url`, `run_in_pane` gated by `pane_launch`, `refresh`),
+  per-plugin `env_passthrough`, and background refresh with a per-repository cache.
 - **Bundled official plugins** (source in this repo, installed separately with `plugin install`):
   Git and project Tasks (`<project>/rex-explorer.toml`).
 - **Rex Lua adapter**: palette actions for projects, sessions, Git, layouts, and the sidebar, plus
@@ -300,7 +311,8 @@ In-panel keys (when the sidebar pane has focus):
 
 | Key | Action |
 |---|---|
-| `m` | open the native Rex menu for the selected PROJECTS/repository row (Tab1) or WORKTREES row (Tab3) |
+| `m` | open the native Rex menu for the selected PROJECTS/repository row (Tab1), WORKTREES row (Tab3), or plugin row actions (Tab4) |
+| Tab4 keys | Up/Down/`j`/`k` select, Enter runs the row's first action, action `key`s run bound actions, `r` refreshes the view |
 | `s` | toggle the keyboard-help screen |
 | Up/Down, `k`/`j`, Enter, `1`–`9` | select, open, or jump to a visible row |
 | PageUp/PageDown | scroll the active scrolling view |

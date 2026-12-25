@@ -118,15 +118,193 @@ fn manifest_file_parses_and_validates() {
         .unwrap_or_else(|e| panic!("read {}: {e}", manifest_path.display()));
     let manifest = parse_manifest(&text).expect("manifest parses and validates");
     assert_eq!(manifest.plugin.id, "example");
-    assert_eq!(manifest.plugin.api_version, "1");
+    assert_eq!(manifest.plugin.api_version, "2");
     assert_eq!(manifest.entrypoint.command, "rex-explorer-plugin-example");
     assert!(manifest.capabilities.project_actions);
     assert!(manifest.capabilities.project_metadata);
     assert!(manifest.capabilities.ui_contributions);
     assert!(manifest.capabilities.lifecycle_hooks);
+    assert_eq!(manifest.plugin.views.len(), 1);
+    assert_eq!(manifest.plugin.views[0].id, "example.view");
+    assert_eq!(manifest.plugin.views[0].title, "Example View");
+    assert_eq!(manifest.plugin.views[0].refresh_secs, 60);
     assert!(manifest.permissions.process_execution);
     assert!(!manifest.permissions.network);
     assert_eq!(manifest.permissions.filesystem, vec!["project_root"]);
+}
+
+#[test]
+fn v2_view_and_effects_round_trip_through_the_host_manager() {
+    use rex_explorer_cli::panel::validate_action_result;
+    use rex_explorer_plugin_api::{ViewActionArgs, ViewContext};
+    use rex_explorer_plugin_runtime::PluginManager;
+
+    static PATH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = PATH_LOCK.lock().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let bin_dir = tmp.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let example_bin = bin_dir.join("rex-explorer-plugin-example");
+    std::fs::copy(
+        env!("CARGO_BIN_EXE_rex-explorer-plugin-example"),
+        &example_bin,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&example_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&example_bin, perms).unwrap();
+    }
+    let plugin_dir = tmp.path().join("plugins/example");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    let manifest_text = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("examples/plugins/example/plugin.toml"),
+    )
+    .unwrap();
+    std::fs::write(plugin_dir.join("plugin.toml"), manifest_text).unwrap();
+
+    let previous_path = std::env::var_os("PATH");
+    let mut path = std::ffi::OsString::from(bin_dir.clone());
+    if let Some(previous) = &previous_path {
+        path.push(":");
+        path.push(previous);
+    }
+    // SAFETY: PATH_LOCK held for the whole test.
+    unsafe { std::env::set_var("PATH", &path) };
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut manager = PluginManager::new();
+            assert_eq!(manager.discover(&tmp.path().join("plugins")), 1);
+            manager.start("example").await.unwrap();
+
+            let context = ViewContext {
+                cwd: Some("/tmp/demo".to_string()),
+                repo_root: Some("/tmp/demo".to_string()),
+                common_git_dir: Some("/tmp/demo/.git".to_string()),
+                branch: Some("main".to_string()),
+                remotes: Vec::new(),
+            };
+            let context_json = serde_json::to_value(&context).unwrap();
+            let view = manager
+                .fetch_view(
+                    "example",
+                    "example.view",
+                    context_json,
+                    Some(Duration::from_secs(10)),
+                )
+                .await
+                .expect("example.view loads");
+            assert_eq!(view.id, "example.view");
+            assert_eq!(view.groups.len(), 1);
+            assert_eq!(view.groups[0].rows.len(), 3);
+            let hello = &view.groups[0].rows[0];
+            assert_eq!(hello.id, "hello");
+            assert_eq!(hello.actions.len(), 2);
+            assert!(hello.actions[0].confirm.is_some());
+
+            // Confirm action: host receives message + notice + refresh effects.
+            let confirm_args = ViewActionArgs {
+                view_id: "example.view".to_string(),
+                row_id: Some("hello".to_string()),
+                action_id: "confirm".to_string(),
+                input_value: Some("typed message".to_string()),
+                choice_id: None,
+                context: context.clone(),
+            };
+            let result = manager
+                .execute_view_action("example", &confirm_args, Some(Duration::from_secs(10)))
+                .await
+                .expect("confirm action executes");
+            assert_eq!(
+                result["message"],
+                "confirmed: input=typed message, choice=(none)"
+            );
+            let effects = validate_action_result(&result, false, &context);
+            assert!(effects.warnings.is_empty(), "{:?}", effects.warnings);
+            assert!(effects.refresh);
+            // The top-level message becomes a notice before explicit effects.
+            assert_eq!(effects.notices.len(), 2);
+            assert_eq!(
+                effects.notices[0].text,
+                "confirmed: input=typed message, choice=(none)"
+            );
+            assert_eq!(
+                effects.notices[1].text,
+                "Example action confirmed: typed message"
+            );
+
+            // open_url effect is https-only; refresh rows return refresh.
+            let open_args = ViewActionArgs {
+                view_id: "example.view".to_string(),
+                row_id: Some("links".to_string()),
+                action_id: "open_url".to_string(),
+                input_value: None,
+                choice_id: None,
+                context: context.clone(),
+            };
+            let opened = manager
+                .execute_view_action("example", &open_args, Some(Duration::from_secs(10)))
+                .await
+                .unwrap();
+            let effects = validate_action_result(&opened, false, &context);
+            assert_eq!(effects.open_urls, vec!["https://example.com"]);
+            assert_eq!(effects.warnings.len(), 0);
+
+            // Input action passes the typed value through.
+            let input_args = ViewActionArgs {
+                view_id: "example.view".to_string(),
+                row_id: Some("hello".to_string()),
+                action_id: "input".to_string(),
+                input_value: Some("hello from the input dialog".to_string()),
+                choice_id: None,
+                context,
+            };
+            let typed = manager
+                .execute_view_action("example", &input_args, Some(Duration::from_secs(10)))
+                .await
+                .unwrap();
+            let effects = validate_action_result(&typed, false, &ViewContext::default());
+            assert!(
+                effects
+                    .notices
+                    .iter()
+                    .any(|notice| notice.text == "Input: hello from the input dialog"),
+                "{:?}",
+                effects.notices
+            );
+
+            // Unknown view is refused by the host before dispatch.
+            let err = manager
+                .fetch_view(
+                    "example",
+                    "example.missing",
+                    json!({}),
+                    Some(Duration::from_secs(5)),
+                )
+                .await
+                .expect_err("unknown view must fail");
+            assert!(err.to_string().contains("does not declare view"), "{err}");
+            manager.stop_all().await;
+        });
+    }));
+
+    // SAFETY: PATH_LOCK still held.
+    match previous_path {
+        Some(previous) => unsafe { std::env::set_var("PATH", previous) },
+        None => unsafe { std::env::remove_var("PATH") },
+    }
+    if let Err(payload) = result {
+        std::panic::resume_unwind(payload);
+    }
 }
 
 fn collect_variants(components: &[Component], seen: &mut HashSet<&'static str>) {

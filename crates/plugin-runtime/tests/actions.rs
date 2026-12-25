@@ -45,6 +45,7 @@ fn manifest(id: &str, actions: &[&str], contributions_json: &str) -> Manifest {
                 actions: actions.iter().map(|a| a.to_string()).collect(),
                 ..Default::default()
             },
+            views: Vec::new(),
         },
         entrypoint: Entrypoint {
             command: "env".to_string(),
@@ -56,6 +57,7 @@ fn manifest(id: &str, actions: &[&str], contributions_json: &str) -> Manifest {
         },
         capabilities: ui_caps(),
         permissions: Permissions::default(),
+        env_passthrough: Vec::new(),
     }
 }
 
