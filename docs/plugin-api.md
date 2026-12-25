@@ -2,7 +2,7 @@
 
 **Status:** Frozen before Phase 3 implementation. Changes after Phase 3 ships require bumping `api_version`.
 
-**API version:** `"1"`. A plugin whose `api_version` is not exactly `"1"` is rejected during manifest validation, before any process spawn.
+**API version:** `"1"` (default when omitted) or `"2"` (views, row actions, effects, background refresh — see §13). Any other `api_version` is rejected during manifest validation, before any process spawn.
 
 > **V3 active model:** `rex-explorer` uses manifest-declared `facts`, `sections`,
 > and `actions` (see §12). The renderable UI contract in §6, §9 (`ui.render`),
@@ -17,11 +17,14 @@
 Located at `<app-data>/plugins/<plugin-id>/plugin.toml`.
 
 ```toml
+# API v2 (see §13): copied host env vars. Root key, so it precedes [plugin].
+env_passthrough = ["GH_TOKEN"]     # optional; see §13.7
+
 [plugin]
 id = "docker"                      # required, ^[a-z0-9][a-z0-9._-]{0,63}$
 name = "Docker Integration"        # required, non-empty
 version = "0.1.0"                  # required, major.minor.patch (numeric, no pre-release)
-api_version = "1"                  # required, must equal host API version
+api_version = "1"                  # optional, "1" (default) or "2"
 description = "Docker project integration"   # optional
 author = "Community"               # optional
 
@@ -34,6 +37,7 @@ project_actions = false     # default false
 project_metadata = false
 ui_contributions = false
 lifecycle_hooks = false
+pane_launch = false         # API v2: allows run_in_pane effects
 
 [permissions]
 filesystem = ["project_root"]   # subset of: "project_root", "plugin_data"; default []
@@ -48,7 +52,11 @@ network = false
 | `plugin.id` | matches `^[a-z0-9][a-z0-9._-]{0,63}$` | `InvalidId` |
 | `plugin.name` | non-empty | `InvalidManifest` |
 | `plugin.version` | three numeric dot components | `InvalidVersion` |
-| `plugin.api_version` | equals `"1"` | `IncompatibleApiVersion` |
+| `plugin.api_version` | `"1"` or `"2"` (default `"1"` when omitted) | `IncompatibleApiVersion` |
+| `plugin.views[].id` | `[A-Za-z0-9._:-]{1,128}`, unique within the manifest | `InvalidView` |
+| `plugin.views[].title` | non-empty | `InvalidView` |
+| `plugin.views[].refresh_secs` | `>= 30` (default `120`) | `InvalidView` |
+| `env_passthrough[]` | `^[A-Z][A-Z0-9_]{0,63}$`, not host/shell/loader/runner hooks (`PATH`, `HOME`, `SHELL`, `TERM`, `LD_*`, `DYLD_*`, `GIT_CONFIG_*`, `NODE_OPTIONS`, `PYTHON*`, `PERL5*`, `RUBY*`, `GIT_SSH*`, etc. — see §13.7) | `InvalidEnvPassthrough` |
 | `entrypoint.command` | non-empty, contains no `/` or `\` or `..` | `InvalidEntrypoint` |
 | `capabilities.*` | booleans (default false) | parse error |
 | `permissions.filesystem` | each value in `{project_root, plugin_data}` | `InvalidPermission` |
@@ -82,7 +90,7 @@ Discovered → Validated → Started → Initialized → Active → Stopped
 ```
 
 - A plugin that fails in any state moves to `Failed` with a recorded error string. **It never crashes the host.**
-- Crash policy: no automatic restart. The lifecycle manager marks the plugin `Failed` and continues with other plugins.
+- Crash policy: the runtime manager marks the plugin `Failed` and continues with other plugins. The panel's view/action host retries a `Failed` plugin with 1 s, 5 s, then 30 s backoff (`PluginManager::restart`), reporting the failure in the stale line while waiting; the runtime itself does not auto-restart on direct `start` calls.
 - `shutdown`: host sends the `shutdown` request, waits up to 10 s, then SIGKILLs the process if still alive. `Stopped` either way.
 - Sequence: `Started` (process spawned) → host sends `initialize` → plugin answers → `Initialized` → `Active` (ready to serve other calls). The host may then call `plugin.get_info`, etc.
 
@@ -158,7 +166,8 @@ The host validates every **host-mediated call** against the manifest's declared 
 |---|---|
 | `initialize`, `shutdown`, `plugin.get_info`, `plugin.get_capabilities` | — |
 | `project.get`, `project.list` | `project_metadata = true` |
-| `ui.get_contributions`, `ui.render`, `ui.register_contributions`, `ui.unregister_contributions` | `ui_contributions = true` |
+| `ui.get_contributions`, `ui.get_view`, `ui.render`, `ui.register_contributions`, `ui.unregister_contributions` | `ui_contributions = true` |
+| `run_in_pane` effect from a view action | `pane_launch = true` (checked host-side) |
 | `get_facts`, `get_sections` | `ui_contributions = true` |
 | `command.register`, `command.execute` | `project_actions = true` |
 | `event.subscribe`, `event.unsubscribe` | `lifecycle_hooks = true` |
@@ -362,3 +371,237 @@ Running an action calls `command.execute` with `command_id = <id>`; the
 result value is passed through (for example `{ "result": { "message": "..." } }`).
 At most 32 actions per plugin; duplicate ids across plugins keep the first
 plugin in id order. See `docs/cli-json.md` (`plugin actions`, `plugin run`).
+
+---
+
+## 13. Plugin API v2 — views, row actions, effects, background refresh
+
+API v2 is additive: every v1 method, manifest, and behaviour above keeps
+working byte-for-byte. A plugin opts in with `api_version = "2"`.
+
+### 13.1 Manifest
+
+```toml
+env_passthrough = ["GH_TOKEN"]
+
+[plugin]
+id = "github"
+name = "GitHub"
+version = "0.1.0"
+api_version = "2"
+
+[[plugin.views]]
+id = "github.prs"
+title = "Pull Requests"
+refresh_secs = 60          # optional, default 120, minimum 30
+
+[entrypoint]
+command = "rex-explorer-plugin-github"
+
+[capabilities]
+project_actions = true
+ui_contributions = true
+pane_launch = false
+```
+
+Views shown in the sidebar are declared in `[[plugin.views]]`; the host only
+calls `ui.get_view` for an id declared there. An enabled plugin with at least
+one declared view makes a Tab4 **Plugins** toolbar tab appear in the panel.
+
+### 13.2 `ui.get_view`
+
+Capability: `ui_contributions = true`.
+
+Params: `{ "view_id": "github.prs", "context": ViewContext }`.
+
+Result:
+
+```json
+{
+  "id": "github.prs",
+  "title": "Pull Requests",
+  "toolbar": [
+    { "id": "refresh", "label": "Refresh", "key": "R" }
+  ],
+  "groups": [
+    {
+      "id": "open",
+      "title": "Open",
+      "rows": [
+        {
+          "id": "pr-1",
+          "title": "Fix the thing",
+          "subtitle": "#1 · alice",
+          "badges": [{ "text": "ready", "tone": "ok" }],
+          "actions": [
+            {
+              "id": "merge",
+              "label": "Merge",
+              "key": "m",
+              "confirm": {
+                "title": "Merge PR?",
+                "detail": "Squash and merge",
+                "danger": true
+              },
+              "input": { "prompt": "Comment", "default": "lgtm" },
+              "choices": [{ "id": "squash", "label": "Squash" }]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "empty_text": "No pull requests",
+  "error_text": "Could not load pull requests"
+}
+```
+
+- `row.badges[].tone` ∈ `ok | warn | error | muted | accent` (default `muted`).
+- `action` fields: `id`, `label`, optional `key`, `confirm` (`title`, `detail`,
+  `danger`), `input` (`prompt`, optional `default`), `choices`
+  (`[{id, label}]`). Any combination may be declared; the host runs `choices`
+  picker, then `input`, then `confirm` in that order before execution, and a
+  cancel sends nothing.
+- Action `key` bindings that collide with host keys are rejected (the key is
+  ignored with a warning; the action stays): `n`, `t`, `f`, `r`, `s`, `m`,
+  `j`, `k`, digits `0`–`9`, Enter (`\r`/`\n`/"Enter"), Esc (`\x1b`/"Esc"/"Escape"),
+  arrows, and PageUp/PageDown.
+- `choices`: choice `id`s must match the view-id rule
+  (`[A-Za-z0-9._:-]{1,128}`); invalid ids are filtered out, at most 50 choices
+  are offered, and a picker reply outside the offered list is dropped.
+- The returned `id` must equal the requested `view_id`.
+- `error_text`, when present, is always rendered as its own sanitized line,
+  even when rows are also returned.
+- Unknown JSON fields are ignored (forward compatibility).
+
+Host limits (truncated, never an error): 300 rows total across groups; 8
+actions per row (and for the view toolbar); 12 badges per row; 300 characters
+for titles; 200 characters for every other string; ids at most 128 characters
+matching `[A-Za-z0-9._:-]`. Rows/groups/actions with invalid ids are dropped
+with a warning. All strings are sanitized by the host before rendering.
+
+### 13.3 Invoking an action
+
+Clicking an action (or pressing Enter on a row, which runs the row's first
+action) calls `command.execute` with `command_id = action_id` and:
+
+```json
+{
+  "args": {
+    "view_id": "github.prs",
+    "row_id": "pr-1",
+    "action_id": "merge",
+    "input_value": "lgtm",
+    "choice_id": "squash",
+    "context": { "...": "ViewContext" }
+  }
+}
+```
+
+Toolbar actions omit `row_id`. Capability (`project_actions`) and the
+permission-policy confirmation hook still apply. v2 actions have a 60-second
+timeout (network writes); the panel shows a `running…` footer notice while one
+is in flight.
+
+### 13.4 Effects
+
+The action result may contain `message` (shown as a notice) and `effects`
+(looked up at the top level, or inside a v1-style `{ "result": { ... } }`
+envelope):
+
+```json
+{
+  "message": "merged",
+  "effects": [
+    { "type": "notice", "text": "Merged PR #1", "tone": "ok" },
+    { "type": "open_url", "url": "https://github.com/org/repo/pull/1" },
+    {
+      "type": "run_in_pane",
+      "argv": ["gh", "pr", "view", "1"],
+      "cwd": "/repo",
+      "label": "PR #1",
+      "placement": "split"
+    },
+    { "type": "refresh" }
+  ]
+}
+```
+
+Every effect is validated host-side; invalid ones are dropped with a warning
+notice, never failing the action. Effects are validated against the
+`ViewContext` captured when the action was dispatched (not the panel's
+current context if the focused terminal changes while the action runs);
+plugin action error notices and effect warnings are sanitized before display.
+
+- `notice` — `text` (sanitized, max 200 chars), optional `tone`; shown with the
+  panel's existing five-second footer notice.
+- `open_url` — only `https://` URLs with a host, no whitespace/control chars
+  and no `@` credentials. Opened via argv (`open` on macOS, `xdg-open` on
+  Linux), never through a shell.
+- `run_in_pane` — requires manifest capability `pane_launch = true`; `argv` is
+  non-empty, at most 64 arguments, no NUL, each at most 4096 chars; `cwd` must
+  canonicalize to a directory inside `context.repo_root` (absent repo root
+  rejects the effect); `label` is sanitized; `placement` is `split` (new split
+  beside the panel) or `tab` (new Rex tab). Arguments are passed after `--` as
+  separate argv entries, never shell-interpolated.
+- `refresh` — refetch the current view immediately.
+
+### 13.5 Context
+
+`context` is resolved from the focused terminal pane (same source as Tab3):
+`{ cwd, repo_root?, common_git_dir?, branch?, remotes: [{name, url}] }`.
+Outside a repository only `cwd` is present. Remote URLs are sanitized to strip
+credentials before they reach a plugin. The panel only resolves this context
+while Tab4 is showing and at least one v2 view is installed; it resolves once
+when Tab4 opens, debounces change triggers for 1 s before resolving, and
+ignores the view worker's own post-fetch wake so a refresh never re-triggers
+context resolution.
+
+### 13.6 Background refresh and cache
+
+The host fetches `ui.get_view` on a background worker (never on the draw/tick
+path): on opening Tab4, on a context change (debounced 1 s), on `refresh` /
+the `r` key (refetch only), and every `refresh_secs` while that view is shown.
+Each fetch has a 20-second timeout and there is at most one in-flight fetch per
+view. Results are cached per `(plugin id, view id, repo_root)`; a failure or
+timeout keeps the last good rows and shows a visible `stale · <reason>` line
+(including a plugin failure while its restart backoff waits). A timed-out view
+fetch does not kill the plugin. A `refresh` effect received while Tab4 is
+closed marks the cache dirty so the next Tab4 visit fetches immediately.
+Reloading the catalog (opening Tab4, view switches) fingerprints the enabled
+plugin set, manifest paths with mtimes/content hashes, and approved env names,
+and rebuilds the panel's plugin host only when that fingerprint changed;
+running plugins are shut down through the graceful `shutdown` path (10 s cap)
+first, and per-plugin restart backoff survives rebuilds. A host build failure
+is retried on the next trigger instead of being cached.
+
+### 13.7 Environment passthrough
+
+The root manifest key `env_passthrough = ["GH_TOKEN", ...]` copies named host
+environment variables into that plugin's process only. Names must match
+`^[A-Z][A-Z0-9_]{0,63}$` and must not be in the host denylist (`PATH`, `HOME`,
+`SHELL`, `TERM`, `USER`, `LOGNAME`, `TMPDIR`, `TMP`, `TEMP`, `PWD`, `OLDPWD`,
+`ENV`, `IFS`, `BASH_ENV`, `ZDOTDIR`, `NODE_OPTIONS`, `PYTHONPATH`,
+`PYTHONSTARTUP`, `PYTHONHOME`, `PERL5OPT`, `PERL5LIB`, `RUBYOPT`, `RUBYLIB`,
+`GIT_SSH_COMMAND`, `GIT_SSH`, `GIT_EXEC_PATH`) or start with `LD_`, `DYLD_`,
+or `GIT_CONFIG_`. Values are never logged. `plugin install` and `plugin info`
+disclose the requested names alongside capabilities, permissions, and views.
+
+The host stores the approved list at `plugin install` time and refreshes it on
+`plugin enable` (both print the approved `env_passthrough` names as
+disclosure); plugin processes receive only the intersection of the manifest's
+current `env_passthrough` and that approved list. A plugin with no approved
+entry receives no passthrough environment. Editing an installed manifest to
+add names disables those new names until the user reinstalls
+(`plugin install --force`) or disables and re-enables the plugin.
+
+### 13.8 Security
+
+Plugin output is untrusted. Before any frame or notice renders plugin text,
+the host drops C0/C1 controls (including ESC and DEL), BiDi overrides/isolates
+(U+202A–U+202E, U+2066–U+2069), line/paragraph separators (U+2028, U+2029),
+zero-width joiners/format characters (U+200B–U+200F, U+2060, U+FEFF), and
+format characters U+061C, U+180E, U+FFF9–U+FFFB. v1 action `message` strings,
+plugin action error notices, and effect warnings pass through the same
+sanitizer. Permissions remain disclosures, not an OS sandbox; `pane_launch`
+and all effects are host-mediated and validated as above.

@@ -203,6 +203,27 @@ pub enum PanelTarget {
         repo: std::path::PathBuf,
         action: SyncAction,
     },
+    /// One of Tab4's view selector titles (shown when several views exist).
+    PluginView { plugin_id: String, view_id: String },
+    /// A toolbar action of a v2 plugin view.
+    PluginToolbar {
+        plugin_id: String,
+        view_id: String,
+        action_id: String,
+    },
+    /// A row of a v2 plugin view; Enter/click runs its first action.
+    PluginRow {
+        plugin_id: String,
+        view_id: String,
+        row_id: String,
+    },
+    /// One action span on a v2 plugin view row (or its toolbar).
+    PluginAction {
+        plugin_id: String,
+        view_id: String,
+        row_id: Option<String>,
+        action_id: String,
+    },
 }
 
 /// What a toolbar icon asks for. Kept separate from `PanelTarget` so the
@@ -216,6 +237,8 @@ pub enum ToolbarAction {
     ViewFiles,
     /// Show Tab3: the Repository header for the focused terminal's repo.
     ViewGit,
+    /// Show Tab4: enabled plugin v2 views (only present when at least one is installed).
+    ViewPlugins,
     /// Create a new session with the configured layout (`explorer_session_new`).
     NewSession,
     /// Hide/show the panel the way `explorer_panel` does — the process
@@ -233,6 +256,7 @@ impl ToolbarAction {
             ToolbarAction::ViewTerminal
             | ToolbarAction::ViewFiles
             | ToolbarAction::ViewGit
+            | ToolbarAction::ViewPlugins
             | ToolbarAction::Refresh => None,
             ToolbarAction::NewSession => Some("explorer_session_new"),
             ToolbarAction::TogglePanel => Some("explorer_panel"),
@@ -462,6 +486,20 @@ pub(crate) fn with_painted_meta(
 /// white 2x1 PNGs so they match the native logo size; otherwise the 1-cell
 /// glyphs fall back at the same column positions. No filled box touches the
 /// selected glyph; the click target is the whole 3-column slot.
+pub const PLUGIN_TOOLBAR_ICON: &str = "\u{f12e}";
+
+/// The toolbar entries for a frame. The plugin tab exists only when at least
+/// one enabled v2 view is installed, and sits after the Git icon.
+pub(crate) fn toolbar_entries(show_plugins: bool) -> Vec<(&'static str, ToolbarAction)> {
+    let mut entries = Vec::with_capacity(TOOLBAR.len() + 1);
+    entries.extend_from_slice(&TOOLBAR[..3]);
+    if show_plugins {
+        entries.push((PLUGIN_TOOLBAR_ICON, ToolbarAction::ViewPlugins));
+    }
+    entries.extend_from_slice(&TOOLBAR[3..]);
+    entries
+}
+
 pub const TOOLBAR: &[(&str, ToolbarAction)] = &[
     // U+F120: terminal — the panel's own view, and the default.
     ("\u{f120}", ToolbarAction::ViewTerminal),
@@ -567,28 +605,34 @@ pub(crate) fn icon_for_view(view: PanelView) -> ToolbarAction {
         PanelView::Terminal => ToolbarAction::ViewTerminal,
         PanelView::Files => ToolbarAction::ViewFiles,
         PanelView::Git => ToolbarAction::ViewGit,
+        PanelView::Plugins => ToolbarAction::ViewPlugins,
     }
 }
 
-pub(crate) fn toolbar_row(
+pub(crate) fn toolbar_row_with(
     color: bool,
     view: PanelView,
     kitty_icons: bool,
+    show_plugins: bool,
 ) -> (String, Vec<(usize, usize, ToolbarAction)>) {
     let mut text = " ".repeat(TOOLBAR_LEADING_COLS);
     let mut spans = Vec::new();
     let selected = icon_for_view(view);
-    for (index, (glyph, action)) in TOOLBAR.iter().enumerate() {
+    let entries = toolbar_entries(show_plugins);
+    for (index, (glyph, action)) in entries.iter().enumerate() {
         if index > 0 {
             text.push_str(&" ".repeat(TOOLBAR_GAP_COLS));
         }
         let start = crate::render::visible_len(&text);
         let bright = *action == selected;
         text.push(' ');
-        if kitty_icons {
+        let asset_index = TOOLBAR
+            .iter()
+            .position(|(_, candidate)| candidate == action);
+        if kitty_icons && let Some(asset_index) = asset_index {
             // A 2-cell Kitty placeholder fills the glyph cell and its right
             // padding, so the 3-column slot and every click span stay put.
-            text.push_str(&crate::kitty::toolbar_placeholder(index, bright));
+            text.push_str(&crate::kitty::toolbar_placeholder(asset_index, bright));
         } else {
             // All icons use neutral white like the native window logos:
             // bright for the active view, dim for everything else. Padding
@@ -641,10 +685,28 @@ pub(crate) fn render_help_frame_with_logos(
     view: PanelView,
     kitty_icons: bool,
 ) -> PanelFrame {
+    render_help_frame_with_logos_and_plugins(
+        color,
+        rule_width,
+        height,
+        view,
+        kitty_icons,
+        view == PanelView::Plugins,
+    )
+}
+
+pub(crate) fn render_help_frame_with_logos_and_plugins(
+    color: bool,
+    rule_width: usize,
+    height: Option<usize>,
+    view: PanelView,
+    kitty_icons: bool,
+    show_plugins: bool,
+) -> PanelFrame {
     let width = rule_width.max(1);
     let mut lines: Vec<String> = Vec::new();
     let mut hits: Vec<HitRow> = Vec::new();
-    let (toolbar, spans) = toolbar_row(color, view, kitty_icons);
+    let (toolbar, spans) = toolbar_row_with(color, view, kitty_icons, show_plugins);
     lines.push(toolbar);
     for (start, end, action) in spans {
         hits.push(HitRow::span(0, start, end, PanelTarget::Toolbar { action }));
@@ -664,7 +726,21 @@ pub(crate) fn render_help_frame_with_logos(
         ("m", "menu for selected row"),
         ("Right-click", "row actions menu"),
     ];
-    for (key, description) in ROWS {
+    const PLUGIN_ROWS: &[(&str, &str)] = &[
+        ("↑/↓, j/k", "select a row"),
+        ("Enter", "run the row's first action"),
+        ("keys", "run an action bound to that key"),
+        ("m", "menu of all row actions"),
+        ("r", "refresh the view"),
+        ("PgUp/PgDn", "scroll the view"),
+        ("s / Esc", "close this help"),
+    ];
+    let rows = if view == PanelView::Plugins {
+        PLUGIN_ROWS
+    } else {
+        ROWS
+    };
+    for (key, description) in rows {
         let line = format!("  {key:<11} {description}");
         lines.push(cut_to(&line, width));
     }
@@ -798,7 +874,12 @@ pub(crate) fn render_panel_frame_with_logos_and_status(
 
     // The toolbar is the first line, always: it is the panel's own chrome,
     // not part of any section, so it stays put as sections come and go.
-    let (toolbar, spans) = toolbar_row(color, model.view, kitty_logos);
+    let (toolbar, spans) = toolbar_row_with(
+        color,
+        model.view,
+        kitty_logos,
+        model.plugin_views.has_views(),
+    );
     lines.push(toolbar);
     // One blank row below gives the header native-toolbar breathing room
     // (two terminal rows ≈ the sidebar's top button height).
@@ -841,6 +922,11 @@ pub(crate) fn render_panel_frame_with_logos_and_status(
             hover_content_row,
         );
         (content, content_hits)
+    } else if model.view == PanelView::Plugins {
+        let mut content = Vec::new();
+        let mut content_hits = Vec::new();
+        render_plugins(model, palette, rule_width, &mut content, &mut content_hits);
+        (content, content_hits)
     } else {
         workspace_content(
             model,
@@ -854,7 +940,7 @@ pub(crate) fn render_panel_frame_with_logos_and_status(
         )
     };
     // Tab2/Tab3 scroll their own content without the Tab1 shortcut footer;
-    // Tab3 still shows a failed open/action notice as a visible line.
+    // Tab3/Tab4 still show a failed open/action or plugin notice as a line.
     let footer = if matches!(model.view, PanelView::Git | PanelView::Files) {
         match status {
             Some(message) if model.view == PanelView::Git && !message.trim().is_empty() => {
@@ -3031,11 +3117,317 @@ fn panel_rel_time(now: i64, timestamp: i64) -> String {
     }
 }
 
-/// The file view's content area: the selected project's tree, or a clicked
-/// file's content in its place.
-///
-/// One row per tree entry, folders before files, each carrying its depth as
-/// indentation. A row is a click target: a directory folds, a file shows its
+fn badge_tone_code(tone: rex_explorer_plugin_api::ViewTone) -> &'static str {
+    use rex_explorer_plugin_api::ViewTone;
+    match tone {
+        ViewTone::Ok => "32",
+        ViewTone::Warn => "33",
+        ViewTone::Error => "31",
+        ViewTone::Muted => "2",
+        ViewTone::Accent => "35",
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_plugin_action_spans(
+    hits: &mut Vec<HitRow>,
+    line: &mut String,
+    col: &mut usize,
+    row_index: usize,
+    width: usize,
+    actions: &[rex_explorer_plugin_api::ViewAction],
+    plugin_id: &str,
+    view_id: &str,
+    row_id: Option<&str>,
+    color: bool,
+    theme: Theme,
+    toolbar: bool,
+) -> bool {
+    let mut any = false;
+    let mut first = true;
+    for action in actions {
+        if !first {
+            if *col + 3 >= width {
+                break;
+            }
+            line.push_str(&paint(color, "2", " · "));
+            *col += 3;
+        }
+        let label = crate::render::sanitize_plugin_text(&action.label);
+        if label.is_empty() {
+            continue;
+        }
+        let key = action
+            .key
+            .as_deref()
+            .map(crate::render::sanitize_plugin_text)
+            .filter(|key| !key.is_empty());
+        let text = match &key {
+            Some(key) => format!("{label} ({key})"),
+            None => label,
+        };
+        let budget = width.saturating_sub(*col);
+        if budget == 0 {
+            break;
+        }
+        let text = cut_to(&text, budget);
+        let len = crate::render::visible_len(&text);
+        if len == 0 {
+            break;
+        }
+        let start = *col;
+        *col += len;
+        line.push_str(&paint_code(color, theme, "36", &text));
+        let target = if toolbar {
+            PanelTarget::PluginToolbar {
+                plugin_id: plugin_id.to_string(),
+                view_id: view_id.to_string(),
+                action_id: action.id.clone(),
+            }
+        } else {
+            PanelTarget::PluginAction {
+                plugin_id: plugin_id.to_string(),
+                view_id: view_id.to_string(),
+                row_id: row_id.map(str::to_string),
+                action_id: action.id.clone(),
+            }
+        };
+        hits.push(HitRow::span(row_index, start, *col, target));
+        any = true;
+        first = false;
+    }
+    any
+}
+
+/// Render Tab4: a plugin v2 view. Every plugin-supplied string is sanitized
+/// before it reaches the frame; badges use the light/dark palette helpers.
+pub(crate) fn render_plugins(
+    model: &PanelModel,
+    palette: Palette,
+    rule_width: usize,
+    lines: &mut Vec<String>,
+    hits: &mut Vec<HitRow>,
+) {
+    let width = rule_width.max(1);
+    let color = palette.depth() != ColorDepth::None;
+    let theme = palette.theme();
+    let panel = &model.plugin_views;
+    if panel.views.is_empty() {
+        lines.push(paint(
+            color,
+            "2",
+            &cut_to("  No plugin views installed", width),
+        ));
+        return;
+    }
+    if panel.views.len() > 1 {
+        let row_index = lines.len();
+        let selected = panel.selected.unwrap_or(0);
+        let mut row = String::from("  ");
+        let mut col = 2usize;
+        for (index, installed) in panel.views.iter().enumerate() {
+            if index > 0 {
+                if col + 3 >= width {
+                    break;
+                }
+                row.push_str(&paint(color, "2", " · "));
+                col += 3;
+            }
+            let title = crate::render::sanitize_plugin_text(&installed.declaration.title);
+            let budget = width.saturating_sub(col);
+            if budget == 0 {
+                break;
+            }
+            let title = cut_to(&title, budget);
+            let len = crate::render::visible_len(&title);
+            if len == 0 {
+                break;
+            }
+            let start = col;
+            col += len;
+            if index == selected {
+                row.push_str(&paint_code(color, theme, "1;36", &title));
+            } else {
+                row.push_str(&paint(color, "2", &title));
+            }
+            hits.push(HitRow::span(
+                row_index,
+                start,
+                col,
+                PanelTarget::PluginView {
+                    plugin_id: installed.plugin_id.clone(),
+                    view_id: installed.declaration.id.clone(),
+                },
+            ));
+        }
+        lines.push(row);
+    }
+    let Some(installed) = panel.selected_view() else {
+        return;
+    };
+    let plugin_id = installed.plugin_id.clone();
+    let view_id = installed.declaration.id.clone();
+    let declaration_title = crate::render::sanitize_plugin_text(&installed.declaration.title);
+    let heading = |lines: &mut Vec<String>| {
+        lines.push(paint(
+            color,
+            "1",
+            &cut_to(&format!("  {declaration_title}"), width),
+        ));
+    };
+    let Some(entry) = &panel.entry else {
+        heading(lines);
+        lines.push(paint(color, "2", &cut_to("  loading…", width)));
+        return;
+    };
+    if let Some(reason) = &entry.stale {
+        let reason = crate::render::sanitize_plugin_text(reason);
+        let text = cut_to(&format!("  stale · {reason}"), width);
+        lines.push(paint_code(color, theme, "33", &text));
+    }
+    let Some(view) = &entry.view else {
+        heading(lines);
+        if entry.stale.is_none() {
+            lines.push(paint(color, "2", &cut_to("  loading…", width)));
+        }
+        return;
+    };
+    let view_title = crate::render::sanitize_plugin_text(&view.title);
+    lines.push(paint(
+        color,
+        "1",
+        &cut_to(&format!("  {view_title}"), width),
+    ));
+    if let Some(error) = &view.error_text {
+        let error = crate::render::sanitize_plugin_text(error);
+        let text = cut_to(&format!("  {error}"), width);
+        if !text.trim().is_empty() {
+            lines.push(paint_code(color, theme, "31", &text));
+        }
+    }
+    if !view.toolbar.is_empty() {
+        let row_index = lines.len();
+        let mut row = String::from("  ");
+        let mut col = 2usize;
+        let mut action_hits = Vec::new();
+        push_plugin_action_spans(
+            &mut action_hits,
+            &mut row,
+            &mut col,
+            row_index,
+            width,
+            &view.toolbar,
+            &plugin_id,
+            &view_id,
+            None,
+            color,
+            theme,
+            true,
+        );
+        if col > 2 {
+            lines.push(row);
+            hits.extend(action_hits);
+        }
+    }
+    let mut rendered_rows = 0usize;
+    for group in &view.groups {
+        if group.rows.is_empty() {
+            continue;
+        }
+        let group_title = crate::render::sanitize_plugin_text(&group.title);
+        lines.push(with_meta(
+            color,
+            section_header(color, &group_title),
+            &group.rows.len().to_string(),
+            width,
+        ));
+        for row in &group.rows {
+            rendered_rows += 1;
+            let row_index = lines.len();
+            let title = crate::render::sanitize_plugin_text(&row.title);
+            let title = cut_to(&title, width.saturating_sub(2));
+            let mut line = format!("  {}", paint(color, "1", &title));
+            let mut col = 2 + crate::render::visible_len(&title);
+            for badge in &row.badges {
+                let text = crate::render::sanitize_plugin_text(&badge.text);
+                if text.is_empty() {
+                    continue;
+                }
+                let text = cut_to(&text, width.saturating_sub(col).saturating_sub(3));
+                if text.is_empty() {
+                    continue;
+                }
+                let chip = format!("[{text}]");
+                let chip_len = crate::render::visible_len(&chip);
+                if col + 1 + chip_len > width {
+                    break;
+                }
+                line.push(' ');
+                line.push_str(&paint_code(
+                    color,
+                    theme,
+                    badge_tone_code(badge.tone),
+                    &chip,
+                ));
+                col += 1 + chip_len;
+            }
+            let row_span_end = col.max(1);
+            let mut action_hits = Vec::new();
+            let has_actions = if row.actions.is_empty() {
+                false
+            } else if col + 2 < width {
+                line.push_str("  ");
+                col += 2;
+                push_plugin_action_spans(
+                    &mut action_hits,
+                    &mut line,
+                    &mut col,
+                    row_index,
+                    width,
+                    &row.actions,
+                    &plugin_id,
+                    &view_id,
+                    Some(&row.id),
+                    color,
+                    theme,
+                    false,
+                )
+            } else {
+                false
+            };
+            let row_target = PanelTarget::PluginRow {
+                plugin_id: plugin_id.clone(),
+                view_id: view_id.clone(),
+                row_id: row.id.clone(),
+            };
+            if has_actions {
+                hits.push(HitRow::span(row_index, 0, row_span_end, row_target));
+            } else {
+                hits.push(HitRow::whole_row(row_index, row_target));
+            }
+            hits.extend(action_hits);
+            lines.push(line);
+            if let Some(subtitle) = &row.subtitle {
+                let subtitle = crate::render::sanitize_plugin_text(subtitle);
+                let subtitle = cut_to(&subtitle, width.saturating_sub(4));
+                if !subtitle.is_empty() {
+                    lines.push(paint(color, "2", &format!("    {subtitle}")));
+                }
+            }
+        }
+    }
+    if rendered_rows == 0
+        && let Some(text) = view
+            .empty_text
+            .as_deref()
+            .or_else(|| view.error_text.is_none().then_some("Nothing to show"))
+    {
+        let text = crate::render::sanitize_plugin_text(text);
+        lines.push(paint(color, "2", &cut_to(&format!("  {text}"), width)));
+    }
+}
+
+/// File tree and inline file content for Tab2: a fixed path header above the
 /// content. While a file is shown the tree is not drawn — the pane is ~40
 /// columns, and splitting it between a list and a file would leave neither
 /// readable; the file's own header names the folder to go back to.

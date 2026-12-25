@@ -419,25 +419,94 @@ struct ViewerLaunch<'a> {
     exe: &'a std::path::Path,
 }
 
+/// One `rex run` launch: argv is always passed after `--` as separate
+/// arguments, never interpolated into a shell.
+struct PaneLaunch<'a> {
+    rex: &'a str,
+    session: &'a str,
+    anchor: Option<&'a str>,
+    split: Option<&'a str>,
+    ratio: Option<&'a str>,
+    cwd: &'a std::path::Path,
+    label: &'a str,
+    argv: &'a [std::ffi::OsString],
+}
+
+fn launch_run_block(launch: &PaneLaunch<'_>) -> Option<String> {
+    let mut command = std::process::Command::new(launch.rex);
+    command.args([
+        "--autostart=false",
+        "-s",
+        launch.session,
+        "run",
+        "--json",
+        "--focus=false",
+        "--shell=none",
+    ]);
+    command.arg(format!("--label={}", launch.label));
+    if let Some(anchor) = launch.anchor {
+        command.args(["-b", anchor]);
+    }
+    if let Some(split) = launch.split {
+        command.args(["--split", split]);
+    }
+    if let Some(ratio) = launch.ratio {
+        command.args(["--ratio", ratio]);
+    }
+    command
+        .arg("-c")
+        .arg(launch.cwd)
+        .arg("--")
+        .args(launch.argv)
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| parse_run_block(&String::from_utf8_lossy(&output.stdout)))
+}
+
 fn launch_viewer_block(launch: &ViewerLaunch<'_>) -> Option<String> {
-    let args: Vec<std::ffi::OsString> = [
-        std::ffi::OsString::from("view"),
-        std::ffi::OsString::from("--diff"),
-        std::ffi::OsString::from("--root"),
+    let argv: Vec<std::ffi::OsString> = vec![
+        launch.exe.as_os_str().to_os_string(),
+        "view".into(),
+        "--diff".into(),
+        "--root".into(),
         launch.root.as_os_str().to_os_string(),
         launch.path.as_os_str().to_os_string(),
-    ]
-    .to_vec();
-    crate::rex_run::run_split_block(&crate::rex_run::SplitRun {
+    ];
+    launch_run_block(&PaneLaunch {
         rex: launch.rex,
         session: launch.session,
-        anchor: launch.anchor,
-        split: launch.split,
+        anchor: Some(launch.anchor),
+        split: Some(launch.split),
         ratio: Some(launch.ratio),
-        label: crate::viewer::VIEWER_LABEL,
         cwd: launch.root,
-        program: launch.exe,
-        args: &args,
+        label: crate::viewer::VIEWER_LABEL,
+        argv: &argv,
+    })
+}
+
+/// Launch a plugin-requested process (`run_in_pane` effect, `split`) beside
+/// the panel, as a split on the content side. `argv` is passed through
+/// verbatim; nothing is interpreted by a shell.
+pub(crate) fn launch_pane_split(
+    rex: &str,
+    session: &str,
+    panel_block: &str,
+    side: PanelSide,
+    cwd: &std::path::Path,
+    label: &str,
+    argv: &[String],
+) -> Option<String> {
+    let argv: Vec<std::ffi::OsString> = argv.iter().map(std::ffi::OsString::from).collect();
+    launch_run_block(&PaneLaunch {
+        rex,
+        session,
+        anchor: Some(panel_block),
+        split: Some(side.content_cli_split()),
+        ratio: Some("72"),
+        cwd,
+        label,
+        argv: &argv,
     })
 }
 

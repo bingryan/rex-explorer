@@ -46,6 +46,7 @@ pub fn default_capabilities() -> Capabilities {
         project_metadata: false,
         ui_contributions: true,
         lifecycle_hooks: false,
+        ..Default::default()
     }
 }
 

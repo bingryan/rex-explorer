@@ -90,6 +90,14 @@ impl Lifecycle {
         self.state = PluginState::Failed(reason.into());
     }
 
+    /// Failed -> Validated so a host may retry a crashed or timed-out plugin.
+    pub fn reset_to_validated(&mut self) -> Result<(), LifecycleError> {
+        self.transition(
+            PluginState::Validated,
+            matches!(self.state, PluginState::Failed(_)),
+        )
+    }
+
     fn transition(&mut self, to: PluginState, allowed: bool) -> Result<(), LifecycleError> {
         if allowed {
             self.state = to;

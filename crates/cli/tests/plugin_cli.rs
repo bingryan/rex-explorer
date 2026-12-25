@@ -95,7 +95,7 @@ fn incompatible_manifest(id: &str) -> String {
 id = "{id}"
 name = "Broken Integration"
 version = "0.1.0"
-api_version = "2"
+api_version = "3"
 
 [entrypoint]
 command = "rex-explorer-plugin-broken"
@@ -689,6 +689,99 @@ fn install_copies_plugin_directory_and_syncs_db() {
         .unwrap()
         .expect("installed row");
     assert_eq!(record.name, "Docker Integration");
+}
+
+#[test]
+fn install_and_enable_record_approved_env_passthrough_names() {
+    let home = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    let manifest = format!(
+        "env_passthrough = [\"GH_TOKEN\", \"GITHUB_TOKEN\"]\n{}",
+        valid_manifest("docker")
+    );
+    let src = write_plugin_source(source.path(), "docker-src", &manifest);
+    let out = run(home.path(), &["plugin", "install", src.to_str().unwrap()]);
+    assert!(out.success, "install exits 0: {}", out.stderr);
+
+    let approved = |home: &Path| -> Vec<String> {
+        let db = rex_explorer_storage::Database::open(&db_path(home)).unwrap();
+        let raw = db
+            .plugin_settings_repo()
+            .get("docker", "env_passthrough_approved")
+            .unwrap()
+            .expect("approved list recorded");
+        serde_json::from_str(&raw).unwrap()
+    };
+    assert_eq!(approved(home.path()), ["GH_TOKEN", "GITHUB_TOKEN"]);
+
+    // A manifest edit adds a new name; it is not approved until enable.
+    let installed = plugins_root(home.path()).join("docker/plugin.toml");
+    let edited = std::fs::read_to_string(&installed).unwrap().replace(
+        "env_passthrough = [\"GH_TOKEN\", \"GITHUB_TOKEN\"]",
+        "env_passthrough = [\"GH_TOKEN\", \"NEW_TOKEN\"]",
+    );
+    std::fs::write(&installed, edited).unwrap();
+    assert_eq!(approved(home.path()), ["GH_TOKEN", "GITHUB_TOKEN"]);
+
+    let disabled = run(home.path(), &["plugin", "disable", "docker"]);
+    assert!(disabled.success, "disable: {}", disabled.stderr);
+    assert_eq!(
+        approved(home.path()),
+        ["GH_TOKEN", "GITHUB_TOKEN"],
+        "disable does not approve changed names"
+    );
+    let enabled = run(home.path(), &["plugin", "enable", "docker"]);
+    assert!(enabled.success, "enable: {}", enabled.stderr);
+    assert_eq!(
+        approved(home.path()),
+        ["GH_TOKEN", "NEW_TOKEN"],
+        "re-enable re-approves the manifest's current list"
+    );
+}
+
+#[test]
+fn enable_prints_approved_env_passthrough_names() {
+    let home = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    let manifest = format!(
+        "env_passthrough = [\"GH_TOKEN\", \"GITHUB_TOKEN\"]\n{}",
+        valid_manifest("docker")
+    );
+    let src = write_plugin_source(source.path(), "docker-src", &manifest);
+    let installed = run(home.path(), &["plugin", "install", src.to_str().unwrap()]);
+    assert!(installed.success, "install: {}", installed.stderr);
+
+    let disabled = run(home.path(), &["plugin", "disable", "docker"]);
+    assert!(disabled.success, "disable: {}", disabled.stderr);
+    assert!(!disabled.stdout.contains("env_passthrough:"));
+
+    let installed_manifest = plugins_root(home.path()).join("docker/plugin.toml");
+    let edited = std::fs::read_to_string(&installed_manifest)
+        .unwrap()
+        .replace(
+            "env_passthrough = [\"GH_TOKEN\", \"GITHUB_TOKEN\"]",
+            "env_passthrough = [\"GH_TOKEN\", \"NEW_TOKEN\"]",
+        );
+    std::fs::write(&installed_manifest, edited).unwrap();
+
+    let enabled = run(home.path(), &["plugin", "enable", "docker"]);
+    assert!(enabled.success, "enable: {}", enabled.stderr);
+    assert_eq!(
+        enabled.stdout.lines().collect::<Vec<_>>(),
+        ["enabled: docker", "env_passthrough: GH_TOKEN, NEW_TOKEN"],
+        "enable discloses the names it approves: {:?}",
+        enabled.stdout
+    );
+    let db = rex_explorer_storage::Database::open(&db_path(home.path())).unwrap();
+    let raw = db
+        .plugin_settings_repo()
+        .get("docker", "env_passthrough_approved")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Vec<String>>(&raw).unwrap(),
+        ["GH_TOKEN", "NEW_TOKEN"]
+    );
 }
 
 #[test]

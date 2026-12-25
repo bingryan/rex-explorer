@@ -11,6 +11,7 @@
 use std::path::PathBuf;
 
 use rex_explorer_core::registry::Registry;
+use rex_explorer_plugin_api::view::{MAX_ACTION_CHOICES, is_valid_view_id};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -285,7 +286,7 @@ pub(crate) fn worktree_menu_items(removable: bool) -> Vec<PickItem> {
     items
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum NativeMenuJob {
     Project {
         id: Uuid,
@@ -313,6 +314,20 @@ pub(crate) enum NativeMenuJob {
         repo_root: PathBuf,
         index: usize,
         sha: String,
+    },
+    /// `m` on a Tab4 plugin row: list every action of that row.
+    PluginRowMenu {
+        plugin_id: String,
+        view_id: String,
+        row_id: String,
+        actions: Vec<rex_explorer_plugin_api::ViewAction>,
+    },
+    /// Dialogs a view action asks for before it runs (choices, input, confirm).
+    PluginActionDialog {
+        plugin_id: String,
+        view_id: String,
+        row_id: Option<String>,
+        action: rex_explorer_plugin_api::ViewAction,
     },
 }
 
@@ -361,15 +376,35 @@ pub(crate) enum StashMenuEffect {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum NativeMenuEffect {
     Project(ProjectMenuEffect),
     Worktree(WorktreeMenuEffect),
     Branch(BranchMenuEffect),
     Stash(StashMenuEffect),
+    /// `m` picked an action from a plugin row menu.
+    PluginActionChosen {
+        plugin_id: String,
+        view_id: String,
+        row_id: Option<String>,
+        action_id: String,
+        /// Full action carried from the view it was chosen in, so a view
+        /// switch cannot substitute another action or skip its confirm.
+        action: rex_explorer_plugin_api::ViewAction,
+    },
+    /// Dialogs-before-execute finished; run the action with these values.
+    PluginActionArgs {
+        plugin_id: String,
+        view_id: String,
+        row_id: Option<String>,
+        action_id: String,
+        input_value: Option<String>,
+        choice_id: Option<String>,
+        action: rex_explorer_plugin_api::ViewAction,
+    },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct NativeMenuCompletion {
     pub(crate) effect: Option<NativeMenuEffect>,
     pub(crate) notice: Option<String>,
@@ -812,6 +847,175 @@ fn project_by_id(registry: &Registry, id: Uuid) -> Option<Project> {
     registry.get(id).ok()
 }
 
+/// `m` / right-click on a Tab4 plugin row opens a native picker listing the
+/// row's actions.
+pub(crate) fn plugin_row_menu_job_for_target(
+    target: &PanelTarget,
+    model: &PanelModel,
+) -> Option<NativeMenuJob> {
+    let (plugin_id, view_id, row_id) = match target {
+        PanelTarget::PluginRow {
+            plugin_id,
+            view_id,
+            row_id,
+        } => (plugin_id.clone(), view_id.clone(), row_id.clone()),
+        PanelTarget::PluginAction {
+            plugin_id,
+            view_id,
+            row_id: Some(row_id),
+            ..
+        } => (plugin_id.clone(), view_id.clone(), row_id.clone()),
+        _ => return None,
+    };
+    let actions = plugin_row(&model.plugin_views, &row_id)?.actions.clone();
+    if actions.is_empty() {
+        return None;
+    }
+    Some(NativeMenuJob::PluginRowMenu {
+        plugin_id,
+        view_id,
+        row_id,
+        actions,
+    })
+}
+
+fn plugin_row_menu_completion(
+    tracker: &crate::rex_do::ActiveDialog,
+    bin: &str,
+    session: &str,
+    plugin_id: String,
+    view_id: String,
+    row_id: String,
+    actions: Vec<rex_explorer_plugin_api::ViewAction>,
+) -> NativeMenuCompletion {
+    let mut items: Vec<PickItem> = actions
+        .iter()
+        .map(|action| {
+            let title = crate::render::sanitize_plugin_text(&action.label);
+            let title = if title.trim().is_empty() {
+                action.id.clone()
+            } else {
+                title
+            };
+            let destructive = action.confirm.as_ref().is_some_and(|c| c.danger);
+            PickItem {
+                id: action.id.clone(),
+                title,
+                icon: None,
+                destructive,
+            }
+        })
+        .collect();
+    items.push(PickItem::plain("__cancel", "Cancel"));
+    let chosen = match run_pick(tracker, bin, session, "Row actions", "", &items) {
+        Ok(Some(choice)) => choice,
+        Ok(None) => return NativeMenuCompletion::empty(),
+        Err(failure) => return dialog_failure_completion(failure),
+    };
+    let Some(action) = actions
+        .iter()
+        .find(|action| action.id == chosen && action.id != "__cancel")
+        .cloned()
+    else {
+        return NativeMenuCompletion::empty();
+    };
+    NativeMenuCompletion::effect(NativeMenuEffect::PluginActionChosen {
+        plugin_id,
+        view_id,
+        row_id: Some(row_id),
+        action_id: chosen,
+        action,
+    })
+}
+
+fn plugin_action_dialog_completion(
+    tracker: &crate::rex_do::ActiveDialog,
+    bin: &str,
+    session: &str,
+    plugin_id: String,
+    view_id: String,
+    row_id: Option<String>,
+    action: rex_explorer_plugin_api::ViewAction,
+) -> NativeMenuCompletion {
+    let mut choice_id = None;
+    let mut input_value = None;
+    if let Some(choices) = &action.choices {
+        let valid: Vec<&rex_explorer_plugin_api::ActionChoice> = choices
+            .iter()
+            .filter(|choice| is_valid_view_id(&choice.id))
+            .take(MAX_ACTION_CHOICES)
+            .collect();
+        let items: Vec<PickItem> = valid
+            .iter()
+            .map(|choice| {
+                let title = crate::render::sanitize_plugin_text(&choice.label);
+                let title = if title.trim().is_empty() {
+                    choice.id.clone()
+                } else {
+                    title
+                };
+                PickItem::plain(&choice.id, &title)
+            })
+            .collect();
+        if items.is_empty() {
+            return NativeMenuCompletion::empty();
+        }
+        let title = crate::render::sanitize_plugin_text(&action.label);
+        match run_pick(tracker, bin, session, &title, "", &items) {
+            Ok(Some(choice)) if valid.iter().any(|item| item.id == choice) => {
+                choice_id = Some(choice);
+            }
+            Ok(_) => return NativeMenuCompletion::empty(),
+            Err(failure) => return dialog_failure_completion(failure),
+        }
+    }
+    if let Some(input) = &action.input {
+        let prompt = crate::render::sanitize_plugin_text(&input.prompt);
+        let default = input
+            .default
+            .as_deref()
+            .map(crate::render::sanitize_plugin_text)
+            .unwrap_or_default();
+        match run_input(tracker, bin, session, &prompt, &default) {
+            Ok(Some(text)) => input_value = Some(text),
+            Ok(None) => return NativeMenuCompletion::empty(),
+            Err(failure) => return dialog_failure_completion(failure),
+        }
+    }
+    if let Some(confirm) = &action.confirm {
+        let title = crate::render::sanitize_plugin_text(&confirm.title);
+        let detail = crate::render::sanitize_plugin_text(&confirm.detail);
+        let label = crate::render::sanitize_plugin_text(&action.label);
+        let confirm_label = if label.trim().is_empty() {
+            "Confirm".to_string()
+        } else {
+            label
+        };
+        match run_confirm(
+            tracker,
+            bin,
+            session,
+            &title,
+            &detail,
+            &confirm_label,
+            confirm.danger,
+        ) {
+            Ok(true) => {}
+            Ok(false) => return NativeMenuCompletion::empty(),
+            Err(failure) => return dialog_failure_completion(failure),
+        }
+    }
+    NativeMenuCompletion::effect(NativeMenuEffect::PluginActionArgs {
+        plugin_id,
+        view_id,
+        row_id,
+        action_id: action.id.clone(),
+        input_value,
+        choice_id,
+        action,
+    })
+}
+
 /// Run one menu job with an explicit Rex binary (test seam).
 #[cfg(test)]
 pub(crate) fn run_native_menu_job_with_bin(
@@ -862,6 +1066,20 @@ fn run_native_menu_job_tracked(
             index,
             sha,
         } => stash_menu_completion(tracker, bin, session, repo_root, index, sha),
+        NativeMenuJob::PluginRowMenu {
+            plugin_id,
+            view_id,
+            row_id,
+            actions,
+        } => plugin_row_menu_completion(tracker, bin, session, plugin_id, view_id, row_id, actions),
+        NativeMenuJob::PluginActionDialog {
+            plugin_id,
+            view_id,
+            row_id,
+            action,
+        } => plugin_action_dialog_completion(
+            tracker, bin, session, plugin_id, view_id, row_id, action,
+        ),
     }
 }
 

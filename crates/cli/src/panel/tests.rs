@@ -87,6 +87,7 @@ fn light_appearance_snapshot_adapts_icons_and_has_no_bright_white() {
             ..FileTree::default()
         },
         git: GitHeader::default(),
+        plugin_views: PluginViewPanel::default(),
     };
     let dark = {
         let _guard = AppearanceEnvGuard::set(None);
@@ -153,6 +154,7 @@ fn light_tab1_snapshot_has_no_white_payload_ids_or_white_sgr() {
         view: PanelView::Terminal,
         files: FileTree::default(),
         git: GitHeader::default(),
+        plugin_views: PluginViewPanel::default(),
     };
     let palette = crate::git_palette::Palette::from_enabled(true)
         .with_theme(crate::appearance::Theme::LIGHT_WHITE);
@@ -624,6 +626,7 @@ fn agent_tree_uses_rounded_branches_and_dim_guides() {
         view: PanelView::Terminal,
         files: FileTree::default(),
         git: GitHeader::default(),
+        plugin_views: PluginViewPanel::default(),
     };
     let frame = render_panel_frame(&model, false, 72, &HashSet::new());
     let agents = frame
@@ -697,6 +700,7 @@ fn live_model(blocks: Vec<PanelBlock>) -> PanelModel {
         view: PanelView::Terminal,
         files: FileTree::default(),
         git: GitHeader::default(),
+        plugin_views: PluginViewPanel::default(),
     }
 }
 
@@ -1139,6 +1143,7 @@ fn custom_window_label_wins_over_terminal_title_in_spaces() {
         view: PanelView::Terminal,
         files: FileTree::default(),
         git: GitHeader::default(),
+        plugin_views: PluginViewPanel::default(),
     };
     let frame = render_panel_frame(&model, false, 56, &HashSet::new()).text;
     let spaces = frame.split("AGENTS").next().expect("spaces section");
@@ -1189,6 +1194,7 @@ fn spaces_tabs_hang_off_the_session_with_tree_branches() {
         view: PanelView::Terminal,
         files: FileTree::default(),
         git: GitHeader::default(),
+        plugin_views: PluginViewPanel::default(),
     };
     let frame = render_panel_frame(&model, false, 56, &HashSet::new()).text;
     let spaces = frame.split("AGENTS").next().expect("spaces section");
@@ -1260,6 +1266,7 @@ fn snapshot_keeps_raw_statuses_and_project_details() {
         view: PanelView::default(),
         files: FileTree::default(),
         git: GitHeader::default(),
+        plugin_views: PluginViewPanel::default(),
     };
     let snapshot = panel_snapshot(&model, Some("session:a"));
     assert_eq!(snapshot["version"], 1);
@@ -2346,6 +2353,7 @@ fn transient_action_notice_replaces_the_footer_line() {
         view: PanelView::Terminal,
         files: FileTree::default(),
         git: GitHeader::default(),
+        plugin_views: PluginViewPanel::default(),
     };
     let frame = render_panel_frame_with_logos_and_status(
         &model,
@@ -2672,6 +2680,7 @@ fn render_never_draws_a_sidebar_menu_box() {
         view: PanelView::Terminal,
         files: FileTree::default(),
         git: GitHeader::default(),
+        plugin_views: PluginViewPanel::default(),
     };
     let frame = render_panel_frame(&model, false, 60, &HashSet::new());
     assert!(!frame.text.contains("Actions ·"), "{}", frame.text);
@@ -2708,6 +2717,7 @@ fn project_menu_job_for_target_maps_project_and_repository_rows() {
         view: PanelView::Terminal,
         files: FileTree::default(),
         git: GitHeader::default(),
+        plugin_views: PluginViewPanel::default(),
     };
     for target in [
         PanelTarget::SelectProject {
@@ -4791,7 +4801,7 @@ fn tab3_toolbar_places_the_git_icon_after_files() {
         .expect("git icon");
     assert_eq!(git, files + 1, "git icon follows Files");
     assert_eq!(TOOLBAR[git].0, "\u{e702}");
-    let (row, spans) = toolbar_row(false, PanelView::Git, false);
+    let (row, spans) = toolbar_row_with(false, PanelView::Git, false, false);
     assert!(row.contains("\u{e702}"), "{row}");
     assert!(
         spans
@@ -6062,6 +6072,7 @@ fn files_panel_model(root: std::path::PathBuf, expanded: &HashSet<String>) -> Pa
         view: PanelView::Files,
         files: build_file_tree(root, expanded),
         git: GitHeader::default(),
+        plugin_views: PluginViewPanel::default(),
     }
 }
 
@@ -6704,6 +6715,7 @@ fn files_size_is_hidden_on_deep_rows_when_the_name_has_fewer_than_four_cells() {
             dim_ignored: true,
         },
         git: GitHeader::default(),
+        plugin_views: PluginViewPanel::default(),
     };
     let frame = render_panel_frame(&model, false, 30, &HashSet::new());
     let plain = strip_panel_ansi(&frame.text);
@@ -6724,4 +6736,779 @@ fn files_size_is_hidden_on_deep_rows_when_the_name_has_fewer_than_four_cells() {
         !deep.contains("4.2K"),
         "deep row hides the size so the name survives: {deep:?}"
     );
+}
+
+fn installed_view(
+    plugin_id: &str,
+    id: &str,
+    title: &str,
+) -> rex_explorer_plugin_api::InstalledView {
+    rex_explorer_plugin_api::InstalledView {
+        plugin_id: plugin_id.to_string(),
+        declaration: rex_explorer_plugin_api::ViewDeclaration {
+            id: id.to_string(),
+            title: title.to_string(),
+            refresh_secs: 60,
+        },
+    }
+}
+
+fn plugin_action(id: &str, label: &str) -> rex_explorer_plugin_api::ViewAction {
+    rex_explorer_plugin_api::ViewAction {
+        id: id.to_string(),
+        label: label.to_string(),
+        key: None,
+        confirm: None,
+        input: None,
+        choices: None,
+    }
+}
+
+fn plugin_row_model(view: rex_explorer_plugin_api::View, stale: Option<&str>) -> PanelModel {
+    let mut model = live_model(Vec::new());
+    model.view = PanelView::Plugins;
+    model.plugin_views = PluginViewPanel {
+        views: vec![installed_view("gh", &view.id, "Pull Requests")],
+        selected: Some(0),
+        entry: Some(ViewEntry {
+            view: Some(view),
+            stale: stale.map(str::to_string),
+            fetched_at: None,
+        }),
+    };
+    model
+}
+
+#[test]
+fn tab4_toolbar_icon_is_hidden_without_v2_views_and_shown_with_them() {
+    let plain = live_model(Vec::new());
+    let frame = render_panel_frame(&plain, false, 80, &HashSet::new());
+    assert!(
+        !frame.hits.iter().any(|hit| hit.target
+            == PanelTarget::Toolbar {
+                action: ToolbarAction::ViewPlugins
+            }),
+        "Tab4 must be hidden with no v2 views"
+    );
+    assert_eq!(
+        frame
+            .hits
+            .iter()
+            .filter(|hit| matches!(hit.target, PanelTarget::Toolbar { .. }))
+            .count(),
+        TOOLBAR.len()
+    );
+
+    let mut with_view = live_model(Vec::new());
+    with_view.plugin_views.views = vec![installed_view("gh", "gh.prs", "Pull Requests")];
+    let frame = render_panel_frame(&with_view, false, 80, &HashSet::new());
+    assert!(
+        frame
+            .text
+            .lines()
+            .next()
+            .unwrap()
+            .contains(PLUGIN_TOOLBAR_ICON),
+        "{}",
+        frame.text
+    );
+    assert!(frame.hits.iter().any(|hit| hit.target
+        == PanelTarget::Toolbar {
+            action: ToolbarAction::ViewPlugins
+        }));
+}
+
+#[test]
+fn tab4_renders_rows_badges_actions_with_hit_targets_and_keyboard_entries() {
+    let mut open_action = plugin_action("open", "Open in browser");
+    open_action.key = Some("o".to_string());
+    let mut merge_action = plugin_action("merge", "Merge");
+    merge_action.confirm = Some(rex_explorer_plugin_api::ActionConfirm {
+        title: "Merge PR?".to_string(),
+        detail: "Squash and merge".to_string(),
+        danger: true,
+    });
+    let mut refresh = plugin_action("refresh", "Refresh");
+    refresh.key = Some("R".to_string());
+    let view = rex_explorer_plugin_api::View {
+        id: "gh.prs".to_string(),
+        title: "Pull Requests".to_string(),
+        toolbar: vec![refresh],
+        groups: vec![rex_explorer_plugin_api::ViewGroup {
+            id: "open".to_string(),
+            title: "Open".to_string(),
+            rows: vec![
+                rex_explorer_plugin_api::ViewRow {
+                    id: "r1".to_string(),
+                    title: "Fix the thing".to_string(),
+                    subtitle: Some("#1 · alice".to_string()),
+                    badges: vec![
+                        rex_explorer_plugin_api::ViewBadge {
+                            text: "ready".to_string(),
+                            tone: rex_explorer_plugin_api::ViewTone::Ok,
+                        },
+                        rex_explorer_plugin_api::ViewBadge {
+                            text: "wip".to_string(),
+                            tone: rex_explorer_plugin_api::ViewTone::Warn,
+                        },
+                    ],
+                    actions: vec![open_action, merge_action],
+                },
+                rex_explorer_plugin_api::ViewRow {
+                    id: "r2".to_string(),
+                    title: "No actions row".to_string(),
+                    subtitle: None,
+                    badges: Vec::new(),
+                    actions: Vec::new(),
+                },
+            ],
+        }],
+        empty_text: Some("Nothing to review".to_string()),
+        error_text: None,
+    };
+    let model = plugin_row_model(view, None);
+    let frame = render_panel_frame(&model, false, 80, &HashSet::new());
+    let text = &frame.text;
+    assert!(text.contains("Pull Requests"), "{text}");
+    assert!(text.contains("Fix the thing"), "{text}");
+    assert!(text.contains("#1 · alice"), "{text}");
+    assert!(text.contains("[ready]") && text.contains("[wip]"), "{text}");
+    assert!(text.contains("Open in browser (o)"), "{text}");
+    assert!(text.contains("Refresh (R)"), "{text}");
+
+    // Row hit resolves to PluginRow on title columns; action spans resolve to
+    // PluginAction; toolbar action resolves to PluginToolbar.
+    let row_hit = frame
+        .hits
+        .iter()
+        .find(|hit| {
+            matches!(
+                &hit.target,
+                PanelTarget::PluginRow { row_id, .. } if row_id == "r1"
+            )
+        })
+        .expect("row hit");
+    assert_eq!(
+        hit_at(&frame, row_hit.row, 4),
+        Some(&PanelTarget::PluginRow {
+            plugin_id: "gh".to_string(),
+            view_id: "gh.prs".to_string(),
+            row_id: "r1".to_string(),
+        })
+    );
+    let open_target = PanelTarget::PluginAction {
+        plugin_id: "gh".to_string(),
+        view_id: "gh.prs".to_string(),
+        row_id: Some("r1".to_string()),
+        action_id: "open".to_string(),
+    };
+    let click = click_for_target(&frame, &open_target).expect("action click");
+    assert_eq!(hit_at(&frame, click.row, click.col), Some(&open_target));
+    let toolbar_target = PanelTarget::PluginToolbar {
+        plugin_id: "gh".to_string(),
+        view_id: "gh.prs".to_string(),
+        action_id: "refresh".to_string(),
+    };
+    let click = click_for_target(&frame, &toolbar_target).expect("toolbar click");
+    assert_eq!(hit_at(&frame, click.row, click.col), Some(&toolbar_target));
+
+    // Keyboard rows select rows (not action spans), including the second row.
+    let entries = selectable_entries(&frame);
+    let row_targets: Vec<&PanelTarget> = entries
+        .iter()
+        .map(|(_, _, target)| target)
+        .filter(|target| matches!(target, PanelTarget::PluginRow { .. }))
+        .collect();
+    assert_eq!(row_targets.len(), 2, "{entries:?}");
+    assert!(
+        row_targets.iter().any(
+            |target| matches!(target, PanelTarget::PluginRow { row_id, .. } if row_id == "r2")
+        )
+    );
+}
+
+#[test]
+fn tab4_multiple_views_render_a_clickable_selector() {
+    let view = rex_explorer_plugin_api::View {
+        id: "gh.issues".to_string(),
+        title: "Issues".to_string(),
+        toolbar: Vec::new(),
+        groups: Vec::new(),
+        empty_text: Some("No issues".to_string()),
+        error_text: None,
+    };
+    let mut model = plugin_row_model(view, None);
+    model.plugin_views.views = vec![
+        installed_view("gh", "gh.prs", "Pull Requests"),
+        installed_view("gh", "gh.issues", "Issues"),
+    ];
+    model.plugin_views.selected = Some(1);
+    let frame = render_panel_frame(&model, false, 80, &HashSet::new());
+    assert!(frame.text.contains("Pull Requests") && frame.text.contains("Issues"));
+    assert!(frame.text.contains("No issues"), "{}", frame.text);
+    let target = PanelTarget::PluginView {
+        plugin_id: "gh".to_string(),
+        view_id: "gh.prs".to_string(),
+    };
+    let click = click_for_target(&frame, &target).expect("selector click");
+    assert_eq!(hit_at(&frame, click.row, click.col), Some(&target));
+}
+
+#[test]
+fn tab4_stale_line_keeps_rows_and_sanitizes_plugin_text() {
+    let view = rex_explorer_plugin_api::View {
+        id: "gh.prs".to_string(),
+        title: "Evil \u{1b}[31mtitle\u{202e}".to_string(),
+        toolbar: Vec::new(),
+        groups: vec![rex_explorer_plugin_api::ViewGroup {
+            id: "g".to_string(),
+            title: "Group\u{2066}".to_string(),
+            rows: vec![rex_explorer_plugin_api::ViewRow {
+                id: "r1".to_string(),
+                title: "Row \u{1b}]0;pwn\u{7}".to_string(),
+                subtitle: None,
+                badges: Vec::new(),
+                actions: Vec::new(),
+            }],
+        }],
+        empty_text: None,
+        error_text: None,
+    };
+    let model = plugin_row_model(view, Some("timed out"));
+    let frame = render_panel_frame(&model, false, 80, &HashSet::new());
+    let text = &frame.text;
+    assert!(text.contains("stale · timed out"), "{text}");
+    assert!(
+        text.contains("Row ]0;pwn"),
+        "rows stay after a failure: {text}"
+    );
+    assert!(!text.contains('\u{1b}'), "no ESC survives: {text:?}");
+    assert!(!text.contains('\u{202e}'));
+    assert!(!text.contains('\u{2066}'));
+    assert!(!text.contains('\u{7}'));
+}
+
+#[test]
+fn tab4_action_keys_and_row_menu_lookup() {
+    let mut open_action = plugin_action("open", "Open");
+    open_action.key = Some("o".to_string());
+    let mut merge_action = plugin_action("merge", "Merge");
+    merge_action.confirm = Some(rex_explorer_plugin_api::ActionConfirm {
+        title: "Merge?".to_string(),
+        detail: String::new(),
+        danger: true,
+    });
+    let mut refresh = plugin_action("refresh", "Refresh");
+    refresh.key = Some("R".to_string());
+    let view = rex_explorer_plugin_api::View {
+        id: "gh.prs".to_string(),
+        title: "PRs".to_string(),
+        toolbar: vec![refresh],
+        groups: vec![rex_explorer_plugin_api::ViewGroup {
+            id: "g".to_string(),
+            title: "Open".to_string(),
+            rows: vec![rex_explorer_plugin_api::ViewRow {
+                id: "r1".to_string(),
+                title: "Row".to_string(),
+                subtitle: None,
+                badges: Vec::new(),
+                actions: vec![open_action, merge_action],
+            }],
+        }],
+        empty_text: None,
+        error_text: None,
+    };
+    let model = plugin_row_model(view, None);
+    assert_eq!(
+        plugin_action_for_key(&model.plugin_views, Some("r1"), 'o'),
+        Some(PanelTarget::PluginAction {
+            plugin_id: "gh".to_string(),
+            view_id: "gh.prs".to_string(),
+            row_id: Some("r1".to_string()),
+            action_id: "open".to_string(),
+        })
+    );
+    assert_eq!(
+        plugin_action_for_key(&model.plugin_views, None, 'R'),
+        Some(PanelTarget::PluginToolbar {
+            plugin_id: "gh".to_string(),
+            view_id: "gh.prs".to_string(),
+            action_id: "refresh".to_string(),
+        })
+    );
+    assert_eq!(
+        plugin_action_for_key(&model.plugin_views, Some("r1"), 'z'),
+        None
+    );
+    assert_eq!(plugin_action_for_key(&model.plugin_views, None, 'o'), None);
+
+    let row_target = PanelTarget::PluginRow {
+        plugin_id: "gh".to_string(),
+        view_id: "gh.prs".to_string(),
+        row_id: "r1".to_string(),
+    };
+    match plugin_row_menu_job_for_target(&row_target, &model) {
+        Some(NativeMenuJob::PluginRowMenu {
+            actions, row_id, ..
+        }) => {
+            assert_eq!(row_id, "r1");
+            assert_eq!(actions.len(), 2);
+            assert!(actions[1].confirm.as_ref().unwrap().danger);
+        }
+        other => panic!("expected row menu job, got {other:?}"),
+    }
+    assert!(
+        plugin_row_menu_job_for_target(
+            &PanelTarget::PluginView {
+                plugin_id: "gh".to_string(),
+                view_id: "gh.prs".to_string(),
+            },
+            &model
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn tab4_dialogs_before_execute_run_choices_input_and_confirm_in_order() {
+    let (registry, _registry_dir) = test_panel_registry();
+    let rex_dir = tempfile::tempdir().unwrap();
+    let bin = menu_rex_script(rex_dir.path());
+    std::fs::write(rex_dir.path().join("pick"), r#"{"id":"squash"}"#).unwrap();
+    std::fs::write(rex_dir.path().join("input"), r#"{"text":"lgtm"}"#).unwrap();
+    std::fs::write(rex_dir.path().join("confirm"), r#"{"confirmed":true}"#).unwrap();
+    let action = rex_explorer_plugin_api::ViewAction {
+        id: "merge".to_string(),
+        label: "Merge PR".to_string(),
+        key: None,
+        confirm: Some(rex_explorer_plugin_api::ActionConfirm {
+            title: "Merge PR?".to_string(),
+            detail: "Squash and merge".to_string(),
+            danger: true,
+        }),
+        input: Some(rex_explorer_plugin_api::ActionInput {
+            prompt: "Merge message".to_string(),
+            default: Some("lgtm".to_string()),
+        }),
+        choices: Some(vec![
+            rex_explorer_plugin_api::ActionChoice {
+                id: "squash".to_string(),
+                label: "Squash".to_string(),
+            },
+            rex_explorer_plugin_api::ActionChoice {
+                id: "rebase".to_string(),
+                label: "Rebase".to_string(),
+            },
+        ]),
+    };
+    let done = run_native_menu_job_with_bin(
+        &registry,
+        bin.to_str().unwrap(),
+        Some("session:s"),
+        NativeMenuJob::PluginActionDialog {
+            plugin_id: "gh".to_string(),
+            view_id: "gh.prs".to_string(),
+            row_id: Some("r1".to_string()),
+            action: action.clone(),
+        },
+    );
+    assert_eq!(
+        done.effect,
+        Some(NativeMenuEffect::PluginActionArgs {
+            plugin_id: "gh".to_string(),
+            view_id: "gh.prs".to_string(),
+            row_id: Some("r1".to_string()),
+            action_id: "merge".to_string(),
+            input_value: Some("lgtm".to_string()),
+            choice_id: Some("squash".to_string()),
+            action: action.clone(),
+        })
+    );
+    let calls = std::fs::read_to_string(rex_dir.path().join("calls")).unwrap();
+    let pick = calls.find("explorer_pick").expect("pick called");
+    let input = calls.find("explorer_git_input").expect("input called");
+    let confirm = calls.find("explorer_git_confirm").expect("confirm called");
+    assert!(pick < input && input < confirm, "{calls}");
+
+    // Cancelling the confirm runs nothing.
+    std::fs::write(rex_dir.path().join("confirm"), r#"{"confirmed":false}"#).unwrap();
+    let cancelled = run_native_menu_job_with_bin(
+        &registry,
+        bin.to_str().unwrap(),
+        Some("session:s"),
+        NativeMenuJob::PluginActionDialog {
+            plugin_id: "gh".to_string(),
+            view_id: "gh.prs".to_string(),
+            row_id: Some("r1".to_string()),
+            action,
+        },
+    );
+    assert_eq!(cancelled.effect, None);
+
+    // A plain dialog-free row menu still returns the chosen action id.
+    std::fs::write(rex_dir.path().join("pick"), r#"{"id":"open"}"#).unwrap();
+    let chosen = run_native_menu_job_with_bin(
+        &registry,
+        bin.to_str().unwrap(),
+        Some("session:s"),
+        NativeMenuJob::PluginRowMenu {
+            plugin_id: "gh".to_string(),
+            view_id: "gh.prs".to_string(),
+            row_id: "r1".to_string(),
+            actions: vec![plugin_action("open", "Open")],
+        },
+    );
+    assert_eq!(
+        chosen.effect,
+        Some(NativeMenuEffect::PluginActionChosen {
+            plugin_id: "gh".to_string(),
+            view_id: "gh.prs".to_string(),
+            row_id: Some("r1".to_string()),
+            action_id: "open".to_string(),
+            action: plugin_action("open", "Open"),
+        })
+    );
+}
+
+#[test]
+fn plugin_action_error_and_warning_notices_are_sanitized() {
+    assert_eq!(
+        plugin_notice_text("merge failed \x1b[31mnow\u{2028}\u{061C}"),
+        "merge failed [31mnow"
+    );
+}
+
+#[test]
+fn tab4_error_text_is_shown_as_its_own_line_whenever_present() {
+    let view = rex_explorer_plugin_api::View {
+        id: "gh.prs".to_string(),
+        title: "Pull Requests".to_string(),
+        toolbar: Vec::new(),
+        groups: vec![rex_explorer_plugin_api::ViewGroup {
+            id: "g".to_string(),
+            title: "Open".to_string(),
+            rows: vec![rex_explorer_plugin_api::ViewRow {
+                id: "r1".to_string(),
+                title: "Row still visible".to_string(),
+                subtitle: None,
+                badges: Vec::new(),
+                actions: Vec::new(),
+            }],
+        }],
+        empty_text: Some("No rows".to_string()),
+        error_text: Some("Could not refresh \x1b[31mnow\u{2028}".to_string()),
+    };
+    let model = plugin_row_model(view, None);
+    let frame = render_panel_frame(&model, false, 80, &HashSet::new());
+    let text = &frame.text;
+    assert!(text.contains("Could not refresh [31mnow"), "{text}");
+    assert!(text.contains("Row still visible"), "{text}");
+    assert!(
+        !text.contains('\u{1b}') && !text.contains('\u{2028}'),
+        "{text:?}"
+    );
+
+    // Without rows, error_text replaces the generic "Nothing to show".
+    let empty = rex_explorer_plugin_api::View {
+        id: "gh.prs".to_string(),
+        title: "Pull Requests".to_string(),
+        toolbar: Vec::new(),
+        groups: Vec::new(),
+        empty_text: None,
+        error_text: Some("Unavailable".to_string()),
+    };
+    let model = plugin_row_model(empty, None);
+    let frame = render_panel_frame(&model, false, 80, &HashSet::new());
+    assert!(frame.text.contains("Unavailable"), "{}", frame.text);
+    assert!(!frame.text.contains("Nothing to show"), "{}", frame.text);
+}
+
+#[test]
+fn tab4_choices_validate_ids_cap_at_50_and_verify_the_pick() {
+    let (registry, _registry_dir) = test_panel_registry();
+    let rex_dir = tempfile::tempdir().unwrap();
+    let bin = menu_rex_script(rex_dir.path());
+    let run = |choices: Vec<rex_explorer_plugin_api::ActionChoice>, picked: &str| {
+        std::fs::write(
+            rex_dir.path().join("pick"),
+            format!(r#"{{"id":"{picked}"}}"#),
+        )
+        .unwrap();
+        let action = rex_explorer_plugin_api::ViewAction {
+            id: "merge".to_string(),
+            label: "Merge".to_string(),
+            key: None,
+            confirm: None,
+            input: None,
+            choices: Some(choices),
+        };
+        run_native_menu_job_with_bin(
+            &registry,
+            bin.to_str().unwrap(),
+            Some("session:s"),
+            NativeMenuJob::PluginActionDialog {
+                plugin_id: "gh".to_string(),
+                view_id: "gh.prs".to_string(),
+                row_id: None,
+                action,
+            },
+        )
+    };
+    let choice = |id: &str| rex_explorer_plugin_api::ActionChoice {
+        id: id.to_string(),
+        label: id.to_string(),
+    };
+
+    // Invalid choice ids never reach the picker.
+    let done = run(vec![choice("bad id!"), choice("squash")], "squash");
+    assert!(matches!(
+        &done.effect,
+        Some(NativeMenuEffect::PluginActionArgs {
+            choice_id: Some(id),
+            ..
+        }) if id == "squash"
+    ));
+    let calls = std::fs::read_to_string(rex_dir.path().join("calls")).unwrap();
+    assert!(!calls.contains("bad id!"), "{calls}");
+
+    // A picker reply outside the offered list is dropped.
+    let _ = std::fs::remove_file(rex_dir.path().join("calls"));
+    let done = run(vec![choice("squash")], "forged");
+    assert_eq!(done.effect, None);
+
+    // At most 50 choices are offered; a pick beyond the cap is not valid.
+    let _ = std::fs::remove_file(rex_dir.path().join("calls"));
+    let many: Vec<_> = (0..60).map(|i| choice(&format!("c{i}"))).collect();
+    let done = run(many.clone(), "c50");
+    assert_eq!(done.effect, None, "choice 50 is beyond the cap");
+    let calls = std::fs::read_to_string(rex_dir.path().join("calls")).unwrap();
+    assert!(calls.contains("c49"), "kept through the 50th choice");
+    assert!(!calls.contains("c50"), "offered list is capped: {calls}");
+    let done = run(many, "c49");
+    assert!(matches!(
+        &done.effect,
+        Some(NativeMenuEffect::PluginActionArgs {
+            choice_id: Some(id),
+            ..
+        }) if id == "c49"
+    ));
+}
+
+#[test]
+fn tab4_menu_action_is_bound_to_view_and_keeps_confirm() {
+    let (registry, _registry_dir) = test_panel_registry();
+    let rex_dir = tempfile::tempdir().unwrap();
+    let bin = menu_rex_script(rex_dir.path());
+    std::fs::write(rex_dir.path().join("pick"), r#"{"id":"merge"}"#).unwrap();
+    let mut action = plugin_action("merge", "Merge");
+    action.confirm = Some(rex_explorer_plugin_api::ActionConfirm {
+        title: "Merge?".to_string(),
+        detail: String::new(),
+        danger: true,
+    });
+    let chosen = run_native_menu_job_with_bin(
+        &registry,
+        bin.to_str().unwrap(),
+        Some("session:s"),
+        NativeMenuJob::PluginRowMenu {
+            plugin_id: "gh".to_string(),
+            view_id: "gh.prs".to_string(),
+            row_id: "r1".to_string(),
+            actions: vec![action.clone()],
+        },
+    );
+    let NativeMenuEffect::PluginActionChosen {
+        view_id,
+        action: carried,
+        ..
+    } = chosen.effect.expect("chosen effect")
+    else {
+        panic!("expected PluginActionChosen");
+    };
+    assert_eq!(
+        carried.confirm, action.confirm,
+        "the full action including its host confirm travels with the effect"
+    );
+
+    // Repro: the menu was opened on view A, then Tab4 switched to view B
+    // (which may even have its own action with the same id). The stale effect
+    // must be dropped with a notice, not run against B or without A's confirm.
+    let mut panel = PluginViewPanel {
+        views: vec![
+            installed_view("gh", "gh.prs", "Pull Requests"),
+            installed_view("gh", "gh.issues", "Issues"),
+        ],
+        selected: Some(1),
+        entry: None,
+    };
+    let mismatch = plugin_ready_action(&panel, "gh", &view_id, carried.clone())
+        .expect_err("view A action must not run while view B is selected");
+    assert!(mismatch.contains("view changed"), "{mismatch}");
+    assert!(!panel.shows_view("gh", &view_id));
+
+    panel.selected = Some(0);
+    let accepted = plugin_ready_action(&panel, "gh", &view_id, carried)
+        .expect("matching view keeps the action");
+    assert!(accepted.confirm.is_some(), "confirm is not dropped");
+}
+
+#[test]
+fn tab4_menu_repro_a_to_b_same_row_and_action_id_drops_with_notice() {
+    let (registry, _registry_dir) = test_panel_registry();
+    let rex_dir = tempfile::tempdir().unwrap();
+    let bin = menu_rex_script(rex_dir.path());
+
+    let mut a_open = plugin_action("open", "Open A");
+    a_open.confirm = Some(rex_explorer_plugin_api::ActionConfirm {
+        title: "Open A?".to_string(),
+        detail: "Confirm from view A".to_string(),
+        danger: true,
+    });
+    let b_open = plugin_action("open", "Open B");
+    let view_a = rex_explorer_plugin_api::View {
+        id: "gh.prs".to_string(),
+        title: "View A".to_string(),
+        toolbar: Vec::new(),
+        groups: vec![rex_explorer_plugin_api::ViewGroup {
+            id: "g".to_string(),
+            title: "A".to_string(),
+            rows: vec![rex_explorer_plugin_api::ViewRow {
+                id: "r1".to_string(),
+                title: "Shared row".to_string(),
+                subtitle: None,
+                badges: Vec::new(),
+                actions: vec![a_open.clone()],
+            }],
+        }],
+        empty_text: None,
+        error_text: None,
+    };
+    let view_b = rex_explorer_plugin_api::View {
+        id: "gh.issues".to_string(),
+        title: "View B".to_string(),
+        toolbar: Vec::new(),
+        groups: vec![rex_explorer_plugin_api::ViewGroup {
+            id: "g".to_string(),
+            title: "B".to_string(),
+            rows: vec![rex_explorer_plugin_api::ViewRow {
+                id: "r1".to_string(),
+                title: "Shared row".to_string(),
+                subtitle: None,
+                badges: Vec::new(),
+                actions: vec![b_open.clone()],
+            }],
+        }],
+        empty_text: None,
+        error_text: None,
+    };
+    let mut model = plugin_row_model(view_a, None);
+    model.plugin_views.views = vec![
+        installed_view("gh", "gh.prs", "View A"),
+        installed_view("gh", "gh.issues", "View B"),
+    ];
+    model.plugin_views.selected = Some(0);
+
+    // Open the row menu on view A's row and pick its "open" action.
+    std::fs::write(rex_dir.path().join("pick"), r#"{"id":"open"}"#).unwrap();
+    let target = PanelTarget::PluginRow {
+        plugin_id: "gh".to_string(),
+        view_id: "gh.prs".to_string(),
+        row_id: "r1".to_string(),
+    };
+    let job = plugin_row_menu_job_for_target(&target, &model).expect("view A menu job");
+    let chosen =
+        run_native_menu_job_with_bin(&registry, bin.to_str().unwrap(), Some("session:s"), job);
+    let NativeMenuEffect::PluginActionChosen {
+        plugin_id,
+        view_id,
+        row_id,
+        action: carried,
+        ..
+    } = chosen.effect.expect("chosen effect")
+    else {
+        panic!("expected PluginActionChosen");
+    };
+    assert_eq!(view_id, "gh.prs");
+    assert_eq!(carried.confirm, a_open.confirm);
+
+    // Switch Tab4 to view B, which has the same row/action id but a different
+    // action with no confirm.
+    model.plugin_views.selected = Some(1);
+    model.plugin_views.entry = Some(ViewEntry {
+        view: Some(view_b),
+        stale: None,
+        fetched_at: None,
+    });
+    assert_eq!(
+        plugin_row_action(&model.plugin_views, "r1", "open"),
+        Some(&b_open),
+        "view B has its own action under the same id"
+    );
+
+    let rejected = plugin_ready_action(&model.plugin_views, &plugin_id, &view_id, carried)
+        .expect_err("stale view A pick must be dropped");
+    assert!(
+        rejected.contains("plugin view changed; action cancelled"),
+        "the drop is reported as a notice: {rejected}"
+    );
+    assert_eq!(row_id.as_deref(), Some("r1"));
+    assert!(
+        b_open.confirm.is_none(),
+        "view B's action would not have run A's confirm"
+    );
+}
+
+#[test]
+fn plugin_action_effects_validate_against_the_job_context() {
+    let job_repo = tempfile::tempdir().unwrap();
+    let other_repo = tempfile::tempdir().unwrap();
+    let sub = job_repo.path().join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let context = rex_explorer_plugin_api::ViewContext {
+        cwd: Some(job_repo.path().display().to_string()),
+        repo_root: Some(job_repo.path().display().to_string()),
+        common_git_dir: None,
+        branch: None,
+        remotes: Vec::new(),
+    };
+    let completion = PluginActionCompletion {
+        plugin_id: "gh".to_string(),
+        view_id: "gh.prs".to_string(),
+        row_id: None,
+        action_id: "open".to_string(),
+        pane_launch: true,
+        result: Ok(serde_json::json!({})),
+        context,
+    };
+    let value = serde_json::json!({
+        "effects": [{
+            "type": "run_in_pane",
+            "argv": ["echo", "hi"],
+            "cwd": sub,
+            "label": "Pane",
+            "placement": "split"
+        }]
+    });
+    let effects = completion.validate_result(&value);
+    assert_eq!(
+        effects.run_in_pane.len(),
+        1,
+        "the action's own context accepts its cwd: {:?}",
+        effects.warnings
+    );
+
+    // The same effect against a different repo root (as if the current
+    // focused-terminal context were used) would be rejected.
+    let outside = serde_json::json!({
+        "effects": [{
+            "type": "run_in_pane",
+            "argv": ["echo", "hi"],
+            "cwd": other_repo.path(),
+            "label": "Pane",
+            "placement": "split"
+        }]
+    });
+    let rejected = completion.validate_result(&outside);
+    assert!(rejected.run_in_pane.is_empty());
+    assert!(!rejected.warnings.is_empty());
 }

@@ -49,6 +49,7 @@ fn manifest(id: &str, env: &[(&str, String)], facts: &[&str], sections: &[&str])
                 sections: sections.iter().map(|id| id.to_string()).collect(),
                 ..Default::default()
             },
+            views: Vec::new(),
         },
         entrypoint: Entrypoint {
             command: "env".to_string(),
@@ -59,6 +60,7 @@ fn manifest(id: &str, env: &[(&str, String)], facts: &[&str], sections: &[&str])
             ..Default::default()
         },
         permissions: Permissions::default(),
+        env_passthrough: Vec::new(),
     }
 }
 

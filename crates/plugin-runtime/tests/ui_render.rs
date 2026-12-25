@@ -95,6 +95,7 @@ fn manifest_env(id: &str, caps: Capabilities, env: &[(&str, &str)]) -> Manifest 
             description: None,
             author: None,
             contributions: Default::default(),
+            views: Vec::new(),
         },
         entrypoint: Entrypoint {
             command: "env".to_string(),
@@ -102,6 +103,7 @@ fn manifest_env(id: &str, caps: Capabilities, env: &[(&str, &str)]) -> Manifest 
         },
         capabilities: caps,
         permissions: Permissions::default(),
+        env_passthrough: Vec::new(),
     }
 }
 

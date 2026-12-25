@@ -2,14 +2,17 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use rex_explorer_plugin_api::capability::methods;
+use rex_explorer_plugin_api::capability::{Capability, methods};
 use rex_explorer_plugin_api::contribution::{
     ActionContribution, Contribution, ContributionType, FactContribution, MAX_ACTIONS_PER_PLUGIN,
     SectionContribution, validate_contributions,
 };
-use rex_explorer_plugin_api::manifest::{HOST_API_VERSION, HOST_NAME, HOST_VERSION, Manifest};
+use rex_explorer_plugin_api::manifest::{
+    HOST_API_VERSION, HOST_NAME, HOST_VERSION, Manifest, is_valid_env_passthrough_name,
+};
 use rex_explorer_plugin_api::protocol::{HostInfo, InitializeParams, InitializeResult};
 use rex_explorer_plugin_api::ui::RenderOutput;
+use rex_explorer_plugin_api::view::{View, ViewActionArgs};
 use serde_json::{Value, json};
 use tracing::warn;
 
@@ -29,6 +32,10 @@ pub const DEFAULT_CONTRIBUTION_TIMEOUT: Duration = Duration::from_secs(2);
 pub const MAX_FACTS_PER_PLUGIN: usize = 32;
 /// A single plugin may contribute at most this many sections per collection call.
 pub const MAX_SECTIONS_PER_PLUGIN: usize = 32;
+/// Timeout for one `ui.get_view` background refresh.
+pub const VIEW_FETCH_TIMEOUT: Duration = Duration::from_secs(20);
+/// Timeout for one v2 view action (`command.execute` may perform network writes).
+pub const VIEW_ACTION_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone)]
 pub struct PluginTimeouts {
@@ -69,6 +76,11 @@ pub struct PluginManager {
     contribution_timeouts: HashMap<String, Duration>,
     rpc_options: RpcOptions,
     env: Vec<(String, String)>,
+    /// Per-plugin approved `env_passthrough` names. `None` leaves passthrough
+    /// unrestricted (library/test default); production hosts call
+    /// [`require_env_approval`](Self::require_env_approval) and set per-plugin
+    /// entries so manifest changes cannot pass new names without re-approval.
+    approved_env: Option<HashMap<String, HashSet<String>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -94,6 +106,7 @@ impl PluginManager {
             contribution_timeouts: HashMap::new(),
             rpc_options: RpcOptions::default(),
             env: Vec::new(),
+            approved_env: None,
         }
     }
 
@@ -106,6 +119,7 @@ impl PluginManager {
             contribution_timeouts: HashMap::new(),
             rpc_options: RpcOptions::default(),
             env: Vec::new(),
+            approved_env: None,
         }
     }
 
@@ -141,6 +155,28 @@ impl PluginManager {
     /// Later values win over the inherited allowlisted environment.
     pub fn with_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.env.push((key.into(), value.into()));
+        self
+    }
+
+    /// Switch the manager into approval-enforced mode even when no per-plugin
+    /// entries exist: plugins without an entry receive no `env_passthrough`.
+    pub fn require_env_approval(mut self) -> Self {
+        self.approved_env.get_or_insert_with(HashMap::new);
+        self
+    }
+
+    /// Restrict `env_passthrough` for `plugin_id` to the names approved by the
+    /// user (intersection with the manifest's current declaration). Calling
+    /// this at least once switches the manager to approval-enforced mode.
+    pub fn with_approved_env_passthrough(
+        mut self,
+        plugin_id: impl Into<String>,
+        names: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.approved_env.get_or_insert_with(HashMap::new).insert(
+            plugin_id.into(),
+            names.into_iter().map(Into::into).collect(),
+        );
         self
     }
 
@@ -203,6 +239,7 @@ impl PluginManager {
     /// Only plugins in Validated (or Discovered, which is validated first) state may start.
     pub async fn start(&mut self, plugin_id: &str) -> Result<()> {
         let extra_env = self.env.clone();
+        let approved_env = self.approved_env.clone();
         let plugin = self.plugins.get_mut(plugin_id).ok_or_else(|| {
             RuntimeError::PluginUnavailable(format!("unknown plugin: {plugin_id}"))
         })?;
@@ -234,6 +271,30 @@ impl PluginManager {
         let mut config = SpawnConfig::from_entrypoint(&plugin.manifest.entrypoint)
             .with_cwd(&plugin.plugin_dir)
             .with_plugin_id(plugin_id);
+        // Manifest-declared env passthrough: copied from the host into this
+        // plugin's process only. Names were validated at discovery; the check
+        // is repeated defensively. Values are never logged.
+        for name in &plugin.manifest.env_passthrough {
+            if !is_valid_env_passthrough_name(name) {
+                warn!(%plugin_id, name = %name, "skipping invalid env_passthrough name");
+                continue;
+            }
+            if let Some(approved) = &approved_env
+                && !approved
+                    .get(plugin_id)
+                    .is_some_and(|names| names.contains(name))
+            {
+                warn!(
+                    %plugin_id,
+                    name = %name,
+                    "skipping env_passthrough name not approved by install/enable"
+                );
+                continue;
+            }
+            if let Ok(value) = std::env::var(name) {
+                config = config.with_env(name, value);
+            }
+        }
         for (key, value) in extra_env {
             config = config.with_env(key, value);
         }
@@ -315,6 +376,23 @@ impl PluginManager {
         Ok(())
     }
 
+    /// Restarts a plugin from Failed: kills any leftover process, clears its
+    /// event subscriptions, resets it to Validated, then starts it again.
+    pub async fn restart(&mut self, plugin_id: &str) -> Result<()> {
+        let plugin = self.plugins.get_mut(plugin_id).ok_or_else(|| {
+            RuntimeError::PluginUnavailable(format!("unknown plugin: {plugin_id}"))
+        })?;
+        if let Some(mut process) = plugin.process.take() {
+            let _ = process.kill().await;
+        }
+        plugin.subscriptions.clear();
+        plugin
+            .lifecycle
+            .reset_to_validated()
+            .map_err(|error| RuntimeError::PluginUnavailable(error.to_string()))?;
+        self.start(plugin_id).await
+    }
+
     /// Starts every plugin currently in Validated state (sorted by id); failures do not stop the loop.
     pub async fn start_all(&mut self) -> Vec<(String, Result<()>)> {
         let ids: Vec<String> = self
@@ -392,15 +470,119 @@ impl PluginManager {
                 .check_command_execute(&plugin.manifest, &params)
                 .map_err(map_check_error)?;
         }
-        self.request_via_rpc(plugin_id, method, params).await
+        let timeout = self.timeouts.default_request;
+        self.request_via_rpc(plugin_id, method, params, timeout)
+            .await
+    }
+
+    /// Whether the plugin's manifest grants `capability` (false for unknown
+    /// plugins). Host-side effect validation uses this for `pane_launch`.
+    pub fn capability_granted(&self, plugin_id: &str, capability: Capability) -> bool {
+        self.plugins
+            .get(plugin_id)
+            .is_some_and(|plugin| plugin.manifest.capabilities.has(capability))
+    }
+
+    /// The manifest of a managed plugin, for host-side effect validation.
+    pub fn manifest(&self, plugin_id: &str) -> Option<&Manifest> {
+        self.plugins.get(plugin_id).map(|plugin| &plugin.manifest)
+    }
+
+    /// Calls one v2 view (`ui.get_view {view_id, context}`), validates and
+    /// truncates the result to host limits.
+    ///
+    /// A timeout or transport failure yields an error for the caller to show
+    /// as stale; unlike `ui.render`/collection calls, a timeout does not
+    /// fail the plugin (a slow network refresh must not kill it). A closed
+    /// connection or strike exhaustion still fails the plugin.
+    pub async fn fetch_view(
+        &mut self,
+        plugin_id: &str,
+        view_id: &str,
+        context: Value,
+        timeout: Option<Duration>,
+    ) -> Result<View> {
+        self.ensure_active_and_allowed(plugin_id, methods::UI_GET_VIEW)?;
+        let declared = self
+            .plugins
+            .get(plugin_id)
+            .is_some_and(|plugin| plugin.manifest.plugin.views.iter().any(|v| v.id == view_id));
+        if !declared {
+            return Err(RuntimeError::Protocol(format!(
+                "plugin {plugin_id} does not declare view {view_id}"
+            )));
+        }
+        let context = if context.is_null() {
+            json!({})
+        } else {
+            context
+        };
+        let params = json!({ "view_id": view_id, "context": context });
+        let rpc = self.acquire_rpc(plugin_id).await?;
+        let timeout = timeout.unwrap_or(VIEW_FETCH_TIMEOUT);
+        let result = match rpc
+            .request_with_timeout(methods::UI_GET_VIEW, params, timeout)
+            .await
+        {
+            Ok(value) => value,
+            Err(error) => {
+                if matches!(error, RuntimeError::Closed | RuntimeError::TooManyStrikes) {
+                    self.fail_plugin(plugin_id, error.to_string()).await;
+                }
+                return Err(error);
+            }
+        };
+        let mut view: View = serde_json::from_value(result)
+            .map_err(|error| RuntimeError::Protocol(format!("invalid view payload: {error}")))?;
+        if view.id != view_id {
+            return Err(RuntimeError::Protocol(format!(
+                "ui.get_view returned view id {:?}, expected {view_id:?}",
+                view.id
+            )));
+        }
+        for warning in view.apply_limits() {
+            warn!(%plugin_id, %view_id, "{}", warning);
+        }
+        Ok(view)
+    }
+
+    /// Runs one v2 view action: `command.execute` with
+    /// `{command_id: action_id, args: {view_id, row_id?, action_id,
+    /// input_value?, choice_id?, context}}` and the 60 s action timeout.
+    ///
+    /// Capability and the permission policy's confirmation hook still apply,
+    /// exactly as for any other `command.execute`.
+    pub async fn execute_view_action(
+        &mut self,
+        plugin_id: &str,
+        args: &ViewActionArgs,
+        timeout: Option<Duration>,
+    ) -> Result<Value> {
+        self.ensure_active_and_allowed(plugin_id, methods::COMMAND_EXECUTE)?;
+        let params = json!({
+            "command_id": args.action_id,
+            "args": serde_json::to_value(args).map_err(|error| {
+                RuntimeError::Protocol(format!("failed to encode view action args: {error}"))
+            })?,
+        });
+        let plugin = self.plugins.get(plugin_id).ok_or_else(|| {
+            RuntimeError::PluginUnavailable(format!("unknown plugin: {plugin_id}"))
+        })?;
+        self.policy
+            .check_command_execute(&plugin.manifest, &params)
+            .map_err(map_check_error)?;
+        let timeout = timeout.unwrap_or(VIEW_ACTION_TIMEOUT);
+        self.request_via_rpc(plugin_id, methods::COMMAND_EXECUTE, params, timeout)
+            .await
     }
 
     /// Requires state Active and capability ui_contributions. Calls ui.get_contributions with `{}`,
     /// validates the returned contributions, and returns them. Invalid payloads yield Protocol without failing the plugin.
     pub async fn fetch_contributions(&mut self, plugin_id: &str) -> Result<Vec<Contribution>> {
         self.ensure_active_and_allowed(plugin_id, methods::UI_GET_CONTRIBUTIONS)?;
+        let timeout = self.timeouts.default_request;
         let result = self
-            .request_via_rpc(plugin_id, methods::UI_GET_CONTRIBUTIONS, json!({}))
+            .request_via_rpc(plugin_id, methods::UI_GET_CONTRIBUTIONS, json!({}), timeout)
             .await?;
         let contributions = result
             .as_object()
@@ -449,8 +631,14 @@ impl PluginManager {
             );
         }
         params.insert("context".to_string(), context);
+        let timeout = self.timeouts.default_request;
         let result = self
-            .request_via_rpc(plugin_id, methods::UI_RENDER, Value::Object(params))
+            .request_via_rpc(
+                plugin_id,
+                methods::UI_RENDER,
+                Value::Object(params),
+                timeout,
+            )
             .await?;
         RenderOutput::from_json(result)
             .map_err(|error| RuntimeError::Protocol(format!("invalid render payload: {error}")))
@@ -828,9 +1016,9 @@ impl PluginManager {
         plugin_id: &str,
         method: &str,
         params: Value,
+        timeout: Duration,
     ) -> Result<Value> {
         let rpc = self.acquire_rpc(plugin_id).await?;
-        let timeout = self.timeouts.default_request;
         match rpc.request_with_timeout(method, params, timeout).await {
             Ok(value) => Ok(value),
             Err(error) => {
