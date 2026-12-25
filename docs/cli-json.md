@@ -458,8 +458,11 @@ with its enabled state. Unknown or invalid plugin → exit 1, stderr
 | `description`   | string \| null   |                                         |
 | `author`        | string \| null   |                                         |
 | `entrypoint`    | object           | `{ "command": string, "args": string[] }` |
-| `capabilities`  | object           | four boolean fields                     |
+| `capabilities`  | object           | capability booleans (includes `pane_launch`) |
 | `permissions`   | object           | `{ filesystem: string[], process_execution: bool, network: bool }` |
+| `views`         | array            | API v2 view declarations (`id`, `title`, `refresh_secs`) |
+| `env_passthrough` | string[]       | manifest-requested env names             |
+| `env_passthrough_unapproved` | string[] | names not approved for this plugin (omitted when empty) |
 | `manifest_path` | string           |                                         |
 | `enabled`       | boolean          |                                         |
 
@@ -494,10 +497,11 @@ with its enabled state. Unknown or invalid plugin → exit 1, stderr
 persisted enabled state and prints the plugin status record. Unknown plugin →
 exit 1, stderr `Error: plugin not found: <id>`.
 
-| Field     | Type    | Notes             |
-|-----------|---------|-------------------|
-| `id`      | string  | plugin id         |
-| `enabled` | boolean | new state         |
+| Field             | Type     | Notes                                           |
+|-------------------|----------|-------------------------------------------------|
+| `id`              | string   | plugin id                                       |
+| `enabled`         | boolean  | new state                                       |
+| `env_passthrough` | string[] | approved env names recorded on enable (omitted when empty) |
 
 ```json
 { "id": "rex-explorer.git", "enabled": false }
@@ -505,8 +509,9 @@ exit 1, stderr `Error: plugin not found: <id>`.
 
 ## plugin install
 
-`rex-explorer plugin install <path> [--force] [--format json]` — copies a
-plugin directory into the user plugins directory and prints:
+`rex-explorer plugin install <path-or-bundled-id> [--force] [--format json]` — copies a
+plugin directory (or a bundled plugin resolved by id, e.g. `github`) into the user
+plugins directory, records the manifest's `env_passthrough` names as approved, and prints:
 
 | Field     | Type   | Notes                        |
 |-----------|--------|------------------------------|
