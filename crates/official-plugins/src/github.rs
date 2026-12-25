@@ -22,13 +22,15 @@ use crate::{CommandResult, bin_from_env, bounded_tail, run_bounded};
 
 pub const GH_BIN_ENV: &str = "REX_EXPLORER_GH_BIN";
 pub const PLUGIN_DATA_DIR_ENV: &str = "REX_EXPLORER_PLUGIN_DATA_DIR";
-#[allow(dead_code)]
 const GIT_BIN_ENV: &str = crate::git::GIT_BIN_ENV;
 /// View id declared in `plugins/github/plugin.toml`.
 pub const VIEW_ID: &str = "github";
 const VIEW_TITLE: &str = "GitHub";
 /// Per-list fetch budget.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(15);
+/// `gh pr checkout` budget.
+const CHECKOUT_TIMEOUT: Duration = Duration::from_secs(30);
+const GIT_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 
 const INSTALL_HINT: &str = "Install the GitHub CLI: https://cli.github.com";
 const AUTH_HINT: &str = "Run `gh auth login`";
@@ -67,7 +69,6 @@ fn gh_bin() -> String {
     bin_from_env(GH_BIN_ENV, "gh")
 }
 
-#[allow(dead_code)]
 fn git_bin() -> String {
     bin_from_env(GIT_BIN_ENV, "git")
 }
@@ -132,7 +133,6 @@ enum ViewMode {
 }
 
 impl ViewMode {
-    #[allow(dead_code)]
     fn as_str(self) -> &'static str {
         match self {
             ViewMode::Prs => "prs",
@@ -183,7 +183,6 @@ fn load_settings(repo: &Repo) -> RepoSettings {
     }
 }
 
-#[allow(dead_code)]
 fn save_settings_entry(repo: &Repo, settings: RepoSettings) -> io::Result<()> {
     let path = settings_path();
     let mut map = read_json(&path)
@@ -1044,6 +1043,271 @@ pub fn view(view_id: &str, params: &Value) -> Result<Value, (i64, String)> {
         Some(&empty_text),
         error_text.as_deref(),
     ))
+}
+
+fn truncate_notice(text: &str) -> String {
+    text.chars().take(180).collect()
+}
+
+fn notice_result(text: &str, tone: &str) -> Value {
+    json!({ "effects": [{ "type": "notice", "text": truncate_notice(text), "tone": tone }] })
+}
+
+fn refresh_result() -> Value {
+    json!({ "effects": [{ "type": "refresh" }] })
+}
+
+fn notice_and_refresh(text: &str, tone: &str) -> Value {
+    json!({
+        "effects": [
+            { "type": "notice", "text": truncate_notice(text), "tone": tone },
+            { "type": "refresh" }
+        ]
+    })
+}
+
+fn open_url_result(url: &str) -> Value {
+    json!({ "effects": [{ "type": "open_url", "url": url }] })
+}
+
+/// Validates a cache-provided row URL before returning an `open_url` effect:
+/// it must be `https://`, credential-free, and on the repository's host.
+pub fn validate_row_url(url: &str, repo_host: &str) -> Result<String, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("empty URL".to_string());
+    }
+    if trimmed
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err("URL contains whitespace or control characters".to_string());
+    }
+    let prefix = "https://";
+    let rest = trimmed
+        .get(..prefix.len())
+        .filter(|scheme| scheme.eq_ignore_ascii_case(prefix))
+        .map(|_| &trimmed[prefix.len()..])
+        .ok_or_else(|| "only https:// URLs are allowed".to_string())?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return Err("URL has no host".to_string());
+    }
+    if authority.contains('@') {
+        return Err("URL must not contain credentials".to_string());
+    }
+    let host = authority.split(':').next().unwrap_or("");
+    let expected = repo_host
+        .split(':')
+        .next()
+        .unwrap_or(repo_host)
+        .to_ascii_lowercase();
+    if host.is_empty() || !host.eq_ignore_ascii_case(&expected) {
+        return Err(format!("URL host {host:?} is not {expected:?}"));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn parse_row_id(row_id: &str) -> Option<(&'static str, u64)> {
+    let (kind, number) = row_id.split_once('-')?;
+    let number = number.parse::<u64>().ok()?;
+    match kind {
+        "pr" => Some(("pr", number)),
+        "issue" => Some(("issue", number)),
+        _ => None,
+    }
+}
+
+fn cached_row_url(repo: &Repo, kind: &str, number: u64) -> Option<String> {
+    let cache = load_cache(repo);
+    let items = match kind {
+        "pr" => cache.prs,
+        "issue" => cache.issues,
+        _ => None,
+    }?;
+    items
+        .into_iter()
+        .find(|item| item.get("number").and_then(Value::as_u64) == Some(number))
+        .and_then(|item| item.get("url").and_then(Value::as_str).map(str::to_string))
+}
+
+fn args_str<'a>(params: &'a Value, key: &str) -> Option<&'a str> {
+    params
+        .get("args")
+        .and_then(|args| args.get(key))
+        .and_then(Value::as_str)
+}
+
+fn action_repo(params: &Value) -> Option<Repo> {
+    detect_repo(&context_remotes(context_value(params)))
+}
+
+fn action_repo_root(params: &Value) -> Option<PathBuf> {
+    context_repo_root(context_value(params)).map(PathBuf::from)
+}
+
+fn worktree_git_dir(root: &Path) -> Option<PathBuf> {
+    let dot_git = root.join(".git");
+    let metadata = std::fs::metadata(&dot_git).ok()?;
+    if metadata.is_dir() {
+        return Some(dot_git);
+    }
+    let text = std::fs::read_to_string(&dot_git).ok()?;
+    let raw = text.trim().strip_prefix("gitdir:")?.trim();
+    let path = PathBuf::from(raw);
+    Some(if path.is_absolute() {
+        path
+    } else {
+        root.join(path)
+    })
+}
+
+fn operation_in_progress(root: &Path) -> Option<&'static str> {
+    let git_dir = worktree_git_dir(root)?;
+    [
+        "MERGE_HEAD",
+        "rebase-merge",
+        "rebase-apply",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+    ]
+    .into_iter()
+    .find(|marker| git_dir.join(marker).exists())
+}
+
+fn worktree_dirty(root: &Path) -> Result<bool, String> {
+    let args: Vec<String> = ["status", "--porcelain=v1", "-uno"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    match run_bounded(&git_bin(), &args, Some(root), &[], GIT_STATUS_TIMEOUT, true) {
+        Ok(result) if result.timed_out => Err("git status timed out".to_string()),
+        Ok(result) if !result.success() => {
+            let detail = if result.stderr.trim().is_empty() {
+                result.stdout.trim()
+            } else {
+                result.stderr.trim()
+            };
+            Err(sanitize_error(detail))
+        }
+        Ok(result) => Ok(!result.stdout.trim().is_empty()),
+        Err(error) => Err(sanitize_error(&format!("could not run git: {error}"))),
+    }
+}
+
+fn open_row(params: &Value) -> Value {
+    let Some(repo) = action_repo(params) else {
+        return notice_result("Not a GitHub repository", "error");
+    };
+    let Some(row_id) = args_str(params, "row_id") else {
+        return notice_result("No row selected", "error");
+    };
+    let Some((kind, number)) = parse_row_id(row_id) else {
+        return notice_result("Unknown row", "error");
+    };
+    let Some(url) = cached_row_url(&repo, kind, number) else {
+        return notice_result("Refresh the view and try again", "warn");
+    };
+    match validate_row_url(&url, &repo.host) {
+        Ok(url) => open_url_result(&url),
+        Err(reason) => notice_result(&format!("Refused to open URL: {reason}"), "error"),
+    }
+}
+
+fn checkout_row(params: &Value) -> Value {
+    let Some(repo) = action_repo(params) else {
+        return notice_result("Not a GitHub repository", "error");
+    };
+    let Some(root) = action_repo_root(params) else {
+        return notice_result("No repository root in context", "error");
+    };
+    let Some(row_id) = args_str(params, "row_id") else {
+        return notice_result("No row selected", "error");
+    };
+    let Some(("pr", number)) = parse_row_id(row_id) else {
+        return notice_result("Checkout is only available for pull requests", "error");
+    };
+    match worktree_dirty(&root) {
+        Ok(true) => {
+            return notice_result(
+                &format!(
+                    "Work tree is dirty; commit or stash changes before checking out PR #{number}"
+                ),
+                "error",
+            );
+        }
+        Ok(false) => {}
+        Err(reason) => {
+            return notice_result(&format!("Could not check work tree: {reason}"), "error");
+        }
+    }
+    if let Some(marker) = operation_in_progress(&root) {
+        return notice_result(
+            &format!(
+                "A git operation is in progress ({marker}); finish or abort it before checking out PR #{number}"
+            ),
+            "error",
+        );
+    }
+    let args: Vec<String> = [
+        "pr".to_string(),
+        "checkout".to_string(),
+        number.to_string(),
+        "--repo".to_string(),
+        repo.slug(),
+    ]
+    .into_iter()
+    .collect();
+    match run_gh(&gh_bin(), &args, Some(&root), CHECKOUT_TIMEOUT) {
+        Ok(_) => notice_and_refresh(&format!("Checked out PR #{number}"), "ok"),
+        Err(GhError::Missing) => notice_result(INSTALL_HINT, "error"),
+        Err(GhError::Failed(message)) => {
+            notice_result(&format!("Checkout failed: {message}"), "error")
+        }
+    }
+}
+
+/// `command.execute` for the GitHub view's toolbar and row actions.
+pub fn execute(command_id: &str, params: &Value) -> Result<Value, (i64, String)> {
+    match command_id {
+        "refresh" => Ok(refresh_result()),
+        "open_install" => Ok(open_url_result("https://cli.github.com")),
+        "mode" => {
+            let Some(repo) = action_repo(params) else {
+                return Ok(notice_result("Not a GitHub repository", "error"));
+            };
+            let choice = params
+                .get("args")
+                .and_then(|args| args.get("choice_id"))
+                .and_then(Value::as_str);
+            let Some(choice) = choice else {
+                return Ok(notice_result("Choose Pull requests or Issues", "warn"));
+            };
+            if choice != "prs" && choice != "issues" {
+                return Ok(notice_result("Unknown view mode", "error"));
+            }
+            let mut settings = load_settings(&repo);
+            settings.mode = ViewMode::from_str(choice);
+            if save_settings_entry(&repo, settings).is_err() {
+                return Ok(notice_result("Could not save view mode", "error"));
+            }
+            Ok(refresh_result())
+        }
+        "mine" => {
+            let Some(repo) = action_repo(params) else {
+                return Ok(notice_result("Not a GitHub repository", "error"));
+            };
+            let mut settings = load_settings(&repo);
+            settings.mine = !settings.mine;
+            if save_settings_entry(&repo, settings).is_err() {
+                return Ok(notice_result("Could not save Mine filter", "error"));
+            }
+            Ok(refresh_result())
+        }
+        "open" => Ok(open_row(params)),
+        "checkout" => Ok(checkout_row(params)),
+        _ => Err((-32602, format!("unknown command: {command_id}"))),
+    }
 }
 
 #[cfg(test)]
