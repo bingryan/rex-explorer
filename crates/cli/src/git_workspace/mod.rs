@@ -17,6 +17,7 @@ use rex_explorer_core::git::commit::GitCommit;
 use rex_explorer_core::git::compare::{
     BranchCompare, BranchComparePage, COMPARE_PAGE_SIZE, CompareTarget,
 };
+use rex_explorer_core::git::conflict;
 use rex_explorer_core::git::diff::{DiffPair, DiffSide};
 use rex_explorer_core::git::exec::CancelToken;
 use rex_explorer_core::git::history::FileHistoryPage;
@@ -26,6 +27,7 @@ use rex_explorer_core::git::repo::{Head, Oid, RepoPath, RepoStamp, RepositoryCon
 use rex_explorer_core::git::sync::{self, PullStrategy};
 
 pub mod branch_action;
+pub mod conflict_action;
 pub mod input;
 pub mod layer;
 pub mod open;
@@ -556,16 +558,18 @@ fn apply_changes_result(
     state: &mut GitWorkspaceState,
     generation: u64,
     repo_root: &Path,
-    result: Result<(rex_explorer_core::git::status::GitStatus, Option<Oid>), String>,
+    result: Result<ops::ChangesData, String>,
 ) -> bool {
     if generation != state.generation || repo_root != state.repo.root {
         return false;
     }
     state.changes.loading = false;
     match result {
-        Ok((status, head_oid)) => {
-            state.changes.status = Some(status);
-            state.changes.head_oid = head_oid;
+        Ok(data) => {
+            state.changes.status = Some(data.status);
+            state.changes.head_oid = data.head_oid;
+            state.changes.conflicts = data.conflicts;
+            state.changes.side_labels = data.side_labels;
             state.changes.error = None;
             state.changes.loaded_generation = Some(generation);
         }
@@ -1428,6 +1432,14 @@ fn perform_action(
             });
             true
         }
+        render::ChangesAction::KeepOurs
+        | render::ChangesAction::KeepTheirs
+        | render::ChangesAction::KeepFile
+        | render::ChangesAction::DeleteFile
+        | render::ChangesAction::MarkResolved => {
+            perform_conflict_action(state, writer, dialog_tx, session, action, now)
+        }
+        render::ChangesAction::OpenEditor => perform_conflict_editor(state, session, now),
         render::ChangesAction::Stage => {
             let Some((side, path)) = target else {
                 return false;
@@ -1549,6 +1561,248 @@ fn perform_action(
             true
         }
     }
+}
+
+/// What the user asked for on a conflicted path; resolved to a concrete
+/// write kind from the fresh conflict snapshot.
+enum ConflictIntent {
+    Action(render::ChangesAction),
+    Side(conflict::Side),
+    MarkResolved,
+}
+
+/// Resolve a conflict action to its write kind for `kind` and `labels`.
+fn conflict_write_kind_for_intent(
+    intent: &ConflictIntent,
+    kind: conflict::ConflictKind,
+    labels: &conflict::SideLabels,
+) -> Option<conflict_action::ConflictWriteKind> {
+    let both = kind.has_ours() && kind.has_theirs();
+    let one = kind.has_ours() || kind.has_theirs();
+    match intent {
+        ConflictIntent::Action(render::ChangesAction::KeepOurs) if both => {
+            Some(conflict_action::ConflictWriteKind::TakeSide {
+                side: conflict::Side::Ours,
+                side_label: conflict_action::truncate_side_label(&labels.ours),
+            })
+        }
+        ConflictIntent::Action(render::ChangesAction::KeepTheirs) if both => {
+            Some(conflict_action::ConflictWriteKind::TakeSide {
+                side: conflict::Side::Theirs,
+                side_label: conflict_action::truncate_side_label(&labels.theirs),
+            })
+        }
+        ConflictIntent::Action(render::ChangesAction::KeepFile) if one => {
+            Some(conflict_action::ConflictWriteKind::KeepFile)
+        }
+        ConflictIntent::Action(render::ChangesAction::DeleteFile) if !both => {
+            Some(conflict_action::ConflictWriteKind::DeleteFile)
+        }
+        ConflictIntent::Action(render::ChangesAction::MarkResolved)
+        | ConflictIntent::MarkResolved
+            if one =>
+        {
+            Some(conflict_action::ConflictWriteKind::MarkResolved)
+        }
+        ConflictIntent::Side(side) => conflict_action::action_for_side(kind, *side, labels),
+        _ => None,
+    }
+}
+
+/// Capture the conflict expectation and either confirm or submit the write.
+/// The action is rebuilt from the freshly read kind and labels; if the kind
+/// changed since render, abort and refresh.
+fn start_conflict_write(
+    state: &mut GitWorkspaceState,
+    writer: &ops::GitWriter,
+    dialog_tx: &std::sync::mpsc::Sender<ops::DialogOutcome>,
+    session: &str,
+    intent: ConflictIntent,
+    now: Instant,
+) -> bool {
+    let Some((path, rendered_kind)) = state
+        .selected_conflict_entry()
+        .map(|entry| (entry.path.clone(), entry.kind))
+    else {
+        return false;
+    };
+    // TODO(perf): `expectation`, `side_labels`, and the marker scan run git
+    // reads on the UI thread for each conflict action; move them to the
+    // reader/writer workers if conflict actions start feeling sluggish.
+    let expected = match conflict::expectation(&state.repo, &path) {
+        Ok(Some(expected)) => expected,
+        Ok(None) => {
+            ops::show_notice(
+                state,
+                false,
+                format!("{} is no longer conflicted", path.display_lossy()),
+                now,
+            );
+            return true;
+        }
+        Err(error) => {
+            ops::show_notice(state, false, ops::format_plain_error(error), now);
+            return true;
+        }
+    };
+    if expected.entry.kind != rendered_kind {
+        ops::show_notice(state, false, "conflict changed — review again", now);
+        state.bump_generation();
+        return true;
+    }
+    let labels = conflict::side_labels(
+        &state.repo,
+        detect_in_progress(&state.repo).map(|operation| operation.kind),
+    );
+    let Some(action) = conflict_write_kind_for_intent(&intent, expected.entry.kind, &labels) else {
+        return false;
+    };
+    if matches!(action, conflict_action::ConflictWriteKind::KeepFile)
+        && !state.repo.root.join(path.as_path()).is_file()
+    {
+        ops::show_notice(state, false, "file is missing — use Delete file", now);
+        return true;
+    }
+    let file_path = state.repo.root.join(path.as_path());
+    let marker_scan = conflict::scan_conflict_markers(&file_path);
+    let file_missing = !file_path.exists();
+    if let Some(request) =
+        conflict_action::confirm_request(&path, &action, marker_scan, file_missing, &labels)
+    {
+        let job = ops::DialogJob::Conflict {
+            repo: state.repo.clone(),
+            path,
+            action,
+            expected,
+            request,
+        };
+        let _ = ops::start_dialog(state, dialog_tx, session, job, now);
+    } else {
+        let job = ops::WriteJob::Conflict {
+            repo: state.repo.clone(),
+            path,
+            action,
+            expected,
+        };
+        let _ = ops::submit_write(state, writer, job, now);
+    }
+    true
+}
+
+fn perform_conflict_action(
+    state: &mut GitWorkspaceState,
+    writer: &ops::GitWriter,
+    dialog_tx: &std::sync::mpsc::Sender<ops::DialogOutcome>,
+    session: &str,
+    action: render::ChangesAction,
+    now: Instant,
+) -> bool {
+    if state.selected_conflict_entry().is_none() {
+        return false;
+    }
+    start_conflict_write(
+        state,
+        writer,
+        dialog_tx,
+        session,
+        ConflictIntent::Action(action),
+        now,
+    )
+}
+
+fn perform_conflict_editor(state: &mut GitWorkspaceState, session: &str, now: Instant) -> bool {
+    let Some(entry) = state.selected_conflict_entry().cloned() else {
+        return false;
+    };
+    conflict_action::open_in_editor(state, session, &entry.path, now)
+}
+
+fn perform_conflict_side(
+    state: &mut GitWorkspaceState,
+    writer: &ops::GitWriter,
+    dialog_tx: &std::sync::mpsc::Sender<ops::DialogOutcome>,
+    session: &str,
+    side: conflict::Side,
+    now: Instant,
+) -> bool {
+    if state.selected_conflict_entry().is_none() {
+        return false;
+    }
+    start_conflict_write(
+        state,
+        writer,
+        dialog_tx,
+        session,
+        ConflictIntent::Side(side),
+        now,
+    )
+}
+
+/// `a` marks the selected conflict resolved when a conflicted row is active.
+fn perform_conflict_mark_if_selected(
+    state: &mut GitWorkspaceState,
+    writer: &ops::GitWriter,
+    dialog_tx: &std::sync::mpsc::Sender<ops::DialogOutcome>,
+    session: &str,
+    now: Instant,
+) -> Option<bool> {
+    let entry = state.selected_conflict_entry()?;
+    if !(entry.kind.has_ours() || entry.kind.has_theirs()) {
+        return None;
+    }
+    Some(start_conflict_write(
+        state,
+        writer,
+        dialog_tx,
+        session,
+        ConflictIntent::MarkResolved,
+        now,
+    ))
+}
+
+fn open_conflict_menu(
+    state: &mut GitWorkspaceState,
+    dialog_tx: &std::sync::mpsc::Sender<ops::DialogOutcome>,
+    session: &str,
+    now: Instant,
+) -> bool {
+    let Some(entry) = state.selected_conflict_entry().cloned() else {
+        return false;
+    };
+    let expected = match conflict::expectation(&state.repo, &entry.path) {
+        Ok(Some(expected)) => expected,
+        Ok(None) => {
+            ops::show_notice(
+                state,
+                false,
+                format!("{} is no longer conflicted", entry.path.display_lossy()),
+                now,
+            );
+            return true;
+        }
+        Err(error) => {
+            ops::show_notice(state, false, ops::format_plain_error(error), now);
+            return true;
+        }
+    };
+    if expected.entry.kind != entry.kind {
+        ops::show_notice(state, false, "conflict changed — review again", now);
+        state.bump_generation();
+        return true;
+    }
+    let labels = conflict::side_labels(
+        &state.repo,
+        detect_in_progress(&state.repo).map(|operation| operation.kind),
+    );
+    let job = ops::DialogJob::ConflictMenu {
+        repo: state.repo.clone(),
+        path: entry.path,
+        kind: expected.entry.kind,
+        labels,
+        expected,
+    };
+    let _ = ops::start_dialog(state, dialog_tx, session, job, now);
+    true
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4337,7 +4591,7 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
         }
         while let Ok(outcome) = dialog_rx.try_recv() {
             let now = Instant::now();
-            ops::finish_dialog(&mut state, outcome, &writer, now);
+            ops::finish_dialog_with_session(&mut state, outcome, &writer, &session, now);
             if state
                 .graph_search
                 .as_ref()
@@ -5007,7 +5261,31 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                         {
                             open_branch_compare(&mut state, git_ref.name, "HEAD".to_string())
                         } else {
-                            false
+                            let clicked_conflict = match &state.view {
+                                ViewState::Changes { .. } => {
+                                    render::changes_row_at(&state, rows, click.row).filter(
+                                        |(_, path)| {
+                                            state.changes.status.as_ref().is_some_and(|status| {
+                                                status.conflicted.contains(path)
+                                            })
+                                        },
+                                    )
+                                }
+                                _ => None,
+                            };
+                            let file_diff_conflict =
+                                matches!(state.view, ViewState::FileDiff { .. })
+                                    && state.selected_conflict_entry().is_some();
+                            if let Some((side, path)) = &clicked_conflict
+                                && let ViewState::Changes { selected, .. } = &mut state.view
+                            {
+                                *selected = Some((*side, path.clone()));
+                            }
+                            if clicked_conflict.is_some() || file_diff_conflict {
+                                open_conflict_menu(&mut state, &dialog_tx, &session, Instant::now())
+                            } else {
+                                false
+                            }
                         }
                     }
                     input::Intent::SelectUp | input::Intent::SelectDown => {
@@ -5275,6 +5553,28 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                             false
                         }
                     }
+                    input::Intent::KeepOurs => perform_conflict_side(
+                        &mut state,
+                        &writer,
+                        &dialog_tx,
+                        &session,
+                        conflict::Side::Ours,
+                        Instant::now(),
+                    ),
+                    input::Intent::KeepTheirs => perform_conflict_side(
+                        &mut state,
+                        &writer,
+                        &dialog_tx,
+                        &session,
+                        conflict::Side::Theirs,
+                        Instant::now(),
+                    ),
+                    input::Intent::OpenEditor => {
+                        perform_conflict_editor(&mut state, &session, Instant::now())
+                    }
+                    input::Intent::ConflictMenu => {
+                        open_conflict_menu(&mut state, &dialog_tx, &session, Instant::now())
+                    }
                     input::Intent::Stage => perform_diff_or_whole_file_action(
                         &mut state,
                         &writer,
@@ -5332,7 +5632,15 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                         }
                     }
                     input::Intent::SelectHunk => {
-                        if matches!(state.view, ViewState::FileDiff { .. }) {
+                        if let Some(redraw) = perform_conflict_mark_if_selected(
+                            &mut state,
+                            &writer,
+                            &dialog_tx,
+                            &session,
+                            Instant::now(),
+                        ) {
+                            redraw
+                        } else if matches!(state.view, ViewState::FileDiff { .. }) {
                             state
                                 .file_diff
                                 .patch
@@ -5425,6 +5733,15 @@ mod tests {
                 scroll: 0,
             },
         )
+    }
+
+    fn changes_data(status: GitStatus) -> ops::ChangesData {
+        ops::ChangesData {
+            status,
+            head_oid: None,
+            conflicts: Vec::new(),
+            side_labels: Default::default(),
+        }
     }
 
     fn status_with_unstaged() -> GitStatus {
@@ -5884,7 +6201,12 @@ mod tests {
         let mut state = test_state();
         let root = state.repo.root.clone();
         let generation = state.generation;
-        let old = apply_changes_result(&mut state, 99, &root, Ok((status_with_unstaged(), None)));
+        let old = apply_changes_result(
+            &mut state,
+            99,
+            &root,
+            Ok(changes_data(status_with_unstaged())),
+        );
         assert!(!old, "old generation dropped");
         assert!(state.changes.status.is_none());
 
@@ -5892,7 +6214,7 @@ mod tests {
             &mut state,
             generation,
             Path::new("/tmp/other"),
-            Ok((status_with_unstaged(), None)),
+            Ok(changes_data(status_with_unstaged())),
         );
         assert!(!wrong_repo, "wrong repo dropped");
 
@@ -5900,7 +6222,7 @@ mod tests {
             &mut state,
             generation,
             &root,
-            Ok((status_with_unstaged(), None)),
+            Ok(changes_data(status_with_unstaged())),
         );
         assert!(applied);
         assert_eq!(state.changes.status.as_ref().unwrap().unstaged.len(), 1);
@@ -6599,6 +6921,184 @@ mod tests {
         let notice = state.op.last_result.as_ref().expect("bisect notice");
         assert!(notice.message.contains("bisect in progress"), "{notice:?}");
         assert!(notice.message.contains("git bisect reset"), "{notice:?}");
+    }
+
+    fn git_available() -> bool {
+        std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false)
+    }
+
+    fn git_ok(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .expect("git spawns");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn conflict_state(root: &Path) -> GitWorkspaceState {
+        let repo = discover(root).unwrap();
+        let mut state = GitWorkspaceState::with_view(
+            repo,
+            ViewState::Changes {
+                filter: ChangesFilter::All,
+                selected: Some((Side::Unstaged, RepoPath::new("a.txt").unwrap())),
+                scroll: 0,
+            },
+        );
+        state.changes.status = Some(rex_explorer_core::git::status::status(&state.repo).unwrap());
+        state.changes.conflicts = conflict::conflict_entries(&state.repo).unwrap();
+        state
+    }
+
+    #[test]
+    fn conflict_action_aborts_when_cached_kind_changed_and_uses_fresh_labels() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        git_ok(&root, &["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("a.txt"), "base\n").unwrap();
+        git_ok(&root, &["add", "a.txt"]);
+        git_ok(&root, &["commit", "-q", "-m", "base"]);
+        git_ok(&root, &["checkout", "-q", "-b", "feature"]);
+        std::fs::write(root.join("a.txt"), "feature\n").unwrap();
+        git_ok(&root, &["commit", "-q", "-am", "feature"]);
+        git_ok(&root, &["checkout", "-q", "main"]);
+        std::fs::write(root.join("a.txt"), "main\n").unwrap();
+        git_ok(&root, &["commit", "-q", "-am", "main"]);
+        let out = std::process::Command::new("git")
+            .current_dir(&root)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "merge",
+                "feature",
+            ])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+
+        let mut state = conflict_state(&root);
+        let fresh_kind = state.changes.conflicts[0].kind;
+        let labels = conflict::side_labels(
+            &state.repo,
+            detect_in_progress(&state.repo).map(|operation| operation.kind),
+        );
+        assert_eq!(labels.ours, "main");
+        assert_eq!(labels.theirs, "feature");
+        let action = conflict_write_kind_for_intent(
+            &ConflictIntent::Side(conflict::Side::Ours),
+            fresh_kind,
+            &labels,
+        )
+        .unwrap();
+        assert_eq!(
+            action,
+            conflict_action::ConflictWriteKind::TakeSide {
+                side: conflict::Side::Ours,
+                side_label: "main".to_string(),
+            }
+        );
+
+        // Render cached a different kind and stale labels.
+        state.changes.conflicts[0].kind = conflict::ConflictKind::DeletedByThem;
+        state.changes.side_labels = conflict::SideLabels {
+            ours: "stale-ours".to_string(),
+            theirs: "stale-theirs".to_string(),
+        };
+        let old_generation = state.generation;
+        let writer = ops::GitWriter::spawn();
+        let (dialog_tx, dialog_rx) = std::sync::mpsc::channel();
+        let now = Instant::now();
+        assert!(start_conflict_write(
+            &mut state,
+            &writer,
+            &dialog_tx,
+            "session:s",
+            ConflictIntent::Side(conflict::Side::Ours),
+            now,
+        ));
+        let notice = state.op.last_result.as_ref().expect("notice");
+        assert!(!notice.ok);
+        assert_eq!(notice.message, "conflict changed — review again");
+        assert!(state.generation > old_generation, "must refresh");
+        assert!(writer.try_recv().is_none(), "must not submit a write");
+        assert!(dialog_rx.try_recv().is_err(), "must not open a dialog");
+        assert!(!state.op.dialog_open && !state.op.running);
+        assert!(!conflict::conflict_entries(&state.repo).unwrap().is_empty());
+    }
+
+    #[test]
+    fn keep_file_action_refuses_missing_file_with_notice() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        git_ok(&root, &["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("a.txt"), "base\n").unwrap();
+        git_ok(&root, &["add", "a.txt"]);
+        git_ok(&root, &["commit", "-q", "-m", "base"]);
+        git_ok(&root, &["checkout", "-q", "-b", "feature"]);
+        git_ok(&root, &["rm", "-q", "a.txt"]);
+        git_ok(&root, &["commit", "-q", "-m", "delete"]);
+        git_ok(&root, &["checkout", "-q", "main"]);
+        std::fs::write(root.join("a.txt"), "main\n").unwrap();
+        git_ok(&root, &["commit", "-q", "-am", "main"]);
+        let out = std::process::Command::new("git")
+            .current_dir(&root)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "merge",
+                "feature",
+            ])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        std::fs::remove_file(root.join("a.txt")).unwrap();
+
+        let mut state = conflict_state(&root);
+        let writer = ops::GitWriter::spawn();
+        let (dialog_tx, dialog_rx) = std::sync::mpsc::channel();
+        let now = Instant::now();
+        assert!(start_conflict_write(
+            &mut state,
+            &writer,
+            &dialog_tx,
+            "session:s",
+            ConflictIntent::Action(render::ChangesAction::KeepFile),
+            now,
+        ));
+        let notice = state.op.last_result.as_ref().expect("notice");
+        assert!(!notice.ok);
+        assert_eq!(notice.message, "file is missing — use Delete file");
+        assert!(writer.try_recv().is_none());
+        assert!(dialog_rx.try_recv().is_err());
     }
 
     #[test]

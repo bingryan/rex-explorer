@@ -90,7 +90,8 @@ clean work tree shows `working tree clean`; only actions valid for the
 selected row/side are offered.
 
 Actions: **Stage**, **Unstage**, **Discard…**, **Commit…**, **Amend…**,
-**Open diff**, and (in File Diff) **History**, **Blame**, **Back**. The Changes header also carries
+**Open diff**, conflict-resolution actions (see below), and (in File Diff)
+**History**, **Blame**, **Back**. The Changes header also carries
 `Fetch · Pull · Push · Fetch all`, a `Worktrees` link, `Stash…`, and
 `Set upstream…` when the current branch has no upstream.
 
@@ -116,11 +117,67 @@ Actions: **Stage**, **Unstage**, **Discard…**, **Commit…**, **Amend…**,
 - Amend is offered for a born, non-merge HEAD with no operation in progress.
 - Open diff opens the selected file's File Diff view.
 
+Conflicted rows replace Stage/Unstage/Discard with kind-specific actions:
+
+- Both sides present (`UU`, `AA`): `Keep <ours>`, `Keep <theirs>`,
+  `Mark resolved`. `Keep …` is a non-danger confirmation that replacing
+  the working-tree file with that side loses manual edits; `Mark resolved`
+  confirms when the file still has (or may have, for binary/oversized files)
+  conflict markers; `Keep file` refuses a missing working-tree file with
+  `file is missing — use Delete file`.
+- One side deleted/added (`DU`, `UD`, `AU`, `UA`): `Keep file` and
+  `Delete file` (danger confirmation). Both deleted (`DD`): `Delete file`.
+- Every conflict whose file exists offers `Open in editor`.
+- Side labels come from the in-progress operation: merge uses the current
+  branch and `MERGE_HEAD`'s branch (from `MERGE_MSG` or `git name-rev`,
+  preferring the remote-tracking ref for `git pull`'s `of <url>` message)
+  or short SHA; rebase uses the upstream being rebased onto (local branch
+  that is the upstream of `head-name`'s branch, the upstream ref itself,
+  any local branch at `onto`, then a remote-tracking ref at `onto`, else
+  short SHA) and the replayed branch from `head-name` (so ours is the
+  upstream, theirs is your commit); cherry-pick uses the current branch and
+  the picked commit's short SHA + subject, revert labels theirs
+  `revert <short sha> <subject>`. With no operation in progress
+  (`merge --squash`, `cherry-pick -n`, `stash pop`/`apply`, `checkout -m`)
+  ours is `HEAD (<branch>)` and theirs is `squash: <branch>` when
+  `SQUASH_MSG` names a squashed commit (branch at that commit, else short
+  SHA), otherwise `incoming / local changes`; keeping HEAD warns that the
+  other side's changes in this file are discarded (uncommitted changes are
+  lost; changes from a commit can be recovered from it). `Mark resolved`
+  when the marker scan is unknown (binary, larger than 8 MiB, or missing)
+  says it couldn't check and, for a missing file, that this stages the
+  file's deletion. Labels are truncated in the middle at 24 characters, and
+  equal labels get short SHAs appended.
+- `o` keeps the ours side, `O` keeps the theirs side, `a` marks resolved,
+  `e` opens the editor, and `m` or right-click opens the full conflict menu
+  (`Keep …`, `Mark resolved`, `Open in editor`). On one-sided conflicts the
+  side keys map to keeping the remaining file or deleting it: keeping the
+  side that has the file is `Keep file`, choosing the deleted side is
+  `Delete file`.
+- The diff preview shows the working file with conflict marker lines
+  (`<<<<<<< `, `=======`, `>>>>>>> `) highlighted in the palette's
+  light/dark-aware warn colour.
+- Resolving the last conflict shows `all conflicts resolved — Continue is
+  available` in the footer once an in-progress operation can continue.
+- `Open in editor` runs `$VISUAL` or `$EDITOR` (first non-empty usable
+  value; split on whitespace without a shell; the first word must resolve
+  on PATH) with the absolute file path in a Rex split beside the workspace,
+  cwd = worktree root, label `edit <file>`. With no usable editor
+  (unset or unresolvable) it shows `no usable $VISUAL/$EDITOR` and opens
+  the working-tree file in the read-only viewer split (`rex-explorer view
+  --diff --root <root> <path>`); a missing working-tree file shows a notice
+  only. A conflict action whose kind changed since render aborts with
+  `conflict changed — review again` and refreshes.
+
 ### File Diff
 
 One file, one diff pair, full scroll. A work-tree pair keeps the Changes
 actions (Stage / Unstage / Discard… / Back, according to its side). A
 revision pair (from a commit or compare) is read-only: only Back is offered.
+
+Conflicted pairs offer the same conflict actions as Changes (Keep
+ours/theirs, Mark resolved, Open in editor, or Keep file / Delete file) and
+highlight conflict-marker lines in the preview in the warn colour.
 
 For a tracked Unstaged or Staged pair the hunks come from `git diff
 --no-color --no-ext-diff -U3` (`--cached` for Staged), so the header text
@@ -402,6 +459,10 @@ banner above the view:
 - `am`, `bisect`, and stale rebase state show a terminal hint instead of
   Continue/Abort.
 
+Resolving the last conflicted path shows `all conflicts resolved — Continue
+is available`; the banner's Continue link unlocks on the next status
+refresh.
+
 Revert, cherry-pick, checkout, amend, merge, rebase, and sync refuse to
 start while any operation is in progress.
 
@@ -419,6 +480,10 @@ Global workspace keys (pane focused):
 | `↑` / `↓` in File Diff | Move the line cursor over changed lines |
 | `space` / `a` in File Diff | Toggle the cursor line / select the current hunk |
 | `Esc` in File Diff | Clear the line selection when non-empty, otherwise close |
+| `o` / `O` | On a conflicted row: keep the ours / theirs side (one-sided conflicts keep the file or delete it according to which side is missing) |
+| `a` on a conflicted row | Mark resolved (still selects the current hunk in non-conflicted File Diff views) |
+| `e` on a conflicted row | Open in `$VISUAL` / `$EDITOR`, or open the working file in the read-only viewer split |
+| `m` on a conflicted row | Full conflict menu (keep sides/file, delete, mark resolved, open in editor) |
 | `s` | Stage (Changes/File Diff): in File Diff, selected lines or the hunk under the cursor when patchable; whole-file link otherwise |
 | `u` | Unstage (Changes/File Diff), same hunk/selection rule |
 | `c` | Commit… (Changes) |
@@ -433,10 +498,10 @@ Global workspace keys (pane focused):
 
 Mouse: left-click selects rows and activates links/actions; in Blame,
 clicking the gutter opens Commit Detail; right-click on a Commit Graph ref
-chip opens Branch Compare with HEAD; the wheel and PageUp/PageDown scroll
-three rows per notch (selection changes only on click or keys); dragging the
-title row moves the layer; title controls minimize, maximize/restore, and
-close.
+chip opens Branch Compare with HEAD; right-click on a conflicted row opens
+the conflict menu; the wheel and PageUp/PageDown scroll three rows per notch
+(selection changes only on click or keys); dragging the title row moves the
+layer; title controls minimize, maximize/restore, and close.
 
 ## Actions and safety
 
@@ -446,6 +511,8 @@ close.
 | Stage / Unstage hunk or lines | Minimal patch for the selected `+`/`-` lines (`git add -p` edit rule) applied on stdin with `git apply --cached` / `--cached --reverse --recount`; notice reports the line count | Stale-diff hash re-checked under the lock (`file changed, refresh and try again`); `--check` first; no temp file; whole-file only for binary/mode/rename/submodule/conflicted/untracked/over-cap |
 | Discard hunk or lines | Danger confirmation lists the selected changed lines that will be lost; applies `git apply --reverse --recount` on stdin | Cancel first; stale-diff hash guard; `--check` first; never touches untracked files |
 | Discard | Confirmation names the file count, detail says untracked files are not affected | `restore --worktree` on tracked paths only; untracked/unknown paths refused; `git clean` never called |
+| Keep ours / Keep theirs / Keep file / Delete file / Mark resolved | Kind-specific buttons, `o`/`O`/`a`, or the `m`/right-click menu; `Keep …` confirms manual edits are lost, `Delete file` is a danger confirmation, `Mark resolved` warns while markers remain | Under the repository lock; HEAD and unmerged-index fingerprint captured at dialog open are re-checked (`HEAD changed, confirm again` / `conflicts changed, refresh and try again`); `checkout --ours\|--theirs -- <path>`, `add -- <path>`, `rm -- <path>`; paths after `--`; never `--force` or `git clean` |
+| Open in editor | `$VISUAL` then `$EDITOR` (whitespace split, no shell; first word must resolve on PATH) launched in a Rex split beside the workspace with the absolute path and cwd = worktree root | Working-tree file opens in the read-only viewer split with `no usable $VISUAL/$EDITOR` when no usable editor is set; missing file shows a notice only |
 | Commit | Message input (empty message does nothing) → confirmation naming staged count and subject; hooks run | `commit --cleanup=whitespace -F -`; nothing staged fails before writing |
 | Amend | Message input prefilled with HEAD's full message → confirmation naming the commit, staged files, and detached warning | `commit --amend --no-reset-author --cleanup=whitespace -F -`; hidden for unborn/merge/in-progress; disabled when pushed/tagged; re-checks HEAD, staged set, detached state, publish state and in-progress under the lock |
 | Revert / Cherry-pick | Confirmation naming subject and short SHA; a merge commit first asks for the mainline parent (`explorer_git_pick`) | `--no-edit`; refused while another operation is in progress or a dialog is open |

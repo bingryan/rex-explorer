@@ -420,35 +420,25 @@ struct ViewerLaunch<'a> {
 }
 
 fn launch_viewer_block(launch: &ViewerLaunch<'_>) -> Option<String> {
-    std::process::Command::new(launch.rex)
-        .args([
-            "--autostart=false",
-            "-s",
-            launch.session,
-            "run",
-            "--json",
-            "--focus=false",
-            "--label",
-            crate::viewer::VIEWER_LABEL,
-            "--shell=none",
-            "-b",
-            launch.anchor,
-            "--split",
-            launch.split,
-            "--ratio",
-            launch.ratio,
-            "-c",
-        ])
-        .arg(launch.root)
-        .arg("--")
-        .arg(launch.exe)
-        .args(["view", "--diff", "--root"])
-        .arg(launch.root)
-        .arg(launch.path)
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .and_then(|output| parse_run_block(&String::from_utf8_lossy(&output.stdout)))
+    let args: Vec<std::ffi::OsString> = [
+        std::ffi::OsString::from("view"),
+        std::ffi::OsString::from("--diff"),
+        std::ffi::OsString::from("--root"),
+        launch.root.as_os_str().to_os_string(),
+        launch.path.as_os_str().to_os_string(),
+    ]
+    .to_vec();
+    crate::rex_run::run_split_block(&crate::rex_run::SplitRun {
+        rex: launch.rex,
+        session: launch.session,
+        anchor: launch.anchor,
+        split: launch.split,
+        ratio: Some(launch.ratio),
+        label: crate::viewer::VIEWER_LABEL,
+        cwd: launch.root,
+        program: launch.exe,
+        args: &args,
+    })
 }
 
 fn restore_terminal_after_failed_viewer_open(
@@ -622,6 +612,30 @@ pub fn open_in_viewer(
 /// panel in the action's window when there is one (reusing the viewer or
 /// opening it exactly as a panel click does); without a panel it splits a
 /// viewer beside the action's block and leaves the terminal in place.
+/// Open a working-tree file in a new read-only viewer split beside `anchor`.
+/// This is the same `rex-explorer view --diff --root <root> <path>` launch
+/// the panel viewer uses.
+pub(crate) fn open_working_file_in_viewer(
+    root: &std::path::Path,
+    path: &std::path::Path,
+    session: &str,
+    anchor: &str,
+    rex: &str,
+) -> Option<String> {
+    let path = root.join(path);
+    let exe = std::env::current_exe().ok()?;
+    launch_viewer_block(&ViewerLaunch {
+        rex,
+        session,
+        anchor,
+        split: "right",
+        ratio: "50",
+        root,
+        path: &path,
+        exe: &exe,
+    })
+}
+
 pub fn open_file_in_viewer(
     root: &std::path::Path,
     rel: &str,

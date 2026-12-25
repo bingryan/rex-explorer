@@ -423,6 +423,12 @@ impl Palette {
         self.paint(Style::Notice(kind), text)
     }
 
+    /// Paint a warning (conflict markers, degraded states) in the palette's
+    /// light/dark-aware warn colour.
+    pub fn warn(self, text: &str) -> String {
+        self.paint(Style::Notice(NoticeKind::Waiting), text)
+    }
+
     /// Paint a sequence of plain segments with no width limit.
     pub fn segments(self, parts: &[(&str, Style<'_>)]) -> String {
         let mut out = String::new();

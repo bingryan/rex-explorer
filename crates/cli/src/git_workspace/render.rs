@@ -22,6 +22,7 @@ use crate::icons::{Icon, WindowLogo};
 use crate::render::sanitize_terminal_line;
 use crate::viewer::DiffRowMark;
 
+use super::conflict_action;
 use super::state::{
     ChangeRow, ChangesDisplayRow, ChangesSide, CommitAgentLink, CompareTab, GitWorkspaceState,
     Side, ViewState, WorktreeAgentLink, WorktreeRow,
@@ -36,7 +37,6 @@ const GRAPH_FOOTER_HINT: &str =
 const COMMIT_FOOTER_HINT: &str = "y copy SHA · Enter diff · b back · r refresh · q close";
 const HISTORY_FOOTER_HINT: &str =
     "Enter open commit · v view file · h history · b back · r refresh · q close";
-const CONFLICT_NOTE: &str = "resolve the conflict in your editor";
 /// Fixed rows of the Changes view (0-based terminal rows).
 pub const CHANGES_HEADER_ROW: usize = 3;
 pub const CHANGES_ACTIONS_ROW: usize = 4;
@@ -108,6 +108,12 @@ pub enum ChangesAction {
     StageMode,
     UnstageMode,
     DiscardMode,
+    KeepOurs,
+    KeepTheirs,
+    KeepFile,
+    DeleteFile,
+    MarkResolved,
+    OpenEditor,
     Commit,
     Amend,
     OpenDiff,
@@ -640,6 +646,9 @@ fn footer_content(state: &GitWorkspaceState, cols: usize, palette: Palette) -> S
 
 /// Footer key hints for the actions actually offered (enabled) in this view.
 fn action_hints(actions: &[(ChangesAction, String, bool)]) -> String {
+    let conflict_menu = actions.iter().any(|(action, _, enabled)| {
+        *enabled && matches!(action, ChangesAction::KeepFile | ChangesAction::DeleteFile)
+    });
     let mut parts: Vec<&str> = actions
         .iter()
         .filter(|(action, _, enabled)| {
@@ -652,6 +661,8 @@ fn action_hints(actions: &[(ChangesAction, String, bool)]) -> String {
                         | ChangesAction::StageMode
                         | ChangesAction::UnstageMode
                         | ChangesAction::DiscardMode
+                        | ChangesAction::KeepFile
+                        | ChangesAction::DeleteFile
                 )
         })
         .map(|(action, _, _)| match action {
@@ -662,12 +673,20 @@ fn action_hints(actions: &[(ChangesAction, String, bool)]) -> String {
             | ChangesAction::UnstageMode
             | ChangesAction::DiscardMode
             | ChangesAction::Amend => "",
+            ChangesAction::KeepOurs => "o keep ours",
+            ChangesAction::KeepTheirs => "O keep theirs",
+            ChangesAction::MarkResolved => "a resolve",
+            ChangesAction::OpenEditor => "e edit",
+            ChangesAction::KeepFile | ChangesAction::DeleteFile => "m menu",
             ChangesAction::Commit => "c commit",
             ChangesAction::OpenDiff => "Enter diff",
             ChangesAction::History | ChangesAction::Blame => "",
             ChangesAction::Back => "b back",
         })
         .collect();
+    if conflict_menu {
+        parts.push("m menu");
+    }
     parts.push("r refresh");
     parts.push("q close");
     parts.join(" · ")
@@ -877,6 +896,14 @@ pub fn changes_action_enabled(state: &GitWorkspaceState, action: ChangesAction) 
         ChangesAction::Discard => selected
             .as_ref()
             .is_some_and(|row| row.side == ChangesSide::Unstaged),
+        ChangesAction::KeepOurs
+        | ChangesAction::KeepTheirs
+        | ChangesAction::KeepFile
+        | ChangesAction::DeleteFile
+        | ChangesAction::MarkResolved
+        | ChangesAction::OpenEditor => conflict_actions_for_state(state)
+            .iter()
+            .any(|(candidate, _, enabled)| *enabled && *candidate == action),
         ChangesAction::StageMode => {
             mode_change_patch(state).is_some_and(|(side, _)| side == ChangesSide::Unstaged)
         }
@@ -981,6 +1008,51 @@ fn push_mode_actions(list: &mut Vec<(ChangesAction, String, bool)>, state: &GitW
     }
 }
 
+/// Conflict-resolution buttons for the selected conflicted row or File Diff.
+fn conflict_actions_for_state(state: &GitWorkspaceState) -> Vec<(ChangesAction, String, bool)> {
+    let Some(entry) = state.selected_conflict_entry() else {
+        return Vec::new();
+    };
+    let labels = &state.changes.side_labels;
+    let mut list = Vec::new();
+    if entry.kind.has_ours() && entry.kind.has_theirs() {
+        list.push((
+            ChangesAction::KeepOurs,
+            format!(
+                "Keep {}",
+                conflict_action::truncate_side_label(&labels.ours)
+            ),
+            true,
+        ));
+        list.push((
+            ChangesAction::KeepTheirs,
+            format!(
+                "Keep {}",
+                conflict_action::truncate_side_label(&labels.theirs)
+            ),
+            true,
+        ));
+        list.push((
+            ChangesAction::MarkResolved,
+            "Mark resolved".to_string(),
+            true,
+        ));
+    } else if entry.kind.has_ours() || entry.kind.has_theirs() {
+        list.push((ChangesAction::KeepFile, "Keep file".to_string(), true));
+        list.push((ChangesAction::DeleteFile, "Delete file".to_string(), true));
+    } else {
+        list.push((ChangesAction::DeleteFile, "Delete file".to_string(), true));
+    }
+    if entry.kind.has_ours() || entry.kind.has_theirs() {
+        list.push((
+            ChangesAction::OpenEditor,
+            "Open in editor".to_string(),
+            true,
+        ));
+    }
+    list
+}
+
 fn changes_action_list(state: &GitWorkspaceState) -> Vec<(ChangesAction, String, bool)> {
     let selected = state.selected_change();
     let side = selected.as_ref().map(|row| row.side);
@@ -991,23 +1063,25 @@ fn changes_action_list(state: &GitWorkspaceState) -> Vec<(ChangesAction, String,
             "Stage".to_string(),
             changes_action_enabled(state, ChangesAction::Stage),
         ));
+        if !matches!(side, Some(ChangesSide::Untracked)) {
+            list.push((
+                ChangesAction::Unstage,
+                "Unstage".to_string(),
+                changes_action_enabled(state, ChangesAction::Unstage),
+            ));
+        }
+        // Discard is only meaningful on the unstaged side; hidden elsewhere.
+        if side == Some(ChangesSide::Unstaged) {
+            list.push((
+                ChangesAction::Discard,
+                "Discard…".to_string(),
+                changes_action_enabled(state, ChangesAction::Discard),
+            ));
+        }
+        push_mode_actions(&mut list, state);
+    } else {
+        list.extend(conflict_actions_for_state(state));
     }
-    if !matches!(side, Some(ChangesSide::Untracked | ChangesSide::Conflicted)) {
-        list.push((
-            ChangesAction::Unstage,
-            "Unstage".to_string(),
-            changes_action_enabled(state, ChangesAction::Unstage),
-        ));
-    }
-    // Discard is only meaningful on the unstaged side; hidden elsewhere.
-    if side == Some(ChangesSide::Unstaged) {
-        list.push((
-            ChangesAction::Discard,
-            "Discard…".to_string(),
-            changes_action_enabled(state, ChangesAction::Discard),
-        ));
-    }
-    push_mode_actions(&mut list, state);
     list.push((
         ChangesAction::Commit,
         "Commit…".to_string(),
@@ -1063,19 +1137,7 @@ fn changes_actions_layout(
             col += 3;
         }
     }
-    if state
-        .selected_change()
-        .is_some_and(|row| row.side == ChangesSide::Conflicted)
-    {
-        push_note(
-            palette,
-            &mut content,
-            &mut col,
-            max_col,
-            &spans,
-            CONFLICT_NOTE,
-        );
-    } else if let Some(note) = whole_file_note(state) {
+    if let Some(note) = whole_file_note(state) {
         push_note(palette, &mut content, &mut col, max_col, &spans, note);
     }
     (content, spans)
@@ -1273,6 +1335,10 @@ fn paint_hunk_links(palette: Palette, spans: &[(HunkLink, &'static str, usize, u
     out
 }
 
+fn is_conflict_marker_line(text: &str) -> bool {
+    text.starts_with("<<<<<<< ") || text.starts_with("=======") || text.starts_with(">>>>>>> ")
+}
+
 fn diff_marks(
     file: &FileDiff,
     patch: Option<&PatchView>,
@@ -1281,6 +1347,14 @@ fn diff_marks(
     interactive: bool,
 ) -> Vec<DiffRowMark> {
     let mut marks = vec![DiffRowMark::default(); file.lines.len()];
+    if patch.and_then(|patch| patch.whole_file) == Some(WholeFileReason::Conflicted) {
+        for (index, line) in file.lines.iter().enumerate() {
+            if is_conflict_marker_line(&line.text) {
+                marks[index].body = Some(palette.warn(&line.text));
+                marks[index].gutter = Some(palette.warn("▎"));
+            }
+        }
+    }
     let Some(patch) = patch else {
         return marks;
     };
@@ -3087,7 +3161,9 @@ fn file_diff_action_list(state: &GitWorkspaceState) -> Vec<(ChangesAction, Strin
             ChangesSide::Untracked => {
                 list.push((ChangesAction::Stage, "Stage".to_string(), true));
             }
-            ChangesSide::Conflicted => {}
+            ChangesSide::Conflicted => {
+                list.extend(conflict_actions_for_state(state));
+            }
         }
     }
     push_mode_actions(&mut list, state);
@@ -3138,16 +3214,7 @@ fn file_diff_actions_layout(
             col += 3;
         }
     }
-    if matches!(state.file_diff_target(), Some((ChangesSide::Conflicted, _))) {
-        push_note(
-            palette,
-            &mut content,
-            &mut col,
-            max_col,
-            &spans,
-            CONFLICT_NOTE,
-        );
-    } else if let Some(note) = whole_file_note(state) {
+    if let Some(note) = whole_file_note(state) {
         push_note(palette, &mut content, &mut col, max_col, &spans, note);
     }
     (content, spans)
@@ -6174,6 +6241,7 @@ mod tests {
     };
     use rex_explorer_core::git::commit::{CommitDetail, CommitPage, GitCommit};
     use rex_explorer_core::git::compare::CompareTarget;
+    use rex_explorer_core::git::conflict::{ConflictEntry, ConflictKind, SideLabels};
     use rex_explorer_core::git::diff::{DiffPair, DiffSide};
     use rex_explorer_core::git::graph::{GraphCell, GraphRow};
     use rex_explorer_core::git::in_progress::InProgressKind;
@@ -6382,6 +6450,44 @@ mod tests {
         assert!(frame.contains("aaaaaaa"), "detached short sha: {frame:?}");
     }
 
+    fn set_conflict(
+        state: &mut GitWorkspaceState,
+        path: &str,
+        kind: ConflictKind,
+        ours: &str,
+        theirs: &str,
+    ) {
+        let code = match kind {
+            ConflictKind::BothModified => *b"UU",
+            ConflictKind::BothAdded => *b"AA",
+            ConflictKind::DeletedByUs => *b"DU",
+            ConflictKind::DeletedByThem => *b"UD",
+            ConflictKind::AddedByUs => *b"AU",
+            ConflictKind::AddedByThem => *b"UA",
+            ConflictKind::BothDeleted => *b"DD",
+        };
+        let stages = [
+            matches!(
+                kind,
+                ConflictKind::BothModified
+                    | ConflictKind::DeletedByUs
+                    | ConflictKind::DeletedByThem
+            ),
+            kind.has_ours(),
+            kind.has_theirs(),
+        ];
+        state.changes.conflicts = vec![ConflictEntry {
+            path: RepoPath::new(path).unwrap(),
+            code,
+            stages,
+            kind,
+        }];
+        state.changes.side_labels = SideLabels {
+            ours: ours.to_string(),
+            theirs: theirs.to_string(),
+        };
+    }
+
     fn change(
         path: &str,
         old: Option<&str>,
@@ -6423,6 +6529,8 @@ mod tests {
                 conflicted: vec![RepoPath::new("conflict.txt").unwrap()],
             }),
             head_oid: Some(Oid::new(&"a".repeat(40)).unwrap()),
+            conflicts: Vec::new(),
+            side_labels: Default::default(),
             loading: false,
             error: None,
             preview: DiffPreview::default(),
@@ -7324,8 +7432,15 @@ mod tests {
     }
 
     #[test]
-    fn conflicted_file_diff_has_no_stage_or_discard_and_shows_note() {
+    fn conflicted_file_diff_offers_conflict_actions() {
         let mut state = changes_state();
+        set_conflict(
+            &mut state,
+            "conflict.txt",
+            ConflictKind::BothModified,
+            "main",
+            "feature/very-long-branch-name",
+        );
         state.view = ViewState::Changes {
             filter: ChangesFilter::All,
             selected: Some((Side::Unstaged, RepoPath::new("conflict.txt").unwrap())),
@@ -7347,25 +7462,65 @@ mod tests {
         assert!(!file_diff_action_enabled(&state, ChangesAction::Stage));
         assert!(!file_diff_action_enabled(&state, ChangesAction::Unstage));
         assert!(!file_diff_action_enabled(&state, ChangesAction::Discard));
+        assert!(file_diff_action_enabled(&state, ChangesAction::KeepOurs));
+        assert!(file_diff_action_enabled(&state, ChangesAction::KeepTheirs));
+        assert!(file_diff_action_enabled(
+            &state,
+            ChangesAction::MarkResolved
+        ));
         assert!(file_diff_action_enabled(&state, ChangesAction::Back));
-        let frame = render_frame(&state, 100, 12, false);
+        let frame = render_frame(&state, 120, 12, false);
         let actions = strip_ansi(rows_of(&frame)[CHANGES_ACTIONS_ROW]);
         assert!(!actions.contains("Unstage"), "{actions:?}");
         assert!(!actions.contains("Stage"), "{actions:?}");
         assert!(!actions.contains("Discard"), "{actions:?}");
+        assert!(actions.contains("Keep main"), "{actions:?}");
         assert!(
-            actions.contains("resolve the conflict in your editor"),
+            actions.contains("Keep feature/very…branch-name"),
             "{actions:?}"
         );
+        assert!(actions.contains("Mark resolved"), "{actions:?}");
+        assert!(actions.contains("Open in editor"), "{actions:?}");
+        let editor_col = actions.find("Open in editor").unwrap();
+        assert_eq!(
+            file_diff_action_at(&state, 120, CHANGES_ACTIONS_ROW, editor_col),
+            Some(ChangesAction::OpenEditor)
+        );
+        let ours_col = actions.find("Keep main").unwrap();
+        assert_eq!(
+            file_diff_action_at(&state, 120, CHANGES_ACTIONS_ROW, ours_col),
+            Some(ChangesAction::KeepOurs)
+        );
+        let theirs_col = actions.find("Keep feature").unwrap();
+        assert_eq!(
+            file_diff_action_at(&state, 120, CHANGES_ACTIONS_ROW, theirs_col),
+            Some(ChangesAction::KeepTheirs)
+        );
+        let mark_col = actions.find("Mark resolved").unwrap();
+        assert_eq!(
+            file_diff_action_at(&state, 120, CHANGES_ACTIONS_ROW, mark_col),
+            Some(ChangesAction::MarkResolved)
+        );
         let footer = strip_ansi(rows_of(&frame).last().unwrap());
+        assert!(footer.contains("o keep ours"), "{footer:?}");
+        assert!(footer.contains("O keep theirs"), "{footer:?}");
+        assert!(footer.contains("a resolve"), "{footer:?}");
+        assert!(footer.contains("e edit"), "{footer:?}");
         assert!(footer.contains("b back"), "{footer:?}");
         assert!(!footer.contains("s stage"), "{footer:?}");
         assert!(!footer.contains("d discard"), "{footer:?}");
     }
 
     #[test]
-    fn conflicted_changes_row_hides_stage_and_discard() {
+    fn conflicted_changes_row_offers_actions_by_kind() {
         let mut state = changes_state();
+        set_conflict(
+            &mut state,
+            "conflict.txt",
+            ConflictKind::BothModified,
+            "main",
+            "feature/x",
+        );
         state.view = ViewState::Changes {
             filter: ChangesFilter::All,
             selected: Some((Side::Unstaged, RepoPath::new("conflict.txt").unwrap())),
@@ -7373,17 +7528,127 @@ mod tests {
         };
         assert!(!changes_action_enabled(&state, ChangesAction::Stage));
         assert!(!changes_action_enabled(&state, ChangesAction::Discard));
+        assert!(changes_action_enabled(&state, ChangesAction::KeepOurs));
         let frame = render_frame(&state, 100, 30, false);
         let actions = strip_ansi(rows_of(&frame)[CHANGES_ACTIONS_ROW]);
         assert!(!actions.contains("Stage"), "{actions:?}");
         assert!(!actions.contains("Discard"), "{actions:?}");
-        assert!(
-            actions.contains("resolve the conflict in your editor"),
-            "{actions:?}"
+        assert!(actions.contains("Keep main"), "{actions:?}");
+        assert!(actions.contains("Keep feature/x"), "{actions:?}");
+        assert!(actions.contains("Mark resolved"), "{actions:?}");
+        let theirs_col = actions.find("Keep feature/x").unwrap();
+        assert_eq!(
+            changes_action_at(&state, 100, CHANGES_ACTIONS_ROW, theirs_col),
+            Some(ChangesAction::KeepTheirs)
         );
         let footer = strip_ansi(rows_of(&frame).last().unwrap());
         assert!(!footer.contains("s stage"), "{footer:?}");
+        assert!(footer.contains("o keep ours"), "{footer:?}");
         assert!(footer.contains("Enter diff"), "{footer:?}");
+
+        // One side deleted: Keep file / Delete file instead of side labels.
+        set_conflict(
+            &mut state,
+            "conflict.txt",
+            ConflictKind::DeletedByThem,
+            "main",
+            "feature/x",
+        );
+        let frame = render_frame(&state, 100, 30, false);
+        let actions = strip_ansi(rows_of(&frame)[CHANGES_ACTIONS_ROW]);
+        assert!(actions.contains("Keep file"), "{actions:?}");
+        assert!(actions.contains("Delete file"), "{actions:?}");
+        assert!(actions.contains("Open in editor"), "{actions:?}");
+        assert!(!actions.contains("Keep main"), "{actions:?}");
+        let keep_col = actions.find("Keep file").unwrap();
+        assert_eq!(
+            changes_action_at(&state, 100, CHANGES_ACTIONS_ROW, keep_col),
+            Some(ChangesAction::KeepFile)
+        );
+        let delete_col = actions.find("Delete file").unwrap();
+        assert_eq!(
+            changes_action_at(&state, 100, CHANGES_ACTIONS_ROW, delete_col),
+            Some(ChangesAction::DeleteFile)
+        );
+        let footer = strip_ansi(rows_of(&frame).last().unwrap());
+        assert!(footer.contains("m menu"), "{footer:?}");
+
+        // Both deleted: only Delete file.
+        set_conflict(
+            &mut state,
+            "conflict.txt",
+            ConflictKind::BothDeleted,
+            "main",
+            "feature/x",
+        );
+        let frame = render_frame(&state, 100, 30, false);
+        let actions = strip_ansi(rows_of(&frame)[CHANGES_ACTIONS_ROW]);
+        assert!(actions.contains("Delete file"), "{actions:?}");
+        assert!(!actions.contains("Keep file"), "{actions:?}");
+        assert!(!actions.contains("Open in editor"), "{actions:?}");
+    }
+
+    #[test]
+    fn conflicted_preview_highlights_marker_lines_in_warn_colour() {
+        let mut state = changes_state();
+        set_conflict(
+            &mut state,
+            "conflict.txt",
+            ConflictKind::BothModified,
+            "main",
+            "feature/x",
+        );
+        state.view = ViewState::Changes {
+            filter: ChangesFilter::All,
+            selected: Some((Side::Unstaged, RepoPath::new("conflict.txt").unwrap())),
+            scroll: 0,
+        };
+        let line = |text: &str, number: usize| DiffLine {
+            kind: DiffKind::Added,
+            old_no: None,
+            new_no: Some(number),
+            text: text.to_string(),
+        };
+        state.changes.preview = DiffPreview {
+            file: Some(FileDiff {
+                rel: "conflict.txt".to_string(),
+                old_rel: None,
+                lines: vec![
+                    line("<<<<<<< HEAD", 1),
+                    line("ours", 2),
+                    line("=======", 3),
+                    line("theirs", 4),
+                    line(">>>>>>> feature/x", 5),
+                ],
+                additions: 5,
+                deletions: 0,
+            }),
+            patch: Some(PatchView::placeholder(
+                PatchSource::Unstaged,
+                WholeFileReason::Conflicted,
+            )),
+            loading: false,
+            error: None,
+            side: Some(ChangesSide::Conflicted),
+            path: Some(RepoPath::new("conflict.txt").unwrap()),
+        };
+        let palette = Palette::new(ColorDepth::TrueColor);
+        let frame = render_frame_with_palette(&state, 120, 30, palette);
+        assert!(
+            frame.contains(&palette.warn("<<<<<<< HEAD")),
+            "start marker should use the warn colour"
+        );
+        assert!(
+            frame.contains(&palette.warn("=======")),
+            "middle marker should use the warn colour"
+        );
+        assert!(
+            frame.contains(&palette.warn(">>>>>>> feature/x")),
+            "end marker should use the warn colour"
+        );
+        let plain = strip_ansi(&frame);
+        assert!(plain.contains("<<<<<<< HEAD"), "{plain}");
+        assert!(plain.contains(">>>>>>> feature/x"), "{plain}");
     }
 
     #[test]
