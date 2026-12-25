@@ -295,6 +295,11 @@ fn view_for_target(target: &socket::NavigateTarget) -> ViewState {
             selected: None,
             scroll: 0,
         },
+        socket::NavigateTarget::AddIgnore { .. } => ViewState::Changes {
+            filter: ChangesFilter::All,
+            selected: None,
+            scroll: 0,
+        },
         socket::NavigateTarget::Branch { .. } => ViewState::Changes {
             filter: ChangesFilter::All,
             selected: None,
@@ -366,7 +371,10 @@ fn apply_navigate(
     nav: socket::NavigateRequest,
     last_stamp: &mut Option<RepoStamp>,
 ) -> Option<PendingWorktreeAction> {
-    if matches!(nav.target, socket::NavigateTarget::Sync { .. }) {
+    if matches!(
+        nav.target,
+        socket::NavigateTarget::Sync { .. } | socket::NavigateTarget::AddIgnore { .. }
+    ) {
         if state.repo.root != nav.repo.root {
             state.switch_repo(nav.repo);
             *last_stamp = Some(RepoStamp::compute(&state.repo.root));
@@ -1798,6 +1806,25 @@ fn perform_conflict_mark_if_selected(
         ConflictIntent::MarkResolved,
         now,
     ))
+}
+
+fn open_ignore_menu(
+    state: &mut GitWorkspaceState,
+    dialog_tx: &std::sync::mpsc::Sender<ops::DialogOutcome>,
+    session: &str,
+    now: Instant,
+) -> bool {
+    let Some(row) = state.selected_change() else {
+        return false;
+    };
+    if row.side != state::ChangesSide::Untracked {
+        return false;
+    }
+    let job = ops::DialogJob::IgnoreMenu {
+        repo: state.repo.clone(),
+        path: row.path,
+    };
+    ops::start_dialog(state, dialog_tx, session, job, now).is_ok()
 }
 
 fn open_conflict_menu(
@@ -5420,6 +5447,12 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                         socket::NavigateTarget::Sync { action } => Some(*action),
                         _ => None,
                     };
+                    let add_ignore = match &nav.target {
+                        socket::NavigateTarget::AddIgnore { path, kind, target } => {
+                            Some((path.clone(), *kind, *target))
+                        }
+                        _ => None,
+                    };
                     apply_navigate_with_pending_worktree(
                         &mut state,
                         nav,
@@ -5433,6 +5466,20 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                             &dialog_tx,
                             &session,
                             action,
+                            Instant::now(),
+                        );
+                    }
+                    if let Some((path, kind, target)) = add_ignore {
+                        let repo = state.repo.clone();
+                        let _ = ops::submit_write(
+                            &mut state,
+                            &writer,
+                            ops::WriteJob::AddIgnore {
+                                repo,
+                                path,
+                                kind,
+                                target,
+                            },
                             Instant::now(),
                         );
                     }
@@ -6130,28 +6177,39 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                                 open_commit_menu(&mut state, &dialog_tx, &session, Instant::now())
                             }
                         } else {
-                            let clicked_conflict = match &state.view {
+                            let clicked = match &state.view {
                                 ViewState::Changes { .. } => {
-                                    render::changes_row_at(&state, rows, click.row).filter(
-                                        |(_, path)| {
-                                            state.changes.status.as_ref().is_some_and(|status| {
-                                                status.conflicted.contains(path)
-                                            })
-                                        },
-                                    )
+                                    render::changes_row_at(&state, rows, click.row)
                                 }
                                 _ => None,
                             };
+                            let clicked_conflict = clicked.clone().filter(|(_, path)| {
+                                state
+                                    .changes
+                                    .status
+                                    .as_ref()
+                                    .is_some_and(|status| status.conflicted.contains(path))
+                            });
+                            let clicked_untracked = clicked.filter(|(_, path)| {
+                                state
+                                    .changes
+                                    .status
+                                    .as_ref()
+                                    .is_some_and(|status| status.untracked.contains(path))
+                            });
                             let file_diff_conflict =
                                 matches!(state.view, ViewState::FileDiff { .. })
                                     && state.selected_conflict_entry().is_some();
-                            if let Some((side, path)) = &clicked_conflict
+                            if let Some((side, path)) =
+                                clicked_conflict.as_ref().or(clicked_untracked.as_ref())
                                 && let ViewState::Changes { selected, .. } = &mut state.view
                             {
                                 *selected = Some((*side, path.clone()));
                             }
                             if clicked_conflict.is_some() || file_diff_conflict {
                                 open_conflict_menu(&mut state, &dialog_tx, &session, Instant::now())
+                            } else if clicked_untracked.is_some() {
+                                open_ignore_menu(&mut state, &dialog_tx, &session, Instant::now())
                             } else {
                                 false
                             }
@@ -6496,6 +6554,12 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                             || matches!(state.view, ViewState::Commit { .. })
                         {
                             open_commit_menu(&mut state, &dialog_tx, &session, Instant::now())
+                        } else if matches!(state.view, ViewState::Changes { .. })
+                            && state
+                                .selected_change()
+                                .is_some_and(|row| row.side == state::ChangesSide::Untracked)
+                        {
+                            open_ignore_menu(&mut state, &dialog_tx, &session, Instant::now())
                         } else {
                             open_conflict_menu(&mut state, &dialog_tx, &session, Instant::now())
                         }
@@ -7203,6 +7267,43 @@ mod tests {
         };
         apply_navigate(&mut state, away, &mut stamp);
         assert!(state.pending_tag_action.is_none());
+    }
+
+    #[test]
+    fn add_ignore_navigation_keeps_current_view_and_switches_repo_only() {
+        let mut state = test_state();
+        state.view = ViewState::Graph {
+            selected: None,
+            top: 0,
+        };
+        let mut stamp = None;
+        let same_repo = socket::NavigateRequest {
+            repo: state.repo.clone(),
+            target: socket::NavigateTarget::AddIgnore {
+                path: RepoPath::new("a.txt").unwrap(),
+                kind: rex_explorer_core::git::ignore::IgnoreKind::File,
+                target: rex_explorer_core::git::ignore::IgnoreTarget::RepoGitignore,
+            },
+        };
+        assert!(apply_navigate(&mut state, same_repo, &mut stamp).is_none());
+        assert!(matches!(state.view, ViewState::Graph { .. }));
+
+        let other_repo = RepositoryContext {
+            root: PathBuf::from("/tmp/ignore-repo"),
+            git_dir: PathBuf::from("/tmp/ignore-repo/.git"),
+            head: Head::Branch("main".into()),
+            upstream: None,
+        };
+        let other = socket::NavigateRequest {
+            repo: other_repo.clone(),
+            target: socket::NavigateTarget::AddIgnore {
+                path: RepoPath::new("a.txt").unwrap(),
+                kind: rex_explorer_core::git::ignore::IgnoreKind::Extension,
+                target: rex_explorer_core::git::ignore::IgnoreTarget::InfoExclude,
+            },
+        };
+        assert!(apply_navigate(&mut state, other, &mut stamp).is_none());
+        assert_eq!(state.repo.root, other_repo.root);
     }
 
     #[test]

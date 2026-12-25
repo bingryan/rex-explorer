@@ -11,6 +11,7 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use rex_explorer_core::git::ignore::{IgnoreKind, IgnoreTarget};
 use rex_explorer_core::git::repo::{Oid, RepoPath, discover};
 
 use super::branch_action::BranchAction;
@@ -473,6 +474,39 @@ pub fn open_tag_action(
             "name": name,
             "sha": target.as_str(),
             "action": action.as_str(),
+        })),
+    )
+}
+
+/// Open or reuse the workspace and route an ignore-rule append to it. The
+/// sidebar never writes `.gitignore` or `info/exclude` itself; the pane runs
+/// the write under the repository lock and shows the notice.
+pub fn open_add_ignore(
+    session: &str,
+    repo: &Path,
+    path: &str,
+    kind: IgnoreKind,
+    target: IgnoreTarget,
+) -> Result<OpenOutput> {
+    let path = RepoPath::new(path).map_err(|error| anyhow::anyhow!("invalid path: {error}"))?;
+    open_internal(
+        session,
+        repo,
+        OpenOptions {
+            view: OpenView::Changes,
+            sha: None,
+            file: None,
+            side: OpenSide::Unstaged,
+            worktree: WorktreeOpen::default(),
+            branch: None,
+            block: None,
+        },
+        None,
+        Some(json!({
+            "kind": "add_ignore",
+            "path": path.display_lossy(),
+            "pattern_kind": kind.as_str(),
+            "target": target.as_str(),
         })),
     )
 }

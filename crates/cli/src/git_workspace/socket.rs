@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use rex_explorer_core::git::branch::BranchSource;
+use rex_explorer_core::git::ignore::{IgnoreKind, IgnoreTarget};
 use rex_explorer_core::git::repo::{Oid, RepoPath, RepositoryContext, discover};
 
 use super::branch_action::BranchAction;
@@ -224,6 +225,11 @@ pub enum NavigateTarget {
     Sync {
         action: SyncAction,
     },
+    AddIgnore {
+        path: RepoPath,
+        kind: IgnoreKind,
+        target: IgnoreTarget,
+    },
     BranchCompare {
         base: String,
         target: String,
@@ -428,6 +434,27 @@ pub fn parse_request(line: &str) -> Result<ControlRequest, String> {
                     let action = SyncAction::from_wire(action)
                         .ok_or_else(|| format!("unknown sync action: {action}"))?;
                     NavigateTarget::Sync { action }
+                }
+                "add_ignore" | "add-ignore" => {
+                    let path = target_object
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| "add_ignore target requires path".to_string())?;
+                    let path = RepoPath::new(path).map_err(|error| error.to_string())?;
+                    let raw_kind = target_object
+                        .get("pattern_kind")
+                        .or_else(|| target_object.get("entry"))
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| "add_ignore target requires pattern_kind".to_string())?;
+                    let kind = IgnoreKind::from_wire(raw_kind)
+                        .ok_or_else(|| format!("unknown add_ignore pattern_kind: {raw_kind}"))?;
+                    let raw_target = target_object
+                        .get("target")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| "add_ignore target requires target".to_string())?;
+                    let target = IgnoreTarget::from_wire(raw_target)
+                        .ok_or_else(|| format!("unknown add_ignore target: {raw_target}"))?;
+                    NavigateTarget::AddIgnore { path, kind, target }
                 }
                 "branch" | "branch_action" | "branch-action" => {
                     let action_name = target_object
@@ -1183,6 +1210,22 @@ mod tests {
             other => panic!("expected navigate, got {other:?}"),
         }
 
+        let add_ignore = parse_request(&format!(
+            r#"{{"v":1,"op":"navigate","repo_root":{root_str:?},"target":{{"kind":"add_ignore","path":"src/a.txt","pattern_kind":"extension","target":"exclude"}}}}"#
+        ))
+        .unwrap();
+        match add_ignore {
+            ControlRequest::Navigate(nav) => assert_eq!(
+                nav.target,
+                NavigateTarget::AddIgnore {
+                    path: RepoPath::new("src/a.txt").unwrap(),
+                    kind: IgnoreKind::Extension,
+                    target: IgnoreTarget::InfoExclude,
+                }
+            ),
+            other => panic!("expected navigate, got {other:?}"),
+        }
+
         let sha = "0123456789abcdef0123456789abcdef01234567";
         let commit = parse_request(&format!(
             r#"{{"v":1,"op":"navigate","repo_root":{root_str:?},"target":{{"kind":"commit","sha":"{sha}"}}}}"#
@@ -1322,6 +1365,30 @@ mod tests {
         ))
         .expect_err("bad target kind");
         assert!(bad_kind.contains("target kind"), "{bad_kind}");
+
+        let bad_ignore_path = parse_request(&format!(
+            r#"{{"v":1,"op":"navigate","repo_root":{root_str:?},"target":{{"kind":"add_ignore","path":"../secret","pattern_kind":"file","target":"gitignore"}}}}"#
+        ))
+        .expect_err("bad ignore path");
+        assert!(bad_ignore_path.contains("escapes"), "{bad_ignore_path}");
+
+        let bad_ignore_kind = parse_request(&format!(
+            r#"{{"v":1,"op":"navigate","repo_root":{root_str:?},"target":{{"kind":"add_ignore","path":"a.txt","pattern_kind":"glob","target":"gitignore"}}}}"#
+        ))
+        .expect_err("bad ignore kind");
+        assert!(
+            bad_ignore_kind.contains("pattern_kind"),
+            "{bad_ignore_kind}"
+        );
+
+        let bad_ignore_target = parse_request(&format!(
+            r#"{{"v":1,"op":"navigate","repo_root":{root_str:?},"target":{{"kind":"add_ignore","path":"a.txt","pattern_kind":"file","target":"global"}}}}"#
+        ))
+        .expect_err("bad ignore target");
+        assert!(
+            bad_ignore_target.contains("add_ignore target"),
+            "{bad_ignore_target}"
+        );
 
         let relative_worktree = parse_request(&format!(
             r#"{{"v":1,"op":"navigate","repo_root":{root_str:?},"target":{{"kind":"worktrees","path":"relative/wt"}}}}"#
