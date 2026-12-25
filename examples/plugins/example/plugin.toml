@@ -2,7 +2,7 @@
 id = "example"
 name = "Example Plugin"
 version = "0.1.0"
-api_version = "1"
+api_version = "2"
 description = "Reference external plugin demonstrating the UI Contribution API"
 author = "rex-explorer"
 
@@ -18,6 +18,11 @@ lifecycle_hooks = true
 [plugin.contributions]
 facts = ["example.fact"]
 sections = ["example.section"]
+
+[[plugin.views]]
+id = "example.view"
+title = "Example View"
+refresh_secs = 60
 
 [permissions]
 filesystem = ["project_root"]

@@ -129,6 +129,126 @@ fn render_page() -> Value {
     })
 }
 
+/// The v2 example view: static rows exercising toolbar actions, badges,
+/// confirm/input dialogs, `open_url`, `notice`, and `refresh`.
+fn view(view_id: &str) -> Result<Value, (i64, String)> {
+    if view_id != "example.view" {
+        return Err((-32602, format!("unknown view: {view_id}")));
+    }
+    Ok(json!({
+        "id": "example.view",
+        "title": "Example View",
+        "toolbar": [
+            { "id": "refresh", "label": "Refresh", "key": "R" }
+        ],
+        "groups": [
+            {
+                "id": "main",
+                "title": "Rows",
+                "rows": [
+                    {
+                        "id": "hello",
+                        "title": "Hello row",
+                        "subtitle": "Static row from the example plugin",
+                        "badges": [
+                            { "text": "ok", "tone": "ok" },
+                            { "text": "example", "tone": "accent" }
+                        ],
+                        "actions": [
+                            {
+                                "id": "confirm",
+                                "label": "Confirm action",
+                                "key": "c",
+                                "confirm": {
+                                    "title": "Run the example action?",
+                                    "detail": "Static example confirm dialog",
+                                    "danger": false
+                                }
+                            },
+                            {
+                                "id": "input",
+                                "label": "Input action",
+                                "key": "i",
+                                "input": { "prompt": "Type a message", "default": "hello" }
+                            }
+                        ]
+                    },
+                    {
+                        "id": "links",
+                        "title": "Open a URL",
+                        "badges": [{ "text": "link", "tone": "accent" }],
+                        "actions": [
+                            { "id": "open_url", "label": "Open example.com", "key": "o" }
+                        ]
+                    },
+                    {
+                        "id": "refresh_row",
+                        "title": "Refresh row",
+                        "actions": [
+                            { "id": "refresh_row", "label": "Refresh", "key": "f" }
+                        ]
+                    }
+                ]
+            }
+        ],
+        "empty_text": "No example rows",
+        "error_text": "Example view unavailable"
+    }))
+}
+
+/// `command.execute` for an example view action. Returns `message` and
+/// `effects` at the top level (API v2).
+fn view_action(params: &Value) -> Result<Value, (i64, String)> {
+    let args = params.get("args").cloned().unwrap_or(Value::Null);
+    let view_id = args.get("view_id").and_then(Value::as_str).unwrap_or("");
+    if view_id != "example.view" {
+        return Err((-32602, format!("unknown view: {view_id}")));
+    }
+    let action_id = args.get("action_id").and_then(Value::as_str).unwrap_or("");
+    let input_value = args
+        .get("input_value")
+        .and_then(Value::as_str)
+        .unwrap_or("(none)");
+    let choice_id = args
+        .get("choice_id")
+        .and_then(Value::as_str)
+        .unwrap_or("(none)");
+    match action_id {
+        "confirm" => Ok(json!({
+            "message": format!("confirmed: input={input_value}, choice={choice_id}"),
+            "effects": [
+                {
+                    "type": "notice",
+                    "text": format!("Example action confirmed: {input_value}"),
+                    "tone": "ok"
+                },
+                { "type": "refresh" }
+            ]
+        })),
+        "input" => Ok(json!({
+            "message": format!("input received: {input_value}"),
+            "effects": [
+                { "type": "notice", "text": format!("Input: {input_value}"), "tone": "accent" }
+            ]
+        })),
+        "open_url" => Ok(json!({
+            "message": "opening example.com",
+            "effects": [
+                { "type": "open_url", "url": "https://example.com" },
+                { "type": "notice", "text": "Opened example.com", "tone": "accent" }
+            ]
+        })),
+        "refresh" | "refresh_row" => Ok(json!({
+            "message": "refreshed",
+            "effects": [
+                { "type": "refresh" },
+                { "type": "notice", "text": "Example view refreshed", "tone": "muted" }
+            ]
+        })),
+        other => Err((-32602, format!("unknown example view action: {other}"))),
+    }
+}
+
 fn context_str<'a>(params: &'a Value, key: &str) -> Option<&'a str> {
     params
         .get("context")
@@ -256,6 +376,10 @@ fn handle(method: &str, params: &Value) -> Result<Value, (i64, String)> {
             }
         })),
         "ui.get_contributions" => Ok(json!({ "contributions": contributions() })),
+        "ui.get_view" => {
+            let view_id = params.get("view_id").and_then(Value::as_str).unwrap_or("");
+            view(view_id)
+        }
         "ui.render" => Ok(render(params)),
         "get_facts" => Ok(json!({
             "facts": [
@@ -297,7 +421,18 @@ fn handle(method: &str, params: &Value) -> Result<Value, (i64, String)> {
                         }
                     }))
                 }
-                other => Err((-32602, format!("invalid params: unknown command: {other}"))),
+                "example.view" => view_action(params),
+                other => {
+                    if params
+                        .get("args")
+                        .and_then(|args| args.get("view_id"))
+                        .is_some()
+                    {
+                        view_action(params)
+                    } else {
+                        Err((-32602, format!("invalid params: unknown command: {other}")))
+                    }
+                }
             }
         }
         "event.subscribe" | "event.unsubscribe" => Ok(Value::Null),
