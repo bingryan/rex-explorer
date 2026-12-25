@@ -1793,3 +1793,61 @@ progress/cancel/apply/delete/rejection, tag chip hit-tests on Graph and
 Commit Detail rows, socket target parsing, and navigation into Commit
 Detail. Sidebar tests cover TAGS row menu targets, all tag menu effects
 and routing through the action worker without any Git write.
+
+## 30. Graph filters and signature status (follow-up 12)
+
+**Core filters** (`crates/core/src/git/commit.rs`): `LogQuery` gains
+`author: Option<String>`, `paths: Vec<RepoPath>`, `since: Option<String>`,
+`until: Option<String>`, and `pickaxe: Option<String>` (no longer `Copy`).
+`log_page` builds argv items directly: `--author=<v>` with
+`--regexp-ignore-case` and `--fixed-strings` so author text is literal,
+`--since=<v>` / `--until=<v>` validated by `validate_filter_date`
+(`YYYY-MM-DD` or `N days|weeks|months ago`), `-S<v>` literal (never
+`--pickaxe-regex`), and `-- <paths>` last with `GIT_LITERAL_PATHSPECS=1`
+from the shared executor. Any filtered query keeps `--date-order`, gets a
+20 s query timeout (`FILTERED_LOG_TIMEOUT`), and supports cooperative
+cancellation via `log_page_with_cancel`; `CommitPage.simplified` marks
+path-filtered pages, which use Git's default history simplification
+(`--full-history` off).
+
+**Workspace** (`crates/cli/src/git_workspace/{state,ops,render,mod,input}.rs`):
+`GraphFilter` mirrors the query fields on `GraphState`; `ReadJob::GraphPage`
+carries it plus a `CancelToken`, and changing it through
+`set_graph_filter` cancels an in-flight search, resets paging/selection, and
+bumps the generation. `f` (`Intent::Filter`) opens
+`DialogJob::GraphFilterPicker` (`Author…`, `Path…`, `Since…`, `Until…`,
+`Contains text (-S)…`, `Clear all`); each non-clear choice runs
+`DialogJob`'s input step and returns `DialogOutcome::GraphFilter` after
+validating dates/paths. Active filters render in `GRAPH_FILTER_ROW` as
+chips with hit-testable `✕` remove links and a `Clear` link
+(`graph_filter_action_at`, `GraphFilterAction`). Filtered loading renders
+`Searching…` in the footer with a clickable `Cancel` (reusing
+`footer_cancel_at` and cancelling the graph token), the title appends
+`· filtered view`, and lanes come from the filtered parents as returned by
+Git. The client-side `/` search is unchanged. Because a dedicated File
+History view already exists (and Changes/File Diff expose `History`), no
+duplicate "History of this file" file-menu entry was added.
+
+**Signature status**: `signature(ctx, oid)` runs
+`git log -1 --format=%G?%x00%GS%x00%GK%x00%GF <sha>` with the 5 s query
+timeout; `--no-show-signature` stays on every other log/show path.
+`SignatureValidity` maps `G/B/U/X/Y/R/E/N`, and any non-zero exit,
+timeout, non-empty verifier stderr, or `N` on a commit whose raw object
+still carries a `gpgsig`/`gpgsig-sha256` header degrades to
+`CannotCheck` (unavailable) rather than an error. Workspace Commit Detail
+issues a separate `ReadJob::CommitSignature` when the view opens, stores it
+in `CommitViewState.signature`, and renders `signature_summary` on the
+author line: Good (ok colour, signer), Bad/Revoked (error),
+Unknown/Expired/Expired key (warn), Can't check (muted
+`signature: unavailable`), and nothing for unsigned commits.
+
+Tests: `crates/core/tests/git_log_filters.rs` covers each filter alone and
+combined, literal author/pickaxe/path handling (including regex/glob
+characters, spaces, and a leading `-`), date validation, and filtered
+paging; `crates/core/tests/git_signature.rs` covers unsigned (`None`),
+SSH-signed with allowed signers (`Good`), without allowed signers
+(`U`/`E` mapped), and a failing gpg program (`unavailable`, no error).
+Workspace tests cover picker dialogs, chip hit-tests/remove/clear, paging
+reset and generation bump on filter change, header `filtered view`,
+`Searching…`/Cancel, and signature label mapping/rendering on the author
+line.
