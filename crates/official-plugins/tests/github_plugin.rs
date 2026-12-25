@@ -834,6 +834,53 @@ fn checkout_refuses_dirty_tree_and_in_progress_operations() {
 }
 
 #[test]
+fn checkout_refuses_bisect_sequencer_and_non_repository() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let root = fixture.repo_root.path();
+
+    // Not a git repository: git rev-parse fails and checkout is refused.
+    let not_repo = github::execute(
+        "checkout",
+        &action_params(&fixture, "checkout", Some("pr-9")),
+    )
+    .unwrap();
+    assert_eq!(effect_types(&not_repo), ["notice"]);
+    assert_eq!(not_repo["effects"][0]["tone"], "error");
+    let text = not_repo["effects"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("Could not inspect repository state"),
+        "{text}"
+    );
+
+    init_git_repo(root);
+    fs::write(root.join(".git/BISECT_LOG"), "deadbeef\n").unwrap();
+    let bisect = github::execute(
+        "checkout",
+        &action_params(&fixture, "checkout", Some("pr-9")),
+    )
+    .unwrap();
+    let text = bisect["effects"][0]["text"].as_str().unwrap();
+    assert!(text.contains("BISECT_LOG"), "{text}");
+    fs::remove_file(root.join(".git/BISECT_LOG")).unwrap();
+
+    fs::create_dir_all(root.join(".git/sequencer")).unwrap();
+    let sequencer = github::execute(
+        "checkout",
+        &action_params(&fixture, "checkout", Some("pr-9")),
+    )
+    .unwrap();
+    let text = sequencer["effects"][0]["text"].as_str().unwrap();
+    assert!(text.contains("sequencer"), "{text}");
+    assert!(
+        !fs::read_to_string(&fixture.log)
+            .unwrap_or_default()
+            .contains("pr checkout"),
+        "refused checkouts must not invoke gh pr checkout"
+    );
+}
+
+#[test]
 fn checkout_failure_notice_strips_tokens() {
     let _lock = env_lock();
     let fixture = fixture();

@@ -1350,33 +1350,57 @@ fn action_repo_root(params: &Value) -> Option<PathBuf> {
     context_repo_root(context_value(params)).map(PathBuf::from)
 }
 
-fn worktree_git_dir(root: &Path) -> Option<PathBuf> {
-    let dot_git = root.join(".git");
-    let metadata = std::fs::metadata(&dot_git).ok()?;
-    if metadata.is_dir() {
-        return Some(dot_git);
+fn worktree_git_dir(root: &Path) -> Result<PathBuf, String> {
+    let args: Vec<String> = ["rev-parse", "--absolute-git-dir"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    match run_bounded(&git_bin(), &args, Some(root), &[], GIT_STATUS_TIMEOUT, true) {
+        Ok(result) if result.timed_out => Err("git rev-parse timed out".to_string()),
+        Ok(result) if !result.success() => {
+            let detail = if result.stderr.trim().is_empty() {
+                result.stdout.trim()
+            } else {
+                result.stderr.trim()
+            };
+            let detail = sanitize_error(detail);
+            Err(if detail.is_empty() {
+                format!("git rev-parse exited with status {}", result.code())
+            } else {
+                detail
+            })
+        }
+        Ok(result) => {
+            let raw = result.stdout.trim();
+            if raw.is_empty() {
+                return Err("git rev-parse returned no git directory".to_string());
+            }
+            let path = PathBuf::from(raw);
+            Ok(if path.is_absolute() {
+                path
+            } else {
+                root.join(path)
+            })
+        }
+        Err(error) => Err(sanitize_error(&format!("could not run git: {error}"))),
     }
-    let text = std::fs::read_to_string(&dot_git).ok()?;
-    let raw = text.trim().strip_prefix("gitdir:")?.trim();
-    let path = PathBuf::from(raw);
-    Some(if path.is_absolute() {
-        path
-    } else {
-        root.join(path)
-    })
 }
 
-fn operation_in_progress(root: &Path) -> Option<&'static str> {
+fn operation_in_progress(root: &Path) -> Result<Option<&'static str>, String> {
     let git_dir = worktree_git_dir(root)?;
-    [
-        "MERGE_HEAD",
-        "rebase-merge",
-        "rebase-apply",
-        "CHERRY_PICK_HEAD",
-        "REVERT_HEAD",
-    ]
-    .into_iter()
-    .find(|marker| git_dir.join(marker).exists())
+    Ok(
+        [
+            "MERGE_HEAD",
+            "rebase-merge",
+            "rebase-apply",
+            "CHERRY_PICK_HEAD",
+            "REVERT_HEAD",
+            "BISECT_LOG",
+            "sequencer",
+        ]
+        .into_iter()
+        .find(|marker| git_dir.join(marker).exists()),
+    )
 }
 
 fn worktree_dirty(root: &Path) -> Result<bool, String> {
@@ -1431,6 +1455,23 @@ fn checkout_row(params: &Value) -> Value {
     let Some(("pr", number)) = parse_row_id(row_id) else {
         return notice_result("Checkout is only available for pull requests", "error");
     };
+    match operation_in_progress(&root) {
+        Ok(Some(marker)) => {
+            return notice_result(
+                &format!(
+                    "A git operation is in progress ({marker}); finish or abort it before checking out PR #{number}"
+                ),
+                "error",
+            );
+        }
+        Ok(None) => {}
+        Err(reason) => {
+            return notice_result(
+                &format!("Could not inspect repository state: {reason}"),
+                "error",
+            );
+        }
+    }
     match worktree_dirty(&root) {
         Ok(true) => {
             return notice_result(
@@ -1444,14 +1485,6 @@ fn checkout_row(params: &Value) -> Value {
         Err(reason) => {
             return notice_result(&format!("Could not check work tree: {reason}"), "error");
         }
-    }
-    if let Some(marker) = operation_in_progress(&root) {
-        return notice_result(
-            &format!(
-                "A git operation is in progress ({marker}); finish or abort it before checking out PR #{number}"
-            ),
-            "error",
-        );
     }
     let args: Vec<String> = [
         "pr".to_string(),
