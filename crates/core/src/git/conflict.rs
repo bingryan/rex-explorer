@@ -91,11 +91,34 @@ pub enum Side {
     Theirs,
 }
 
+/// Result of scanning a working-tree file for conflict markers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkerScan {
+    Present,
+    Absent,
+    Unknown,
+}
+
+impl MarkerScan {
+    /// Whether the scan cannot rule out conflict markers (present or unknown).
+    pub fn markers_possible(self) -> bool {
+        self != MarkerScan::Absent
+    }
+}
+
 /// Human labels for the two conflict sides.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SideLabels {
     pub ours: String,
     pub theirs: String,
+}
+
+impl SideLabels {
+    /// Whether the conflict has no operation in progress and the "theirs"
+    /// side is the user's uncommitted changes (`stash pop`/`checkout -m`).
+    pub fn is_local_changes(&self) -> bool {
+        self.theirs == "local changes" && self.ours.starts_with("HEAD")
+    }
 }
 
 impl Default for SideLabels {
@@ -220,6 +243,9 @@ pub fn take_side(ctx: &RepositoryContext, path: &RepoPath, side: Side) -> Result
 
 /// Keep the working-tree file and mark the path resolved (`git add -- <path>`).
 pub fn keep_file(ctx: &RepositoryContext, path: &RepoPath) -> Result<(), GitError> {
+    if !ctx.root.join(path.as_path()).exists() {
+        return Err(failed("file is missing — use Delete file"));
+    }
     mark_resolved(ctx, path)
 }
 
@@ -241,24 +267,35 @@ pub fn mark_resolved(ctx: &RepositoryContext, path: &RepoPath) -> Result<(), Git
     GitCommand::write(&ctx.root, args).run().map(|_| ())
 }
 
-/// Whether `path` contains conflict marker lines (`<<<<<<< `, `=======`,
-/// `>>>>>>> `). Binary files (a NUL byte) and unreadable files return false.
-/// Reads at most [`MAX_MARKER_SCAN_BYTES`].
-pub fn has_conflict_markers(path: &Path) -> bool {
+/// Scan `path` for conflict marker lines (`<<<<<<< `, `=======`,
+/// `>>>>>>> `). Reads at most [`MAX_MARKER_SCAN_BYTES`]. Files larger than
+/// the cap, files with a NUL byte, and unreadable files return
+/// [`MarkerScan::Unknown`] (callers treat unknown as "markers possible").
+pub fn scan_conflict_markers(path: &Path) -> MarkerScan {
     let Ok(file) = File::open(path) else {
-        return false;
+        return MarkerScan::Unknown;
     };
+    let too_long = file
+        .metadata()
+        .map(|metadata| metadata.len() > MAX_MARKER_SCAN_BYTES as u64)
+        .unwrap_or(true);
     let mut reader = BufReader::new(file.take(MAX_MARKER_SCAN_BYTES as u64));
     let mut line = Vec::new();
     loop {
         line.clear();
         match reader.read_until(b'\n', &mut line) {
-            Ok(0) => return false,
+            Ok(0) => {
+                return if too_long {
+                    MarkerScan::Unknown
+                } else {
+                    MarkerScan::Absent
+                };
+            }
             Ok(_) => {}
-            Err(_) => return false,
+            Err(_) => return MarkerScan::Unknown,
         }
         if line.contains(&0) {
-            return false;
+            return MarkerScan::Unknown;
         }
         let line = line.strip_suffix(b"\n").unwrap_or(&line);
         let line = line.strip_suffix(b"\r").unwrap_or(line);
@@ -266,9 +303,16 @@ pub fn has_conflict_markers(path: &Path) -> bool {
             || line.starts_with(b"=======")
             || line.starts_with(b">>>>>>> ")
         {
-            return true;
+            return MarkerScan::Present;
         }
     }
+}
+
+/// Whether `path` definitely contains conflict marker lines. Unknown scans
+/// (binary, oversized, unreadable) return false; use [`scan_conflict_markers`]
+/// when deciding whether to confirm.
+pub fn has_conflict_markers(path: &Path) -> bool {
+    scan_conflict_markers(path) == MarkerScan::Present
 }
 
 /// The current branch (or short SHA / unborn branch name) for "ours".
@@ -280,17 +324,60 @@ fn current_side_label(ctx: &RepositoryContext) -> Option<String> {
     }
 }
 
-/// First local branch whose tip is exactly `oid` (`for-each-ref --points-at`).
-fn branch_at(ctx: &RepositoryContext, oid: &Oid) -> Option<String> {
+/// First ref in `namespace` whose tip is exactly `oid`
+/// (`for-each-ref --points-at`), skipping symbolic `HEAD` entries.
+fn ref_at(ctx: &RepositoryContext, oid: &Oid, namespace: &str) -> Option<String> {
     let out = GitCommand::read(
         &ctx.root,
         [
             "for-each-ref",
             "--points-at",
             oid.as_str(),
-            "--format=%(refname:short)",
-            "refs/heads",
+            "--format=%(refname)",
+            namespace,
         ],
+    )
+    .run()
+    .ok()?;
+    if out.truncated {
+        return None;
+    }
+    let prefix = format!("{namespace}/");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.ends_with("/HEAD"))
+        .filter_map(|line| line.strip_prefix(&prefix).or(Some(line)))
+        .map(str::to_string)
+        .next()
+}
+
+/// First local branch whose tip is exactly `oid`.
+fn branch_at(ctx: &RepositoryContext, oid: &Oid) -> Option<String> {
+    ref_at(ctx, oid, "refs/heads")
+}
+
+/// First remote-tracking ref whose tip is exactly `oid`.
+fn remote_branch_at(ctx: &RepositoryContext, oid: &Oid) -> Option<String> {
+    ref_at(ctx, oid, "refs/remotes")
+}
+
+/// Resolve a ref name to its commit id.
+fn ref_oid(ctx: &RepositoryContext, spec: &str) -> Option<Oid> {
+    let out = GitCommand::read(&ctx.root, ["rev-parse", "--verify", "--quiet", spec])
+        .run()
+        .ok()?;
+    if out.truncated {
+        return None;
+    }
+    Oid::new(String::from_utf8_lossy(&out.stdout).trim()).ok()
+}
+
+/// Configured upstream short name of `full_ref` (for example `origin/main`).
+fn upstream_of_ref(ctx: &RepositoryContext, full_ref: &str) -> Option<String> {
+    let out = GitCommand::read(
+        &ctx.root,
+        ["for-each-ref", "--format=%(upstream)", full_ref],
     )
     .run()
     .ok()?;
@@ -301,7 +388,13 @@ fn branch_at(ctx: &RepositoryContext, oid: &Oid) -> Option<String> {
         .lines()
         .map(str::trim)
         .find(|line| !line.is_empty())
-        .map(str::to_string)
+        .map(|line| {
+            line.strip_prefix("refs/remotes/")
+                .or_else(|| line.strip_prefix("refs/heads/"))
+                .or_else(|| line.strip_prefix("refs/"))
+                .unwrap_or(line)
+                .to_string()
+        })
 }
 
 /// Best-effort branch name for a commit via `git name-rev`.
@@ -341,9 +434,14 @@ fn oid_from_file(path: &Path) -> Option<Oid> {
     Oid::new(raw.split_whitespace().next().unwrap_or("")).ok()
 }
 
-/// Branch name quoted in the first line of `MERGE_MSG` (for example
-/// `Merge branch 'feature/x'`).
-fn merge_msg_branch(git_dir: &Path) -> Option<String> {
+/// Branch name quoted in the first line of `MERGE_MSG` and whether the
+/// message came from a remote URL (`Merge branch 'main' of <url>`).
+struct MergeMsgBranch {
+    name: String,
+    from_remote: bool,
+}
+
+fn merge_msg_branch(git_dir: &Path) -> Option<MergeMsgBranch> {
     let text = std::fs::read_to_string(git_dir.join("MERGE_MSG")).ok()?;
     let first = text.lines().next()?.trim();
     if !first.starts_with("Merge ") {
@@ -353,16 +451,35 @@ fn merge_msg_branch(git_dir: &Path) -> Option<String> {
     let rest = &first[start..];
     let end = rest.find('\'')?;
     let name = rest[..end].trim();
-    (!name.is_empty()).then(|| name.to_string())
+    if name.is_empty() {
+        return None;
+    }
+    let tail = rest[end + 1..].trim_start();
+    Some(MergeMsgBranch {
+        name: name.to_string(),
+        from_remote: tail.starts_with("of "),
+    })
 }
 
 fn merge_labels(ctx: &RepositoryContext) -> SideLabels {
     let ours = current_side_label(ctx).unwrap_or_else(|| "ours".to_string());
     let theirs = oid_from_file(&ctx.git_dir.join("MERGE_HEAD"))
-        .and_then(|oid| {
-            merge_msg_branch(&ctx.git_dir)
+        .map(|oid| {
+            let msg = merge_msg_branch(&ctx.git_dir);
+            let name = msg.as_ref().map(|msg| msg.name.as_str());
+            let from_remote = msg.as_ref().is_some_and(|msg| msg.from_remote);
+            if from_remote || name == Some(ours.as_str()) {
+                if let Some(remote) = remote_branch_at(ctx, &oid) {
+                    return remote;
+                }
+                return match name {
+                    Some(name) => format!("{name} ({})", short(oid.as_str())),
+                    None => short(oid.as_str()),
+                };
+            }
+            msg.map(|msg| msg.name)
                 .or_else(|| name_rev(ctx, &oid))
-                .or_else(|| Some(short(oid.as_str())))
+                .unwrap_or_else(|| short(oid.as_str()))
         })
         .unwrap_or_else(|| "theirs".to_string());
     SideLabels { ours, theirs }
@@ -376,8 +493,27 @@ fn rebase_labels(ctx: &RepositoryContext) -> SideLabels {
     } else {
         return SideLabels::default();
     };
+    let head_ref = read_trimmed(&dir.join("head-name")).map(|raw| {
+        if raw.starts_with("refs/") {
+            raw
+        } else {
+            format!("refs/heads/{raw}")
+        }
+    });
+    let upstream = head_ref
+        .as_deref()
+        .and_then(|full| upstream_of_ref(ctx, full));
     let ours = oid_from_file(&dir.join("onto"))
-        .and_then(|oid| branch_at(ctx, &oid).or_else(|| Some(short(oid.as_str()))))
+        .map(|oid| {
+            if let Some(upstream) = upstream.as_deref()
+                && ref_oid(ctx, upstream) == Some(oid.clone())
+            {
+                return upstream.to_string();
+            }
+            remote_branch_at(ctx, &oid)
+                .or_else(|| branch_at(ctx, &oid))
+                .unwrap_or_else(|| short(oid.as_str()))
+        })
         .unwrap_or_else(|| "ours".to_string());
     let theirs = read_trimmed(&dir.join("head-name"))
         .and_then(|raw| {
@@ -399,39 +535,101 @@ fn rebase_labels(ctx: &RepositoryContext) -> SideLabels {
     SideLabels { ours, theirs }
 }
 
-fn sequencer_labels(ctx: &RepositoryContext, head_file: &str) -> SideLabels {
+fn sequencer_labels(ctx: &RepositoryContext, head_file: &str, prefix: Option<&str>) -> SideLabels {
     let ours = current_side_label(ctx).unwrap_or_else(|| "ours".to_string());
     let theirs = oid_from_file(&ctx.git_dir.join(head_file))
-        .map(|oid| match commit_subject(ctx, &oid) {
-            Some(subject) => format!("{} {subject}", short(oid.as_str())),
-            None => short(oid.as_str()),
+        .map(|oid| {
+            let rev = match prefix {
+                Some(prefix) => format!("{prefix} {}", short(oid.as_str())),
+                None => short(oid.as_str()),
+            };
+            match commit_subject(ctx, &oid) {
+                Some(subject) => format!("{rev} {subject}"),
+                None => rev,
+            }
         })
         .unwrap_or_else(|| "theirs".to_string());
     SideLabels { ours, theirs }
 }
 
+/// OIDs backing the two labels, for the final distinctness guard.
+fn side_oids(
+    ctx: &RepositoryContext,
+    in_progress_kind: Option<InProgressKind>,
+) -> (Option<Oid>, Option<Oid>) {
+    let head = conflict_head_oid(ctx).ok().flatten();
+    match in_progress_kind {
+        Some(InProgressKind::Merge) => (head, oid_from_file(&ctx.git_dir.join("MERGE_HEAD"))),
+        Some(InProgressKind::Rebase) => {
+            let dir = if ctx.git_dir.join("rebase-merge").is_dir() {
+                ctx.git_dir.join("rebase-merge")
+            } else {
+                ctx.git_dir.join("rebase-apply")
+            };
+            (oid_from_file(&dir.join("onto")), head)
+        }
+        Some(InProgressKind::CherryPick) => {
+            (head, oid_from_file(&ctx.git_dir.join("CHERRY_PICK_HEAD")))
+        }
+        Some(InProgressKind::Revert) => (head, oid_from_file(&ctx.git_dir.join("REVERT_HEAD"))),
+        _ => (head, None),
+    }
+}
+
+fn distinct_labels(
+    ctx: &RepositoryContext,
+    in_progress_kind: Option<InProgressKind>,
+    mut labels: SideLabels,
+) -> SideLabels {
+    if labels.ours != labels.theirs {
+        return labels;
+    }
+    let (ours_oid, theirs_oid) = side_oids(ctx, in_progress_kind);
+    match ours_oid {
+        Some(oid) => labels.ours.push_str(&format!(" ({})", short(oid.as_str()))),
+        None => labels.ours.push_str(" (ours)"),
+    }
+    match theirs_oid {
+        Some(oid) => labels
+            .theirs
+            .push_str(&format!(" ({})", short(oid.as_str()))),
+        None => labels.theirs.push_str(" (theirs)"),
+    }
+    if labels.ours == labels.theirs {
+        labels.ours.push_str(" (ours)");
+        labels.theirs.push_str(" (theirs)");
+    }
+    labels
+}
+
 /// Human labels for the "ours" and "theirs" conflict stages of the current
-/// operation. Unknown or absent operation state falls back to `ours`/`theirs`.
+/// operation. Without an operation in progress (`stash pop`/`apply`,
+/// `checkout -m`), "ours" is HEAD and "theirs" is the local changes.
 pub fn side_labels(
     ctx: &RepositoryContext,
     in_progress_kind: Option<InProgressKind>,
 ) -> SideLabels {
-    match in_progress_kind {
+    let labels = match in_progress_kind {
         Some(InProgressKind::Merge) => merge_labels(ctx),
         Some(InProgressKind::Rebase) => rebase_labels(ctx),
-        Some(InProgressKind::CherryPick) => sequencer_labels(ctx, "CHERRY_PICK_HEAD"),
-        Some(InProgressKind::Revert) => sequencer_labels(ctx, "REVERT_HEAD"),
+        Some(InProgressKind::CherryPick) => sequencer_labels(ctx, "CHERRY_PICK_HEAD", None),
+        Some(InProgressKind::Revert) => sequencer_labels(ctx, "REVERT_HEAD", Some("revert")),
         Some(InProgressKind::Am) => SideLabels {
             ours: "upstream".to_string(),
             theirs: "patch".to_string(),
         },
-        Some(InProgressKind::Bisect | InProgressKind::StaleRebase) | None => {
-            let labels = SideLabels::default();
-            // `stash pop` / `checkout -m` can leave conflicts with no
-            // operation in progress; keep the generic labels.
-            labels
+        Some(InProgressKind::Bisect | InProgressKind::StaleRebase) => SideLabels::default(),
+        None => {
+            let ours = current_side_label(ctx)
+                .map(|branch| format!("HEAD ({branch})"))
+                .unwrap_or_else(|| "HEAD".to_string());
+            SideLabels {
+                ours,
+                theirs: "local changes".to_string(),
+            }
         }
-    }
+    };
+    distinct_labels(ctx, in_progress_kind, labels)
 }
 
 /// Refuse a conflict write when `path` is not currently unmerged. Guards

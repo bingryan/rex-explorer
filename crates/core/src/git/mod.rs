@@ -45,10 +45,10 @@ pub use compare::{
     compare, compare_changes, compare_commit_page, compare_with, head_oid, resolve_compare_ref,
 };
 pub use conflict::{
-    ConflictEntry, ConflictExpectation, ConflictKind, MAX_MARKER_SCAN_BYTES, Side, SideLabels,
-    check_expectation, conflict_entries, conflict_head_oid, delete_file, expectation,
+    ConflictEntry, ConflictExpectation, ConflictKind, MAX_MARKER_SCAN_BYTES, MarkerScan, Side,
+    SideLabels, check_expectation, conflict_entries, conflict_head_oid, delete_file, expectation,
     has_conflict_markers, keep_file, mark_resolved, resolve_delete, resolve_keep, resolve_mark,
-    resolve_side, side_labels, take_side,
+    resolve_side, scan_conflict_markers, side_labels, take_side,
 };
 pub use diff::{DiffPair, DiffSide, LoadedBlob, MAX_DIFF_BYTES, load_side, load_side_with_timeout};
 pub use error::GitError;
