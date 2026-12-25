@@ -95,7 +95,7 @@ fn incompatible_manifest(id: &str) -> String {
 id = "{id}"
 name = "Broken Integration"
 version = "0.1.0"
-api_version = "2"
+api_version = "3"
 
 [entrypoint]
 command = "rex-explorer-plugin-broken"

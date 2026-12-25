@@ -53,6 +53,8 @@ pub struct PluginInfoOutput {
     pub entrypoint: Entrypoint,
     pub capabilities: Capabilities,
     pub permissions: Permissions,
+    pub views: Vec<rex_explorer_plugin_api::view::ViewDeclaration>,
+    pub env_passthrough: Vec<String>,
     pub manifest_path: String,
     pub enabled: bool,
 }
@@ -284,6 +286,8 @@ fn info(db: &Database, plugins_dir: &Path, id: &str, format: Format) -> Result<(
         entrypoint: manifest.entrypoint,
         capabilities: manifest.capabilities,
         permissions: manifest.permissions,
+        views: manifest.plugin.views,
+        env_passthrough: manifest.env_passthrough,
         manifest_path: entry.manifest_path,
         enabled: entry.enabled,
     };
@@ -326,6 +330,17 @@ fn info(db: &Database, plugins_dir: &Path, id: &str, format: Format) -> Result<(
                 output.permissions.process_execution,
                 output.permissions.network,
             );
+            if !output.views.is_empty() {
+                let views: Vec<String> = output
+                    .views
+                    .iter()
+                    .map(|view| format!("{} ({}s)", view.id, view.refresh_secs))
+                    .collect();
+                println!("views:        {}", views.join(", "));
+            }
+            if !output.env_passthrough.is_empty() {
+                println!("env_passthrough: {}", output.env_passthrough.join(", "));
+            }
         }
     }
     Ok(())

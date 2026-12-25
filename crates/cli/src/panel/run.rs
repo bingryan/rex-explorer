@@ -324,6 +324,17 @@ pub(crate) fn run_panel_with_client(
                 sections,
             )?;
             model.view = initial_view;
+            if initial_view == PanelView::Plugins {
+                let views = installed_views(data_dir, &data_dir.join("database.sqlite"));
+                model.plugin_views = PluginViewPanel {
+                    selected: Some(0),
+                    views,
+                    entry: None,
+                };
+                if !model.plugin_views.has_views() {
+                    model.view = PanelView::Terminal;
+                }
+            }
             if initial_view == PanelView::Files {
                 // A one-shot render has no clicks to open folders with, so
                 // the top level is what it shows.
