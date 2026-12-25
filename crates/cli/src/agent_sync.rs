@@ -47,6 +47,8 @@ const RECONCILE_WITNESS_BATCH_SIZE: usize = 128;
 const RECONCILE_DEADLINE: Duration = Duration::from_secs(5);
 /// Minimum slice of the pass budget reserved for one repository.
 const RECONCILE_MIN_SLICE: Duration = Duration::from_secs(1);
+/// Minimum time allowed for one reachable batch when the pass budget permits.
+const RECONCILE_MIN_BATCH: Duration = Duration::from_secs(2);
 
 #[cfg(test)]
 thread_local! {
@@ -480,6 +482,7 @@ struct CollectedPatchIds {
     ids: HashMap<String, Vec<String>>,
     complete: bool,
     processed: HashSet<String>,
+    calls: usize,
 }
 
 fn push_split(queue: &mut VecDeque<Vec<String>>, chunk: Vec<String>) {
@@ -497,6 +500,7 @@ fn collect_patch_ids(
     deadline: Instant,
     strict_failures: bool,
     batch_size: usize,
+    max_calls: Option<usize>,
 ) -> CollectedPatchIds {
     let mut queue: VecDeque<Vec<String>> = shas
         .chunks(batch_size)
@@ -504,14 +508,17 @@ fn collect_patch_ids(
         .collect();
     let mut ids: HashMap<String, Vec<String>> = HashMap::new();
     let mut processed: HashSet<String> = HashSet::new();
+    let mut calls = 0usize;
     while let Some(chunk) = queue.pop_front() {
-        if Instant::now() >= deadline {
+        if Instant::now() >= deadline || max_calls.is_some_and(|limit| calls >= limit) {
             return CollectedPatchIds {
                 ids,
                 complete: false,
                 processed,
+                calls,
             };
         }
+        calls += 1;
         let mut extra = Vec::with_capacity(chunk.len() + 1);
         extra.push("--no-walk".to_string());
         extra.extend(chunk.iter().cloned());
@@ -528,6 +535,7 @@ fn collect_patch_ids(
                     ids,
                     complete: false,
                     processed,
+                    calls,
                 };
             }
             PatchLogResult::Failed if chunk.len() > 1 => push_split(&mut queue, chunk),
@@ -540,6 +548,7 @@ fn collect_patch_ids(
         ids,
         complete: Instant::now() < deadline,
         processed,
+        calls,
     }
 }
 
@@ -625,6 +634,7 @@ fn reconcile_aliases_with_budget(
     deadline: Instant,
     min_slice: Duration,
     max_batches: Option<usize>,
+    max_patch_calls: Option<usize>,
 ) -> Result<usize> {
     if Instant::now() >= deadline {
         return Ok(0);
@@ -728,6 +738,7 @@ fn reconcile_aliases_with_budget(
                 repo_deadline,
                 false,
                 RECONCILE_WITNESS_BATCH_SIZE,
+                None,
             );
             let mut patch_by_sha: HashMap<String, String> = HashMap::new();
             for (patch_id, shas) in &collected.ids {
@@ -790,35 +801,68 @@ fn reconcile_aliases_with_budget(
         repo.meta_set(&plan.progress_key, &raw)?;
 
         let mut batches = 0usize;
+        let mut patch_calls = 0usize;
         let mut incomplete = false;
         while progress.next_index < plan.reachable.len() {
-            if Instant::now() >= repo_deadline || max_batches.is_some_and(|limit| batches >= limit)
+            if Instant::now() >= repo_deadline
+                || max_batches.is_some_and(|limit| batches >= limit)
+                || max_patch_calls.is_some_and(|limit| patch_calls >= limit)
             {
                 incomplete = true;
                 break;
             }
             let start = progress.next_index;
             let end = (start + RECONCILE_BATCH_SIZE).min(plan.reachable.len());
+            let batch_floor = (Instant::now() + RECONCILE_MIN_BATCH).min(deadline);
+            let batch_deadline = repo_deadline.max(batch_floor);
+            let batch_call_limit = max_patch_calls.map(|limit| limit.saturating_sub(patch_calls));
             let collected = collect_patch_ids(
                 root,
                 &plan.reachable[start..end],
-                repo_deadline,
+                batch_deadline,
                 true,
                 RECONCILE_BATCH_SIZE,
+                batch_call_limit,
             );
-            if !collected.complete {
+            patch_calls += collected.calls;
+            let mut next = start;
+            for sha in &plan.reachable[start..end] {
+                if collected.processed.contains(sha) {
+                    next += 1;
+                } else {
+                    break;
+                }
+            }
+            let prefix: HashSet<&str> = plan.reachable[start..next]
+                .iter()
+                .map(String::as_str)
+                .collect();
+            let mut changed = false;
+            for (patch_id, shas) in collected.ids {
+                if let Some(entry) = progress.matched.get_mut(&patch_id) {
+                    let retained: Vec<String> = shas
+                        .into_iter()
+                        .filter(|sha| prefix.contains(sha.as_str()))
+                        .collect();
+                    if !retained.is_empty() {
+                        entry.extend(retained);
+                        changed = true;
+                    }
+                }
+            }
+            if next > progress.next_index {
+                progress.next_index = next;
+                changed = true;
+            }
+            if changed {
+                let raw = serde_json::to_string(&progress)?;
+                repo.meta_set(&plan.progress_key, &raw)?;
+            }
+            if !collected.complete || next < end {
                 incomplete = true;
                 break;
             }
-            for (patch_id, shas) in collected.ids {
-                if let Some(entry) = progress.matched.get_mut(&patch_id) {
-                    entry.extend(shas);
-                }
-            }
-            progress.next_index = end;
             batches += 1;
-            let raw = serde_json::to_string(&progress)?;
-            repo.meta_set(&plan.progress_key, &raw)?;
         }
         if incomplete {
             continue;
@@ -856,7 +900,7 @@ fn reconcile_aliases_with_budget(
 }
 
 fn reconcile_aliases_with_deadline(db: &Database, deadline: Instant) -> Result<usize> {
-    reconcile_aliases_with_budget(db, deadline, RECONCILE_MIN_SLICE, None)
+    reconcile_aliases_with_budget(db, deadline, RECONCILE_MIN_SLICE, None, None)
 }
 
 fn reconcile_aliases(db: &Database) -> Result<usize> {
@@ -3179,6 +3223,7 @@ mod tests {
             Instant::now() + Duration::from_secs(30),
             Duration::from_secs(1),
             Some(1),
+            None,
         )
         .unwrap();
         assert_eq!(first, 0);
@@ -3198,6 +3243,7 @@ mod tests {
             &db,
             Instant::now() + Duration::from_secs(30),
             Duration::from_secs(1),
+            None,
             None,
         )
         .unwrap();
@@ -3236,6 +3282,7 @@ mod tests {
             Instant::now() + Duration::from_secs(30),
             Duration::from_secs(1),
             Some(1),
+            None,
         )
         .unwrap();
         assert_eq!(first, 0);
@@ -3249,6 +3296,7 @@ mod tests {
             Instant::now() + Duration::from_secs(30),
             Duration::from_secs(1),
             Some(1),
+            None,
         )
         .unwrap();
         assert_eq!(second, 0);
@@ -3268,6 +3316,7 @@ mod tests {
             &db,
             Instant::now() + Duration::from_secs(30),
             Duration::from_secs(1),
+            None,
             None,
         )
         .unwrap();
@@ -3335,7 +3384,7 @@ mod tests {
             "expensive branch feature",
         );
         git(&expensive, &["checkout", "-q", &expensive_base]);
-        for index in 0..40 {
+        for index in 0..8 {
             commit_large_file(
                 &expensive,
                 &format!("big-{index}.txt"),
@@ -3372,11 +3421,14 @@ mod tests {
             );
         }
 
+        // The expensive repo exhausts a one-batch budget; the cheap repo
+        // visited after it still gets its own tiny slice and completes.
         let outcome = reconcile_aliases_with_budget(
             &db,
-            Instant::now() + Duration::from_millis(200),
-            Duration::from_millis(100),
+            Instant::now() + Duration::from_secs(30),
+            Duration::from_millis(1),
             None,
+            Some(1),
         )
         .unwrap();
         assert_eq!(outcome, 2);
@@ -3396,5 +3448,97 @@ mod tests {
             db.agent_repo().meta_get(&cheap_marker).unwrap().as_deref(),
             Some(cheap_head.as_str())
         );
+    }
+
+    fn commit_huge_file(cwd: &Path, name: &str, index: usize, message: &str) -> String {
+        let line = format!("{index:04} {}\n", "x".repeat(120));
+        let content = line.repeat(18_000);
+        std::fs::write(cwd.join(name), content).unwrap();
+        git(cwd, &["add", name]);
+        git(cwd, &["commit", "-qm", message]);
+        let out = std::process::Command::new("git")
+            .args(["-C", &cwd.display().to_string(), "rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn timed_out_bisect_persists_commits_without_repeating_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("huge");
+        git_init(&repo);
+        git(&repo, &["config", "user.email", "a@b"]);
+        git(&repo, &["config", "user.name", "A"]);
+        commit_file(&repo, "base.txt", "base\n", "base");
+        let base_branch = current_branch(&repo);
+        git(&repo, &["checkout", "-q", "-b", "topic"]);
+        let branch_sha = commit_file(&repo, "feature.txt", "feature\n", "branch feature");
+        git(&repo, &["checkout", "-q", &base_branch]);
+        for index in 0..2 {
+            commit_huge_file(
+                &repo,
+                &format!("big-{index}.txt"),
+                index,
+                &format!("big {index}"),
+            );
+        }
+        let main_sha = commit_file(&repo, "feature.txt", "feature\n", "squash feature");
+        let repo_root = locate_worktree(&repo)
+            .unwrap()
+            .common_dir
+            .display()
+            .to_string();
+        let db = open_test_db(dir.path());
+        record_source(
+            &db,
+            &repo_root,
+            &repo,
+            &branch_sha,
+            "sess-huge",
+            "topic",
+            100,
+        );
+        let progress_key = format!("{RECONCILE_PROGRESS_KEY_PREFIX}{repo_root}");
+        let marker_key = format!("{RECONCILE_HEAD_KEY_PREFIX}{repo_root}");
+        reset_patch_id_call_count();
+        // Two huge commits make the single top-level batch exceed the 4 MiB
+        // cap and bisect; allow only two git-log attempts in the first slice.
+        let first = reconcile_aliases_with_budget(
+            &db,
+            Instant::now() + Duration::from_secs(30),
+            Duration::from_millis(1),
+            None,
+            Some(2),
+        )
+        .unwrap();
+        assert_eq!(first, 0);
+        let raw = db.agent_repo().meta_get(&progress_key).unwrap().unwrap();
+        let progress: ReconcileProgress = serde_json::from_str(&raw).unwrap();
+        assert_eq!(progress.next_index, 2);
+        assert_eq!(db.agent_repo().meta_get(&marker_key).unwrap(), None);
+
+        let second = reconcile_aliases_with_budget(
+            &db,
+            Instant::now() + Duration::from_secs(30),
+            Duration::from_secs(1),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(second, 1);
+        assert_eq!(
+            patch_id_call_count(),
+            3,
+            "one witness call plus one patch-id call per completed half, no repeats"
+        );
+        assert_eq!(db.agent_repo().meta_get(&progress_key).unwrap(), None);
+        let alias = db
+            .agent_repo()
+            .attribution(&repo_root, &main_sha)
+            .unwrap()
+            .unwrap();
+        assert_eq!(alias.alias_of.as_deref(), Some(branch_sha.as_str()));
     }
 }
