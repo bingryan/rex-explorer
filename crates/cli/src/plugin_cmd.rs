@@ -431,7 +431,8 @@ fn set_enabled(
     if !db.plugin_repo().set_enabled(id, enabled)? {
         anyhow::bail!("plugin not found: {id}");
     }
-    if enabled && let Some(entry) = entries.iter().find(|e| e.id == id)
+    if enabled
+        && let Some(entry) = entries.iter().find(|e| e.id == id)
         && let Ok(manifest) = validate_manifest_file(Path::new(&entry.manifest_path))
     {
         approve_env_passthrough(db, id, &manifest.env_passthrough)?;

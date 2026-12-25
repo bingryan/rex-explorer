@@ -314,8 +314,9 @@ impl PluginViewPanel {
 
     /// True when the view currently selected in Tab4 is exactly this one.
     pub fn shows_view(&self, plugin_id: &str, view_id: &str) -> bool {
-        self.selected_view()
-            .is_some_and(|installed| installed.plugin_id == plugin_id && installed.declaration.id == view_id)
+        self.selected_view().is_some_and(|installed| {
+            installed.plugin_id == plugin_id && installed.declaration.id == view_id
+        })
     }
 }
 

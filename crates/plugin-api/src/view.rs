@@ -29,14 +29,13 @@ pub const MAX_ACTION_CHOICES: usize = 50;
 /// Single-character keys bound by the panel itself; plugin actions may not
 /// bind them.
 pub const RESERVED_ACTION_KEYS: &[char] = &[
-    'n', 't', 'f', 'r', 's', 'm', 'j', 'k', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
-    '\r', '\n', '\u{1b}',
+    'n', 't', 'f', 'r', 's', 'm', 'j', 'k', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '\r',
+    '\n', '\u{1b}',
 ];
 
 /// Named keys bound by the panel itself (matched case-insensitively).
-const RESERVED_ACTION_KEY_NAMES: &[&str] = &[
-    "enter", "escape", "esc", "pageup", "pagedown", "up", "down",
-];
+const RESERVED_ACTION_KEY_NAMES: &[&str] =
+    &["enter", "escape", "esc", "pageup", "pagedown", "up", "down"];
 
 /// True when a plugin action key collides with a host-bound panel key.
 pub fn is_reserved_action_key(key: &str) -> bool {

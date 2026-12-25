@@ -675,13 +675,10 @@ pub(crate) fn run_panel_with_client(
                         plugin_inflight = plugin_inflight.saturating_sub(1);
                         match &done.result {
                             Err(error) => {
-                                let notice = plugin_notice_text(&format!(
-                                    "{}: {error}",
-                                    done.action_id
-                                ));
+                                let notice =
+                                    plugin_notice_text(&format!("{}: {error}", done.action_id));
                                 eprintln!("panel: plugin action: {notice}");
-                                action_notice =
-                                    Some((notice, std::time::Instant::now()));
+                                action_notice = Some((notice, std::time::Instant::now()));
                             }
                             Ok(value) => {
                                 let effects = done.validate_result(value);
@@ -849,8 +846,10 @@ pub(crate) fn run_panel_with_client(
                             .map(|root| root.display().to_string());
                         if last_plugin_context.as_ref() != Some(&context_key) {
                             if plugin_context_active(view, &view_worker) {
-                                view_worker
-                                    .context_changed(project_root(registry, project_ref.as_deref()));
+                                view_worker.context_changed(project_root(
+                                    registry,
+                                    project_ref.as_deref(),
+                                ));
                             }
                             last_plugin_context = Some(context_key);
                         }

@@ -165,12 +165,10 @@ impl PluginManager {
         plugin_id: impl Into<String>,
         names: impl IntoIterator<Item = impl Into<String>>,
     ) -> Self {
-        self.approved_env
-            .get_or_insert_with(HashMap::new)
-            .insert(
-                plugin_id.into(),
-                names.into_iter().map(Into::into).collect(),
-            );
+        self.approved_env.get_or_insert_with(HashMap::new).insert(
+            plugin_id.into(),
+            names.into_iter().map(Into::into).collect(),
+        );
         self
     }
 

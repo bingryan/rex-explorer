@@ -282,9 +282,7 @@ impl RuntimeHost {
             }
             Err(error) => {
                 self.schedule_restart(plugin_id, attempt);
-                Err(format!(
-                    "plugin failed: {reason}; restart failed: {error}"
-                ))
+                Err(format!("plugin failed: {reason}; restart failed: {error}"))
             }
         }
     }
@@ -417,7 +415,7 @@ pub struct PluginActionWorker {
 }
 
 enum ActionWorkerMessage {
-    Job(PluginActionJob),
+    Job(Box<PluginActionJob>),
     ReloadCatalog,
 }
 
@@ -437,7 +435,7 @@ impl PluginActionWorker {
                         host = None;
                         continue;
                     }
-                    ActionWorkerMessage::Job(job) => job,
+                    ActionWorkerMessage::Job(job) => *job,
                 };
                 // Build or rebuild the host on demand. A failed build is not
                 // cached: the next action retries.
@@ -467,8 +465,7 @@ impl PluginActionWorker {
                     }
                     None => (
                         false,
-                        Err(build_error
-                            .unwrap_or_else(|| "plugin host unavailable".to_string())),
+                        Err(build_error.unwrap_or_else(|| "plugin host unavailable".to_string())),
                     ),
                 };
                 let completion = PluginActionCompletion {
@@ -493,7 +490,9 @@ impl PluginActionWorker {
     }
 
     pub fn submit(&self, job: PluginActionJob) -> bool {
-        self.jobs.send(ActionWorkerMessage::Job(job)).is_ok()
+        self.jobs
+            .send(ActionWorkerMessage::Job(Box::new(job)))
+            .is_ok()
     }
 
     /// Rebuild the host on the next action (catalog, enabled set, manifests).
@@ -669,6 +668,7 @@ impl ViewWorkerCore {
 
     /// Resolve and store the context for `cwd`; a real change schedules a
     /// refetch after the 1 s debounce.
+    #[cfg(test)]
     pub(crate) fn set_context(&mut self, cwd: Option<&Path>, now: Instant) {
         self.resolve_context(cwd, now, true);
     }
@@ -864,11 +864,10 @@ impl PluginViewWorker {
                         let pending = core.take_context_request();
                         if (due || pending.is_some()) && core.needs_context() {
                             let fallback = pending.flatten();
-                            let cwd = super::viewer_bridge::live_terminal_dir(
-                                session_id.as_deref(),
-                            )
-                            .or(fallback)
-                            .or_else(|| std::env::current_dir().ok());
+                            let cwd =
+                                super::viewer_bridge::live_terminal_dir(session_id.as_deref())
+                                    .or(fallback)
+                                    .or_else(|| std::env::current_dir().ok());
                             core.resolve_context(cwd.as_deref(), now, !due);
                         }
                     }
@@ -1384,10 +1383,8 @@ ui_contributions = true
             ),
         )
         .unwrap();
-        let mut fetcher = RuntimeFetcher::new(
-            data_dir.to_path_buf(),
-            data_dir.join("database.sqlite"),
-        );
+        let mut fetcher =
+            RuntimeFetcher::new(data_dir.to_path_buf(), data_dir.join("database.sqlite"));
         let first = fetcher
             .fetch("flaky", "v", &ViewContext::default())
             .expect_err("first start fails");
@@ -1435,12 +1432,10 @@ ui_contributions = true
                 std::thread::sleep(Duration::from_millis(10));
             }
         };
-        assert!(
-            worker.submit(PluginActionJob {
-                plugin_id: "p".to_string(),
-                args: args.clone(),
-            })
-        );
+        assert!(worker.submit(PluginActionJob {
+            plugin_id: "p".to_string(),
+            args: args.clone(),
+        }));
         let first = wait(&worker);
         assert!(
             first.result.is_err(),
@@ -1448,11 +1443,7 @@ ui_contributions = true
             first.result
         );
         assert!(
-            !first
-                .result
-                .as_ref()
-                .unwrap_err()
-                .contains("not enabled"),
+            !first.result.as_ref().unwrap_err().contains("not enabled"),
             "{:?}",
             first.result
         );
@@ -1467,11 +1458,7 @@ ui_contributions = true
         }));
         let second = wait(&worker);
         assert!(
-            second
-                .result
-                .as_ref()
-                .unwrap_err()
-                .contains("not enabled"),
+            second.result.as_ref().unwrap_err().contains("not enabled"),
             "{:?}",
             second.result
         );

@@ -7203,7 +7203,10 @@ fn tab4_error_text_is_shown_as_its_own_line_whenever_present() {
     let text = &frame.text;
     assert!(text.contains("Could not refresh [31mnow"), "{text}");
     assert!(text.contains("Row still visible"), "{text}");
-    assert!(!text.contains('\u{1b}') && !text.contains('\u{2028}'), "{text:?}");
+    assert!(
+        !text.contains('\u{1b}') && !text.contains('\u{2028}'),
+        "{text:?}"
+    );
 
     // Without rows, error_text replaces the generic "Nothing to show".
     let empty = rex_explorer_plugin_api::View {
@@ -7226,7 +7229,11 @@ fn tab4_choices_validate_ids_cap_at_50_and_verify_the_pick() {
     let rex_dir = tempfile::tempdir().unwrap();
     let bin = menu_rex_script(rex_dir.path());
     let run = |choices: Vec<rex_explorer_plugin_api::ActionChoice>, picked: &str| {
-        std::fs::write(rex_dir.path().join("pick"), format!(r#"{{"id":"{picked}"}}"#)).unwrap();
+        std::fs::write(
+            rex_dir.path().join("pick"),
+            format!(r#"{{"id":"{picked}"}}"#),
+        )
+        .unwrap();
         let action = rex_explorer_plugin_api::ViewAction {
             id: "merge".to_string(),
             label: "Merge".to_string(),

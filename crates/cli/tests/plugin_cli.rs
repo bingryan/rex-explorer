@@ -716,12 +716,10 @@ fn install_and_enable_record_approved_env_passthrough_names() {
 
     // A manifest edit adds a new name; it is not approved until enable.
     let installed = plugins_root(home.path()).join("docker/plugin.toml");
-    let edited = std::fs::read_to_string(&installed)
-        .unwrap()
-        .replace(
-            "env_passthrough = [\"GH_TOKEN\", \"GITHUB_TOKEN\"]",
-            "env_passthrough = [\"GH_TOKEN\", \"NEW_TOKEN\"]",
-        );
+    let edited = std::fs::read_to_string(&installed).unwrap().replace(
+        "env_passthrough = [\"GH_TOKEN\", \"GITHUB_TOKEN\"]",
+        "env_passthrough = [\"GH_TOKEN\", \"NEW_TOKEN\"]",
+    );
     std::fs::write(&installed, edited).unwrap();
     assert_eq!(approved(home.path()), ["GH_TOKEN", "GITHUB_TOKEN"]);
 

@@ -3417,11 +3417,10 @@ pub(crate) fn render_plugins(
         }
     }
     if rendered_rows == 0
-        && let Some(text) = view.empty_text.as_deref().or_else(|| {
-            view.error_text
-                .is_none()
-                .then_some("Nothing to show")
-        })
+        && let Some(text) = view
+            .empty_text
+            .as_deref()
+            .or_else(|| view.error_text.is_none().then_some("Nothing to show"))
     {
         let text = crate::render::sanitize_plugin_text(text);
         lines.push(paint(color, "2", &cut_to(&format!("  {text}"), width)));
