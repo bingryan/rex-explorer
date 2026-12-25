@@ -33,7 +33,7 @@ toml.workspace = true
 base64.workspace = true
 rusqlite.workspace = true
 ignore = "0.4"
-png = "0.17"
+png = "0.18"
 
 [dev-dependencies]
 tempfile.workspace = true
