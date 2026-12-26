@@ -38,17 +38,11 @@ fn git_allow(dir: &Path, args: &[&str]) -> String {
 
 fn init_sub_repo(dir: &Path) -> Vec<String> {
     init_empty_repo(dir);
-    let mut oids = Vec::new();
-    oids.push(commit_file(dir, "a.txt", "one\n", "sub one", 1_704_067_200));
-    oids.push(commit_file(dir, "a.txt", "two\n", "sub two", 1_704_067_260));
-    oids.push(commit_file(
-        dir,
-        "a.txt",
-        "three\n",
-        "sub three",
-        1_704_067_320,
-    ));
-    oids
+    vec![
+        commit_file(dir, "a.txt", "one\n", "sub one", 1_704_067_200),
+        commit_file(dir, "a.txt", "two\n", "sub two", 1_704_067_260),
+        commit_file(dir, "a.txt", "three\n", "sub three", 1_704_067_320),
+    ]
 }
 
 fn add_local_submodule(super_root: &Path, sub_path: &Path, rel_path: &str) {
