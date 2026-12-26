@@ -785,6 +785,7 @@ version = "0.19.0"
 dependencies = [
  "chrono",
  "dirs",
+ "libc",
  "rex-explorer-cli",
  "rex-explorer-core",
  "rex-explorer-plugin-api",

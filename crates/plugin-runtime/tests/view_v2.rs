@@ -571,6 +571,26 @@ async fn legacy_plugin_data_dir_is_migrated_once() {
 }
 
 #[test]
+fn legacy_data_dir_migration_sets_private_permissions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let legacy = tmp.path().join("plugins/github/data");
+    std::fs::create_dir_all(&legacy).unwrap();
+    std::fs::write(legacy.join("settings.json"), "{}").unwrap();
+    rex_explorer_plugin_runtime::migrate_legacy_plugin_data(tmp.path(), "github").unwrap();
+    let expected = tmp.path().join("plugin-data/github");
+    assert_eq!(
+        std::fs::read_to_string(expected.join("settings.json")).unwrap(),
+        "{}"
+    );
+    assert!(!legacy.exists(), "legacy data dir moved out of install dir");
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        std::fs::metadata(&expected).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+}
+
+#[test]
 fn pane_launch_capability_is_reported_per_plugin() {
     let with = manifest(
         "pane",

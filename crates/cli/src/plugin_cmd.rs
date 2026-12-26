@@ -569,7 +569,7 @@ fn resolve_install_source(path: &Path, plugins_dir: &Path) -> Result<(PathBuf, P
             let manifest_path = PathBuf::from(&found.entry.manifest_path);
             return Ok((found.plugin_dir, manifest_path));
         }
-        if path.is_dir() {
+        if path.exists() {
             anyhow::bail!("no bundled plugin named {raw}; use ./{raw} to install from a path");
         }
         anyhow::bail!("plugin path not found: {}", path.display());
@@ -604,6 +604,12 @@ fn install(
     })?;
     let id = manifest.plugin.id.clone();
 
+    // Migrate a legacy `<plugins>/<id>/data` directory before inspecting the
+    // destination: a leftover directory holding only that data used to look
+    // like an installed plugin and block a fresh install.
+    let data_root = plugins_dir.parent().unwrap_or(plugins_dir);
+    rex_explorer_plugin_runtime::migrate_legacy_plugin_data(data_root, &id)?;
+
     std::fs::create_dir_all(plugins_dir)?;
     let canonical_plugins = std::fs::canonicalize(plugins_dir)?;
     let source_canon = std::fs::canonicalize(&source_dir)?;
@@ -619,8 +625,14 @@ fn install(
             source_dir.display()
         );
     }
+    let destination_has_manifest = destination.join("plugin.toml").is_file();
     if destination.exists() && !force {
-        anyhow::bail!("plugin already installed: {id} (use --force to reinstall)");
+        if destination_has_manifest {
+            anyhow::bail!("plugin already installed: {id} (use --force to reinstall)");
+        }
+        // No manifest means this is not a plugin install (its legacy data
+        // was just migrated out), so clear the leftover and install fresh.
+        std::fs::remove_dir_all(&destination)?;
     }
 
     let staging = canonical_plugins.join(unique_staging_name("installing", &id));
@@ -629,17 +641,11 @@ fn install(
         let _ = std::fs::remove_dir_all(&staging);
         return Err(error);
     }
-    if destination.exists() {
-        let data_root = plugins_dir.parent().unwrap_or(plugins_dir);
-        if let Err(error) = rex_explorer_plugin_runtime::migrate_legacy_plugin_data(data_root, &id)
-        {
-            let _ = std::fs::remove_dir_all(&staging);
-            return Err(error.into());
-        }
-        if let Err(error) = std::fs::remove_dir_all(&destination) {
-            let _ = std::fs::remove_dir_all(&staging);
-            return Err(error.into());
-        }
+    if destination.exists()
+        && let Err(error) = std::fs::remove_dir_all(&destination)
+    {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(error.into());
     }
     if let Err(error) = std::fs::rename(&staging, &destination) {
         let _ = std::fs::remove_dir_all(&staging);

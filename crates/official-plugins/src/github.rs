@@ -262,45 +262,58 @@ fn load_settings(repo: &Repo) -> RepoSettings {
 }
 
 struct SettingsLock {
-    path: PathBuf,
     _file: std::fs::File,
 }
 
 impl Drop for SettingsLock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            // SAFETY: the fd belongs to the open lock file we own.
+            unsafe {
+                libc::flock(self._file.as_raw_fd(), libc::LOCK_UN);
+            }
+        }
     }
 }
 
+/// Take an advisory `flock` on a persistent `settings.lock` file. The kernel
+/// drops the lock when the holding process dies, so a leftover file from a
+/// killed plugin can never block later saves.
 fn acquire_settings_lock(path: &Path) -> io::Result<SettingsLock> {
+    use std::os::unix::io::AsRawFd;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let lock_path = path.with_file_name("settings.json.lock");
+    let lock_path = path.with_file_name("settings.lock");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)?;
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock_path)
-        {
-            Ok(file) => {
-                return Ok(SettingsLock {
-                    path: lock_path,
-                    _file: file,
-                });
-            }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                if Instant::now() >= deadline {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "timed out waiting for settings lock",
-                    ));
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(error) => return Err(error),
+        // SAFETY: `file` owns the fd for the duration of the call.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(SettingsLock { _file: file });
         }
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if error.kind() != io::ErrorKind::WouldBlock {
+            return Err(error);
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "timed out waiting for settings lock",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -1982,6 +1995,41 @@ exit 0
                 "remotes": [{ "name": "origin", "url": "https://github.com/owner/repo.git" }]
             }
         })
+    }
+
+    #[test]
+    fn leftover_lock_file_does_not_block_settings_save() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        // A lock file left behind by a killed plugin: both the old
+        // create-new name and the persistent flock file may be present.
+        std::fs::write(data.join("settings.json.lock"), b"").unwrap();
+        std::fs::write(data.join("settings.lock"), b"").unwrap();
+        let _guard = EnvGuard::set(PLUGIN_DATA_DIR_ENV, &data.to_string_lossy());
+        let repo = Repo {
+            host: "github.com".into(),
+            owner: "owner".into(),
+            name: "repo".into(),
+        };
+        let started = Instant::now();
+        save_settings_entry(
+            &repo,
+            RepoSettings {
+                mode: ViewMode::Issues,
+                mine: true,
+            },
+        )
+        .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "stale lock must not wait out the timeout: {:?}",
+            started.elapsed()
+        );
+        let loaded = load_settings(&repo);
+        assert_eq!(loaded.mode, ViewMode::Issues);
+        assert!(loaded.mine);
     }
 
     #[test]

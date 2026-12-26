@@ -55,7 +55,13 @@ pub fn migrate_legacy_plugin_data(root: &Path, plugin_id: &str) -> std::io::Resu
     if let Some(parent) = new_dir.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::rename(&legacy, &new_dir)
+    std::fs::rename(&legacy, &new_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&new_dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
 }
 
 /// Create the plugin's private data directory (mode 0700) before spawning.

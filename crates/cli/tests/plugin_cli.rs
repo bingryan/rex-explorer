@@ -699,6 +699,32 @@ fn install_copies_plugin_directory_and_syncs_db() {
 }
 
 #[test]
+fn install_bare_filename_that_exists_gets_the_path_hint() {
+    let home = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let manifest = scratch.path().join("myplugin.toml");
+    std::fs::write(&manifest, valid_manifest("docker")).unwrap();
+    let out = run_in_with_env(
+        home.path(),
+        Some(scratch.path()),
+        &["plugin", "install", "myplugin.toml"],
+        &[],
+    );
+    assert!(!out.success);
+    assert!(
+        out.stderr
+            .contains("use ./myplugin.toml to install from a path"),
+        "stderr: {}",
+        out.stderr
+    );
+    assert!(
+        !out.stderr.contains("plugin path not found"),
+        "stderr: {}",
+        out.stderr
+    );
+}
+
+#[test]
 fn install_and_enable_record_approved_env_passthrough_names() {
     let home = tempfile::tempdir().unwrap();
     let source = tempfile::tempdir().unwrap();
@@ -868,6 +894,41 @@ fn reinstall_and_remove_preserve_plugin_data_outside_the_install_dir() {
     assert!(
         data_dir.join("cache.json").is_file(),
         "plugin remove must not touch plugin data"
+    );
+}
+
+#[test]
+fn install_migrates_legacy_data_dir_and_replaces_leftover_directory() {
+    let home = tempfile::tempdir().unwrap();
+    let bundled = tempfile::tempdir().unwrap();
+    let bundled = write_bundled_github(bundled.path());
+    let env = [(
+        "REX_EXPLORER_BUNDLED_PLUGINS_DIR",
+        bundled.to_str().unwrap(),
+    )];
+    let legacy = plugins_root(home.path()).join("github/data");
+    std::fs::create_dir_all(&legacy).unwrap();
+    std::fs::write(legacy.join("settings.json"), r#"{"kept":true}"#).unwrap();
+
+    let out = run_with_env(
+        home.path(),
+        &["plugin", "install", "github", "--format", "json"],
+        &env,
+    );
+    assert!(
+        out.success,
+        "legacy leftover must not block install: {}",
+        out.stderr
+    );
+    let value = parse_json(&out);
+    assert_eq!(value["id"], "github");
+    let installed = plugins_root(home.path()).join("github");
+    assert!(installed.join("plugin.toml").is_file());
+    assert!(!installed.join("data").exists(), "legacy data moved out");
+    let migrated = data_root(home.path()).join("plugin-data/github");
+    assert_eq!(
+        std::fs::read_to_string(migrated.join("settings.json")).unwrap(),
+        r#"{"kept":true}"#
     );
 }
 
@@ -1244,6 +1305,28 @@ fn install_bare_name_prefers_bundled_and_requires_dot_slash_for_a_local_dir() {
             .contains("use ./localonly to install from a path"),
         "stderr: {}",
         refused.stderr
+    );
+
+    // A bare name that is an existing file gets the same path hint, not
+    // "plugin path not found".
+    std::fs::write(
+        scratch.path().join("plugin.toml"),
+        valid_manifest("localonly"),
+    )
+    .unwrap();
+    let file_refused = run_in_with_env(
+        home.path(),
+        Some(scratch.path()),
+        &["plugin", "install", "plugin.toml"],
+        &env,
+    );
+    assert!(!file_refused.success);
+    assert!(
+        file_refused
+            .stderr
+            .contains("use ./plugin.toml to install from a path"),
+        "stderr: {}",
+        file_refused.stderr
     );
     assert!(
         !plugins_root(home.path()).join("localonly").exists(),

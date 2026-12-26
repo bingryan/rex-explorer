@@ -606,7 +606,7 @@ pub fn run(from_post_install: Option<&str>) -> Result<()> {
         // need neither the bin dir nor the layout check.
         if let Some(from) = from_post_install {
             let current = env!("CARGO_PKG_VERSION");
-            return run_post_install(Path::new(""), from, current);
+            return run_post_install(Path::new(""), None, None, from, current);
         }
         bail!(
             "this binary was not placed by install.sh (source build, cargo install, or a copy) \
@@ -616,7 +616,26 @@ pub fn run(from_post_install: Option<&str>) -> Result<()> {
 
     let current = env!("CARGO_PKG_VERSION");
     if let Some(from) = from_post_install {
-        return run_post_install(&root, from, current);
+        let layout = setup::install_layout(&exe);
+        let version_dir = version_dir_for(&exe);
+        let root = version_dir
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .or_else(|| layout.as_ref().map(|(_, root)| root.clone()))
+            .unwrap_or_default();
+        let bin_dir = layout.map(|(bin_dir, _)| bin_dir).or_else(|| {
+            std::env::var_os("REX_EXPLORER_BIN_DIR")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        });
+        return run_post_install(
+            &root,
+            bin_dir.as_deref(),
+            version_dir.as_deref(),
+            from,
+            current,
+        );
     }
     let os = cmd_out(Command::new("uname").arg("-s")).context("cannot detect the OS")?;
     let arch = cmd_out(Command::new("uname").arg("-m")).context("cannot detect the CPU")?;
@@ -713,6 +732,7 @@ fn do_upgrade(
     let new_binary = dest.join("bin").join("rex-explorer");
     match Command::new(&new_binary)
         .args(["upgrade", "--post-install", current])
+        .env("REX_EXPLORER_BIN_DIR", bin_dir)
         .status()
     {
         Ok(status) if status.success() => {}
@@ -737,15 +757,52 @@ fn do_upgrade(
 /// respawn restarts the panels on it. `from == current` means this
 /// binary already handled everything (or the handoff raced a second
 /// upgrade) — a no-op, not an error.
-fn run_post_install(root: &Path, from: &str, current: &str) -> Result<()> {
+fn run_post_install(
+    root: &Path,
+    bin_dir: Option<&Path>,
+    version_dir: Option<&Path>,
+    from: &str,
+    current: &str,
+) -> Result<()> {
     if from == current {
         return Ok(());
     }
     println!("completing the upgrade to {current} in the new binary");
+    post_install_relink(bin_dir, version_dir);
     rewire_adapter(root, from, current);
     respawn_panels(root);
     println!("check the result with `rex-explorer doctor`");
     Ok(())
+}
+
+/// Link every binary the new release ships into the bin dir. The pre-upgrade
+/// binary runs `relink` too, but its copy of the binary list predates any
+/// binary a newer release added; running it again here picks those up.
+/// Idempotent: existing symlinks are re-pointed, real files are left alone.
+fn post_install_relink(bin_dir: Option<&Path>, version_dir: Option<&Path>) {
+    let (Some(bin_dir), Some(version_dir)) = (bin_dir, version_dir) else {
+        return;
+    };
+    match relink(bin_dir, version_dir) {
+        Ok(relinked) => println!(
+            "linked {relinked} binary symlink(s) from {}",
+            version_dir.display()
+        ),
+        Err(error) => println!("warning: could not refresh the binary symlinks: {error:#}"),
+    }
+}
+
+/// The `<root>/v<version>` directory when the running binary sits inside an
+/// installed release (`<root>/v<version>/bin/rex-explorer`), whether it was
+/// invoked through the bin-dir symlink or directly (the post-install handoff).
+fn version_dir_for(exe: &Path) -> Option<PathBuf> {
+    let target = std::fs::canonicalize(exe).ok()?;
+    let version_dir = target.parent()?.parent()?;
+    let name = version_dir.file_name()?.to_str()?;
+    if !name.starts_with('v') || !version_dir.join("lua").is_dir() {
+        return None;
+    }
+    Some(version_dir.to_path_buf())
 }
 
 /// The sessions a respawn must cover: every session whose block list names
@@ -1161,6 +1218,46 @@ mod tests {
         assert_eq!(
             std::fs::read_link(&link).unwrap(),
             dir.join("bin_new/bin/rex-explorer-plugin-github")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn post_install_relinks_a_missing_plugin_binary() {
+        let dir = std::env::temp_dir().join(format!(
+            "rex-upgrade-test-{}",
+            std::process::id() as u128 * 1_000_000 + 29
+        ));
+        let root = dir.join("rex-explorer");
+        let version_dir = root.join("v0.3.0");
+        let bin_dir = dir.join("bin");
+        std::fs::create_dir_all(version_dir.join("bin")).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        for name in setup::BINARIES {
+            std::fs::write(version_dir.join("bin").join(name), b"new").unwrap();
+        }
+        // An older release linked only the binaries it knew about.
+        for name in setup::BINARIES {
+            if *name == "rex-explorer-plugin-github" {
+                continue;
+            }
+            std::os::unix::fs::symlink(version_dir.join("bin").join(name), bin_dir.join(name))
+                .unwrap();
+        }
+        assert!(!bin_dir.join("rex-explorer-plugin-github").exists());
+
+        post_install_relink(Some(&bin_dir), Some(&version_dir));
+
+        let link = bin_dir.join("rex-explorer-plugin-github");
+        assert_eq!(
+            std::fs::read_link(&link).unwrap(),
+            version_dir.join("bin/rex-explorer-plugin-github")
+        );
+        // Running it again is a no-op that leaves the links in place.
+        post_install_relink(Some(&bin_dir), Some(&version_dir));
+        assert_eq!(
+            std::fs::read_link(&link).unwrap(),
+            version_dir.join("bin/rex-explorer-plugin-github")
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
