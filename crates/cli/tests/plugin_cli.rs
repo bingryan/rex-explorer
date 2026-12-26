@@ -1027,6 +1027,62 @@ fn install_warns_and_keeps_both_data_dirs_when_both_exist() {
 }
 
 #[test]
+fn install_moves_legacy_data_aside_when_both_data_dirs_exist() {
+    let home = tempfile::tempdir().unwrap();
+    let bundled = tempfile::tempdir().unwrap();
+    let bundled = write_bundled_github(bundled.path());
+    let src = bundled.join("github");
+    let env = [(
+        "REX_EXPLORER_BUNDLED_PLUGINS_DIR",
+        bundled.to_str().unwrap(),
+    )];
+    let legacy_dir = plugins_root(home.path()).join("github/data");
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    std::fs::write(legacy_dir.join("settings.json"), r#"{"legacy":true}"#).unwrap();
+    let new_dir = data_root(home.path()).join("plugin-data/github");
+    std::fs::create_dir_all(&new_dir).unwrap();
+    std::fs::write(new_dir.join("settings.json"), r#"{"new":true}"#).unwrap();
+
+    let out = run_with_env(
+        home.path(),
+        &["plugin", "install", src.to_str().unwrap()],
+        &env,
+    );
+    assert!(
+        out.success,
+        "leftover legacy data must not block install: {}",
+        out.stderr
+    );
+    let installed = plugins_root(home.path()).join("github");
+    assert!(installed.join("plugin.toml").is_file());
+    assert_eq!(
+        std::fs::read_to_string(new_dir.join("settings.json")).unwrap(),
+        r#"{"new":true}"#,
+        "new data stays untouched"
+    );
+    let plugin_data = data_root(home.path()).join("plugin-data");
+    let backup = std::fs::read_dir(&plugin_data)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("github.legacy-"))
+        })
+        .expect("legacy data moved aside with timestamped name");
+    assert_eq!(
+        std::fs::read_to_string(backup.join("settings.json")).unwrap(),
+        r#"{"legacy":true}"#,
+        "legacy data preserved in moved-aside copy"
+    );
+    assert!(
+        out.stderr.contains(&backup.display().to_string()),
+        "stderr names moved data: {}",
+        out.stderr
+    );
+}
+
+#[test]
 fn install_rejects_invalid_and_missing_sources() {
     let home = tempfile::tempdir().unwrap();
     let source = tempfile::tempdir().unwrap();

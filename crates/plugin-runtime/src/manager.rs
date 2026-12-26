@@ -51,10 +51,10 @@ pub fn migrate_legacy_plugin_data(root: &Path, plugin_id: &str) -> std::io::Resu
     let new_dir = plugin_data_dir(root, plugin_id);
     if new_dir.exists() {
         if legacy.exists() {
-            eprintln!(
-                "warning: leaving legacy plugin data at {} in place; {} already exists",
-                legacy.display(),
-                new_dir.display()
+            warn!(
+                legacy = %legacy.display(),
+                new_dir = %new_dir.display(),
+                "leaving legacy plugin data in place; new data directory already exists"
             );
         }
         return Ok(());

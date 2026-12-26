@@ -608,6 +608,15 @@ fn install(
     // destination: a leftover directory holding only that data used to look
     // like an installed plugin and block a fresh install.
     let data_root = plugins_dir.parent().unwrap_or(plugins_dir);
+    let legacy_data = plugins_dir.join(&id).join("data");
+    let new_data_dir = rex_explorer_plugin_runtime::plugin_data_dir(data_root, &id);
+    if legacy_data.exists() && new_data_dir.exists() {
+        eprintln!(
+            "warning: leaving legacy plugin data at {} in place; {} already exists",
+            legacy_data.display(),
+            new_data_dir.display()
+        );
+    }
     rex_explorer_plugin_runtime::migrate_legacy_plugin_data(data_root, &id)?;
 
     std::fs::create_dir_all(plugins_dir)?;
@@ -626,6 +635,29 @@ fn install(
         );
     }
     let destination_has_manifest = destination.join("plugin.toml").is_file();
+    if !destination_has_manifest && destination_is_legacy_data_leftover(&destination) {
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+        let plugin_data_root = rex_explorer_plugin_runtime::plugin_data_dir(data_root, &id)
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| data_root.join("plugin-data"));
+        std::fs::create_dir_all(&plugin_data_root)?;
+        let mut backup = plugin_data_root.join(format!("{id}.legacy-{timestamp}"));
+        let mut suffix = 1u32;
+        while backup.exists() {
+            backup = plugin_data_root.join(format!("{id}.legacy-{timestamp}-{suffix}"));
+            suffix += 1;
+        }
+        std::fs::rename(destination.join("data"), &backup)?;
+        eprintln!(
+            "moved legacy plugin data from {} to {}",
+            destination.join("data").display(),
+            backup.display()
+        );
+    }
     if destination.exists() && !force {
         if destination_has_manifest {
             anyhow::bail!("plugin already installed: {id} (use --force to reinstall)");
@@ -711,6 +743,23 @@ fn install(
         }
     }
     Ok(())
+}
+
+/// A destination without `plugin.toml` whose only entry is a legacy `data/`
+/// directory left in place because the new plugin data dir already exists.
+fn destination_is_legacy_data_leftover(destination: &Path) -> bool {
+    let Ok(mut entries) = std::fs::read_dir(destination) else {
+        return false;
+    };
+    let Some(first) = entries.next() else {
+        return false;
+    };
+    let Ok(first) = first else {
+        return false;
+    };
+    first.file_name() == "data"
+        && first.file_type().is_ok_and(|kind| kind.is_dir())
+        && entries.next().is_none()
 }
 
 fn remove(db: &Database, plugins_dir: &Path, id: &str, format: Format) -> Result<()> {
