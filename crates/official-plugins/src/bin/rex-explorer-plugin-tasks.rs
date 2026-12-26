@@ -17,6 +17,7 @@ fn main() {
         contributions: tasks::contributions,
         facts: no_facts,
         sections: tasks::sections,
+        get_view: None,
         execute: tasks::execute,
     });
 }

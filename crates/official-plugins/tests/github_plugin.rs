@@ -1,0 +1,1104 @@
+//! GitHub plugin tests: fake `gh` via `REX_EXPLORER_GH_BIN`, covering repo
+//! detection, list parsing, view grouping/badges, cache fallback, auth/missing
+//! errors, and token redaction.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Mutex, MutexGuard};
+
+use chrono::{Duration as ChronoDuration, Utc};
+use rex_explorer_plugin_api::view::is_reserved_action_key;
+use serde_json::{Value, json};
+
+use rex_explorer_official_plugins::github;
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+fn env_lock() -> MutexGuard<'static, ()> {
+    ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+struct EnvGuard {
+    key: String,
+    old: Option<String>,
+}
+
+impl EnvGuard {
+    fn set(key: impl Into<String>, value: impl Into<String>) -> Self {
+        let key = key.into();
+        let old = std::env::var(&key).ok();
+        // Test-only env mutation; callers hold ENV_LOCK.
+        unsafe { std::env::set_var(&key, value.into()) };
+        Self { key, old }
+    }
+
+    fn remove(key: impl Into<String>) -> Self {
+        let key = key.into();
+        let old = std::env::var(&key).ok();
+        // Test-only env mutation; callers hold ENV_LOCK.
+        unsafe { std::env::remove_var(&key) };
+        Self { key, old }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        // SAFETY: the guard is used under ENV_LOCK.
+        unsafe {
+            match &self.old {
+                Some(value) => std::env::set_var(&self.key, value),
+                None => std::env::remove_var(&self.key),
+            }
+        }
+    }
+}
+
+struct Fixture {
+    _guards: Vec<EnvGuard>,
+    _bin_dir: tempfile::TempDir,
+    data_dir: tempfile::TempDir,
+    log: PathBuf,
+    repo_root: tempfile::TempDir,
+}
+
+fn write_fake_gh(dir: &Path) -> PathBuf {
+    let path = dir.join("fake-gh");
+    let script = r#"#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_GH_LOG"
+case "$1 $2" in
+  "auth status")
+    case "$*" in *gitlab.com*) exit 1 ;; esac
+    if [ -n "${FAKE_GH_AUTH_EXIT:-}" ]; then exit "$FAKE_GH_AUTH_EXIT"; fi
+    exit 0
+    ;;
+  "pr list")
+    if [ -n "${FAKE_GH_PR_ERR:-}" ]; then printf '%s' "$FAKE_GH_PR_ERR" >&2; fi
+    if [ -n "${FAKE_GH_PR_OUT:-}" ]; then printf '%s' "$FAKE_GH_PR_OUT"; fi
+    if [ -n "${FAKE_GH_PR_OUT_FILE:-}" ]; then cat "$FAKE_GH_PR_OUT_FILE"; fi
+    if [ -n "${FAKE_GH_PR_EXIT:-}" ]; then exit "$FAKE_GH_PR_EXIT"; fi
+    exit 0
+    ;;
+  "issue list")
+    if [ -n "${FAKE_GH_ISSUE_ERR:-}" ]; then printf '%s' "$FAKE_GH_ISSUE_ERR" >&2; fi
+    if [ -n "${FAKE_GH_ISSUE_OUT:-}" ]; then printf '%s' "$FAKE_GH_ISSUE_OUT"; fi
+    if [ -n "${FAKE_GH_ISSUE_EXIT:-}" ]; then exit "$FAKE_GH_ISSUE_EXIT"; fi
+    exit 0
+    ;;
+  "pr checkout")
+    if [ -n "${FAKE_GH_CHECKOUT_ERR:-}" ]; then printf '%s' "$FAKE_GH_CHECKOUT_ERR" >&2; fi
+    if [ -n "${FAKE_GH_CHECKOUT_EXIT:-}" ]; then exit "$FAKE_GH_CHECKOUT_EXIT"; fi
+    exit 0
+    ;;
+esac
+exit 0
+"#;
+    fs::write(&path, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&path, permissions).unwrap();
+    }
+    path
+}
+
+fn fixture() -> Fixture {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = write_fake_gh(tmp.path());
+    let data_dir = tempfile::tempdir().unwrap();
+    let repo_root = tempfile::tempdir().unwrap();
+    let log = tmp.path().join("gh.log");
+    let guards = vec![
+        EnvGuard::set("REX_EXPLORER_GH_BIN", fake.to_string_lossy().to_string()),
+        EnvGuard::set(
+            "REX_EXPLORER_PLUGIN_DATA_DIR",
+            data_dir.path().to_string_lossy().to_string(),
+        ),
+        EnvGuard::set("FAKE_GH_LOG", log.to_string_lossy().to_string()),
+        EnvGuard::remove("FAKE_GH_AUTH_EXIT"),
+        EnvGuard::remove("FAKE_GH_PR_OUT"),
+        EnvGuard::remove("FAKE_GH_ISSUE_OUT"),
+        EnvGuard::remove("FAKE_GH_PR_EXIT"),
+        EnvGuard::remove("FAKE_GH_ISSUE_EXIT"),
+        EnvGuard::remove("FAKE_GH_PR_ERR"),
+        EnvGuard::remove("FAKE_GH_ISSUE_ERR"),
+        EnvGuard::remove("FAKE_GH_CHECKOUT_EXIT"),
+        EnvGuard::remove("FAKE_GH_CHECKOUT_ERR"),
+    ];
+    Fixture {
+        _guards: guards,
+        _bin_dir: tmp,
+        data_dir,
+        log,
+        repo_root,
+    }
+}
+
+fn remote(name: &str, url: &str) -> Value {
+    json!({ "name": name, "url": url })
+}
+
+fn view_params(fixture: &Fixture, remotes: Vec<Value>) -> Value {
+    json!({
+        "view_id": "github",
+        "context": {
+            "cwd": fixture.repo_root.path().to_string_lossy(),
+            "repo_root": fixture.repo_root.path().to_string_lossy(),
+            "remotes": remotes,
+        }
+    })
+}
+
+fn github_origin(fixture: &Fixture) -> Value {
+    view_params(
+        fixture,
+        vec![remote("origin", "https://github.com/owner/repo.git")],
+    )
+}
+
+fn repo_key(repo_name: &str) -> String {
+    github::repo_key(&github::Repo {
+        host: "github.com".into(),
+        owner: "owner".into(),
+        name: repo_name.into(),
+    })
+}
+
+fn ago_rfc3339(hours: i64, days: i64) -> String {
+    (Utc::now() - ChronoDuration::hours(hours) - ChronoDuration::days(days)).to_rfc3339()
+}
+
+fn pr_payload() -> String {
+    json!([
+        {
+            "number": 1,
+            "title": "Approved change",
+            "author": { "login": "alice" },
+            "headRefName": "feat/approved",
+            "baseRefName": "main",
+            "isDraft": false,
+            "reviewDecision": "APPROVED",
+            "statusCheckRollup": [
+                { "conclusion": "SUCCESS", "status": "COMPLETED" },
+                { "state": "SUCCESS" }
+            ],
+            "labels": [
+                { "name": "a" }, { "name": "b" }, { "name": "c" }, { "name": "d" }
+            ],
+            "updatedAt": ago_rfc3339(3, 0),
+            "url": "https://github.com/owner/repo/pull/1",
+            "headRefOid": "abc123",
+            "mergeable": "MERGEABLE"
+        },
+        {
+            "number": 2,
+            "title": "Draft with failing checks",
+            "author": { "login": "bob" },
+            "headRefName": "feat/draft",
+            "baseRefName": "main",
+            "isDraft": true,
+            "reviewDecision": "REVIEW_REQUIRED",
+            "statusCheckRollup": [
+                { "conclusion": "SUCCESS", "status": "COMPLETED" },
+                { "conclusion": "FAILURE", "status": "COMPLETED" }
+            ],
+            "labels": [],
+            "updatedAt": ago_rfc3339(2, 0),
+            "url": "https://github.com/owner/repo/pull/2",
+            "headRefOid": "def456",
+            "mergeable": "MERGEABLE"
+        },
+        {
+            "number": 3,
+            "title": "Changes requested with pending checks",
+            "author": { "login": "carol" },
+            "headRefName": "feat/changes",
+            "baseRefName": "main",
+            "isDraft": false,
+            "reviewDecision": "CHANGES_REQUESTED",
+            "statusCheckRollup": [
+                { "conclusion": null, "status": "IN_PROGRESS" }
+            ],
+            "labels": [],
+            "updatedAt": ago_rfc3339(1, 0),
+            "url": "https://github.com/owner/repo/pull/3",
+            "headRefOid": "ghi789",
+            "mergeable": "CONFLICTING"
+        },
+        {
+            "number": 4,
+            "title": "Needs review",
+            "author": { "login": "dave" },
+            "headRefName": "feat/review",
+            "baseRefName": "main",
+            "isDraft": false,
+            "reviewDecision": "",
+            "statusCheckRollup": [],
+            "labels": [],
+            "updatedAt": ago_rfc3339(0, 0),
+            "url": "https://github.com/owner/repo/pull/4",
+            "headRefOid": "jkl012",
+            "mergeable": "MERGEABLE"
+        }
+    ])
+    .to_string()
+}
+
+fn issue_payload() -> String {
+    json!([
+        {
+            "number": 10,
+            "title": "Issue with labels",
+            "author": { "login": "erin" },
+            "labels": [{ "name": "bug" }],
+            "assignees": [],
+            "updatedAt": ago_rfc3339(0, 2),
+            "url": "https://github.com/owner/repo/issues/10"
+        }
+    ])
+    .to_string()
+}
+
+fn row_by_id<'a>(view: &'a Value, id: &str) -> &'a Value {
+    view["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|group| group["rows"].as_array().unwrap())
+        .find(|row| row["id"] == id)
+        .unwrap_or_else(|| panic!("row {id} missing from {view}"))
+}
+
+fn badge_texts(row: &Value) -> Vec<&str> {
+    row["badges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|badge| badge["text"].as_str().unwrap())
+        .collect()
+}
+
+#[test]
+fn view_groups_prs_and_builds_badges_and_subtitles() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", pr_payload());
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", issue_payload());
+
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    assert_eq!(view["id"], "github");
+    assert_eq!(view["title"], "GitHub");
+    let toolbar: Vec<&str> = view["toolbar"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|action| action["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(toolbar, ["mode", "mine", "refresh"]);
+    assert_eq!(view["toolbar"][0]["label"], "Pull requests");
+    let group_titles: Vec<&str> = view["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|group| group["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        group_titles,
+        ["Needs review", "Changes requested", "Approved", "Draft"]
+    );
+
+    let needs_review = row_by_id(&view, "pr-4");
+    assert_eq!(needs_review["title"], "#4 Needs review");
+    assert!(badge_texts(needs_review).is_empty());
+
+    let changes = row_by_id(&view, "pr-3");
+    let subtitle = changes["subtitle"].as_str().unwrap();
+    assert!(
+        subtitle.contains("carol · feat/changes → main · "),
+        "{subtitle}"
+    );
+    assert!(badge_texts(changes).contains(&"Changes requested"));
+    assert!(badge_texts(changes).contains(&"Checks pending"));
+    assert!(badge_texts(changes).contains(&"Conflicts"));
+    let actions = changes["actions"].as_array().unwrap();
+    assert_eq!(actions[0]["id"], "open");
+    assert_eq!(actions[0]["key"], "o");
+    assert_eq!(actions[1]["id"], "checkout");
+    assert_eq!(actions[1]["key"], "c");
+    assert_eq!(
+        actions[1]["confirm"]["title"],
+        "Check out PR #3 (`feat/changes`) in owner/repo?"
+    );
+
+    let approved = row_by_id(&view, "pr-1");
+    assert!(badge_texts(approved).contains(&"Approved"));
+    assert!(badge_texts(approved).contains(&"Checks passed"));
+    let labels = badge_texts(approved);
+    assert!(labels.contains(&"a"));
+    assert!(labels.contains(&"+1"), "labels: {labels:?}");
+    let approved_subtitle = approved["subtitle"].as_str().unwrap();
+    assert!(approved_subtitle.starts_with("alice · feat/approved → main · "));
+    assert!(approved_subtitle.ends_with('h'), "{approved_subtitle}");
+
+    let draft = row_by_id(&view, "pr-2");
+    assert!(badge_texts(draft).contains(&"Draft"));
+    assert!(badge_texts(draft).contains(&"Checks failed"));
+
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert!(
+        log.contains("pr list --state open --limit 50"),
+        "gh args: {log}"
+    );
+    assert!(
+        log.contains("--repo=github.com/owner/repo"),
+        "gh args: {log}"
+    );
+    assert!(
+        log.contains("statusCheckRollup")
+            && log.contains("headRefOid")
+            && log.contains("mergeable"),
+        "gh args: {log}"
+    );
+}
+
+#[test]
+fn view_issues_mode_and_mine_toggle_args() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", pr_payload());
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", issue_payload());
+    let settings = fixture.data_dir.path().join("settings.json");
+    let mut seeded = serde_json::Map::new();
+    seeded.insert(repo_key("repo"), json!({ "mode": "issues", "mine": true }));
+    fs::write(&settings, Value::Object(seeded).to_string()).unwrap();
+
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    assert_eq!(view["toolbar"][0]["label"], "Issues");
+    let groups = view["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0]["rows"][0]["id"], "issue-10");
+    let row = &groups[0]["rows"][0];
+    assert_eq!(row["title"], "#10 Issue with labels");
+    let subtitle = row["subtitle"].as_str().unwrap();
+    assert!(subtitle.starts_with("erin · "), "{subtitle}");
+    assert!(!subtitle.contains("comment"), "{subtitle}");
+    assert!(subtitle.ends_with('d'), "{subtitle}");
+    assert_eq!(badge_texts(row), ["bug"]);
+    let actions = row["actions"].as_array().unwrap();
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0]["id"], "open");
+
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert!(log.contains("pr list"), "{log}");
+    assert!(log.contains("--author @me"), "mine PR args: {log}");
+    assert!(log.contains("--jq"), "rollups are reduced with --jq: {log}");
+    assert!(log.contains("issue list"), "{log}");
+    assert!(log.contains("--assignee @me"), "mine issue args: {log}");
+    assert!(log.contains("--repo=github.com/owner/repo"), "{log}");
+    let issue_line = log
+        .lines()
+        .find(|line| line.starts_with("issue list"))
+        .expect("issue list invocation");
+    assert!(
+        !issue_line.contains("comments"),
+        "issue fields drop comments: {issue_line}"
+    );
+}
+
+#[test]
+fn view_parses_large_pr_rollups_past_the_default_capture_cap() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let mut prs = Vec::new();
+    for number in 1..=50u64 {
+        let checks: Vec<Value> = (0..15)
+            .map(|index| {
+                json!({
+                    "__typename": "CheckRun",
+                    "name": format!("check-{index}-with-a-fairly-long-workflow-name"),
+                    "status": "COMPLETED",
+                    "conclusion": "SUCCESS",
+                    "startedAt": "2026-01-01T00:00:00Z",
+                    "completedAt": "2026-01-01T00:01:00Z",
+                    "detailsUrl": "https://github.com/owner/repo/actions/runs/123456789/job/987654321"
+                })
+            })
+            .collect();
+        prs.push(json!({
+            "number": number,
+            "title": format!("Large PR {number}"),
+            "author": { "login": "alice" },
+            "headRefName": format!("feat/{number}"),
+            "baseRefName": "main",
+            "isDraft": false,
+            "reviewDecision": "APPROVED",
+            "statusCheckRollup": checks,
+            "labels": [],
+            "updatedAt": ago_rfc3339(1, 0),
+            "url": format!("https://github.com/owner/repo/pull/{number}"),
+            "headRefOid": "abc123",
+            "mergeable": "MERGEABLE"
+        }));
+    }
+    let payload = Value::Array(prs).to_string();
+    assert!(
+        payload.len() > 64 * 1024,
+        "fixture must exceed the old 64 KiB cap: {}",
+        payload.len()
+    );
+    // Linux caps one env string at 128 KiB (MAX_ARG_STRLEN), so pass the
+    // large payload through a file rather than FAKE_GH_PR_OUT.
+    let payload_file = fixture.data_dir.path().join("large-prs.json");
+    fs::write(&payload_file, &payload).unwrap();
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT_FILE", payload_file.to_str().unwrap());
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", "[]");
+
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    assert!(view["error_text"].is_null(), "{view}");
+    let rows: usize = view["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|group| group["rows"].as_array().unwrap().len())
+        .sum();
+    assert_eq!(rows, 50);
+    let row = row_by_id(&view, "pr-50");
+    assert!(badge_texts(row).contains(&"Checks passed"));
+}
+
+#[test]
+fn view_handles_missing_gh_auth_failure_and_non_github_remotes() {
+    let _lock = env_lock();
+    let fixture = fixture();
+
+    // Non-GitHub remote (no gh call needed).
+    let gitlab = view_params(
+        &fixture,
+        vec![remote("origin", "https://gitlab.com/owner/repo.git")],
+    );
+    let view = github::view("github", &gitlab).unwrap();
+    assert_eq!(view["empty_text"], "Not a GitHub repository");
+
+    // No context repo at all.
+    let none = github::view("github", &json!({ "view_id": "github", "context": {} })).unwrap();
+    assert_eq!(none["empty_text"], "Open a terminal in a GitHub repository");
+
+    // Auth failure.
+    let _auth = EnvGuard::set("FAKE_GH_AUTH_EXIT", "1");
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    assert_eq!(view["empty_text"], "Run `gh auth login`");
+    drop(_auth);
+
+    // Missing gh binary.
+    let _missing = EnvGuard::set("REX_EXPLORER_GH_BIN", "/definitely/not/gh");
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    assert_eq!(
+        view["empty_text"],
+        "Install the GitHub CLI: https://cli.github.com"
+    );
+    let toolbar_ids: Vec<&str> = view["toolbar"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|action| action["id"].as_str().unwrap())
+        .collect();
+    assert!(toolbar_ids.contains(&"open_install"), "{toolbar_ids:?}");
+    let open = view["toolbar"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|action| action["id"] == "open_install")
+        .unwrap();
+    assert_eq!(open["label"], "Open");
+}
+
+#[test]
+fn view_accepts_github_enterprise_host_known_to_gh() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", "[]");
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", "[]");
+    let params = view_params(
+        &fixture,
+        vec![remote("origin", "git@ghe.example.com:org/tool.git")],
+    );
+    let view = github::view("github", &params).unwrap();
+    assert_eq!(view["empty_text"], "No pull requests");
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert!(
+        log.contains("auth status --hostname=ghe.example.com"),
+        "{log}"
+    );
+    assert!(log.contains("--repo=ghe.example.com/org/tool"), "{log}");
+}
+
+#[test]
+fn view_falls_back_to_cache_with_error_text_and_redacts_tokens() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", pr_payload());
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", issue_payload());
+    let first = github::view("github", &github_origin(&fixture)).unwrap();
+    assert_eq!(row_by_id(&first, "pr-1")["title"], "#1 Approved change");
+
+    // Both list calls now fail with token-bearing stderr.
+    let _pr_out = EnvGuard::remove("FAKE_GH_PR_OUT");
+    let _issue_out = EnvGuard::remove("FAKE_GH_ISSUE_OUT");
+    let _pr_err = EnvGuard::set(
+        "FAKE_GH_PR_ERR",
+        "HTTP 403: API rate limit exceeded token=ghp_SECRET123",
+    );
+    let _issue_err = EnvGuard::set("FAKE_GH_ISSUE_ERR", "network error github_pat_abc_DEF999");
+    let _pr_exit = EnvGuard::set("FAKE_GH_PR_EXIT", "1");
+    let _issue_exit = EnvGuard::set("FAKE_GH_ISSUE_EXIT", "1");
+
+    let fallback = github::view("github", &github_origin(&fixture)).unwrap();
+    let title = row_by_id(&fallback, "pr-1")["title"].as_str().unwrap();
+    assert_eq!(title, "#1 Approved change", "cached rows survive failure");
+    let error = fallback["error_text"].as_str().unwrap();
+    assert!(error.contains("rate limit"), "{error}");
+    assert!(error.contains("[redacted]"), "{error}");
+    assert!(!error.contains("ghp_SECRET123"), "{error}");
+    assert!(!error.contains("github_pat_abc_DEF999"), "{error}");
+}
+
+#[test]
+fn view_fetch_failure_without_cache_returns_error_text() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let _pr_exit = EnvGuard::set("FAKE_GH_PR_EXIT", "1");
+    let _issue_exit = EnvGuard::set("FAKE_GH_ISSUE_EXIT", "1");
+    let _pr_err = EnvGuard::set("FAKE_GH_PR_ERR", "HTTP 403 rate limit");
+    let _issue_err = EnvGuard::set("FAKE_GH_ISSUE_ERR", "network down");
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    assert!(view["groups"].as_array().unwrap().is_empty());
+    let error = view["error_text"].as_str().unwrap();
+    assert!(error.contains("rate limit"), "{error}");
+    assert!(error.contains("network down"), "{error}");
+}
+
+fn init_git_repo(path: &Path) {
+    let run = |args: &[&str]| {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(path)
+            .output()
+            .expect("run git");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    run(&["init", "-q", "-b", "main"]);
+    run(&["config", "user.email", "test@example.com"]);
+    run(&["config", "user.name", "Test User"]);
+    fs::write(path.join("README.md"), "hello\n").unwrap();
+    run(&["add", "README.md"]);
+    run(&["commit", "-q", "-m", "Initial commit"]);
+}
+
+fn action_params(fixture: &Fixture, action_id: &str, row_id: Option<&str>) -> Value {
+    let mut args = json!({
+        "view_id": "github",
+        "action_id": action_id,
+        "context": {
+            "cwd": fixture.repo_root.path().to_string_lossy(),
+            "repo_root": fixture.repo_root.path().to_string_lossy(),
+            "remotes": [remote("origin", "https://github.com/owner/repo.git")],
+        }
+    });
+    if let Some(row_id) = row_id {
+        args["row_id"] = json!(row_id);
+    }
+    json!({ "command_id": action_id, "args": args })
+}
+
+fn effect_types(result: &Value) -> Vec<&str> {
+    result["effects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|effect| effect["type"].as_str().unwrap())
+        .collect()
+}
+
+#[test]
+fn view_action_keys_never_collide_with_host_keys() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", pr_payload());
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", issue_payload());
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let mut keys = Vec::new();
+    for action in view["toolbar"].as_array().unwrap() {
+        if let Some(key) = action["key"].as_str() {
+            keys.push(key.to_string());
+        }
+    }
+    for group in view["groups"].as_array().unwrap() {
+        for row in group["rows"].as_array().unwrap() {
+            for action in row["actions"].as_array().unwrap() {
+                if let Some(key) = action["key"].as_str() {
+                    keys.push(key.to_string());
+                }
+            }
+        }
+    }
+    assert!(keys.iter().any(|key| key == "o"));
+    assert!(keys.iter().any(|key| key == "c"));
+    for key in keys {
+        assert!(
+            !is_reserved_action_key(&key),
+            "action key {key:?} collides with the host keys"
+        );
+    }
+}
+
+#[test]
+fn mode_and_mine_actions_persist_settings_and_refresh() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", pr_payload());
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", issue_payload());
+
+    let mut params = action_params(&fixture, "mode", None);
+    params["args"]["choice_id"] = json!("issues");
+    let result = github::execute("mode", &params).unwrap();
+    assert_eq!(effect_types(&result), ["refresh"]);
+    let settings: Value = serde_json::from_str(
+        &fs::read_to_string(fixture.data_dir.path().join("settings.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(settings.get(repo_key("repo")).unwrap()["mode"], "issues");
+    assert!(settings.get("github.com/owner/repo").is_none());
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    assert_eq!(view["toolbar"][0]["label"], "Issues");
+
+    let result = github::execute("mine", &action_params(&fixture, "mine", None)).unwrap();
+    assert_eq!(effect_types(&result), ["refresh"]);
+    let settings: Value = serde_json::from_str(
+        &fs::read_to_string(fixture.data_dir.path().join("settings.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(settings.get(repo_key("repo")).unwrap()["mine"], true);
+    github::view("github", &github_origin(&fixture)).unwrap();
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert!(log.contains("--author @me"), "{log}");
+    assert!(log.contains("--assignee @me"), "{log}");
+}
+
+#[test]
+fn open_action_returns_validated_open_url_and_rejects_bad_urls() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", pr_payload());
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", issue_payload());
+    github::view("github", &github_origin(&fixture)).unwrap();
+
+    let result = github::execute("open", &action_params(&fixture, "open", Some("pr-1"))).unwrap();
+    assert_eq!(effect_types(&result), ["open_url"]);
+    assert_eq!(
+        result["effects"][0]["url"],
+        "https://github.com/owner/repo/pull/1"
+    );
+
+    let issue =
+        github::execute("open", &action_params(&fixture, "open", Some("issue-10"))).unwrap();
+    assert_eq!(
+        issue["effects"][0]["url"],
+        "https://github.com/owner/repo/issues/10"
+    );
+
+    assert_eq!(
+        github::validate_row_url("https://github.com/owner/repo/pull/1", "github.com").unwrap(),
+        "https://github.com/owner/repo/pull/1"
+    );
+    for bad in [
+        "http://github.com/owner/repo/pull/1",
+        "https://evil.example.com/owner/repo/pull/1",
+        "https://user:pw@github.com/owner/repo/pull/1",
+        "https://github.com.evil.example/owner/repo/pull/1",
+        "https://github.com:8443/owner/repo/pull/1",
+        "not a url",
+    ] {
+        assert!(
+            github::validate_row_url(bad, "github.com").is_err(),
+            "should reject {bad}"
+        );
+    }
+    assert_eq!(
+        github::validate_row_url(
+            "https://ghe.example.com:8443/org/tool/pull/1",
+            "ghe.example.com:8443"
+        )
+        .unwrap(),
+        "https://ghe.example.com:8443/org/tool/pull/1"
+    );
+    for bad in [
+        "https://ghe.example.com:9443/org/tool/pull/1",
+        "https://ghe.example.com:abc/org/tool/pull/1",
+    ] {
+        assert!(
+            github::validate_row_url(bad, "ghe.example.com:8443").is_err(),
+            "should reject {bad}"
+        );
+        assert!(
+            github::validate_row_url(bad, "ghe.example.com").is_err(),
+            "should reject {bad}"
+        );
+    }
+    assert!(
+        github::validate_row_url(
+            "https://ghe.example.com/org/tool/pull/1",
+            "ghe.example.com:8443"
+        )
+        .is_err(),
+        "repository port requires the matching URL port"
+    );
+    assert_eq!(
+        github::validate_row_url("https://ghe.example.com/org/tool/pull/1", "ghe.example.com")
+            .unwrap(),
+        "https://ghe.example.com/org/tool/pull/1"
+    );
+
+    // A poisoned cache URL is refused with a notice, never opened.
+    let cache_dir = fixture.data_dir.path().join("cache");
+    let cache_file = fs::read_dir(&cache_dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .expect("cache file");
+    let mut cache: Value = serde_json::from_str(&fs::read_to_string(&cache_file).unwrap()).unwrap();
+    cache["prs"][0]["url"] = json!("http://github.com/owner/repo/pull/1");
+    fs::write(&cache_file, cache.to_string()).unwrap();
+    let refused = github::execute("open", &action_params(&fixture, "open", Some("pr-1"))).unwrap();
+    assert_eq!(effect_types(&refused), ["notice"]);
+    assert_eq!(refused["effects"][0]["tone"], "error");
+}
+
+#[test]
+fn settings_lock_preserves_entries_and_corrupt_file_is_kept() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let settings_path = fixture.data_dir.path().join("settings.json");
+    fs::write(&settings_path, "{ not valid json").unwrap();
+    let mut params = action_params(&fixture, "mode", None);
+    params["args"]["choice_id"] = json!("issues");
+    let result = github::execute("mode", &params).unwrap();
+    assert_eq!(effect_types(&result), ["refresh"]);
+    assert_eq!(
+        fs::read_to_string(fixture.data_dir.path().join("settings.json.corrupt")).unwrap(),
+        "{ not valid json"
+    );
+    let settings: Value =
+        serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+    assert_eq!(settings.get(repo_key("repo")).unwrap()["mode"], "issues");
+
+    // Concurrent read-modify-write passes must not drop each other's entries.
+    let root = fixture.repo_root.path().to_string_lossy().to_string();
+    let handles: Vec<_> = (0..8)
+        .map(|index| {
+            let root = root.clone();
+            std::thread::spawn(move || {
+                let name = format!("repo{index}");
+                let params = json!({
+                    "command_id": "mode",
+                    "args": {
+                        "view_id": "github",
+                        "action_id": "mode",
+                        "choice_id": "issues",
+                        "context": {
+                            "cwd": root,
+                            "repo_root": root,
+                            "remotes": [{
+                                "name": "origin",
+                                "url": format!("https://github.com/owner/{name}.git")
+                            }]
+                        }
+                    }
+                });
+                github::execute("mode", &params).unwrap();
+            })
+        })
+        .collect();
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    let settings: Value =
+        serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+    for index in 0..8 {
+        let key = repo_key(&format!("repo{index}"));
+        assert!(
+            settings.get(&key).is_some(),
+            "entry {index} lost from {settings}"
+        );
+    }
+    assert!(!fixture.data_dir.path().join("settings.json.lock").exists());
+}
+
+#[test]
+fn cache_keys_are_hashed_and_separated_by_mine_filter() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", pr_payload());
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", "[]");
+    github::view("github", &github_origin(&fixture)).unwrap();
+    let cache_dir = fixture.data_dir.path().join("cache");
+    let all_name = format!("{}-all.json", repo_key("repo"));
+    let mine_name = format!("{}-mine.json", repo_key("repo"));
+    let mut names: Vec<String> = fs::read_dir(&cache_dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, vec![all_name.clone()]);
+
+    // Toggle Mine, then fail the fetch: only the all-cache exists, so the
+    // view must not leak rows from the other filter.
+    github::execute("mine", &action_params(&fixture, "mine", None)).unwrap();
+    {
+        let _pr_out = EnvGuard::remove("FAKE_GH_PR_OUT");
+        let _pr_exit = EnvGuard::set("FAKE_GH_PR_EXIT", "1");
+        let _pr_err = EnvGuard::set("FAKE_GH_PR_ERR", "flow failed");
+        let view = github::view("github", &github_origin(&fixture)).unwrap();
+        assert!(view["groups"].as_array().unwrap().is_empty(), "{view}");
+        let error = view["error_text"].as_str().unwrap_or("");
+        assert!(error.contains("flow failed"), "{view}");
+    }
+
+    github::view("github", &github_origin(&fixture)).unwrap();
+    let mut names: Vec<String> = fs::read_dir(&cache_dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, [all_name, mine_name]);
+    assert_eq!(names[0].len(), 64 + "-all.json".len());
+}
+
+#[test]
+fn open_install_action_opens_the_cli_site() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let result = github::execute(
+        "open_install",
+        &action_params(&fixture, "open_install", None),
+    )
+    .unwrap();
+    assert_eq!(effect_types(&result), ["open_url"]);
+    assert_eq!(result["effects"][0]["url"], "https://cli.github.com");
+}
+
+#[test]
+fn checkout_success_emits_notice_and_refresh_with_repo_flag() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    init_git_repo(fixture.repo_root.path());
+
+    let result = github::execute(
+        "checkout",
+        &action_params(&fixture, "checkout", Some("pr-7")),
+    )
+    .unwrap();
+    assert_eq!(effect_types(&result), ["notice", "refresh"]);
+    assert_eq!(result["effects"][0]["tone"], "ok");
+    assert_eq!(result["effects"][0]["text"], "Checked out PR #7");
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert!(
+        log.contains("pr checkout 7 --repo=github.com/owner/repo"),
+        "{log}"
+    );
+
+    // Issues cannot be checked out.
+    let issue = github::execute(
+        "checkout",
+        &action_params(&fixture, "checkout", Some("issue-10")),
+    )
+    .unwrap();
+    assert_eq!(effect_types(&issue), ["notice"]);
+    assert_eq!(issue["effects"][0]["tone"], "error");
+}
+
+#[test]
+fn checkout_refuses_dirty_tree_and_in_progress_operations() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let root = fixture.repo_root.path();
+    init_git_repo(root);
+
+    fs::write(root.join("README.md"), "changed\n").unwrap();
+    let dirty = github::execute(
+        "checkout",
+        &action_params(&fixture, "checkout", Some("pr-9")),
+    )
+    .unwrap();
+    assert_eq!(effect_types(&dirty), ["notice"]);
+    assert_eq!(dirty["effects"][0]["tone"], "error");
+    assert!(
+        dirty["effects"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("dirty"),
+        "{dirty}"
+    );
+    assert!(
+        !fs::read_to_string(&fixture.log)
+            .unwrap_or_default()
+            .contains("pr checkout"),
+        "dirty work tree must not invoke gh pr checkout"
+    );
+
+    let restore = Command::new("git")
+        .args(["checkout", "--", "README.md"])
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(restore.status.success());
+    fs::write(root.join(".git/MERGE_HEAD"), "deadbeef\n").unwrap();
+    let in_progress = github::execute(
+        "checkout",
+        &action_params(&fixture, "checkout", Some("pr-9")),
+    )
+    .unwrap();
+    assert_eq!(effect_types(&in_progress), ["notice"]);
+    let text = in_progress["effects"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("MERGE_HEAD") && text.contains("in progress"),
+        "{text}"
+    );
+    assert!(
+        !fs::read_to_string(&fixture.log)
+            .unwrap_or_default()
+            .contains("pr checkout")
+    );
+}
+
+#[test]
+fn open_and_checkout_require_host_authentication() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", pr_payload());
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", issue_payload());
+    github::view("github", &github_origin(&fixture)).unwrap();
+    init_git_repo(fixture.repo_root.path());
+
+    let _auth = EnvGuard::set("FAKE_GH_AUTH_EXIT", "1");
+    fs::write(&fixture.log, "").unwrap();
+
+    let opened = github::execute("open", &action_params(&fixture, "open", Some("pr-1"))).unwrap();
+    assert_eq!(effect_types(&opened), ["notice"]);
+    assert_eq!(opened["effects"][0]["tone"], "error");
+    assert_eq!(opened["effects"][0]["text"], "Run `gh auth login`");
+
+    let checkout = github::execute(
+        "checkout",
+        &action_params(&fixture, "checkout", Some("pr-7")),
+    )
+    .unwrap();
+    assert_eq!(effect_types(&checkout), ["notice"]);
+    assert_eq!(checkout["effects"][0]["text"], "Run `gh auth login`");
+
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert_eq!(
+        log.lines()
+            .filter(|line| line.starts_with("auth status --hostname=github.com"))
+            .count(),
+        2,
+        "one auth probe per open/checkout call: {log}"
+    );
+    assert!(
+        !log.contains("pr checkout"),
+        "unauthenticated checkout must not invoke gh pr checkout"
+    );
+}
+
+#[test]
+fn checkout_refuses_bisect_sequencer_and_non_repository() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let root = fixture.repo_root.path();
+
+    // Not a git repository: git rev-parse fails and checkout is refused.
+    let not_repo = github::execute(
+        "checkout",
+        &action_params(&fixture, "checkout", Some("pr-9")),
+    )
+    .unwrap();
+    assert_eq!(effect_types(&not_repo), ["notice"]);
+    assert_eq!(not_repo["effects"][0]["tone"], "error");
+    let text = not_repo["effects"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("Could not inspect repository state"),
+        "{text}"
+    );
+
+    init_git_repo(root);
+    fs::write(root.join(".git/BISECT_LOG"), "deadbeef\n").unwrap();
+    let bisect = github::execute(
+        "checkout",
+        &action_params(&fixture, "checkout", Some("pr-9")),
+    )
+    .unwrap();
+    let text = bisect["effects"][0]["text"].as_str().unwrap();
+    assert!(text.contains("BISECT_LOG"), "{text}");
+    fs::remove_file(root.join(".git/BISECT_LOG")).unwrap();
+
+    fs::create_dir_all(root.join(".git/sequencer")).unwrap();
+    let sequencer = github::execute(
+        "checkout",
+        &action_params(&fixture, "checkout", Some("pr-9")),
+    )
+    .unwrap();
+    let text = sequencer["effects"][0]["text"].as_str().unwrap();
+    assert!(text.contains("sequencer"), "{text}");
+    assert!(
+        !fs::read_to_string(&fixture.log)
+            .unwrap_or_default()
+            .contains("pr checkout"),
+        "refused checkouts must not invoke gh pr checkout"
+    );
+}
+
+#[test]
+fn checkout_failure_notice_strips_tokens() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    init_git_repo(fixture.repo_root.path());
+    let _exit = EnvGuard::set("FAKE_GH_CHECKOUT_EXIT", "1");
+    let _err = EnvGuard::set("FAKE_GH_CHECKOUT_ERR", "fatal: ghp_CHECKOUTSECRET rejected");
+    let result = github::execute(
+        "checkout",
+        &action_params(&fixture, "checkout", Some("pr-3")),
+    )
+    .unwrap();
+    assert_eq!(effect_types(&result), ["notice"]);
+    let text = result["effects"][0]["text"].as_str().unwrap();
+    assert!(text.contains("Checkout failed"), "{text}");
+    assert!(text.contains("[redacted]"), "{text}");
+    assert!(!text.contains("ghp_CHECKOUTSECRET"), "{text}");
+}
+
+#[test]
+fn upstream_remote_is_preferred_over_origin() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", "[]");
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", "[]");
+    let params = view_params(
+        &fixture,
+        vec![
+            remote("origin", "https://github.com/me/repo.git"),
+            remote("upstream", "https://github.com/org/repo.git"),
+        ],
+    );
+    github::view("github", &params).unwrap();
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert!(log.contains("--repo=github.com/org/repo"), "{log}");
+    assert!(!log.contains("--repo=github.com/me/repo"), "{log}");
+}

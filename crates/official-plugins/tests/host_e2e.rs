@@ -319,6 +319,37 @@ async fn stalling_git_contributes_nothing_and_does_not_affect_tasks() {
     manager.stop_all().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn github_plugin_manifest_serves_v2_view_through_runtime() {
+    let data = tempfile::tempdir().unwrap();
+    let bin_dir = tempfile::tempdir().unwrap();
+    install_plugin(
+        data.path(),
+        bin_dir.path(),
+        "github",
+        "rex-explorer-plugin-github",
+        env!("CARGO_BIN_EXE_rex-explorer-plugin-github"),
+    );
+    let mut manager = start(&data.path().join("plugins"), bin_dir.path());
+    manager.start("github").await.expect("github plugin starts");
+    let view = manager
+        .fetch_view(
+            "github",
+            "github",
+            serde_json::json!({ "cwd": "/tmp" }),
+            Some(Duration::from_secs(5)),
+        )
+        .await
+        .expect("github view");
+    assert_eq!(view.id, "github");
+    assert_eq!(view.title, "GitHub");
+    assert_eq!(
+        view.empty_text.as_deref(),
+        Some("Open a terminal in a GitHub repository")
+    );
+    manager.stop_all().await;
+}
+
 #[test]
 fn manifest_without_contributions_declares_nothing() {
     let (_manifest, toml) = silent_manifest("quiet");

@@ -230,6 +230,8 @@ struct RuntimeHost {
     rt: tokio::runtime::Runtime,
     manager: PluginManager,
     enabled: HashSet<String>,
+    /// Manifest `env_passthrough` names missing from the approved list.
+    unapproved_env: HashMap<String, Vec<String>>,
     /// Hash of the enabled set, manifests, and approved env names used to
     /// build this host, so a catalog reload only rebuilds when they changed.
     fingerprint: String,
@@ -368,6 +370,7 @@ struct HostScan {
     bundled: Vec<PathBuf>,
     enabled: HashSet<String>,
     approved: HashMap<String, Vec<String>>,
+    unapproved_env: HashMap<String, Vec<String>>,
     fingerprint: String,
     empty: bool,
 }
@@ -398,6 +401,27 @@ fn scan_host(data_dir: &Path, db_path: &Path) -> Result<HostScan, String> {
             crate::plugin_cmd::approved_env_passthrough(&db, id),
         );
     }
+    let mut unapproved_env = HashMap::new();
+    for id in &enabled_list {
+        let Some(plugin) = scanned
+            .iter()
+            .find(|plugin| &plugin.entry.id == id && plugin.entry.status == "valid")
+        else {
+            continue;
+        };
+        let Ok(manifest) = validate_manifest_file(Path::new(&plugin.entry.manifest_path)) else {
+            continue;
+        };
+        let approved_names = approved.get(id).cloned().unwrap_or_default();
+        let missing: Vec<String> = manifest
+            .env_passthrough
+            .into_iter()
+            .filter(|name| !approved_names.contains(name))
+            .collect();
+        if !missing.is_empty() {
+            unapproved_env.insert(id.clone(), missing);
+        }
+    }
     let mut manifests: Vec<(String, String, String)> = scanned
         .iter()
         .map(|plugin| {
@@ -410,7 +434,7 @@ fn scan_host(data_dir: &Path, db_path: &Path) -> Result<HostScan, String> {
         .collect();
     manifests.sort();
     let mut hasher = DefaultHasher::new();
-    "plugin-host-v1".hash(&mut hasher);
+    "plugin-host-v2".hash(&mut hasher);
     enabled_list.hash(&mut hasher);
     for (id, status, path) in &manifests {
         id.hash(&mut hasher);
@@ -432,6 +456,35 @@ fn scan_host(data_dir: &Path, db_path: &Path) -> Result<HostScan, String> {
             bytes.hash(&mut hasher);
         }
     }
+    for plugin in &scanned {
+        let command = validate_manifest_file(Path::new(&plugin.entry.manifest_path))
+            .ok()
+            .map(|manifest| manifest.entrypoint.command);
+        match command
+            .as_deref()
+            .and_then(|command| resolve_plugin_binary(command, &plugin.plugin_dir))
+        {
+            Some(binary) => {
+                true.hash(&mut hasher);
+                binary.hash(&mut hasher);
+                match std::fs::metadata(&binary) {
+                    Ok(meta) => {
+                        true.hash(&mut hasher);
+                        meta.len().hash(&mut hasher);
+                        meta.modified()
+                            .ok()
+                            .and_then(|modified| {
+                                modified.duration_since(std::time::UNIX_EPOCH).ok()
+                            })
+                            .map(|duration| duration.as_nanos())
+                            .hash(&mut hasher);
+                    }
+                    Err(_) => false.hash(&mut hasher),
+                }
+            }
+            None => false.hash(&mut hasher),
+        }
+    }
     for id in &enabled_list {
         id.hash(&mut hasher);
         approved.get(id).hash(&mut hasher);
@@ -442,9 +495,32 @@ fn scan_host(data_dir: &Path, db_path: &Path) -> Result<HostScan, String> {
         bundled,
         enabled: enabled_list.into_iter().collect(),
         approved,
+        unapproved_env,
         fingerprint,
         empty,
     })
+}
+
+/// Resolves a plugin's entrypoint command to the binary file on disk: a path
+/// with separators is resolved relative to the plugin directory; a bare name
+/// is searched on `PATH`.
+fn resolve_plugin_binary(command: &str, plugin_dir: &Path) -> Option<PathBuf> {
+    if command.is_empty() {
+        return None;
+    }
+    let path = Path::new(command);
+    if command.contains('/') || command.contains('\\') {
+        let resolved = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            plugin_dir.join(path)
+        };
+        return resolved.is_file().then_some(resolved);
+    }
+    let path_var = std::env::var_os("PATH")?;
+    std::env::split_paths(&path_var)
+        .map(|dir| dir.join(command))
+        .find(|candidate| candidate.is_file())
 }
 
 fn host_fingerprint(data_dir: &Path, db_path: &Path) -> Result<String, String> {
@@ -456,7 +532,9 @@ fn build_host(data_dir: &Path, db_path: &Path) -> Result<RuntimeHost, String> {
     if scan.empty {
         return Err("no plugins are installed".to_string());
     }
-    let mut manager = PluginManager::new().require_env_approval();
+    let mut manager = PluginManager::new()
+        .require_env_approval()
+        .with_plugin_data_root(data_dir.to_path_buf());
     for dir in &scan.bundled {
         manager.discover(dir);
     }
@@ -475,6 +553,7 @@ fn build_host(data_dir: &Path, db_path: &Path) -> Result<RuntimeHost, String> {
         rt,
         manager,
         enabled: scan.enabled,
+        unapproved_env: scan.unapproved_env,
         fingerprint: scan.fingerprint,
     })
 }
@@ -493,14 +572,37 @@ impl ViewFetcher for RuntimeFetcher {
             .ok_or_else(|| "plugin host unavailable".to_string())?;
         self.restart.ensure_started(host, plugin_id)?;
         let context = serde_json::to_value(context).map_err(|error| error.to_string())?;
-        host.rt
-            .block_on(host.manager.fetch_view(
-                plugin_id,
-                view_id,
-                context,
-                Some(RUNTIME_FETCH_TIMEOUT),
-            ))
-            .map_err(fetch_error_reason)
+        let unapproved = host.unapproved_env.get(plugin_id).cloned();
+        let fetched = host.rt.block_on(host.manager.fetch_view(
+            plugin_id,
+            view_id,
+            context,
+            Some(RUNTIME_FETCH_TIMEOUT),
+        ));
+        match fetched {
+            Ok(mut view) => {
+                if unapproved.is_some_and(|names| !names.is_empty()) {
+                    let note =
+                        format!("env not approved: run `rex-explorer plugin enable {plugin_id}`");
+                    view.error_text = Some(match view.error_text.take() {
+                        Some(existing) if !existing.is_empty() => {
+                            format!("{existing} · {note}")
+                        }
+                        _ => note,
+                    });
+                }
+                Ok(view)
+            }
+            Err(error) => {
+                let reason = fetch_error_reason(error);
+                match unapproved.filter(|names| !names.is_empty()) {
+                    Some(_) => Err(format!(
+                        "{reason} · env not approved: run `rex-explorer plugin enable {plugin_id}`"
+                    )),
+                    None => Err(reason),
+                }
+            }
+        }
     }
 }
 
@@ -1636,6 +1738,108 @@ ui_contributions = true
     }
 
     #[test]
+    fn binary_change_triggers_host_rebuild() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path();
+        let plugin_dir = data_dir.join("plugins/p");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        let bin_dir = data_dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let binary_name = "rex-test-fingerprint-plugin";
+        let script = bin_dir.join(binary_name);
+        let log = data_dir.join("events.log");
+        let script_body = |extra: &str| {
+            format!(
+                r#"#!/bin/sh
+echo start >> "{}"
+{}
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  [ -z "$id" ] && continue
+  case "$line" in
+    *'"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"api_version":"1","plugin":{{"id":"p","name":"P","version":"0.1.0"}}}}}}\n' "$id" ;;
+    *'"ui.get_view"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"id":"v","title":"Row","groups":[]}}}}\n' "$id" ;;
+    *'"shutdown"'*)
+      echo shutdown >> "{}"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":null}}\n' "$id"; exit 0 ;;
+    *)
+      printf '{{"jsonrpc":"2.0","id":%s,"error":{{"code":-32601,"message":"unknown"}}}}\n' "$id" ;;
+  esac
+done
+"#,
+                log.display(),
+                extra,
+                log.display()
+            )
+        };
+        std::fs::write(&script, script_body("")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        struct PathGuard(Option<std::ffi::OsString>);
+        impl Drop for PathGuard {
+            fn drop(&mut self) {
+                // SAFETY: this test prepends its own bin dir and restores PATH.
+                unsafe {
+                    match &self.0 {
+                        Some(path) => std::env::set_var("PATH", path),
+                        None => std::env::remove_var("PATH"),
+                    }
+                }
+            }
+        }
+        let old_path = std::env::var_os("PATH");
+        let new_path = match &old_path {
+            Some(path) => format!("{}:{}", bin_dir.display(), path.to_string_lossy()),
+            None => bin_dir.display().to_string(),
+        };
+        let _path_guard = {
+            // SAFETY: only this test prepends a bin dir; prior entries stay.
+            unsafe { std::env::set_var("PATH", &new_path) };
+            PathGuard(old_path)
+        };
+        std::fs::write(
+            plugin_dir.join("plugin.toml"),
+            format!(
+                r#"[plugin]
+id = "p"
+name = "P"
+version = "0.1.0"
+api_version = "2"
+
+[[plugin.views]]
+id = "v"
+title = "View"
+
+[entrypoint]
+command = "{}"
+
+[capabilities]
+ui_contributions = true
+"#,
+                binary_name
+            ),
+        )
+        .unwrap();
+        let mut fetcher =
+            RuntimeFetcher::new(data_dir.to_path_buf(), data_dir.join("database.sqlite"));
+        let context = ViewContext::default();
+        fetcher.fetch("p", "v", &context).expect("first fetch");
+        assert_eq!(log_lines(&log), ["start"]);
+
+        // Replace the plugin binary with different content/size: the host
+        // fingerprint (binary path + mtime + size) must notice and rebuild.
+        std::fs::write(&script, script_body("# binary changed")).unwrap();
+        fetcher.reload();
+        fetcher.fetch("p", "v", &context).expect("rebuilt fetch");
+        assert_eq!(log_lines(&log), ["start", "shutdown", "start"]);
+    }
+
+    #[test]
     fn rebuild_does_not_reset_restart_backoff() {
         let tmp = tempfile::tempdir().unwrap();
         let data_dir = tmp.path();
@@ -1819,6 +2023,11 @@ ui_contributions = true
             unapproved.title, "env=[]",
             "no approval entry means no passthrough env"
         );
+        let error = unapproved.error_text.as_deref().unwrap_or("");
+        assert!(
+            error.contains("env not approved: run `rex-explorer plugin enable envp`"),
+            "unapproved env must be visible in the error line: {error:?}"
+        );
 
         let mut db = Database::open(&db_path).unwrap();
         db.migrate().unwrap();
@@ -1827,6 +2036,91 @@ ui_contributions = true
         fetcher.reload();
         let approved = fetcher.fetch("envp", "v", &context).expect("fetch");
         assert_eq!(approved.title, "env=[approved-secret]");
+        assert_eq!(approved.error_text, None);
+    }
+
+    #[test]
+    fn relative_entrypoint_paths_resolve_against_the_plugin_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plugin_dir = tmp.path().join("plugins/p");
+        let bin_dir = plugin_dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let script = bin_dir.join("plugin.sh");
+        std::fs::write(&script, "#!/bin/sh\n").unwrap();
+        assert_eq!(
+            resolve_plugin_binary("bin/plugin.sh", &plugin_dir),
+            Some(script.clone())
+        );
+        assert_eq!(resolve_plugin_binary("bin/missing.sh", &plugin_dir), None);
+        assert_eq!(
+            resolve_plugin_binary(&script.to_string_lossy(), &plugin_dir),
+            Some(script)
+        );
+    }
+
+    #[test]
+    fn failed_fetch_keeps_the_env_not_approved_hint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path();
+        let plugin_dir = data_dir.join("plugins/envfail");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        let script = plugin_dir.join("plugin.sh");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  [ -z "$id" ] && continue
+  case "$line" in
+    *'"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"api_version":"1","plugin":{"id":"envfail","name":"EnvFail","version":"0.1.0"}}}\n' "$id" ;;
+    *'"ui.get_view"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"backend exploded"}}\n' "$id" ;;
+    *'"shutdown"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":null}\n' "$id"; exit 0 ;;
+    *)
+      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"unknown"}}\n' "$id" ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            plugin_dir.join("plugin.toml"),
+            format!(
+                r#"env_passthrough = ["REX_TEST_PANEL_UNAPPROVED"]
+
+[plugin]
+id = "envfail"
+name = "EnvFail"
+version = "0.1.0"
+api_version = "2"
+
+[[plugin.views]]
+id = "v"
+title = "View"
+
+[entrypoint]
+command = "sh"
+args = ["{}"]
+
+[capabilities]
+ui_contributions = true
+"#,
+                script.display()
+            ),
+        )
+        .unwrap();
+        let mut fetcher =
+            RuntimeFetcher::new(data_dir.to_path_buf(), data_dir.join("database.sqlite"));
+        let error = fetcher
+            .fetch("envfail", "v", &ViewContext::default())
+            .expect_err("fetch must fail");
+        assert!(
+            error.contains("env not approved: run `rex-explorer plugin enable envfail`"),
+            "failed fetch keeps the approval hint: {error:?}"
+        );
+        assert!(error.contains("backend exploded"), "{error:?}");
     }
 
     #[test]

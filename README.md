@@ -84,6 +84,7 @@ cargo build --release
 install -m 0755 target/release/rex-explorer ~/.local/bin/
 install -m 0755 target/release/rex-explorer-plugin-example ~/.local/bin/
 install -m 0755 target/release/rex-explorer-plugin-git ~/.local/bin/
+install -m 0755 target/release/rex-explorer-plugin-github ~/.local/bin/
 install -m 0755 target/release/rex-explorer-plugin-tasks ~/.local/bin/
 ```
 
@@ -276,7 +277,8 @@ everything else is configured through the CLI and Rex pickers at runtime.
   host-validated effects (`notice`, `open_url`, `run_in_pane` gated by `pane_launch`, `refresh`),
   per-plugin `env_passthrough`, and background refresh with a per-repository cache.
 - **Bundled official plugins** (source in this repo, installed separately with `plugin install`):
-  Git and project Tasks (`<project>/rex-explorer.toml`).
+  Git, project Tasks (`<project>/rex-explorer.toml`), and GitHub (open pull requests and
+  issues in the Tab4 Plugins view, with open-in-browser and PR checkout actions; needs `gh`).
 - **Rex Lua adapter**: palette actions for projects, sessions, Git, layouts, and the sidebar, plus
   one `explorer_plugin_<id>` action per plugin action.
 
@@ -388,10 +390,17 @@ Install the bundled official plugins from the repository:
 ```sh
 rex-explorer plugin install plugins/git
 rex-explorer plugin install plugins/tasks
+rex-explorer plugin install github
 ```
 
-Use `--force` to replace an existing installation. Plugin actions appear in Rex as
-`explorer_plugin_<id>`.
+`plugin install` accepts a plugin directory or a bundled plugin id (`git`, `tasks`, `github`);
+installing from a path also works for a source checkout. Use `--force` to replace an existing
+installation. Plugin actions appear in Rex as `explorer_plugin_<id>`.
+
+The GitHub plugin shows the focused terminal repository's open pull requests and issues in the
+Tab4 **Plugins** view. It needs the [GitHub CLI](https://cli.github.com) (`gh auth login`) and
+approves the manifest's `GH_TOKEN` / `GITHUB_TOKEN` / `GH_HOST` / `GH_ENTERPRISE_TOKEN`
+passthrough names at install or enable time. See [plugins/github/README.md](plugins/github/README.md).
 
 ## CLI
 
@@ -448,7 +457,7 @@ Built-in palette actions:
 - `docs/panel-mouse.md` — mouse/keyboard interactions and redraw model
 - `docs/cli-json.md` — JSON output contract
 - `docs/plugin-api.md` — plugin protocol and manifest contract
-- `docs/plugin-development.md` — building an external plugin
+- `docs/plugin-development.md` — building an external plugin (API v2 GitHub example included)
 - `docs/rex-integration.md` — Rex APIs and Lua adapter setup
 - `docs/architecture.md` — architecture, crates, and data flow
 

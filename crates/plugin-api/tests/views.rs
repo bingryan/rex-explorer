@@ -471,6 +471,8 @@ fn env_passthrough_name_rules_and_manifest_validation() {
         "GIT_CONFIG_GLOBAL",
         "GIT_CONFIG_NOSYSTEM",
         "GIT_EXEC_PATH",
+        "REX_EXPLORER_PLUGIN_DATA_DIR",
+        "REX_EXPLORER_BUNDLED_PLUGINS_DIR",
         "BASH_ENV",
         "ENV",
         "ZDOTDIR",

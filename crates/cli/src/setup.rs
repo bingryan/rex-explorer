@@ -300,6 +300,7 @@ pub(crate) const BINARIES: &[&str] = &[
     "rex-explorer",
     "rex-explorer-plugin-example",
     "rex-explorer-plugin-git",
+    "rex-explorer-plugin-github",
     "rex-explorer-plugin-tasks",
 ];
 

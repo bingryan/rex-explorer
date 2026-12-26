@@ -1,0 +1,29 @@
+env_passthrough = ["GH_TOKEN", "GITHUB_TOKEN", "GH_HOST", "GH_ENTERPRISE_TOKEN"]
+
+[plugin]
+id = "github"
+name = "GitHub"
+version = "0.1.0"
+api_version = "2"
+description = "Open pull requests and issues from GitHub"
+author = "rex-explorer"
+
+[[plugin.views]]
+id = "github"
+title = "GitHub"
+refresh_secs = 120
+
+[entrypoint]
+command = "rex-explorer-plugin-github"
+
+[capabilities]
+project_actions = true
+project_metadata = false
+ui_contributions = true
+lifecycle_hooks = false
+pane_launch = false
+
+[permissions]
+filesystem = ["project_root", "plugin_data"]
+process_execution = true
+network = true

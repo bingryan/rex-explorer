@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rex_explorer_plugin_api::Capability;
 use rex_explorer_plugin_api::manifest::{
@@ -473,6 +473,121 @@ async fn failed_action_timeout_recovers_after_restart() {
         .expect("restarted plugin serves views again");
     assert_eq!(view.id, "prs");
     manager.stop_all().await;
+}
+
+#[tokio::test]
+async fn stop_all_shares_one_overall_deadline() {
+    let mut plugins = Vec::new();
+    for index in 0..4 {
+        let mut plugin = manifest(&format!("hang{index}"), ui_caps(), vec![]);
+        push_env(&mut plugin, "MOCK_PLUGIN_MODE=ignore-shutdown");
+        plugins.push(plugin);
+    }
+    let (_tmp, mut manager) = manager_with(
+        &plugins,
+        PluginTimeouts {
+            initialize: Duration::from_secs(2),
+            shutdown: Duration::from_millis(150),
+            default_request: Duration::from_secs(2),
+            contribution: Duration::from_secs(2),
+        },
+    );
+    for index in 0..4 {
+        manager.start(&format!("hang{index}")).await.unwrap();
+    }
+    let started = Instant::now();
+    manager.stop_all().await;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(450),
+        "stop_all must share one overall deadline, took {elapsed:?}"
+    );
+    for index in 0..4 {
+        assert_eq!(
+            manager.state(&format!("hang{index}")),
+            Some(&PluginState::Stopped)
+        );
+    }
+}
+
+#[tokio::test]
+async fn plugin_data_dir_env_points_into_host_data_root() {
+    let mut plugin = manifest("datadir", ui_caps(), vec![]);
+    push_env(
+        &mut plugin,
+        "MOCK_PLUGIN_ECHO_ENV=REX_EXPLORER_PLUGIN_DATA_DIR",
+    );
+    let (tmp, mut manager) = manager_with(&[plugin], PluginTimeouts::default());
+    manager = manager.with_plugin_data_root(tmp.path());
+    manager.start("datadir").await.unwrap();
+    let info = manager
+        .call("datadir", "plugin.get_info", json!({}))
+        .await
+        .unwrap();
+    let expected = tmp.path().join("plugin-data").join("datadir");
+    assert_eq!(
+        info["env"]["REX_EXPLORER_PLUGIN_DATA_DIR"],
+        json!(expected.to_string_lossy())
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&expected).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+    manager.stop_all().await;
+}
+
+#[tokio::test]
+async fn legacy_plugin_data_dir_is_migrated_once() {
+    let mut plugin = manifest("datadir", ui_caps(), vec![]);
+    push_env(
+        &mut plugin,
+        "MOCK_PLUGIN_ECHO_ENV=REX_EXPLORER_PLUGIN_DATA_DIR",
+    );
+    let (tmp, mut manager) = manager_with(&[plugin], PluginTimeouts::default());
+    let legacy = tmp.path().join("plugins/datadir/data");
+    std::fs::create_dir_all(&legacy).unwrap();
+    std::fs::write(legacy.join("settings.json"), "{\"kept\":true}").unwrap();
+    manager = manager.with_plugin_data_root(tmp.path());
+    manager.start("datadir").await.unwrap();
+    let info = manager
+        .call("datadir", "plugin.get_info", json!({}))
+        .await
+        .unwrap();
+    let expected = tmp.path().join("plugin-data").join("datadir");
+    assert_eq!(
+        info["env"]["REX_EXPLORER_PLUGIN_DATA_DIR"],
+        json!(expected.to_string_lossy())
+    );
+    assert_eq!(
+        std::fs::read_to_string(expected.join("settings.json")).unwrap(),
+        "{\"kept\":true}"
+    );
+    assert!(!legacy.exists(), "legacy data dir moved out of install dir");
+    manager.stop_all().await;
+}
+
+#[test]
+fn legacy_data_dir_migration_sets_private_permissions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let legacy = tmp.path().join("plugins/github/data");
+    std::fs::create_dir_all(&legacy).unwrap();
+    std::fs::write(legacy.join("settings.json"), "{}").unwrap();
+    rex_explorer_plugin_runtime::migrate_legacy_plugin_data(tmp.path(), "github").unwrap();
+    let expected = tmp.path().join("plugin-data/github");
+    assert_eq!(
+        std::fs::read_to_string(expected.join("settings.json")).unwrap(),
+        "{}"
+    );
+    assert!(!legacy.exists(), "legacy data dir moved out of install dir");
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        std::fs::metadata(&expected).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
 }
 
 #[test]

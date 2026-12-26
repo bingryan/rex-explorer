@@ -1,6 +1,7 @@
 //! Shared stdio JSON-RPC server and helpers for the official rex-explorer plugins.
 
 pub mod git;
+pub mod github;
 pub mod tasks;
 
 use std::io::{self, BufRead, Read, Write};
@@ -22,6 +23,8 @@ pub const BOUNDED_TAIL_CHARS: usize = 400;
 /// `ui.render` still exists for protocol compatibility and returns an empty
 /// placeholder.
 pub type ExecuteFn = fn(&str, &Value) -> Result<Value, (i64, String)>;
+/// `ui.get_view`: `(view_id, params) -> view JSON`.
+pub type ViewFn = fn(&str, &Value) -> Result<Value, (i64, String)>;
 
 pub struct Plugin {
     pub id: &'static str,
@@ -37,6 +40,8 @@ pub struct Plugin {
     pub facts: fn(&Value) -> Value,
     /// `get_sections`: `{ "sections": [SectionContribution, ..] }`.
     pub sections: fn(&Value) -> Value,
+    /// `ui.get_view`: v2 views, `(view_id, params) -> view JSON`.
+    pub get_view: Option<ViewFn>,
     pub execute: ExecuteFn,
 }
 
@@ -63,6 +68,11 @@ pub fn default_permissions() -> Permissions {
 /// answer rather than an expected path.
 pub fn no_facts(_params: &Value) -> Value {
     json!({ "facts": [] })
+}
+
+/// Shared `get_sections` body for plugins that contribute no status sections.
+pub fn no_sections(_params: &Value) -> Value {
+    json!({ "sections": [] })
 }
 
 /// Runs the line-delimited JSON-RPC stdio loop until EOF or `shutdown`.
@@ -172,7 +182,10 @@ unsafe extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
 }
 
-fn spawn_reader<R: Read + Send + 'static>(mut pipe: R) -> std::sync::mpsc::Receiver<String> {
+fn spawn_reader<R: Read + Send + 'static>(
+    mut pipe: R,
+    cap: usize,
+) -> std::sync::mpsc::Receiver<String> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut kept: Vec<u8> = Vec::new();
@@ -181,8 +194,8 @@ fn spawn_reader<R: Read + Send + 'static>(mut pipe: R) -> std::sync::mpsc::Recei
             match pipe.read(&mut chunk) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if kept.len() < MAX_CAPTURE_BYTES {
-                        let take = n.min(MAX_CAPTURE_BYTES - kept.len());
+                    if kept.len() < cap {
+                        let take = n.min(cap - kept.len());
                         kept.extend_from_slice(&chunk[..take]);
                     }
                     // Keep draining past the cap so the child never blocks on a
@@ -211,6 +224,27 @@ pub fn run_bounded(
     timeout: Duration,
     kill_on_timeout: bool,
 ) -> io::Result<CommandResult> {
+    run_bounded_capped(
+        bin,
+        args,
+        dir,
+        envs,
+        timeout,
+        kill_on_timeout,
+        MAX_CAPTURE_BYTES,
+    )
+}
+
+/// Same as [`run_bounded`] with an explicit per-stream capture cap.
+pub fn run_bounded_capped(
+    bin: &str,
+    args: &[String],
+    dir: Option<&Path>,
+    envs: &[(&str, &str)],
+    timeout: Duration,
+    kill_on_timeout: bool,
+    capture_bytes: usize,
+) -> io::Result<CommandResult> {
     let mut command = Command::new(bin);
     command
         .args(args)
@@ -230,8 +264,14 @@ pub fn run_bounded(
     }
     let mut child = command.spawn()?;
     let pid = child.id();
-    let stdout_rx = child.stdout.take().map(spawn_reader);
-    let stderr_rx = child.stderr.take().map(spawn_reader);
+    let stdout_rx = child
+        .stdout
+        .take()
+        .map(|pipe| spawn_reader(pipe, capture_bytes));
+    let stderr_rx = child
+        .stderr
+        .take()
+        .map(|pipe| spawn_reader(pipe, capture_bytes));
     let deadline = Instant::now() + timeout;
     let mut timed_out = false;
     let status = loop {
@@ -440,12 +480,23 @@ pub fn dispatch_request(
         }
         methods::GET_FACTS => Ok((plugin.facts)(params)),
         methods::GET_SECTIONS => Ok((plugin.sections)(params)),
+        methods::UI_GET_VIEW => {
+            let view_id = params
+                .get("view_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| (-32602, "missing view_id".to_string()))?;
+            match plugin.get_view {
+                Some(get_view) => get_view(view_id, params),
+                None => Err((-32601, "method not found: ui.get_view".to_string())),
+            }
+        }
         methods::COMMAND_EXECUTE => {
             let command_id = params
                 .get("command_id")
                 .and_then(Value::as_str)
                 .ok_or_else(|| (-32602, "missing command_id".to_string()))?;
-            if !contribution_exists(plugin, command_id, Some("action")) {
+            if plugin.get_view.is_none() && !contribution_exists(plugin, command_id, Some("action"))
+            {
                 return Err((-32602, format!("unknown command: {command_id}")));
             }
             let value = (plugin.execute)(command_id, params)?;

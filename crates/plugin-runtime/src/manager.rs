@@ -36,6 +36,56 @@ pub const MAX_SECTIONS_PER_PLUGIN: usize = 32;
 pub const VIEW_FETCH_TIMEOUT: Duration = Duration::from_secs(20);
 /// Timeout for one v2 view action (`command.execute` may perform network writes).
 pub const VIEW_ACTION_TIMEOUT: Duration = Duration::from_secs(60);
+/// Environment variable carrying the plugin's private data directory.
+pub const PLUGIN_DATA_DIR_ENV: &str = "REX_EXPLORER_PLUGIN_DATA_DIR";
+
+/// Private data directory for a plugin under the host data root.
+pub fn plugin_data_dir(root: &Path, plugin_id: &str) -> PathBuf {
+    root.join("plugin-data").join(plugin_id)
+}
+
+/// Move the legacy `<root>/plugins/<id>/data` directory once when the new
+/// `<root>/plugin-data/<id>` location does not exist yet.
+pub fn migrate_legacy_plugin_data(root: &Path, plugin_id: &str) -> std::io::Result<()> {
+    let legacy = root.join("plugins").join(plugin_id).join("data");
+    let new_dir = plugin_data_dir(root, plugin_id);
+    if new_dir.exists() {
+        if legacy.exists() {
+            warn!(
+                legacy = %legacy.display(),
+                new_dir = %new_dir.display(),
+                "leaving legacy plugin data in place; new data directory already exists"
+            );
+        }
+        return Ok(());
+    }
+    if !legacy.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = new_dir.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::rename(&legacy, &new_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&new_dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Create the plugin's private data directory (mode 0700) before spawning.
+pub fn prepare_plugin_data_dir(root: &Path, plugin_id: &str) -> std::io::Result<PathBuf> {
+    migrate_legacy_plugin_data(root, plugin_id)?;
+    let data_dir = plugin_data_dir(root, plugin_id);
+    std::fs::create_dir_all(&data_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(data_dir)
+}
 
 #[derive(Debug, Clone)]
 pub struct PluginTimeouts {
@@ -81,6 +131,9 @@ pub struct PluginManager {
     /// [`require_env_approval`](Self::require_env_approval) and set per-plugin
     /// entries so manifest changes cannot pass new names without re-approval.
     approved_env: Option<HashMap<String, HashSet<String>>>,
+    /// Host application-data root; when set, each plugin process receives
+    /// `REX_EXPLORER_PLUGIN_DATA_DIR=<root>/plugin-data/<id>`.
+    data_root: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -107,6 +160,7 @@ impl PluginManager {
             rpc_options: RpcOptions::default(),
             env: Vec::new(),
             approved_env: None,
+            data_root: None,
         }
     }
 
@@ -120,6 +174,7 @@ impl PluginManager {
             rpc_options: RpcOptions::default(),
             env: Vec::new(),
             approved_env: None,
+            data_root: None,
         }
     }
 
@@ -153,6 +208,11 @@ impl PluginManager {
 
     /// Environment overrides applied to every spawned plugin process.
     /// Later values win over the inherited allowlisted environment.
+    pub fn with_plugin_data_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.data_root = Some(root.into());
+        self
+    }
+
     pub fn with_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.env.push((key.into(), value.into()));
         self
@@ -240,6 +300,7 @@ impl PluginManager {
     pub async fn start(&mut self, plugin_id: &str) -> Result<()> {
         let extra_env = self.env.clone();
         let approved_env = self.approved_env.clone();
+        let plugin_data_root = self.data_root.clone();
         let plugin = self.plugins.get_mut(plugin_id).ok_or_else(|| {
             RuntimeError::PluginUnavailable(format!("unknown plugin: {plugin_id}"))
         })?;
@@ -293,6 +354,19 @@ impl PluginManager {
             }
             if let Ok(value) = std::env::var(name) {
                 config = config.with_env(name, value);
+            }
+        }
+        if let Some(root) = plugin_data_root {
+            match prepare_plugin_data_dir(&root, plugin_id) {
+                Ok(data_dir) => {
+                    config = config
+                        .with_env(PLUGIN_DATA_DIR_ENV, data_dir.to_string_lossy().to_string());
+                }
+                Err(error) => {
+                    let message = format!("cannot prepare plugin data directory: {error}");
+                    plugin.lifecycle.fail(message.clone());
+                    return Err(RuntimeError::PluginUnavailable(message));
+                }
             }
         }
         for (key, value) in extra_env {
@@ -412,6 +486,11 @@ impl PluginManager {
     /// Sends shutdown (ignore errors), kills process, state Stopped.
     /// Already Stopped -> Ok (idempotent, no-op). Failed plugins keep their Failed state (process killed if any) and return Ok.
     pub async fn stop(&mut self, plugin_id: &str) -> Result<()> {
+        let timeout = self.timeouts.shutdown;
+        self.stop_with_timeout(plugin_id, timeout).await
+    }
+
+    async fn stop_with_timeout(&mut self, plugin_id: &str, timeout: Duration) -> Result<()> {
         let plugin = self.plugins.get_mut(plugin_id).ok_or_else(|| {
             RuntimeError::PluginUnavailable(format!("unknown plugin: {plugin_id}"))
         })?;
@@ -419,7 +498,6 @@ impl PluginManager {
             PluginState::Stopped => return Ok(()),
             PluginState::Failed(_) => {
                 if let Some(mut process) = plugin.process.take() {
-                    let timeout = self.timeouts.shutdown;
                     let _ = process
                         .rpc()
                         .request_with_timeout(methods::SHUTDOWN, serde_json::json!({}), timeout)
@@ -431,11 +509,10 @@ impl PluginManager {
             _ => {}
         }
 
-        let shutdown_timeout = self.timeouts.shutdown;
         if let Some(mut process) = plugin.process.take() {
             let _ = process
                 .rpc()
-                .request_with_timeout(methods::SHUTDOWN, serde_json::json!({}), shutdown_timeout)
+                .request_with_timeout(methods::SHUTDOWN, serde_json::json!({}), timeout)
                 .await;
             let _ = process.kill().await;
         }
@@ -446,14 +523,18 @@ impl PluginManager {
         Ok(())
     }
 
+    /// Stops every plugin under one overall deadline (the configured shutdown
+    /// timeout, 10 s by default) instead of N × timeout for hung plugins.
     pub async fn stop_all(&mut self) {
         let ids: Vec<String> = self
             .plugins()
             .into_iter()
             .map(|plugin| plugin.manifest.plugin.id.clone())
             .collect();
+        let deadline = Instant::now() + self.timeouts.shutdown;
         for id in ids {
-            let _ = self.stop(&id).await;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let _ = self.stop_with_timeout(&id, remaining).await;
         }
     }
 

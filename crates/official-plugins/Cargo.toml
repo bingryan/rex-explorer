@@ -16,14 +16,20 @@ path = "src/bin/rex-explorer-plugin-git.rs"
 name = "rex-explorer-plugin-tasks"
 path = "src/bin/rex-explorer-plugin-tasks.rs"
 
+[[bin]]
+name = "rex-explorer-plugin-github"
+path = "src/bin/rex-explorer-plugin-github.rs"
+
 [dependencies]
+chrono.workspace = true
+dirs.workspace = true
+libc.workspace = true
 rex-explorer-plugin-api.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 
 [dev-dependencies]
-chrono.workspace = true
 rex-explorer-plugin-runtime.workspace = true
 tempfile.workspace = true
 tokio.workspace = true

@@ -36,13 +36,20 @@ fn run(home: &Path, args: &[&str]) -> Run {
 }
 
 fn run_with_env(home: &Path, args: &[&str], envs: &[(&str, &str)]) -> Run {
-    let out: Output = bin()
+    run_in_with_env(home, None, args, envs)
+}
+
+fn run_in_with_env(home: &Path, cwd: Option<&Path>, args: &[&str], envs: &[(&str, &str)]) -> Run {
+    let mut command = bin();
+    command
         .env("HOME", home)
         .env_remove("XDG_DATA_HOME")
         .envs(envs.iter().copied())
-        .args(args)
-        .output()
-        .expect("binary must spawn");
+        .args(args);
+    if let Some(cwd) = cwd {
+        command.current_dir(cwd);
+    }
+    let out: Output = command.output().expect("binary must spawn");
     Run {
         success: out.status.success(),
         code: out.status.code(),
@@ -692,6 +699,32 @@ fn install_copies_plugin_directory_and_syncs_db() {
 }
 
 #[test]
+fn install_bare_filename_that_exists_gets_the_path_hint() {
+    let home = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let manifest = scratch.path().join("myplugin.toml");
+    std::fs::write(&manifest, valid_manifest("docker")).unwrap();
+    let out = run_in_with_env(
+        home.path(),
+        Some(scratch.path()),
+        &["plugin", "install", "myplugin.toml"],
+        &[],
+    );
+    assert!(!out.success);
+    assert!(
+        out.stderr
+            .contains("use ./myplugin.toml to install from a path"),
+        "stderr: {}",
+        out.stderr
+    );
+    assert!(
+        !out.stderr.contains("plugin path not found"),
+        "stderr: {}",
+        out.stderr
+    );
+}
+
+#[test]
 fn install_and_enable_record_approved_env_passthrough_names() {
     let home = tempfile::tempdir().unwrap();
     let source = tempfile::tempdir().unwrap();
@@ -829,6 +862,223 @@ fn install_requires_force_to_replace_and_preserves_disabled_state() {
     assert_eq!(
         docker["enabled"], false,
         "force reinstall must preserve disabled state"
+    );
+}
+
+#[test]
+fn reinstall_and_remove_preserve_plugin_data_outside_the_install_dir() {
+    let home = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    let src = write_plugin_source(source.path(), "docker-src", &valid_manifest("docker"));
+    let installed = run(home.path(), &["plugin", "install", src.to_str().unwrap()]);
+    assert!(installed.success, "install: {}", installed.stderr);
+
+    let legacy_data = plugins_root(home.path()).join("docker/data");
+    std::fs::create_dir_all(&legacy_data).unwrap();
+    std::fs::write(legacy_data.join("settings.json"), "{\"legacy\":true}").unwrap();
+    let forced = run(
+        home.path(),
+        &["plugin", "install", src.to_str().unwrap(), "--force"],
+    );
+    assert!(forced.success, "force reinstall: {}", forced.stderr);
+    let data_dir = data_root(home.path()).join("plugin-data/docker");
+    assert_eq!(
+        std::fs::read_to_string(data_dir.join("settings.json")).unwrap(),
+        "{\"legacy\":true}"
+    );
+    assert!(!legacy_data.exists(), "legacy data dir must be migrated");
+
+    std::fs::write(data_dir.join("cache.json"), "{}").unwrap();
+    let removed = run(home.path(), &["plugin", "remove", "docker"]);
+    assert!(removed.success, "remove: {}", removed.stderr);
+    assert!(
+        data_dir.join("cache.json").is_file(),
+        "plugin remove must not touch plugin data"
+    );
+}
+
+#[test]
+fn install_migrates_legacy_data_dir_and_replaces_leftover_directory() {
+    let home = tempfile::tempdir().unwrap();
+    let bundled = tempfile::tempdir().unwrap();
+    let bundled = write_bundled_github(bundled.path());
+    let env = [(
+        "REX_EXPLORER_BUNDLED_PLUGINS_DIR",
+        bundled.to_str().unwrap(),
+    )];
+    let legacy = plugins_root(home.path()).join("github/data");
+    std::fs::create_dir_all(&legacy).unwrap();
+    std::fs::write(legacy.join("settings.json"), r#"{"kept":true}"#).unwrap();
+
+    let out = run_with_env(
+        home.path(),
+        &["plugin", "install", "github", "--format", "json"],
+        &env,
+    );
+    assert!(
+        out.success,
+        "legacy leftover must not block install: {}",
+        out.stderr
+    );
+    let value = parse_json(&out);
+    assert_eq!(value["id"], "github");
+    let installed = plugins_root(home.path()).join("github");
+    assert!(installed.join("plugin.toml").is_file());
+    assert!(!installed.join("data").exists(), "legacy data moved out");
+    let migrated = data_root(home.path()).join("plugin-data/github");
+    assert_eq!(
+        std::fs::read_to_string(migrated.join("settings.json")).unwrap(),
+        r#"{"kept":true}"#
+    );
+}
+
+#[test]
+fn install_refuses_nonempty_non_plugin_destination_and_keeps_files() {
+    let home = tempfile::tempdir().unwrap();
+    let bundled = tempfile::tempdir().unwrap();
+    let bundled = write_bundled_github(bundled.path());
+    let env = [(
+        "REX_EXPLORER_BUNDLED_PLUGINS_DIR",
+        bundled.to_str().unwrap(),
+    )];
+    let destination = plugins_root(home.path()).join("github");
+    let legacy = destination.join("data");
+    std::fs::create_dir_all(&legacy).unwrap();
+    std::fs::write(legacy.join("settings.json"), r#"{"kept":true}"#).unwrap();
+    std::fs::create_dir_all(destination.join("src")).unwrap();
+    std::fs::write(destination.join("src/main.rs"), "fn main() {}").unwrap();
+
+    let out = run_with_env(home.path(), &["plugin", "install", "github"], &env);
+    assert!(
+        !out.success,
+        "a nonempty destination without plugin.toml must not be deleted"
+    );
+    assert!(
+        out.stderr.contains(&format!(
+            "destination exists without plugin.toml: {} (use --force to replace)",
+            destination.display()
+        )),
+        "stderr: {}",
+        out.stderr
+    );
+    assert_eq!(
+        std::fs::read_to_string(destination.join("src/main.rs")).unwrap(),
+        "fn main() {}",
+        "install must leave user files in place"
+    );
+    let migrated = data_root(home.path()).join("plugin-data/github/settings.json");
+    assert_eq!(
+        std::fs::read_to_string(migrated).unwrap(),
+        r#"{"kept":true}"#,
+        "legacy data migrates before the destination check"
+    );
+}
+
+#[test]
+fn install_warns_and_keeps_both_data_dirs_when_both_exist() {
+    let home = tempfile::tempdir().unwrap();
+    let bundled = tempfile::tempdir().unwrap();
+    let bundled = write_bundled_github(bundled.path());
+    let src = bundled.join("github");
+    let env = [(
+        "REX_EXPLORER_BUNDLED_PLUGINS_DIR",
+        bundled.to_str().unwrap(),
+    )];
+    write_plugin(home.path(), "github", &valid_manifest("github"));
+    let legacy_dir = plugins_root(home.path()).join("github/data");
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    std::fs::write(legacy_dir.join("settings.json"), r#"{"legacy":true}"#).unwrap();
+    let new_dir = data_root(home.path()).join("plugin-data/github");
+    std::fs::create_dir_all(&new_dir).unwrap();
+    std::fs::write(new_dir.join("settings.json"), r#"{"new":true}"#).unwrap();
+
+    let out = run_with_env(
+        home.path(),
+        &["plugin", "install", src.to_str().unwrap()],
+        &env,
+    );
+    assert!(!out.success, "already installed must still refuse");
+    let warnings: Vec<&str> = out
+        .stderr
+        .lines()
+        .filter(|line| line.starts_with("warning:"))
+        .collect();
+    assert_eq!(warnings.len(), 1, "one warning line: {}", out.stderr);
+    assert!(
+        warnings[0].contains(&legacy_dir.display().to_string()),
+        "warning names the legacy path: {}",
+        warnings[0]
+    );
+    assert!(
+        warnings[0].contains(&new_dir.display().to_string()),
+        "warning names the new path: {}",
+        warnings[0]
+    );
+    assert_eq!(
+        std::fs::read_to_string(legacy_dir.join("settings.json")).unwrap(),
+        r#"{"legacy":true}"#,
+        "legacy data stays in place"
+    );
+    assert_eq!(
+        std::fs::read_to_string(new_dir.join("settings.json")).unwrap(),
+        r#"{"new":true}"#,
+        "new data stays untouched"
+    );
+}
+
+#[test]
+fn install_moves_legacy_data_aside_when_both_data_dirs_exist() {
+    let home = tempfile::tempdir().unwrap();
+    let bundled = tempfile::tempdir().unwrap();
+    let bundled = write_bundled_github(bundled.path());
+    let src = bundled.join("github");
+    let env = [(
+        "REX_EXPLORER_BUNDLED_PLUGINS_DIR",
+        bundled.to_str().unwrap(),
+    )];
+    let legacy_dir = plugins_root(home.path()).join("github/data");
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    std::fs::write(legacy_dir.join("settings.json"), r#"{"legacy":true}"#).unwrap();
+    let new_dir = data_root(home.path()).join("plugin-data/github");
+    std::fs::create_dir_all(&new_dir).unwrap();
+    std::fs::write(new_dir.join("settings.json"), r#"{"new":true}"#).unwrap();
+
+    let out = run_with_env(
+        home.path(),
+        &["plugin", "install", src.to_str().unwrap()],
+        &env,
+    );
+    assert!(
+        out.success,
+        "leftover legacy data must not block install: {}",
+        out.stderr
+    );
+    let installed = plugins_root(home.path()).join("github");
+    assert!(installed.join("plugin.toml").is_file());
+    assert_eq!(
+        std::fs::read_to_string(new_dir.join("settings.json")).unwrap(),
+        r#"{"new":true}"#,
+        "new data stays untouched"
+    );
+    let plugin_data = data_root(home.path()).join("plugin-data");
+    let backup = std::fs::read_dir(&plugin_data)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("github.legacy-"))
+        })
+        .expect("legacy data moved aside with timestamped name");
+    assert_eq!(
+        std::fs::read_to_string(backup.join("settings.json")).unwrap(),
+        r#"{"legacy":true}"#,
+        "legacy data preserved in moved-aside copy"
+    );
+    assert!(
+        out.stderr.contains(&backup.display().to_string()),
+        "stderr names moved data: {}",
+        out.stderr
     );
 }
 
@@ -1043,5 +1293,259 @@ fn bundled_plugins_are_discovered_and_user_install_shadows_them() {
     assert_eq!(
         shared["enabled"], false,
         "removing a user override preserves the plugin's disabled state for the bundled fallback"
+    );
+}
+
+fn bundled_github_manifest() -> String {
+    r#"env_passthrough = ["GH_TOKEN", "GITHUB_TOKEN"]
+
+[plugin]
+id = "github"
+name = "GitHub"
+version = "0.1.0"
+api_version = "2"
+description = "Open pull requests and issues from GitHub"
+author = "rex-explorer"
+
+[[plugin.views]]
+id = "github"
+title = "GitHub"
+refresh_secs = 120
+
+[entrypoint]
+command = "rex-explorer-plugin-github"
+
+[capabilities]
+project_actions = true
+ui_contributions = true
+pane_launch = false
+
+[permissions]
+filesystem = ["project_root", "plugin_data"]
+process_execution = true
+network = true
+"#
+    .to_string()
+}
+
+fn write_bundled_github(base: &Path) -> PathBuf {
+    let dir = base.join("github");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("plugin.toml"), bundled_github_manifest()).unwrap();
+    base.to_path_buf()
+}
+
+#[test]
+fn install_by_bundled_id_records_env_approval_and_prints_disclosure() {
+    let home = tempfile::tempdir().unwrap();
+    let bundled = tempfile::tempdir().unwrap();
+    let bundled = write_bundled_github(bundled.path());
+    let env = [(
+        "REX_EXPLORER_BUNDLED_PLUGINS_DIR",
+        bundled.to_str().unwrap(),
+    )];
+
+    let out = run_with_env(
+        home.path(),
+        &["plugin", "install", "github", "--format", "json"],
+        &env,
+    );
+    assert!(out.success, "bundled install: {}", out.stderr);
+    let value = parse_json(&out);
+    assert_eq!(value["id"], "github");
+    assert_eq!(value["api_version"], "2");
+    assert_eq!(
+        value["env_passthrough"],
+        serde_json::json!(["GH_TOKEN", "GITHUB_TOKEN"])
+    );
+    assert_eq!(value["views"][0]["id"], "github");
+    let installed = plugins_root(home.path()).join("github/plugin.toml");
+    assert!(installed.is_file(), "manifest copied into user plugins dir");
+    let db = rex_explorer_storage::Database::open(&db_path(home.path())).unwrap();
+    let raw = db
+        .plugin_settings_repo()
+        .get("github", "env_passthrough_approved")
+        .unwrap()
+        .expect("approval recorded");
+    assert_eq!(
+        serde_json::from_str::<Vec<String>>(&raw).unwrap(),
+        ["GH_TOKEN", "GITHUB_TOKEN"]
+    );
+
+    // The table form prints the same disclosure.
+    let removed = run_with_env(home.path(), &["plugin", "remove", "github"], &env);
+    assert!(removed.success, "remove: {}", removed.stderr);
+    let table = run_with_env(home.path(), &["plugin", "install", "github"], &env);
+    assert!(table.success, "table install: {}", table.stderr);
+    assert!(
+        table
+            .stdout
+            .contains("env_passthrough: GH_TOKEN, GITHUB_TOKEN"),
+        "disclosure: {}",
+        table.stdout
+    );
+    assert!(table.stdout.contains("views:        github (120s)"));
+}
+
+#[test]
+fn install_bare_name_prefers_bundled_and_requires_dot_slash_for_a_local_dir() {
+    let home = tempfile::tempdir().unwrap();
+    let bundled = tempfile::tempdir().unwrap();
+    let bundled = write_bundled_github(bundled.path());
+    let scratch = tempfile::tempdir().unwrap();
+    let local = scratch.path().join("github");
+    std::fs::create_dir_all(&local).unwrap();
+    std::fs::write(
+        local.join("plugin.toml"),
+        bundled_github_manifest().replace("version = \"0.1.0\"", "version = \"9.9.9\""),
+    )
+    .unwrap();
+    let env = [(
+        "REX_EXPLORER_BUNDLED_PLUGINS_DIR",
+        bundled.to_str().unwrap(),
+    )];
+
+    // A bare name means the bundled id even when ./github exists in cwd.
+    let installed = run_in_with_env(
+        home.path(),
+        Some(scratch.path()),
+        &["plugin", "install", "github", "--format", "json"],
+        &env,
+    );
+    assert!(installed.success, "bundled install: {}", installed.stderr);
+    let value = parse_json(&installed);
+    assert_eq!(value["version"], "0.1.0");
+
+    // A path must contain '/', so ./github installs the local directory.
+    let removed = run_in_with_env(
+        home.path(),
+        Some(scratch.path()),
+        &["plugin", "remove", "github"],
+        &env,
+    );
+    assert!(removed.success, "remove: {}", removed.stderr);
+    let local_install = run_in_with_env(
+        home.path(),
+        Some(scratch.path()),
+        &["plugin", "install", "./github", "--format", "json"],
+        &env,
+    );
+    assert!(
+        local_install.success,
+        "local install: {}",
+        local_install.stderr
+    );
+    let value = parse_json(&local_install);
+    assert_eq!(value["version"], "9.9.9");
+
+    // A bare name with no bundled match but a local dir refuses clearly.
+    let local_only = scratch.path().join("localonly");
+    std::fs::create_dir_all(&local_only).unwrap();
+    std::fs::write(local_only.join("plugin.toml"), valid_manifest("localonly")).unwrap();
+    let refused = run_in_with_env(
+        home.path(),
+        Some(scratch.path()),
+        &["plugin", "install", "localonly"],
+        &env,
+    );
+    assert!(!refused.success);
+    assert!(
+        refused
+            .stderr
+            .contains("use ./localonly to install from a path"),
+        "stderr: {}",
+        refused.stderr
+    );
+
+    // A bare name that is an existing file gets the same path hint, not
+    // "plugin path not found".
+    std::fs::write(
+        scratch.path().join("plugin.toml"),
+        valid_manifest("localonly"),
+    )
+    .unwrap();
+    let file_refused = run_in_with_env(
+        home.path(),
+        Some(scratch.path()),
+        &["plugin", "install", "plugin.toml"],
+        &env,
+    );
+    assert!(!file_refused.success);
+    assert!(
+        file_refused
+            .stderr
+            .contains("use ./plugin.toml to install from a path"),
+        "stderr: {}",
+        file_refused.stderr
+    );
+    assert!(
+        !plugins_root(home.path()).join("localonly").exists(),
+        "nothing may be installed from the refused bare name"
+    );
+}
+
+#[test]
+fn info_marks_unapproved_env_names_and_enable_json_includes_approved() {
+    let home = tempfile::tempdir().unwrap();
+    let bundled = tempfile::tempdir().unwrap();
+    let bundled = write_bundled_github(bundled.path());
+    let env = [(
+        "REX_EXPLORER_BUNDLED_PLUGINS_DIR",
+        bundled.to_str().unwrap(),
+    )];
+
+    let info = run_with_env(
+        home.path(),
+        &["plugin", "info", "github", "--format", "json"],
+        &env,
+    );
+    assert!(info.success, "info: {}", info.stderr);
+    let value = parse_json(&info);
+    assert_eq!(
+        value["env_passthrough"],
+        serde_json::json!(["GH_TOKEN", "GITHUB_TOKEN"])
+    );
+    assert_eq!(
+        value["env_passthrough_unapproved"],
+        serde_json::json!(["GH_TOKEN", "GITHUB_TOKEN"])
+    );
+    let table = run_with_env(home.path(), &["plugin", "info", "github"], &env);
+    assert!(table.success, "table info: {}", table.stderr);
+    assert!(
+        table
+            .stdout
+            .contains("env_passthrough: GH_TOKEN (not approved), GITHUB_TOKEN (not approved)"),
+        "table info must mark unapproved names: {}",
+        table.stdout
+    );
+
+    // Installing from the bundled id approves the names; info no longer marks them.
+    let installed = run_with_env(home.path(), &["plugin", "install", "github"], &env);
+    assert!(installed.success, "install: {}", installed.stderr);
+    let approved_info = run_with_env(
+        home.path(),
+        &["plugin", "info", "github", "--format", "json"],
+        &env,
+    );
+    let value = parse_json(&approved_info);
+    assert!(value.get("env_passthrough_unapproved").is_none(), "{value}");
+
+    // enable --json reports the approved names it recorded.
+    let disabled = run_with_env(home.path(), &["plugin", "disable", "github"], &env);
+    assert!(disabled.success, "disable: {}", disabled.stderr);
+    let enabled = run_with_env(
+        home.path(),
+        &["plugin", "enable", "github", "--format", "json"],
+        &env,
+    );
+    assert!(enabled.success, "enable: {}", enabled.stderr);
+    let value = parse_json(&enabled);
+    assert_eq!(
+        value,
+        serde_json::json!({
+            "id": "github",
+            "enabled": true,
+            "env_passthrough": ["GH_TOKEN", "GITHUB_TOKEN"]
+        })
     );
 }

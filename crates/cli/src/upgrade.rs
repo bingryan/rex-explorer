@@ -552,8 +552,9 @@ pub fn attestation_rejected(detail: &str) -> bool {
 }
 
 /// Point the bin-dir symlinks at a freshly unpacked version directory.
-/// Only symlinks are replaced — a real file the user put in the bin dir
-/// (cargo install, a copy) survives, same rule as uninstall.
+/// Existing symlinks are replaced and missing ones are created; a real file
+/// the user put in the bin dir (cargo install, a copy) survives, same rule
+/// as uninstall.
 fn relink(bin_dir: &Path, version_dir: &Path) -> Result<usize> {
     let mut relinked = 0;
     for binary in setup::BINARIES {
@@ -565,16 +566,27 @@ fn relink(bin_dir: &Path, version_dir: &Path) -> Result<usize> {
                 target.display()
             );
         }
-        if std::fs::symlink_metadata(&link)
-            .map(|m| m.file_type().is_symlink())
-            .unwrap_or(false)
-        {
-            std::fs::remove_file(&link)
-                .with_context(|| format!("cannot remove {}", link.display()))?;
-            std::os::unix::fs::symlink(&target, &link).with_context(|| {
-                format!("cannot link {} -> {}", link.display(), target.display())
-            })?;
-            relinked += 1;
+        match std::fs::symlink_metadata(&link) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                std::fs::remove_file(&link)
+                    .with_context(|| format!("cannot remove {}", link.display()))?;
+                std::os::unix::fs::symlink(&target, &link).with_context(|| {
+                    format!("cannot link {} -> {}", link.display(), target.display())
+                })?;
+                relinked += 1;
+            }
+            Ok(_) => {
+                println!("skipping {}: a real file is in the way", link.display());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::os::unix::fs::symlink(&target, &link).with_context(|| {
+                    format!("cannot link {} -> {}", link.display(), target.display())
+                })?;
+                relinked += 1;
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("cannot inspect {}", link.display()));
+            }
         }
     }
     Ok(relinked)
@@ -587,25 +599,40 @@ fn relink(bin_dir: &Path, version_dir: &Path) -> Result<usize> {
 /// post-relink steps run (see `do_upgrade`'s exec handoff).
 pub fn run(from_post_install: Option<&str>) -> Result<()> {
     let exe = std::env::current_exe().context("cannot tell which binary is running")?;
+    let current = env!("CARGO_PKG_VERSION");
+    if let Some(from) = from_post_install {
+        // The pre-upgrade binary hands off by real path, so `install_layout`
+        // cannot see the installer symlink. Recover the version directory
+        // from the executable itself and only relink a bin dir whose
+        // `rex-explorer` symlink proves it belongs to this install.
+        let layout = setup::install_layout(&exe);
+        let version_dir = version_dir_for(&exe);
+        let root = version_dir
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .or_else(|| layout.as_ref().map(|(_, root)| root.clone()))
+            .unwrap_or_default();
+        let bin_dir = layout.map(|(bin_dir, _)| bin_dir).or_else(|| {
+            let bin_dir = post_install_bin_dir()?;
+            let version_dir = version_dir.as_deref()?;
+            link_resolves_into_install(&bin_dir, version_dir).then_some(bin_dir)
+        });
+        return run_post_install(
+            &root,
+            bin_dir.as_deref(),
+            version_dir.as_deref(),
+            from,
+            current,
+        );
+    }
+
     let Some((bin_dir, root)) = setup::install_layout(&exe) else {
-        // A dev build or a copy cannot upgrade itself — but it can be the
-        // exec target of an upgrade, and the freshly installed binary
-        // resolves through its own symlink. The post-install steps below
-        // need neither the bin dir nor the layout check.
-        if let Some(from) = from_post_install {
-            let current = env!("CARGO_PKG_VERSION");
-            return run_post_install(Path::new(""), from, current);
-        }
         bail!(
             "this binary was not placed by install.sh (source build, cargo install, or a copy) \
 — upgrade by re-running the install one-liner"
         );
     };
-
-    let current = env!("CARGO_PKG_VERSION");
-    if let Some(from) = from_post_install {
-        return run_post_install(&root, from, current);
-    }
     let os = cmd_out(Command::new("uname").arg("-s")).context("cannot detect the OS")?;
     let arch = cmd_out(Command::new("uname").arg("-m")).context("cannot detect the CPU")?;
     let Some(triple) = target_triple(&os, &arch) else {
@@ -701,6 +728,7 @@ fn do_upgrade(
     let new_binary = dest.join("bin").join("rex-explorer");
     match Command::new(&new_binary)
         .args(["upgrade", "--post-install", current])
+        .env("REX_EXPLORER_BIN_DIR", bin_dir)
         .status()
     {
         Ok(status) if status.success() => {}
@@ -725,15 +753,105 @@ fn do_upgrade(
 /// respawn restarts the panels on it. `from == current` means this
 /// binary already handled everything (or the handoff raced a second
 /// upgrade) — a no-op, not an error.
-fn run_post_install(root: &Path, from: &str, current: &str) -> Result<()> {
+fn run_post_install(
+    root: &Path,
+    bin_dir: Option<&Path>,
+    version_dir: Option<&Path>,
+    from: &str,
+    current: &str,
+) -> Result<()> {
     if from == current {
         return Ok(());
     }
     println!("completing the upgrade to {current} in the new binary");
+    post_install_relink(bin_dir, version_dir);
     rewire_adapter(root, from, current);
     respawn_panels(root);
     println!("check the result with `rex-explorer doctor`");
     Ok(())
+}
+
+/// Link every binary the new release ships into the bin dir. The pre-upgrade
+/// binary runs `relink` too, but its copy of the binary list predates any
+/// binary a newer release added; running it again here picks those up.
+/// Idempotent: existing symlinks are re-pointed, real files are left alone.
+fn post_install_relink(bin_dir: Option<&Path>, version_dir: Option<&Path>) {
+    let (Some(bin_dir), Some(version_dir)) = (bin_dir, version_dir) else {
+        return;
+    };
+    match relink(bin_dir, version_dir) {
+        Ok(relinked) => println!(
+            "linked {relinked} binary symlink(s) from {}",
+            version_dir.display()
+        ),
+        Err(error) => println!("warning: could not refresh the binary symlinks: {error:#}"),
+    }
+}
+
+/// The `<root>/v<version>` directory when the running binary sits inside an
+/// installed release (`<root>/v<version>/bin/rex-explorer`), whether it was
+/// invoked through the bin-dir symlink or directly (the post-install handoff).
+fn version_dir_for(exe: &Path) -> Option<PathBuf> {
+    let target = std::fs::canonicalize(exe).ok()?;
+    let version_dir = target.parent()?.parent()?;
+    let name = version_dir.file_name()?.to_str()?;
+    if !name.starts_with('v') || !version_dir.join("lua").is_dir() {
+        return None;
+    }
+    Some(version_dir.to_path_buf())
+}
+
+/// The installer's bin dir when the post-install handoff arrived by real
+/// path: the explicit override, else install.sh's `~/.local/bin` default.
+fn post_install_bin_dir() -> Option<PathBuf> {
+    if let Some(value) = std::env::var_os("REX_EXPLORER_BIN_DIR").filter(|value| !value.is_empty())
+    {
+        return Some(PathBuf::from(value));
+    }
+    std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(|home| PathBuf::from(home).join(".local/bin"))
+}
+
+/// Whether `<bin_dir>/rex-explorer` is a symlink resolving into this
+/// install's data root — that version's directory or any
+/// `<data_dir>/v<version>/bin/` under it. Keeps a real-path handoff from
+/// relinking into a custom unrelated bin dir just because env or HOME
+/// names it.
+fn link_resolves_into_install(bin_dir: &Path, version_dir: &Path) -> bool {
+    let link = bin_dir.join("rex-explorer");
+    let Ok(metadata) = std::fs::symlink_metadata(&link) else {
+        return false;
+    };
+    if !metadata.file_type().is_symlink() {
+        return false;
+    }
+    let Ok(target) = std::fs::canonicalize(&link) else {
+        return false;
+    };
+    let Some(data_root) = version_dir.parent() else {
+        return false;
+    };
+    let Ok(data_root) = std::fs::canonicalize(data_root) else {
+        return false;
+    };
+    let Ok(relative) = target.strip_prefix(&data_root) else {
+        return false;
+    };
+    let mut components = relative.components();
+    let Some(version) = components.next().and_then(|c| c.as_os_str().to_str()) else {
+        return false;
+    };
+    if !version.starts_with('v') {
+        return false;
+    }
+    let in_version_bin = components
+        .next()
+        .is_some_and(|component| component.as_os_str() == "bin")
+        && components.next().is_some();
+    let in_this_version =
+        std::fs::canonicalize(version_dir).is_ok_and(|version_dir| target.starts_with(version_dir));
+    in_version_bin || in_this_version
 }
 
 /// The sessions a respawn must cover: every session whose block list names
@@ -1113,13 +1231,83 @@ mod tests {
         std::fs::write(&own, b"mine").unwrap();
 
         let relinked = relink(&dir, &dir.join("bin_new")).unwrap();
-        assert_eq!(relinked, 1);
+        assert_eq!(relinked, 4);
         assert_eq!(
             std::fs::read_link(&link).unwrap(),
             dir.join("bin_new/bin/rex-explorer")
         );
         assert_eq!(std::fs::read_to_string(&own).unwrap(), "mine");
+        for binary in setup::BINARIES {
+            if *binary == "rex-explorer-plugin-example" {
+                continue;
+            }
+            assert_eq!(
+                std::fs::read_link(dir.join(binary)).unwrap(),
+                dir.join("bin_new/bin").join(binary),
+                "{binary} must be linked after relink"
+            );
+        }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn relink_creates_a_new_binary_symlink() {
+        let dir = std::env::temp_dir().join(format!(
+            "rex-upgrade-test-{}",
+            std::process::id() as u128 * 1_000_000 + 23
+        ));
+        std::fs::create_dir_all(dir.join("bin_new/bin")).unwrap();
+        for name in setup::BINARIES {
+            std::fs::write(dir.join("bin_new/bin").join(name), b"new").unwrap();
+        }
+        let link = dir.join("rex-explorer-plugin-github");
+        let relinked = relink(&dir, &dir.join("bin_new")).unwrap();
+        assert_eq!(relinked, setup::BINARIES.len());
+        assert_eq!(
+            std::fs::read_link(&link).unwrap(),
+            dir.join("bin_new/bin/rex-explorer-plugin-github")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn post_install_relinks_a_missing_plugin_binary() {
+        let dir = std::env::temp_dir().join(format!(
+            "rex-upgrade-test-{}",
+            std::process::id() as u128 * 1_000_000 + 29
+        ));
+        let root = dir.join("rex-explorer");
+        let version_dir = root.join("v0.3.0");
+        let bin_dir = dir.join("bin");
+        std::fs::create_dir_all(version_dir.join("bin")).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        for name in setup::BINARIES {
+            std::fs::write(version_dir.join("bin").join(name), b"new").unwrap();
+        }
+        // An older release linked only the binaries it knew about.
+        for name in setup::BINARIES {
+            if *name == "rex-explorer-plugin-github" {
+                continue;
+            }
+            std::os::unix::fs::symlink(version_dir.join("bin").join(name), bin_dir.join(name))
+                .unwrap();
+        }
+        assert!(!bin_dir.join("rex-explorer-plugin-github").exists());
+
+        post_install_relink(Some(&bin_dir), Some(&version_dir));
+
+        let link = bin_dir.join("rex-explorer-plugin-github");
+        assert_eq!(
+            std::fs::read_link(&link).unwrap(),
+            version_dir.join("bin/rex-explorer-plugin-github")
+        );
+        // Running it again is a no-op that leaves the links in place.
+        post_install_relink(Some(&bin_dir), Some(&version_dir));
+        assert_eq!(
+            std::fs::read_link(&link).unwrap(),
+            version_dir.join("bin/rex-explorer-plugin-github")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -67,7 +67,9 @@ async fn start_manager(
         return None;
     }
 
-    let mut manager = PluginManager::new().require_env_approval();
+    let mut manager = PluginManager::new()
+        .require_env_approval()
+        .with_plugin_data_root(data_dir.to_path_buf());
     for dir in &bundled {
         manager.discover(dir);
     }

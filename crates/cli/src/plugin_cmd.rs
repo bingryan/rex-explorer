@@ -55,6 +55,8 @@ pub struct PluginInfoOutput {
     pub permissions: Permissions,
     pub views: Vec<rex_explorer_plugin_api::view::ViewDeclaration>,
     pub env_passthrough: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub env_passthrough_unapproved: Vec<String>,
     pub manifest_path: String,
     pub enabled: bool,
 }
@@ -80,22 +82,47 @@ pub fn bundled_plugins_dirs() -> Vec<PathBuf> {
             return dirs;
         }
     }
-    let mut dirs = Vec::new();
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(exe_dir) = exe.parent()
-    {
-        let sibling = exe_dir.join("plugins");
-        if sibling.is_dir() {
-            dirs.push(sibling);
-        }
-        #[cfg(target_os = "macos")]
-        if let Some(parent) = exe_dir.parent() {
-            let resources = parent.join("Resources").join("plugins");
-            if resources.is_dir() {
-                dirs.push(resources);
-            }
+    let Ok(exe) = std::env::current_exe() else {
+        return Vec::new();
+    };
+    bundled_dirs_for_exe(&exe)
+}
+
+fn bundled_dirs_for_path(exe: &Path, dirs: &mut Vec<PathBuf>) {
+    let Some(exe_dir) = exe.parent() else {
+        return;
+    };
+    let sibling = exe_dir.join("plugins");
+    if sibling.is_dir() && !dirs.contains(&sibling) {
+        dirs.push(sibling);
+    }
+    if let Some(parent) = exe_dir.parent() {
+        let installed = parent.join("plugins");
+        if installed.is_dir() && !dirs.contains(&installed) {
+            dirs.push(installed);
         }
     }
+    #[cfg(target_os = "macos")]
+    if let Some(parent) = exe_dir.parent() {
+        let resources = parent.join("Resources").join("plugins");
+        if resources.is_dir() && !dirs.contains(&resources) {
+            dirs.push(resources);
+        }
+    }
+}
+
+/// Bundled plugin directories relative to an executable path: `plugins/` next
+/// to the executable (`<exe>/plugins`), the installed layout's top-level
+/// `plugins/` beside `bin/` (`<dest>/plugins` for `<dest>/bin/rex-explorer`),
+/// and macOS app Resources when present.
+fn bundled_dirs_for_exe(exe: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    // `current_exe()` may be the `~/.local/bin` symlink (macOS), so probe the
+    // real target's layout first and keep the invoked path as a fallback.
+    if let Ok(canonical) = std::fs::canonicalize(exe) {
+        bundled_dirs_for_path(&canonical, &mut dirs);
+    }
+    bundled_dirs_for_path(exe, &mut dirs);
     dirs
 }
 
@@ -209,6 +236,8 @@ fn scan_all_entries(plugins_dir: &Path) -> Vec<PluginListEntry> {
 struct ToggleOutput<'a> {
     id: &'a str,
     enabled: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    env_passthrough: Vec<String>,
 }
 
 /// Plugin-setting key holding the JSON list of approved `env_passthrough`
@@ -303,6 +332,13 @@ fn info(db: &Database, plugins_dir: &Path, id: &str, format: Format) -> Result<(
     let manifest = validate_manifest_file(Path::new(&entry.manifest_path))
         .map_err(|e| anyhow::anyhow!("plugin not found: {id} ({e})"))?;
 
+    let approved_env = approved_env_passthrough(db, &manifest.plugin.id);
+    let env_passthrough_unapproved: Vec<String> = manifest
+        .env_passthrough
+        .iter()
+        .filter(|name| !approved_env.contains(name))
+        .cloned()
+        .collect();
     let output = PluginInfoOutput {
         id: manifest.plugin.id,
         name: manifest.plugin.name,
@@ -315,6 +351,7 @@ fn info(db: &Database, plugins_dir: &Path, id: &str, format: Format) -> Result<(
         permissions: manifest.permissions,
         views: manifest.plugin.views,
         env_passthrough: manifest.env_passthrough,
+        env_passthrough_unapproved,
         manifest_path: entry.manifest_path,
         enabled: entry.enabled,
     };
@@ -366,7 +403,18 @@ fn info(db: &Database, plugins_dir: &Path, id: &str, format: Format) -> Result<(
                 println!("views:        {}", views.join(", "));
             }
             if !output.env_passthrough.is_empty() {
-                println!("env_passthrough: {}", output.env_passthrough.join(", "));
+                let names: Vec<String> = output
+                    .env_passthrough
+                    .iter()
+                    .map(|name| {
+                        if output.env_passthrough_unapproved.contains(name) {
+                            format!("{name} (not approved)")
+                        } else {
+                            name.clone()
+                        }
+                    })
+                    .collect();
+                println!("env_passthrough: {}", names.join(", "));
             }
         }
     }
@@ -440,7 +488,14 @@ fn set_enabled(
         approve_env_passthrough(db, id, &approved)?;
     }
     match format {
-        Format::Json => println!("{}", serde_json::to_string(&ToggleOutput { id, enabled })?),
+        Format::Json => println!(
+            "{}",
+            serde_json::to_string(&ToggleOutput {
+                id,
+                enabled,
+                env_passthrough: approved.clone(),
+            })?
+        ),
         Format::Table => {
             if enabled {
                 println!("enabled: {id}");
@@ -500,7 +555,25 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-fn resolve_install_source(path: &Path) -> Result<(PathBuf, PathBuf)> {
+fn resolve_install_source(path: &Path, plugins_dir: &Path) -> Result<(PathBuf, PathBuf)> {
+    let raw = path.to_str().unwrap_or("");
+    let bare_name = !raw.is_empty() && !raw.contains('/') && raw != "." && raw != "..";
+    if bare_name {
+        // A bare name always means a bundled id; local paths must say ./<name>.
+        let bundled = scan_catalog(plugins_dir, &bundled_plugins_dirs());
+        if let Some(found) = bundled.into_iter().find(|plugin| {
+            plugin.origin == PluginOrigin::Bundled
+                && plugin.entry.id == raw
+                && plugin.entry.status == "valid"
+        }) {
+            let manifest_path = PathBuf::from(&found.entry.manifest_path);
+            return Ok((found.plugin_dir, manifest_path));
+        }
+        if path.exists() {
+            anyhow::bail!("no bundled plugin named {raw}; use ./{raw} to install from a path");
+        }
+        anyhow::bail!("plugin path not found: {}", path.display());
+    }
     if path.is_dir() {
         return Ok((path.to_path_buf(), path.join("plugin.toml")));
     }
@@ -522,7 +595,7 @@ fn install(
     force: bool,
     format: Format,
 ) -> Result<()> {
-    let (source_dir, manifest_path) = resolve_install_source(path)?;
+    let (source_dir, manifest_path) = resolve_install_source(path, plugins_dir)?;
     let manifest = validate_manifest_file(&manifest_path).map_err(|error| {
         anyhow::anyhow!(
             "invalid plugin manifest at {}: {error}",
@@ -530,6 +603,21 @@ fn install(
         )
     })?;
     let id = manifest.plugin.id.clone();
+
+    // Migrate a legacy `<plugins>/<id>/data` directory before inspecting the
+    // destination: a leftover directory holding only that data used to look
+    // like an installed plugin and block a fresh install.
+    let data_root = plugins_dir.parent().unwrap_or(plugins_dir);
+    let legacy_data = plugins_dir.join(&id).join("data");
+    let new_data_dir = rex_explorer_plugin_runtime::plugin_data_dir(data_root, &id);
+    if legacy_data.exists() && new_data_dir.exists() {
+        eprintln!(
+            "warning: leaving legacy plugin data at {} in place; {} already exists",
+            legacy_data.display(),
+            new_data_dir.display()
+        );
+    }
+    rex_explorer_plugin_runtime::migrate_legacy_plugin_data(data_root, &id)?;
 
     std::fs::create_dir_all(plugins_dir)?;
     let canonical_plugins = std::fs::canonicalize(plugins_dir)?;
@@ -546,8 +634,46 @@ fn install(
             source_dir.display()
         );
     }
+    let destination_has_manifest = destination.join("plugin.toml").is_file();
+    if !destination_has_manifest && destination_is_legacy_data_leftover(&destination) {
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+        let plugin_data_root = rex_explorer_plugin_runtime::plugin_data_dir(data_root, &id)
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| data_root.join("plugin-data"));
+        std::fs::create_dir_all(&plugin_data_root)?;
+        let mut backup = plugin_data_root.join(format!("{id}.legacy-{timestamp}"));
+        let mut suffix = 1u32;
+        while backup.exists() {
+            backup = plugin_data_root.join(format!("{id}.legacy-{timestamp}-{suffix}"));
+            suffix += 1;
+        }
+        std::fs::rename(destination.join("data"), &backup)?;
+        eprintln!(
+            "moved legacy plugin data from {} to {}",
+            destination.join("data").display(),
+            backup.display()
+        );
+    }
     if destination.exists() && !force {
-        anyhow::bail!("plugin already installed: {id} (use --force to reinstall)");
+        if destination_has_manifest {
+            anyhow::bail!("plugin already installed: {id} (use --force to reinstall)");
+        }
+        // No manifest means this is not a plugin install. Only an empty
+        // leftover (its legacy data was just migrated out) may be cleared;
+        // anything else is the user's and must not be deleted silently.
+        let empty =
+            std::fs::read_dir(&destination).is_ok_and(|mut entries| entries.next().is_none());
+        if !empty {
+            anyhow::bail!(
+                "destination exists without plugin.toml: {} (use --force to replace)",
+                destination.display()
+            );
+        }
+        std::fs::remove_dir_all(&destination)?;
     }
 
     let staging = canonical_plugins.join(unique_staging_name("installing", &id));
@@ -619,6 +745,23 @@ fn install(
     Ok(())
 }
 
+/// A destination without `plugin.toml` whose only entry is a legacy `data/`
+/// directory left in place because the new plugin data dir already exists.
+fn destination_is_legacy_data_leftover(destination: &Path) -> bool {
+    let Ok(mut entries) = std::fs::read_dir(destination) else {
+        return false;
+    };
+    let Some(first) = entries.next() else {
+        return false;
+    };
+    let Ok(first) = first else {
+        return false;
+    };
+    first.file_name() == "data"
+        && first.file_type().is_ok_and(|kind| kind.is_dir())
+        && entries.next().is_none()
+}
+
 fn remove(db: &Database, plugins_dir: &Path, id: &str, format: Format) -> Result<()> {
     let user_plugins = scan_one_dir(plugins_dir, PluginOrigin::User);
     let Some(scanned) = user_plugins
@@ -644,6 +787,9 @@ fn remove(db: &Database, plugins_dir: &Path, id: &str, format: Format) -> Result
             scanned.plugin_dir.display()
         );
     }
+
+    let data_root = plugins_dir.parent().unwrap_or(plugins_dir);
+    rex_explorer_plugin_runtime::migrate_legacy_plugin_data(data_root, &scanned.entry.id)?;
 
     let bundled_fallback = bundled_plugins_dirs().iter().any(|dir| {
         scan_one_dir(dir, PluginOrigin::Bundled)
@@ -818,4 +964,55 @@ fn registry_at(data_dir: &Path) -> Result<rex_explorer_core::registry::Registry>
     Ok(rex_explorer_core::registry::Registry::new(Box::new(
         SqliteStore::new(store_db),
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_dirs_find_plugins_beside_bin_and_next_to_the_executable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("rex-explorer");
+
+        // install.sh layout: <dest>/bin/rex-explorer + <dest>/plugins/<id>/plugin.toml
+        let top_level = tmp.path().join("plugins/github");
+        std::fs::create_dir_all(&top_level).unwrap();
+        std::fs::write(top_level.join("plugin.toml"), "[plugin]").unwrap();
+        let dirs = bundled_dirs_for_exe(&exe);
+        assert!(dirs.contains(&tmp.path().join("plugins")), "{dirs:?}");
+
+        // Executable-sibling layout: <exe_dir>/plugins
+        let sibling = bin.join("plugins/git");
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::write(sibling.join("plugin.toml"), "[plugin]").unwrap();
+        let dirs = bundled_dirs_for_exe(&exe);
+        assert_eq!(dirs.first(), Some(&bin.join("plugins")), "{dirs:?}");
+        assert!(dirs.contains(&tmp.path().join("plugins")), "{dirs:?}");
+    }
+
+    #[test]
+    fn bundled_dirs_resolve_a_symlinked_installed_exe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let version = tmp.path().join("v0.19.0");
+        std::fs::create_dir_all(version.join("bin")).unwrap();
+        let plugin = version.join("plugins/github");
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::write(plugin.join("plugin.toml"), "[plugin]").unwrap();
+        let real = version.join("bin/rex-explorer");
+        std::fs::write(&real, b"#!/bin/sh\n").unwrap();
+        let link_dir = tmp.path().join("links");
+        std::fs::create_dir_all(&link_dir).unwrap();
+        let link = link_dir.join("rex-explorer");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let dirs = bundled_dirs_for_exe(&link);
+        let expected = std::fs::canonicalize(&version).unwrap().join("plugins");
+        assert!(
+            dirs.contains(&expected),
+            "canonical target's plugins dir must be found through the link: {dirs:?}"
+        );
+    }
 }

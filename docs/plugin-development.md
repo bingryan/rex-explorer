@@ -17,7 +17,7 @@ directory to `<data-dir>/plugins/<id>/`; macOS data dir is
 
 ```sh
 rex-explorer plugin validate <path-to-plugin.toml>
-rex-explorer plugin install <path-to-plugin-dir>
+rex-explorer plugin install <path-to-plugin-dir-or-bundled-id>
 rex-explorer plugin list
 rex-explorer plugin enable <id>
 rex-explorer plugin info <id>
@@ -207,11 +207,18 @@ facts, sections, and actions.
   (`example.view`) with confirm/input actions and notice/open_url/refresh
   effects.
 - **Official plugins** (`crates/official-plugins`): shared `Plugin` spec and
-  `run_plugin` stdio server in `src/lib.rs`, plus `git.rs` and `tasks.rs`.
-  They show bounded subprocess execution via `run_bounded` (process group,
-  timeout, 64 KiB capture caps) and graceful degradation when external CLIs or
-  project config are missing. Manifests live in `plugins/git/plugin.toml` and
-  `plugins/tasks/plugin.toml`.
+  `run_plugin` stdio server in `src/lib.rs`, plus `git.rs`, `tasks.rs`, and
+  `github.rs`. They show bounded subprocess execution via `run_bounded` (process
+  group, timeout, 64 KiB capture caps) and graceful degradation when external CLIs or
+  project config are missing. Manifests live in `plugins/git/plugin.toml`,
+  `plugins/tasks/plugin.toml`, and `plugins/github/plugin.toml`.
+- **API v2 reference — GitHub plugin** (`crates/official-plugins/src/github.rs`,
+  `plugins/github/`): a complete `api_version = "2"` view with declared
+  `env_passthrough`, parallel `gh` list fetches (`run_bounded`, 15 s timeout),
+  per-repo cache/settings under the host-provided plugin data directory, toolbar
+  and row actions (`confirm`, `choices`), and `open_url` / `notice` / `refresh`
+  effects. Read it for a real multi-action v2 view; `plugins/github/README.md`
+  describes the runtime requirements.
 
 ## 6. Testing your plugin
 
@@ -229,7 +236,9 @@ facts, sections, and actions.
 Environment note: the host launches plugin processes with a cleared environment
 plus the host-provided `PATH` (when an extra path is configured). Rely on
 executables resolved from `PATH`; for local development you can also run the
-plugin binary directly to set test environment variables.
+plugin binary directly to set test environment variables. Plugins that need
+persistent cache or settings receive `REX_EXPLORER_PLUGIN_DATA_DIR`
+(`<app-data>/plugin-data/<id>`); the host creates no files there for you.
 
 For full schema details, error codes, limits, and lifecycle rules, read
 `docs/plugin-api.md`.
