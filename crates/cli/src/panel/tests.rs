@@ -3269,6 +3269,279 @@ fn worktree_menu_open_remove_copy_and_cancel_paths() {
     assert_eq!(cancelled.notice, None);
 }
 
+fn submodule_fixture(
+    path: &str,
+    state: rex_explorer_core::git::submodule::SubmoduleState,
+    dirty: bool,
+    not_checked: bool,
+) -> rex_explorer_core::git::submodule::SubmoduleEntry {
+    use rex_explorer_core::git::repo::Oid;
+    use rex_explorer_core::git::submodule::SubmoduleState;
+    let recorded = Oid::new(&"a".repeat(40)).unwrap();
+    let checked_out = match state {
+        SubmoduleState::Uninitialized => None,
+        SubmoduleState::Moved => Some(Oid::new(&"b".repeat(40)).unwrap()),
+        _ => Some(recorded.clone()),
+    };
+    rex_explorer_core::git::submodule::SubmoduleEntry {
+        path: path.to_string(),
+        name: path.to_string(),
+        url: None,
+        recorded,
+        checked_out,
+        state,
+        dirty,
+        not_checked,
+        depth: 1,
+    }
+}
+
+#[test]
+fn tab3_submodules_section_hidden_when_none_and_renders_all_states() {
+    use rex_explorer_core::git::submodule::SubmoduleState;
+    let empty = panel_git_model(panel_git_repo("repo", "main", None, false));
+    let empty_frame = render_panel_frame(&empty, false, 60, &HashSet::new());
+    let empty_plain = strip_panel_ansi(&empty_frame.text);
+    assert!(
+        !empty_plain.contains("SUBMODULES"),
+        "section hidden with no submodules: {empty_plain}"
+    );
+    assert!(
+        click_for_target(
+            &empty_frame,
+            &PanelTarget::FoldGit {
+                section: "submodules".into(),
+            }
+        )
+        .is_none()
+    );
+
+    let mut header = panel_git_repo("repo", "main", None, true);
+    if let GitHeader::Repository(info) = &mut header {
+        info.submodules = vec![
+            submodule_fixture("libs/ok", SubmoduleState::UpToDate, false, false),
+            submodule_fixture("libs/dirty", SubmoduleState::UpToDate, true, false),
+            submodule_fixture("libs/moved", SubmoduleState::Moved, false, false),
+            submodule_fixture("libs/conflict", SubmoduleState::Conflict, false, false),
+            submodule_fixture("libs/gone", SubmoduleState::Uninitialized, false, false),
+            submodule_fixture("libs/slow", SubmoduleState::UpToDate, false, true),
+        ];
+    }
+    let model = panel_git_model(header);
+    let frame = render_panel_frame(&model, false, 70, &HashSet::new());
+    let plain = strip_panel_ansi(&frame.text);
+    tab3_assert_heading(&frame, "SUBMODULES", 6, 70);
+    for expected in [
+        "libs/ok",
+        "ok",
+        "libs/dirty",
+        "dirty",
+        "libs/moved",
+        "moved",
+        "aaaaaaa → bbbbbbb",
+        "libs/conflict",
+        "conflict",
+        "libs/gone",
+        "uninitialized",
+        "run git submodule update --init",
+        "libs/slow",
+        "not checked",
+    ] {
+        assert!(plain.contains(expected), "missing {expected:?}: {plain}");
+    }
+
+    // Initialized rows open the submodule repo on click and carry a menu
+    // target; uninitialized rows only expose the menu target.
+    let open = click_for_target(
+        &frame,
+        &PanelTarget::OpenGitSubmodule {
+            repo: std::path::PathBuf::from("/work/repo/libs/ok"),
+        },
+    )
+    .expect("initialized row click target");
+    assert_eq!(
+        menu_target_at(&frame, open.row, open.col),
+        Some(&PanelTarget::SubmoduleMenu {
+            repo: std::path::PathBuf::from("/work/repo"),
+            path: "libs/ok".into(),
+        })
+    );
+    let gone = click_for_target(
+        &frame,
+        &PanelTarget::SubmoduleMenu {
+            repo: std::path::PathBuf::from("/work/repo"),
+            path: "libs/gone".into(),
+        },
+    )
+    .expect("uninitialized row menu target");
+    assert_eq!(
+        menu_target_at(&frame, gone.row, gone.col),
+        Some(&PanelTarget::SubmoduleMenu {
+            repo: std::path::PathBuf::from("/work/repo"),
+            path: "libs/gone".into(),
+        })
+    );
+    assert!(
+        click_for_target(
+            &frame,
+            &PanelTarget::OpenGitSubmodule {
+                repo: std::path::PathBuf::from("/work/repo/libs/gone"),
+            }
+        )
+        .is_none(),
+        "uninitialized rows do not open a workspace"
+    );
+    assert!(
+        click_for_target(
+            &frame,
+            &PanelTarget::FoldGit {
+                section: "submodules".into(),
+            }
+        )
+        .is_some(),
+        "heading folds the section"
+    );
+
+    // Folding hides the rows.
+    let folded: HashSet<String> = ["git:submodules".to_string()].into();
+    let folded_frame = render_panel_frame(&model, false, 70, &folded);
+    let folded_plain = strip_panel_ansi(&folded_frame.text);
+    assert!(!folded_plain.contains("libs/ok"), "{folded_plain}");
+
+    for width in [24usize, 34, 48, 70] {
+        let narrow = render_panel_frame(&model, false, width, &HashSet::new());
+        tab3_assert_fits_and_hits(&narrow, width);
+    }
+}
+
+#[test]
+fn submodule_menu_job_for_target_maps_initialized_and_uninitialized() {
+    use rex_explorer_core::git::submodule::SubmoduleState;
+    let mut header = panel_git_repo("repo", "main", None, false);
+    if let GitHeader::Repository(info) = &mut header {
+        info.submodules = vec![
+            submodule_fixture("libs/foo", SubmoduleState::UpToDate, false, false),
+            submodule_fixture("libs/gone", SubmoduleState::Uninitialized, false, false),
+        ];
+    }
+    let model = panel_git_model(header);
+    assert_eq!(
+        submodule_menu_job_for_target(
+            &PanelTarget::SubmoduleMenu {
+                repo: std::path::PathBuf::from("/work/repo"),
+                path: "libs/foo".into(),
+            },
+            &model,
+        ),
+        Some(NativeMenuJob::Submodule {
+            path: std::path::PathBuf::from("/work/repo/libs/foo"),
+            name: "foo".into(),
+            initialized: true,
+        })
+    );
+    assert_eq!(
+        submodule_menu_job_for_target(
+            &PanelTarget::SubmoduleMenu {
+                repo: std::path::PathBuf::from("/work/repo"),
+                path: "libs/gone".into(),
+            },
+            &model,
+        ),
+        Some(NativeMenuJob::Submodule {
+            path: std::path::PathBuf::from("/work/repo/libs/gone"),
+            name: "gone".into(),
+            initialized: false,
+        })
+    );
+    assert_eq!(
+        submodule_menu_job_for_target(
+            &PanelTarget::SubmoduleMenu {
+                repo: std::path::PathBuf::from("/other/repo"),
+                path: "libs/foo".into(),
+            },
+            &model,
+        ),
+        None
+    );
+    assert_eq!(
+        submodule_menu_job_for_target(&PanelTarget::FileBack, &model),
+        None
+    );
+}
+
+#[test]
+fn submodule_menu_items_and_effects_for_initialized_and_uninitialized() {
+    let _lock = REX_BIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let script = menu_rex_script(dir.path());
+    let _guard = RexBinGuard::set(&script);
+    let (registry, _registry_dir) = test_panel_registry();
+    let path = std::path::PathBuf::from("/work/repo/libs/foo");
+    let run = |initialized: bool| {
+        run_native_menu_job_with_bin(
+            &registry,
+            script.to_str().unwrap(),
+            Some("session:s"),
+            NativeMenuJob::Submodule {
+                path: path.clone(),
+                name: "foo".into(),
+                initialized,
+            },
+        )
+    };
+
+    std::fs::write(dir.path().join("pick"), r#"{"id":"open"}"#).unwrap();
+    let open = run(true);
+    assert_eq!(
+        open.effect,
+        Some(NativeMenuEffect::Submodule(
+            SubmoduleMenuEffect::OpenInWorkspace { path: path.clone() }
+        ))
+    );
+
+    std::fs::write(dir.path().join("pick"), r#"{"id":"open-tab"}"#).unwrap();
+    let open_tab = run(true);
+    assert_eq!(
+        open_tab.effect,
+        Some(NativeMenuEffect::Submodule(
+            SubmoduleMenuEffect::OpenInNewTab {
+                path: path.clone(),
+                name: "foo".into(),
+            }
+        ))
+    );
+
+    std::fs::write(dir.path().join("pick"), r#"{"id":"copy-path"}"#).unwrap();
+    let copy = run(true);
+    assert_eq!(
+        copy.effect,
+        Some(NativeMenuEffect::Submodule(SubmoduleMenuEffect::CopyPath {
+            path: path.clone()
+        }))
+    );
+
+    // Uninitialized rows offer only Copy path: no open entries are sent and
+    // an "open" answer is ignored.
+    let calls_path = dir.path().join("calls");
+    let _ = std::fs::remove_file(&calls_path);
+    std::fs::write(dir.path().join("pick"), r#"{"id":"open"}"#).unwrap();
+    let ignored = run(false);
+    assert_eq!(ignored.effect, None);
+    let calls = std::fs::read_to_string(&calls_path).unwrap();
+    assert!(calls.contains("Copy path"), "{calls}");
+    assert!(!calls.contains("Open in Git workspace"), "{calls}");
+    assert!(!calls.contains("Open in new tab"), "{calls}");
+
+    std::fs::write(dir.path().join("pick"), r#"{"id":"copy-path"}"#).unwrap();
+    let copy_uninit = run(false);
+    assert_eq!(
+        copy_uninit.effect,
+        Some(NativeMenuEffect::Submodule(SubmoduleMenuEffect::CopyPath {
+            path
+        }))
+    );
+}
+
 fn session_row(id: &str, label: &str) -> PanelSession {
     PanelSession {
         label: label.to_string(),
@@ -3592,6 +3865,7 @@ fn panel_git_repo(name: &str, head: &str, upstream: Option<(u32, u32)>, dirty: b
         worktrees: Vec::new(),
         tags: Vec::new(),
         stashes: Vec::new(),
+        submodules: Vec::new(),
         selected_sha: None,
         in_progress: None,
     })

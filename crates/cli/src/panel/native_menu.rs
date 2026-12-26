@@ -194,6 +194,36 @@ pub(crate) fn worktree_menu_job_for_target(
     })
 }
 
+/// Map a Tab3 submodule row to its native menu job.
+pub(crate) fn submodule_menu_job_for_target(
+    target: &PanelTarget,
+    model: &PanelModel,
+) -> Option<NativeMenuJob> {
+    let PanelTarget::SubmoduleMenu { repo, path } = target else {
+        return None;
+    };
+    let GitHeader::Repository(info) = &model.git else {
+        return None;
+    };
+    if &info.root != repo {
+        return None;
+    }
+    let entry = info.submodules.iter().find(|entry| &entry.path == path)?;
+    let full_path = info.root.join(&entry.path);
+    let name = full_path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| entry.name.clone());
+    let initialized = entry.state
+        != rex_explorer_core::git::submodule::SubmoduleState::Uninitialized
+        && !entry.not_checked;
+    Some(NativeMenuJob::Submodule {
+        path: full_path,
+        name,
+        initialized,
+    })
+}
+
 /// Map a Tab3 tag row to its native menu job.
 pub(crate) fn tag_menu_job_for_target(
     target: &PanelTarget,
@@ -448,6 +478,17 @@ pub(crate) fn worktree_menu_items(removable: bool) -> Vec<PickItem> {
     items
 }
 
+pub(crate) fn submodule_menu_items(initialized: bool) -> Vec<PickItem> {
+    let mut items = Vec::new();
+    if initialized {
+        items.push(PickItem::plain("open", "Open in Git workspace"));
+        items.push(PickItem::plain("open-tab", "Open in new tab"));
+    }
+    items.push(PickItem::plain("copy-path", "Copy path"));
+    items.push(PickItem::plain("cancel", "Cancel"));
+    items
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum NativeMenuJob {
     Project {
@@ -489,6 +530,11 @@ pub(crate) enum NativeMenuJob {
         repo_root: PathBuf,
         name: String,
         oid: String,
+    },
+    Submodule {
+        path: PathBuf,
+        name: String,
+        initialized: bool,
     },
     /// `m` on a Tab4 plugin row: list every action of that row.
     PluginRowMenu {
@@ -551,6 +597,14 @@ pub(crate) enum StashMenuEffect {
     },
 }
 
+/// What a native submodule menu choice asks the panel loop to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SubmoduleMenuEffect {
+    OpenInWorkspace { path: PathBuf },
+    OpenInNewTab { path: PathBuf, name: String },
+    CopyPath { path: PathBuf },
+}
+
 /// What a native tag menu choice asks the panel loop to do. Both routes go
 /// through the workspace pane; the sidebar never writes Git state.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -593,6 +647,7 @@ pub(crate) enum NativeMenuEffect {
     Branch(BranchMenuEffect),
     Stash(StashMenuEffect),
     Tag(TagMenuEffect),
+    Submodule(SubmoduleMenuEffect),
     /// `m` picked an action from a plugin row menu.
     PluginActionChosen {
         plugin_id: String,
@@ -1149,6 +1204,35 @@ fn tag_menu_completion(
     }
 }
 
+fn submodule_menu_completion(
+    tracker: &crate::rex_do::ActiveDialog,
+    bin: &str,
+    session: &str,
+    path: PathBuf,
+    name: String,
+    initialized: bool,
+) -> NativeMenuCompletion {
+    let items = submodule_menu_items(initialized);
+    let title = format!("Submodule · {name}");
+    let chosen = match run_pick(tracker, bin, session, &title, "", &items) {
+        Ok(Some(choice)) => choice,
+        Ok(None) => return NativeMenuCompletion::empty(),
+        Err(failure) => return dialog_failure_completion(failure),
+    };
+    match chosen.as_str() {
+        "open" if initialized => NativeMenuCompletion::effect(NativeMenuEffect::Submodule(
+            SubmoduleMenuEffect::OpenInWorkspace { path },
+        )),
+        "open-tab" if initialized => NativeMenuCompletion::effect(NativeMenuEffect::Submodule(
+            SubmoduleMenuEffect::OpenInNewTab { path, name },
+        )),
+        "copy-path" => NativeMenuCompletion::effect(NativeMenuEffect::Submodule(
+            SubmoduleMenuEffect::CopyPath { path },
+        )),
+        _ => NativeMenuCompletion::empty(),
+    }
+}
+
 fn stash_menu_completion(
     tracker: &crate::rex_do::ActiveDialog,
     bin: &str,
@@ -1433,6 +1517,11 @@ fn run_native_menu_job_tracked(
             name,
             oid,
         } => tag_menu_completion(tracker, bin, session, repo_root, name, oid),
+        NativeMenuJob::Submodule {
+            path,
+            name,
+            initialized,
+        } => submodule_menu_completion(tracker, bin, session, path, name, initialized),
         NativeMenuJob::PluginRowMenu {
             plugin_id,
             view_id,
