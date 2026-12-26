@@ -932,6 +932,24 @@ pub(crate) fn open_git_branch_action(
     Ok(())
 }
 
+/// Route an "add to .gitignore / local exclude" write to the Git workspace
+/// pane. The sidebar never writes ignore files itself.
+pub(crate) fn open_git_add_ignore(
+    repo: &std::path::Path,
+    session_id: Option<&str>,
+    path: &str,
+    kind: rex_explorer_core::git::ignore::IgnoreKind,
+    target: rex_explorer_core::git::ignore::IgnoreTarget,
+) -> anyhow::Result<()> {
+    let session = session_id
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!("adding to ignore needs a Rex session: the panel's own is unknown")
+        })?;
+    crate::git_workspace::open::open_add_ignore(session, repo, path, kind, target)?;
+    Ok(())
+}
+
 /// Open the Git workspace's Commit Graph view (selecting HEAD).
 pub(crate) fn open_git_graph(
     repo: &std::path::Path,

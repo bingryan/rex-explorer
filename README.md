@@ -165,7 +165,9 @@ everything else is configured through the CLI and Rex pickers at runtime.
   scrolling, `q`/Esc close (with a dim `q or esc to close` footer hint in live Rex panes), and
   side-by-side terminal placement. Modified Git files open a read-only full-file working-tree diff
   against `HEAD` (changed lines marked green/red via `similar`); clicking the same file toggles
-  diff/source.
+  diff/source. Right-clicking a row (or `m` on the selected row) opens a native menu: Open, Add to
+  .gitignore…, Add to local exclude…, and Copy path; the ignore choices route to the Git workspace
+  (the sidebar never writes Git state).
 - **Git view** (`Tab3`): the focused terminal repository's `REPOSITORY` header (name, branch /
   detached SHA / unborn, upstream `↑ahead ↓behind`, dirty marker, in-progress operation marker,
   and `Fetch · Pull · Push` links), then collapsible `CHANGES` (group counts and up to 10 files with
@@ -191,7 +193,9 @@ everything else is configured through the CLI and Rex pickers at runtime.
   - **Changes** — grouped Staged / Unstaged / Untracked / Conflicted rows, selected-file diff
     preview, inline `Fetch · Pull · Push · Fetch all` links, and a `Worktrees` link. Stage and
     unstage run immediately; discard, commit, amend and
-    worktree operations use native Rex dialogs.
+    worktree operations use native Rex dialogs. Untracked rows also have an `m`/right-click menu
+    to add the file or all files with its extension to `.gitignore` or the local exclude file,
+    warning when tracked paths still match until they are untracked.
   - **Conflict resolution** — conflicted rows in Changes and File Diff offer kind-specific
     actions: Keep `<ours>` / Keep `<theirs>` / Mark resolved for both-sided conflicts, Keep file /
     Delete file for one-sided conflicts, and Open in editor (`$VISUAL` / `$EDITOR` in a split

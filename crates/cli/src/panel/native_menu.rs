@@ -10,6 +10,8 @@
 
 use std::path::PathBuf;
 
+use rex_explorer_core::git::ignore::{self, IgnoreKind, IgnoreTarget};
+use rex_explorer_core::git::repo::{RepoPath, locate_worktree};
 use rex_explorer_core::registry::Registry;
 use rex_explorer_plugin_api::view::{MAX_ACTION_CHOICES, is_valid_view_id};
 use serde_json::{Value, json};
@@ -88,6 +90,77 @@ pub(crate) fn project_menu_job_for_target(
         id,
         project: project.clone(),
         favorite,
+    })
+}
+
+/// A repository and repository-relative path an ignore rule would target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FileIgnoreTarget {
+    pub repo_root: PathBuf,
+    pub path: RepoPath,
+}
+
+/// Map a Files view row target to its native menu job. Every Files row gets a
+/// menu; only rows that can be addressed in a Git work tree carry ignore
+/// targets.
+pub(crate) fn file_menu_job_for_target(
+    target: &PanelTarget,
+    model: &PanelModel,
+) -> Option<NativeMenuJob> {
+    let PanelTarget::File { rel, is_dir } = target else {
+        return None;
+    };
+    let root = model.files.root.as_ref()?;
+    let row = model.files.rows.iter().find(|row| &row.rel == rel)?;
+    let ignore = if path_through_symlinked_dir(root, rel) {
+        None
+    } else {
+        locate_file_ignore_target(root, row)
+    };
+    Some(NativeMenuJob::File {
+        rel: rel.clone(),
+        full_path: row.path.clone(),
+        is_dir: *is_dir,
+        is_symlink: row.is_symlink,
+        ignored: row.ignored,
+        ignore,
+    })
+}
+
+/// Whether any directory between the tree root and `rel` is a symlink. A rule
+/// for such a row would describe the link target rather than the path Git
+/// tracks, so those rows get no ignore entries.
+fn path_through_symlinked_dir(root: &std::path::Path, rel: &str) -> bool {
+    let components: Vec<_> = std::path::Path::new(rel).components().collect();
+    let mut prefix = PathBuf::new();
+    for component in components.iter().take(components.len().saturating_sub(1)) {
+        prefix.push(component.as_os_str());
+        if let Ok(meta) = std::fs::symlink_metadata(root.join(&prefix))
+            && meta.file_type().is_symlink()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolve the repository containing the row itself and the row's path
+/// relative to that repository. A symlink row belongs to the repository
+/// containing the link, not the one its target points into.
+fn locate_file_ignore_target(root: &std::path::Path, row: &FileRow) -> Option<FileIgnoreTarget> {
+    let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let row_path = canonical_root.join(&row.rel);
+    let probe = if row.is_symlink {
+        row_path.parent()?
+    } else {
+        row_path.as_path()
+    };
+    let location = locate_worktree(probe)?;
+    let repo_relative = row_path.strip_prefix(&location.root).ok()?;
+    let path = RepoPath::new(repo_relative).ok()?;
+    Some(FileIgnoreTarget {
+        repo_root: location.root,
+        path,
     })
 }
 
@@ -309,6 +382,62 @@ pub(crate) fn stash_menu_items() -> Vec<PickItem> {
     ]
 }
 
+/// Ignore-rule forms available for one Files row. An ignored row has nothing
+/// left to add. A symlink row uses the literal file form (no trailing slash,
+/// even when it points at a directory), because Git ignores the link itself.
+pub(crate) fn file_ignore_options(
+    path: &RepoPath,
+    is_dir: bool,
+    is_symlink: bool,
+    ignored: bool,
+) -> Vec<(IgnoreKind, String)> {
+    if ignored {
+        return Vec::new();
+    }
+    if is_symlink {
+        return vec![(IgnoreKind::File, "This file".to_string())];
+    }
+    if is_dir {
+        vec![(IgnoreKind::Folder, "This folder".to_string())]
+    } else {
+        let mut options = vec![(IgnoreKind::File, "This file".to_string())];
+        if let Some(pattern) = ignore::ignore_pattern(path, IgnoreKind::Extension) {
+            options.push((IgnoreKind::Extension, format!("All `{pattern}`")));
+        }
+        options
+    }
+}
+
+fn file_ignore_options_for(
+    ignore: Option<&FileIgnoreTarget>,
+    is_dir: bool,
+    is_symlink: bool,
+    ignored: bool,
+) -> Vec<(IgnoreKind, String)> {
+    ignore
+        .map(|target| file_ignore_options(&target.path, is_dir, is_symlink, ignored))
+        .unwrap_or_default()
+}
+
+pub(crate) fn file_menu_items(
+    path: Option<&RepoPath>,
+    is_dir: bool,
+    is_symlink: bool,
+    ignored: bool,
+) -> Vec<PickItem> {
+    let mut items = vec![PickItem::plain("open", "Open")];
+    let options = path
+        .map(|path| file_ignore_options(path, is_dir, is_symlink, ignored))
+        .unwrap_or_default();
+    if !options.is_empty() {
+        items.push(PickItem::plain("add-gitignore", "Add to .gitignore…"));
+        items.push(PickItem::plain("add-exclude", "Add to local exclude…"));
+    }
+    items.push(PickItem::plain("copy-path", "Copy path"));
+    items.push(PickItem::plain("cancel", "Cancel"));
+    items
+}
+
 pub(crate) fn worktree_menu_items(removable: bool) -> Vec<PickItem> {
     let mut items = vec![PickItem::plain("open-tab", "Open in new tab")];
     if removable {
@@ -325,6 +454,14 @@ pub(crate) enum NativeMenuJob {
         id: Uuid,
         project: String,
         favorite: bool,
+    },
+    File {
+        rel: String,
+        full_path: PathBuf,
+        is_dir: bool,
+        is_symlink: bool,
+        ignored: bool,
+        ignore: Option<FileIgnoreTarget>,
     },
     Worktree {
         repo_root: PathBuf,
@@ -430,9 +567,28 @@ pub(crate) enum TagMenuEffect {
     },
 }
 
+/// What a Files view menu choice asks the panel loop to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FileMenuEffect {
+    Open {
+        rel: String,
+        is_dir: bool,
+    },
+    AddIgnore {
+        repo_root: PathBuf,
+        path: RepoPath,
+        kind: IgnoreKind,
+        target: IgnoreTarget,
+    },
+    CopyPath {
+        path: PathBuf,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum NativeMenuEffect {
     Project(ProjectMenuEffect),
+    File(FileMenuEffect),
     Worktree(WorktreeMenuEffect),
     Branch(BranchMenuEffect),
     Stash(StashMenuEffect),
@@ -703,6 +859,94 @@ fn project_menu_completion(
             NativeMenuCompletion::effect(NativeMenuEffect::Project(ProjectMenuEffect::Remove(
                 project.to_string(),
             )))
+        }
+        _ => NativeMenuCompletion::empty(),
+    }
+}
+
+struct FileMenuData {
+    rel: String,
+    full_path: PathBuf,
+    is_dir: bool,
+    is_symlink: bool,
+    ignored: bool,
+    ignore: Option<FileIgnoreTarget>,
+}
+
+fn file_menu_completion(
+    tracker: &crate::rex_do::ActiveDialog,
+    bin: &str,
+    session: &str,
+    data: FileMenuData,
+) -> NativeMenuCompletion {
+    let FileMenuData {
+        rel,
+        full_path,
+        is_dir,
+        is_symlink,
+        ignored,
+        ignore,
+    } = data;
+    let items = file_menu_items(
+        ignore.as_ref().map(|target| &target.path),
+        is_dir,
+        is_symlink,
+        ignored,
+    );
+    let clean_rel = crate::render::sanitize_terminal_line(&rel);
+    let title = format!("{} · {clean_rel}", if is_dir { "Folder" } else { "File" });
+    let chosen = match run_pick(tracker, bin, session, &title, "", &items) {
+        Ok(Some(choice)) => choice,
+        Ok(None) => return NativeMenuCompletion::empty(),
+        Err(failure) => return dialog_failure_completion(failure),
+    };
+    match chosen.as_str() {
+        "open" => NativeMenuCompletion::effect(NativeMenuEffect::File(FileMenuEffect::Open {
+            rel,
+            is_dir,
+        })),
+        "copy-path" => {
+            NativeMenuCompletion::effect(NativeMenuEffect::File(FileMenuEffect::CopyPath {
+                path: full_path,
+            }))
+        }
+        "add-gitignore" | "add-exclude" => {
+            let options = file_ignore_options_for(ignore.as_ref(), is_dir, is_symlink, ignored);
+            if options.is_empty() {
+                return NativeMenuCompletion::empty();
+            }
+            let target = if chosen == "add-gitignore" {
+                IgnoreTarget::RepoGitignore
+            } else {
+                IgnoreTarget::InfoExclude
+            };
+            let target_title = match target {
+                IgnoreTarget::RepoGitignore => "Add to .gitignore",
+                IgnoreTarget::InfoExclude => "Add to local exclude",
+            };
+            let mut kind_items: Vec<PickItem> = options
+                .iter()
+                .map(|(kind, label)| PickItem::plain(kind.as_str(), label))
+                .collect();
+            kind_items.push(PickItem::plain("cancel", "Cancel"));
+            let Some(target_ignore) = ignore.as_ref() else {
+                return NativeMenuCompletion::empty();
+            };
+            let detail = crate::render::sanitize_terminal_line(&target_ignore.path.display_lossy());
+            let choice = match run_pick(tracker, bin, session, target_title, &detail, &kind_items) {
+                Ok(Some(choice)) => choice,
+                Ok(None) => return NativeMenuCompletion::empty(),
+                Err(failure) => return dialog_failure_completion(failure),
+            };
+            let Some((kind, _)) = options.iter().find(|(kind, _)| kind.as_str() == choice) else {
+                return NativeMenuCompletion::empty();
+            };
+            NativeMenuCompletion::effect(NativeMenuEffect::File(FileMenuEffect::AddIgnore {
+                repo_root: target_ignore.repo_root.clone(),
+                path: target_ignore.path.clone(),
+                kind: *kind,
+                target,
+            }))
         }
         _ => NativeMenuCompletion::empty(),
     }
@@ -1137,6 +1381,26 @@ fn run_native_menu_job_tracked(
         return NativeMenuCompletion::notice("menus need a Rex session id");
     };
     match job {
+        NativeMenuJob::File {
+            rel,
+            full_path,
+            is_dir,
+            is_symlink,
+            ignored,
+            ignore,
+        } => file_menu_completion(
+            tracker,
+            bin,
+            session,
+            FileMenuData {
+                rel,
+                full_path,
+                is_dir,
+                is_symlink,
+                ignored,
+                ignore,
+            },
+        ),
         NativeMenuJob::Project {
             id,
             project,

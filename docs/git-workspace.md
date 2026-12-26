@@ -116,6 +116,20 @@ Actions: **Stage**, **Unstage**, **Discard…**, **Commit…**, **Amend…**,
   or `Amend <sha> <subject>`.
 - Amend is offered for a born, non-merge HEAD with no operation in progress.
 - Open diff opens the selected file's File Diff view.
+- Untracked rows have an `m` or right-click menu: `Add to .gitignore…` or
+  `Add to local exclude…`, then `This file` or `All *.ext` (the extension
+  choice appears only when the basename has an extension). The pane appends
+  the rule through the `GitWriter` under the repository lock: exact duplicate
+  lines return already-present without writing, existing lines, file mode and
+  CRLF/LF style are kept, a missing trailing newline is added, symlinked or
+  non-regular targets are refused, and literal file/folder patterns escape
+  `*?[\`, leading `#`/`!`, and trailing spaces (`/a/[x].txt` ->
+  `/a/\[x].txt`). The notice reads `Added /a.txt to .gitignore`,
+  `/a.txt already in .gitignore`, or the same with `local exclude` for
+  `.git/info/exclude`; when tracked paths still match it appends
+  `1 tracked file still matches — ignore has no effect until you untrack them
+  (git rm --cached)` (or `N tracked files` for more) and never runs
+  `git rm --cached` itself.
 
 Conflicted rows replace Stage/Unstage/Discard with kind-specific actions:
 
@@ -606,6 +620,7 @@ Global workspace keys (pane focused):
 | `a` on a conflicted row | Mark resolved (still selects the current hunk in non-conflicted File Diff views) |
 | `e` on a conflicted row | Open in `$VISUAL` / `$EDITOR`, or open the working file in the read-only viewer split |
 | `m` on a conflicted row | Full conflict menu (keep sides/file, delete, mark resolved, open in editor) |
+| `m` on an untracked row | Ignore menu: Add to .gitignore… / Add to local exclude… → This file / All `*.ext` |
 | `s` | Stage (Changes/File Diff): in File Diff, selected lines or the hunk under the cursor when patchable; whole-file link otherwise |
 | `u` | Unstage (Changes/File Diff), same hunk/selection rule |
 | `c` | Commit… (Changes) |
@@ -628,7 +643,8 @@ ref chip it opens Branch Compare with HEAD; on a tag chip it opens the tag
 menu; left-clicking a tag chip also opens the tag menu); `m` opens the same
 commit row menu on Commit Graph and Commit Detail; right-click on a Reflog
 row opens its row menu; right-click on a conflicted
-row opens the conflict menu; the wheel and
+row opens the conflict menu; right-click on an untracked Changes row opens the
+ignore menu; the wheel and
 PageUp/PageDown scroll three rows per notch
 (selection changes only on click or keys); dragging the title row moves the
 layer; title controls minimize, maximize/restore, and close.
@@ -662,6 +678,7 @@ layer; title controls minimize, maximize/restore, and close.
 | Branch from stash | Name input validated like branch create, then confirmation → `switch -c <name> <stash^1>`, `stash apply --index <sha>`, verified drop | `check-ref-format --branch` and existing local names refused; verified `(index, sha)`; refused in-progress; conflicts keep the stash and report |
 | Continue / Skip / Abort | Continue asks confirmation (only with no conflicts); Skip runs for an empty cherry-pick/revert; Abort is a danger confirmation | `GIT_EDITOR=true` keeps revert/cherry-pick from opening an editor |
 | New / Remove / Prune worktree | Dialog chains described above | Removal validates clean/non-main/non-current/unlocked and terminal usage; never `--force`; ignored-entry snapshot checked at write time |
+| Add to .gitignore / local exclude | Pickers choose `.gitignore` or local exclude, then `This file` / `This folder` / `All *.ext`; notice names the escaped pattern and warns about still-tracked matches | Under the repository lock; append-only atomic temp+rename keeps other lines, existing mode and CRLF/LF; a new file gets `0666 & !umask`; duplicate exact line returns already-present; symlink/non-regular target refused; literal wildcard/`#`/`!`/trailing-space escaping; tracked-path lookup treats names literally and a lookup failure after the write still reports success with no warning; never runs `git rm --cached` |
 | Fetch / Pull / Push | See [Sync and authentication](#sync-and-authentication) | Never forces; non-interactive; credentials stripped |
 
 Every Git write is serialized through one `GitWriter` thread and a
