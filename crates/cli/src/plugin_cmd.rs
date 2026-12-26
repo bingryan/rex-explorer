@@ -630,8 +630,17 @@ fn install(
         if destination_has_manifest {
             anyhow::bail!("plugin already installed: {id} (use --force to reinstall)");
         }
-        // No manifest means this is not a plugin install (its legacy data
-        // was just migrated out), so clear the leftover and install fresh.
+        // No manifest means this is not a plugin install. Only an empty
+        // leftover (its legacy data was just migrated out) may be cleared;
+        // anything else is the user's and must not be deleted silently.
+        let empty =
+            std::fs::read_dir(&destination).is_ok_and(|mut entries| entries.next().is_none());
+        if !empty {
+            anyhow::bail!(
+                "destination exists without plugin.toml: {} (use --force to replace)",
+                destination.display()
+            );
+        }
         std::fs::remove_dir_all(&destination)?;
     }
 

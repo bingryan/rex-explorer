@@ -933,6 +933,100 @@ fn install_migrates_legacy_data_dir_and_replaces_leftover_directory() {
 }
 
 #[test]
+fn install_refuses_nonempty_non_plugin_destination_and_keeps_files() {
+    let home = tempfile::tempdir().unwrap();
+    let bundled = tempfile::tempdir().unwrap();
+    let bundled = write_bundled_github(bundled.path());
+    let env = [(
+        "REX_EXPLORER_BUNDLED_PLUGINS_DIR",
+        bundled.to_str().unwrap(),
+    )];
+    let destination = plugins_root(home.path()).join("github");
+    let legacy = destination.join("data");
+    std::fs::create_dir_all(&legacy).unwrap();
+    std::fs::write(legacy.join("settings.json"), r#"{"kept":true}"#).unwrap();
+    std::fs::create_dir_all(destination.join("src")).unwrap();
+    std::fs::write(destination.join("src/main.rs"), "fn main() {}").unwrap();
+
+    let out = run_with_env(home.path(), &["plugin", "install", "github"], &env);
+    assert!(
+        !out.success,
+        "a nonempty destination without plugin.toml must not be deleted"
+    );
+    assert!(
+        out.stderr.contains(&format!(
+            "destination exists without plugin.toml: {} (use --force to replace)",
+            destination.display()
+        )),
+        "stderr: {}",
+        out.stderr
+    );
+    assert_eq!(
+        std::fs::read_to_string(destination.join("src/main.rs")).unwrap(),
+        "fn main() {}",
+        "install must leave user files in place"
+    );
+    let migrated = data_root(home.path()).join("plugin-data/github/settings.json");
+    assert_eq!(
+        std::fs::read_to_string(migrated).unwrap(),
+        r#"{"kept":true}"#,
+        "legacy data migrates before the destination check"
+    );
+}
+
+#[test]
+fn install_warns_and_keeps_both_data_dirs_when_both_exist() {
+    let home = tempfile::tempdir().unwrap();
+    let bundled = tempfile::tempdir().unwrap();
+    let bundled = write_bundled_github(bundled.path());
+    let src = bundled.join("github");
+    let env = [(
+        "REX_EXPLORER_BUNDLED_PLUGINS_DIR",
+        bundled.to_str().unwrap(),
+    )];
+    write_plugin(home.path(), "github", &valid_manifest("github"));
+    let legacy_dir = plugins_root(home.path()).join("github/data");
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    std::fs::write(legacy_dir.join("settings.json"), r#"{"legacy":true}"#).unwrap();
+    let new_dir = data_root(home.path()).join("plugin-data/github");
+    std::fs::create_dir_all(&new_dir).unwrap();
+    std::fs::write(new_dir.join("settings.json"), r#"{"new":true}"#).unwrap();
+
+    let out = run_with_env(
+        home.path(),
+        &["plugin", "install", src.to_str().unwrap()],
+        &env,
+    );
+    assert!(!out.success, "already installed must still refuse");
+    let warnings: Vec<&str> = out
+        .stderr
+        .lines()
+        .filter(|line| line.starts_with("warning:"))
+        .collect();
+    assert_eq!(warnings.len(), 1, "one warning line: {}", out.stderr);
+    assert!(
+        warnings[0].contains(&legacy_dir.display().to_string()),
+        "warning names the legacy path: {}",
+        warnings[0]
+    );
+    assert!(
+        warnings[0].contains(&new_dir.display().to_string()),
+        "warning names the new path: {}",
+        warnings[0]
+    );
+    assert_eq!(
+        std::fs::read_to_string(legacy_dir.join("settings.json")).unwrap(),
+        r#"{"legacy":true}"#,
+        "legacy data stays in place"
+    );
+    assert_eq!(
+        std::fs::read_to_string(new_dir.join("settings.json")).unwrap(),
+        r#"{"new":true}"#,
+        "new data stays untouched"
+    );
+}
+
+#[test]
 fn install_rejects_invalid_and_missing_sources() {
     let home = tempfile::tempdir().unwrap();
     let source = tempfile::tempdir().unwrap();

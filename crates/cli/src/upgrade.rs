@@ -599,23 +599,12 @@ fn relink(bin_dir: &Path, version_dir: &Path) -> Result<usize> {
 /// post-relink steps run (see `do_upgrade`'s exec handoff).
 pub fn run(from_post_install: Option<&str>) -> Result<()> {
     let exe = std::env::current_exe().context("cannot tell which binary is running")?;
-    let Some((bin_dir, root)) = setup::install_layout(&exe) else {
-        // A dev build or a copy cannot upgrade itself — but it can be the
-        // exec target of an upgrade, and the freshly installed binary
-        // resolves through its own symlink. The post-install steps below
-        // need neither the bin dir nor the layout check.
-        if let Some(from) = from_post_install {
-            let current = env!("CARGO_PKG_VERSION");
-            return run_post_install(Path::new(""), None, None, from, current);
-        }
-        bail!(
-            "this binary was not placed by install.sh (source build, cargo install, or a copy) \
-— upgrade by re-running the install one-liner"
-        );
-    };
-
     let current = env!("CARGO_PKG_VERSION");
     if let Some(from) = from_post_install {
+        // The pre-upgrade binary hands off by real path, so `install_layout`
+        // cannot see the installer symlink. Recover the version directory
+        // from the executable itself and only relink a bin dir whose
+        // `rex-explorer` symlink proves it belongs to this install.
         let layout = setup::install_layout(&exe);
         let version_dir = version_dir_for(&exe);
         let root = version_dir
@@ -625,9 +614,9 @@ pub fn run(from_post_install: Option<&str>) -> Result<()> {
             .or_else(|| layout.as_ref().map(|(_, root)| root.clone()))
             .unwrap_or_default();
         let bin_dir = layout.map(|(bin_dir, _)| bin_dir).or_else(|| {
-            std::env::var_os("REX_EXPLORER_BIN_DIR")
-                .filter(|value| !value.is_empty())
-                .map(PathBuf::from)
+            let bin_dir = post_install_bin_dir()?;
+            let version_dir = version_dir.as_deref()?;
+            link_resolves_into_install(&bin_dir, version_dir).then_some(bin_dir)
         });
         return run_post_install(
             &root,
@@ -637,6 +626,13 @@ pub fn run(from_post_install: Option<&str>) -> Result<()> {
             current,
         );
     }
+
+    let Some((bin_dir, root)) = setup::install_layout(&exe) else {
+        bail!(
+            "this binary was not placed by install.sh (source build, cargo install, or a copy) \
+— upgrade by re-running the install one-liner"
+        );
+    };
     let os = cmd_out(Command::new("uname").arg("-s")).context("cannot detect the OS")?;
     let arch = cmd_out(Command::new("uname").arg("-m")).context("cannot detect the CPU")?;
     let Some(triple) = target_triple(&os, &arch) else {
@@ -803,6 +799,59 @@ fn version_dir_for(exe: &Path) -> Option<PathBuf> {
         return None;
     }
     Some(version_dir.to_path_buf())
+}
+
+/// The installer's bin dir when the post-install handoff arrived by real
+/// path: the explicit override, else install.sh's `~/.local/bin` default.
+fn post_install_bin_dir() -> Option<PathBuf> {
+    if let Some(value) = std::env::var_os("REX_EXPLORER_BIN_DIR").filter(|value| !value.is_empty())
+    {
+        return Some(PathBuf::from(value));
+    }
+    std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(|home| PathBuf::from(home).join(".local/bin"))
+}
+
+/// Whether `<bin_dir>/rex-explorer` is a symlink resolving into this
+/// install's data root — that version's directory or any
+/// `<data_dir>/v<version>/bin/` under it. Keeps a real-path handoff from
+/// relinking into a custom unrelated bin dir just because env or HOME
+/// names it.
+fn link_resolves_into_install(bin_dir: &Path, version_dir: &Path) -> bool {
+    let link = bin_dir.join("rex-explorer");
+    let Ok(metadata) = std::fs::symlink_metadata(&link) else {
+        return false;
+    };
+    if !metadata.file_type().is_symlink() {
+        return false;
+    }
+    let Ok(target) = std::fs::canonicalize(&link) else {
+        return false;
+    };
+    let Some(data_root) = version_dir.parent() else {
+        return false;
+    };
+    let Ok(data_root) = std::fs::canonicalize(data_root) else {
+        return false;
+    };
+    let Ok(relative) = target.strip_prefix(&data_root) else {
+        return false;
+    };
+    let mut components = relative.components();
+    let Some(version) = components.next().and_then(|c| c.as_os_str().to_str()) else {
+        return false;
+    };
+    if !version.starts_with('v') {
+        return false;
+    }
+    let in_version_bin = components
+        .next()
+        .is_some_and(|component| component.as_os_str() == "bin")
+        && components.next().is_some();
+    let in_this_version =
+        std::fs::canonicalize(version_dir).is_ok_and(|version_dir| target.starts_with(version_dir));
+    in_version_bin || in_this_version
 }
 
 /// The sessions a respawn must cover: every session whose block list names

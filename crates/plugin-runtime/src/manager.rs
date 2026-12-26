@@ -49,7 +49,17 @@ pub fn plugin_data_dir(root: &Path, plugin_id: &str) -> PathBuf {
 pub fn migrate_legacy_plugin_data(root: &Path, plugin_id: &str) -> std::io::Result<()> {
     let legacy = root.join("plugins").join(plugin_id).join("data");
     let new_dir = plugin_data_dir(root, plugin_id);
-    if new_dir.exists() || !legacy.exists() {
+    if new_dir.exists() {
+        if legacy.exists() {
+            eprintln!(
+                "warning: leaving legacy plugin data at {} in place; {} already exists",
+                legacy.display(),
+                new_dir.display()
+            );
+        }
+        return Ok(());
+    }
+    if !legacy.exists() {
         return Ok(());
     }
     if let Some(parent) = new_dir.parent() {
