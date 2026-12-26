@@ -47,6 +47,7 @@ use rex_explorer_core::git::stash::{
     self, StashApplyOutcome, StashCreateKind, StashDetail, StashPopOutcome, StashRef,
 };
 use rex_explorer_core::git::status::{FileChange, GitStatus, status};
+use rex_explorer_core::git::submodule::{SubmoduleEntry, submodule_status};
 use rex_explorer_core::git::sync::{self, PullOutcome, PullStrategy, SyncOptions};
 use rex_explorer_core::git::tag;
 use rex_explorer_core::git::worktree::{
@@ -1334,6 +1335,7 @@ pub struct ChangesData {
     pub head_oid: Option<Oid>,
     pub conflicts: Vec<ConflictEntry>,
     pub side_labels: SideLabels,
+    pub submodules: Vec<SubmoduleEntry>,
 }
 
 /// Why a filtered/paged graph read did not return a page.
@@ -1717,11 +1719,23 @@ fn run_read_job(job: ReadJob) -> ReadResult {
                             ),
                         )
                     };
+                    let needs_submodules = status
+                        .staged
+                        .iter()
+                        .chain(status.unstaged.iter())
+                        .any(|change| change.submodule)
+                        || conflicts.iter().any(|entry| entry.submodule);
+                    let submodules = if needs_submodules {
+                        submodule_status(&repo).unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
                     ChangesData {
                         status,
                         head_oid: head_oid(&repo.root),
                         conflicts,
                         side_labels,
+                        submodules,
                     }
                 })
                 .map_err(|error| error.to_string());
@@ -6193,6 +6207,137 @@ mod tests {
                 scroll: 0,
             },
         )
+    }
+
+    fn merge_conflict(dir: &Path, branch: &str) {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "init.defaultBranch=main",
+                "-c",
+                "commit.gpgsign=false",
+                "merge",
+                "--no-edit",
+                branch,
+            ])
+            .output()
+            .expect("git merge spawns");
+        assert!(!out.status.success(), "expected a merge conflict");
+    }
+
+    #[test]
+    fn changes_reads_probe_submodules_only_for_gitlink_conflicts() {
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !git_available() {
+            return;
+        }
+
+        // A normal file conflict next to a clean, initialized submodule: the
+        // submodule probe must not run.
+        let tmp = tempfile::tempdir().unwrap();
+        let sub = tmp.path().join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        git_ok(&sub, &["init", "-q", "-b", "main"]);
+        commit_file(&sub, "s.txt", "s\n", "sub");
+        let root = tmp.path().join("super");
+        std::fs::create_dir_all(&root).unwrap();
+        git_ok(&root, &["init", "-q", "-b", "main"]);
+        commit_file(&root, "a.txt", "a\n", "init");
+        git_ok(
+            &root,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                sub.to_str().unwrap(),
+                "libs/foo",
+            ],
+        );
+        git_ok(&root, &["commit", "-q", "-m", "add submodule"]);
+        git_ok(&root, &["checkout", "-q", "-b", "feature"]);
+        commit_file(&root, "a.txt", "feature\n", "feature");
+        git_ok(&root, &["checkout", "-q", "main"]);
+        commit_file(&root, "a.txt", "main\n", "main");
+        merge_conflict(&root, "feature");
+        let ctx = discover(&root).unwrap();
+        let ReadResult::Changes { result, .. } = run_read_job(ReadJob::Changes {
+            generation: 1,
+            repo: ctx,
+        }) else {
+            panic!("expected a Changes result");
+        };
+        let data = result.unwrap();
+        assert_eq!(data.conflicts.len(), 1, "{:?}", data.conflicts);
+        assert!(!data.conflicts[0].submodule);
+        assert!(
+            data.submodules.is_empty(),
+            "normal conflict must not probe submodules: {:?}",
+            data.submodules
+        );
+
+        // A real gitlink conflict does trigger the submodule probe.
+        let tmp = tempfile::tempdir().unwrap();
+        let sub = tmp.path().join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        git_ok(&sub, &["init", "-q", "-b", "main"]);
+        commit_file(&sub, "a.txt", "one\n", "one");
+        let first = git_stdout(&sub, &["rev-parse", "HEAD"]).trim().to_string();
+        commit_file(&sub, "a.txt", "two\n", "two");
+        let second = git_stdout(&sub, &["rev-parse", "HEAD"]).trim().to_string();
+        commit_file(&sub, "a.txt", "three\n", "three");
+        let root = tmp.path().join("super");
+        std::fs::create_dir_all(&root).unwrap();
+        git_ok(&root, &["init", "-q", "-b", "main"]);
+        commit_file(&root, "root.txt", "root\n", "init");
+        git_ok(
+            &root,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                sub.to_str().unwrap(),
+                "libs/foo",
+            ],
+        );
+        git_ok(&root, &["commit", "-q", "-m", "add submodule"]);
+        git_ok(&root, &["branch", "feature"]);
+        let foo = root.join("libs/foo");
+        git_ok(&foo, &["checkout", "-q", &second]);
+        git_ok(&root, &["add", "libs/foo"]);
+        git_ok(&root, &["commit", "-q", "-m", "main bump"]);
+        git_ok(&root, &["checkout", "-q", "feature"]);
+        git_ok(&foo, &["checkout", "-q", &first]);
+        git_ok(&root, &["add", "libs/foo"]);
+        git_ok(&root, &["commit", "-q", "-m", "feature bump"]);
+        git_ok(&root, &["checkout", "-q", "main"]);
+        merge_conflict(&root, "feature");
+        let ctx = discover(&root).unwrap();
+        let ReadResult::Changes { result, .. } = run_read_job(ReadJob::Changes {
+            generation: 1,
+            repo: ctx,
+        }) else {
+            panic!("expected a Changes result");
+        };
+        let data = result.unwrap();
+        assert_eq!(data.conflicts.len(), 1, "{:?}", data.conflicts);
+        assert!(data.conflicts[0].submodule);
+        assert!(
+            data.submodules.iter().any(|entry| {
+                entry.path == "libs/foo"
+                    && entry.state == rex_explorer_core::git::submodule::SubmoduleState::Conflict
+            }),
+            "gitlink conflict must probe submodules: {:?}",
+            data.submodules
+        );
     }
 
     #[test]

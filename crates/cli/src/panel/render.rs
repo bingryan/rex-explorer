@@ -198,6 +198,14 @@ pub enum PanelTarget {
     },
     /// Clicking a Tab3 WORKTREES row switches the workspace to that worktree.
     OpenGitWorktree { repo: std::path::PathBuf },
+    /// Clicking an initialized Tab3 SUBMODULES row opens that submodule as its
+    /// own repository in the Git workspace (re-rooting via the socket path).
+    OpenGitSubmodule { repo: std::path::PathBuf },
+    /// Right-click/menu target for a Tab3 submodule row.
+    SubmoduleMenu {
+        repo: std::path::PathBuf,
+        path: String,
+    },
     /// Clicking the Tab3 WORKTREES heading opens the workspace Worktrees view.
     OpenGitWorktrees { repo: std::path::PathBuf },
     /// Clicking the dim `+ New worktree…` row opens the workspace Worktrees
@@ -2492,6 +2500,68 @@ fn ordered_worktrees(info: &GitHeaderInfo) -> Vec<&GitWorktreeRow> {
     worktrees
 }
 
+fn submodule_chip(
+    entry: &rex_explorer_core::git::submodule::SubmoduleEntry,
+) -> (String, Style<'static>) {
+    use rex_explorer_core::git::submodule::SubmoduleState;
+    if entry.not_checked {
+        return ("not checked".to_string(), Style::Meta);
+    }
+    match entry.state {
+        SubmoduleState::Conflict => ("conflict".to_string(), Style::Notice(NoticeKind::Error)),
+        SubmoduleState::Uninitialized => ("uninitialized".to_string(), Style::Dim),
+        SubmoduleState::Moved => {
+            if entry.dirty {
+                (
+                    "moved · dirty".to_string(),
+                    Style::Notice(NoticeKind::Waiting),
+                )
+            } else {
+                ("moved".to_string(), Style::Notice(NoticeKind::Waiting))
+            }
+        }
+        SubmoduleState::UpToDate if entry.dirty => {
+            ("dirty".to_string(), Style::Notice(NoticeKind::Waiting))
+        }
+        SubmoduleState::UpToDate => ("ok".to_string(), Style::Branch { head: false }),
+    }
+}
+
+fn render_git_submodule_row(
+    entry: &rex_explorer_core::git::submodule::SubmoduleEntry,
+    palette: Palette,
+    width: usize,
+) -> String {
+    use rex_explorer_core::git::submodule::SubmoduleState;
+    let path = sanitize_terminal_text(&entry.path);
+    let (chip, chip_style) = submodule_chip(entry);
+    let mut segments: Vec<(String, Style<'_>)> = vec![
+        (format!("  {path}"), Style::Default),
+        (format!("  {chip}"), chip_style),
+    ];
+    if entry.state == SubmoduleState::Moved {
+        let recorded: String = entry.recorded.as_str().chars().take(7).collect();
+        let checked: String = entry
+            .checked_out
+            .as_ref()
+            .map(|oid| oid.as_str().chars().take(7).collect())
+            .unwrap_or_else(|| "-------".to_string());
+        segments.push((format!("  {recorded} → {checked}"), Style::Sha));
+    }
+    if entry.state == SubmoduleState::Uninitialized && !entry.not_checked {
+        segments.push(("  run git submodule update --init".to_string(), Style::Dim));
+    }
+    let plain: String = segments.iter().map(|(text, _)| text.as_str()).collect();
+    if crate::render::visible_len(&plain) > width {
+        palette.meta(&cut_to(&plain, width))
+    } else {
+        segments
+            .into_iter()
+            .map(|(text, style)| palette.paint(style, &text))
+            .collect()
+    }
+}
+
 fn render_git_worktree_row(
     worktree: &GitWorktreeRow,
     name_collision: bool,
@@ -2907,6 +2977,52 @@ pub(crate) fn render_git(
                 }
             }
             lines.push(String::new());
+
+            // SUBMODULES is hidden entirely when the repository has no
+            // gitlinks; rows open the submodule as its own workspace repo.
+            if !info.submodules.is_empty() {
+                let folded = collapsed.contains("git:submodules");
+                let heading_row = lines.len();
+                lines.push(with_meta(
+                    color,
+                    section_header(color, "SUBMODULES"),
+                    &info.submodules.len().to_string(),
+                    width,
+                ));
+                hits.push(HitRow::whole_row(
+                    heading_row,
+                    PanelTarget::FoldGit {
+                        section: "submodules".to_string(),
+                    },
+                ));
+                if !folded {
+                    for entry in &info.submodules {
+                        let row_index = lines.len();
+                        let line = render_git_submodule_row(entry, palette, width);
+                        lines.push(line);
+                        let menu = PanelTarget::SubmoduleMenu {
+                            repo: info.root.clone(),
+                            path: entry.path.clone(),
+                        };
+                        if entry.state
+                            == rex_explorer_core::git::submodule::SubmoduleState::Uninitialized
+                        {
+                            hits.push(HitRow::whole_row(row_index, menu));
+                        } else {
+                            hits.push(
+                                HitRow::whole_row(
+                                    row_index,
+                                    PanelTarget::OpenGitSubmodule {
+                                        repo: info.root.join(&entry.path),
+                                    },
+                                )
+                                .with_menu_target(Some(menu)),
+                            );
+                        }
+                    }
+                }
+                lines.push(String::new());
+            }
 
             // WORKTREES sits between BRANCHES and TAGS and is always shown so
             // the first worktree can be created. A single-main repository

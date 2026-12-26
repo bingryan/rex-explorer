@@ -173,7 +173,10 @@ everything else is configured through the CLI and Rex pickers at runtime.
   and `Fetch · Pull · Push` links), then collapsible `CHANGES` (group counts and up to 10 files with
   `+a −d` stats), `COMMITS` (first 20 commits as a compact 4-lane graph with a 5-row preview and a
   tail row into the graph), `BRANCHES` (local then remote with upstream arrows; local rows route a
-  checkout confirmation), `WORKTREES` (always shown; folded by default for a single main
+  checkout confirmation), `SUBMODULES` (hidden when none; read-only rows with a state chip and
+  recorded/checked-out short SHAs; clicking an initialized row opens it as its own workspace repo;
+  right-click or `m` for Open in Git workspace, Open in new tab, Copy path — uninitialized rows
+  offer only Copy path), `WORKTREES` (always shown; folded by default for a single main
   worktree, expanded with a `+ New worktree…` row otherwise; right-click or `m` for a native
   menu), `TAGS` (left-click opens Commit Detail; right-click or `m` opens a native menu:
   Open commit, Push tag…, Delete local tag, all routed to the workspace), and display-only
@@ -191,7 +194,10 @@ everything else is configured through the CLI and Rex pickers at runtime.
 - **Git workspace** (floating layer, one per Rex window): opened from the palette, Tab3, the sidebar
   `Fetch · Pull · Push` links, or `git-workspace-open`.
   - **Changes** — grouped Staged / Unstaged / Untracked / Conflicted rows, selected-file diff
-    preview, inline `Fetch · Pull · Push · Fetch all` links, and a `Worktrees` link. Stage and
+    preview, inline `Fetch · Pull · Push · Fetch all` links, and a `Worktrees` link. Gitlink
+    (submodule) rows show a `submodule` marker and the recorded/checked-out short SHAs instead of
+    a diff, and Enter opens that submodule as its own repository in the workspace (uninitialized
+    rows show a `git submodule update --init` notice). Stage and
     unstage run immediately; discard, commit, amend and
     worktree operations use native Rex dialogs. Untracked rows also have an `m`/right-click menu
     to add the file or all files with its extension to `.gitignore` or the local exclude file,

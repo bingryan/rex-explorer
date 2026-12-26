@@ -19,6 +19,7 @@ use rex_explorer_core::git::in_progress::{InProgressKind, detect as detect_in_pr
 use rex_explorer_core::git::refs::{RefKind, stashes};
 use rex_explorer_core::git::repo::{Head, RepoStamp, RepositoryContext, discover};
 use rex_explorer_core::git::status::{ChangeKind, status};
+use rex_explorer_core::git::submodule::{SubmoduleEntry, submodule_status};
 use rex_explorer_core::git::worktree::{list_worktrees, worktree_summary};
 
 use crate::mouse::PanelInput;
@@ -191,6 +192,8 @@ pub struct GitHeaderInfo {
     pub tags: Vec<GitTagRow>,
     /// Stash entries (display only in the MVP).
     pub stashes: Vec<GitStashRow>,
+    /// Submodule status rows, empty when the repository has no gitlinks.
+    pub submodules: Vec<SubmoduleEntry>,
     /// Commit selected in the workspace's Graph or Commit Detail view.
     pub selected_sha: Option<String>,
     /// In-progress operation marker in the repository header.
@@ -381,6 +384,7 @@ fn header_info(
         worktrees: sections.worktrees,
         tags: sections.tags,
         stashes: sections.stashes,
+        submodules: sections.submodules,
         selected_sha: None,
         in_progress: detect_in_progress(ctx).map(|op| op.kind),
     }
@@ -393,6 +397,7 @@ struct GitSections {
     worktrees: Vec<GitWorktreeRow>,
     tags: Vec<GitTagRow>,
     stashes: Vec<GitStashRow>,
+    submodules: Vec<SubmoduleEntry>,
 }
 
 fn worktree_head_time(path: &Path, oid: Option<&str>) -> i64 {
@@ -715,6 +720,7 @@ fn load_sections(ctx: &RepositoryContext, worktrees_active: bool) -> GitSections
             })
             .collect(),
         worktrees: load_worktrees(ctx, worktrees_active),
+        submodules: submodule_status(ctx).unwrap_or_default(),
         ..Default::default()
     };
     let page = log_page(

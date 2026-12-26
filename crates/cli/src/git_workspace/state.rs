@@ -19,6 +19,7 @@ use rex_explorer_core::git::refs::GitRef;
 use rex_explorer_core::git::repo::{Head, Oid, RepoPath, RepositoryContext};
 use rex_explorer_core::git::stash::{StashDetail, StashPart};
 use rex_explorer_core::git::status::{ChangeKind, FileChange, GitStatus};
+use rex_explorer_core::git::submodule::SubmoduleEntry;
 use rex_explorer_core::git::write::AmendInfo;
 
 use crate::diff::{FileDiff, PatchView};
@@ -419,6 +420,13 @@ pub struct ChangeRow {
     pub additions: Option<u32>,
     pub deletions: Option<u32>,
     pub binary: bool,
+    /// Gitlink (submodule) entry: rendered with a `submodule` marker and the
+    /// recorded/checked-out SHAs instead of a text diff.
+    pub submodule: bool,
+    /// Commit recorded in the superproject gitlink, when known.
+    pub recorded: Option<Oid>,
+    /// Submodule work-tree HEAD, when initialized and checked.
+    pub checked_out: Option<Oid>,
 }
 
 impl ChangeRow {
@@ -952,6 +960,8 @@ pub struct ChangesState {
     pub head_oid: Option<Oid>,
     /// Unmerged paths with their conflict kind, aligned with `status.conflicted`.
     pub conflicts: Vec<ConflictEntry>,
+    /// Submodule status rows loaded with the Changes query, keyed by path.
+    pub submodules: Vec<SubmoduleEntry>,
     /// Human labels for the conflict "ours"/"theirs" stages.
     pub side_labels: SideLabels,
     pub loading: bool,
@@ -1368,27 +1378,45 @@ impl GitWorkspaceState {
             ViewState::Changes { filter, .. } => *filter,
             _ => ChangesFilter::All,
         };
+        let submodule_for = |path: &RepoPath| {
+            self.changes
+                .submodules
+                .iter()
+                .find(|entry| entry.path == path.display_lossy())
+        };
         let mut rows = Vec::new();
         if matches!(filter, ChangesFilter::All | ChangesFilter::Staged) {
-            rows.extend(status.staged.iter().map(|change| ChangeRow {
-                side: ChangesSide::Staged,
-                path: change.path.clone(),
-                old_path: change.old_path.clone(),
-                kind: RowKind::from_change_kind(change.kind),
-                additions: change.additions,
-                deletions: change.deletions,
-                binary: change.binary,
+            rows.extend(status.staged.iter().map(|change| {
+                let entry = submodule_for(&change.path);
+                ChangeRow {
+                    side: ChangesSide::Staged,
+                    path: change.path.clone(),
+                    old_path: change.old_path.clone(),
+                    kind: RowKind::from_change_kind(change.kind),
+                    additions: change.additions,
+                    deletions: change.deletions,
+                    binary: change.binary,
+                    submodule: change.submodule,
+                    recorded: entry.map(|entry| entry.recorded.clone()),
+                    checked_out: entry.and_then(|entry| entry.checked_out.clone()),
+                }
             }));
         }
         if matches!(filter, ChangesFilter::All | ChangesFilter::Unstaged) {
-            rows.extend(status.unstaged.iter().map(|change| ChangeRow {
-                side: ChangesSide::Unstaged,
-                path: change.path.clone(),
-                old_path: change.old_path.clone(),
-                kind: RowKind::from_change_kind(change.kind),
-                additions: change.additions,
-                deletions: change.deletions,
-                binary: change.binary,
+            rows.extend(status.unstaged.iter().map(|change| {
+                let entry = submodule_for(&change.path);
+                ChangeRow {
+                    side: ChangesSide::Unstaged,
+                    path: change.path.clone(),
+                    old_path: change.old_path.clone(),
+                    kind: RowKind::from_change_kind(change.kind),
+                    additions: change.additions,
+                    deletions: change.deletions,
+                    binary: change.binary,
+                    submodule: change.submodule,
+                    recorded: entry.map(|entry| entry.recorded.clone()),
+                    checked_out: entry.and_then(|entry| entry.checked_out.clone()),
+                }
             }));
         }
         if matches!(filter, ChangesFilter::All | ChangesFilter::Untracked) {
@@ -1400,17 +1428,26 @@ impl GitWorkspaceState {
                 additions: None,
                 deletions: None,
                 binary: false,
+                submodule: false,
+                recorded: None,
+                checked_out: None,
             }));
         }
         if matches!(filter, ChangesFilter::All | ChangesFilter::Conflicted) {
-            rows.extend(status.conflicted.iter().map(|path| ChangeRow {
-                side: ChangesSide::Conflicted,
-                path: path.clone(),
-                old_path: None,
-                kind: RowKind::Conflicted,
-                additions: None,
-                deletions: None,
-                binary: false,
+            rows.extend(status.conflicted.iter().map(|path| {
+                let entry = submodule_for(path);
+                ChangeRow {
+                    side: ChangesSide::Conflicted,
+                    path: path.clone(),
+                    old_path: None,
+                    kind: RowKind::Conflicted,
+                    additions: None,
+                    deletions: None,
+                    binary: false,
+                    submodule: entry.is_some(),
+                    recorded: entry.map(|entry| entry.recorded.clone()),
+                    checked_out: entry.and_then(|entry| entry.checked_out.clone()),
+                }
             }));
         }
         rows
