@@ -31,6 +31,7 @@ pub mod repo;
 pub mod reset;
 pub mod stash;
 pub mod status;
+pub mod submodule;
 pub mod sync;
 pub mod tag;
 pub mod worktree;
@@ -92,6 +93,10 @@ pub use stash::{
     stash_staged_supported,
 };
 pub use status::{ChangeKind, FileChange, GitStatus, unquote_c_path};
+pub use submodule::{
+    MAX_SUBMODULE_DEPTH, MAX_SUBMODULE_ENTRIES, SUBMODULE_STATUS_BUDGET, SubmoduleEntry,
+    SubmoduleState, submodule_status, submodule_status_with_budget,
+};
 pub use sync::{
     PullOutcome, PullStrategy, PushResult, SyncOptions, branch_remote, default_push_remote, fetch,
     fetch_all, preferred_pull_strategy, pull, push, push_destination, push_prefers_upstream,
