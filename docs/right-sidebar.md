@@ -651,7 +651,7 @@ file tree's rows are the one exception (see below).
 | A project's disclosure marker | Expand or collapse that project's repository rows |
 | The rest of a project row | Select that project and open or switch to its Rex session (`explorer_open`) |
 | A repository row | Select the parent project and open or reuse its tab in that session (`explorer_open_repo`) |
-| A tree row (files view) | A directory expands/collapses (closed/open folder icon); a file opens its content in a viewer pane in the content area (above the terminal, like frex) |
+| A tree row (files view) | A directory expands/collapses (closed/open folder icon); a file opens its content in a viewer pane in the content area (above the terminal, like frex). Right-clicking the row (or pressing `m` on the selected row) opens a native menu: Open, Add to .gitignore…, Add to local exclude…, Copy path |
 | The shown file's `◂ back` row | Fallback only (no Rex): return from the inline file view to the tree |
 
 ### The views
@@ -738,6 +738,20 @@ slot's padding stays uncoloured (no filled/reversed hover box).
   Like CHANGES, the log/refs/stash queries run only when the `RepoStamp`
   changes (no git process on an unchanged stamp), and the 5 s dirty-status
   refresh updates only counts/dirty without re-running them.
+  `SUBMODULES N` sits after `BRANCHES` and is hidden entirely when the
+  repository has no gitlinks. Its rows show the path, a state chip
+  (`uninitialized`, `moved`, `conflict`, `dirty`, `ok`, or `not checked`),
+  `recorded → checked-out` short SHAs when moved, and a dim
+  `run git submodule update --init` hint on uninitialized rows; the heading
+  folds the section. Clicking an initialized row opens the submodule as its
+  own repository in the floating Git workspace (re-rooting via the socket
+  `switch repo` path). Right-clicking a row (or `m`) opens a native picker:
+  Open in Git workspace, Open in new tab, Copy path for initialized rows;
+  only Copy path for uninitialized rows. The section is read-only (never
+  `submodule update/init/sync/foreach`, never fetches), is computed with the
+  header sections on a `RepoStamp` change rather than the 5 s status tick,
+  and nested submodules appear only under an initialized parent (depth 3,
+  200 entries, shared 5 s probe budget; unprobed rows show `not checked`).
   Between `BRANCHES` and `TAGS`, `WORKTREES N` is always shown. It starts
   folded when the repo has only the main worktree (and no prunable entry),
   and expanded otherwise; clicking the heading folds/unfolds it. Expanded
@@ -809,7 +823,23 @@ slot's padding stays uncoloured (no filled/reversed hover box).
   thread only when a tracked file's mtime changes. An ignored directory makes
   all its shown descendants ignored, and paths outside a git repository are
   never ignored. Dimming is a color-only cue (no marker glyph): terminals
-  without color show no distinction. The view's header is the
+  without color show no distinction. Right-clicking a file or directory row
+  (or pressing `m` on the selected row) opens a native Rex picker: Open,
+  Add to .gitignore…, Add to local exclude…, and Copy path. The ignore entries
+  appear only inside a Git work tree (the menu itself stays available without
+  one, with just Open and Copy path); dimmed/ignored rows hide them, and rows
+  whose path passes through a symlinked directory hide them too. Rows inside a
+  nested repository target that repository. The second picker offers
+  `This file` (plus `All *.ext` when the basename has an extension) for files
+  and `This folder` for directories; a symlink row always offers only
+  `This file` (no trailing slash, even when it points at a directory). The
+  sidebar never writes Git
+  state: the choice routes a `NavigateTarget::AddIgnore` request to the Git
+  workspace over its control socket, which appends the rule under the
+  repository lock and shows the notice (`Added /a.txt to .gitignore`, an
+  already-present notice, and a tracked-files warning when the rule matches
+  tracked paths until `git rm --cached`). The next `IgnoreCache` stamp refresh
+  dims the row. The view's header is the
   home-contracted root path (`~/VScode/...`) with no icon;
   a path wider than the pane keeps its `~/` head and its file-name tail
   behind a middle ellipsis so nothing wraps. A shown file's header carries

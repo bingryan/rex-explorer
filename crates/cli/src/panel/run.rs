@@ -472,10 +472,12 @@ pub(crate) fn run_panel_with_client(
                     input_tx.clone(),
                 );
                 let mut ready_project_effects: Vec<ProjectMenuEffect> = Vec::new();
+                let mut ready_file_effects: Vec<FileMenuEffect> = Vec::new();
                 let mut ready_worktree_effects: Vec<WorktreeMenuEffect> = Vec::new();
                 let mut ready_branch_effects: Vec<BranchMenuEffect> = Vec::new();
                 let mut ready_stash_effects: Vec<StashMenuEffect> = Vec::new();
                 let mut ready_tag_effects: Vec<TagMenuEffect> = Vec::new();
+                let mut ready_submodule_effects: Vec<SubmoduleMenuEffect> = Vec::new();
                 let mut menu_dialog = MenuDialogState::new();
                 let mut appearance_probe = crate::appearance::AppearanceProbe::new(choice);
                 if mouse.is_some() {
@@ -737,6 +739,9 @@ pub(crate) fn run_panel_with_client(
                             Some(NativeMenuEffect::Project(effect)) => {
                                 ready_project_effects.push(effect);
                             }
+                            Some(NativeMenuEffect::File(effect)) => {
+                                ready_file_effects.push(effect);
+                            }
                             Some(NativeMenuEffect::Worktree(effect)) => {
                                 ready_worktree_effects.push(effect);
                             }
@@ -748,6 +753,9 @@ pub(crate) fn run_panel_with_client(
                             }
                             Some(NativeMenuEffect::Tag(effect)) => {
                                 ready_tag_effects.push(effect);
+                            }
+                            Some(NativeMenuEffect::Submodule(effect)) => {
+                                ready_submodule_effects.push(effect);
                             }
                             Some(NativeMenuEffect::PluginActionChosen {
                                 plugin_id,
@@ -1280,11 +1288,18 @@ pub(crate) fn run_panel_with_client(
                                                         .or_else(|| {
                                                             tag_menu_job_for_target(target, &model)
                                                         })
+                                                        .or_else(|| {
+                                                            submodule_menu_job_for_target(
+                                                                target, &model,
+                                                            )
+                                                        })
                                                 }
                                                 PanelView::Plugins => {
                                                     plugin_row_menu_job_for_target(target, &model)
                                                 }
-                                                PanelView::Files => None,
+                                                PanelView::Files => {
+                                                    file_menu_job_for_target(target, &model)
+                                                }
                                             });
                                         if let Some(job) = job {
                                             submit_native_menu(
@@ -1381,6 +1396,9 @@ pub(crate) fn run_panel_with_client(
                                                     stash_menu_job_for_target(target, &model)
                                                 })
                                                 .or_else(|| tag_menu_job_for_target(target, &model))
+                                                .or_else(|| {
+                                                    submodule_menu_job_for_target(target, &model)
+                                                })
                                         });
                                     if let Some(job) = job {
                                         submit_native_menu(
@@ -1396,6 +1414,21 @@ pub(crate) fn run_panel_with_client(
                                     let job =
                                         hit_at(&frame, click.row, click.col).and_then(|target| {
                                             plugin_row_menu_job_for_target(target, &model)
+                                        });
+                                    if let Some(job) = job {
+                                        submit_native_menu(
+                                            &mut menu_dialog,
+                                            &native_menu_worker,
+                                            &mut action_notice,
+                                            job,
+                                        );
+                                        selected = None;
+                                        needs_redraw = true;
+                                    }
+                                } else if !help_open && view == PanelView::Files {
+                                    let job =
+                                        hit_at(&frame, click.row, click.col).and_then(|target| {
+                                            file_menu_job_for_target(target, &model)
                                         });
                                     if let Some(job) = job {
                                         submit_native_menu(
@@ -1448,6 +1481,54 @@ pub(crate) fn run_panel_with_client(
                             other => {
                                 needs_redraw = true;
                                 actions.push(other);
+                            }
+                        }
+                    }
+                    for effect in ready_file_effects.drain(..) {
+                        needs_redraw = true;
+                        match effect {
+                            FileMenuEffect::Open { rel, is_dir } => {
+                                if is_dir {
+                                    if !expanded.remove(&rel) {
+                                        expanded.insert(rel);
+                                    }
+                                } else if let Some(root) = &tree_root {
+                                    let _ = action_gate.submit(
+                                        &action_worker,
+                                        ActionJob::OpenInViewer {
+                                            root: root.clone(),
+                                            rel,
+                                            session_id: session_id.map(str::to_string),
+                                            hidden_terminal: hidden_terminal.clone(),
+                                            side,
+                                        },
+                                    );
+                                }
+                            }
+                            FileMenuEffect::AddIgnore {
+                                repo_root,
+                                path,
+                                kind,
+                                target,
+                            } => {
+                                let _ = action_gate.submit(
+                                    &action_worker,
+                                    ActionJob::OpenGitAddIgnore {
+                                        repo: repo_root,
+                                        session_id: session_id.map(str::to_string),
+                                        path: path.display_lossy(),
+                                        kind,
+                                        target,
+                                    },
+                                );
+                            }
+                            FileMenuEffect::CopyPath { path } => {
+                                let _ = action_gate.submit(
+                                    &action_worker,
+                                    ActionJob::CopyPath {
+                                        path: path.display().to_string(),
+                                    },
+                                );
                             }
                         }
                     }
@@ -1573,6 +1654,38 @@ pub(crate) fn run_panel_with_client(
                                         index,
                                         sha,
                                         action,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    for effect in ready_submodule_effects.drain(..) {
+                        needs_redraw = true;
+                        match effect {
+                            SubmoduleMenuEffect::OpenInWorkspace { path } => {
+                                let _ = action_gate.submit(
+                                    &action_worker,
+                                    ActionJob::OpenGitWorktree {
+                                        repo: path,
+                                        session_id: session_id.map(str::to_string),
+                                    },
+                                );
+                            }
+                            SubmoduleMenuEffect::OpenInNewTab { path, name } => {
+                                let _ = action_gate.submit(
+                                    &action_worker,
+                                    ActionJob::OpenWorktreeTab {
+                                        path,
+                                        name,
+                                        session_id: session_id.map(str::to_string),
+                                    },
+                                );
+                            }
+                            SubmoduleMenuEffect::CopyPath { path } => {
+                                let _ = action_gate.submit(
+                                    &action_worker,
+                                    ActionJob::CopyPath {
+                                        path: path.display().to_string(),
                                     },
                                 );
                             }
@@ -2192,6 +2305,16 @@ pub(crate) fn run_panel_with_client(
                                     },
                                 );
                             }
+                            Some(PanelTarget::OpenGitSubmodule { repo }) => {
+                                let _ = action_gate.submit(
+                                    &action_worker,
+                                    ActionJob::OpenGitWorktree {
+                                        repo: repo.clone(),
+                                        session_id: session_id.map(str::to_string),
+                                    },
+                                );
+                            }
+                            Some(PanelTarget::SubmoduleMenu { .. }) => {}
                             Some(PanelTarget::OpenGitWorktrees { repo }) => {
                                 let _ = action_gate.submit(
                                     &action_worker,

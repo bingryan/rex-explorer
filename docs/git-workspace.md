@@ -26,7 +26,8 @@ Three entry points open or reuse the same floating layer:
   row, file rows (directly on that file's File Diff), commit rows (Commit
   Detail), the COMMITS tail row (Commit Graph), branch/tag rows (Commit
   Detail), the WORKTREES `+ New worktree…` row (Worktrees view with its
-  New-worktree dialog chain), the `Fetch · Pull · Push` links, and the
+  New-worktree dialog chain), initialized `SUBMODULES` rows (opening that
+  submodule as its own repository), the `Fetch · Pull · Push` links, and the
   in-progress marker all route through the same open path.
 - **CLI**: `rex-explorer git-workspace-open --session <id> --repo <path>`
   (see [CLI](#cli) below).
@@ -65,6 +66,7 @@ status re-probes on a 5 s timer and on focus return.
 | `CHANGES` | Group counts plus up to 10 files (`kind path +a −d`); the workspace's selected file is bold | Heading folds/unfolds; a file row opens its File Diff with its side; `+N more` opens the workspace Changes view |
 | `COMMITS` | First 20 commits of HEAD as a compact graph (4-lane cap), 5-row preview | Commit row opens Commit Detail; the dim tail row (`+N more in graph ›`, or `open graph ›` when 5 or fewer; shortened on narrow panes) opens Commit Graph |
 | `BRANCHES` | Local then remote branches, 2-row preview; current bold with `●`; upstream `↑a ↓b` when nonzero | Non-current local branch row routes a checkout confirmation to the workspace; current/remote rows open that tip's Commit Detail; right-click or `m` opens the branch menu (non-current local: Compare with current…, New branch from here…, Rename…, Delete…, Set upstream…, Merge into current…, Rebase current onto…; current local: New branch from here…, Rename…, Set upstream…; remote: New branch from here…). Menu choices only route to the workspace pane |
+| `SUBMODULES` | Hidden entirely when the repository has no gitlinks; rows show `path`, a state chip (`uninitialized`, `moved`, `conflict`, `dirty`, `ok`, or `not checked`), short `recorded → checked-out` SHAs when moved, and a dim `run git submodule update --init` hint on uninitialized rows | Heading folds/unfolds; an initialized row opens the submodule as its own repository in the Git workspace (re-rooting through the socket `switch repo` path); right-click or `m` opens the native menu: Open in Git workspace, Open in new tab, Copy path; uninitialized rows offer only Copy path |
 | `WORKTREES` | Always shown; 3-row preview (folded by default when the repository has only the main worktree, expanded by default otherwise); expanded content ends with a dim `+ New worktree…` row | Heading folds/unfolds; a row switches the workspace to that worktree (Changes view); `+ New worktree…` opens the workspace Worktrees view and starts its New-worktree dialog chain; right-click or `m` opens the native menu: Open in new tab (`rex window new` in the same session), Remove… (clean, non-main, non-current only; routed to the workspace confirmation), Copy path |
 | `TAGS` | 2-row preview `name short-sha` | Click opens Commit Detail; right-click or `m` opens the native menu (Open commit, Push tag…, Delete local tag). Menu choices only route to the workspace pane |
 | `STASHES` | Folded by default, `stash@{n} message time` | Click opens Stash Detail; right-click or `m` opens the native menu (Apply, Pop, Drop…, Branch…) |
@@ -73,8 +75,14 @@ status re-probes on a 5 s timer and on focus return.
 WORKTREES previews; fold state is in memory. WORKTREES starts folded only
 when the repository has the main worktree alone (and no prunable entry), so
 the first `+ New worktree…` row is one click away; its summary probes run
-only while the section is expanded. Mouse wheel and PageUp/PageDown scroll
-the Tab3 sections; the toolbar stays fixed.
+only while the section is expanded. `SUBMODULES` is read-only and computed
+on the `RepoStamp` change with the other header sections (not on the 5 s
+dirty-status tick): gitlinks come from `ls-files -s`, names/URLs from
+`.gitmodules`, and initialized work trees are probed within a shared 5 s
+budget (nested submodules only under an initialized parent, capped at depth
+3 and 200 entries; remaining rows read `not checked`). It never runs
+`submodule update/init/sync/foreach` and never fetches. Mouse wheel and
+PageUp/PageDown scroll the Tab3 sections; the toolbar stays fixed.
 
 ## Workspace views
 
@@ -87,7 +95,13 @@ result notice replaces it briefly.
 Grouped `Staged / Unstaged / Untracked / Conflicted` rows with
 `status path +a −d`; the selected file's diff preview appears below. A
 clean work tree shows `working tree clean`; only actions valid for the
-selected row/side are offered.
+selected row/side are offered. Gitlink (submodule) rows show a `submodule`
+marker and the recorded/checked-out short SHAs (`submodule c123456 →
+d789abc` when they differ) instead of line stats, and their preview shows
+the same submodule summary instead of a text diff; `Enter` (or Open
+submodule) opens the submodule as its own repository in the workspace
+(falling back to a `run git submodule update --init` notice when it is not
+initialized).
 
 Actions: **Stage**, **Unstage**, **Discard…**, **Commit…**, **Amend…**,
 **Open diff**, conflict-resolution actions (see below), and (in File Diff)
@@ -115,7 +129,23 @@ Actions: **Stage**, **Unstage**, **Discard…**, **Commit…**, **Amend…**,
   amend is available and something is staged, Commit first asks `New commit`
   or `Amend <sha> <subject>`.
 - Amend is offered for a born, non-merge HEAD with no operation in progress.
-- Open diff opens the selected file's File Diff view.
+- Open diff opens the selected file's File Diff view; on a submodule row
+  the action reads Open submodule and opens that submodule's repository in
+  the workspace (Changes view).
+- Untracked rows have an `m` or right-click menu: `Add to .gitignore…` or
+  `Add to local exclude…`, then `This file` or `All *.ext` (the extension
+  choice appears only when the basename has an extension). The pane appends
+  the rule through the `GitWriter` under the repository lock: exact duplicate
+  lines return already-present without writing, existing lines, file mode and
+  CRLF/LF style are kept, a missing trailing newline is added, symlinked or
+  non-regular targets are refused, and literal file/folder patterns escape
+  `*?[\`, leading `#`/`!`, and trailing spaces (`/a/[x].txt` ->
+  `/a/\[x].txt`). The notice reads `Added /a.txt to .gitignore`,
+  `/a.txt already in .gitignore`, or the same with `local exclude` for
+  `.git/info/exclude`; when tracked paths still match it appends
+  `1 tracked file still matches — ignore has no effect until you untrack them
+  (git rm --cached)` (or `N tracked files` for more) and never runs
+  `git rm --cached` itself.
 
 Conflicted rows replace Stage/Unstage/Discard with kind-specific actions:
 
@@ -606,6 +636,7 @@ Global workspace keys (pane focused):
 | `a` on a conflicted row | Mark resolved (still selects the current hunk in non-conflicted File Diff views) |
 | `e` on a conflicted row | Open in `$VISUAL` / `$EDITOR`, or open the working file in the read-only viewer split |
 | `m` on a conflicted row | Full conflict menu (keep sides/file, delete, mark resolved, open in editor) |
+| `m` on an untracked row | Ignore menu: Add to .gitignore… / Add to local exclude… → This file / All `*.ext` |
 | `s` | Stage (Changes/File Diff): in File Diff, selected lines or the hunk under the cursor when patchable; whole-file link otherwise |
 | `u` | Unstage (Changes/File Diff), same hunk/selection rule |
 | `c` | Commit… (Changes) |
@@ -628,7 +659,8 @@ ref chip it opens Branch Compare with HEAD; on a tag chip it opens the tag
 menu; left-clicking a tag chip also opens the tag menu); `m` opens the same
 commit row menu on Commit Graph and Commit Detail; right-click on a Reflog
 row opens its row menu; right-click on a conflicted
-row opens the conflict menu; the wheel and
+row opens the conflict menu; right-click on an untracked Changes row opens the
+ignore menu; the wheel and
 PageUp/PageDown scroll three rows per notch
 (selection changes only on click or keys); dragging the title row moves the
 layer; title controls minimize, maximize/restore, and close.
@@ -662,6 +694,7 @@ layer; title controls minimize, maximize/restore, and close.
 | Branch from stash | Name input validated like branch create, then confirmation → `switch -c <name> <stash^1>`, `stash apply --index <sha>`, verified drop | `check-ref-format --branch` and existing local names refused; verified `(index, sha)`; refused in-progress; conflicts keep the stash and report |
 | Continue / Skip / Abort | Continue asks confirmation (only with no conflicts); Skip runs for an empty cherry-pick/revert; Abort is a danger confirmation | `GIT_EDITOR=true` keeps revert/cherry-pick from opening an editor |
 | New / Remove / Prune worktree | Dialog chains described above | Removal validates clean/non-main/non-current/unlocked and terminal usage; never `--force`; ignored-entry snapshot checked at write time |
+| Add to .gitignore / local exclude | Pickers choose `.gitignore` or local exclude, then `This file` / `This folder` / `All *.ext`; notice names the escaped pattern and warns about still-tracked matches | Under the repository lock; append-only atomic temp+rename keeps other lines, existing mode and CRLF/LF; a new file gets `0666 & !umask`; duplicate exact line returns already-present; symlink/non-regular target refused; literal wildcard/`#`/`!`/trailing-space escaping; tracked-path lookup treats names literally and a lookup failure after the write still reports success with no warning; never runs `git rm --cached` |
 | Fetch / Pull / Push | See [Sync and authentication](#sync-and-authentication) | Never forces; non-interactive; credentials stripped |
 
 Every Git write is serialized through one `GitWriter` thread and a
@@ -885,6 +918,11 @@ as a Lua error and the Rust caller treats the failed call as "no".
 - **Status freshness**: work-tree status refreshes on a bounded 5 s timer
   and on focus return, so the dirty marker and Change counts can lag a
   quick external edit by up to 5 s.
+- **Submodule status is read-only**: Tab3 `SUBMODULES` and the Changes
+  gitlink marker never run `git submodule update/init/sync/foreach` and
+  never fetch; nested submodules are listed only under an initialized parent
+  (depth 3, 200 entries, shared 5 s budget), and rows left unprobed when the
+  budget expires read `not checked`.
 - **Hunk/line staging is strict about stale diffs**: a hunk or line action
   aborts with `file changed, refresh and try again` if the file's diff
   differs from what was rendered. Whole-file-only reasons (binary,

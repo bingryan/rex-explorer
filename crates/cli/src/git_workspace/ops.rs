@@ -32,6 +32,7 @@ use rex_explorer_core::git::conflict::{
 use rex_explorer_core::git::diff::{DiffPair, DiffSide, LoadedBlob, load_side};
 use rex_explorer_core::git::exec::{CancelToken, GitCommand, TIMEOUT_PROBE};
 use rex_explorer_core::git::history::{FileHistoryPage, file_history_with_generation};
+use rex_explorer_core::git::ignore::{self, AddOutcome, AddStatus, IgnoreKind, IgnoreTarget};
 use rex_explorer_core::git::in_progress::{self, InProgressKind};
 use rex_explorer_core::git::patch::{
     LineRef, PatchOp, PatchSource, WholeFileReason, apply_mode_change, apply_selection,
@@ -46,6 +47,7 @@ use rex_explorer_core::git::stash::{
     self, StashApplyOutcome, StashCreateKind, StashDetail, StashPopOutcome, StashRef,
 };
 use rex_explorer_core::git::status::{FileChange, GitStatus, status};
+use rex_explorer_core::git::submodule::{SubmoduleEntry, submodule_status};
 use rex_explorer_core::git::sync::{self, PullOutcome, PullStrategy, SyncOptions};
 use rex_explorer_core::git::tag;
 use rex_explorer_core::git::worktree::{
@@ -162,6 +164,12 @@ pub enum WriteJob {
     Discard {
         repo: RepositoryContext,
         paths: Vec<RepoPath>,
+    },
+    AddIgnore {
+        repo: RepositoryContext,
+        path: RepoPath,
+        kind: IgnoreKind,
+        target: IgnoreTarget,
     },
     Patch {
         repo: RepositoryContext,
@@ -367,6 +375,7 @@ impl WriteJob {
             WriteJob::Stage { repo, .. }
             | WriteJob::Unstage { repo, .. }
             | WriteJob::Discard { repo, .. }
+            | WriteJob::AddIgnore { repo, .. }
             | WriteJob::Patch { repo, .. }
             | WriteJob::Mode { repo, .. }
             | WriteJob::Commit { repo, .. }
@@ -459,6 +468,9 @@ impl WriteJob {
             WriteJob::Stage { paths, .. } => format!("staged {} file(s)", paths.len()),
             WriteJob::Unstage { paths, .. } => format!("unstaged {} file(s)", paths.len()),
             WriteJob::Discard { paths, .. } => format!("discarded {} file(s)", paths.len()),
+            WriteJob::AddIgnore { path, .. } => {
+                format!("add {} to ignore rules", path.display_lossy())
+            }
             WriteJob::Patch { op, selection, .. } => match op {
                 PatchOp::Stage => format!("staged {} line(s)", selection.len()),
                 PatchOp::Unstage => format!("unstaged {} line(s)", selection.len()),
@@ -584,6 +596,19 @@ impl WriteJob {
                     Ok(after) => Ok(discard_label(&before, &after, &paths)),
                     Err(_) => Ok(label),
                 }
+            }
+            WriteJob::AddIgnore {
+                repo,
+                path,
+                kind,
+                target,
+            } => {
+                let pattern = ignore::ignore_pattern(&path, kind).ok_or_else(|| {
+                    WriteError::Message(format!("{} has no extension", path.display_lossy()))
+                })?;
+                let outcome = ignore::add_ignore_rule(&repo, target, &pattern)
+                    .map_err(|error| WriteError::Message(format_plain_error(error)))?;
+                Ok(ignore_notice(target, &outcome))
             }
             WriteJob::Amend {
                 repo,
@@ -875,6 +900,7 @@ impl WriteJob {
                 }
                 WriteJob::SkipOperation { repo, kind } => in_progress::skip_operation(&repo, kind),
                 WriteJob::Discard { .. }
+                | WriteJob::AddIgnore { .. }
                 | WriteJob::Amend { .. }
                 | WriteJob::Reset { .. }
                 | WriteJob::Fetch { .. }
@@ -910,6 +936,31 @@ pub fn format_plain_error(error: GitError) -> String {
         } => stderr,
         other => other.to_string(),
     }
+}
+
+/// Notice shown after an ignore rule was added (or already existed). Tracked
+/// matches are warned about but never untracked automatically.
+pub fn ignore_notice(target: IgnoreTarget, outcome: &AddOutcome) -> String {
+    let location = match target {
+        IgnoreTarget::RepoGitignore => ".gitignore",
+        IgnoreTarget::InfoExclude => "local exclude",
+    };
+    let mut notice = match outcome.status {
+        AddStatus::Added => format!("Added `{}` to {location}", outcome.pattern),
+        AddStatus::AlreadyPresent => format!("`{}` already in {location}", outcome.pattern),
+    };
+    if !outcome.tracked_paths.is_empty() {
+        let count = outcome.tracked_paths.len();
+        let (noun, verb) = if count == 1 {
+            ("file", "matches")
+        } else {
+            ("files", "match")
+        };
+        notice.push_str(&format!(
+            " · {count} tracked {noun} still {verb} — ignore has no effect until you untrack them (git rm --cached)"
+        ));
+    }
+    notice
 }
 
 fn format_branch_operation_error(error: GitError) -> String {
@@ -1284,6 +1335,7 @@ pub struct ChangesData {
     pub head_oid: Option<Oid>,
     pub conflicts: Vec<ConflictEntry>,
     pub side_labels: SideLabels,
+    pub submodules: Vec<SubmoduleEntry>,
 }
 
 /// Why a filtered/paged graph read did not return a page.
@@ -1667,11 +1719,23 @@ fn run_read_job(job: ReadJob) -> ReadResult {
                             ),
                         )
                     };
+                    let needs_submodules = status
+                        .staged
+                        .iter()
+                        .chain(status.unstaged.iter())
+                        .any(|change| change.submodule)
+                        || conflicts.iter().any(|entry| entry.submodule);
+                    let submodules = if needs_submodules {
+                        submodule_status(&repo).unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
                     ChangesData {
                         status,
                         head_oid: head_oid(&repo.root),
                         conflicts,
                         side_labels,
+                        submodules,
                     }
                 })
                 .map_err(|error| error.to_string());
@@ -4005,6 +4069,10 @@ pub enum DialogJob {
         labels: SideLabels,
         expected: ConflictExpectation,
     },
+    IgnoreMenu {
+        repo: RepositoryContext,
+        path: RepoPath,
+    },
     CreateTag {
         repo: RepositoryContext,
         oid: Oid,
@@ -4190,6 +4258,12 @@ pub enum DialogOutcome {
     },
     OpenEditor {
         path: RepoPath,
+    },
+    AddIgnore {
+        repo: RepositoryContext,
+        path: RepoPath,
+        kind: IgnoreKind,
+        target: IgnoreTarget,
     },
     CreateTag {
         repo: RepositoryContext,
@@ -4953,6 +5027,9 @@ pub fn run_dialog_job_with_bin(bin: &str, session: &str, job: DialogJob) -> Dial
                 DialogOutcome::Cancelled
             }
         }
+        DialogJob::IgnoreMenu { repo, path } => {
+            ignore_menu_dialog_with_bin(bin, session, repo, path)
+        }
         DialogJob::ConflictMenu {
             repo,
             path,
@@ -5093,6 +5170,59 @@ pub fn run_dialog_job_with_bin(bin: &str, session: &str, job: DialogJob) -> Dial
             current,
             suggested_path,
         } => graph_filter_picker_dialog_with_bin(bin, session, current, suggested_path),
+    }
+}
+
+/// Menu for an untracked Changes row: choose where to write the rule, then
+/// which literal form (`this file` or `all *.ext`). The pane writes it through
+/// the GitWriter under the repository lock.
+fn ignore_menu_dialog_with_bin(
+    bin: &str,
+    session: &str,
+    repo: RepositoryContext,
+    path: RepoPath,
+) -> DialogOutcome {
+    let display = clean_text(&path.display_lossy());
+    let target_request = PickRequest {
+        title: "Add to ignore".to_string(),
+        detail: Some(display.clone()),
+        options: vec![
+            ("gitignore".to_string(), "Add to .gitignore…".to_string()),
+            ("exclude".to_string(), "Add to local exclude…".to_string()),
+            ("cancel".to_string(), "Cancel".to_string()),
+        ],
+    };
+    let target = match run_pick_with_bin(bin, session, &target_request).as_deref() {
+        Some("gitignore") => IgnoreTarget::RepoGitignore,
+        Some("exclude") => IgnoreTarget::InfoExclude,
+        _ => return DialogOutcome::Cancelled,
+    };
+    let mut options = vec![("file".to_string(), "This file".to_string())];
+    if let Some(pattern) = ignore::ignore_pattern(&path, IgnoreKind::Extension) {
+        options.push(("extension".to_string(), format!("All `{pattern}`")));
+    }
+    options.push(("cancel".to_string(), "Cancel".to_string()));
+    let title = match target {
+        IgnoreTarget::RepoGitignore => "Add to .gitignore",
+        IgnoreTarget::InfoExclude => "Add to local exclude",
+    };
+    let kind_request = PickRequest {
+        title: title.to_string(),
+        detail: Some(display),
+        options,
+    };
+    let kind = match run_pick_with_bin(bin, session, &kind_request).as_deref() {
+        Some("file") => IgnoreKind::File,
+        Some("extension") if ignore::ignore_pattern(&path, IgnoreKind::Extension).is_some() => {
+            IgnoreKind::Extension
+        }
+        _ => return DialogOutcome::Cancelled,
+    };
+    DialogOutcome::AddIgnore {
+        repo,
+        path,
+        kind,
+        target,
     }
 }
 
@@ -5885,6 +6015,24 @@ pub fn finish_dialog_with_session(
         DialogOutcome::OpenEditor { path } => {
             conflict_action::open_in_editor(state, session, &path, now);
         }
+        DialogOutcome::AddIgnore {
+            repo,
+            path,
+            kind,
+            target,
+        } => {
+            let _ = submit_write(
+                state,
+                writer,
+                WriteJob::AddIgnore {
+                    repo,
+                    path,
+                    kind,
+                    target,
+                },
+                now,
+            );
+        }
         DialogOutcome::CreateTag {
             repo,
             name,
@@ -6059,6 +6207,137 @@ mod tests {
                 scroll: 0,
             },
         )
+    }
+
+    fn merge_conflict(dir: &Path, branch: &str) {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "init.defaultBranch=main",
+                "-c",
+                "commit.gpgsign=false",
+                "merge",
+                "--no-edit",
+                branch,
+            ])
+            .output()
+            .expect("git merge spawns");
+        assert!(!out.status.success(), "expected a merge conflict");
+    }
+
+    #[test]
+    fn changes_reads_probe_submodules_only_for_gitlink_conflicts() {
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !git_available() {
+            return;
+        }
+
+        // A normal file conflict next to a clean, initialized submodule: the
+        // submodule probe must not run.
+        let tmp = tempfile::tempdir().unwrap();
+        let sub = tmp.path().join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        git_ok(&sub, &["init", "-q", "-b", "main"]);
+        commit_file(&sub, "s.txt", "s\n", "sub");
+        let root = tmp.path().join("super");
+        std::fs::create_dir_all(&root).unwrap();
+        git_ok(&root, &["init", "-q", "-b", "main"]);
+        commit_file(&root, "a.txt", "a\n", "init");
+        git_ok(
+            &root,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                sub.to_str().unwrap(),
+                "libs/foo",
+            ],
+        );
+        git_ok(&root, &["commit", "-q", "-m", "add submodule"]);
+        git_ok(&root, &["checkout", "-q", "-b", "feature"]);
+        commit_file(&root, "a.txt", "feature\n", "feature");
+        git_ok(&root, &["checkout", "-q", "main"]);
+        commit_file(&root, "a.txt", "main\n", "main");
+        merge_conflict(&root, "feature");
+        let ctx = discover(&root).unwrap();
+        let ReadResult::Changes { result, .. } = run_read_job(ReadJob::Changes {
+            generation: 1,
+            repo: ctx,
+        }) else {
+            panic!("expected a Changes result");
+        };
+        let data = result.unwrap();
+        assert_eq!(data.conflicts.len(), 1, "{:?}", data.conflicts);
+        assert!(!data.conflicts[0].submodule);
+        assert!(
+            data.submodules.is_empty(),
+            "normal conflict must not probe submodules: {:?}",
+            data.submodules
+        );
+
+        // A real gitlink conflict does trigger the submodule probe.
+        let tmp = tempfile::tempdir().unwrap();
+        let sub = tmp.path().join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        git_ok(&sub, &["init", "-q", "-b", "main"]);
+        commit_file(&sub, "a.txt", "one\n", "one");
+        let first = git_stdout(&sub, &["rev-parse", "HEAD"]).trim().to_string();
+        commit_file(&sub, "a.txt", "two\n", "two");
+        let second = git_stdout(&sub, &["rev-parse", "HEAD"]).trim().to_string();
+        commit_file(&sub, "a.txt", "three\n", "three");
+        let root = tmp.path().join("super");
+        std::fs::create_dir_all(&root).unwrap();
+        git_ok(&root, &["init", "-q", "-b", "main"]);
+        commit_file(&root, "root.txt", "root\n", "init");
+        git_ok(
+            &root,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                sub.to_str().unwrap(),
+                "libs/foo",
+            ],
+        );
+        git_ok(&root, &["commit", "-q", "-m", "add submodule"]);
+        git_ok(&root, &["branch", "feature"]);
+        let foo = root.join("libs/foo");
+        git_ok(&foo, &["checkout", "-q", &second]);
+        git_ok(&root, &["add", "libs/foo"]);
+        git_ok(&root, &["commit", "-q", "-m", "main bump"]);
+        git_ok(&root, &["checkout", "-q", "feature"]);
+        git_ok(&foo, &["checkout", "-q", &first]);
+        git_ok(&root, &["add", "libs/foo"]);
+        git_ok(&root, &["commit", "-q", "-m", "feature bump"]);
+        git_ok(&root, &["checkout", "-q", "main"]);
+        merge_conflict(&root, "feature");
+        let ctx = discover(&root).unwrap();
+        let ReadResult::Changes { result, .. } = run_read_job(ReadJob::Changes {
+            generation: 1,
+            repo: ctx,
+        }) else {
+            panic!("expected a Changes result");
+        };
+        let data = result.unwrap();
+        assert_eq!(data.conflicts.len(), 1, "{:?}", data.conflicts);
+        assert!(data.conflicts[0].submodule);
+        assert!(
+            data.submodules.iter().any(|entry| {
+                entry.path == "libs/foo"
+                    && entry.state == rex_explorer_core::git::submodule::SubmoduleState::Conflict
+            }),
+            "gitlink conflict must probe submodules: {:?}",
+            data.submodules
+        );
     }
 
     #[test]
@@ -12094,6 +12373,149 @@ mod tag_dialog_tests {
             &["remote", "add", "backup", repo.backup.to_str().unwrap()],
         );
         run_git(&repo.root, &["config", "branch.main.remote", "origin"]);
+    }
+
+    #[test]
+    fn add_ignore_menu_offers_targets_and_forms_by_path_kind() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let (_repo_tmp, ctx) = {
+            let repo = tag_repo(false);
+            (repo._tmp, repo.ctx)
+        };
+        let log = tmp.path().join("args.log");
+        let body = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+case " $* " in
+  *"Add to ignore"*) printf '%s\n' '{{"id":"exclude"}}' ;;
+  *"Add to local exclude"*) printf '%s\n' '{{"id":"extension"}}' ;;
+  *) exit 1 ;;
+esac
+"#,
+            log = log.display()
+        );
+        let bin = fake_rex(tmp.path(), &body);
+        let path = RepoPath::new("notes.txt").unwrap();
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::IgnoreMenu {
+                repo: ctx.clone(),
+                path: path.clone(),
+            },
+        );
+        match outcome {
+            DialogOutcome::AddIgnore {
+                path: got_path,
+                kind,
+                target,
+                ..
+            } => {
+                assert_eq!(got_path, path);
+                assert_eq!(kind, IgnoreKind::Extension);
+                assert_eq!(target, IgnoreTarget::InfoExclude);
+            }
+            other => panic!("expected AddIgnore, got {other:?}"),
+        }
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(logged.contains("Add to .gitignore"), "{logged}");
+        assert!(logged.contains("Add to local exclude"), "{logged}");
+        assert!(logged.contains("This file"), "{logged}");
+        assert!(logged.contains("All `*.txt`"), "{logged}");
+
+        // A file without an extension has no "all *.ext" choice.
+        let no_ext_log = tmp.path().join("no-ext.log");
+        let no_ext_body = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+case " $* " in
+  *"Add to ignore"*) printf '%s\n' '{{"id":"gitignore"}}' ;;
+  *"Add to .gitignore"*) printf '%s\n' '{{"id":"file"}}' ;;
+  *) exit 1 ;;
+esac
+"#,
+            log = no_ext_log.display()
+        );
+        let bin = fake_rex(tmp.path(), &no_ext_body);
+        let outcome = run_dialog_job_with_bin(
+            bin.to_str().unwrap(),
+            "session:s",
+            DialogJob::IgnoreMenu {
+                repo: ctx.clone(),
+                path: RepoPath::new("Makefile").unwrap(),
+            },
+        );
+        match outcome {
+            DialogOutcome::AddIgnore { kind, target, .. } => {
+                assert_eq!(kind, IgnoreKind::File);
+                assert_eq!(target, IgnoreTarget::RepoGitignore);
+            }
+            other => panic!("expected AddIgnore, got {other:?}"),
+        }
+        let logged = std::fs::read_to_string(&no_ext_log).unwrap();
+        assert!(!logged.contains("All `*"), "{logged}");
+    }
+
+    #[test]
+    fn add_ignore_write_reports_added_already_present_and_tracked_matches() {
+        if !git_available() {
+            return;
+        }
+        let (_repo_tmp, ctx) = {
+            let repo = tag_repo(false);
+            (repo._tmp, repo.ctx)
+        };
+        let path = RepoPath::new("a.txt").unwrap();
+        let job = || WriteJob::AddIgnore {
+            repo: ctx.clone(),
+            path: path.clone(),
+            kind: IgnoreKind::File,
+            target: IgnoreTarget::RepoGitignore,
+        };
+        let notice = job().execute().unwrap();
+        assert_eq!(
+            notice,
+            "Added `/a.txt` to .gitignore · 1 tracked file still matches — ignore has no effect until you untrack them (git rm --cached)"
+        );
+        assert_eq!(
+            std::fs::read_to_string(ctx.root.join(".gitignore")).unwrap(),
+            "/a.txt\n"
+        );
+        let again = job().execute().unwrap();
+        assert_eq!(
+            again,
+            "`/a.txt` already in .gitignore · 1 tracked file still matches — ignore has no effect until you untrack them (git rm --cached)"
+        );
+        // A local exclude rule uses the same notice shape.
+        let local = WriteJob::AddIgnore {
+            repo: ctx,
+            path: RepoPath::new("Makefile").unwrap(),
+            kind: IgnoreKind::File,
+            target: IgnoreTarget::InfoExclude,
+        };
+        assert_eq!(
+            local.execute().unwrap(),
+            "Added `/Makefile` to local exclude"
+        );
+        // Plural tracked matches use "files".
+        assert_eq!(
+            ignore_notice(
+                IgnoreTarget::RepoGitignore,
+                &AddOutcome {
+                    status: AddStatus::Added,
+                    pattern: "*.txt".to_string(),
+                    file: std::path::PathBuf::from(".gitignore"),
+                    tracked_paths: vec![
+                        RepoPath::new("a.txt").unwrap(),
+                        RepoPath::new("b.txt").unwrap(),
+                    ],
+                }
+            ),
+            "Added `*.txt` to .gitignore · 2 tracked files still match — ignore has no effect until you untrack them (git rm --cached)"
+        );
     }
 
     fn fake_rex(dir: &Path, body: &str) -> PathBuf {

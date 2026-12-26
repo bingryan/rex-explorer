@@ -295,6 +295,11 @@ fn view_for_target(target: &socket::NavigateTarget) -> ViewState {
             selected: None,
             scroll: 0,
         },
+        socket::NavigateTarget::AddIgnore { .. } => ViewState::Changes {
+            filter: ChangesFilter::All,
+            selected: None,
+            scroll: 0,
+        },
         socket::NavigateTarget::Branch { .. } => ViewState::Changes {
             filter: ChangesFilter::All,
             selected: None,
@@ -366,7 +371,10 @@ fn apply_navigate(
     nav: socket::NavigateRequest,
     last_stamp: &mut Option<RepoStamp>,
 ) -> Option<PendingWorktreeAction> {
-    if matches!(nav.target, socket::NavigateTarget::Sync { .. }) {
+    if matches!(
+        nav.target,
+        socket::NavigateTarget::Sync { .. } | socket::NavigateTarget::AddIgnore { .. }
+    ) {
         if state.repo.root != nav.repo.root {
             state.switch_repo(nav.repo);
             *last_stamp = Some(RepoStamp::compute(&state.repo.root));
@@ -610,6 +618,7 @@ fn apply_changes_result(
             state.changes.head_oid = data.head_oid;
             state.changes.conflicts = data.conflicts;
             state.changes.side_labels = data.side_labels;
+            state.changes.submodules = data.submodules;
             state.changes.error = None;
             state.changes.loaded_generation = Some(generation);
         }
@@ -1137,6 +1146,9 @@ fn current_diff_target(state: &GitWorkspaceState) -> Option<(DiffKey, ops::ReadJ
     match &state.view {
         ViewState::Changes { .. } => {
             let row = state.selected_change()?;
+            if row.submodule {
+                return None;
+            }
             let pair = state.pair_for(row.side);
             let side = Some(row.side);
             let key = DiffKey {
@@ -1445,6 +1457,32 @@ fn mode_action_target(
     Some((path, op, patch.hash.clone()))
 }
 
+/// Open an initialized submodule as its own repository in the workspace.
+fn open_submodule_workspace(state: &mut GitWorkspaceState, path: &RepoPath, now: Instant) -> bool {
+    let full = state.repo.root.join(path.as_path());
+    match discover(&full) {
+        Ok(ctx) if same_repo_path(&ctx.root, &full) => {
+            state.switch_repo(ctx);
+            state.view = ViewState::Changes {
+                filter: ChangesFilter::All,
+                selected: None,
+                scroll: 0,
+            };
+            state.bump_generation();
+            true
+        }
+        Ok(_) | Err(_) => {
+            ops::show_notice(
+                state,
+                false,
+                "submodule is not initialized — run git submodule update --init",
+                now,
+            );
+            true
+        }
+    }
+}
+
 /// Perform a Changes/File Diff action. Returns whether the pane should redraw.
 fn perform_action(
     state: &mut GitWorkspaceState,
@@ -1458,6 +1496,12 @@ fn perform_action(
     let target = current_action_target(state);
     match action {
         render::ChangesAction::OpenDiff => {
+            if in_changes
+                && let Some(row) = state.selected_change()
+                && row.submodule
+            {
+                return open_submodule_workspace(state, &row.path, now);
+            }
             let Some((side, path)) = target else {
                 return false;
             };
@@ -1798,6 +1842,25 @@ fn perform_conflict_mark_if_selected(
         ConflictIntent::MarkResolved,
         now,
     ))
+}
+
+fn open_ignore_menu(
+    state: &mut GitWorkspaceState,
+    dialog_tx: &std::sync::mpsc::Sender<ops::DialogOutcome>,
+    session: &str,
+    now: Instant,
+) -> bool {
+    let Some(row) = state.selected_change() else {
+        return false;
+    };
+    if row.side != state::ChangesSide::Untracked {
+        return false;
+    }
+    let job = ops::DialogJob::IgnoreMenu {
+        repo: state.repo.clone(),
+        path: row.path,
+    };
+    ops::start_dialog(state, dialog_tx, session, job, now).is_ok()
 }
 
 fn open_conflict_menu(
@@ -5420,6 +5483,12 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                         socket::NavigateTarget::Sync { action } => Some(*action),
                         _ => None,
                     };
+                    let add_ignore = match &nav.target {
+                        socket::NavigateTarget::AddIgnore { path, kind, target } => {
+                            Some((path.clone(), *kind, *target))
+                        }
+                        _ => None,
+                    };
                     apply_navigate_with_pending_worktree(
                         &mut state,
                         nav,
@@ -5433,6 +5502,20 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                             &dialog_tx,
                             &session,
                             action,
+                            Instant::now(),
+                        );
+                    }
+                    if let Some((path, kind, target)) = add_ignore {
+                        let repo = state.repo.clone();
+                        let _ = ops::submit_write(
+                            &mut state,
+                            &writer,
+                            ops::WriteJob::AddIgnore {
+                                repo,
+                                path,
+                                kind,
+                                target,
+                            },
                             Instant::now(),
                         );
                     }
@@ -6130,28 +6213,39 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                                 open_commit_menu(&mut state, &dialog_tx, &session, Instant::now())
                             }
                         } else {
-                            let clicked_conflict = match &state.view {
+                            let clicked = match &state.view {
                                 ViewState::Changes { .. } => {
-                                    render::changes_row_at(&state, rows, click.row).filter(
-                                        |(_, path)| {
-                                            state.changes.status.as_ref().is_some_and(|status| {
-                                                status.conflicted.contains(path)
-                                            })
-                                        },
-                                    )
+                                    render::changes_row_at(&state, rows, click.row)
                                 }
                                 _ => None,
                             };
+                            let clicked_conflict = clicked.clone().filter(|(_, path)| {
+                                state
+                                    .changes
+                                    .status
+                                    .as_ref()
+                                    .is_some_and(|status| status.conflicted.contains(path))
+                            });
+                            let clicked_untracked = clicked.filter(|(_, path)| {
+                                state
+                                    .changes
+                                    .status
+                                    .as_ref()
+                                    .is_some_and(|status| status.untracked.contains(path))
+                            });
                             let file_diff_conflict =
                                 matches!(state.view, ViewState::FileDiff { .. })
                                     && state.selected_conflict_entry().is_some();
-                            if let Some((side, path)) = &clicked_conflict
+                            if let Some((side, path)) =
+                                clicked_conflict.as_ref().or(clicked_untracked.as_ref())
                                 && let ViewState::Changes { selected, .. } = &mut state.view
                             {
                                 *selected = Some((*side, path.clone()));
                             }
                             if clicked_conflict.is_some() || file_diff_conflict {
                                 open_conflict_menu(&mut state, &dialog_tx, &session, Instant::now())
+                            } else if clicked_untracked.is_some() {
+                                open_ignore_menu(&mut state, &dialog_tx, &session, Instant::now())
                             } else {
                                 false
                             }
@@ -6496,6 +6590,12 @@ pub fn run(session: String, repo: &Path, options: OpenOptions<'_>) -> Result<()>
                             || matches!(state.view, ViewState::Commit { .. })
                         {
                             open_commit_menu(&mut state, &dialog_tx, &session, Instant::now())
+                        } else if matches!(state.view, ViewState::Changes { .. })
+                            && state
+                                .selected_change()
+                                .is_some_and(|row| row.side == state::ChangesSide::Untracked)
+                        {
+                            open_ignore_menu(&mut state, &dialog_tx, &session, Instant::now())
                         } else {
                             open_conflict_menu(&mut state, &dialog_tx, &session, Instant::now())
                         }
@@ -6671,6 +6771,7 @@ mod tests {
             head_oid: None,
             conflicts: Vec::new(),
             side_labels: Default::default(),
+            submodules: Vec::new(),
         }
     }
 
@@ -7203,6 +7304,43 @@ mod tests {
         };
         apply_navigate(&mut state, away, &mut stamp);
         assert!(state.pending_tag_action.is_none());
+    }
+
+    #[test]
+    fn add_ignore_navigation_keeps_current_view_and_switches_repo_only() {
+        let mut state = test_state();
+        state.view = ViewState::Graph {
+            selected: None,
+            top: 0,
+        };
+        let mut stamp = None;
+        let same_repo = socket::NavigateRequest {
+            repo: state.repo.clone(),
+            target: socket::NavigateTarget::AddIgnore {
+                path: RepoPath::new("a.txt").unwrap(),
+                kind: rex_explorer_core::git::ignore::IgnoreKind::File,
+                target: rex_explorer_core::git::ignore::IgnoreTarget::RepoGitignore,
+            },
+        };
+        assert!(apply_navigate(&mut state, same_repo, &mut stamp).is_none());
+        assert!(matches!(state.view, ViewState::Graph { .. }));
+
+        let other_repo = RepositoryContext {
+            root: PathBuf::from("/tmp/ignore-repo"),
+            git_dir: PathBuf::from("/tmp/ignore-repo/.git"),
+            head: Head::Branch("main".into()),
+            upstream: None,
+        };
+        let other = socket::NavigateRequest {
+            repo: other_repo.clone(),
+            target: socket::NavigateTarget::AddIgnore {
+                path: RepoPath::new("a.txt").unwrap(),
+                kind: rex_explorer_core::git::ignore::IgnoreKind::Extension,
+                target: rex_explorer_core::git::ignore::IgnoreTarget::InfoExclude,
+            },
+        };
+        assert!(apply_navigate(&mut state, other, &mut stamp).is_none());
+        assert_eq!(state.repo.root, other_repo.root);
     }
 
     #[test]
@@ -8923,6 +9061,147 @@ mod tests {
                 .mode()
                 & 0o111,
             0
+        );
+    }
+
+    #[test]
+    fn changes_enter_on_submodule_opens_it_as_workspace_repo() {
+        use rex_explorer_core::git::submodule::SubmoduleEntry;
+        let available = std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false);
+        if !available {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        let sub = root.join("libs/foo");
+        for (dir, file) in [(&root, "root.txt"), (&sub, "sub.txt")] {
+            std::fs::create_dir_all(dir).unwrap();
+            let git = |args: &[&str]| {
+                let out = std::process::Command::new("git")
+                    .current_dir(dir)
+                    .args([
+                        "-c",
+                        "user.name=Test",
+                        "-c",
+                        "user.email=test@example.com",
+                        "-c",
+                        "init.defaultBranch=main",
+                        "-c",
+                        "commit.gpgsign=false",
+                    ])
+                    .args(args)
+                    .output()
+                    .expect("git spawns");
+                assert!(out.status.success(), "git {args:?}: {out:?}");
+            };
+            git(&["init", "-q", "-b", "main"]);
+            std::fs::write(dir.join(file), "x\n").unwrap();
+            git(&["add", file]);
+            git(&["commit", "-q", "-m", "init"]);
+        }
+        let root_ctx = discover(&root).unwrap();
+        let sub_ctx = discover(&sub).unwrap();
+        let recorded = Oid::new(&"c".repeat(40)).unwrap();
+        let checked = Oid::new(&"d".repeat(40)).unwrap();
+        let mut state = GitWorkspaceState::with_view(
+            root_ctx.clone(),
+            ViewState::Changes {
+                filter: ChangesFilter::All,
+                selected: Some((Side::Unstaged, RepoPath::new("libs/foo").unwrap())),
+                scroll: 0,
+            },
+        );
+        state.changes.status = Some(GitStatus {
+            staged: vec![],
+            unstaged: vec![FileChange {
+                path: RepoPath::new("libs/foo").unwrap(),
+                old_path: None,
+                kind: ChangeKind::Modified,
+                additions: None,
+                deletions: None,
+                binary: false,
+                submodule: true,
+                submodule_commit_changed: true,
+            }],
+            untracked: vec![],
+            conflicted: vec![],
+        });
+        state.changes.submodules = vec![SubmoduleEntry {
+            path: "libs/foo".into(),
+            name: "libs/foo".into(),
+            url: None,
+            recorded,
+            checked_out: Some(checked),
+            state: rex_explorer_core::git::submodule::SubmoduleState::Moved,
+            dirty: false,
+            not_checked: false,
+            depth: 1,
+        }];
+        assert!(state.selected_change().unwrap().submodule);
+        assert!(
+            current_diff_target(&state).is_none(),
+            "submodule rows do not load a text diff"
+        );
+        let writer = ops::GitWriter::spawn();
+        let (dialog_tx, _dialog_rx) = std::sync::mpsc::channel();
+        let handled = perform_action(
+            &mut state,
+            &writer,
+            &dialog_tx,
+            "session:s",
+            render::ChangesAction::OpenDiff,
+            Instant::now(),
+        );
+        assert!(handled);
+        assert_eq!(state.repo.root, sub_ctx.root);
+        assert!(
+            matches!(state.view, ViewState::Changes { .. }),
+            "submodule opens on Changes: {:?}",
+            state.view
+        );
+
+        // An uninitialized submodule cannot be discovered: keep the repo and
+        // show the init hint instead.
+        let mut uninitialized = GitWorkspaceState::new(root_ctx.clone());
+        assert!(open_submodule_workspace(
+            &mut uninitialized,
+            &RepoPath::new("libs/missing").unwrap(),
+            Instant::now(),
+        ));
+        assert!(same_repo_path(&uninitialized.repo.root, &root));
+        assert!(
+            uninitialized
+                .op
+                .last_result
+                .as_ref()
+                .is_some_and(|notice| notice.message.contains("git submodule update --init")),
+            "{:?}",
+            uninitialized.op.last_result
+        );
+
+        // An empty submodule directory still discovers the superproject as its
+        // repo root; it must be rejected as uninitialized instead of re-rooting.
+        let empty_dir = root.join("libs/empty");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        let mut empty = GitWorkspaceState::new(root_ctx);
+        assert!(open_submodule_workspace(
+            &mut empty,
+            &RepoPath::new("libs/empty").unwrap(),
+            Instant::now(),
+        ));
+        assert!(same_repo_path(&empty.repo.root, &root));
+        assert!(
+            empty
+                .op
+                .last_result
+                .as_ref()
+                .is_some_and(|notice| notice.message.contains("git submodule update --init")),
+            "{:?}",
+            empty.op.last_result
         );
     }
 }

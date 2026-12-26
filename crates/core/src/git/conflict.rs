@@ -82,6 +82,8 @@ pub struct ConflictEntry {
     /// Index stages: `[base, ours, theirs]` (stages 1, 2, 3).
     pub stages: [bool; 3],
     pub kind: ConflictKind,
+    /// Whether the unmerged path is a gitlink (submodule).
+    pub submodule: bool,
 }
 
 /// Which side of a conflict to check out.
@@ -209,7 +211,7 @@ pub fn conflict_entries(ctx: &RepositoryContext) -> Result<Vec<ConflictEntry>, G
     }
     let mut stages = parse_unmerged_stages(&stages_out.stdout)?;
     let mut entries = Vec::with_capacity(unmerged.len());
-    for (path, code) in unmerged {
+    for (path, code, submodule) in unmerged {
         let kind = ConflictKind::from_code(code)?;
         let present = stages.remove(&path).unwrap_or([false; 3]);
         entries.push(ConflictEntry {
@@ -217,6 +219,7 @@ pub fn conflict_entries(ctx: &RepositoryContext) -> Result<Vec<ConflictEntry>, G
             code,
             stages: present,
             kind,
+            submodule,
         });
     }
     Ok(entries)
