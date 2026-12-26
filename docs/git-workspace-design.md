@@ -23,6 +23,9 @@ documented in [git-workspace.md](git-workspace.md).
 | v0.6.0 | Remote sync: fetch, pull, push | #84 |
 | v0.7.0 | Amend | #86 |
 | v0.8.0 | Native sidebar menus (`explorer_pick`, worktree row menu) | #88 |
+| v0.21.0 | Read-only submodule status: Tab3 `SUBMODULES` section, native menu, Changes gitlink marker | — |
+
+This closes the Git roadmap (remaining items 1–7, v0.15.0–v0.21.0).
 
 The spike scripts that backed the original UI findings lived in
 `/tmp/rexspike/` (`native.py` is the approved look and interaction;

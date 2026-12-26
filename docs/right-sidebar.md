@@ -738,6 +738,20 @@ slot's padding stays uncoloured (no filled/reversed hover box).
   Like CHANGES, the log/refs/stash queries run only when the `RepoStamp`
   changes (no git process on an unchanged stamp), and the 5 s dirty-status
   refresh updates only counts/dirty without re-running them.
+  `SUBMODULES N` sits after `BRANCHES` and is hidden entirely when the
+  repository has no gitlinks. Its rows show the path, a state chip
+  (`uninitialized`, `moved`, `conflict`, `dirty`, `ok`, or `not checked`),
+  `recorded → checked-out` short SHAs when moved, and a dim
+  `run git submodule update --init` hint on uninitialized rows; the heading
+  folds the section. Clicking an initialized row opens the submodule as its
+  own repository in the floating Git workspace (re-rooting via the socket
+  `switch repo` path). Right-clicking a row (or `m`) opens a native picker:
+  Open in Git workspace, Open in new tab, Copy path for initialized rows;
+  only Copy path for uninitialized rows. The section is read-only (never
+  `submodule update/init/sync/foreach`, never fetches), is computed with the
+  header sections on a `RepoStamp` change rather than the 5 s status tick,
+  and nested submodules appear only under an initialized parent (depth 3,
+  200 entries, shared 5 s probe budget; unprobed rows show `not checked`).
   Between `BRANCHES` and `TAGS`, `WORKTREES N` is always shown. It starts
   folded when the repo has only the main worktree (and no prunable entry),
   and expanded otherwise; clicking the heading folds/unfolds it. Expanded
