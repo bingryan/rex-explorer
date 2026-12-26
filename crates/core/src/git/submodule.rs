@@ -85,9 +85,9 @@ pub fn submodule_status_with_budget(
     budget: Duration,
 ) -> Result<Vec<SubmoduleEntry>, GitError> {
     let deadline = Instant::now() + budget;
-    let gitlinks = list_gitlinks(&ctx.root)?;
-    let mut out = Vec::new();
     let mut budget = Budget { deadline };
+    let gitlinks = list_gitlinks(&ctx.root, &budget)?;
+    let mut out = Vec::new();
     collect(
         gitlinks,
         &ctx.root,
@@ -129,7 +129,7 @@ fn collect(
     budget: &mut Budget,
     out: &mut Vec<SubmoduleEntry>,
 ) {
-    let config = read_gitmodules(repo_dir);
+    let config = read_gitmodules(repo_dir, budget.command_timeout());
     for gitlink in gitlinks {
         if out.len() >= MAX_SUBMODULE_ENTRIES {
             break;
@@ -140,7 +140,11 @@ fn collect(
         } else {
             format!("{prefix}/{}", gitlink.path)
         };
-        let meta = config.by_path.get(&gitlink.path);
+        let configured = config.by_path.get(&gitlink.path);
+        let rejected_name = configured
+            .and_then(|meta| meta.name.as_deref())
+            .is_some_and(|name| !safe_submodule_name(name));
+        let meta = if rejected_name { None } else { configured };
         let name = meta
             .and_then(|meta| meta.name.clone())
             .unwrap_or_else(|| gitlink.path.clone());
@@ -150,37 +154,57 @@ fn collect(
             .filter(|url| !url.is_empty());
         let dot_git = full_path.join(".git");
         let module_dir = git_dir.join("modules").join(&name);
-        let initialized = fs::symlink_metadata(&dot_git).is_ok() || module_dir.exists();
 
+        let mut initialized = false;
         let mut checked_out = None;
         let mut dirty = false;
         let mut not_checked = false;
-        if !gitlink.conflict && initialized {
+        if !gitlink.conflict && !rejected_name && fs::symlink_metadata(&dot_git).is_ok() {
             if budget.expired() {
                 not_checked = true;
             } else {
                 let timeout = budget.command_timeout();
-                match GitCommand::read(&full_path, ["rev-parse", "--verify", "-q", "HEAD"])
-                    .timeout(timeout)
-                    .run()
-                {
+                let mut dotted = FSMONITOR_OFF.to_vec();
+                dotted.extend(["rev-parse", "--show-toplevel"]);
+                match GitCommand::read(&full_path, dotted).timeout(timeout).run() {
                     Ok(out) if !out.truncated => {
                         let raw = String::from_utf8_lossy(&out.stdout);
-                        checked_out = Oid::new(raw.trim()).ok();
+                        let toplevel = raw.trim();
+                        initialized =
+                            !toplevel.is_empty() && same_path(Path::new(toplevel), &full_path);
                     }
-                    Ok(_) => {}
                     Err(GitError::Timeout { .. }) => not_checked = true,
-                    Err(_) => not_checked = true,
+                    _ => {}
+                }
+            }
+            if initialized {
+                if !budget.expired() && !not_checked {
+                    let timeout = budget.command_timeout();
+                    let mut args = FSMONITOR_OFF.to_vec();
+                    args.extend(["rev-parse", "--verify", "-q", "HEAD"]);
+                    match GitCommand::read(&full_path, args).timeout(timeout).run() {
+                        Ok(out) if !out.truncated => {
+                            let raw = String::from_utf8_lossy(&out.stdout);
+                            checked_out = Oid::new(raw.trim()).ok();
+                        }
+                        Ok(_) => {}
+                        Err(GitError::Timeout { .. }) => not_checked = true,
+                        Err(_) => not_checked = true,
+                    }
+                } else if budget.expired() && checked_out.is_none() {
+                    not_checked = true;
                 }
                 if !not_checked && !budget.expired() {
                     let timeout = budget.command_timeout();
-                    match GitCommand::read(
-                        &full_path,
-                        ["status", "--porcelain=v2", "--untracked-files=no", "-z"],
-                    )
-                    .timeout(timeout)
-                    .run()
-                    {
+                    let mut args = FSMONITOR_OFF.to_vec();
+                    args.extend([
+                        "status",
+                        "--porcelain=v2",
+                        "--untracked-files=no",
+                        "--ignore-submodules=all",
+                        "-z",
+                    ]);
+                    match GitCommand::read(&full_path, args).timeout(timeout).run() {
                         Ok(out) => dirty = !out.stdout.is_empty(),
                         Err(GitError::Timeout { .. }) => not_checked = true,
                         Err(_) => not_checked = true,
@@ -221,7 +245,7 @@ fn collect(
         {
             let child_git_dir = submodule_git_dir(git_dir, &full_path, &out.last().unwrap().name)
                 .unwrap_or_else(|| module_dir.clone());
-            if let Ok(children) = list_gitlinks_budget(&full_path, budget) {
+            if let Ok(children) = list_gitlinks(&full_path, budget) {
                 collect(
                     children,
                     &full_path,
@@ -339,25 +363,34 @@ fn parse_gitlinks(raw: &[u8]) -> Result<Vec<Gitlink>, GitError> {
     Ok(links)
 }
 
-fn list_gitlinks(root: &Path) -> Result<Vec<Gitlink>, GitError> {
-    let out = GitCommand::read(root, ["ls-files", "-s", "-z"]).run()?;
-    if out.truncated {
-        return Err(GitError::Parse {
-            what: "submodule",
-            detail: "ls-files output truncated".to_string(),
-        });
+const FSMONITOR_OFF: [&str; 2] = ["-c", "core.fsmonitor=false"];
+
+/// Whether `a` and `b` name the same directory, resolving symlinks when both
+/// exist.
+fn same_path(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
     }
-    parse_gitlinks(&out.stdout)
 }
 
-fn list_gitlinks_budget(root: &Path, budget: &Budget) -> Result<Vec<Gitlink>, GitError> {
+/// Git rejects submodule names that are absolute or contain `..` components.
+fn safe_submodule_name(name: &str) -> bool {
+    !name.is_empty()
+        && !Path::new(name).is_absolute()
+        && !name.split(['/', '\\']).any(|part| part == "..")
+}
+
+fn list_gitlinks(root: &Path, budget: &Budget) -> Result<Vec<Gitlink>, GitError> {
     if budget.expired() {
         return Err(GitError::Timeout {
             args: "ls-files -s -z".to_string(),
             after: Duration::ZERO,
         });
     }
-    let out = GitCommand::read(root, ["ls-files", "-s", "-z"])
+    let mut args = FSMONITOR_OFF.to_vec();
+    args.extend(["ls-files", "-s", "-z"]);
+    let out = GitCommand::read(root, args)
         .timeout(budget.command_timeout())
         .run()?;
     if out.truncated {
@@ -382,24 +415,22 @@ struct GitmodulesConfig {
 
 /// Read `.gitmodules` in `repo_dir`. Missing file or unreadable config yields
 /// an empty map, so callers fall back to names from paths.
-fn read_gitmodules(repo_dir: &Path) -> GitmodulesConfig {
+fn read_gitmodules(repo_dir: &Path, timeout: Duration) -> GitmodulesConfig {
     let file = repo_dir.join(".gitmodules");
-    if !file.is_file() {
+    if !file.is_file() || timeout.is_zero() {
         return GitmodulesConfig::default();
     }
-    let out = match GitCommand::read(
-        repo_dir,
-        [
-            "config",
-            "-f",
-            file.to_string_lossy().as_ref(),
-            "-z",
-            "--get-regexp",
-            r"^submodule\..*\.(path|url)$",
-        ],
-    )
-    .run()
-    {
+    let file_text = file.to_string_lossy().into_owned();
+    let mut args = FSMONITOR_OFF.to_vec();
+    args.extend([
+        "config",
+        "-f",
+        file_text.as_str(),
+        "-z",
+        "--get-regexp",
+        r"^submodule\..*\.(path|url)$",
+    ]);
+    let out = match GitCommand::read(repo_dir, args).timeout(timeout).run() {
         Ok(out) if !out.truncated => out,
         _ => return GitmodulesConfig::default(),
     };

@@ -7333,6 +7333,7 @@ mod tests {
             code,
             stages,
             kind,
+            submodule: false,
         }];
         state.changes.side_labels = SideLabels {
             ours: ours.to_string(),

@@ -204,17 +204,22 @@ fn plain_change(
 }
 
 /// Parse one unmerged (`u`) porcelain-v2 record into its path and XY code.
-fn parse_unmerged_record(token: &[u8]) -> Result<(RepoPath, [u8; 2]), GitError> {
+fn parse_unmerged_record(token: &[u8]) -> Result<(RepoPath, [u8; 2], bool), GitError> {
     let fields = split_fields::<11>(token, b' ');
     if fields.len() != 11 || fields[1].len() != 2 {
         return Err(parse_error("malformed unmerged status record"));
     }
-    Ok((repo_path(fields[10])?, [fields[1][0], fields[1][1]]))
+    let submodule = fields[3..=6].contains(&b"160000".as_slice());
+    Ok((
+        repo_path(fields[10])?,
+        [fields[1][0], fields[1][1]],
+        submodule,
+    ))
 }
 
-/// Paths and XY conflict codes from the `u` records of porcelain v2 `-z`
-/// output (other record types are ignored).
-pub(crate) fn parse_unmerged(raw: &[u8]) -> Result<Vec<(RepoPath, [u8; 2])>, GitError> {
+/// Paths, XY conflict codes, and gitlink flags from the `u` records of
+/// porcelain v2 `-z` output (other record types are ignored).
+pub(crate) fn parse_unmerged(raw: &[u8]) -> Result<Vec<(RepoPath, [u8; 2], bool)>, GitError> {
     let mut out = Vec::new();
     for token in raw.split(|b| *b == 0) {
         if token.starts_with(b"u ") {

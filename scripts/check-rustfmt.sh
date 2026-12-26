@@ -41,7 +41,7 @@ fi
 xargs -0 -n 64 sh -c '
   for f do
     case "$f" in
-      *.rs) [ -f "$f" ] && printf "%s\0" "$f" ;;
+      *.rs) [ ! -f "$f" ] || printf "%s\0" "$f" ;;
     esac
   done
 ' sh <"$list" >"$filtered"

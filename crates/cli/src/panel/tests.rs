@@ -3324,13 +3324,14 @@ fn tab3_submodules_section_hidden_when_none_and_renders_all_states() {
             submodule_fixture("libs/moved", SubmoduleState::Moved, false, false),
             submodule_fixture("libs/conflict", SubmoduleState::Conflict, false, false),
             submodule_fixture("libs/gone", SubmoduleState::Uninitialized, false, false),
+            submodule_fixture("libs/unchecked", SubmoduleState::Uninitialized, false, true),
             submodule_fixture("libs/slow", SubmoduleState::UpToDate, false, true),
         ];
     }
     let model = panel_git_model(header);
     let frame = render_panel_frame(&model, false, 70, &HashSet::new());
     let plain = strip_panel_ansi(&frame.text);
-    tab3_assert_heading(&frame, "SUBMODULES", 6, 70);
+    tab3_assert_heading(&frame, "SUBMODULES", 7, 70);
     for expected in [
         "libs/ok",
         "ok",
@@ -3344,11 +3345,17 @@ fn tab3_submodules_section_hidden_when_none_and_renders_all_states() {
         "libs/gone",
         "uninitialized",
         "run git submodule update --init",
+        "libs/unchecked",
         "libs/slow",
         "not checked",
     ] {
         assert!(plain.contains(expected), "missing {expected:?}: {plain}");
     }
+    assert_eq!(
+        plain.matches("run git submodule update --init").count(),
+        1,
+        "init hint must be hidden on not-checked rows: {plain}"
+    );
 
     // Initialized rows open the submodule repo on click and carry a menu
     // target; uninitialized rows only expose the menu target.

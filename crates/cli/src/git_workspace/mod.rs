@@ -1461,7 +1461,7 @@ fn mode_action_target(
 fn open_submodule_workspace(state: &mut GitWorkspaceState, path: &RepoPath, now: Instant) -> bool {
     let full = state.repo.root.join(path.as_path());
     match discover(&full) {
-        Ok(ctx) => {
+        Ok(ctx) if same_repo_path(&ctx.root, &full) => {
             state.switch_repo(ctx);
             state.view = ViewState::Changes {
                 filter: ChangesFilter::All,
@@ -1471,7 +1471,7 @@ fn open_submodule_workspace(state: &mut GitWorkspaceState, path: &RepoPath, now:
             state.bump_generation();
             true
         }
-        Err(_) => {
+        Ok(_) | Err(_) => {
             ops::show_notice(
                 state,
                 false,
@@ -9166,7 +9166,7 @@ mod tests {
 
         // An uninitialized submodule cannot be discovered: keep the repo and
         // show the init hint instead.
-        let mut uninitialized = GitWorkspaceState::new(root_ctx);
+        let mut uninitialized = GitWorkspaceState::new(root_ctx.clone());
         assert!(open_submodule_workspace(
             &mut uninitialized,
             &RepoPath::new("libs/missing").unwrap(),
@@ -9181,6 +9181,27 @@ mod tests {
                 .is_some_and(|notice| notice.message.contains("git submodule update --init")),
             "{:?}",
             uninitialized.op.last_result
+        );
+
+        // An empty submodule directory still discovers the superproject as its
+        // repo root; it must be rejected as uninitialized instead of re-rooting.
+        let empty_dir = root.join("libs/empty");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        let mut empty = GitWorkspaceState::new(root_ctx);
+        assert!(open_submodule_workspace(
+            &mut empty,
+            &RepoPath::new("libs/empty").unwrap(),
+            Instant::now(),
+        ));
+        assert!(same_repo_path(&empty.repo.root, &root));
+        assert!(
+            empty
+                .op
+                .last_result
+                .as_ref()
+                .is_some_and(|notice| notice.message.contains("git submodule update --init")),
+            "{:?}",
+            empty.op.last_result
         );
     }
 }

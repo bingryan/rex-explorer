@@ -203,6 +203,9 @@ fn conflict_merge_with_different_gitlinks() {
     assert_eq!(entries.len(), 1, "{entries:?}");
     assert_eq!(entries[0].state, SubmoduleState::Conflict);
     assert_eq!(entries[0].recorded.as_str(), sub_oids[1], "stage 2 (ours)");
+    let conflicts = rex_explorer_core::git::conflict::conflict_entries(&ctx).unwrap();
+    assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+    assert!(conflicts[0].submodule);
 }
 
 #[test]
@@ -298,6 +301,161 @@ fn missing_gitmodules_falls_back_to_path_and_strips_url_credentials() {
 }
 
 #[test]
+fn deinit_submodule_is_uninitialized_without_nested_rows() {
+    let _lock = env_lock();
+    if !require_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let sub = tmp.path().join("sub");
+    init_sub_repo(&sub);
+    let super_root = tmp.path().join("super");
+    init_empty_repo(&super_root);
+    commit_file(&super_root, "root.txt", "root\n", "init", 1_704_067_400);
+    add_local_submodule(&super_root, &sub, "libs/foo");
+
+    // Deinit removes the work tree's `.git` while leaving `.git/modules/...`
+    // behind; the entry must not fall back to the superproject.
+    git_allow(
+        &super_root,
+        &["submodule", "deinit", "-q", "-f", "--", "libs/foo"],
+    );
+    let ctx = discover(&super_root).unwrap();
+    let entries = submodule_status(&ctx).unwrap();
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0].path, "libs/foo");
+    assert_eq!(entries[0].state, SubmoduleState::Uninitialized);
+    assert_eq!(entries[0].checked_out, None);
+    assert!(!entries[0].dirty, "{entries:?}");
+    assert!(!entries[0].not_checked);
+    assert!(
+        entries.iter().all(|entry| entry.path == "libs/foo"),
+        "deinit'd submodule must not recurse into the superproject: {entries:?}"
+    );
+}
+
+#[test]
+fn unsafe_gitmodules_names_show_uninitialized() {
+    let _lock = env_lock();
+    if !require_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let sub = tmp.path().join("sub");
+    init_sub_repo(&sub);
+    let super_root = tmp.path().join("super");
+    init_empty_repo(&super_root);
+    commit_file(&super_root, "root.txt", "root\n", "init", 1_704_067_400);
+    add_local_submodule(&super_root, &sub, "libs/foo");
+    let ctx = discover(&super_root).unwrap();
+
+    for name in ["../evil", "/tmp/evil"] {
+        std::fs::write(
+            super_root.join(".gitmodules"),
+            format!("[submodule \"{name}\"]\n\tpath = libs/foo\n\turl = ./sub\n"),
+        )
+        .unwrap();
+        let entries = submodule_status(&ctx).unwrap();
+        assert_eq!(entries.len(), 1, "{name}: {entries:?}");
+        assert_eq!(entries[0].state, SubmoduleState::Uninitialized, "{name}");
+        assert_eq!(entries[0].checked_out, None, "{name}");
+        assert_eq!(entries[0].name, "libs/foo", "{name}");
+    }
+}
+
+#[test]
+fn submodule_probes_disable_fsmonitor_and_ignore_nested_status() {
+    let _lock = env_lock();
+    if !require_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let sub = tmp.path().join("sub");
+    init_sub_repo(&sub);
+    let super_root = tmp.path().join("super");
+    init_empty_repo(&super_root);
+    commit_file(&super_root, "root.txt", "root\n", "init", 1_704_067_400);
+    add_local_submodule(&super_root, &sub, "libs/foo");
+
+    let marker = tmp.path().join("fsmonitor-ran");
+    let monitor = tmp.path().join("fsmonitor.sh");
+    write_script(
+        &monitor,
+        &format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
+    );
+    let foo = super_root.join("libs/foo");
+    git_ok(
+        &foo,
+        &["config", "core.fsmonitor", monitor.to_str().unwrap()],
+    );
+
+    let ctx = discover(&super_root).unwrap();
+    let entries = submodule_status(&ctx).unwrap();
+    assert_eq!(entries[0].state, SubmoduleState::UpToDate, "{entries:?}");
+    assert!(
+        !marker.exists(),
+        "submodule probes must run with core.fsmonitor=false"
+    );
+}
+
+#[test]
+fn budget_applies_to_gitlinks_and_gitmodules_probes() {
+    let _lock = env_lock();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("super");
+    std::fs::create_dir_all(root.join("libs/foo")).unwrap();
+    std::fs::write(
+        root.join("libs/foo/.git"),
+        "gitdir: ../../.git/modules/libs/foo\n",
+    )
+    .unwrap();
+    std::fs::write(root.join(".gitmodules"), "[submodule \"libs/foo\"]\n").unwrap();
+    let oid = "0123456789abcdef0123456789abcdef01234567";
+    let ctx = RepositoryContext {
+        root: root.clone(),
+        git_dir: root.join(".git"),
+        head: Head::Unborn("main".into()),
+        upstream: None,
+    };
+
+    // Slow `config` consumes the budget passed to read_gitmodules.
+    let slow_config = tmp.path().join("slow-config-git");
+    write_script(
+        &slow_config,
+        &format!(
+            "#!/bin/sh\ncase \" $* \" in\n  *\" ls-files \"*) printf '160000 {oid} 0\\tlibs/foo\\000'; exit 0 ;;\n  *\" config \"*) sleep 30 ;;\n  *) exit 1 ;;\nesac\n"
+        ),
+    );
+    {
+        let _env = EnvGuard::set(GIT_BIN_ENV, slow_config.to_str().unwrap());
+        let started = Instant::now();
+        let entries = submodule_status_with_budget(&ctx, Duration::from_secs(1)).unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert!(entries[0].not_checked, "{entries:?}");
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "read_gitmodules must honor the budget, took {elapsed:?}"
+        );
+    }
+
+    // Slow `ls-files` consumes the budget passed to list_gitlinks.
+    let slow_ls_files = tmp.path().join("slow-ls-git");
+    write_script(&slow_ls_files, "#!/bin/sh\nsleep 30\n");
+    {
+        let _env = EnvGuard::set(GIT_BIN_ENV, slow_ls_files.to_str().unwrap());
+        let started = Instant::now();
+        let result = submodule_status_with_budget(&ctx, Duration::from_secs(1));
+        let elapsed = started.elapsed();
+        assert!(result.is_err(), "{result:?}");
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "list_gitlinks must honor the budget, took {elapsed:?}"
+        );
+    }
+}
+
+#[test]
 fn budget_exhaustion_marks_remaining_entries_not_checked() {
     let _lock = env_lock();
     let tmp = tempfile::tempdir().unwrap();
@@ -325,7 +483,7 @@ fn budget_exhaustion_marks_remaining_entries_not_checked() {
         upstream: None,
     };
     let started = Instant::now();
-    let entries = submodule_status_with_budget(&ctx, Duration::from_millis(250)).unwrap();
+    let entries = submodule_status_with_budget(&ctx, Duration::from_secs(1)).unwrap();
     let elapsed = started.elapsed();
     assert_eq!(entries.len(), 1, "{entries:?}");
     assert!(entries[0].not_checked, "entry must be reported not checked");

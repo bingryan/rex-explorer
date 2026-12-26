@@ -2548,7 +2548,7 @@ fn render_git_submodule_row(
             .unwrap_or_else(|| "-------".to_string());
         segments.push((format!("  {recorded} → {checked}"), Style::Sha));
     }
-    if entry.state == SubmoduleState::Uninitialized {
+    if entry.state == SubmoduleState::Uninitialized && !entry.not_checked {
         segments.push(("  run git submodule update --init".to_string(), Style::Dim));
     }
     let plain: String = segments.iter().map(|(text, _)| text.as_str()).collect();
