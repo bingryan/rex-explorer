@@ -75,6 +75,7 @@ case "$1 $2" in
   "pr list")
     if [ -n "${FAKE_GH_PR_ERR:-}" ]; then printf '%s' "$FAKE_GH_PR_ERR" >&2; fi
     if [ -n "${FAKE_GH_PR_OUT:-}" ]; then printf '%s' "$FAKE_GH_PR_OUT"; fi
+    if [ -n "${FAKE_GH_PR_OUT_FILE:-}" ]; then cat "$FAKE_GH_PR_OUT_FILE"; fi
     if [ -n "${FAKE_GH_PR_EXIT:-}" ]; then exit "$FAKE_GH_PR_EXIT"; fi
     exit 0
     ;;
@@ -447,7 +448,11 @@ fn view_parses_large_pr_rollups_past_the_default_capture_cap() {
         "fixture must exceed the old 64 KiB cap: {}",
         payload.len()
     );
-    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", payload);
+    // Linux caps one env string at 128 KiB (MAX_ARG_STRLEN), so pass the
+    // large payload through a file rather than FAKE_GH_PR_OUT.
+    let payload_file = fixture.data_dir.path().join("large-prs.json");
+    fs::write(&payload_file, &payload).unwrap();
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT_FILE", payload_file.to_str().unwrap());
     let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", "[]");
 
     let view = github::view("github", &github_origin(&fixture)).unwrap();
