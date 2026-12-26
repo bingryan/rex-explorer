@@ -618,6 +618,7 @@ fn apply_changes_result(
             state.changes.head_oid = data.head_oid;
             state.changes.conflicts = data.conflicts;
             state.changes.side_labels = data.side_labels;
+            state.changes.submodules = data.submodules;
             state.changes.error = None;
             state.changes.loaded_generation = Some(generation);
         }
@@ -1145,6 +1146,9 @@ fn current_diff_target(state: &GitWorkspaceState) -> Option<(DiffKey, ops::ReadJ
     match &state.view {
         ViewState::Changes { .. } => {
             let row = state.selected_change()?;
+            if row.submodule {
+                return None;
+            }
             let pair = state.pair_for(row.side);
             let side = Some(row.side);
             let key = DiffKey {
@@ -1453,6 +1457,32 @@ fn mode_action_target(
     Some((path, op, patch.hash.clone()))
 }
 
+/// Open an initialized submodule as its own repository in the workspace.
+fn open_submodule_workspace(state: &mut GitWorkspaceState, path: &RepoPath, now: Instant) -> bool {
+    let full = state.repo.root.join(path.as_path());
+    match discover(&full) {
+        Ok(ctx) => {
+            state.switch_repo(ctx);
+            state.view = ViewState::Changes {
+                filter: ChangesFilter::All,
+                selected: None,
+                scroll: 0,
+            };
+            state.bump_generation();
+            true
+        }
+        Err(_) => {
+            ops::show_notice(
+                state,
+                false,
+                "submodule is not initialized — run git submodule update --init",
+                now,
+            );
+            true
+        }
+    }
+}
+
 /// Perform a Changes/File Diff action. Returns whether the pane should redraw.
 fn perform_action(
     state: &mut GitWorkspaceState,
@@ -1466,6 +1496,12 @@ fn perform_action(
     let target = current_action_target(state);
     match action {
         render::ChangesAction::OpenDiff => {
+            if in_changes
+                && let Some(row) = state.selected_change()
+                && row.submodule
+            {
+                return open_submodule_workspace(state, &row.path, now);
+            }
             let Some((side, path)) = target else {
                 return false;
             };
@@ -6735,6 +6771,7 @@ mod tests {
             head_oid: None,
             conflicts: Vec::new(),
             side_labels: Default::default(),
+            submodules: Vec::new(),
         }
     }
 
@@ -9024,6 +9061,126 @@ mod tests {
                 .mode()
                 & 0o111,
             0
+        );
+    }
+
+    #[test]
+    fn changes_enter_on_submodule_opens_it_as_workspace_repo() {
+        use rex_explorer_core::git::submodule::SubmoduleEntry;
+        let available = std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false);
+        if !available {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        let sub = root.join("libs/foo");
+        for (dir, file) in [(&root, "root.txt"), (&sub, "sub.txt")] {
+            std::fs::create_dir_all(dir).unwrap();
+            let git = |args: &[&str]| {
+                let out = std::process::Command::new("git")
+                    .current_dir(dir)
+                    .args([
+                        "-c",
+                        "user.name=Test",
+                        "-c",
+                        "user.email=test@example.com",
+                        "-c",
+                        "init.defaultBranch=main",
+                        "-c",
+                        "commit.gpgsign=false",
+                    ])
+                    .args(args)
+                    .output()
+                    .expect("git spawns");
+                assert!(out.status.success(), "git {args:?}: {out:?}");
+            };
+            git(&["init", "-q", "-b", "main"]);
+            std::fs::write(dir.join(file), "x\n").unwrap();
+            git(&["add", file]);
+            git(&["commit", "-q", "-m", "init"]);
+        }
+        let root_ctx = discover(&root).unwrap();
+        let sub_ctx = discover(&sub).unwrap();
+        let recorded = Oid::new(&"c".repeat(40)).unwrap();
+        let checked = Oid::new(&"d".repeat(40)).unwrap();
+        let mut state = GitWorkspaceState::with_view(
+            root_ctx.clone(),
+            ViewState::Changes {
+                filter: ChangesFilter::All,
+                selected: Some((Side::Unstaged, RepoPath::new("libs/foo").unwrap())),
+                scroll: 0,
+            },
+        );
+        state.changes.status = Some(GitStatus {
+            staged: vec![],
+            unstaged: vec![FileChange {
+                path: RepoPath::new("libs/foo").unwrap(),
+                old_path: None,
+                kind: ChangeKind::Modified,
+                additions: None,
+                deletions: None,
+                binary: false,
+                submodule: true,
+                submodule_commit_changed: true,
+            }],
+            untracked: vec![],
+            conflicted: vec![],
+        });
+        state.changes.submodules = vec![SubmoduleEntry {
+            path: "libs/foo".into(),
+            name: "libs/foo".into(),
+            url: None,
+            recorded,
+            checked_out: Some(checked),
+            state: rex_explorer_core::git::submodule::SubmoduleState::Moved,
+            dirty: false,
+            not_checked: false,
+            depth: 1,
+        }];
+        assert!(state.selected_change().unwrap().submodule);
+        assert!(
+            current_diff_target(&state).is_none(),
+            "submodule rows do not load a text diff"
+        );
+        let writer = ops::GitWriter::spawn();
+        let (dialog_tx, _dialog_rx) = std::sync::mpsc::channel();
+        let handled = perform_action(
+            &mut state,
+            &writer,
+            &dialog_tx,
+            "session:s",
+            render::ChangesAction::OpenDiff,
+            Instant::now(),
+        );
+        assert!(handled);
+        assert_eq!(state.repo.root, sub_ctx.root);
+        assert!(
+            matches!(state.view, ViewState::Changes { .. }),
+            "submodule opens on Changes: {:?}",
+            state.view
+        );
+
+        // An uninitialized submodule cannot be discovered: keep the repo and
+        // show the init hint instead.
+        let mut uninitialized = GitWorkspaceState::new(root_ctx);
+        assert!(open_submodule_workspace(
+            &mut uninitialized,
+            &RepoPath::new("libs/missing").unwrap(),
+            Instant::now(),
+        ));
+        assert!(same_repo_path(&uninitialized.repo.root, &root));
+        assert!(
+            uninitialized
+                .op
+                .last_result
+                .as_ref()
+                .is_some_and(|notice| notice.message.contains("git submodule update --init")),
+            "{:?}",
+            uninitialized.op.last_result
         );
     }
 }

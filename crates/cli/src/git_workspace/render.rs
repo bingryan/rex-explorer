@@ -726,7 +726,7 @@ fn action_hints(actions: &[(ChangesAction, String, bool)]) -> String {
                         | ChangesAction::DeleteFile
                 )
         })
-        .map(|(action, _, _)| match action {
+        .map(|(action, label, _)| match action {
             ChangesAction::Stage => "s stage",
             ChangesAction::Unstage => "u unstage",
             ChangesAction::Discard => "d discard",
@@ -740,6 +740,7 @@ fn action_hints(actions: &[(ChangesAction, String, bool)]) -> String {
             ChangesAction::OpenEditor => "e edit",
             ChangesAction::KeepFile | ChangesAction::DeleteFile => "m menu",
             ChangesAction::Commit => "c commit",
+            ChangesAction::OpenDiff if label == "Open submodule" => "Enter submodule",
             ChangesAction::OpenDiff => "Enter diff",
             ChangesAction::History | ChangesAction::Blame => "",
             ChangesAction::Back => "b back",
@@ -1201,9 +1202,14 @@ fn changes_action_list(state: &GitWorkspaceState) -> Vec<(ChangesAction, String,
             changes_action_enabled(state, ChangesAction::Amend),
         ));
     }
+    let open_label = if selected.as_ref().is_some_and(|row| row.submodule) {
+        "Open submodule"
+    } else {
+        "Open diff"
+    };
     list.push((
         ChangesAction::OpenDiff,
-        "Open diff".to_string(),
+        open_label.to_string(),
         changes_action_enabled(state, ChangesAction::OpenDiff),
     ));
     list
@@ -1334,6 +1340,25 @@ pub fn changes_row_at(
     }
 }
 
+fn short_oid(oid: &Oid) -> String {
+    oid.as_str().chars().take(7).collect()
+}
+
+fn submodule_marker(row: &ChangeRow) -> String {
+    let mut text = String::from("submodule");
+    if let Some(recorded) = &row.recorded {
+        text.push(' ');
+        text.push_str(&short_oid(recorded));
+        if let Some(checked_out) = &row.checked_out
+            && checked_out != recorded
+        {
+            text.push_str(" → ");
+            text.push_str(&short_oid(checked_out));
+        }
+    }
+    text
+}
+
 fn changes_row_content(
     row: &ChangesDisplayRow,
     selected: Option<&ChangeRow>,
@@ -1354,7 +1379,10 @@ fn changes_row_content(
             } else {
                 out.push_str(&path);
             }
-            if file.binary {
+            if file.submodule {
+                out.push_str("  ");
+                out.push_str(&palette.meta(&submodule_marker(file)));
+            } else if file.binary {
                 out.push_str("  ");
                 out.push_str(&palette.meta("bin"));
             } else if let (Some(additions), Some(deletions)) = (file.additions, file.deletions) {
@@ -1377,6 +1405,11 @@ fn changes_preview_heading(
         return String::new();
     };
     let mut out = String::new();
+    if selected.submodule {
+        out.push_str(&palette.meta("Submodule · "));
+        out.push_str(&palette.meta(&sanitize_terminal_line(&selected.display_path())));
+        return out;
+    }
     out.push_str(&palette.meta("Diff · "));
     out.push_str(&palette.meta(&sanitize_terminal_line(&selected.display_path())));
     if let Some(diff) = &state.changes.preview.file {
@@ -1548,6 +1581,47 @@ fn file_diff_footer_hint(state: &GitWorkspaceState) -> String {
     format!("{prefix} · {hint}")
 }
 
+fn submodule_preview_rows(
+    row: &ChangeRow,
+    width: usize,
+    max_rows: usize,
+    palette: Palette,
+) -> Vec<String> {
+    let mut lines = vec![palette.meta(&truncate_plain(
+        &format!(
+            "submodule · {}",
+            sanitize_terminal_line(&row.display_path())
+        ),
+        width,
+    ))];
+    if max_rows > 1 {
+        let recorded = row
+            .recorded
+            .as_ref()
+            .map(short_oid)
+            .unwrap_or_else(|| "unknown".to_string());
+        lines.push(palette.meta(&truncate_plain(&format!("recorded {recorded}"), width)));
+    }
+    if max_rows > 2 {
+        let checked = row
+            .checked_out
+            .as_ref()
+            .map(short_oid)
+            .unwrap_or_else(|| "not checked out".to_string());
+        lines.push(palette.meta(&truncate_plain(&format!("checked out {checked}"), width)));
+    }
+    if max_rows > 3 {
+        let hint = if row.checked_out.is_none() {
+            "run git submodule update --init to check it out"
+        } else {
+            "Enter opens the submodule in this workspace"
+        };
+        lines.push(palette.dim(&truncate_plain(hint, width)));
+    }
+    lines.truncate(max_rows);
+    lines
+}
+
 fn changes_preview_rows(
     state: &GitWorkspaceState,
     width: usize,
@@ -1557,8 +1631,11 @@ fn changes_preview_rows(
     if max_rows == 0 {
         return Vec::new();
     }
-    if state.selected_change().is_none() {
+    let Some(selected) = state.selected_change() else {
         return vec![palette.dim(&truncate_plain("Select a file to preview its diff", width))];
+    };
+    if selected.submodule {
+        return submodule_preview_rows(&selected, width, max_rows, palette);
     }
     let preview = &state.changes.preview;
     if preview.loading {
@@ -7308,6 +7385,7 @@ mod tests {
             head_oid: Some(Oid::new(&"a".repeat(40)).unwrap()),
             conflicts: Vec::new(),
             side_labels: Default::default(),
+            submodules: Vec::new(),
             loading: false,
             error: None,
             preview: DiffPreview::default(),
@@ -7350,6 +7428,59 @@ mod tests {
             selected_row.contains("\x1b[1m"),
             "selected row bold: {selected_row:?}"
         );
+    }
+
+    #[test]
+    fn changes_submodule_rows_show_marker_shas_and_preview_summary() {
+        let mut state = changes_state();
+        let recorded = Oid::new(&"c".repeat(40)).unwrap();
+        let checked = Oid::new(&"d".repeat(40)).unwrap();
+        let mut sub_change = change("libs/foo", None, ChangeKind::Modified, None, None, false);
+        sub_change.submodule = true;
+        sub_change.submodule_commit_changed = true;
+        state
+            .changes
+            .status
+            .as_mut()
+            .unwrap()
+            .unstaged
+            .push(sub_change);
+        state
+            .changes
+            .submodules
+            .push(rex_explorer_core::git::submodule::SubmoduleEntry {
+                path: "libs/foo".into(),
+                name: "libs/foo".into(),
+                url: None,
+                recorded: recorded.clone(),
+                checked_out: Some(checked.clone()),
+                state: rex_explorer_core::git::submodule::SubmoduleState::Moved,
+                dirty: false,
+                not_checked: false,
+                depth: 1,
+            });
+        state.view = ViewState::Changes {
+            filter: ChangesFilter::All,
+            selected: Some((Side::Unstaged, RepoPath::new("libs/foo").unwrap())),
+            scroll: 0,
+        };
+        state.changes.preview = DiffPreview::default();
+        let frame = render_frame(&state, 100, 40, false);
+        let plain = strip_ansi(&rows_of(&frame).join("\n"));
+        assert!(
+            plain.contains("M  libs/foo  submodule ccccccc → ddddddd"),
+            "{plain}"
+        );
+        assert!(plain.contains("Open submodule"), "{plain}");
+        assert!(plain.contains("Enter submodule"), "{plain}");
+        assert!(plain.contains("Submodule · libs/foo"), "{plain}");
+        assert!(plain.contains("recorded ccccccc"), "{plain}");
+        assert!(plain.contains("checked out ddddddd"), "{plain}");
+        assert!(
+            plain.contains("Enter opens the submodule in this workspace"),
+            "{plain}"
+        );
+        assert!(!plain.contains("+3 −1  submodule"), "{plain}");
     }
 
     #[test]

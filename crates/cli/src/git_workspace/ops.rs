@@ -47,6 +47,7 @@ use rex_explorer_core::git::stash::{
     self, StashApplyOutcome, StashCreateKind, StashDetail, StashPopOutcome, StashRef,
 };
 use rex_explorer_core::git::status::{FileChange, GitStatus, status};
+use rex_explorer_core::git::submodule::{SubmoduleEntry, submodule_status};
 use rex_explorer_core::git::sync::{self, PullOutcome, PullStrategy, SyncOptions};
 use rex_explorer_core::git::tag;
 use rex_explorer_core::git::worktree::{
@@ -1334,6 +1335,7 @@ pub struct ChangesData {
     pub head_oid: Option<Oid>,
     pub conflicts: Vec<ConflictEntry>,
     pub side_labels: SideLabels,
+    pub submodules: Vec<SubmoduleEntry>,
 }
 
 /// Why a filtered/paged graph read did not return a page.
@@ -1717,11 +1719,23 @@ fn run_read_job(job: ReadJob) -> ReadResult {
                             ),
                         )
                     };
+                    let needs_submodules = status
+                        .staged
+                        .iter()
+                        .chain(status.unstaged.iter())
+                        .any(|change| change.submodule)
+                        || !status.conflicted.is_empty();
+                    let submodules = if needs_submodules {
+                        submodule_status(&repo).unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
                     ChangesData {
                         status,
                         head_oid: head_oid(&repo.root),
                         conflicts,
                         side_labels,
+                        submodules,
                     }
                 })
                 .map_err(|error| error.to_string());
