@@ -280,31 +280,117 @@ pub(crate) fn scan_all_entries(plugins_dir: &Path) -> Vec<PluginListEntry> {
     catalog_entries(scan_catalog(plugins_dir, &bundled_plugins_dirs()))
 }
 
-/// Whether a directory name is one of the `<id>.upgraded-<timestamp>` copies
-/// kept beside a replaced user plugin. They are rollback copies, not plugins.
-fn is_upgrade_backup_name(name: &str) -> bool {
-    let Some((prefix, suffix)) = name.rsplit_once(".upgraded-") else {
-        return false;
+/// Parse `<id>.upgraded-<timestamp>[-<slot>]`, the rollback copies kept beside
+/// a replaced user plugin. They are not plugins. Returns None for anything
+/// that is not one of those backup directory names.
+fn parse_upgrade_backup_name(name: &str) -> Option<(&str, u64, u32)> {
+    let (id, rest) = name.rsplit_once(".upgraded-")?;
+    if id.is_empty() || id.starts_with('.') || id.contains(['/', '\\']) {
+        return None;
+    }
+    let mut parts = rest.split('-');
+    let timestamp_text = parts.next()?;
+    if timestamp_text.is_empty() || !timestamp_text.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let timestamp: u64 = timestamp_text.parse().ok()?;
+    let slot: u32 = match parts.next() {
+        Some(slot_text) => {
+            if slot_text.is_empty() || !slot_text.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            slot_text.parse().ok()?
+        }
+        None => 0,
     };
-    !prefix.is_empty()
-        && !suffix.is_empty()
-        && suffix
-            .split('-')
-            .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((id, timestamp, slot))
+}
+
+/// Whether a directory name is one of the `<id>.upgraded-<timestamp>` copies.
+fn is_upgrade_backup_name(name: &str) -> bool {
+    parse_upgrade_backup_name(name).is_some()
+}
+
+/// Backup directories for `id`, newest first.
+fn upgrade_backups(plugins_dir: &Path, id: &str) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(plugins_dir) else {
+        return Vec::new();
+    };
+    let mut backups: Vec<(u64, u32, PathBuf)> = entries
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let (backup_id, timestamp, slot) = parse_upgrade_backup_name(name.to_str()?)?;
+            (backup_id == id).then(|| (timestamp, slot, entry.path()))
+        })
+        .collect();
+    backups.sort_by_key(|a| std::cmp::Reverse((a.0, a.1)));
+    backups.into_iter().map(|(_, _, path)| path).collect()
 }
 
 fn upgrade_backup_exists(plugins_dir: &Path, id: &str) -> bool {
-    let prefix = format!("{id}.upgraded-");
+    !upgrade_backups(plugins_dir, id).is_empty()
+}
+
+fn remove_upgrade_backups(plugins_dir: &Path, id: &str) {
+    for backup in upgrade_backups(plugins_dir, id) {
+        let _ = std::fs::remove_dir_all(backup);
+    }
+}
+
+/// Group all `<id>.upgraded-*` backup directories by id, newest first.
+fn all_upgrade_backups(plugins_dir: &Path) -> BTreeMap<String, Vec<PathBuf>> {
+    let mut by_id: BTreeMap<String, Vec<(u64, u32, PathBuf)>> = BTreeMap::new();
     let Ok(entries) = std::fs::read_dir(plugins_dir) else {
-        return false;
+        return BTreeMap::new();
     };
-    entries.filter_map(|entry| entry.ok()).any(|entry| {
+    for entry in entries.filter_map(|entry| entry.ok()) {
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
         let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            return false;
+        let Some((id, timestamp, slot)) = name.to_str().and_then(parse_upgrade_backup_name) else {
+            continue;
         };
-        name.starts_with(&prefix) && is_upgrade_backup_name(name)
-    })
+        by_id
+            .entry(id.to_string())
+            .or_default()
+            .push((timestamp, slot, entry.path()));
+    }
+    by_id
+        .into_iter()
+        .map(|(id, mut backups)| {
+            backups.sort_by_key(|a| std::cmp::Reverse((a.0, a.1)));
+            (id, backups.into_iter().map(|(_, _, path)| path).collect())
+        })
+        .collect()
+}
+
+/// Undo the first half of an interrupted swap: when a plugin directory is
+/// absent but a backup was left behind, put the newest backup back in place.
+fn repair_stranded_upgrade_backups(plugins_dir: &Path) {
+    for (id, backups) in all_upgrade_backups(plugins_dir) {
+        let destination = plugins_dir.join(&id);
+        if destination.exists() {
+            continue;
+        }
+        if let Some(newest) = backups.into_iter().next() {
+            let _ = std::fs::rename(newest, destination);
+        }
+    }
+}
+
+/// Keep only the two newest rollback copies per plugin id.
+fn gc_upgrade_backups(plugins_dir: &Path) {
+    for backups in all_upgrade_backups(plugins_dir).into_values() {
+        for old in backups.into_iter().skip(2) {
+            let _ = std::fs::remove_dir_all(old);
+        }
+    }
 }
 
 /// One notice produced by [`sync_bundled_upgrades`].
@@ -439,8 +525,9 @@ fn swap_staged_into_place_with(
             return Err(std::io::Error::new(
                 error.kind(),
                 format!(
-                    "could not move {} into place: {error}; restoring {} failed: {restore_error}",
+                    "could not move {} into place: {error}; restoring {} failed: {restore_error}; the previous copy remains at {}",
                     staging.display(),
+                    backup.display(),
                     backup.display()
                 ),
             ));
@@ -478,6 +565,7 @@ pub fn sync_bundled_upgrades(db: &Database, plugins_dir: &Path) -> Vec<UpgradeNo
     let Ok(canonical_plugins) = std::fs::canonicalize(plugins_dir) else {
         return Vec::new();
     };
+    repair_stranded_upgrade_backups(&canonical_plugins);
     let bundled = bundled_plugins_by_id(&bundled_dirs);
     let user = user_plugins_by_id(plugins_dir);
     let mut notes = Vec::new();
@@ -533,6 +621,14 @@ pub fn sync_bundled_upgrades(db: &Database, plugins_dir: &Path) -> Vec<UpgradeNo
             });
             continue;
         };
+        let data_root = plugins_dir.parent().unwrap_or(plugins_dir);
+        if let Err(error) = rex_explorer_plugin_runtime::migrate_legacy_plugin_data(data_root, id) {
+            notes.push(UpgradeNote::Skipped {
+                id: id.clone(),
+                reason: format!("could not migrate legacy plugin data: {error}"),
+            });
+            continue;
+        }
         let staging = canonical_plugins.join(unique_staging_name("upgrading", id));
         if let Err(error) = copy_dir_recursive(&source, &staging) {
             let _ = std::fs::remove_dir_all(&staging);
@@ -552,7 +648,7 @@ pub fn sync_bundled_upgrades(db: &Database, plugins_dir: &Path) -> Vec<UpgradeNo
             let _ = std::fs::remove_dir_all(&staging);
             notes.push(UpgradeNote::Skipped {
                 id: id.clone(),
-                reason: format!("could not replace user copy (left at old version): {error}"),
+                reason: format!("could not replace user copy: {error}"),
             });
             continue;
         }
@@ -585,6 +681,7 @@ pub fn sync_bundled_upgrades(db: &Database, plugins_dir: &Path) -> Vec<UpgradeNo
             }
         }
     }
+    gc_upgrade_backups(&canonical_plugins);
     notes
 }
 
@@ -1061,6 +1158,9 @@ fn install(
         let _ = std::fs::remove_dir_all(&staging);
         return Err(error.into());
     }
+    if destination_has_manifest {
+        remove_upgrade_backups(&canonical_plugins, &id);
+    }
 
     sync_plugins(db, scan_all_entries(plugins_dir))?;
     approve_env_passthrough(db, &id, &manifest.env_passthrough)?;
@@ -1450,6 +1550,47 @@ mod tests {
             "keep me"
         );
         assert!(!backup.exists(), "the backup is moved back on restore");
+    }
+
+    #[test]
+    fn failed_restore_reports_the_backup_path_in_the_swap_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plugins = tmp.path();
+        let user = plugins.join("github");
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::write(user.join("plugin.toml"), "old 0.1.0").unwrap();
+        let staging = plugins.join(".upgrading-github");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join("plugin.toml"), "new 0.2.0").unwrap();
+        let backup = plugins.join("github.upgraded-1");
+
+        let mut calls = 0;
+        let mut rename = |from: &Path, to: &Path| -> std::io::Result<()> {
+            calls += 1;
+            if calls >= 2 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("injected rename failure {calls}"),
+                ));
+            }
+            std::fs::rename(from, to)
+        };
+        let error = swap_staged_into_place_with(&staging, &user, &backup, &mut rename)
+            .expect_err("restore rename must fail");
+        assert_eq!(calls, 3, "the restore rename must be attempted");
+        assert!(
+            error.to_string().contains(&backup.display().to_string()),
+            "error must name the backup path: {error}"
+        );
+        assert!(
+            !error.to_string().contains("left at old version"),
+            "error must not claim the copy is still in place: {error}"
+        );
+        assert!(!user.exists(), "the old copy stays at the backup path");
+        assert_eq!(
+            std::fs::read_to_string(backup.join("plugin.toml")).unwrap(),
+            "old 0.1.0"
+        );
     }
 
     #[test]

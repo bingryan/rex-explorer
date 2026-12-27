@@ -2104,3 +2104,199 @@ fn concurrent_syncs_wait_and_only_upgrade_once() {
     );
     assert!(staging_leftovers(home.path()).is_empty());
 }
+
+#[test]
+fn sync_migrates_legacy_plugin_data_before_upgrading() {
+    let home = tempfile::tempdir().unwrap();
+    let bundled = tempfile::tempdir().unwrap();
+    write_bundled_plugin(
+        bundled.path(),
+        "github",
+        &manifest_with_version("github", "0.2.0"),
+    );
+    write_plugin(
+        home.path(),
+        "github",
+        &manifest_with_version("github", "0.1.0"),
+    );
+    let legacy_data = plugins_root(home.path()).join("github/data");
+    std::fs::create_dir_all(&legacy_data).unwrap();
+    std::fs::write(legacy_data.join("settings.json"), "{\"keep\":true}").unwrap();
+    let env = [(
+        "REX_EXPLORER_BUNDLED_PLUGINS_DIR",
+        bundled.path().to_str().unwrap(),
+    )];
+
+    let seeded = run_with_env(
+        home.path(),
+        &["plugin", "list", "--no-sync", "--format", "json"],
+        &env,
+    );
+    assert!(seeded.success, "seeded list: {}", seeded.stderr);
+
+    let out = run_with_env(home.path(), &["plugin", "list", "--format", "json"], &env);
+    assert!(out.success, "list: {}", out.stderr);
+    assert!(
+        out.stderr.contains("upgraded plugin github 0.1.0 -> 0.2.0"),
+        "stderr: {}",
+        out.stderr
+    );
+    let list = parse_json(&out);
+    assert_eq!(find_entry(&list, "github")["version"], "0.2.0");
+    let data_dir = data_root(home.path()).join("plugin-data/github");
+    assert_eq!(
+        std::fs::read_to_string(data_dir.join("settings.json")).unwrap(),
+        "{\"keep\":true}"
+    );
+    assert!(
+        !legacy_data.exists(),
+        "legacy data must move out before the swap"
+    );
+    let backups = upgrade_backups(home.path(), "github");
+    assert_eq!(backups.len(), 1);
+    assert!(
+        !backups[0].join("data").exists(),
+        "backup must not carry the migrated legacy data"
+    );
+}
+
+#[test]
+fn sync_repairs_stranded_backup_before_deciding_upgrade() {
+    let home = tempfile::tempdir().unwrap();
+    let bundled = tempfile::tempdir().unwrap();
+    write_bundled_plugin(
+        bundled.path(),
+        "github",
+        &manifest_with_version("github", "0.2.0"),
+    );
+    let stranded = plugins_root(home.path()).join("github.upgraded-100");
+    std::fs::create_dir_all(&stranded).unwrap();
+    std::fs::write(
+        stranded.join("plugin.toml"),
+        manifest_with_version("github", "0.1.0"),
+    )
+    .unwrap();
+    std::fs::write(stranded.join("user-note.txt"), "keep me").unwrap();
+    let env = [(
+        "REX_EXPLORER_BUNDLED_PLUGINS_DIR",
+        bundled.path().to_str().unwrap(),
+    )];
+
+    let out = run_with_env(home.path(), &["plugin", "list", "--format", "json"], &env);
+    assert!(out.success, "list: {}", out.stderr);
+    assert!(
+        out.stderr.contains("upgraded plugin github 0.1.0 -> 0.2.0"),
+        "restored copy must then follow version rules: {}",
+        out.stderr
+    );
+    let list = parse_json(&out);
+    let entry = find_entry(&list, "github");
+    assert_eq!(entry["version"], "0.2.0");
+    assert_eq!(entry["origin"], "bundled-over-user");
+    assert!(
+        plugins_root(home.path())
+            .join("github/plugin.toml")
+            .is_file(),
+        "stranded backup must be restored into place"
+    );
+    let backups = upgrade_backups(home.path(), "github");
+    assert_eq!(backups.len(), 1, "the repaired copy is the new backup");
+    assert_eq!(
+        std::fs::read_to_string(backups[0].join("user-note.txt")).unwrap(),
+        "keep me"
+    );
+}
+
+#[test]
+fn sync_keeps_only_two_newest_upgrade_backups() {
+    let home = tempfile::tempdir().unwrap();
+    let bundled = tempfile::tempdir().unwrap();
+    write_bundled_plugin(
+        bundled.path(),
+        "github",
+        &manifest_with_version("github", "0.1.0"),
+    );
+    write_plugin(
+        home.path(),
+        "github",
+        &manifest_with_version("github", "0.1.0"),
+    );
+    let root = plugins_root(home.path());
+    for timestamp in ["100", "200", "300"] {
+        let backup = root.join(format!("github.upgraded-{timestamp}"));
+        std::fs::create_dir_all(&backup).unwrap();
+        std::fs::write(backup.join("marker.txt"), timestamp).unwrap();
+    }
+    std::fs::create_dir_all(root.join("docker")).unwrap();
+    let other_backup = root.join("docker.upgraded-50");
+    std::fs::create_dir_all(&other_backup).unwrap();
+    std::fs::write(other_backup.join("marker.txt"), "docker").unwrap();
+    let unrelated = root.join("keep-me");
+    std::fs::create_dir_all(&unrelated).unwrap();
+    let env = [(
+        "REX_EXPLORER_BUNDLED_PLUGINS_DIR",
+        bundled.path().to_str().unwrap(),
+    )];
+
+    let out = run_with_env(home.path(), &["plugin", "list", "--format", "json"], &env);
+    assert!(out.success, "list: {}", out.stderr);
+    assert!(!root.join("github.upgraded-100").exists(), "oldest removed");
+    assert!(root.join("github.upgraded-200").exists());
+    assert!(root.join("github.upgraded-300").exists());
+    assert_eq!(upgrade_backups(home.path(), "github").len(), 2);
+    assert!(
+        other_backup.exists(),
+        "only the two-newest rule applies per id"
+    );
+    assert!(unrelated.exists(), "non-backup entries are untouched");
+}
+
+#[test]
+fn force_reinstall_removes_upgrade_backups_and_restores_user_origin() {
+    let home = tempfile::tempdir().unwrap();
+    let bundled = tempfile::tempdir().unwrap();
+    write_bundled_plugin(
+        bundled.path(),
+        "github",
+        &manifest_with_version("github", "0.2.0"),
+    );
+    write_plugin(
+        home.path(),
+        "github",
+        &manifest_with_version("github", "0.1.0"),
+    );
+    let source = tempfile::tempdir().unwrap();
+    let src = write_plugin_source(
+        source.path(),
+        "github-src",
+        &manifest_with_version("github", "0.2.0"),
+    );
+    let env = [(
+        "REX_EXPLORER_BUNDLED_PLUGINS_DIR",
+        bundled.path().to_str().unwrap(),
+    )];
+
+    let upgraded = run_with_env(home.path(), &["plugin", "list", "--format", "json"], &env);
+    assert!(upgraded.success, "list: {}", upgraded.stderr);
+    let list = parse_json(&upgraded);
+    assert_eq!(find_entry(&list, "github")["origin"], "bundled-over-user");
+    assert_eq!(upgrade_backups(home.path(), "github").len(), 1);
+
+    let forced = run_with_env(
+        home.path(),
+        &["plugin", "install", src.to_str().unwrap(), "--force"],
+        &env,
+    );
+    assert!(forced.success, "force install: {}", forced.stderr);
+    assert!(
+        upgrade_backups(home.path(), "github").is_empty(),
+        "force reinstall must clear stale upgrade backups"
+    );
+
+    let after = run_with_env(home.path(), &["plugin", "list", "--format", "json"], &env);
+    assert!(after.success, "list after: {}", after.stderr);
+    let list = parse_json(&after);
+    let entry = find_entry(&list, "github");
+    assert_eq!(entry["version"], "0.2.0");
+    assert_eq!(entry["origin"], "user");
+}
