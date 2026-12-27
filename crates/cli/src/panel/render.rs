@@ -152,6 +152,8 @@ pub enum PanelTarget {
     },
     /// Toggle a Tab3 section (CHANGES, COMMITS, BRANCHES, TAGS, STASHES).
     FoldGit { section: String },
+    /// Toggle Tab4's PLUGINS section open or closed.
+    FoldPlugins,
     /// Expand (`+N more`) or collapse (`◂ show less`) a Tab3 BRANCHES/TAGS
     /// preview to its full list or back to two rows.
     MoreGit { section: String },
@@ -939,7 +941,14 @@ pub(crate) fn render_panel_frame_with_logos_and_status(
     } else if model.view == PanelView::Plugins {
         let mut content = Vec::new();
         let mut content_hits = Vec::new();
-        render_plugins(model, palette, rule_width, &mut content, &mut content_hits);
+        render_plugins(
+            model,
+            palette,
+            rule_width,
+            collapsed.contains("plugins:installed"),
+            &mut content,
+            &mut content_hits,
+        );
         (content, content_hits)
     } else {
         workspace_content(
@@ -3334,6 +3343,7 @@ pub(crate) fn render_plugins(
     model: &PanelModel,
     palette: Palette,
     rule_width: usize,
+    folded: bool,
     lines: &mut Vec<String>,
     hits: &mut Vec<HitRow>,
 ) {
@@ -3342,68 +3352,76 @@ pub(crate) fn render_plugins(
     let theme = palette.theme();
     let panel = &model.plugin_views;
     if !panel.installed.is_empty() {
+        let marker = if folded { "▸" } else { "▾" };
+        let label = format!("  {marker} PLUGINS");
+        let heading_row = lines.len();
         lines.push(with_meta(
             color,
-            section_header(color, "  INSTALLED"),
+            section_header(color, &label),
             &panel.installed.len().to_string(),
             width,
         ));
-        for summary in &panel.installed {
-            let row_index = lines.len();
-            let id = crate::render::sanitize_plugin_text(&summary.id);
-            let version = crate::render::sanitize_plugin_text(&summary.version);
-            let version = version.trim();
-            if !summary.valid {
-                let mut text = format!("  [×] {id}");
+        hits.push(HitRow::whole_row(heading_row, PanelTarget::FoldPlugins));
+        // Folded: the header is the whole section; plugin rows are not
+        // rendered and carry no click targets.
+        if !folded {
+            for summary in &panel.installed {
+                let row_index = lines.len();
+                let id = crate::render::sanitize_plugin_text(&summary.id);
+                let version = crate::render::sanitize_plugin_text(&summary.version);
+                let version = version.trim();
+                if !summary.valid {
+                    let mut text = format!("  [×] {id}");
+                    if !version.is_empty() {
+                        text.push(' ');
+                        text.push_str(version);
+                    }
+                    text.push_str(" (invalid)");
+                    lines.push(paint(color, "2", &cut_to(&text, width)));
+                    continue;
+                }
+                let glyph = if summary.enabled { "[●]" } else { "[○]" };
+                let mut text = format!("  {glyph} {id}");
                 if !version.is_empty() {
                     text.push(' ');
                     text.push_str(version);
                 }
-                text.push_str(" (invalid)");
-                lines.push(paint(color, "2", &cut_to(&text, width)));
-                continue;
-            }
-            let glyph = if summary.enabled { "[●]" } else { "[○]" };
-            let mut text = format!("  {glyph} {id}");
-            if !version.is_empty() {
-                text.push(' ');
-                text.push_str(version);
-            }
-            if summary.enabled && !summary.env_passthrough.is_empty() {
-                if summary.missing_env.is_empty() {
-                    text.push_str(" · env approved");
-                } else {
-                    text.push_str(" · env not approved");
+                if summary.enabled && !summary.env_passthrough.is_empty() {
+                    if summary.missing_env.is_empty() {
+                        text.push_str(" · env approved");
+                    } else {
+                        text.push_str(" · env not approved");
+                    }
                 }
-            }
-            let code = if summary.enabled { "1" } else { "2" };
-            let action = if summary.enabled { "disable" } else { "enable" };
-            let target = PanelTarget::PluginToggle {
-                plugin_id: summary.id.clone(),
-            };
-            let prefix_len = crate::render::visible_len(&text);
-            let suffix = format!(" · {action}");
-            if prefix_len >= width {
-                lines.push(paint(color, code, &cut_to(&text, width)));
-            } else {
-                let remaining = width - prefix_len;
-                let mut row = paint(color, code, &text);
-                if crate::render::visible_len(&suffix) <= remaining {
-                    row.push_str(&paint(color, "2", &suffix));
-                    // " · " is three cells; the span covers the action word.
-                    let start = prefix_len + 3;
-                    hits.push(HitRow::span(
-                        row_index,
-                        start,
-                        start + action.len(),
-                        target.clone(),
-                    ));
+                let code = if summary.enabled { "1" } else { "2" };
+                let action = if summary.enabled { "disable" } else { "enable" };
+                let target = PanelTarget::PluginToggle {
+                    plugin_id: summary.id.clone(),
+                };
+                let prefix_len = crate::render::visible_len(&text);
+                let suffix = format!(" · {action}");
+                if prefix_len >= width {
+                    lines.push(paint(color, code, &cut_to(&text, width)));
                 } else {
-                    row.push_str(&paint(color, "2", &cut_to(&suffix, remaining)));
+                    let remaining = width - prefix_len;
+                    let mut row = paint(color, code, &text);
+                    if crate::render::visible_len(&suffix) <= remaining {
+                        row.push_str(&paint(color, "2", &suffix));
+                        // " · " is three cells; the span covers the action word.
+                        let start = prefix_len + 3;
+                        hits.push(HitRow::span(
+                            row_index,
+                            start,
+                            start + action.len(),
+                            target.clone(),
+                        ));
+                    } else {
+                        row.push_str(&paint(color, "2", &cut_to(&suffix, remaining)));
+                    }
+                    lines.push(row);
                 }
-                lines.push(row);
+                hits.push(HitRow::whole_row(row_index, target));
             }
-            hits.push(HitRow::whole_row(row_index, target));
         }
     }
     if panel.views.is_empty() {

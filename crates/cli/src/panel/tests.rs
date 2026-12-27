@@ -7767,10 +7767,94 @@ fn tab4_toolbar_icon_is_hidden_without_v2_views_and_shown_with_them() {
     installed_only.view = PanelView::Plugins;
     let frame = render_panel_frame(&installed_only, false, 80, &HashSet::new());
     let plain = strip_panel_ansi(&frame.text);
-    assert!(plain.contains("INSTALLED"), "{plain}");
+    assert!(plain.contains("PLUGINS"), "{plain}");
     assert!(plain.contains("[○] gh 0.23.0 · enable"), "{plain}");
     assert!(plain.contains("No plugin views installed"), "{plain}");
     assert!(installed_only.plugin_views.selected_view().is_none());
+}
+
+#[test]
+fn tab4_plugins_section_starts_folded_with_header_fold_hit() {
+    let mut model = live_model(Vec::new());
+    model.view = PanelView::Plugins;
+    model.plugin_views.installed = vec![InstalledPluginSummary {
+        id: "gh".to_string(),
+        version: "0.23.0".to_string(),
+        enabled: true,
+        valid: true,
+        env_passthrough: Vec::new(),
+        missing_env: Vec::new(),
+    }];
+    let folded: HashSet<String> = ["plugins:installed".to_string()].into();
+    let frame = render_panel_frame(&model, false, 80, &folded);
+    let plain = strip_panel_ansi(&frame.text);
+    assert!(plain.contains("▸ PLUGINS"), "{plain}");
+    let header_line = plain
+        .lines()
+        .find(|line| line.contains("PLUGINS"))
+        .expect("PLUGINS header");
+    assert!(
+        header_line.trim_end().ends_with('1'),
+        "folded header keeps the count meta: {header_line:?}"
+    );
+    assert!(
+        !plain.contains("[●] gh 0.23.0"),
+        "folded hides plugin rows: {plain}"
+    );
+    assert!(
+        !frame.hits.iter().any(
+            |hit| matches!(&hit.target, PanelTarget::PluginToggle { plugin_id } if plugin_id == "gh")
+        ),
+        "folded plugin rows carry no hits"
+    );
+    let click = click_for_target(&frame, &PanelTarget::FoldPlugins).expect("header fold hit");
+    assert_eq!(
+        hit_at(&frame, click.row, 0),
+        Some(&PanelTarget::FoldPlugins)
+    );
+}
+
+#[test]
+fn tab4_plugins_section_expanded_renders_toggle_rows() {
+    let mut model = live_model(Vec::new());
+    model.view = PanelView::Plugins;
+    model.plugin_views.installed = vec![InstalledPluginSummary {
+        id: "gh".to_string(),
+        version: "0.23.0".to_string(),
+        enabled: true,
+        valid: true,
+        env_passthrough: Vec::new(),
+        missing_env: Vec::new(),
+    }];
+    let frame = render_panel_frame(&model, false, 80, &HashSet::new());
+    let plain = strip_panel_ansi(&frame.text);
+    assert!(plain.contains("▾ PLUGINS"), "{plain}");
+    assert!(plain.contains("[●] gh 0.23.0 · disable"), "{plain}");
+    let header = click_for_target(&frame, &PanelTarget::FoldPlugins).expect("header fold hit");
+    assert_eq!(
+        hit_at(&frame, header.row, 0),
+        Some(&PanelTarget::FoldPlugins)
+    );
+    assert!(frame.hits.iter().any(|hit| hit.target
+        == PanelTarget::PluginToggle {
+            plugin_id: "gh".to_string(),
+        }));
+
+    let mut empty = live_model(Vec::new());
+    empty.view = PanelView::Plugins;
+    let frame = render_panel_frame(&empty, false, 80, &HashSet::new());
+    let plain = strip_panel_ansi(&frame.text);
+    assert!(
+        !plain.contains("PLUGINS"),
+        "empty installed list renders no section: {plain}"
+    );
+    assert!(
+        !frame
+            .hits
+            .iter()
+            .any(|hit| hit.target == PanelTarget::FoldPlugins),
+        "empty installed list has no fold hit"
+    );
 }
 
 #[test]
@@ -8586,7 +8670,7 @@ fn tab4_render_shows_installed_rows_and_env_approval_row() {
     model.plugin_views.unapproved_env = vec!["GH_TOKEN".to_string(), "GITHUB_TOKEN".to_string()];
     let frame = render_panel_frame(&model, true, 100, &HashSet::new());
     let plain = strip_panel_ansi(&frame.text);
-    assert!(plain.contains("INSTALLED"), "{plain}");
+    assert!(plain.contains("PLUGINS"), "{plain}");
     assert!(
         plain.contains("[●] gh 0.23.0 · env approved · disable"),
         "{plain}"
@@ -8681,7 +8765,7 @@ fn tab4_invalid_installed_plugin_is_not_toggleable() {
     }];
     let frame = render_panel_frame(&model, false, 80, &HashSet::new());
     let plain = strip_panel_ansi(&frame.text);
-    assert!(plain.contains("INSTALLED"), "{plain}");
+    assert!(plain.contains("PLUGINS"), "{plain}");
     assert!(plain.contains("(invalid)"), "{plain}");
     assert!(
         !plain.contains("enable") && !plain.contains("disable"),
