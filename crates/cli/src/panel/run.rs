@@ -393,7 +393,7 @@ pub(crate) fn run_panel_with_client(
                     git_cache.refresh(workspace_root(registry, project_ref.as_deref(), session_id));
             }
             let rule_width = panel_rule_width().unwrap_or(DIVIDER_WIDTH);
-            let collapsed = HashSet::new();
+            let collapsed = HashSet::from(["plugins:installed".to_string()]);
             let project_open = HashMap::new();
             let frame = render_panel_frame_with_logos(
                 &model,
@@ -541,7 +541,8 @@ pub(crate) fn run_panel_with_client(
                         }
                     });
                 }
-                let mut collapsed: HashSet<String> = HashSet::new();
+                let mut collapsed: HashSet<String> =
+                    HashSet::from(["plugins:installed".to_string()]);
                 // Project repository expansion is memory-only, like session folds.
                 let mut project_open: HashMap<String, bool> = HashMap::new();
                 // Scroll offsets per view (rows into the SESSIONS/PROJECTS or
@@ -1980,6 +1981,11 @@ pub(crate) fn run_panel_with_client(
                                 // storage of this memory-only toggle.
                                 if !collapsed.remove("history") {
                                     collapsed.insert("history".to_string());
+                                }
+                            }
+                            Some(PanelTarget::FoldPlugins) => {
+                                if !collapsed.remove("plugins:installed") {
+                                    collapsed.insert("plugins:installed".to_string());
                                 }
                             }
                             Some(PanelTarget::FoldGit { section }) => {
