@@ -8165,10 +8165,18 @@ fn tab4_dialogs_before_execute_run_choices_input_and_confirm_in_order() {
             rex_explorer_plugin_api::ActionChoice {
                 id: "squash".to_string(),
                 label: "Squash".to_string(),
+                subtitle: Some("current".to_string()),
+                confirm: Some(rex_explorer_plugin_api::ActionConfirm {
+                    title: "Squash merge PR?".to_string(),
+                    detail: "Squashes the branch".to_string(),
+                    danger: false,
+                }),
             },
             rex_explorer_plugin_api::ActionChoice {
                 id: "rebase".to_string(),
                 label: "Rebase".to_string(),
+                subtitle: None,
+                confirm: None,
             },
         ]),
     };
@@ -8200,6 +8208,12 @@ fn tab4_dialogs_before_execute_run_choices_input_and_confirm_in_order() {
     let input = calls.find("explorer_git_input").expect("input called");
     let confirm = calls.find("explorer_git_confirm").expect("confirm called");
     assert!(pick < input && input < confirm, "{calls}");
+    assert!(
+        calls.contains("\\\"subtitle\\\":\\\"current\\\""),
+        "{calls}"
+    );
+    assert!(calls.contains("Squash merge PR?"), "{calls}");
+    assert!(!calls.contains("Merge PR?"), "{calls}");
 
     // Cancelling the confirm runs nothing.
     std::fs::write(rex_dir.path().join("confirm"), r#"{"confirmed":false}"#).unwrap();
@@ -8377,6 +8391,8 @@ fn tab4_choices_validate_ids_cap_at_50_and_verify_the_pick() {
     let choice = |id: &str| rex_explorer_plugin_api::ActionChoice {
         id: id.to_string(),
         label: id.to_string(),
+        subtitle: None,
+        confirm: None,
     };
 
     // Invalid choice ids never reach the picker.

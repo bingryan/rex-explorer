@@ -3930,10 +3930,10 @@ test("explorer_pick: items decode, pick, cancel, error and missing UI paths retu
   local _, calls, o = load_actions()
   local action = find_action(calls, "explorer_pick")
   check(action ~= nil, "generic pick action registered")
-  local items = '[{"id":"rename","title":"Rename…"},{"id":"remove","title":"Remove Registration…","destructive":true,"icon":"folder"}]'
+  local items = '[{"id":"rename","title":"Rename…","subtitle":"current"},{"id":"remove","title":"Remove Registration…","destructive":true,"icon":"folder"}]'
   calls.json_results = {
     [items] = {
-      { id = "rename", title = "Rename…" },
+      { id = "rename", title = "Rename…", subtitle = "current" },
       { id = "remove", title = "Remove Registration…", destructive = true, icon = "folder" },
     },
   }
@@ -3945,6 +3945,7 @@ test("explorer_pick: items decode, pick, cancel, error and missing UI paths retu
   eq(calls.ui_picks[1].placeholder, "p", "placeholder passed")
   eq(#calls.ui_picks[1].items, 2, "two items")
   eq(calls.ui_picks[1].items[1].id, "rename", "item id")
+  eq(calls.ui_picks[1].items[1].subtitle, "current", "item subtitle")
   eq(calls.ui_picks[1].items[2].title, "Remove Registration…", "item title")
   eq(calls.ui_picks[1].items[2].icon, "folder", "item icon")
   eq(calls.ui_picks[1].items[2].destructive, true, "item destructive")

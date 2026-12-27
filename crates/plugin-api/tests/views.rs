@@ -51,8 +51,16 @@ fn view_schema_parses_from_contract_json_and_tolerates_unknown_fields() {
                                 "id": "label",
                                 "label": "Label",
                                 "choices": [
-                                    { "id": "bug", "label": "bug" },
-                                    { "id": "docs", "label": "docs" }
+                                    { "id": "bug", "label": "bug", "subtitle": "current" },
+                                    {
+                                        "id": "docs",
+                                        "label": "docs",
+                                        "confirm": {
+                                            "title": "Add docs?",
+                                            "detail": "Adds the label",
+                                            "danger": false
+                                        }
+                                    }
                                 ]
                             }
                         ]
@@ -83,11 +91,27 @@ fn view_schema_parses_from_contract_json_and_tolerates_unknown_fields() {
         row.actions[2].input.as_ref().unwrap().default.as_deref(),
         Some("lgtm")
     );
+    let choices = row.actions[3].choices.as_ref().unwrap();
     assert_eq!(
-        row.actions[3].choices.as_ref().unwrap()[1],
+        choices[0],
+        ActionChoice {
+            id: "bug".to_string(),
+            label: "bug".to_string(),
+            subtitle: Some("current".to_string()),
+            confirm: None,
+        }
+    );
+    assert_eq!(
+        choices[1],
         ActionChoice {
             id: "docs".to_string(),
-            label: "docs".to_string()
+            label: "docs".to_string(),
+            subtitle: None,
+            confirm: Some(ActionConfirm {
+                title: "Add docs?".to_string(),
+                detail: "Adds the label".to_string(),
+                danger: false,
+            }),
         }
     );
 
