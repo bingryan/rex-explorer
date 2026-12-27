@@ -45,7 +45,7 @@ const GIT_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 
 const INSTALL_HINT: &str = "Install the GitHub CLI: https://cli.github.com";
 const AUTH_HINT: &str = "Run `gh auth login`";
-const NO_REPO_HINT: &str = "Open a terminal in a GitHub repository";
+const NO_REPO_HINT: &str = "Open a terminal inside a GitHub repo";
 const NOT_GITHUB_HINT: &str = "Not a GitHub repository";
 
 const PR_JSON_FIELDS: &str = "number,title,author,headRefName,baseRefName,isDraft,reviewDecision,statusCheckRollup,labels,updatedAt,url,headRefOid,mergeable";
@@ -1116,10 +1116,15 @@ fn base_view(
     groups: Vec<Value>,
     empty_text: Option<&str>,
     error_text: Option<&str>,
+    repo: Option<&Repo>,
 ) -> Value {
+    let title = match repo {
+        Some(repo) => format!("{VIEW_TITLE} · {}", repo.short()),
+        None => VIEW_TITLE.to_string(),
+    };
     let mut view = json!({
         "id": view_id,
-        "title": VIEW_TITLE,
+        "title": title,
         "toolbar": standard_toolbar(mode, include_open),
         "groups": groups,
     });
@@ -1132,7 +1137,7 @@ fn base_view(
     view
 }
 
-fn empty_hint(view_id: &str, message: &str) -> Value {
+fn empty_hint(view_id: &str, message: &str, repo: Option<&Repo>) -> Value {
     base_view(
         view_id,
         ViewMode::Prs,
@@ -1140,6 +1145,7 @@ fn empty_hint(view_id: &str, message: &str) -> Value {
         Vec::new(),
         Some(message),
         None,
+        repo,
     )
 }
 
@@ -1620,10 +1626,10 @@ fn view_before(view_id: &str, params: &Value, deadline: Instant) -> Result<Value
     let repo_root = context_repo_root(context);
     let remotes = context_remotes(context);
     if repo_root.is_none() && remotes.is_empty() {
-        return Ok(empty_hint(view_id, NO_REPO_HINT));
+        return Ok(empty_hint(view_id, NO_REPO_HINT, None));
     }
     let Some(repo) = detect_repo(&remotes) else {
-        return Ok(empty_hint(view_id, NOT_GITHUB_HINT));
+        return Ok(empty_hint(view_id, NOT_GITHUB_HINT, None));
     };
     let bin = gh_bin();
     let run_dir = repo_root.or_else(|| context_cwd(context));
@@ -1633,8 +1639,8 @@ fn view_before(view_id: &str, params: &Value, deadline: Instant) -> Result<Value
     if repo.host != "github.com" {
         match gh_auth_status(&bin, &repo.host, root_path, AUTH_TIMEOUT.min(remaining())) {
             Ok(true) => authenticated = true,
-            Ok(false) => return Ok(empty_hint(view_id, NOT_GITHUB_HINT)),
-            Err(GhError::Missing) => return Ok(empty_hint(view_id, INSTALL_HINT)),
+            Ok(false) => return Ok(empty_hint(view_id, NOT_GITHUB_HINT, Some(&repo))),
+            Err(GhError::Missing) => return Ok(empty_hint(view_id, INSTALL_HINT, Some(&repo))),
             Err(GhError::Failed(message)) => {
                 return Ok(base_view(
                     view_id,
@@ -1643,6 +1649,7 @@ fn view_before(view_id: &str, params: &Value, deadline: Instant) -> Result<Value
                     Vec::new(),
                     None,
                     Some(&message),
+                    Some(&repo),
                 ));
             }
         }
@@ -1658,9 +1665,10 @@ fn view_before(view_id: &str, params: &Value, deadline: Instant) -> Result<Value
                     Vec::new(),
                     Some(AUTH_HINT),
                     None,
+                    Some(&repo),
                 ));
             }
-            Err(GhError::Missing) => return Ok(empty_hint(view_id, INSTALL_HINT)),
+            Err(GhError::Missing) => return Ok(empty_hint(view_id, INSTALL_HINT, Some(&repo))),
             Err(GhError::Failed(message)) => {
                 return Ok(base_view(
                     view_id,
@@ -1669,6 +1677,7 @@ fn view_before(view_id: &str, params: &Value, deadline: Instant) -> Result<Value
                     Vec::new(),
                     None,
                     Some(&message),
+                    Some(&repo),
                 ));
             }
         }
@@ -1681,7 +1690,7 @@ fn view_before(view_id: &str, params: &Value, deadline: Instant) -> Result<Value
         fetch_lists(&bin, &repo, root_path, settings.mine, closed, remaining());
 
     if matches!(pr_result, Err(GhError::Missing)) && matches!(issue_result, Err(GhError::Missing)) {
-        return Ok(empty_hint(view_id, INSTALL_HINT));
+        return Ok(empty_hint(view_id, INSTALL_HINT, Some(&repo)));
     }
 
     let mut new_cache = CacheRecord {
@@ -1751,6 +1760,7 @@ fn view_before(view_id: &str, params: &Value, deadline: Instant) -> Result<Value
         groups,
         Some(&empty_text),
         error_text.as_deref(),
+        Some(&repo),
     ))
 }
 
