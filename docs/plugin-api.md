@@ -459,9 +459,11 @@ Result:
 - `row.badges[].tone` ∈ `ok | warn | error | muted | accent` (default `muted`).
 - `action` fields: `id`, `label`, optional `key`, `confirm` (`title`, `detail`,
   `danger`), `input` (`prompt`, optional `default`), `choices`
-  (`[{id, label}]`). Any combination may be declared; the host runs `choices`
-  picker, then `input`, then `confirm` in that order before execution, and a
-  cancel sends nothing.
+  (`[{id, label, subtitle?, confirm?}]`). A choice's optional `subtitle` is shown
+  beneath its label in the picker, and its optional `confirm` overrides the
+  action-level confirm when that choice is picked. Any combination may be declared;
+  the host runs `choices` picker, then `input`, then `confirm` in that order before
+  execution, and a cancel sends nothing.
 - Action `key` bindings that collide with host keys are rejected (the key is
   ignored with a warning; the action stays): `n`, `t`, `f`, `r`, `s`, `m`,
   `j`, `k`, digits `0`–`9`, Enter (`\r`/`\n`/"Enter"), Esc (`\x1b`/"Esc"/"Escape"),

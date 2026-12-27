@@ -3,7 +3,7 @@ env_passthrough = ["GH_TOKEN", "GITHUB_TOKEN", "GH_HOST", "GH_ENTERPRISE_TOKEN"]
 [plugin]
 id = "github"
 name = "GitHub"
-version = "0.3.0"
+version = "0.4.0"
 api_version = "2"
 description = "Open pull requests and issues from GitHub"
 author = "rex-explorer"
