@@ -1408,6 +1408,51 @@ mod tests {
     }
 
     #[test]
+    fn staging_rename_failure_restores_the_old_plugin_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plugins = tmp.path();
+        let user = plugins.join("github");
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::write(user.join("plugin.toml"), "old 0.1.0").unwrap();
+        std::fs::write(user.join("user-note.txt"), "keep me").unwrap();
+        let staging = plugins.join(".upgrading-github");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join("plugin.toml"), "new 0.2.0").unwrap();
+        let backup = plugins.join("github.upgraded-1");
+
+        let mut calls = 0;
+        let mut rename = |from: &Path, to: &Path| -> std::io::Result<()> {
+            calls += 1;
+            if calls == 2 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected staging rename failure",
+                ));
+            }
+            std::fs::rename(from, to)
+        };
+        let error = swap_staged_into_place_with(&staging, &user, &backup, &mut rename)
+            .expect_err("staging rename must fail");
+        assert_eq!(calls, 3, "the restore rename must be attempted");
+        assert!(
+            error
+                .to_string()
+                .contains("injected staging rename failure"),
+            "{error}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(user.join("plugin.toml")).unwrap(),
+            "old 0.1.0",
+            "the old copy must be restored in place"
+        );
+        assert_eq!(
+            std::fs::read_to_string(user.join("user-note.txt")).unwrap(),
+            "keep me"
+        );
+        assert!(!backup.exists(), "the backup is moved back on restore");
+    }
+
+    #[test]
     fn staging_rename_success_keeps_the_previous_copy_as_backup() {
         let tmp = tempfile::tempdir().unwrap();
         let plugins = tmp.path();

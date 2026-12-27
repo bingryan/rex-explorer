@@ -2034,3 +2034,73 @@ fn plugin_info_triggers_bundled_upgrade() {
     assert_eq!(upgrade_backups(home.path(), "github").len(), 1);
 }
 
+#[test]
+fn concurrent_syncs_wait_and_only_upgrade_once() {
+    let home = tempfile::tempdir().unwrap();
+    let bundled = tempfile::tempdir().unwrap();
+    write_bundled_plugin(
+        bundled.path(),
+        "github",
+        &manifest_with_version("github", "0.2.0"),
+    );
+    write_plugin(
+        home.path(),
+        "github",
+        &manifest_with_version("github", "0.1.0"),
+    );
+    let bundled_env = bundled.path().to_str().unwrap().to_string();
+    // Seed the database first so the only shared work left is the sync.
+    let seeded = run_with_env(
+        home.path(),
+        &["plugin", "list", "--no-sync", "--format", "json"],
+        &[("REX_EXPLORER_BUNDLED_PLUGINS_DIR", bundled_env.as_str())],
+    );
+    assert!(seeded.success, "seeded list: {}", seeded.stderr);
+    let lock_path = plugins_root(home.path()).join(".sync.lock");
+    let guard =
+        rex_explorer_cli::lock::acquire(&lock_path, std::time::Duration::from_secs(2)).unwrap();
+
+    let spawn = || {
+        Command::new(env!("CARGO_BIN_EXE_rex-explorer"))
+            .env("HOME", home.path())
+            .env_remove("XDG_DATA_HOME")
+            .env("REX_EXPLORER_BUNDLED_PLUGINS_DIR", &bundled_env)
+            .args(["plugin", "list", "--format", "json"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("binary must spawn")
+    };
+    let mut first = spawn();
+    let mut second = spawn();
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    assert!(
+        first.try_wait().unwrap().is_none(),
+        "first sync must wait for the lock"
+    );
+    assert!(
+        second.try_wait().unwrap().is_none(),
+        "second sync must wait for the lock"
+    );
+    drop(guard);
+
+    for out in [
+        first.wait_with_output().expect("first output"),
+        second.wait_with_output().expect("second output"),
+    ] {
+        assert!(
+            out.status.success(),
+            "stdout: {:?} stderr: {:?}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let value: Value = serde_json::from_slice(&out.stdout).expect("list json");
+        assert_eq!(find_entry(&value, "github")["version"], "0.2.0");
+    }
+    assert_eq!(
+        upgrade_backups(home.path(), "github").len(),
+        1,
+        "only one concurrent sync may upgrade"
+    );
+    assert!(staging_leftovers(home.path()).is_empty());
+}
