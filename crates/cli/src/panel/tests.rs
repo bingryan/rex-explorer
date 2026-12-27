@@ -8242,6 +8242,55 @@ fn tab4_dialogs_before_execute_run_choices_input_and_confirm_in_order() {
 }
 
 #[test]
+fn tab4_confirm_previews_the_first_80_chars_of_typed_input() {
+    let (registry, _registry_dir) = test_panel_registry();
+    let rex_dir = tempfile::tempdir().unwrap();
+    let bin = menu_rex_script(rex_dir.path());
+    let body: String = (0..100)
+        .map(|index| char::from(b'a' + (index % 26) as u8))
+        .collect();
+    std::fs::write(
+        rex_dir.path().join("input"),
+        serde_json::json!({ "text": body }).to_string(),
+    )
+    .unwrap();
+    std::fs::write(rex_dir.path().join("confirm"), r#"{"confirmed":true}"#).unwrap();
+    let action = rex_explorer_plugin_api::ViewAction {
+        id: "comment".to_string(),
+        label: "Comment".to_string(),
+        key: None,
+        confirm: Some(rex_explorer_plugin_api::ActionConfirm {
+            title: "Post comment?".to_string(),
+            detail: "Body:".to_string(),
+            danger: false,
+        }),
+        input: Some(rex_explorer_plugin_api::ActionInput {
+            prompt: "Comment".to_string(),
+            default: None,
+        }),
+        choices: None,
+    };
+    run_native_menu_job_with_bin(
+        &registry,
+        bin.to_str().unwrap(),
+        Some("session:s"),
+        NativeMenuJob::PluginActionDialog {
+            plugin_id: "gh".to_string(),
+            view_id: "gh.prs".to_string(),
+            row_id: Some("pr-1".to_string()),
+            action,
+        },
+    );
+    let calls = std::fs::read_to_string(rex_dir.path().join("calls")).unwrap();
+    let preview: String = body.chars().take(80).collect();
+    assert!(calls.contains(&format!("Body: {preview}")), "{calls}");
+    assert!(
+        !calls.contains(&body),
+        "confirm must not show 100 chars: {calls}"
+    );
+}
+
+#[test]
 fn plugin_action_error_and_warning_notices_are_sanitized() {
     assert_eq!(
         plugin_notice_text("merge failed \x1b[31mnow\u{2028}\u{061C}"),

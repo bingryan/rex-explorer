@@ -6,12 +6,12 @@
 //! sets it to `<app-data>/plugin-data/github`, and direct runs fall back to
 //! the platform app-data directory.
 //!
-//! Lists, view rendering, and row actions (checkout, close, merge, reopen)
-//! live here; `gh` and `git` are always invoked as argv (never through a
-//! shell) with bounded timeouts.
+//! Lists, view rendering, and row actions (checkout, close, merge, reopen,
+//! comment) live here; `gh` and `git` are always invoked as argv (never
+//! through a shell) with bounded timeouts.
 
 use std::collections::HashMap;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -34,7 +34,7 @@ const VIEW_DEADLINE: Duration = Duration::from_secs(18);
 /// Auth probe budget (within the view deadline).
 const AUTH_TIMEOUT: Duration = Duration::from_secs(4);
 /// `gh pr checkout`, `gh pr merge`, `gh pr close`, `gh issue close`,
-/// `gh pr reopen`, and `gh issue reopen` budget.
+/// `gh pr reopen`, `gh issue reopen`, and comment budget.
 const ACTION_TIMEOUT: Duration = Duration::from_secs(30);
 /// Fresh mergeability query budget before merging.
 const MERGE_VIEW_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1173,6 +1173,21 @@ fn close_issue_action(number: u64, title: &str) -> Value {
     })
 }
 
+fn comment_action(kind: &str, number: u64) -> Value {
+    let label = row_label(kind, number);
+    json!({
+        "id": "comment",
+        "label": "Comment",
+        "key": "C",
+        "input": { "prompt": format!("Comment on {label}") },
+        "confirm": {
+            "title": format!("Post comment on {label}?"),
+            "detail": "Posts the comment body to GitHub.",
+            "danger": false
+        }
+    })
+}
+
 fn reopen_action(kind: &str, number: u64, title: &str) -> Value {
     let (confirm_title, detail) = match kind {
         "pr" => (
@@ -1239,11 +1254,16 @@ fn pr_row(
 
     let updated_at = updated.to_string();
     let actions = if closed {
-        vec![open_action(), reopen_action("pr", number, title)]
+        vec![
+            open_action(),
+            comment_action("pr", number),
+            reopen_action("pr", number, title),
+        ]
     } else {
         vec![
             open_action(),
             checkout_action(number, head, repo),
+            comment_action("pr", number),
             close_pr_action(number, title),
             merge_pr_action(number, title, base, repo),
         ]
@@ -1281,9 +1301,17 @@ fn issue_row(issue: &Value, now: DateTime<Utc>, closed: bool) -> Option<(Value, 
     let item_labels = labels(issue);
     let badges = label_badges(&item_labels);
     let actions = if closed {
-        vec![open_action(), reopen_action("issue", number, title)]
+        vec![
+            open_action(),
+            comment_action("issue", number),
+            reopen_action("issue", number, title),
+        ]
     } else {
-        vec![open_action(), close_issue_action(number, title)]
+        vec![
+            open_action(),
+            comment_action("issue", number),
+            close_issue_action(number, title),
+        ]
     };
     let row = json!({
         "id": format!("issue-{number}"),
@@ -1668,6 +1696,12 @@ fn cached_row_exists(repo: &Repo, kind: &str, number: u64) -> bool {
     cached_row_exists_in(repo, kind, number, false)
 }
 
+fn cached_row_exists_any(repo: &Repo, kind: &str, number: u64) -> bool {
+    [false, true]
+        .into_iter()
+        .any(|closed| cached_row_exists_in(repo, kind, number, closed))
+}
+
 /// Drop every cached list file (open/closed × all/mine) for the repository.
 fn clear_cache(repo: &Repo) {
     for closed in [false, true] {
@@ -1997,6 +2031,102 @@ fn reopen_row_with_timeout(params: &Value, timeout: Duration) -> Value {
     }
 }
 
+/// Removes a temporary comment body file when the action finishes.
+struct TempFile(PathBuf);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn create_private_temp_file(dir: &Path, name: &str, body: &str) -> io::Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(name);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path)?;
+    if let Err(error) = file.write_all(body.as_bytes()).and_then(|()| file.flush()) {
+        let _ = std::fs::remove_file(&path);
+        return Err(error);
+    }
+    Ok(path)
+}
+
+fn comment_row(params: &Value) -> Value {
+    let (repo, kind, number) = match parse_action_row(params) {
+        Ok(parsed) => parsed,
+        Err(notice) => return notice,
+    };
+    if kind != "pr" && kind != "issue" {
+        return notice_result(
+            "Comment is only available for pull requests and issues",
+            "error",
+        );
+    }
+    if !cached_row_exists_any(&repo, kind, number) {
+        return row_not_in_view_notice(kind, number);
+    }
+    let body = args_str(params, "input_value").unwrap_or("");
+    if body.trim().is_empty() {
+        return notice_result("Comment body is empty", "error");
+    }
+    let root = action_repo_root(params);
+    if let Err(notice) = require_authenticated(&repo, root.as_deref()) {
+        return notice;
+    }
+    let dir = plugin_data_dir();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    let name = format!("comment-{}-{number}-{nanos}.tmp", std::process::id());
+    let path = match create_private_temp_file(&dir, &name, body) {
+        Ok(path) => path,
+        Err(error) => {
+            return notice_result(
+                &format!(
+                    "Could not prepare comment: {}",
+                    sanitize_error(&error.to_string())
+                ),
+                "error",
+            );
+        }
+    };
+    let _cleanup = TempFile(path.clone());
+    let Some(path_arg) = path.to_str() else {
+        return notice_result("Could not prepare comment: invalid path", "error");
+    };
+    let args: Vec<String> = [
+        kind.to_string(),
+        "comment".to_string(),
+        number.to_string(),
+        "--body-file".to_string(),
+        path_arg.to_string(),
+        format!("--repo={}", repo.slug()),
+    ]
+    .into_iter()
+    .collect();
+    match run_gh(&gh_bin(), &args, root.as_deref(), ACTION_TIMEOUT) {
+        Ok(_) => {
+            let notice = match kind {
+                "pr" => format!("Commented on PR #{number}"),
+                _ => format!("Commented on issue #{number}"),
+            };
+            notice_and_refresh(&notice, "ok")
+        }
+        Err(GhError::Missing) => notice_result(INSTALL_HINT, "error"),
+        Err(GhError::Failed(message)) => {
+            notice_result(&format!("Comment failed: {message}"), "error")
+        }
+    }
+}
+
 /// `gh pr view` fields used to confirm a PR can still be merged.
 fn fresh_merge_refusal(repo: &Repo, root: &Path, number: u64) -> Result<Option<String>, Value> {
     let args: Vec<String> = [
@@ -2152,6 +2282,7 @@ pub fn execute(command_id: &str, params: &Value) -> Result<Value, (i64, String)>
         "close" => Ok(close_row(params)),
         "merge" => Ok(merge_row(params)),
         "reopen" => Ok(reopen_row(params)),
+        "comment" => Ok(comment_row(params)),
         _ => Err((-32602, format!("unknown command: {command_id}"))),
     }
 }
