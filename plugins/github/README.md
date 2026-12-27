@@ -35,12 +35,25 @@ logged, and any token-shaped string in error messages is redacted.
 - Toolbar actions: mode picker (**Pull requests** / **Issues**), **Mine** toggle
   (`--author @me` for PRs, `--assignee @me` for issues), and **Refresh** (`R`). Mode and
   Mine are stored per repository under the plugin data directory.
-- Row actions: **Open in browser** (`o`) and, for pull requests, **Checkout** (`c`).
+- Row actions: **Open in browser** (`o`); for pull requests, **Checkout** (`c`),
+  **Close** (`x`), and **Merge** (`g` — `m` is the panel's row-menu key); for issues,
+  **Close issue** (`x`). Close asks for confirmation and runs `gh pr close` /
+  `gh issue close`; it leaves the PR or issue in the repository's closed list.
+- **Merge** is a danger-confirmed action that runs `gh pr merge --merge` (a merge commit;
+  no squash/rebase, no auto-delete-branch) on the repository. Before merging it refuses
+  when the cached row says `Conflicts`, when a fresh
+  `gh pr view --json state,mergeable,reviewDecision` (18 s cap) reports the PR is not
+  open, conflicting, or still computing mergeability, or when a local merge/rebase/
+  cherry-pick/revert/bisect is in progress. A merge does not touch the local tree, so it
+  does not require a clean work tree. Failures show `gh`'s redacted stderr.
 
 ## Safety and caching
 
 - `gh` and `git` are always invoked as argv with bounded timeouts (18 s for the
-  whole view fetch, 30 s for checkout); never through a shell.
+  whole view fetch, 30 s for checkout/close/merge, 18 s for the fresh merge pre-check);
+  never through a shell.
+- Successful close/merge drops the repository's cached PR and issue rows and asks the
+  view to refresh.
 - The last successful PR/issue JSON is cached per repository in the plugin data directory
   (`<app-data>/plugin-data/github`). Fetch failures keep the cached rows and show an
   error line with tokens redacted.
