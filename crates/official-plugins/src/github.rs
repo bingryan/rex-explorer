@@ -6,9 +6,9 @@
 //! sets it to `<app-data>/plugin-data/github`, and direct runs fall back to
 //! the platform app-data directory.
 //!
-//! Lists, view rendering, and row actions (checkout, close, merge) live here;
-//! `gh` and `git` are always invoked as argv (never through a shell) with
-//! bounded timeouts.
+//! Lists, view rendering, and row actions (checkout, close, merge, reopen)
+//! live here; `gh` and `git` are always invoked as argv (never through a
+//! shell) with bounded timeouts.
 
 use std::collections::HashMap;
 use std::io;
@@ -33,7 +33,8 @@ const VIEW_TITLE: &str = "GitHub";
 const VIEW_DEADLINE: Duration = Duration::from_secs(18);
 /// Auth probe budget (within the view deadline).
 const AUTH_TIMEOUT: Duration = Duration::from_secs(4);
-/// `gh pr checkout`, `gh pr merge`, `gh pr close`, and `gh issue close` budget.
+/// `gh pr checkout`, `gh pr merge`, `gh pr close`, `gh issue close`,
+/// `gh pr reopen`, and `gh issue reopen` budget.
 const ACTION_TIMEOUT: Duration = Duration::from_secs(30);
 /// Fresh mergeability query budget before merging.
 const MERGE_VIEW_TIMEOUT: Duration = Duration::from_secs(10);
@@ -180,8 +181,13 @@ pub fn repo_key(repo: &Repo) -> String {
     sha256_hex(repo.slug().as_bytes())
 }
 
-fn cache_path(repo: &Repo, mine: bool) -> PathBuf {
-    let suffix = if mine { "mine" } else { "all" };
+fn cache_path(repo: &Repo, mine: bool, closed: bool) -> PathBuf {
+    let suffix = match (closed, mine) {
+        (false, false) => "all",
+        (false, true) => "mine",
+        (true, false) => "closed-all",
+        (true, true) => "closed-mine",
+    };
     plugin_data_dir()
         .join("cache")
         .join(format!("{}-{suffix}.json", repo_key(repo)))
@@ -211,6 +217,7 @@ fn read_json(path: &Path) -> Option<Value> {
 enum ViewMode {
     Prs,
     Issues,
+    Closed,
 }
 
 impl ViewMode {
@@ -218,6 +225,7 @@ impl ViewMode {
         match self {
             ViewMode::Prs => "prs",
             ViewMode::Issues => "issues",
+            ViewMode::Closed => "closed",
         }
     }
 
@@ -225,12 +233,14 @@ impl ViewMode {
         match self {
             ViewMode::Prs => "Pull requests",
             ViewMode::Issues => "Issues",
+            ViewMode::Closed => "Closed",
         }
     }
 
     fn from_str(value: &str) -> Self {
         match value {
             "issues" => ViewMode::Issues,
+            "closed" => ViewMode::Closed,
             _ => ViewMode::Prs,
         }
     }
@@ -355,15 +365,15 @@ struct CacheRecord {
     issues: Option<Vec<Value>>,
 }
 
-fn load_cache(repo: &Repo, mine: bool) -> CacheRecord {
-    read_json(&cache_path(repo, mine))
+fn load_cache(repo: &Repo, mine: bool, closed: bool) -> CacheRecord {
+    read_json(&cache_path(repo, mine, closed))
         .and_then(|value| serde_json::from_value(value).ok())
         .unwrap_or_default()
 }
 
-fn save_cache(repo: &Repo, mine: bool, record: &CacheRecord) {
+fn save_cache(repo: &Repo, mine: bool, closed: bool, record: &CacheRecord) {
     if let Ok(value) = serde_json::to_value(record) {
-        let _ = write_json_atomic(&cache_path(repo, mine), &value);
+        let _ = write_json_atomic(&cache_path(repo, mine, closed), &value);
     }
 }
 
@@ -790,12 +800,12 @@ fn gh_auth_status(
     }
 }
 
-fn list_args(kind: &str, repo: &Repo, mine: bool) -> Vec<String> {
+fn list_args(kind: &str, repo: &Repo, mine: bool, closed: bool) -> Vec<String> {
     let mut args = vec![
         kind.to_string(),
         "list".to_string(),
         "--state".to_string(),
-        "open".to_string(),
+        if closed { "closed" } else { "open" }.to_string(),
         "--limit".to_string(),
         "50".to_string(),
         "--json".to_string(),
@@ -830,12 +840,13 @@ fn fetch_list(
     repo: &Repo,
     repo_root: Option<&Path>,
     mine: bool,
+    closed: bool,
     timeout: Duration,
 ) -> Result<Vec<Value>, GhError> {
     if timeout.is_zero() {
         return Err(GhError::Failed("gh timed out after 0s".into()));
     }
-    let args = list_args(kind, repo, mine);
+    let args = list_args(kind, repo, mine, closed);
     let result = run_gh_with_cap(bin, &args, repo_root, timeout, LIST_CAPTURE_BYTES)?;
     if result.stdout.trim().is_empty() {
         return Ok(Vec::new());
@@ -849,14 +860,24 @@ fn fetch_lists(
     repo: &Repo,
     repo_root: Option<&Path>,
     mine: bool,
+    closed: bool,
     timeout: Duration,
 ) -> (Result<Vec<Value>, GhError>, Result<Vec<Value>, GhError>) {
     std::thread::scope(|scope| {
         let pr_bin = bin.to_string();
         let pr_repo = repo.clone();
         let pr_root = repo_root.map(Path::to_path_buf);
-        let pr_handle = scope
-            .spawn(move || fetch_list(&pr_bin, "pr", &pr_repo, pr_root.as_deref(), mine, timeout));
+        let pr_handle = scope.spawn(move || {
+            fetch_list(
+                &pr_bin,
+                "pr",
+                &pr_repo,
+                pr_root.as_deref(),
+                mine,
+                closed,
+                timeout,
+            )
+        });
         let issue_bin = bin.to_string();
         let issue_repo = repo.clone();
         let issue_root = repo_root.map(Path::to_path_buf);
@@ -867,6 +888,7 @@ fn fetch_lists(
                 &issue_repo,
                 issue_root.as_deref(),
                 mine,
+                closed,
                 timeout,
             )
         });
@@ -888,7 +910,8 @@ fn standard_toolbar(mode: ViewMode, include_open: bool) -> Vec<Value> {
             "key": "v",
             "choices": [
                 { "id": "prs", "label": "Pull requests" },
-                { "id": "issues", "label": "Issues" }
+                { "id": "issues", "label": "Issues" },
+                { "id": "closed", "label": "Closed" }
             ]
         }),
         json!({
@@ -1150,7 +1173,35 @@ fn close_issue_action(number: u64, title: &str) -> Value {
     })
 }
 
-fn pr_row(pr: &Value, repo: &Repo, now: DateTime<Utc>) -> Option<(Value, String, String)> {
+fn reopen_action(kind: &str, number: u64, title: &str) -> Value {
+    let (confirm_title, detail) = match kind {
+        "pr" => (
+            format!("Reopen PR #{number} {title}?"),
+            "The PR returns to the repository's open list.",
+        ),
+        _ => (
+            format!("Reopen issue #{number} {title}?"),
+            "The issue returns to the repository's open list.",
+        ),
+    };
+    json!({
+        "id": "reopen",
+        "label": "Reopen",
+        "key": "u",
+        "confirm": {
+            "title": confirm_title,
+            "detail": detail,
+            "danger": false
+        }
+    })
+}
+
+fn pr_row(
+    pr: &Value,
+    repo: &Repo,
+    now: DateTime<Utc>,
+    closed: bool,
+) -> Option<(Value, String, String)> {
     let number = pr.get("number").and_then(Value::as_u64)?;
     let title = pr.get("title").and_then(Value::as_str).unwrap_or("");
     let head = pr.get("headRefName").and_then(Value::as_str).unwrap_or("");
@@ -1187,19 +1238,26 @@ fn pr_row(pr: &Value, repo: &Repo, now: DateTime<Utc>) -> Option<(Value, String,
     badges.extend(label_badges(&item_labels));
 
     let updated_at = updated.to_string();
-    let row = json!({
-        "id": format!("pr-{number}"),
-        "title": format!("#{number} {title}"),
-        "subtitle": subtitle_parts.join(" · "),
-        "badges": badges,
-        "actions": [
+    let actions = if closed {
+        vec![open_action(), reopen_action("pr", number, title)]
+    } else {
+        vec![
             open_action(),
             checkout_action(number, head, repo),
             close_pr_action(number, title),
             merge_pr_action(number, title, base, repo),
         ]
+    };
+    let row = json!({
+        "id": format!("pr-{number}"),
+        "title": format!("#{number} {title}"),
+        "subtitle": subtitle_parts.join(" · "),
+        "badges": badges,
+        "actions": actions
     });
-    let group = if is_draft {
+    let group = if closed {
+        "closed"
+    } else if is_draft {
         "draft"
     } else {
         match pr.get("reviewDecision").and_then(Value::as_str) {
@@ -1211,7 +1269,7 @@ fn pr_row(pr: &Value, repo: &Repo, now: DateTime<Utc>) -> Option<(Value, String,
     Some((row, group.to_string(), updated_at))
 }
 
-fn issue_row(issue: &Value, now: DateTime<Utc>) -> Option<(Value, String)> {
+fn issue_row(issue: &Value, now: DateTime<Utc>, closed: bool) -> Option<(Value, String)> {
     let number = issue.get("number").and_then(Value::as_u64)?;
     let title = issue.get("title").and_then(Value::as_str).unwrap_or("");
     let updated = issue.get("updatedAt").and_then(Value::as_str).unwrap_or("");
@@ -1222,12 +1280,17 @@ fn issue_row(issue: &Value, now: DateTime<Utc>) -> Option<(Value, String)> {
     }
     let item_labels = labels(issue);
     let badges = label_badges(&item_labels);
+    let actions = if closed {
+        vec![open_action(), reopen_action("issue", number, title)]
+    } else {
+        vec![open_action(), close_issue_action(number, title)]
+    };
     let row = json!({
         "id": format!("issue-{number}"),
         "title": format!("#{number} {title}"),
         "subtitle": subtitle_parts.join(" · "),
         "badges": badges,
-        "actions": [open_action(), close_issue_action(number, title)]
+        "actions": actions
     });
     Some((row, updated.to_string()))
 }
@@ -1235,7 +1298,7 @@ fn issue_row(issue: &Value, now: DateTime<Utc>) -> Option<(Value, String)> {
 fn pr_groups(prs: &[Value], repo: &Repo, now: DateTime<Utc>) -> Vec<Value> {
     let mut buckets: HashMap<&'static str, Vec<(String, Value)>> = HashMap::new();
     for pr in prs {
-        if let Some((row, group, updated_at)) = pr_row(pr, repo, now) {
+        if let Some((row, group, updated_at)) = pr_row(pr, repo, now, false) {
             let entry = match group.as_str() {
                 "changes-requested" => buckets.entry("changes-requested").or_default(),
                 "approved" => buckets.entry("approved").or_default(),
@@ -1263,17 +1326,41 @@ fn pr_groups(prs: &[Value], repo: &Repo, now: DateTime<Utc>) -> Vec<Value> {
     groups
 }
 
-fn issue_groups(issues: &[Value], now: DateTime<Utc>) -> Vec<Value> {
+fn issue_groups(issues: &[Value], now: DateTime<Utc>, closed: bool) -> Vec<Value> {
     let mut rows: Vec<(String, Value)> = issues
         .iter()
-        .filter_map(|issue| issue_row(issue, now).map(|(row, updated)| (updated, row)))
+        .filter_map(|issue| issue_row(issue, now, closed).map(|(row, updated)| (updated, row)))
         .collect();
     rows.sort_by(|a, b| b.0.cmp(&a.0));
     if rows.is_empty() {
         return Vec::new();
     }
     let rows: Vec<Value> = rows.into_iter().map(|(_, row)| row).collect();
-    vec![json!({ "id": "open", "title": "Open", "rows": rows })]
+    let (id, title) = if closed {
+        ("closed-issues", "Closed issues")
+    } else {
+        ("open", "Open")
+    };
+    vec![json!({ "id": id, "title": title, "rows": rows })]
+}
+
+fn closed_groups(prs: &[Value], issues: &[Value], repo: &Repo, now: DateTime<Utc>) -> Vec<Value> {
+    let mut groups = Vec::new();
+    let mut pr_rows: Vec<(String, Value)> = prs
+        .iter()
+        .filter_map(|pr| pr_row(pr, repo, now, true).map(|(row, _, updated)| (updated, row)))
+        .collect();
+    pr_rows.sort_by(|a, b| b.0.cmp(&a.0));
+    if !pr_rows.is_empty() {
+        let rows: Vec<Value> = pr_rows.into_iter().map(|(_, row)| row).collect();
+        groups.push(json!({
+            "id": "closed-prs",
+            "title": "Closed pull requests",
+            "rows": rows
+        }));
+    }
+    groups.extend(issue_groups(issues, now, true));
+    groups
 }
 
 /// `ui.get_view` for the `github` view.
@@ -1342,8 +1429,10 @@ fn view_before(view_id: &str, params: &Value, deadline: Instant) -> Result<Value
     }
 
     let settings = load_settings(&repo);
-    let old_cache = load_cache(&repo, settings.mine);
-    let (pr_result, issue_result) = fetch_lists(&bin, &repo, root_path, settings.mine, remaining());
+    let closed = settings.mode == ViewMode::Closed;
+    let old_cache = load_cache(&repo, settings.mine, closed);
+    let (pr_result, issue_result) =
+        fetch_lists(&bin, &repo, root_path, settings.mine, closed, remaining());
 
     if matches!(pr_result, Err(GhError::Missing)) && matches!(issue_result, Err(GhError::Missing)) {
         return Ok(empty_hint(view_id, INSTALL_HINT));
@@ -1384,13 +1473,17 @@ fn view_before(view_id: &str, params: &Value, deadline: Instant) -> Result<Value
         }
     };
     if new_cache.prs.is_some() || new_cache.issues.is_some() {
-        save_cache(&repo, settings.mine, &new_cache);
+        save_cache(&repo, settings.mine, closed, &new_cache);
     }
 
     let now = Utc::now();
     let (groups, empty_text) = match settings.mode {
         ViewMode::Prs => (pr_groups(&prs, &repo, now), "No pull requests".to_string()),
-        ViewMode::Issues => (issue_groups(&issues, now), "No issues".to_string()),
+        ViewMode::Issues => (issue_groups(&issues, now, false), "No issues".to_string()),
+        ViewMode::Closed => (
+            closed_groups(&prs, &issues, &repo, now),
+            "No closed pull requests or issues".to_string(),
+        ),
     };
     let error_text = if errors.is_empty() {
         None
@@ -1516,21 +1609,23 @@ fn parse_row_id(row_id: &str) -> Option<(&'static str, u64)> {
 
 fn cached_row_string(repo: &Repo, kind: &str, number: u64, field: &str) -> Option<String> {
     let current_mine = load_settings(repo).mine;
-    for mine in [current_mine, !current_mine] {
-        let cache = load_cache(repo, mine);
-        let Some(items) = (match kind {
-            "pr" => cache.prs,
-            "issue" => cache.issues,
-            _ => None,
-        }) else {
-            continue;
-        };
-        if let Some(value) = items
-            .into_iter()
-            .find(|item| item.get("number").and_then(Value::as_u64) == Some(number))
-            .and_then(|item| item.get(field).and_then(Value::as_str).map(str::to_string))
-        {
-            return Some(value);
+    for closed in [false, true] {
+        for mine in [current_mine, !current_mine] {
+            let cache = load_cache(repo, mine, closed);
+            let Some(items) = (match kind {
+                "pr" => cache.prs,
+                "issue" => cache.issues,
+                _ => None,
+            }) else {
+                continue;
+            };
+            if let Some(value) = items
+                .into_iter()
+                .find(|item| item.get("number").and_then(Value::as_u64) == Some(number))
+                .and_then(|item| item.get(field).and_then(Value::as_str).map(str::to_string))
+            {
+                return Some(value);
+            }
         }
     }
     None
@@ -1548,10 +1643,10 @@ fn cached_row_url(repo: &Repo, kind: &str, number: u64) -> Option<String> {
 /// rows from that same repository, so the kind and number identify the same
 /// remote item. The residual race is a refresh between this check and the
 /// write, which likewise only replaces rows from the same repository.
-fn cached_row_exists(repo: &Repo, kind: &str, number: u64) -> bool {
+fn cached_row_exists_in(repo: &Repo, kind: &str, number: u64, closed: bool) -> bool {
     let current_mine = load_settings(repo).mine;
     for mine in [current_mine, !current_mine] {
-        let cache = load_cache(repo, mine);
+        let cache = load_cache(repo, mine, closed);
         let Some(items) = (match kind {
             "pr" => cache.prs,
             "issue" => cache.issues,
@@ -1569,11 +1664,17 @@ fn cached_row_exists(repo: &Repo, kind: &str, number: u64) -> bool {
     false
 }
 
-/// Drop both cached list files (all/mine filters) for the repository.
+fn cached_row_exists(repo: &Repo, kind: &str, number: u64) -> bool {
+    cached_row_exists_in(repo, kind, number, false)
+}
+
+/// Drop every cached list file (open/closed × all/mine) for the repository.
 fn clear_cache(repo: &Repo) {
-    for mine in [false, true] {
-        // Best-effort: a refresh re-fetches even when a file is already gone.
-        let _ = std::fs::remove_file(cache_path(repo, mine));
+    for closed in [false, true] {
+        for mine in [false, true] {
+            // Best-effort: a refresh re-fetches even when a file is already gone.
+            let _ = std::fs::remove_file(cache_path(repo, mine, closed));
+        }
     }
 }
 
@@ -1846,6 +1947,56 @@ fn close_row_with_timeout(params: &Value, timeout: Duration) -> Value {
     }
 }
 
+fn reopen_row(params: &Value) -> Value {
+    reopen_row_with_timeout(params, ACTION_TIMEOUT)
+}
+
+fn reopen_row_with_timeout(params: &Value, timeout: Duration) -> Value {
+    let (repo, kind, number) = match parse_action_row(params) {
+        Ok(parsed) => parsed,
+        Err(notice) => return notice,
+    };
+    let noun = match kind {
+        "pr" => "pr",
+        "issue" => "issue",
+        _ => {
+            return notice_result(
+                "Reopen is only available for pull requests and issues",
+                "error",
+            );
+        }
+    };
+    if !cached_row_exists_in(&repo, kind, number, true) {
+        return row_not_in_view_notice(kind, number);
+    }
+    let root = action_repo_root(params);
+    if let Err(notice) = require_authenticated(&repo, root.as_deref()) {
+        return notice;
+    }
+    let args: Vec<String> = [
+        noun.to_string(),
+        "reopen".to_string(),
+        number.to_string(),
+        format!("--repo={}", repo.slug()),
+    ]
+    .into_iter()
+    .collect();
+    match run_gh(&gh_bin(), &args, root.as_deref(), timeout) {
+        Ok(_) => {
+            clear_cache(&repo);
+            let notice = match kind {
+                "pr" => format!("Reopened PR #{number}"),
+                _ => format!("Reopened issue #{number}"),
+            };
+            notice_and_refresh(&notice, "ok")
+        }
+        Err(GhError::Missing) => notice_result(INSTALL_HINT, "error"),
+        Err(GhError::Failed(message)) => {
+            notice_result(&format!("Reopen failed: {message}"), "error")
+        }
+    }
+}
+
 /// `gh pr view` fields used to confirm a PR can still be merged.
 fn fresh_merge_refusal(repo: &Repo, root: &Path, number: u64) -> Result<Option<String>, Value> {
     let args: Vec<String> = [
@@ -1970,9 +2121,12 @@ pub fn execute(command_id: &str, params: &Value) -> Result<Value, (i64, String)>
                 .and_then(|args| args.get("choice_id"))
                 .and_then(Value::as_str);
             let Some(choice) = choice else {
-                return Ok(notice_result("Choose Pull requests or Issues", "warn"));
+                return Ok(notice_result(
+                    "Choose Pull requests, Issues, or Closed",
+                    "warn",
+                ));
             };
-            if choice != "prs" && choice != "issues" {
+            if choice != "prs" && choice != "issues" && choice != "closed" {
                 return Ok(notice_result("Unknown view mode", "error"));
             }
             let mut settings = load_settings(&repo);
@@ -1997,6 +2151,7 @@ pub fn execute(command_id: &str, params: &Value) -> Result<Value, (i64, String)>
         "checkout" => Ok(checkout_row(params)),
         "close" => Ok(close_row(params)),
         "merge" => Ok(merge_row(params)),
+        "reopen" => Ok(reopen_row(params)),
         _ => Err((-32602, format!("unknown command: {command_id}"))),
     }
 }
@@ -2360,7 +2515,7 @@ exit 0
     }
 
     #[test]
-    fn close_and_merge_timeouts_surface_redacted_error_notices() {
+    fn close_merge_and_reopen_timeouts_surface_redacted_error_notices() {
         let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = tempfile::tempdir().unwrap();
         let script = tmp.path().join("fake-gh");
@@ -2372,7 +2527,7 @@ case "$1 $2" in
   "pr view")
     printf '%s' '{"state":"OPEN","mergeable":"MERGEABLE","reviewDecision":"APPROVED"}'
     exit 0 ;;
-  "pr close"|"issue close"|"pr merge")
+  "pr close"|"issue close"|"pr merge"|"pr reopen"|"issue reopen")
     echo 'ghp_TIMEOUTSECRET' >&2
     sleep 2
     exit 0 ;;
@@ -2399,9 +2554,19 @@ exit 0
         save_cache(
             &repo,
             false,
+            false,
             &CacheRecord {
                 prs: Some(vec![json!({"number": 1, "mergeable": "MERGEABLE"})]),
                 issues: Some(vec![json!({"number": 10})]),
+            },
+        );
+        save_cache(
+            &repo,
+            false,
+            true,
+            &CacheRecord {
+                prs: Some(vec![json!({"number": 2})]),
+                issues: Some(vec![json!({"number": 20})]),
             },
         );
         let root = tmp.path();
@@ -2444,5 +2609,22 @@ exit 0
             !merged.to_string().contains("ghp_TIMEOUTSECRET"),
             "{merged}"
         );
+
+        for row_id in ["pr-2", "issue-20"] {
+            let reopened = reopen_row_with_timeout(&params("reopen", row_id), timeout);
+            assert_eq!(reopened["effects"][0]["type"], "notice");
+            assert_eq!(reopened["effects"][0]["tone"], "error");
+            assert!(
+                reopened["effects"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Reopen failed:"),
+                "{reopened}"
+            );
+            assert!(
+                !reopened.to_string().contains("ghp_TIMEOUTSECRET"),
+                "{reopened}"
+            );
+        }
     }
 }

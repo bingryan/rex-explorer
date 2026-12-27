@@ -73,6 +73,13 @@ case "$1 $2" in
     exit 0
     ;;
   "pr list")
+    case "$*" in
+      *"--state closed"*)
+        if [ -n "${FAKE_GH_CLOSED_PR_ERR:-}" ]; then printf '%s' "$FAKE_GH_CLOSED_PR_ERR" >&2; fi
+        if [ -n "${FAKE_GH_CLOSED_PR_OUT:-}" ]; then printf '%s' "$FAKE_GH_CLOSED_PR_OUT"; fi
+        if [ -n "${FAKE_GH_CLOSED_PR_EXIT:-}" ]; then exit "$FAKE_GH_CLOSED_PR_EXIT"; fi
+        exit 0 ;;
+    esac
     if [ -n "${FAKE_GH_PR_ERR:-}" ]; then printf '%s' "$FAKE_GH_PR_ERR" >&2; fi
     if [ -n "${FAKE_GH_PR_OUT:-}" ]; then printf '%s' "$FAKE_GH_PR_OUT"; fi
     if [ -n "${FAKE_GH_PR_OUT_FILE:-}" ]; then cat "$FAKE_GH_PR_OUT_FILE"; fi
@@ -80,6 +87,13 @@ case "$1 $2" in
     exit 0
     ;;
   "issue list")
+    case "$*" in
+      *"--state closed"*)
+        if [ -n "${FAKE_GH_CLOSED_ISSUE_ERR:-}" ]; then printf '%s' "$FAKE_GH_CLOSED_ISSUE_ERR" >&2; fi
+        if [ -n "${FAKE_GH_CLOSED_ISSUE_OUT:-}" ]; then printf '%s' "$FAKE_GH_CLOSED_ISSUE_OUT"; fi
+        if [ -n "${FAKE_GH_CLOSED_ISSUE_EXIT:-}" ]; then exit "$FAKE_GH_CLOSED_ISSUE_EXIT"; fi
+        exit 0 ;;
+    esac
     if [ -n "${FAKE_GH_ISSUE_ERR:-}" ]; then printf '%s' "$FAKE_GH_ISSUE_ERR" >&2; fi
     if [ -n "${FAKE_GH_ISSUE_OUT:-}" ]; then printf '%s' "$FAKE_GH_ISSUE_OUT"; fi
     if [ -n "${FAKE_GH_ISSUE_EXIT:-}" ]; then exit "$FAKE_GH_ISSUE_EXIT"; fi
@@ -105,6 +119,12 @@ case "$1 $2" in
   "pr close"|"issue close")
     if [ -n "${FAKE_GH_CLOSE_ERR:-}" ]; then printf '%s' "$FAKE_GH_CLOSE_ERR" >&2; fi
     if [ -n "${FAKE_GH_CLOSE_EXIT:-}" ]; then exit "$FAKE_GH_CLOSE_EXIT"; fi
+    exit 0
+    ;;
+  "pr reopen"|"issue reopen")
+    if [ -n "${FAKE_GH_REOPEN_ERR:-}" ]; then printf '%s' "$FAKE_GH_REOPEN_ERR" >&2; fi
+    if [ -n "${FAKE_GH_REOPEN_SLEEP:-}" ]; then sleep "$FAKE_GH_REOPEN_SLEEP"; fi
+    if [ -n "${FAKE_GH_REOPEN_EXIT:-}" ]; then exit "$FAKE_GH_REOPEN_EXIT"; fi
     exit 0
     ;;
 esac
@@ -151,6 +171,15 @@ fn fixture() -> Fixture {
         EnvGuard::remove("FAKE_GH_MERGE_ERR"),
         EnvGuard::remove("FAKE_GH_CLOSE_EXIT"),
         EnvGuard::remove("FAKE_GH_CLOSE_ERR"),
+        EnvGuard::remove("FAKE_GH_CLOSED_PR_OUT"),
+        EnvGuard::remove("FAKE_GH_CLOSED_ISSUE_OUT"),
+        EnvGuard::remove("FAKE_GH_CLOSED_PR_ERR"),
+        EnvGuard::remove("FAKE_GH_CLOSED_ISSUE_ERR"),
+        EnvGuard::remove("FAKE_GH_CLOSED_PR_EXIT"),
+        EnvGuard::remove("FAKE_GH_CLOSED_ISSUE_EXIT"),
+        EnvGuard::remove("FAKE_GH_REOPEN_ERR"),
+        EnvGuard::remove("FAKE_GH_REOPEN_EXIT"),
+        EnvGuard::remove("FAKE_GH_REOPEN_SLEEP"),
     ];
     Fixture {
         _guards: guards,
@@ -286,6 +315,42 @@ fn issue_payload() -> String {
     .to_string()
 }
 
+fn closed_pr_payload() -> String {
+    json!([
+        {
+            "number": 7,
+            "title": "Closed fix",
+            "author": { "login": "zoe" },
+            "headRefName": "fix/closed",
+            "baseRefName": "main",
+            "isDraft": false,
+            "reviewDecision": "",
+            "statusCheckRollup": [],
+            "labels": [],
+            "updatedAt": ago_rfc3339(4, 0),
+            "url": "https://github.com/owner/repo/pull/7",
+            "headRefOid": "abc123",
+            "mergeable": "UNKNOWN"
+        }
+    ])
+    .to_string()
+}
+
+fn closed_issue_payload() -> String {
+    json!([
+        {
+            "number": 11,
+            "title": "Closed issue",
+            "author": { "login": "yan" },
+            "labels": [],
+            "assignees": [],
+            "updatedAt": ago_rfc3339(5, 0),
+            "url": "https://github.com/owner/repo/issues/11"
+        }
+    ])
+    .to_string()
+}
+
 fn row_by_id<'a>(view: &'a Value, id: &str) -> &'a Value {
     view["groups"]
         .as_array()
@@ -323,6 +388,13 @@ fn view_groups_prs_and_builds_badges_and_subtitles() {
         .collect();
     assert_eq!(toolbar, ["mode", "mine", "refresh"]);
     assert_eq!(view["toolbar"][0]["label"], "Pull requests");
+    let choices: Vec<&str> = view["toolbar"][0]["choices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|choice| choice["label"].as_str().unwrap())
+        .collect();
+    assert_eq!(choices, ["Pull requests", "Issues", "Closed"]);
     let group_titles: Vec<&str> = view["groups"]
         .as_array()
         .unwrap()
@@ -1583,6 +1655,187 @@ fn close_and_merge_failures_surface_redacted_stderr() {
     let text = issue_closed["effects"][0]["text"].as_str().unwrap();
     assert!(text.contains("Close failed"), "{text}");
     assert!(!text.contains(close_secret), "{text}");
+}
+
+#[test]
+fn mode_picker_has_three_choices_and_closed_mode_lists_from_closed_cache() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", pr_payload());
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", issue_payload());
+    let _closed_pr = EnvGuard::set("FAKE_GH_CLOSED_PR_OUT", closed_pr_payload());
+    let _closed_issue = EnvGuard::set("FAKE_GH_CLOSED_ISSUE_OUT", closed_issue_payload());
+
+    let mut params = action_params(&fixture, "mode", None);
+    params["args"]["choice_id"] = json!("closed");
+    let result = github::execute("mode", &params).unwrap();
+    assert_eq!(effect_types(&result), ["refresh"]);
+    let settings: Value = serde_json::from_str(
+        &fs::read_to_string(fixture.data_dir.path().join("settings.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(settings.get(repo_key("repo")).unwrap()["mode"], "closed");
+
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    assert_eq!(view["toolbar"][0]["label"], "Closed");
+    let choices: Vec<&str> = view["toolbar"][0]["choices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|choice| choice["label"].as_str().unwrap())
+        .collect();
+    assert_eq!(choices, ["Pull requests", "Issues", "Closed"]);
+    let group_titles: Vec<&str> = view["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|group| group["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(group_titles, ["Closed pull requests", "Closed issues"]);
+
+    let pr = row_by_id(&view, "pr-7");
+    let pr_actions = pr["actions"].as_array().unwrap();
+    assert_eq!(pr_actions.len(), 2);
+    assert_eq!(pr_actions[0]["id"], "open");
+    assert_eq!(pr_actions[1]["id"], "reopen");
+    assert_eq!(pr_actions[1]["label"], "Reopen");
+    assert!(!is_reserved_action_key(
+        pr_actions[1]["key"].as_str().unwrap()
+    ));
+    assert_eq!(
+        pr_actions[1]["confirm"]["title"],
+        "Reopen PR #7 Closed fix?"
+    );
+    assert_eq!(pr_actions[1]["confirm"]["danger"], false);
+
+    let issue = row_by_id(&view, "issue-11");
+    let issue_actions = issue["actions"].as_array().unwrap();
+    assert_eq!(issue_actions.len(), 2);
+    assert_eq!(issue_actions[1]["id"], "reopen");
+    assert_eq!(
+        issue_actions[1]["confirm"]["title"],
+        "Reopen issue #11 Closed issue?"
+    );
+
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert!(
+        log.contains("pr list --state closed --limit 50"),
+        "closed pr args: {log}"
+    );
+    assert!(
+        log.contains("issue list --state closed --limit 50"),
+        "closed issue args: {log}"
+    );
+    let cache_dir = fixture.data_dir.path().join("cache");
+    let mut names: Vec<String> = fs::read_dir(&cache_dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, [format!("{}-closed-all.json", repo_key("repo"))]);
+
+    // Settings round-trip: a second view keeps the closed mode and mine filter.
+    let _mine = github::execute("mine", &action_params(&fixture, "mine", None)).unwrap();
+    let mine_view = github::view("github", &github_origin(&fixture)).unwrap();
+    assert_eq!(mine_view["toolbar"][0]["label"], "Closed");
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert!(
+        log.lines().any(|line| {
+            line.starts_with("pr list --state closed") && line.contains("--author @me")
+        }),
+        "{log}"
+    );
+    assert!(
+        log.lines().any(|line| {
+            line.starts_with("issue list --state closed") && line.contains("--assignee @me")
+        }),
+        "{log}"
+    );
+}
+
+#[test]
+fn reopen_runs_gh_clears_cache_and_refreshes() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let _closed_pr = EnvGuard::set("FAKE_GH_CLOSED_PR_OUT", closed_pr_payload());
+    let _closed_issue = EnvGuard::set("FAKE_GH_CLOSED_ISSUE_OUT", closed_issue_payload());
+    let mut mode = action_params(&fixture, "mode", None);
+    mode["args"]["choice_id"] = json!("closed");
+    github::execute("mode", &mode).unwrap();
+    github::view("github", &github_origin(&fixture)).unwrap();
+
+    let result =
+        github::execute("reopen", &action_params(&fixture, "reopen", Some("pr-7"))).unwrap();
+    assert_eq!(effect_types(&result), ["notice", "refresh"]);
+    assert_eq!(result["effects"][0]["tone"], "ok");
+    assert_eq!(result["effects"][0]["text"], "Reopened PR #7");
+    let cache_dir = fixture.data_dir.path().join("cache");
+    assert_eq!(
+        fs::read_dir(&cache_dir).unwrap().count(),
+        0,
+        "reopen drops the repository's cached rows"
+    );
+
+    github::view("github", &github_origin(&fixture)).unwrap();
+    let issue = github::execute(
+        "reopen",
+        &action_params(&fixture, "reopen", Some("issue-11")),
+    )
+    .unwrap();
+    assert_eq!(effect_types(&issue), ["notice", "refresh"]);
+    assert_eq!(issue["effects"][0]["text"], "Reopened issue #11");
+    assert_eq!(fs::read_dir(&cache_dir).unwrap().count(), 0);
+
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert!(
+        log.lines()
+            .any(|line| line == "pr reopen 7 --repo=github.com/owner/repo"),
+        "{log}"
+    );
+    assert!(
+        log.lines()
+            .any(|line| line == "issue reopen 11 --repo=github.com/owner/repo"),
+        "{log}"
+    );
+
+    // Error notices are redacted.
+    fs::write(&fixture.log, "").unwrap();
+    github::view("github", &github_origin(&fixture)).unwrap();
+    let _exit = EnvGuard::set("FAKE_GH_REOPEN_EXIT", "1");
+    let _err = EnvGuard::set("FAKE_GH_REOPEN_ERR", "rejected ghp_REOPENSECRET");
+    let failed =
+        github::execute("reopen", &action_params(&fixture, "reopen", Some("pr-7"))).unwrap();
+    assert_eq!(effect_types(&failed), ["notice"]);
+    assert_eq!(failed["effects"][0]["tone"], "error");
+    let text = failed["effects"][0]["text"].as_str().unwrap();
+    assert!(text.contains("Reopen failed"), "{text}");
+    assert!(!failed.to_string().contains("ghp_REOPENSECRET"));
+}
+
+#[test]
+fn reopen_refuses_rows_not_in_the_closed_cache() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", pr_payload());
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", issue_payload());
+    // Only the open view is cached.
+    github::view("github", &github_origin(&fixture)).unwrap();
+    fs::write(&fixture.log, "").unwrap();
+
+    let result =
+        github::execute("reopen", &action_params(&fixture, "reopen", Some("pr-1"))).unwrap();
+    assert_eq!(effect_types(&result), ["notice"]);
+    assert_eq!(result["effects"][0]["tone"], "warn");
+    assert_eq!(
+        result["effects"][0]["text"],
+        "PR #1 is not in this repository's view; refresh and try again"
+    );
+    assert!(
+        !fs::read_to_string(&fixture.log)
+            .unwrap_or_default()
+            .contains("pr reopen")
+    );
 }
 
 #[test]
