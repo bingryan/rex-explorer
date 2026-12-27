@@ -296,6 +296,10 @@ pub struct PluginViewPanel {
     pub views: Vec<rex_explorer_plugin_api::InstalledView>,
     pub selected: Option<usize>,
     pub entry: Option<ViewEntry>,
+    /// Every installed plugin, enabled and disabled alike (sorted by id).
+    pub installed: Vec<InstalledPluginSummary>,
+    /// Env names the selected view's plugin still lacks approval for.
+    pub unapproved_env: Vec<String>,
 }
 
 impl PluginViewPanel {
@@ -309,7 +313,7 @@ impl PluginViewPanel {
     }
 
     pub fn has_views(&self) -> bool {
-        !self.views.is_empty()
+        !self.views.is_empty() || !self.installed.is_empty()
     }
 
     /// True when the view currently selected in Tab4 is exactly this one.

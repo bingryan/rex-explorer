@@ -55,11 +55,26 @@ pub struct ViewEntry {
     pub fetched_at: Option<Instant>,
 }
 
+/// One installed plugin as Tab4's INSTALLED section lists it (enabled and
+/// disabled alike), with the env names its manifest declares and the ones
+/// not yet approved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledPluginSummary {
+    pub id: String,
+    pub version: String,
+    pub enabled: bool,
+    pub valid: bool,
+    pub env_passthrough: Vec<String>,
+    pub missing_env: Vec<String>,
+}
+
 /// Snapshot shared between the view worker and the panel loop.
 #[derive(Debug, Clone, Default)]
 pub struct PluginViewState {
     /// Enabled, valid v2 views in declaration order.
     pub views: Vec<InstalledView>,
+    /// Every installed plugin (enabled, disabled, invalid) sorted by id.
+    pub installed: Vec<InstalledPluginSummary>,
     /// Cached results keyed by plugin/view/repository root.
     pub entries: HashMap<ViewKey, ViewEntry>,
     /// Latest resolved context for the focused terminal.
@@ -156,21 +171,31 @@ pub fn resolve_view_context(cwd: Option<&Path>) -> (ViewContext, Option<PathBuf>
 /// Every view declared by an enabled, valid v2 plugin, in manifest order
 /// (plugins sorted by directory/id). Missing data dirs yield an empty list.
 pub fn installed_views(data_dir: &Path, db_path: &Path) -> Vec<InstalledView> {
+    scan_installed(data_dir, db_path).0
+}
+
+/// Scan installed plugins once, returning both the enabled valid v2 views and
+/// a summary row per installed plugin (sorted by id) with its manifest env
+/// names and the ones not yet approved.
+pub fn scan_installed(
+    data_dir: &Path,
+    db_path: &Path,
+) -> (Vec<InstalledView>, Vec<InstalledPluginSummary>) {
     let plugins_dir = data_dir.join("plugins");
     let bundled = crate::plugin_cmd::bundled_plugins_dirs();
     let scanned = crate::plugin_cmd::scan_catalog(&plugins_dir, &bundled);
     if scanned.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let Ok(mut db) = Database::open(db_path) else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     if db.migrate().is_err() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let entries = scanned.iter().map(|plugin| plugin.entry.clone()).collect();
     let Ok(synced) = crate::plugin_cmd::sync_plugins(&db, entries) else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let enabled: HashSet<String> = synced
         .into_iter()
@@ -178,24 +203,43 @@ pub fn installed_views(data_dir: &Path, db_path: &Path) -> Vec<InstalledView> {
         .map(|entry| entry.id)
         .collect();
     let mut views = Vec::new();
+    let mut installed = Vec::with_capacity(scanned.len());
     for plugin in scanned {
-        if !enabled.contains(&plugin.entry.id) {
-            continue;
+        let entry = &plugin.entry;
+        let valid = entry.status == "valid";
+        let is_enabled = valid && enabled.contains(&entry.id);
+        let mut version = entry.version.clone().unwrap_or_default();
+        let mut env_passthrough = Vec::new();
+        let mut missing_env = Vec::new();
+        if valid && let Ok(manifest) = validate_manifest_file(Path::new(&entry.manifest_path)) {
+            version = manifest.plugin.version.clone();
+            env_passthrough = manifest.env_passthrough.clone();
+            let approved = crate::plugin_cmd::approved_env_passthrough(&db, &entry.id);
+            missing_env = env_passthrough
+                .iter()
+                .filter(|name| !approved.contains(name))
+                .cloned()
+                .collect();
+            if is_enabled && manifest.plugin.api_version == "2" {
+                for declaration in manifest.plugin.views {
+                    views.push(InstalledView {
+                        plugin_id: manifest.plugin.id.clone(),
+                        declaration,
+                    });
+                }
+            }
         }
-        let Ok(manifest) = validate_manifest_file(Path::new(&plugin.entry.manifest_path)) else {
-            continue;
-        };
-        if manifest.plugin.api_version != "2" {
-            continue;
-        }
-        for declaration in manifest.plugin.views {
-            views.push(InstalledView {
-                plugin_id: manifest.plugin.id.clone(),
-                declaration,
-            });
-        }
+        installed.push(InstalledPluginSummary {
+            id: entry.id.clone(),
+            version,
+            enabled: is_enabled,
+            valid,
+            env_passthrough,
+            missing_env,
+        });
     }
-    views
+    installed.sort_by(|a, b| a.id.cmp(&b.id));
+    (views, installed)
 }
 
 /// A view fetch backend. Production wraps the plugin runtime; tests inject a
@@ -907,6 +951,11 @@ impl ViewWorkerCore {
         std::mem::take(&mut self.context_due)
     }
 
+    pub(crate) fn set_installed(&mut self, installed: Vec<InstalledPluginSummary>) {
+        let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        guard.installed = installed;
+    }
+
     pub(crate) fn reload_catalog(&mut self, catalog: Vec<InstalledView>) {
         let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         guard.views = catalog;
@@ -1083,9 +1132,10 @@ impl PluginViewWorker {
         let (trigger_tx, trigger_rx) = std::sync::mpsc::channel::<ViewTrigger>();
         let thread_shared = Arc::clone(&shared);
         std::thread::spawn(move || {
-            let catalog = installed_views(&data_dir, &db_path);
-            let loaded = !catalog.is_empty();
+            let (catalog, installed) = scan_installed(&data_dir, &db_path);
+            let loaded = !catalog.is_empty() || !installed.is_empty();
             let mut core = ViewWorkerCore::new(Arc::clone(&thread_shared), catalog);
+            core.set_installed(installed);
             let mut fetcher = RuntimeFetcher::new(data_dir.clone(), db_path.clone());
             if loaded {
                 let _ = wake.send(crate::mouse::PanelInput::ViewWake);
@@ -1094,6 +1144,7 @@ impl PluginViewWorker {
                 if stop.load(Ordering::Relaxed) {
                     return;
                 }
+                let mut catalog_reloaded = false;
                 match trigger_rx.recv_timeout(WORKER_TICK) {
                     Ok(mut trigger) => {
                         let now = Instant::now();
@@ -1105,9 +1156,11 @@ impl PluginViewWorker {
                                 ViewTrigger::Active(view) => core.set_active(view, now),
                                 ViewTrigger::Refresh => core.refresh_now(now),
                                 ViewTrigger::ReloadCatalog => {
-                                    let catalog = installed_views(&data_dir, &db_path);
+                                    let (catalog, installed) = scan_installed(&data_dir, &db_path);
                                     core.reload_catalog(catalog);
+                                    core.set_installed(installed);
                                     fetcher.reload();
+                                    catalog_reloaded = true;
                                 }
                             }
                             match trigger_rx.try_recv() {
@@ -1136,7 +1189,8 @@ impl PluginViewWorker {
                         .or_else(|| std::env::current_dir().ok());
                     core.resolve_context(cwd.as_deref(), now, false);
                 }
-                if core.tick(Instant::now(), &mut fetcher)
+                let fetched = core.tick(Instant::now(), &mut fetcher);
+                if (catalog_reloaded || fetched)
                     && wake.send(crate::mouse::PanelInput::ViewWake).is_err()
                 {
                     return;
@@ -2372,5 +2426,74 @@ command = "rex-explorer-plugin-old"
         db.plugin_repo().set_enabled("gh", false).unwrap();
         drop(db);
         assert!(installed_views(data_dir, &db_path).is_empty());
+    }
+
+    #[test]
+    fn scan_installed_lists_disabled_plugins_and_missing_env() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path();
+        let plugins_dir = data_dir.join("plugins");
+        std::fs::create_dir_all(plugins_dir.join("gh")).unwrap();
+        std::fs::create_dir_all(plugins_dir.join("zeta")).unwrap();
+        std::fs::write(
+            plugins_dir.join("gh/plugin.toml"),
+            r#"env_passthrough = ["GH_TOKEN", "GITHUB_TOKEN"]
+
+[plugin]
+id = "gh"
+name = "GitHub"
+version = "0.23.0"
+api_version = "2"
+
+[[plugin.views]]
+id = "gh.prs"
+title = "Pull Requests"
+
+[entrypoint]
+command = "rex-explorer-plugin-gh"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            plugins_dir.join("zeta/plugin.toml"),
+            r#"[plugin]
+id = "zeta"
+name = "Zeta"
+version = "1.0.0"
+api_version = "1"
+
+[entrypoint]
+command = "rex-explorer-plugin-zeta"
+"#,
+        )
+        .unwrap();
+        let db_path = data_dir.join("database.sqlite");
+        let (views, installed) = scan_installed(data_dir, &db_path);
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].plugin_id, "gh");
+        assert_eq!(installed.len(), 2);
+        assert_eq!(installed[0].id, "gh");
+        assert_eq!(installed[0].version, "0.23.0");
+        assert!(installed[0].valid && installed[0].enabled);
+        assert_eq!(
+            installed[0].missing_env,
+            vec!["GH_TOKEN".to_string(), "GITHUB_TOKEN".to_string()]
+        );
+        assert_eq!(installed[1].id, "zeta");
+        assert!(installed[1].valid && installed[1].enabled);
+
+        let mut db = Database::open(&db_path).unwrap();
+        db.migrate().unwrap();
+        db.plugin_repo().set_enabled("zeta", false).unwrap();
+        crate::plugin_cmd::approve_env_passthrough(&db, "gh", &["GH_TOKEN".to_string()]).unwrap();
+        drop(db);
+        let (_, installed) = scan_installed(data_dir, &db_path);
+        assert_eq!(installed.len(), 2, "disabled plugins stay listed");
+        assert!(installed[1].valid && !installed[1].enabled);
+        assert_eq!(
+            installed[0].missing_env,
+            vec!["GITHUB_TOKEN".to_string()],
+            "only unapproved names are missing"
+        );
     }
 }

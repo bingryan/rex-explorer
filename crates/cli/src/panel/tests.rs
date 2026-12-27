@@ -7696,6 +7696,7 @@ fn plugin_row_model(view: rex_explorer_plugin_api::View, stale: Option<&str>) ->
             stale: stale.map(str::to_string),
             fetched_at: None,
         }),
+        ..Default::default()
     };
     model
 }
@@ -8261,6 +8262,7 @@ fn tab4_menu_action_is_bound_to_view_and_keeps_confirm() {
         ],
         selected: Some(1),
         entry: None,
+        ..Default::default()
     };
     let mismatch = plugin_ready_action(&panel, "gh", &view_id, carried.clone())
         .expect_err("view A action must not run while view B is selected");
@@ -8432,4 +8434,366 @@ fn plugin_action_effects_validate_against_the_job_context() {
     let rejected = completion.validate_result(&outside);
     assert!(rejected.run_in_pane.is_empty());
     assert!(!rejected.warnings.is_empty());
+}
+
+fn write_env_test_plugin(
+    data_dir: &std::path::Path,
+    id: &str,
+    env_names: &[&str],
+) -> std::path::PathBuf {
+    let plugin_dir = data_dir.join("plugins").join(id);
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    let mut manifest = String::new();
+    if !env_names.is_empty() {
+        let names = env_names
+            .iter()
+            .map(|name| format!("\"{name}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        manifest.push_str(&format!("env_passthrough = [{names}]\n\n"));
+    }
+    manifest.push_str(&format!(
+        "[plugin]\nid = \"{id}\"\nname = \"Test {id}\"\nversion = \"1.2.3\"\napi_version = \"2\"\n\n[[plugin.views]]\nid = \"{id}.view\"\ntitle = \"View\"\n\n[entrypoint]\ncommand = \"{id}-plugin\"\n"
+    ));
+    std::fs::write(plugin_dir.join("plugin.toml"), manifest).unwrap();
+    data_dir.join("database.sqlite")
+}
+
+fn init_test_plugin_db(data_dir: &std::path::Path, db_path: &std::path::Path) {
+    let _ = scan_installed(data_dir, db_path);
+}
+
+fn set_test_plugin_enabled(db_path: &std::path::Path, id: &str, enabled: bool) {
+    let mut db = rex_explorer_storage::Database::open(db_path).unwrap();
+    db.migrate().unwrap();
+    db.plugin_repo().set_enabled(id, enabled).unwrap();
+}
+
+fn test_plugin_enabled(db_path: &std::path::Path, id: &str) -> bool {
+    let db = rex_explorer_storage::Database::open(db_path).unwrap();
+    db.plugin_repo().get(id).unwrap().unwrap().enabled
+}
+
+fn test_plugin_approved(db_path: &std::path::Path, id: &str) -> Vec<String> {
+    let db = rex_explorer_storage::Database::open(db_path).unwrap();
+    crate::plugin_cmd::approved_env_passthrough(&db, id)
+}
+
+#[test]
+fn tab4_render_shows_installed_rows_and_env_approval_row() {
+    let view = rex_explorer_plugin_api::View {
+        id: "gh.prs".to_string(),
+        title: "Pull Requests".to_string(),
+        toolbar: Vec::new(),
+        groups: Vec::new(),
+        empty_text: Some("No PRs".to_string()),
+        error_text: None,
+    };
+    let mut model = plugin_row_model(view, None);
+    model.plugin_views.views = vec![installed_view("gh", "gh.prs", "Pull Requests")];
+    model.plugin_views.selected = Some(0);
+    model.plugin_views.installed = vec![
+        InstalledPluginSummary {
+            id: "gh".to_string(),
+            version: "0.23.0".to_string(),
+            enabled: true,
+            valid: true,
+            env_passthrough: vec!["GH_TOKEN".to_string()],
+            missing_env: Vec::new(),
+        },
+        InstalledPluginSummary {
+            id: "zeta".to_string(),
+            version: "1.0.0".to_string(),
+            enabled: false,
+            valid: true,
+            env_passthrough: vec!["Z_TOKEN".to_string()],
+            missing_env: vec!["Z_TOKEN".to_string()],
+        },
+        InstalledPluginSummary {
+            id: "broken".to_string(),
+            version: String::new(),
+            enabled: false,
+            valid: false,
+            env_passthrough: Vec::new(),
+            missing_env: Vec::new(),
+        },
+    ];
+    model.plugin_views.unapproved_env = vec!["GH_TOKEN".to_string(), "GITHUB_TOKEN".to_string()];
+    let frame = render_panel_frame(&model, true, 100, &HashSet::new());
+    let plain = strip_panel_ansi(&frame.text);
+    assert!(plain.contains("INSTALLED"), "{plain}");
+    assert!(plain.contains("[●] gh 0.23.0 · env approved"), "{plain}");
+    assert!(plain.contains("[○] zeta 1.0.0"), "{plain}");
+    assert!(plain.contains("(invalid)"), "{plain}");
+    assert!(
+        plain.contains("env not approved: GH_TOKEN, GITHUB_TOKEN · Enter to approve"),
+        "{plain}"
+    );
+    let env_line = frame
+        .text
+        .lines()
+        .find(|line| line.contains("env not approved"))
+        .expect("env approval line");
+    assert!(
+        env_line.contains("\x1b["),
+        "env approval row is colored yellow: {env_line:?}"
+    );
+    let gh_toggle = PanelTarget::PluginToggle {
+        plugin_id: "gh".to_string(),
+    };
+    let hit = frame
+        .hits
+        .iter()
+        .find(|hit| hit.target == gh_toggle)
+        .expect("gh toggle hit");
+    assert_eq!(hit_at(&frame, hit.row, 0), Some(&gh_toggle));
+    assert!(frame.hits.iter().any(|hit| hit.target
+        == PanelTarget::PluginToggle {
+            plugin_id: "zeta".to_string()
+        }));
+    assert!(
+        !frame
+            .hits
+            .iter()
+            .any(|hit| matches!(&hit.target, PanelTarget::PluginToggle { plugin_id } if plugin_id == "broken"))
+    );
+    let env_target = PanelTarget::PluginEnvApprove {
+        plugin_id: "gh".to_string(),
+    };
+    let click = click_for_target(&frame, &env_target).expect("env approval click");
+    assert_eq!(hit_at(&frame, click.row, click.col), Some(&env_target));
+}
+
+#[test]
+fn tab4_invalid_installed_plugin_is_not_toggleable() {
+    let mut model = live_model(Vec::new());
+    model.view = PanelView::Plugins;
+    model.plugin_views.installed = vec![InstalledPluginSummary {
+        id: "broken".to_string(),
+        version: String::new(),
+        enabled: false,
+        valid: false,
+        env_passthrough: Vec::new(),
+        missing_env: Vec::new(),
+    }];
+    let frame = render_panel_frame(&model, false, 80, &HashSet::new());
+    let plain = strip_panel_ansi(&frame.text);
+    assert!(plain.contains("INSTALLED"), "{plain}");
+    assert!(plain.contains("(invalid)"), "{plain}");
+    assert!(
+        !frame
+            .hits
+            .iter()
+            .any(|hit| matches!(hit.target, PanelTarget::PluginToggle { .. })),
+        "invalid rows carry no toggle target"
+    );
+    assert!(frame.hits.iter().any(|hit| hit.target
+        == PanelTarget::Toolbar {
+            action: ToolbarAction::ViewPlugins
+        }));
+}
+
+#[test]
+fn plugin_toggle_disable_is_immediate_without_prompt() {
+    let (registry, _registry_dir) = test_panel_registry();
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path();
+    let db_path = write_env_test_plugin(data_dir, "gh", &["GH_TOKEN"]);
+    init_test_plugin_db(data_dir, &db_path);
+    let rex_dir = tempfile::tempdir().unwrap();
+    let bin = menu_rex_script(rex_dir.path());
+    let completion = run_native_menu_job_with_bin(
+        &registry,
+        bin.to_str().unwrap(),
+        Some("session:s"),
+        NativeMenuJob::PluginToggle {
+            plugin_id: "gh".to_string(),
+            db_path: db_path.clone(),
+        },
+    );
+    assert_eq!(
+        completion.effect,
+        Some(NativeMenuEffect::PluginSettingsChanged {
+            plugin_id: "gh".to_string()
+        })
+    );
+    assert!(!test_plugin_enabled(&db_path, "gh"));
+    assert!(
+        !rex_dir.path().join("calls").exists(),
+        "disable must not open a picker"
+    );
+}
+
+#[test]
+fn plugin_toggle_enable_prompts_and_records_approval() {
+    let (registry, _registry_dir) = test_panel_registry();
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path();
+    let db_path = write_env_test_plugin(data_dir, "gh", &["GH_TOKEN", "GITHUB_TOKEN"]);
+    init_test_plugin_db(data_dir, &db_path);
+    set_test_plugin_enabled(&db_path, "gh", false);
+    let rex_dir = tempfile::tempdir().unwrap();
+    let bin = menu_rex_script(rex_dir.path());
+    std::fs::write(rex_dir.path().join("pick"), r#"{"id":"approve"}"#).unwrap();
+    let completion = run_native_menu_job_with_bin(
+        &registry,
+        bin.to_str().unwrap(),
+        Some("session:s"),
+        NativeMenuJob::PluginToggle {
+            plugin_id: "gh".to_string(),
+            db_path: db_path.clone(),
+        },
+    );
+    assert_eq!(
+        completion.effect,
+        Some(NativeMenuEffect::PluginSettingsChanged {
+            plugin_id: "gh".to_string()
+        })
+    );
+    assert!(test_plugin_enabled(&db_path, "gh"));
+    assert_eq!(
+        test_plugin_approved(&db_path, "gh"),
+        vec!["GH_TOKEN".to_string(), "GITHUB_TOKEN".to_string()]
+    );
+    let calls = std::fs::read_to_string(rex_dir.path().join("calls")).unwrap();
+    assert!(calls.contains("explorer_pick"), "{calls}");
+    assert!(
+        calls.contains("Plugin 'gh' wants to pass environment variables"),
+        "{calls}"
+    );
+    assert!(calls.contains("GH_TOKEN, GITHUB_TOKEN"), "{calls}");
+    assert!(calls.contains("Approve"), "{calls}");
+    assert!(calls.contains("Enable without env"), "{calls}");
+    assert!(calls.contains("Cancel"), "{calls}");
+}
+
+#[test]
+fn plugin_toggle_enable_cancel_and_without_leave_expected_state() {
+    let (registry, _registry_dir) = test_panel_registry();
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path();
+    let db_path = write_env_test_plugin(data_dir, "gh", &["GH_TOKEN"]);
+    init_test_plugin_db(data_dir, &db_path);
+    set_test_plugin_enabled(&db_path, "gh", false);
+    let rex_dir = tempfile::tempdir().unwrap();
+    let bin = menu_rex_script(rex_dir.path());
+    std::fs::write(rex_dir.path().join("pick"), r#"{"id":"cancel"}"#).unwrap();
+    let cancelled = run_native_menu_job_with_bin(
+        &registry,
+        bin.to_str().unwrap(),
+        Some("session:s"),
+        NativeMenuJob::PluginToggle {
+            plugin_id: "gh".to_string(),
+            db_path: db_path.clone(),
+        },
+    );
+    assert_eq!(cancelled.effect, None);
+    assert!(!test_plugin_enabled(&db_path, "gh"));
+    assert!(test_plugin_approved(&db_path, "gh").is_empty());
+
+    std::fs::write(rex_dir.path().join("pick"), r#"{"id":"without"}"#).unwrap();
+    let without = run_native_menu_job_with_bin(
+        &registry,
+        bin.to_str().unwrap(),
+        Some("session:s"),
+        NativeMenuJob::PluginToggle {
+            plugin_id: "gh".to_string(),
+            db_path: db_path.clone(),
+        },
+    );
+    assert_eq!(
+        without.effect,
+        Some(NativeMenuEffect::PluginSettingsChanged {
+            plugin_id: "gh".to_string()
+        })
+    );
+    assert!(test_plugin_enabled(&db_path, "gh"));
+    assert!(
+        test_plugin_approved(&db_path, "gh").is_empty(),
+        "enable without env must not record an approval"
+    );
+}
+
+#[test]
+fn plugin_toggle_enable_without_env_is_immediate() {
+    let (registry, _registry_dir) = test_panel_registry();
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path();
+    let db_path = write_env_test_plugin(data_dir, "plain", &[]);
+    init_test_plugin_db(data_dir, &db_path);
+    set_test_plugin_enabled(&db_path, "plain", false);
+    let rex_dir = tempfile::tempdir().unwrap();
+    let bin = menu_rex_script(rex_dir.path());
+    let completion = run_native_menu_job_with_bin(
+        &registry,
+        bin.to_str().unwrap(),
+        Some("session:s"),
+        NativeMenuJob::PluginToggle {
+            plugin_id: "plain".to_string(),
+            db_path: db_path.clone(),
+        },
+    );
+    assert_eq!(
+        completion.effect,
+        Some(NativeMenuEffect::PluginSettingsChanged {
+            plugin_id: "plain".to_string()
+        })
+    );
+    assert!(test_plugin_enabled(&db_path, "plain"));
+    assert!(
+        !rex_dir.path().join("calls").exists(),
+        "no env names means no permission prompt"
+    );
+}
+
+#[test]
+fn plugin_env_approve_writes_only_missing_names_into_approval() {
+    let (registry, _registry_dir) = test_panel_registry();
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path();
+    let db_path = write_env_test_plugin(data_dir, "gh", &["GH_TOKEN", "GITHUB_TOKEN", "GH_HOST"]);
+    init_test_plugin_db(data_dir, &db_path);
+    let mut db = rex_explorer_storage::Database::open(&db_path).unwrap();
+    db.migrate().unwrap();
+    crate::plugin_cmd::approve_env_passthrough(&db, "gh", &["GH_TOKEN".to_string()]).unwrap();
+    drop(db);
+    let rex_dir = tempfile::tempdir().unwrap();
+    let bin = menu_rex_script(rex_dir.path());
+    std::fs::write(rex_dir.path().join("pick"), r#"{"id":"approve"}"#).unwrap();
+    let completion = run_native_menu_job_with_bin(
+        &registry,
+        bin.to_str().unwrap(),
+        Some("session:s"),
+        NativeMenuJob::PluginEnvApprove {
+            plugin_id: "gh".to_string(),
+            db_path: db_path.clone(),
+        },
+    );
+    assert_eq!(
+        completion.effect,
+        Some(NativeMenuEffect::PluginSettingsChanged {
+            plugin_id: "gh".to_string()
+        })
+    );
+    let approved = test_plugin_approved(&db_path, "gh");
+    for name in ["GH_TOKEN", "GITHUB_TOKEN", "GH_HOST"] {
+        assert!(
+            approved.iter().any(|item| item == name),
+            "approved now includes {name}: {approved:?}"
+        );
+    }
+    assert_eq!(approved.len(), 3, "nothing extra is approved: {approved:?}");
+    assert!(test_plugin_enabled(&db_path, "gh"));
+    let calls = std::fs::read_to_string(rex_dir.path().join("calls")).unwrap();
+    assert!(calls.contains("explorer_pick"), "{calls}");
+    assert!(calls.contains("GITHUB_TOKEN, GH_HOST"), "{calls}");
+    assert!(
+        !calls.contains("GH_TOKEN, GITHUB_TOKEN, GH_HOST"),
+        "already-approved names are not in the prompt: {calls}"
+    );
+    assert!(
+        calls.contains("Approve") && calls.contains("Cancel"),
+        "{calls}"
+    );
+    assert!(!calls.contains("Enable without env"), "{calls}");
 }

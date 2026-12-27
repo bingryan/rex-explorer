@@ -357,11 +357,23 @@ pub(crate) fn run_panel_with_client(
             )?;
             model.view = initial_view;
             if initial_view == PanelView::Plugins {
-                let views = installed_views(data_dir, &data_dir.join("database.sqlite"));
+                let (views, installed) =
+                    scan_installed(data_dir, &data_dir.join("database.sqlite"));
+                let unapproved_env = views
+                    .first()
+                    .and_then(|installed_view| {
+                        installed
+                            .iter()
+                            .find(|summary| summary.id == installed_view.plugin_id)
+                    })
+                    .map(|summary| summary.missing_env.clone())
+                    .unwrap_or_default();
                 model.plugin_views = PluginViewPanel {
                     selected: Some(0),
                     views,
                     entry: None,
+                    installed,
+                    unapproved_env,
                 };
                 if !model.plugin_views.has_views() {
                     model.view = PanelView::Terminal;
@@ -606,6 +618,7 @@ pub(crate) fn run_panel_with_client(
                 let mut last_plugin_context: Option<Option<String>> = None;
                 let mut plugin_inflight: usize = 0;
                 let mut ready_plugin_actions: Vec<ReadyPluginAction> = Vec::new();
+                let mut ready_plugin_settings: Vec<String> = Vec::new();
                 // Tab3/Files repository resolution and the Git header probe run
                 // on a background worker; the render loop only reads its snapshot.
                 let git_shared: std::sync::Arc<std::sync::Mutex<super::git_view::PanelGitShared>> =
@@ -785,6 +798,9 @@ pub(crate) fn run_panel_with_client(
                                 choice_id,
                                 action,
                             }),
+                            Some(NativeMenuEffect::PluginSettingsChanged { plugin_id }) => {
+                                ready_plugin_settings.push(plugin_id);
+                            }
                             None => {}
                         }
                     }
@@ -920,24 +936,45 @@ pub(crate) fn run_panel_with_client(
                         let guard = shared_views
                             .lock()
                             .unwrap_or_else(|error| error.into_inner());
-                        if guard.views.is_empty() {
+                        if guard.views.is_empty() && guard.installed.is_empty() {
                             plugin_view_index = None;
                             PluginViewPanel::default()
                         } else {
-                            let index = plugin_view_index
-                                .unwrap_or(0)
-                                .min(guard.views.len().saturating_sub(1));
-                            plugin_view_index = Some(index);
-                            let installed = &guard.views[index];
-                            let key = ViewKey {
-                                plugin_id: installed.plugin_id.clone(),
-                                view_id: installed.declaration.id.clone(),
-                                repo_root: guard.repo_root.clone(),
+                            let index = if guard.views.is_empty() {
+                                plugin_view_index = None;
+                                None
+                            } else {
+                                let index = plugin_view_index
+                                    .unwrap_or(0)
+                                    .min(guard.views.len().saturating_sub(1));
+                                plugin_view_index = Some(index);
+                                Some(index)
                             };
+                            let entry = index.and_then(|index| {
+                                let installed = &guard.views[index];
+                                let key = ViewKey {
+                                    plugin_id: installed.plugin_id.clone(),
+                                    view_id: installed.declaration.id.clone(),
+                                    repo_root: guard.repo_root.clone(),
+                                };
+                                guard.entries.get(&key).cloned()
+                            });
+                            let unapproved_env = index
+                                .and_then(|index| {
+                                    let plugin_id = &guard.views[index].plugin_id;
+                                    guard
+                                        .installed
+                                        .iter()
+                                        .find(|summary| &summary.id == plugin_id)
+                                })
+                                .map(|summary| summary.missing_env.clone())
+                                .unwrap_or_default();
                             PluginViewPanel {
                                 views: guard.views.clone(),
-                                selected: Some(index),
-                                entry: guard.entries.get(&key).cloned(),
+                                selected: index,
+                                entry,
+                                installed: guard.installed.clone(),
+                                unapproved_env,
                             }
                         }
                     };
@@ -1296,6 +1333,12 @@ pub(crate) fn run_panel_with_client(
                                                 }
                                                 PanelView::Plugins => {
                                                     plugin_row_menu_job_for_target(target, &model)
+                                                        .or_else(|| {
+                                                            plugin_settings_job_for_target(
+                                                                target,
+                                                                &data_dir.join("database.sqlite"),
+                                                            )
+                                                        })
                                                 }
                                                 PanelView::Files => {
                                                     file_menu_job_for_target(target, &model)
@@ -1413,7 +1456,14 @@ pub(crate) fn run_panel_with_client(
                                 } else if !help_open && view == PanelView::Plugins {
                                     let job =
                                         hit_at(&frame, click.row, click.col).and_then(|target| {
-                                            plugin_row_menu_job_for_target(target, &model)
+                                            plugin_row_menu_job_for_target(target, &model).or_else(
+                                                || {
+                                                    plugin_settings_job_for_target(
+                                                        target,
+                                                        &data_dir.join("database.sqlite"),
+                                                    )
+                                                },
+                                            )
                                         });
                                     if let Some(job) = job {
                                         submit_native_menu(
@@ -1787,6 +1837,13 @@ pub(crate) fn run_panel_with_client(
                                 project_open.remove(&project);
                             }
                         }
+                    }
+                    for plugin_id in ready_plugin_settings.drain(..) {
+                        needs_redraw = true;
+                        let _ = plugin_id;
+                        view_worker.reload_catalog();
+                        plugin_action_worker.reload_catalog();
+                        view_worker.refresh_now();
                     }
                     for effect in ready_plugin_actions.drain(..) {
                         needs_redraw = true;
@@ -2183,6 +2240,32 @@ pub(crate) fn run_panel_with_client(
                                         &mut plugin_inflight,
                                     );
                                 }
+                            }
+                            Some(PanelTarget::PluginToggle { plugin_id }) => {
+                                let job = NativeMenuJob::PluginToggle {
+                                    plugin_id: plugin_id.clone(),
+                                    db_path: data_dir.join("database.sqlite"),
+                                };
+                                submit_native_menu(
+                                    &mut menu_dialog,
+                                    &native_menu_worker,
+                                    &mut action_notice,
+                                    job,
+                                );
+                                needs_redraw = true;
+                            }
+                            Some(PanelTarget::PluginEnvApprove { plugin_id }) => {
+                                let job = NativeMenuJob::PluginEnvApprove {
+                                    plugin_id: plugin_id.clone(),
+                                    db_path: data_dir.join("database.sqlite"),
+                                };
+                                submit_native_menu(
+                                    &mut menu_dialog,
+                                    &native_menu_worker,
+                                    &mut action_notice,
+                                    job,
+                                );
+                                needs_redraw = true;
                             }
                             Some(PanelTarget::File { rel, is_dir }) => {
                                 if *is_dir {
