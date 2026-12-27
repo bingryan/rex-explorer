@@ -6,8 +6,9 @@
 //! sets it to `<app-data>/plugin-data/github`, and direct runs fall back to
 //! the platform app-data directory.
 //!
-//! Only read-only lists and view actions live here; `gh` and `git` are always
-//! invoked as argv (never through a shell) with bounded timeouts.
+//! Lists, view rendering, and row actions (checkout, close, merge) live here;
+//! `gh` and `git` are always invoked as argv (never through a shell) with
+//! bounded timeouts.
 
 use std::collections::HashMap;
 use std::io;
@@ -32,8 +33,10 @@ const VIEW_TITLE: &str = "GitHub";
 const VIEW_DEADLINE: Duration = Duration::from_secs(18);
 /// Auth probe budget (within the view deadline).
 const AUTH_TIMEOUT: Duration = Duration::from_secs(4);
-/// `gh pr checkout` budget.
-const CHECKOUT_TIMEOUT: Duration = Duration::from_secs(30);
+/// `gh pr checkout`, `gh pr merge`, `gh pr close`, and `gh issue close` budget.
+const ACTION_TIMEOUT: Duration = Duration::from_secs(30);
+/// Fresh mergeability query budget before merging.
+const MERGE_VIEW_TIMEOUT: Duration = Duration::from_secs(10);
 const GIT_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 
 const INSTALL_HINT: &str = "Install the GitHub CLI: https://cli.github.com";
@@ -1105,6 +1108,48 @@ fn checkout_action(number: u64, head: &str, repo: &Repo) -> Value {
     })
 }
 
+fn close_pr_action(number: u64, title: &str) -> Value {
+    json!({
+        "id": "close",
+        "label": "Close",
+        "key": "x",
+        "confirm": {
+            "title": format!("Close PR #{number} {title}?"),
+            "detail": "The PR stays in the repository's closed list.",
+            "danger": false
+        }
+    })
+}
+
+fn merge_pr_action(number: u64, title: &str, base: &str, repo: &Repo) -> Value {
+    json!({
+        "id": "merge",
+        "label": "Merge",
+        "key": "g",
+        "confirm": {
+            "title": format!("Merge PR #{number} `{title}` into `{base}`?"),
+            "detail": format!(
+                "Runs `gh pr merge --merge` on `{}`. This changes the remote.",
+                repo.short()
+            ),
+            "danger": true
+        }
+    })
+}
+
+fn close_issue_action(number: u64, title: &str) -> Value {
+    json!({
+        "id": "close",
+        "label": "Close issue",
+        "key": "x",
+        "confirm": {
+            "title": format!("Close issue #{number} {title}?"),
+            "detail": "The issue stays in the repository's closed list.",
+            "danger": false
+        }
+    })
+}
+
 fn pr_row(pr: &Value, repo: &Repo, now: DateTime<Utc>) -> Option<(Value, String, String)> {
     let number = pr.get("number").and_then(Value::as_u64)?;
     let title = pr.get("title").and_then(Value::as_str).unwrap_or("");
@@ -1147,7 +1192,12 @@ fn pr_row(pr: &Value, repo: &Repo, now: DateTime<Utc>) -> Option<(Value, String,
         "title": format!("#{number} {title}"),
         "subtitle": subtitle_parts.join(" · "),
         "badges": badges,
-        "actions": [open_action(), checkout_action(number, head, repo)]
+        "actions": [
+            open_action(),
+            checkout_action(number, head, repo),
+            close_pr_action(number, title),
+            merge_pr_action(number, title, base, repo),
+        ]
     });
     let group = if is_draft {
         "draft"
@@ -1177,7 +1227,7 @@ fn issue_row(issue: &Value, now: DateTime<Utc>) -> Option<(Value, String)> {
         "title": format!("#{number} {title}"),
         "subtitle": subtitle_parts.join(" · "),
         "badges": badges,
-        "actions": [open_action()]
+        "actions": [open_action(), close_issue_action(number, title)]
     });
     Some((row, updated.to_string()))
 }
@@ -1464,7 +1514,7 @@ fn parse_row_id(row_id: &str) -> Option<(&'static str, u64)> {
     }
 }
 
-fn cached_row_url(repo: &Repo, kind: &str, number: u64) -> Option<String> {
+fn cached_row_string(repo: &Repo, kind: &str, number: u64, field: &str) -> Option<String> {
     let current_mine = load_settings(repo).mine;
     for mine in [current_mine, !current_mine] {
         let cache = load_cache(repo, mine);
@@ -1475,15 +1525,56 @@ fn cached_row_url(repo: &Repo, kind: &str, number: u64) -> Option<String> {
         }) else {
             continue;
         };
-        if let Some(url) = items
+        if let Some(value) = items
             .into_iter()
             .find(|item| item.get("number").and_then(Value::as_u64) == Some(number))
-            .and_then(|item| item.get("url").and_then(Value::as_str).map(str::to_string))
+            .and_then(|item| item.get(field).and_then(Value::as_str).map(str::to_string))
         {
-            return Some(url);
+            return Some(value);
         }
     }
     None
+}
+
+fn cached_row_url(repo: &Repo, kind: &str, number: u64) -> Option<String> {
+    cached_row_string(repo, kind, number, "url")
+}
+
+/// Whether the row exists in the cache for this repository (both mine modes).
+///
+/// Row ids are repository-local, and the cache is keyed by repository, so a
+/// context switch between keypress and confirm misses here and refuses. A
+/// same-repository context change is harmless: the cache still only holds
+/// rows from that same repository, so the kind and number identify the same
+/// remote item. The residual race is a refresh between this check and the
+/// write, which likewise only replaces rows from the same repository.
+fn cached_row_exists(repo: &Repo, kind: &str, number: u64) -> bool {
+    let current_mine = load_settings(repo).mine;
+    for mine in [current_mine, !current_mine] {
+        let cache = load_cache(repo, mine);
+        let Some(items) = (match kind {
+            "pr" => cache.prs,
+            "issue" => cache.issues,
+            _ => None,
+        }) else {
+            continue;
+        };
+        if items
+            .iter()
+            .any(|item| item.get("number").and_then(Value::as_u64) == Some(number))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Drop both cached list files (all/mine filters) for the repository.
+fn clear_cache(repo: &Repo) {
+    for mine in [false, true] {
+        // Best-effort: a refresh re-fetches even when a file is already gone.
+        let _ = std::fs::remove_file(cache_path(repo, mine));
+    }
 }
 
 fn args_str<'a>(params: &'a Value, key: &str) -> Option<&'a str> {
@@ -1620,6 +1711,9 @@ fn checkout_row(params: &Value) -> Value {
     let Some(("pr", number)) = parse_row_id(row_id) else {
         return notice_result("Checkout is only available for pull requests", "error");
     };
+    if !cached_row_exists(&repo, "pr", number) {
+        return row_not_in_view_notice("pr", number);
+    }
     if let Err(notice) = require_authenticated(&repo, Some(&root)) {
         return notice;
     }
@@ -1662,11 +1756,202 @@ fn checkout_row(params: &Value) -> Value {
     ]
     .into_iter()
     .collect();
-    match run_gh(&gh_bin(), &args, Some(&root), CHECKOUT_TIMEOUT) {
+    match run_gh(&gh_bin(), &args, Some(&root), ACTION_TIMEOUT) {
         Ok(_) => notice_and_refresh(&format!("Checked out PR #{number}"), "ok"),
         Err(GhError::Missing) => notice_result(INSTALL_HINT, "error"),
         Err(GhError::Failed(message)) => {
             notice_result(&format!("Checkout failed: {message}"), "error")
+        }
+    }
+}
+
+fn row_label(kind: &str, number: u64) -> String {
+    match kind {
+        "pr" => format!("PR #{number}"),
+        "issue" => format!("Issue #{number}"),
+        _ => format!("Row #{number}"),
+    }
+}
+
+fn row_not_in_view_notice(kind: &str, number: u64) -> Value {
+    notice_result(
+        &format!(
+            "{} is not in this repository's view; refresh and try again",
+            row_label(kind, number)
+        ),
+        "warn",
+    )
+}
+
+fn parse_action_row(params: &Value) -> Result<(Repo, &'static str, u64), Value> {
+    let Some(repo) = action_repo(params) else {
+        return Err(notice_result("Not a GitHub repository", "error"));
+    };
+    let Some(row_id) = args_str(params, "row_id") else {
+        return Err(notice_result("No row selected", "error"));
+    };
+    let Some((kind, number)) = parse_row_id(row_id) else {
+        return Err(notice_result("Unknown row", "error"));
+    };
+    Ok((repo, kind, number))
+}
+
+fn close_row(params: &Value) -> Value {
+    close_row_with_timeout(params, ACTION_TIMEOUT)
+}
+
+fn close_row_with_timeout(params: &Value, timeout: Duration) -> Value {
+    let (repo, kind, number) = match parse_action_row(params) {
+        Ok(parsed) => parsed,
+        Err(notice) => return notice,
+    };
+    let noun = match kind {
+        "pr" => "pr",
+        "issue" => "issue",
+        _ => {
+            return notice_result(
+                "Close is only available for pull requests and issues",
+                "error",
+            );
+        }
+    };
+    if !cached_row_exists(&repo, kind, number) {
+        return row_not_in_view_notice(kind, number);
+    }
+    let root = action_repo_root(params);
+    if let Err(notice) = require_authenticated(&repo, root.as_deref()) {
+        return notice;
+    }
+    let args: Vec<String> = [
+        noun.to_string(),
+        "close".to_string(),
+        number.to_string(),
+        format!("--repo={}", repo.slug()),
+    ]
+    .into_iter()
+    .collect();
+    match run_gh(&gh_bin(), &args, root.as_deref(), timeout) {
+        Ok(_) => {
+            clear_cache(&repo);
+            let notice = match kind {
+                "pr" => format!("Closed PR #{number}"),
+                _ => format!("Closed issue #{number}"),
+            };
+            notice_and_refresh(&notice, "ok")
+        }
+        Err(GhError::Missing) => notice_result(INSTALL_HINT, "error"),
+        Err(GhError::Failed(message)) => {
+            notice_result(&format!("Close failed: {message}"), "error")
+        }
+    }
+}
+
+/// `gh pr view` fields used to confirm a PR can still be merged.
+fn fresh_merge_refusal(repo: &Repo, root: &Path, number: u64) -> Result<Option<String>, Value> {
+    let args: Vec<String> = [
+        "pr".to_string(),
+        "view".to_string(),
+        number.to_string(),
+        "--json".to_string(),
+        "state,mergeable,reviewDecision".to_string(),
+        format!("--repo={}", repo.slug()),
+    ]
+    .into_iter()
+    .collect();
+    let result = match run_gh(&gh_bin(), &args, Some(root), MERGE_VIEW_TIMEOUT) {
+        Ok(result) => result,
+        Err(GhError::Missing) => return Err(notice_result(INSTALL_HINT, "error")),
+        Err(GhError::Failed(message)) if message.starts_with("gh timed out after ") => {
+            return Err(notice_result(
+                "Could not verify the PR's status in time; try again",
+                "error",
+            ));
+        }
+        Err(GhError::Failed(message)) => {
+            return Err(notice_result(
+                &format!("Cannot merge right now: {message}"),
+                "error",
+            ));
+        }
+    };
+    let fresh: Value = match serde_json::from_str(result.stdout.trim()) {
+        Ok(value) => value,
+        Err(_) => {
+            return Err(notice_result(
+                "Cannot merge right now: gh pr view returned invalid JSON",
+                "error",
+            ));
+        }
+    };
+    let state = fresh.get("state").and_then(Value::as_str).unwrap_or("");
+    let mergeable = fresh.get("mergeable").and_then(Value::as_str).unwrap_or("");
+    let reason = if state != "OPEN" {
+        match state {
+            "MERGED" => Some("PR is already merged".to_string()),
+            "CLOSED" => Some("PR is closed".to_string()),
+            "" => Some("PR state is unknown".to_string()),
+            other => Some(format!("PR is not open ({other})")),
+        }
+    } else if mergeable == "CONFLICTING" {
+        Some("PR has conflicts".to_string())
+    } else if mergeable == "UNKNOWN" || mergeable.is_empty() {
+        Some("mergeability is not known yet; try again".to_string())
+    } else {
+        None
+    };
+    Ok(reason)
+}
+
+fn merge_row(params: &Value) -> Value {
+    merge_row_with_timeout(params, ACTION_TIMEOUT)
+}
+
+fn merge_row_with_timeout(params: &Value, timeout: Duration) -> Value {
+    let (repo, kind, number) = match parse_action_row(params) {
+        Ok(parsed) => parsed,
+        Err(notice) => return notice,
+    };
+    if kind != "pr" {
+        return notice_result("Merge is only available for pull requests", "error");
+    }
+    if !cached_row_exists(&repo, "pr", number) {
+        return row_not_in_view_notice("pr", number);
+    }
+    let Some(root) = action_repo_root(params) else {
+        return notice_result("No repository root in context", "error");
+    };
+    if let Err(notice) = require_authenticated(&repo, Some(&root)) {
+        return notice;
+    }
+    if cached_row_string(&repo, "pr", number, "mergeable").as_deref() == Some("CONFLICTING") {
+        return notice_result("PR has conflicts; resolve them on GitHub first", "error");
+    }
+    // The merge runs on GitHub and never touches the local tree, so local
+    // operation markers (and the git probe's 5 s) are not checked here.
+    match fresh_merge_refusal(&repo, &root, number) {
+        Ok(None) => {}
+        Ok(Some(reason)) => {
+            return notice_result(&format!("Cannot merge right now: {reason}"), "error");
+        }
+        Err(notice) => return notice,
+    }
+    let args: Vec<String> = [
+        "pr".to_string(),
+        "merge".to_string(),
+        number.to_string(),
+        "--merge".to_string(),
+        format!("--repo={}", repo.slug()),
+    ]
+    .into_iter()
+    .collect();
+    match run_gh(&gh_bin(), &args, Some(&root), timeout) {
+        Ok(_) => {
+            clear_cache(&repo);
+            notice_and_refresh(&format!("Merged {}", row_label("pr", number)), "ok")
+        }
+        Err(GhError::Missing) => notice_result(INSTALL_HINT, "error"),
+        Err(GhError::Failed(message)) => {
+            notice_result(&format!("Merge failed: {message}"), "error")
         }
     }
 }
@@ -1710,6 +1995,8 @@ pub fn execute(command_id: &str, params: &Value) -> Result<Value, (i64, String)>
         }
         "open" => Ok(open_row(params)),
         "checkout" => Ok(checkout_row(params)),
+        "close" => Ok(close_row(params)),
+        "merge" => Ok(merge_row(params)),
         _ => Err((-32602, format!("unknown command: {command_id}"))),
     }
 }
@@ -2070,5 +2357,92 @@ exit 0
         );
         let error = view["error_text"].as_str().unwrap_or("");
         assert!(error.contains("timed out"), "{view}");
+    }
+
+    #[test]
+    fn close_and_merge_timeouts_surface_redacted_error_notices() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("fake-gh");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+case "$1 $2" in
+  "auth status") exit 0 ;;
+  "pr view")
+    printf '%s' '{"state":"OPEN","mergeable":"MERGEABLE","reviewDecision":"APPROVED"}'
+    exit 0 ;;
+  "pr close"|"issue close"|"pr merge")
+    echo 'ghp_TIMEOUTSECRET' >&2
+    sleep 2
+    exit 0 ;;
+esac
+exit 0
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let data = tmp.path().join("data");
+        let _guards = [
+            EnvGuard::set(GH_BIN_ENV, &script.to_string_lossy()),
+            EnvGuard::set(PLUGIN_DATA_DIR_ENV, &data.to_string_lossy()),
+        ];
+        let repo = Repo {
+            host: "github.com".into(),
+            owner: "owner".into(),
+            name: "repo".into(),
+        };
+        save_cache(
+            &repo,
+            false,
+            &CacheRecord {
+                prs: Some(vec![json!({"number": 1, "mergeable": "MERGEABLE"})]),
+                issues: Some(vec![json!({"number": 10})]),
+            },
+        );
+        let root = tmp.path();
+        let params = |action: &str, row_id: &str| {
+            json!({
+                "command_id": action,
+                "args": {
+                    "view_id": "github",
+                    "action_id": action,
+                    "row_id": row_id,
+                    "context": {
+                        "cwd": root.to_string_lossy(),
+                        "repo_root": root.to_string_lossy(),
+                        "remotes": [{ "name": "origin", "url": "https://github.com/owner/repo.git" }]
+                    }
+                }
+            })
+        };
+        let timeout = Duration::from_secs(1);
+        let closed = close_row_with_timeout(&params("close", "pr-1"), timeout);
+        assert_eq!(closed["effects"][0]["type"], "notice");
+        assert_eq!(closed["effects"][0]["tone"], "error");
+        assert_eq!(
+            closed["effects"][0]["text"],
+            "Close failed: gh timed out after 1s"
+        );
+        assert!(
+            !closed.to_string().contains("ghp_TIMEOUTSECRET"),
+            "{closed}"
+        );
+
+        let merged = merge_row_with_timeout(&params("merge", "pr-1"), timeout);
+        assert_eq!(merged["effects"][0]["type"], "notice");
+        assert_eq!(merged["effects"][0]["tone"], "error");
+        assert_eq!(
+            merged["effects"][0]["text"],
+            "Merge failed: gh timed out after 1s"
+        );
+        assert!(
+            !merged.to_string().contains("ghp_TIMEOUTSECRET"),
+            "{merged}"
+        );
     }
 }

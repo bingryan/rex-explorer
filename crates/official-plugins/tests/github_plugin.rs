@@ -90,6 +90,23 @@ case "$1 $2" in
     if [ -n "${FAKE_GH_CHECKOUT_EXIT:-}" ]; then exit "$FAKE_GH_CHECKOUT_EXIT"; fi
     exit 0
     ;;
+  "pr view")
+    if [ -n "${FAKE_GH_VIEW_SLEEP:-}" ]; then sleep "$FAKE_GH_VIEW_SLEEP"; fi
+    if [ -n "${FAKE_GH_VIEW_ERR:-}" ]; then printf '%s' "$FAKE_GH_VIEW_ERR" >&2; fi
+    if [ -n "${FAKE_GH_VIEW_OUT:-}" ]; then printf '%s' "$FAKE_GH_VIEW_OUT"; fi
+    if [ -n "${FAKE_GH_VIEW_EXIT:-}" ]; then exit "$FAKE_GH_VIEW_EXIT"; fi
+    exit 0
+    ;;
+  "pr merge")
+    if [ -n "${FAKE_GH_MERGE_ERR:-}" ]; then printf '%s' "$FAKE_GH_MERGE_ERR" >&2; fi
+    if [ -n "${FAKE_GH_MERGE_EXIT:-}" ]; then exit "$FAKE_GH_MERGE_EXIT"; fi
+    exit 0
+    ;;
+  "pr close"|"issue close")
+    if [ -n "${FAKE_GH_CLOSE_ERR:-}" ]; then printf '%s' "$FAKE_GH_CLOSE_ERR" >&2; fi
+    if [ -n "${FAKE_GH_CLOSE_EXIT:-}" ]; then exit "$FAKE_GH_CLOSE_EXIT"; fi
+    exit 0
+    ;;
 esac
 exit 0
 "#;
@@ -126,6 +143,14 @@ fn fixture() -> Fixture {
         EnvGuard::remove("FAKE_GH_ISSUE_ERR"),
         EnvGuard::remove("FAKE_GH_CHECKOUT_EXIT"),
         EnvGuard::remove("FAKE_GH_CHECKOUT_ERR"),
+        EnvGuard::remove("FAKE_GH_VIEW_OUT"),
+        EnvGuard::remove("FAKE_GH_VIEW_ERR"),
+        EnvGuard::remove("FAKE_GH_VIEW_EXIT"),
+        EnvGuard::remove("FAKE_GH_VIEW_SLEEP"),
+        EnvGuard::remove("FAKE_GH_MERGE_EXIT"),
+        EnvGuard::remove("FAKE_GH_MERGE_ERR"),
+        EnvGuard::remove("FAKE_GH_CLOSE_EXIT"),
+        EnvGuard::remove("FAKE_GH_CLOSE_ERR"),
     ];
     Fixture {
         _guards: guards,
@@ -323,6 +348,7 @@ fn view_groups_prs_and_builds_badges_and_subtitles() {
     assert!(badge_texts(changes).contains(&"Checks pending"));
     assert!(badge_texts(changes).contains(&"Conflicts"));
     let actions = changes["actions"].as_array().unwrap();
+    assert_eq!(actions.len(), 4);
     assert_eq!(actions[0]["id"], "open");
     assert_eq!(actions[0]["key"], "o");
     assert_eq!(actions[1]["id"], "checkout");
@@ -331,6 +357,30 @@ fn view_groups_prs_and_builds_badges_and_subtitles() {
         actions[1]["confirm"]["title"],
         "Check out PR #3 (`feat/changes`) in owner/repo?"
     );
+    assert_eq!(actions[2]["id"], "close");
+    assert_eq!(actions[2]["label"], "Close");
+    assert_eq!(actions[2]["key"], "x");
+    assert_eq!(
+        actions[2]["confirm"]["title"],
+        "Close PR #3 Changes requested with pending checks?"
+    );
+    assert_eq!(
+        actions[2]["confirm"]["detail"],
+        "The PR stays in the repository's closed list."
+    );
+    assert_eq!(actions[2]["confirm"]["danger"], false);
+    assert_eq!(actions[3]["id"], "merge");
+    assert_eq!(actions[3]["label"], "Merge");
+    assert_eq!(actions[3]["key"], "g");
+    assert_eq!(
+        actions[3]["confirm"]["title"],
+        "Merge PR #3 `Changes requested with pending checks` into `main`?"
+    );
+    assert_eq!(
+        actions[3]["confirm"]["detail"],
+        "Runs `gh pr merge --merge` on `owner/repo`. This changes the remote."
+    );
+    assert_eq!(actions[3]["confirm"]["danger"], true);
 
     let approved = row_by_id(&view, "pr-1");
     assert!(badge_texts(approved).contains(&"Approved"));
@@ -387,8 +437,20 @@ fn view_issues_mode_and_mine_toggle_args() {
     assert!(subtitle.ends_with('d'), "{subtitle}");
     assert_eq!(badge_texts(row), ["bug"]);
     let actions = row["actions"].as_array().unwrap();
-    assert_eq!(actions.len(), 1);
+    assert_eq!(actions.len(), 2);
     assert_eq!(actions[0]["id"], "open");
+    assert_eq!(actions[1]["id"], "close");
+    assert_eq!(actions[1]["label"], "Close issue");
+    assert_eq!(actions[1]["key"], "x");
+    assert_eq!(
+        actions[1]["confirm"]["title"],
+        "Close issue #10 Issue with labels?"
+    );
+    assert_eq!(
+        actions[1]["confirm"]["detail"],
+        "The issue stays in the repository's closed list."
+    );
+    assert_eq!(actions[1]["confirm"]["danger"], false);
 
     let log = fs::read_to_string(&fixture.log).unwrap();
     assert!(log.contains("pr list"), "{log}");
@@ -600,20 +662,34 @@ fn init_git_repo(path: &Path) {
     run(&["commit", "-q", "-m", "Initial commit"]);
 }
 
-fn action_params(fixture: &Fixture, action_id: &str, row_id: Option<&str>) -> Value {
+fn action_params_for_origin(
+    fixture: &Fixture,
+    action_id: &str,
+    row_id: Option<&str>,
+    origin: &str,
+) -> Value {
     let mut args = json!({
         "view_id": "github",
         "action_id": action_id,
         "context": {
             "cwd": fixture.repo_root.path().to_string_lossy(),
             "repo_root": fixture.repo_root.path().to_string_lossy(),
-            "remotes": [remote("origin", "https://github.com/owner/repo.git")],
+            "remotes": [remote("origin", origin)],
         }
     });
     if let Some(row_id) = row_id {
         args["row_id"] = json!(row_id);
     }
     json!({ "command_id": action_id, "args": args })
+}
+
+fn action_params(fixture: &Fixture, action_id: &str, row_id: Option<&str>) -> Value {
+    action_params_for_origin(
+        fixture,
+        action_id,
+        row_id,
+        "https://github.com/owner/repo.git",
+    )
 }
 
 fn effect_types(result: &Value) -> Vec<&str> {
@@ -649,6 +725,8 @@ fn view_action_keys_never_collide_with_host_keys() {
     }
     assert!(keys.iter().any(|key| key == "o"));
     assert!(keys.iter().any(|key| key == "c"));
+    assert!(keys.iter().any(|key| key == "x"));
+    assert!(keys.iter().any(|key| key == "g"));
     for key in keys {
         assert!(
             !is_reserved_action_key(&key),
@@ -900,18 +978,21 @@ fn checkout_success_emits_notice_and_refresh_with_repo_flag() {
     let _lock = env_lock();
     let fixture = fixture();
     init_git_repo(fixture.repo_root.path());
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", pr_payload());
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", issue_payload());
+    github::view("github", &github_origin(&fixture)).unwrap();
 
     let result = github::execute(
         "checkout",
-        &action_params(&fixture, "checkout", Some("pr-7")),
+        &action_params(&fixture, "checkout", Some("pr-1")),
     )
     .unwrap();
     assert_eq!(effect_types(&result), ["notice", "refresh"]);
     assert_eq!(result["effects"][0]["tone"], "ok");
-    assert_eq!(result["effects"][0]["text"], "Checked out PR #7");
+    assert_eq!(result["effects"][0]["text"], "Checked out PR #1");
     let log = fs::read_to_string(&fixture.log).unwrap();
     assert!(
-        log.contains("pr checkout 7 --repo=github.com/owner/repo"),
+        log.contains("pr checkout 1 --repo=github.com/owner/repo"),
         "{log}"
     );
 
@@ -931,11 +1012,14 @@ fn checkout_refuses_dirty_tree_and_in_progress_operations() {
     let fixture = fixture();
     let root = fixture.repo_root.path();
     init_git_repo(root);
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", pr_payload());
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", issue_payload());
+    github::view("github", &github_origin(&fixture)).unwrap();
 
     fs::write(root.join("README.md"), "changed\n").unwrap();
     let dirty = github::execute(
         "checkout",
-        &action_params(&fixture, "checkout", Some("pr-9")),
+        &action_params(&fixture, "checkout", Some("pr-1")),
     )
     .unwrap();
     assert_eq!(effect_types(&dirty), ["notice"]);
@@ -963,7 +1047,7 @@ fn checkout_refuses_dirty_tree_and_in_progress_operations() {
     fs::write(root.join(".git/MERGE_HEAD"), "deadbeef\n").unwrap();
     let in_progress = github::execute(
         "checkout",
-        &action_params(&fixture, "checkout", Some("pr-9")),
+        &action_params(&fixture, "checkout", Some("pr-1")),
     )
     .unwrap();
     assert_eq!(effect_types(&in_progress), ["notice"]);
@@ -998,7 +1082,7 @@ fn open_and_checkout_require_host_authentication() {
 
     let checkout = github::execute(
         "checkout",
-        &action_params(&fixture, "checkout", Some("pr-7")),
+        &action_params(&fixture, "checkout", Some("pr-1")),
     )
     .unwrap();
     assert_eq!(effect_types(&checkout), ["notice"]);
@@ -1023,11 +1107,14 @@ fn checkout_refuses_bisect_sequencer_and_non_repository() {
     let _lock = env_lock();
     let fixture = fixture();
     let root = fixture.repo_root.path();
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", pr_payload());
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", issue_payload());
+    github::view("github", &github_origin(&fixture)).unwrap();
 
     // Not a git repository: git rev-parse fails and checkout is refused.
     let not_repo = github::execute(
         "checkout",
-        &action_params(&fixture, "checkout", Some("pr-9")),
+        &action_params(&fixture, "checkout", Some("pr-1")),
     )
     .unwrap();
     assert_eq!(effect_types(&not_repo), ["notice"]);
@@ -1042,7 +1129,7 @@ fn checkout_refuses_bisect_sequencer_and_non_repository() {
     fs::write(root.join(".git/BISECT_LOG"), "deadbeef\n").unwrap();
     let bisect = github::execute(
         "checkout",
-        &action_params(&fixture, "checkout", Some("pr-9")),
+        &action_params(&fixture, "checkout", Some("pr-1")),
     )
     .unwrap();
     let text = bisect["effects"][0]["text"].as_str().unwrap();
@@ -1052,7 +1139,7 @@ fn checkout_refuses_bisect_sequencer_and_non_repository() {
     fs::create_dir_all(root.join(".git/sequencer")).unwrap();
     let sequencer = github::execute(
         "checkout",
-        &action_params(&fixture, "checkout", Some("pr-9")),
+        &action_params(&fixture, "checkout", Some("pr-1")),
     )
     .unwrap();
     let text = sequencer["effects"][0]["text"].as_str().unwrap();
@@ -1070,6 +1157,9 @@ fn checkout_failure_notice_strips_tokens() {
     let _lock = env_lock();
     let fixture = fixture();
     init_git_repo(fixture.repo_root.path());
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", pr_payload());
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", issue_payload());
+    github::view("github", &github_origin(&fixture)).unwrap();
     let _exit = EnvGuard::set("FAKE_GH_CHECKOUT_EXIT", "1");
     let _err = EnvGuard::set("FAKE_GH_CHECKOUT_ERR", "fatal: ghp_CHECKOUTSECRET rejected");
     let result = github::execute(
@@ -1082,6 +1172,417 @@ fn checkout_failure_notice_strips_tokens() {
     assert!(text.contains("Checkout failed"), "{text}");
     assert!(text.contains("[redacted]"), "{text}");
     assert!(!text.contains("ghp_CHECKOUTSECRET"), "{text}");
+}
+
+#[test]
+fn close_pr_and_issue_run_gh_clear_cache_and_refresh() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    init_git_repo(fixture.repo_root.path());
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", pr_payload());
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", issue_payload());
+    github::view("github", &github_origin(&fixture)).unwrap();
+
+    let result = github::execute("close", &action_params(&fixture, "close", Some("pr-1"))).unwrap();
+    assert_eq!(effect_types(&result), ["notice", "refresh"]);
+    assert_eq!(result["effects"][0]["tone"], "ok");
+    assert_eq!(result["effects"][0]["text"], "Closed PR #1");
+    // The close dropped the cached rows; refresh re-populates before the next action.
+    github::view("github", &github_origin(&fixture)).unwrap();
+    let closing =
+        github::execute("close", &action_params(&fixture, "close", Some("issue-10"))).unwrap();
+    assert_eq!(effect_types(&closing), ["notice", "refresh"]);
+    assert_eq!(closing["effects"][0]["tone"], "ok");
+    assert_eq!(closing["effects"][0]["text"], "Closed issue #10");
+
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert!(
+        log.lines()
+            .any(|line| line == "pr close 1 --repo=github.com/owner/repo"),
+        "{log}"
+    );
+    assert!(
+        log.lines()
+            .any(|line| line == "issue close 10 --repo=github.com/owner/repo"),
+        "{log}"
+    );
+    let cache_dir = fixture.data_dir.path().join("cache");
+    assert_eq!(
+        fs::read_dir(&cache_dir).unwrap().count(),
+        0,
+        "successful close drops the repository's cached rows"
+    );
+
+    let unknown = github::execute(
+        "close",
+        &action_params(&fixture, "close", Some("discussion-5")),
+    )
+    .unwrap();
+    assert_eq!(effect_types(&unknown), ["notice"]);
+    assert_eq!(unknown["effects"][0]["text"], "Unknown row");
+}
+
+#[test]
+fn merge_refuses_on_cached_conflict_and_fresh_view_states() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    init_git_repo(fixture.repo_root.path());
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", pr_payload());
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", issue_payload());
+    github::view("github", &github_origin(&fixture)).unwrap();
+
+    // Cached row carries the Conflicts badge (pr-3): refuse before gh runs.
+    let cached = github::execute("merge", &action_params(&fixture, "merge", Some("pr-3"))).unwrap();
+    assert_eq!(effect_types(&cached), ["notice"]);
+    assert_eq!(cached["effects"][0]["tone"], "error");
+    assert_eq!(
+        cached["effects"][0]["text"],
+        "PR has conflicts; resolve them on GitHub first"
+    );
+
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert!(!log.contains("pr merge"), "{log}");
+    assert!(!log.contains("pr view"), "{log}");
+
+    // Fresh view says conflicting.
+    let _conflict = EnvGuard::set(
+        "FAKE_GH_VIEW_OUT",
+        r#"{"state":"OPEN","mergeable":"CONFLICTING","reviewDecision":"APPROVED"}"#,
+    );
+    let fresh = github::execute("merge", &action_params(&fixture, "merge", Some("pr-1"))).unwrap();
+    assert_eq!(effect_types(&fresh), ["notice"]);
+    assert_eq!(
+        fresh["effects"][0]["text"],
+        "Cannot merge right now: PR has conflicts"
+    );
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert!(
+        log.lines().any(|line| {
+            line == "pr view 1 --json state,mergeable,reviewDecision --repo=github.com/owner/repo"
+        }),
+        "{log}"
+    );
+    assert!(!log.contains("pr merge"), "{log}");
+    drop(_conflict);
+
+    // Fresh view says the PR is no longer open.
+    let _merged = EnvGuard::set(
+        "FAKE_GH_VIEW_OUT",
+        r#"{"state":"MERGED","mergeable":"MERGEABLE","reviewDecision":"APPROVED"}"#,
+    );
+    let merged = github::execute("merge", &action_params(&fixture, "merge", Some("pr-1"))).unwrap();
+    assert_eq!(
+        merged["effects"][0]["text"],
+        "Cannot merge right now: PR is already merged"
+    );
+    drop(_merged);
+
+    // Fresh view says mergeability is unknown.
+    let _unknown = EnvGuard::set(
+        "FAKE_GH_VIEW_OUT",
+        r#"{"state":"OPEN","mergeable":"UNKNOWN","reviewDecision":"APPROVED"}"#,
+    );
+    let unknown =
+        github::execute("merge", &action_params(&fixture, "merge", Some("pr-1"))).unwrap();
+    assert_eq!(
+        unknown["effects"][0]["text"],
+        "Cannot merge right now: mergeability is not known yet; try again"
+    );
+    assert!(
+        !fs::read_to_string(&fixture.log)
+            .unwrap()
+            .contains("pr merge"),
+        "refused merges must not invoke gh pr merge"
+    );
+}
+
+#[test]
+fn merge_runs_gh_merge_and_refreshes_when_fresh_state_is_mergeable() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    init_git_repo(fixture.repo_root.path());
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", pr_payload());
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", issue_payload());
+    let _view = EnvGuard::set(
+        "FAKE_GH_VIEW_OUT",
+        r#"{"state":"OPEN","mergeable":"MERGEABLE","reviewDecision":"APPROVED"}"#,
+    );
+    github::view("github", &github_origin(&fixture)).unwrap();
+
+    let result = github::execute("merge", &action_params(&fixture, "merge", Some("pr-1"))).unwrap();
+    assert_eq!(effect_types(&result), ["notice", "refresh"]);
+    assert_eq!(result["effects"][0]["tone"], "ok");
+    assert_eq!(result["effects"][0]["text"], "Merged PR #1");
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert!(
+        log.lines()
+            .any(|line| line == "pr merge 1 --merge --repo=github.com/owner/repo"),
+        "{log}"
+    );
+    assert!(
+        log.contains("pr view 1 --json state,mergeable,reviewDecision"),
+        "{log}"
+    );
+    let cache_dir = fixture.data_dir.path().join("cache");
+    assert_eq!(
+        fs::read_dir(&cache_dir).unwrap().count(),
+        0,
+        "successful merge drops the repository's cached rows"
+    );
+}
+
+#[test]
+fn merge_refuses_issues_and_ignores_local_operations() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    init_git_repo(fixture.repo_root.path());
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", pr_payload());
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", issue_payload());
+    let _view = EnvGuard::set(
+        "FAKE_GH_VIEW_OUT",
+        r#"{"state":"OPEN","mergeable":"MERGEABLE","reviewDecision":"APPROVED"}"#,
+    );
+    github::view("github", &github_origin(&fixture)).unwrap();
+
+    let issue =
+        github::execute("merge", &action_params(&fixture, "merge", Some("issue-10"))).unwrap();
+    assert_eq!(effect_types(&issue), ["notice"]);
+    assert_eq!(issue["effects"][0]["tone"], "error");
+    assert_eq!(
+        issue["effects"][0]["text"],
+        "Merge is only available for pull requests"
+    );
+
+    // Merging does not touch the local tree, so local operation markers do not block it.
+    let root = fixture.repo_root.path();
+    fs::write(root.join(".git/MERGE_HEAD"), "deadbeef\n").unwrap();
+    let merged = github::execute("merge", &action_params(&fixture, "merge", Some("pr-1"))).unwrap();
+    assert_eq!(effect_types(&merged), ["notice", "refresh"]);
+    assert_eq!(merged["effects"][0]["tone"], "ok");
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert!(
+        log.lines()
+            .any(|line| line == "pr merge 1 --merge --repo=github.com/owner/repo"),
+        "{log}"
+    );
+}
+
+#[test]
+fn close_merge_and_checkout_refuse_rows_from_another_repository() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    init_git_repo(fixture.repo_root.path());
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", pr_payload());
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", issue_payload());
+    let _view = EnvGuard::set(
+        "FAKE_GH_VIEW_OUT",
+        r#"{"state":"OPEN","mergeable":"MERGEABLE","reviewDecision":"APPROVED"}"#,
+    );
+    // Cache the rows for owner/repo-a only.
+    let params_a = view_params(
+        &fixture,
+        vec![remote("origin", "https://github.com/owner/repo-a.git")],
+    );
+    github::view("github", &params_a).unwrap();
+
+    // The focused context switched to owner/repo-b; the row ids came from repo-a.
+    let other = "https://github.com/owner/repo-b.git";
+    let cases = [
+        (
+            "close",
+            "pr-1",
+            "PR #1 is not in this repository's view; refresh and try again",
+        ),
+        (
+            "close",
+            "issue-10",
+            "Issue #10 is not in this repository's view; refresh and try again",
+        ),
+        (
+            "merge",
+            "pr-1",
+            "PR #1 is not in this repository's view; refresh and try again",
+        ),
+        (
+            "checkout",
+            "pr-1",
+            "PR #1 is not in this repository's view; refresh and try again",
+        ),
+    ];
+    for (action, row_id, expected) in cases {
+        let result = github::execute(
+            action,
+            &action_params_for_origin(&fixture, action, Some(row_id), other),
+        )
+        .unwrap();
+        assert_eq!(
+            effect_types(&result),
+            ["notice"],
+            "{action} {row_id}: {result}"
+        );
+        assert_eq!(
+            result["effects"][0]["tone"], "warn",
+            "{action} {row_id}: {result}"
+        );
+        assert_eq!(
+            result["effects"][0]["text"], expected,
+            "{action} {row_id}: {result}"
+        );
+    }
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    for forbidden in [
+        "pr close",
+        "issue close",
+        "pr merge",
+        "pr checkout",
+        "pr view",
+    ] {
+        assert!(
+            !log.contains(forbidden),
+            "{forbidden} ran for another repo: {log}"
+        );
+    }
+}
+
+#[test]
+fn merge_refuses_invalid_fresh_view_json_and_slow_preflight() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    init_git_repo(fixture.repo_root.path());
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", pr_payload());
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", issue_payload());
+    github::view("github", &github_origin(&fixture)).unwrap();
+
+    let _garbage = EnvGuard::set("FAKE_GH_VIEW_OUT", "not json");
+    let invalid =
+        github::execute("merge", &action_params(&fixture, "merge", Some("pr-1"))).unwrap();
+    assert_eq!(effect_types(&invalid), ["notice"]);
+    assert_eq!(invalid["effects"][0]["tone"], "error");
+    assert_eq!(
+        invalid["effects"][0]["text"],
+        "Cannot merge right now: gh pr view returned invalid JSON"
+    );
+    drop(_garbage);
+
+    // A preflight slower than the 10 s cap refuses instead of spending the action budget.
+    let _slow = EnvGuard::set("FAKE_GH_VIEW_SLEEP", "11");
+    let started = std::time::Instant::now();
+    let slow = github::execute("merge", &action_params(&fixture, "merge", Some("pr-1"))).unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(13),
+        "merge preflight must be capped: {elapsed:?}"
+    );
+    assert_eq!(effect_types(&slow), ["notice"]);
+    assert_eq!(slow["effects"][0]["tone"], "error");
+    assert_eq!(
+        slow["effects"][0]["text"],
+        "Could not verify the PR's status in time; try again"
+    );
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert!(!log.contains("pr merge"), "{log}");
+}
+
+#[test]
+fn close_and_merge_refuse_missing_rows_and_non_github_remotes() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    init_git_repo(fixture.repo_root.path());
+
+    for action in ["close", "merge", "checkout"] {
+        let no_row = github::execute(action, &action_params(&fixture, action, None)).unwrap();
+        assert_eq!(effect_types(&no_row), ["notice"], "{action}: {no_row}");
+        assert_eq!(no_row["effects"][0]["text"], "No row selected", "{action}");
+    }
+
+    for (action, row_id) in [("close", "pr-1"), ("close", "issue-10"), ("merge", "pr-1")] {
+        let mut params = action_params(&fixture, action, Some(row_id));
+        params["args"]["context"]["remotes"] = json!([]);
+        let non_github = github::execute(action, &params).unwrap();
+        assert_eq!(
+            effect_types(&non_github),
+            ["notice"],
+            "{action}: {non_github}"
+        );
+        assert_eq!(non_github["effects"][0]["tone"], "error", "{action}");
+        assert_eq!(
+            non_github["effects"][0]["text"], "Not a GitHub repository",
+            "{action}"
+        );
+    }
+}
+
+#[test]
+fn close_and_merge_require_host_authentication() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    init_git_repo(fixture.repo_root.path());
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", pr_payload());
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", issue_payload());
+    github::view("github", &github_origin(&fixture)).unwrap();
+    let _auth = EnvGuard::set("FAKE_GH_AUTH_EXIT", "1");
+    fs::write(&fixture.log, "").unwrap();
+
+    for (action, row) in [("close", "pr-1"), ("merge", "pr-1"), ("close", "issue-10")] {
+        let result = github::execute(action, &action_params(&fixture, action, Some(row))).unwrap();
+        assert_eq!(effect_types(&result), ["notice"]);
+        assert_eq!(result["effects"][0]["tone"], "error");
+        assert_eq!(result["effects"][0]["text"], "Run `gh auth login`");
+    }
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert!(!log.contains("pr close"), "{log}");
+    assert!(!log.contains("issue close"), "{log}");
+    assert!(!log.contains("pr merge"), "{log}");
+    assert!(!log.contains("pr view"), "{log}");
+}
+
+#[test]
+fn close_and_merge_failures_surface_redacted_stderr() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    init_git_repo(fixture.repo_root.path());
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", pr_payload());
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", issue_payload());
+    let _view = EnvGuard::set(
+        "FAKE_GH_VIEW_OUT",
+        r#"{"state":"OPEN","mergeable":"MERGEABLE","reviewDecision":"APPROVED"}"#,
+    );
+    github::view("github", &github_origin(&fixture)).unwrap();
+
+    let merge_secret = "ghp_MERGESECRET";
+    let _merge_exit = EnvGuard::set("FAKE_GH_MERGE_EXIT", "1");
+    let _merge_err = EnvGuard::set(
+        "FAKE_GH_MERGE_ERR",
+        format!("merged rejected {merge_secret}"),
+    );
+    let merged = github::execute("merge", &action_params(&fixture, "merge", Some("pr-1"))).unwrap();
+    assert_eq!(effect_types(&merged), ["notice"]);
+    assert_eq!(merged["effects"][0]["tone"], "error");
+    let text = merged["effects"][0]["text"].as_str().unwrap();
+    assert!(text.contains("Merge failed"), "{text}");
+    assert!(!text.contains(merge_secret), "{text}");
+    assert!(!merged.to_string().contains(merge_secret));
+
+    let close_secret = "github_pat_close_SECRET";
+    let _close_exit = EnvGuard::set("FAKE_GH_CLOSE_EXIT", "1");
+    let _close_err = EnvGuard::set(
+        "FAKE_GH_CLOSE_ERR",
+        format!("close rejected {close_secret}"),
+    );
+    let closed = github::execute("close", &action_params(&fixture, "close", Some("pr-1"))).unwrap();
+    assert_eq!(effect_types(&closed), ["notice"]);
+    assert_eq!(closed["effects"][0]["tone"], "error");
+    let text = closed["effects"][0]["text"].as_str().unwrap();
+    assert!(text.contains("Close failed"), "{text}");
+    assert!(!text.contains(close_secret), "{text}");
+    assert!(!closed.to_string().contains(close_secret));
+
+    let issue_closed =
+        github::execute("close", &action_params(&fixture, "close", Some("issue-10"))).unwrap();
+    assert_eq!(effect_types(&issue_closed), ["notice"]);
+    let text = issue_closed["effects"][0]["text"].as_str().unwrap();
+    assert!(text.contains("Close failed"), "{text}");
+    assert!(!text.contains(close_secret), "{text}");
 }
 
 #[test]
