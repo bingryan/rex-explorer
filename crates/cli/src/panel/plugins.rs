@@ -183,14 +183,19 @@ pub fn scan_installed(
 ) -> (Vec<InstalledView>, Vec<InstalledPluginSummary>) {
     let plugins_dir = data_dir.join("plugins");
     let bundled = crate::plugin_cmd::bundled_plugins_dirs();
-    let scanned = crate::plugin_cmd::scan_catalog(&plugins_dir, &bundled);
-    if scanned.is_empty() {
+    if !plugins_dir.is_dir() && bundled.is_empty() {
         return (Vec::new(), Vec::new());
     }
     let Ok(mut db) = Database::open(db_path) else {
         return (Vec::new(), Vec::new());
     };
     if db.migrate().is_err() {
+        return (Vec::new(), Vec::new());
+    }
+    let notes = crate::plugin_cmd::sync_bundled_upgrades(&db, &plugins_dir);
+    crate::plugin_cmd::print_upgrade_notes(&notes, false);
+    let scanned = crate::plugin_cmd::scan_catalog(&plugins_dir, &bundled);
+    if scanned.is_empty() {
         return (Vec::new(), Vec::new());
     }
     let entries = scanned.iter().map(|plugin| plugin.entry.clone()).collect();
@@ -426,10 +431,12 @@ struct HostScan {
 fn scan_host(data_dir: &Path, db_path: &Path) -> Result<HostScan, String> {
     let plugins_dir = data_dir.join("plugins");
     let bundled = crate::plugin_cmd::bundled_plugins_dirs();
-    let scanned = crate::plugin_cmd::scan_catalog(&plugins_dir, &bundled);
-    let empty = scanned.is_empty();
     let mut db = Database::open(db_path).map_err(|error| error.to_string())?;
     db.migrate().map_err(|error| error.to_string())?;
+    let notes = crate::plugin_cmd::sync_bundled_upgrades(&db, &plugins_dir);
+    crate::plugin_cmd::print_upgrade_notes(&notes, false);
+    let scanned = crate::plugin_cmd::scan_catalog(&plugins_dir, &bundled);
+    let empty = scanned.is_empty();
     let entries = scanned.iter().map(|plugin| plugin.entry.clone()).collect();
     let synced = crate::plugin_cmd::sync_plugins(&db, entries).map_err(|e| e.to_string())?;
     let mut enabled_list: Vec<String> = synced

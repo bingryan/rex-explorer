@@ -427,12 +427,12 @@ fn table_output_smoke() {
     let lines: Vec<&str> = list.stdout.lines().collect();
     assert_eq!(lines.len(), 2, "one line per plugin: {:?}", list.stdout);
     assert!(
-        lines[0].starts_with("broken  -  invalid  disabled")
+        lines[0].starts_with("broken  -  invalid  disabled  user")
             && lines[0].contains("incompatible api_version"),
         "invalid line: {:?}",
         lines[0]
     );
-    assert_eq!(lines[1], "docker  0.1.0  valid  enabled");
+    assert_eq!(lines[1], "docker  0.1.0  valid  enabled  user");
 
     let info = run(home.path(), &["plugin", "info", "docker"]);
     assert!(info.success, "table info exits 0: {}", info.stderr);
@@ -1549,3 +1549,488 @@ fn info_marks_unapproved_env_names_and_enable_json_includes_approved() {
         })
     );
 }
+
+fn write_bundled_plugin(base: &Path, dir: &str, toml: &str) -> PathBuf {
+    let dir = base.join(dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("plugin.toml"), toml).unwrap();
+    dir
+}
+
+fn manifest_with_version(id: &str, version: &str) -> String {
+    valid_manifest(id).replace("version = \"0.1.0\"", &format!("version = \"{version}\""))
+}
+
+fn manifest_with_env(id: &str, version: &str, envs: &[&str]) -> String {
+    let names = envs
+        .iter()
+        .map(|name| format!("\"{name}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "env_passthrough = [{names}]\n{}",
+        manifest_with_version(id, version)
+    )
+}
+
+fn upgrade_backups(home: &Path, id: &str) -> Vec<PathBuf> {
+    let prefix = format!("{id}.upgraded-");
+    let Ok(entries) = std::fs::read_dir(plugins_root(home)) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(&prefix))
+        })
+        .collect()
+}
+
+fn staging_leftovers(home: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(plugins_root(home)) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    name.starts_with(".upgrading-") || name.starts_with(".installing-")
+                })
+        })
+        .collect()
+}
+
+#[test]
+fn list_upgrades_bundled_plugin_over_stale_user_copy() {
+    let home = tempfile::tempdir().unwrap();
+    let bundled = tempfile::tempdir().unwrap();
+    let bundled_dir = write_bundled_plugin(
+        bundled.path(),
+        "github",
+        &manifest_with_version("github", "0.2.0"),
+    );
+    std::fs::write(bundled_dir.join("new-file.txt"), "from 0.2.0").unwrap();
+    write_plugin(
+        home.path(),
+        "github",
+        &manifest_with_version("github", "0.1.0"),
+    );
+    let user_dir = plugins_root(home.path()).join("github");
+    std::fs::write(user_dir.join("user-note.txt"), "keep me").unwrap();
+    let env = [(
+        "REX_EXPLORER_BUNDLED_PLUGINS_DIR",
+        bundled.path().to_str().unwrap(),
+    )];
+
+    // Seed the database at the stale version without upgrading.
+    let seeded = run_with_env(
+        home.path(),
+        &["plugin", "list", "--no-sync", "--format", "json"],
+        &env,
+    );
+    assert!(seeded.success, "seeded list: {}", seeded.stderr);
+    let seeded_json = parse_json(&seeded);
+    let entry = find_entry(&seeded_json, "github");
+    assert_eq!(entry["version"], "0.1.0");
+    assert_eq!(entry["origin"], "user");
+    assert!(upgrade_backups(home.path(), "github").is_empty());
+
+    let out = run_with_env(home.path(), &["plugin", "list", "--format", "json"], &env);
+    assert!(out.success, "list: {}", out.stderr);
+    let list = parse_json(&out);
+    let entry = find_entry(&list, "github");
+    assert_eq!(entry["version"], "0.2.0");
+    assert_eq!(entry["origin"], "bundled-over-user");
+    assert_eq!(
+        entry["manifest_path"],
+        user_dir.join("plugin.toml").display().to_string()
+    );
+    assert!(
+        out.stderr.contains("upgraded plugin github 0.1.0 -> 0.2.0"),
+        "stderr: {}",
+        out.stderr
+    );
+    assert!(
+        std::fs::read_to_string(user_dir.join("plugin.toml"))
+            .unwrap()
+            .contains("version = \"0.2.0\"")
+    );
+    assert_eq!(
+        std::fs::read_to_string(user_dir.join("new-file.txt")).unwrap(),
+        "from 0.2.0"
+    );
+
+    let backups = upgrade_backups(home.path(), "github");
+    assert_eq!(backups.len(), 1, "one rollback copy: {backups:?}");
+    assert_eq!(
+        std::fs::read_to_string(backups[0].join("user-note.txt")).unwrap(),
+        "keep me"
+    );
+    assert!(
+        std::fs::read_to_string(backups[0].join("plugin.toml"))
+            .unwrap()
+            .contains("version = \"0.1.0\"")
+    );
+    assert!(staging_leftovers(home.path()).is_empty());
+
+    let db = rex_explorer_storage::Database::open(&db_path(home.path())).unwrap();
+    let record = db.plugin_repo().get("github").unwrap().expect("record");
+    assert_eq!(record.version, "0.2.0");
+
+    // A second run is a no-op: no new backup and no upgrade notice.
+    let again = run_with_env(home.path(), &["plugin", "list", "--format", "json"], &env);
+    assert!(again.success, "second list: {}", again.stderr);
+    let again_json = parse_json(&again);
+    let entry = find_entry(&again_json, "github");
+    assert_eq!(entry["version"], "0.2.0");
+    assert_eq!(entry["origin"], "bundled-over-user");
+    assert!(
+        !again.stderr.contains("upgraded plugin"),
+        "{}",
+        again.stderr
+    );
+    assert_eq!(upgrade_backups(home.path(), "github").len(), 1);
+}
+
+#[test]
+fn list_upgrade_reapproves_changed_env_passthrough() {
+    let home = tempfile::tempdir().unwrap();
+    let bundled = tempfile::tempdir().unwrap();
+    write_bundled_plugin(
+        bundled.path(),
+        "github",
+        &manifest_with_env("github", "0.2.0", &["NEW_TOKEN"]),
+    );
+    write_plugin(
+        home.path(),
+        "github",
+        &manifest_with_env("github", "0.1.0", &["OLD_TOKEN"]),
+    );
+    let env = [(
+        "REX_EXPLORER_BUNDLED_PLUGINS_DIR",
+        bundled.path().to_str().unwrap(),
+    )];
+    let seeded = run_with_env(
+        home.path(),
+        &["plugin", "list", "--no-sync", "--format", "json"],
+        &env,
+    );
+    assert!(seeded.success, "seeded list: {}", seeded.stderr);
+    {
+        let db = rex_explorer_storage::Database::open(&db_path(home.path())).unwrap();
+        db.plugin_settings_repo()
+            .set("github", "env_passthrough_approved", r#"["OLD_TOKEN"]"#)
+            .unwrap();
+    }
+
+    let out = run_with_env(home.path(), &["plugin", "list", "--format", "json"], &env);
+    assert!(out.success, "list: {}", out.stderr);
+    assert!(
+        out.stderr.contains("env_passthrough changed"),
+        "stderr: {}",
+        out.stderr
+    );
+    assert!(out.stderr.contains("NEW_TOKEN"), "stderr: {}", out.stderr);
+    let db = rex_explorer_storage::Database::open(&db_path(home.path())).unwrap();
+    let raw = db
+        .plugin_settings_repo()
+        .get("github", "env_passthrough_approved")
+        .unwrap()
+        .expect("approved recorded");
+    assert_eq!(
+        serde_json::from_str::<Vec<String>>(&raw).unwrap(),
+        ["NEW_TOKEN"]
+    );
+}
+
+#[test]
+fn list_upgrade_with_unchanged_env_passthrough_has_no_env_notice() {
+    let home = tempfile::tempdir().unwrap();
+    let bundled = tempfile::tempdir().unwrap();
+    write_bundled_plugin(
+        bundled.path(),
+        "github",
+        &manifest_with_env("github", "0.2.0", &["GH_TOKEN"]),
+    );
+    write_plugin(
+        home.path(),
+        "github",
+        &manifest_with_env("github", "0.1.0", &["GH_TOKEN"]),
+    );
+    let env = [(
+        "REX_EXPLORER_BUNDLED_PLUGINS_DIR",
+        bundled.path().to_str().unwrap(),
+    )];
+    let seeded = run_with_env(
+        home.path(),
+        &["plugin", "list", "--no-sync", "--format", "json"],
+        &env,
+    );
+    assert!(seeded.success, "seeded list: {}", seeded.stderr);
+    {
+        let db = rex_explorer_storage::Database::open(&db_path(home.path())).unwrap();
+        db.plugin_settings_repo()
+            .set("github", "env_passthrough_approved", r#"["GH_TOKEN"]"#)
+            .unwrap();
+    }
+
+    let out = run_with_env(home.path(), &["plugin", "list", "--format", "json"], &env);
+    assert!(out.success, "list: {}", out.stderr);
+    assert!(
+        out.stderr.contains("upgraded plugin github"),
+        "{}",
+        out.stderr
+    );
+    assert!(
+        !out.stderr.contains("env_passthrough"),
+        "unchanged env must not produce a notice: {}",
+        out.stderr
+    );
+    let list = parse_json(&out);
+    let entry = find_entry(&list, "github");
+    assert_eq!(entry["version"], "0.2.0");
+}
+
+#[test]
+fn list_leaves_equal_version_user_copy_untouched() {
+    let home = tempfile::tempdir().unwrap();
+    let bundled = tempfile::tempdir().unwrap();
+    write_bundled_plugin(
+        bundled.path(),
+        "github",
+        &manifest_with_version("github", "0.1.0"),
+    );
+    write_plugin(
+        home.path(),
+        "github",
+        &manifest_with_version("github", "0.1.0"),
+    );
+    let user_dir = plugins_root(home.path()).join("github");
+    std::fs::write(user_dir.join("user-note.txt"), "keep me").unwrap();
+    let manifest_path = user_dir.join("plugin.toml");
+    let before = std::fs::metadata(&manifest_path)
+        .unwrap()
+        .modified()
+        .unwrap();
+    let env = [(
+        "REX_EXPLORER_BUNDLED_PLUGINS_DIR",
+        bundled.path().to_str().unwrap(),
+    )];
+
+    let out = run_with_env(home.path(), &["plugin", "list", "--format", "json"], &env);
+    assert!(out.success, "list: {}", out.stderr);
+    let list = parse_json(&out);
+    let entry = find_entry(&list, "github");
+    assert_eq!(entry["version"], "0.1.0");
+    assert_eq!(entry["origin"], "user");
+    assert_eq!(
+        std::fs::metadata(&manifest_path)
+            .unwrap()
+            .modified()
+            .unwrap(),
+        before,
+        "equal version must not rewrite the manifest"
+    );
+    assert_eq!(
+        std::fs::read_to_string(user_dir.join("user-note.txt")).unwrap(),
+        "keep me"
+    );
+    assert!(upgrade_backups(home.path(), "github").is_empty());
+    assert!(staging_leftovers(home.path()).is_empty());
+    assert!(!out.stderr.contains("upgraded plugin"), "{}", out.stderr);
+}
+
+#[test]
+fn list_leaves_newer_user_copy_untouched() {
+    let home = tempfile::tempdir().unwrap();
+    let bundled = tempfile::tempdir().unwrap();
+    write_bundled_plugin(
+        bundled.path(),
+        "github",
+        &manifest_with_version("github", "0.2.0"),
+    );
+    write_plugin(
+        home.path(),
+        "github",
+        &manifest_with_version("github", "0.3.0"),
+    );
+    let user_dir = plugins_root(home.path()).join("github");
+    std::fs::write(user_dir.join("user-note.txt"), "keep me").unwrap();
+    let env = [(
+        "REX_EXPLORER_BUNDLED_PLUGINS_DIR",
+        bundled.path().to_str().unwrap(),
+    )];
+
+    let out = run_with_env(home.path(), &["plugin", "list", "--format", "json"], &env);
+    assert!(out.success, "list: {}", out.stderr);
+    let list = parse_json(&out);
+    let entry = find_entry(&list, "github");
+    assert_eq!(entry["version"], "0.3.0");
+    assert_eq!(entry["origin"], "user");
+    assert_eq!(
+        std::fs::read_to_string(user_dir.join("user-note.txt")).unwrap(),
+        "keep me"
+    );
+    assert!(upgrade_backups(home.path(), "github").is_empty());
+    assert!(!out.stderr.contains("upgraded plugin"), "{}", out.stderr);
+}
+
+#[test]
+fn list_leaves_invalid_user_manifest_untouched_with_note() {
+    let home = tempfile::tempdir().unwrap();
+    let bundled = tempfile::tempdir().unwrap();
+    write_bundled_plugin(
+        bundled.path(),
+        "github",
+        &manifest_with_version("github", "0.2.0"),
+    );
+    let manifest_path = write_plugin(home.path(), "github", &incompatible_manifest("github"));
+    let before = std::fs::read_to_string(&manifest_path).unwrap();
+    let env = [(
+        "REX_EXPLORER_BUNDLED_PLUGINS_DIR",
+        bundled.path().to_str().unwrap(),
+    )];
+
+    let out = run_with_env(home.path(), &["plugin", "list", "--format", "json"], &env);
+    assert!(out.success, "list: {}", out.stderr);
+    assert!(
+        out.stderr
+            .contains("skipped plugin github: user manifest is invalid"),
+        "stderr: {}",
+        out.stderr
+    );
+    let list = parse_json(&out);
+    let entry = find_entry(&list, "github");
+    assert_eq!(entry["status"], "invalid");
+    assert_eq!(std::fs::read_to_string(&manifest_path).unwrap(), before);
+    assert!(upgrade_backups(home.path(), "github").is_empty());
+    assert!(staging_leftovers(home.path()).is_empty());
+}
+
+#[test]
+fn list_leaves_third_party_user_plugin_untouched() {
+    let home = tempfile::tempdir().unwrap();
+    let bundled = tempfile::tempdir().unwrap();
+    write_bundled_plugin(
+        bundled.path(),
+        "github",
+        &manifest_with_version("github", "0.2.0"),
+    );
+    write_plugin(home.path(), "docker", &valid_manifest("docker"));
+    let docker_dir = plugins_root(home.path()).join("docker");
+    std::fs::write(docker_dir.join("user-note.txt"), "keep me").unwrap();
+    let env = [(
+        "REX_EXPLORER_BUNDLED_PLUGINS_DIR",
+        bundled.path().to_str().unwrap(),
+    )];
+
+    let out = run_with_env(home.path(), &["plugin", "list", "--format", "json"], &env);
+    assert!(out.success, "list: {}", out.stderr);
+    let list = parse_json(&out);
+    let docker = find_entry(&list, "docker");
+    assert_eq!(docker["version"], "0.1.0");
+    assert_eq!(docker["origin"], "user");
+    assert_eq!(
+        std::fs::read_to_string(docker_dir.join("user-note.txt")).unwrap(),
+        "keep me"
+    );
+    assert!(upgrade_backups(home.path(), "docker").is_empty());
+    assert_eq!(find_entry(&list, "github")["origin"], "bundled");
+}
+
+#[test]
+fn plugin_list_no_sync_flag_and_env_skip_upgrade() {
+    let home = tempfile::tempdir().unwrap();
+    let bundled = tempfile::tempdir().unwrap();
+    write_bundled_plugin(
+        bundled.path(),
+        "github",
+        &manifest_with_version("github", "0.2.0"),
+    );
+    write_plugin(
+        home.path(),
+        "github",
+        &manifest_with_version("github", "0.1.0"),
+    );
+    let env = [(
+        "REX_EXPLORER_BUNDLED_PLUGINS_DIR",
+        bundled.path().to_str().unwrap(),
+    )];
+
+    let no_sync = run_with_env(
+        home.path(),
+        &["plugin", "list", "--no-sync", "--format", "json"],
+        &env,
+    );
+    assert!(no_sync.success, "no-sync list: {}", no_sync.stderr);
+    let no_sync_json = parse_json(&no_sync);
+    let entry = find_entry(&no_sync_json, "github");
+    assert_eq!(entry["version"], "0.1.0");
+    assert_eq!(entry["origin"], "user");
+    assert!(!no_sync.stderr.contains("upgraded plugin"));
+    assert!(upgrade_backups(home.path(), "github").is_empty());
+
+    let env_skip = run_with_env(
+        home.path(),
+        &["plugin", "list", "--format", "json"],
+        &[
+            (
+                "REX_EXPLORER_BUNDLED_PLUGINS_DIR",
+                bundled.path().to_str().unwrap(),
+            ),
+            ("REX_EXPLORER_PLUGIN_NO_SYNC", "1"),
+        ],
+    );
+    assert!(env_skip.success, "env-skip list: {}", env_skip.stderr);
+    let env_skip_json = parse_json(&env_skip);
+    let entry = find_entry(&env_skip_json, "github");
+    assert_eq!(entry["version"], "0.1.0");
+    assert!(!env_skip.stderr.contains("upgraded plugin"));
+    assert!(upgrade_backups(home.path(), "github").is_empty());
+
+    let out = run_with_env(home.path(), &["plugin", "list", "--format", "json"], &env);
+    assert!(out.success, "normal list: {}", out.stderr);
+    let list = parse_json(&out);
+    let entry = find_entry(&list, "github");
+    assert_eq!(entry["version"], "0.2.0");
+    assert_eq!(entry["origin"], "bundled-over-user");
+    assert_eq!(upgrade_backups(home.path(), "github").len(), 1);
+}
+
+#[test]
+fn plugin_info_triggers_bundled_upgrade() {
+    let home = tempfile::tempdir().unwrap();
+    let bundled = tempfile::tempdir().unwrap();
+    write_bundled_plugin(
+        bundled.path(),
+        "github",
+        &manifest_with_version("github", "0.2.0"),
+    );
+    write_plugin(
+        home.path(),
+        "github",
+        &manifest_with_version("github", "0.1.0"),
+    );
+    let env = [(
+        "REX_EXPLORER_BUNDLED_PLUGINS_DIR",
+        bundled.path().to_str().unwrap(),
+    )];
+
+    let out = run_with_env(
+        home.path(),
+        &["plugin", "info", "github", "--format", "json"],
+        &env,
+    );
+    assert!(out.success, "info: {}", out.stderr);
+    let value = parse_json(&out);
+    assert_eq!(value["version"], "0.2.0");
+    assert!(out.stderr.contains("upgraded plugin github 0.1.0 -> 0.2.0"));
+    assert_eq!(upgrade_backups(home.path(), "github").len(), 1);
+}
+

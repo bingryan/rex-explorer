@@ -890,6 +890,7 @@ command = "rex-explorer-plugin-docker"
             "id",
             "manifest_path",
             "name",
+            "origin",
             "status",
             "version",
         ],
@@ -899,6 +900,7 @@ command = "rex-explorer-plugin-docker"
     assert!(entry["manifest_path"].is_string());
     assert!(entry["status"].is_string());
     assert!(entry["enabled"].is_boolean());
+    assert_eq!(entry["origin"], "user");
 
     let disabled = run_json(
         home.path(),

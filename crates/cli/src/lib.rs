@@ -48,7 +48,11 @@ pub enum Format {
 #[derive(Subcommand)]
 pub enum PluginCommands {
     /// List discovered plugins
-    List,
+    List {
+        /// Skip automatic upgrades of user copies from newer bundled plugins
+        #[arg(long)]
+        no_sync: bool,
+    },
     /// Show details for one plugin
     Info { id: String },
     /// Validate a plugin manifest file or directory

@@ -1,4 +1,6 @@
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::Result;
 use rex_explorer_plugin_api::manifest::{
@@ -12,11 +14,30 @@ use crate::{Format, PluginCommands};
 /// Environment override for bundled plugin directories (path-list separated).
 pub const BUNDLED_PLUGINS_DIR_ENV: &str = "REX_EXPLORER_BUNDLED_PLUGINS_DIR";
 
+/// Environment opt-out from automatic bundled plugin upgrades.
+pub const PLUGIN_NO_SYNC_ENV: &str = "REX_EXPLORER_PLUGIN_NO_SYNC";
+
+const SYNC_LOCK_FILE: &str = ".sync.lock";
+const SYNC_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Where a discovered plugin directory came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum PluginOrigin {
     User,
     Bundled,
+    /// A user copy that was automatically replaced by a newer bundled copy.
+    BundledOverUser,
+}
+
+impl PluginOrigin {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Bundled => "bundled",
+            Self::BundledOverUser => "bundled-over-user",
+        }
+    }
 }
 
 /// A scanned plugin directory with its resolved location and origin.
@@ -39,6 +60,7 @@ pub struct PluginListEntry {
     pub version: Option<String>,
     pub api_version: Option<String>,
     pub error: Option<String>,
+    pub origin: PluginOrigin,
 }
 
 /// `plugin info` JSON output (locked shape).
@@ -135,7 +157,7 @@ fn scan_one_dir(plugins_dir: &Path, origin: PluginOrigin) -> Vec<ScannedPlugin> 
         .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
         .filter_map(|e| {
             let name = e.file_name().into_string().ok()?;
-            if name.starts_with('.') {
+            if name.starts_with('.') || is_upgrade_backup_name(&name) {
                 return None;
             }
             Some((name, e.path()))
@@ -160,6 +182,7 @@ fn scan_one_dir(plugins_dir: &Path, origin: PluginOrigin) -> Vec<ScannedPlugin> 
                     version: Some(manifest.plugin.version),
                     api_version: Some(manifest.plugin.api_version),
                     error: None,
+                    origin,
                 },
                 Err(err) => PluginListEntry {
                     id: dir_name.clone(),
@@ -170,6 +193,7 @@ fn scan_one_dir(plugins_dir: &Path, origin: PluginOrigin) -> Vec<ScannedPlugin> 
                     version: None,
                     api_version: None,
                     error: Some(err.to_string()),
+                    origin,
                 },
             };
             Some(ScannedPlugin {
@@ -187,6 +211,7 @@ fn scan_one_dir(plugins_dir: &Path, origin: PluginOrigin) -> Vec<ScannedPlugin> 
 /// ones. Results are sorted by immediate directory name.
 pub fn scan_catalog(plugins_dir: &Path, bundled_dirs: &[PathBuf]) -> Vec<ScannedPlugin> {
     let mut scanned: Vec<ScannedPlugin> = Vec::new();
+    let mut bundled_versions: BTreeMap<String, String> = BTreeMap::new();
     let mut sources: Vec<(&Path, PluginOrigin)> = bundled_dirs
         .iter()
         .map(|dir| (dir.as_path(), PluginOrigin::Bundled))
@@ -195,6 +220,12 @@ pub fn scan_catalog(plugins_dir: &Path, bundled_dirs: &[PathBuf]) -> Vec<Scanned
 
     for (dir, origin) in sources {
         for plugin in scan_one_dir(dir, origin) {
+            if origin == PluginOrigin::Bundled
+                && plugin.entry.status == "valid"
+                && let Some(version) = &plugin.entry.version
+            {
+                bundled_versions.insert(plugin.entry.id.clone(), version.clone());
+            }
             if let Some(existing) = scanned
                 .iter_mut()
                 .find(|existing| existing.entry.id == plugin.entry.id)
@@ -205,13 +236,30 @@ pub fn scan_catalog(plugins_dir: &Path, bundled_dirs: &[PathBuf]) -> Vec<Scanned
             }
         }
     }
+    for plugin in &mut scanned {
+        if plugin.origin == PluginOrigin::User
+            && plugin.entry.status == "valid"
+            && let Some(version) = plugin.entry.version.as_deref()
+            && bundled_versions
+                .get(&plugin.entry.id)
+                .is_some_and(|bundled| bundled == version)
+            && upgrade_backup_exists(plugins_dir, &plugin.entry.id)
+        {
+            plugin.origin = PluginOrigin::BundledOverUser;
+            plugin.entry.origin = PluginOrigin::BundledOverUser;
+        }
+    }
     scanned.sort_by(|a, b| {
         a.dir_name
             .cmp(&b.dir_name)
             .then_with(|| a.entry.id.cmp(&b.entry.id))
             .then_with(|| match (a.origin, b.origin) {
-                (PluginOrigin::User, PluginOrigin::Bundled) => std::cmp::Ordering::Less,
-                (PluginOrigin::Bundled, PluginOrigin::User) => std::cmp::Ordering::Greater,
+                (PluginOrigin::User | PluginOrigin::BundledOverUser, PluginOrigin::Bundled) => {
+                    std::cmp::Ordering::Less
+                }
+                (PluginOrigin::Bundled, PluginOrigin::User | PluginOrigin::BundledOverUser) => {
+                    std::cmp::Ordering::Greater
+                }
                 _ => std::cmp::Ordering::Equal,
             })
     });
@@ -228,8 +276,316 @@ pub fn scan(plugins_dir: &Path) -> Vec<PluginListEntry> {
     catalog_entries(scan_catalog(plugins_dir, &[]))
 }
 
-fn scan_all_entries(plugins_dir: &Path) -> Vec<PluginListEntry> {
+pub(crate) fn scan_all_entries(plugins_dir: &Path) -> Vec<PluginListEntry> {
     catalog_entries(scan_catalog(plugins_dir, &bundled_plugins_dirs()))
+}
+
+/// Whether a directory name is one of the `<id>.upgraded-<timestamp>` copies
+/// kept beside a replaced user plugin. They are rollback copies, not plugins.
+fn is_upgrade_backup_name(name: &str) -> bool {
+    let Some((prefix, suffix)) = name.rsplit_once(".upgraded-") else {
+        return false;
+    };
+    !prefix.is_empty()
+        && !suffix.is_empty()
+        && suffix
+            .split('-')
+            .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn upgrade_backup_exists(plugins_dir: &Path, id: &str) -> bool {
+    let prefix = format!("{id}.upgraded-");
+    let Ok(entries) = std::fs::read_dir(plugins_dir) else {
+        return false;
+    };
+    entries.filter_map(|entry| entry.ok()).any(|entry| {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return false;
+        };
+        name.starts_with(&prefix) && is_upgrade_backup_name(name)
+    })
+}
+
+/// One notice produced by [`sync_bundled_upgrades`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpgradeNote {
+    Upgraded {
+        id: String,
+        from: String,
+        to: String,
+        backup: PathBuf,
+    },
+    EnvPassthroughApproved {
+        id: String,
+        names: Vec<String>,
+    },
+    Skipped {
+        id: String,
+        reason: String,
+    },
+}
+
+impl UpgradeNote {
+    pub fn is_skipped(&self) -> bool {
+        matches!(self, Self::Skipped { .. })
+    }
+}
+
+impl std::fmt::Display for UpgradeNote {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Upgraded {
+                id,
+                from,
+                to,
+                backup,
+            } => write!(
+                f,
+                "upgraded plugin {id} {from} -> {to} (previous copy kept at {})",
+                backup.display()
+            ),
+            Self::EnvPassthroughApproved { id, names } => {
+                if names.is_empty() {
+                    write!(f, "plugin {id} env_passthrough changed; approved: (none)")
+                } else {
+                    write!(
+                        f,
+                        "plugin {id} env_passthrough changed; approved: {}",
+                        names.join(", ")
+                    )
+                }
+            }
+            Self::Skipped { id, reason } => write!(f, "skipped plugin {id}: {reason}"),
+        }
+    }
+}
+
+fn plugin_sync_disabled_by_env() -> bool {
+    std::env::var(PLUGIN_NO_SYNC_ENV)
+        .ok()
+        .is_some_and(|value| !value.is_empty() && value != "0")
+}
+
+/// Print sync notes. Skipped notes repeat on every scan, so callers that run
+/// frequently (the panel) pass `include_skipped = false`.
+pub(crate) fn print_upgrade_notes(notes: &[UpgradeNote], include_skipped: bool) {
+    for note in notes {
+        if include_skipped || !note.is_skipped() {
+            eprintln!("{note}");
+        }
+    }
+}
+
+fn semver_part(part: &str) -> Option<u64> {
+    if part.is_empty() || !part.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    part.parse().ok()
+}
+
+fn parse_semver(version: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = version.split('.');
+    let major = semver_part(parts.next()?)?;
+    let minor = semver_part(parts.next()?)?;
+    let patch = semver_part(parts.next()?)?;
+    parts.next().is_none().then_some((major, minor, patch))
+}
+
+fn bundled_plugins_by_id(dirs: &[PathBuf]) -> BTreeMap<String, ScannedPlugin> {
+    let mut map = BTreeMap::new();
+    for dir in dirs {
+        for plugin in scan_one_dir(dir, PluginOrigin::Bundled) {
+            map.insert(plugin.entry.id.clone(), plugin);
+        }
+    }
+    map
+}
+
+fn user_plugins_by_id(plugins_dir: &Path) -> BTreeMap<String, ScannedPlugin> {
+    let mut map = BTreeMap::new();
+    for plugin in scan_one_dir(plugins_dir, PluginOrigin::User) {
+        map.insert(plugin.entry.id.clone(), plugin);
+    }
+    map
+}
+
+fn upgrade_backup_path(plugins_dir: &Path, id: &str) -> PathBuf {
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    let mut candidate = plugins_dir.join(format!("{id}.upgraded-{timestamp}"));
+    let mut suffix = 1u32;
+    while candidate.exists() {
+        candidate = plugins_dir.join(format!("{id}.upgraded-{timestamp}-{suffix}"));
+        suffix += 1;
+    }
+    candidate
+}
+
+/// Move `destination` aside to `backup`, then move `staging` into
+/// `destination`. If the second rename fails, restore the old copy so the
+/// plugin id is never missing.
+fn swap_staged_into_place_with(
+    staging: &Path,
+    destination: &Path,
+    backup: &Path,
+    rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    rename(destination, backup)?;
+    if let Err(error) = rename(staging, destination) {
+        if let Err(restore_error) = rename(backup, destination) {
+            return Err(std::io::Error::new(
+                error.kind(),
+                format!(
+                    "could not move {} into place: {error}; restoring {} failed: {restore_error}",
+                    staging.display(),
+                    backup.display()
+                ),
+            ));
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn same_env_set(left: &[String], right: &[String]) -> bool {
+    let left: HashSet<&str> = left.iter().map(String::as_str).collect();
+    let right: HashSet<&str> = right.iter().map(String::as_str).collect();
+    left == right
+}
+
+/// Upgrade user plugin copies when the matching bundled plugin has a newer
+/// manifest version. Third-party plugins and copies whose manifest is invalid
+/// are never touched; equal or newer user copies are left alone. The previous
+/// user copy is kept as `<id>.upgraded-<timestamp>` for rollback.
+///
+/// Returns the notices for the caller; the sync itself is serialized with an
+/// flock in `plugins_dir` so concurrent invocations wait and then no-op.
+pub fn sync_bundled_upgrades(db: &Database, plugins_dir: &Path) -> Vec<UpgradeNote> {
+    if plugin_sync_disabled_by_env() || !plugins_dir.is_dir() {
+        return Vec::new();
+    }
+    let bundled_dirs = bundled_plugins_dirs();
+    if bundled_dirs.is_empty() {
+        return Vec::new();
+    }
+    let lock_path = plugins_dir.join(SYNC_LOCK_FILE);
+    let Ok(_lock) = crate::lock::acquire(&lock_path, SYNC_LOCK_TIMEOUT) else {
+        return Vec::new();
+    };
+    let Ok(canonical_plugins) = std::fs::canonicalize(plugins_dir) else {
+        return Vec::new();
+    };
+    let bundled = bundled_plugins_by_id(&bundled_dirs);
+    let user = user_plugins_by_id(plugins_dir);
+    let mut notes = Vec::new();
+    for (id, bundled_plugin) in &bundled {
+        let Some(user_plugin) = user.get(id) else {
+            continue;
+        };
+        if user_plugin.entry.status != "valid" {
+            notes.push(UpgradeNote::Skipped {
+                id: id.clone(),
+                reason: "user manifest is invalid".to_string(),
+            });
+            continue;
+        }
+        if bundled_plugin.entry.status != "valid" {
+            notes.push(UpgradeNote::Skipped {
+                id: id.clone(),
+                reason: "bundled manifest is invalid".to_string(),
+            });
+            continue;
+        }
+        let bundled_version_text = bundled_plugin.entry.version.as_deref().unwrap_or("");
+        let user_version_text = user_plugin.entry.version.as_deref().unwrap_or("");
+        let Some(bundled_version) = parse_semver(bundled_version_text) else {
+            notes.push(UpgradeNote::Skipped {
+                id: id.clone(),
+                reason: format!("bundled version is not semver: {bundled_version_text}"),
+            });
+            continue;
+        };
+        let Some(user_version) = parse_semver(user_version_text) else {
+            notes.push(UpgradeNote::Skipped {
+                id: id.clone(),
+                reason: format!("user version is not semver: {user_version_text}"),
+            });
+            continue;
+        };
+        if bundled_version <= user_version {
+            continue;
+        }
+        let Ok(manifest) = validate_manifest_file(Path::new(&bundled_plugin.entry.manifest_path))
+        else {
+            notes.push(UpgradeNote::Skipped {
+                id: id.clone(),
+                reason: "bundled manifest could not be read".to_string(),
+            });
+            continue;
+        };
+        let Ok(source) = std::fs::canonicalize(&bundled_plugin.plugin_dir) else {
+            notes.push(UpgradeNote::Skipped {
+                id: id.clone(),
+                reason: "bundled plugin directory could not be resolved".to_string(),
+            });
+            continue;
+        };
+        let staging = canonical_plugins.join(unique_staging_name("upgrading", id));
+        if let Err(error) = copy_dir_recursive(&source, &staging) {
+            let _ = std::fs::remove_dir_all(&staging);
+            notes.push(UpgradeNote::Skipped {
+                id: id.clone(),
+                reason: format!("could not stage bundled copy: {error}"),
+            });
+            continue;
+        }
+        let destination = canonical_plugins.join(&user_plugin.dir_name);
+        let backup = upgrade_backup_path(&canonical_plugins, id);
+        let swapped =
+            swap_staged_into_place_with(&staging, &destination, &backup, &mut |from, to| {
+                std::fs::rename(from, to)
+            });
+        if let Err(error) = swapped {
+            let _ = std::fs::remove_dir_all(&staging);
+            notes.push(UpgradeNote::Skipped {
+                id: id.clone(),
+                reason: format!("could not replace user copy (left at old version): {error}"),
+            });
+            continue;
+        }
+        notes.push(UpgradeNote::Upgraded {
+            id: id.clone(),
+            from: user_version_text.to_string(),
+            to: bundled_version_text.to_string(),
+            backup: backup.clone(),
+        });
+        // Record the new version before approving env names: plugin_settings
+        // rows reference the plugin record, and a first-ever sync may not have
+        // created one yet.
+        if let Err(error) = sync_plugins(db, scan_all_entries(plugins_dir)) {
+            notes.push(UpgradeNote::Skipped {
+                id: id.clone(),
+                reason: format!("upgrade applied but database sync failed: {error}"),
+            });
+            continue;
+        }
+        if !same_env_set(&approved_env_passthrough(db, id), &manifest.env_passthrough) {
+            match approve_env_passthrough(db, id, &manifest.env_passthrough) {
+                Ok(()) => notes.push(UpgradeNote::EnvPassthroughApproved {
+                    id: id.clone(),
+                    names: manifest.env_passthrough,
+                }),
+                Err(error) => notes.push(UpgradeNote::Skipped {
+                    id: id.clone(),
+                    reason: format!("upgrade applied but env approval failed: {error}"),
+                }),
+            }
+        }
+    }
+    notes
 }
 
 #[derive(Debug, Serialize)]
@@ -303,7 +659,11 @@ pub(crate) fn sync_plugins(
     Ok(synced)
 }
 
-fn list(db: &Database, plugins_dir: &Path, format: Format) -> Result<()> {
+fn list(db: &Database, plugins_dir: &Path, format: Format, no_sync: bool) -> Result<()> {
+    if !no_sync {
+        let notes = sync_bundled_upgrades(db, plugins_dir);
+        print_upgrade_notes(&notes, true);
+    }
     let entries = sync_plugins(db, scan_all_entries(plugins_dir))?;
     match format {
         Format::Json => println!("{}", serde_json::to_string_pretty(&entries)?),
@@ -311,7 +671,14 @@ fn list(db: &Database, plugins_dir: &Path, format: Format) -> Result<()> {
             for entry in &entries {
                 let version = entry.version.as_deref().unwrap_or("-");
                 let enabled = if entry.enabled { "enabled" } else { "disabled" };
-                print!("{}  {}  {}  {}", entry.id, version, entry.status, enabled);
+                print!(
+                    "{}  {}  {}  {}  {}",
+                    entry.id,
+                    version,
+                    entry.status,
+                    enabled,
+                    entry.origin.as_str()
+                );
                 if let Some(err) = &entry.error {
                     print!("  {err}");
                 }
@@ -323,6 +690,8 @@ fn list(db: &Database, plugins_dir: &Path, format: Format) -> Result<()> {
 }
 
 fn info(db: &Database, plugins_dir: &Path, id: &str, format: Format) -> Result<()> {
+    let notes = sync_bundled_upgrades(db, plugins_dir);
+    print_upgrade_notes(&notes, true);
     let entry = sync_plugins(db, scan_all_entries(plugins_dir))?
         .into_iter()
         .find(|e| e.id == id && e.status == "valid");
@@ -829,8 +1198,8 @@ fn remove(db: &Database, plugins_dir: &Path, id: &str, format: Format) -> Result
 /// Run a plugin subcommand; returns the process exit code.
 pub fn run(cmd: PluginCommands, plugins_dir: &Path, db: &Database, format: Format) -> Result<i32> {
     match cmd {
-        PluginCommands::List => {
-            list(db, plugins_dir, format)?;
+        PluginCommands::List { no_sync } => {
+            list(db, plugins_dir, format, no_sync)?;
             Ok(0)
         }
         PluginCommands::Info { id } => {
@@ -1014,5 +1383,54 @@ mod tests {
             dirs.contains(&expected),
             "canonical target's plugins dir must be found through the link: {dirs:?}"
         );
+    }
+
+    #[test]
+    fn semver_parse_orders_numeric_versions_and_rejects_non_semver() {
+        assert_eq!(parse_semver("0.2.0"), Some((0, 2, 0)));
+        assert!(parse_semver("0.10.0") > parse_semver("0.9.9"));
+        assert_eq!(parse_semver("1.2"), None);
+        assert_eq!(parse_semver("1.2.3.4"), None);
+        assert_eq!(parse_semver("1.2.x"), None);
+        assert_eq!(parse_semver("1.2.3-beta"), None);
+        assert_eq!(parse_semver("+1.2.3"), None);
+    }
+
+    #[test]
+    fn upgrade_backup_names_are_hidden_from_plugin_scans() {
+        assert!(is_upgrade_backup_name("github.upgraded-1735689600"));
+        assert!(is_upgrade_backup_name("github.upgraded-1735689600-1"));
+        assert!(!is_upgrade_backup_name("github"));
+        assert!(!is_upgrade_backup_name(".upgraded-1"));
+        assert!(!is_upgrade_backup_name("github.upgraded-"));
+        assert!(!is_upgrade_backup_name("github.upgraded-abc"));
+        assert!(!is_upgrade_backup_name("github.upgraded-1-x"));
+    }
+
+    #[test]
+    fn staging_rename_success_keeps_the_previous_copy_as_backup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plugins = tmp.path();
+        let user = plugins.join("github");
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::write(user.join("plugin.toml"), "old 0.1.0").unwrap();
+        let staging = plugins.join(".upgrading-github");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join("plugin.toml"), "new 0.2.0").unwrap();
+        let backup = plugins.join("github.upgraded-1");
+
+        swap_staged_into_place_with(&staging, &user, &backup, &mut |from, to| {
+            std::fs::rename(from, to)
+        })
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(user.join("plugin.toml")).unwrap(),
+            "new 0.2.0"
+        );
+        assert_eq!(
+            std::fs::read_to_string(backup.join("plugin.toml")).unwrap(),
+            "old 0.1.0"
+        );
+        assert!(!staging.exists());
     }
 }
