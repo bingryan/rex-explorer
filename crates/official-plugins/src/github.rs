@@ -35,6 +35,8 @@ const VIEW_DEADLINE: Duration = Duration::from_secs(18);
 const AUTH_TIMEOUT: Duration = Duration::from_secs(4);
 /// `gh pr checkout`, `gh pr merge`, `gh pr close`, and `gh issue close` budget.
 const ACTION_TIMEOUT: Duration = Duration::from_secs(30);
+/// Fresh mergeability query budget before merging.
+const MERGE_VIEW_TIMEOUT: Duration = Duration::from_secs(18);
 const GIT_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 
 const INSTALL_HINT: &str = "Install the GitHub CLI: https://cli.github.com";
@@ -1119,6 +1121,22 @@ fn close_pr_action(number: u64, title: &str) -> Value {
     })
 }
 
+fn merge_pr_action(number: u64, title: &str, base: &str, repo: &Repo) -> Value {
+    json!({
+        "id": "merge",
+        "label": "Merge",
+        "key": "g",
+        "confirm": {
+            "title": format!("Merge PR #{number} `{title}` into `{base}`?"),
+            "detail": format!(
+                "Runs `gh pr merge --merge` on `{}`. This changes the remote.",
+                repo.short()
+            ),
+            "danger": true
+        }
+    })
+}
+
 fn close_issue_action(number: u64, title: &str) -> Value {
     json!({
         "id": "close",
@@ -1178,6 +1196,7 @@ fn pr_row(pr: &Value, repo: &Repo, now: DateTime<Utc>) -> Option<(Value, String,
             open_action(),
             checkout_action(number, head, repo),
             close_pr_action(number, title),
+            merge_pr_action(number, title, base, repo),
         ]
     });
     let group = if is_draft {
@@ -1766,6 +1785,118 @@ fn close_row(params: &Value) -> Value {
     }
 }
 
+/// `gh pr view` fields used to confirm a PR can still be merged.
+fn fresh_merge_refusal(repo: &Repo, root: &Path, number: u64) -> Result<Option<String>, Value> {
+    let args: Vec<String> = [
+        "pr".to_string(),
+        "view".to_string(),
+        number.to_string(),
+        "--json".to_string(),
+        "state,mergeable,reviewDecision".to_string(),
+        format!("--repo={}", repo.slug()),
+    ]
+    .into_iter()
+    .collect();
+    let result = match run_gh(&gh_bin(), &args, Some(root), MERGE_VIEW_TIMEOUT) {
+        Ok(result) => result,
+        Err(GhError::Missing) => return Err(notice_result(INSTALL_HINT, "error")),
+        Err(GhError::Failed(message)) => {
+            return Err(notice_result(
+                &format!("Cannot merge right now: {message}"),
+                "error",
+            ));
+        }
+    };
+    let fresh: Value = match serde_json::from_str(result.stdout.trim()) {
+        Ok(value) => value,
+        Err(_) => {
+            return Err(notice_result(
+                "Cannot merge right now: gh pr view returned invalid JSON",
+                "error",
+            ));
+        }
+    };
+    let state = fresh.get("state").and_then(Value::as_str).unwrap_or("");
+    let mergeable = fresh.get("mergeable").and_then(Value::as_str).unwrap_or("");
+    let reason = if state != "OPEN" {
+        match state {
+            "MERGED" => Some("PR is already merged".to_string()),
+            "CLOSED" => Some("PR is closed".to_string()),
+            "" => Some("PR state is unknown".to_string()),
+            other => Some(format!("PR is not open ({other})")),
+        }
+    } else if mergeable == "CONFLICTING" {
+        Some("PR has conflicts".to_string())
+    } else if mergeable == "UNKNOWN" || mergeable.is_empty() {
+        Some("mergeability is not known yet; try again".to_string())
+    } else {
+        None
+    };
+    Ok(reason)
+}
+
+fn merge_row(params: &Value) -> Value {
+    let (repo, kind, number) = match parse_action_row(params) {
+        Ok(parsed) => parsed,
+        Err(notice) => return notice,
+    };
+    if kind != "pr" {
+        return notice_result("Merge is only available for pull requests", "error");
+    }
+    let Some(root) = action_repo_root(params) else {
+        return notice_result("No repository root in context", "error");
+    };
+    if let Err(notice) = require_authenticated(&repo, Some(&root)) {
+        return notice;
+    }
+    if cached_row_string(&repo, "pr", number, "mergeable").as_deref() == Some("CONFLICTING") {
+        return notice_result("PR has conflicts; resolve them on GitHub first", "error");
+    }
+    match operation_in_progress(&root) {
+        Ok(Some(marker)) => {
+            return notice_result(
+                &format!(
+                    "A git operation is in progress ({marker}); finish or abort it before merging PR #{number}"
+                ),
+                "error",
+            );
+        }
+        Ok(None) => {}
+        Err(reason) => {
+            return notice_result(
+                &format!("Could not inspect repository state: {reason}"),
+                "error",
+            );
+        }
+    }
+    match fresh_merge_refusal(&repo, &root, number) {
+        Ok(None) => {}
+        Ok(Some(reason)) => {
+            return notice_result(&format!("Cannot merge right now: {reason}"), "error");
+        }
+        Err(notice) => return notice,
+    }
+    let args: Vec<String> = [
+        "pr".to_string(),
+        "merge".to_string(),
+        number.to_string(),
+        "--merge".to_string(),
+        format!("--repo={}", repo.slug()),
+    ]
+    .into_iter()
+    .collect();
+    match run_gh(&gh_bin(), &args, Some(&root), ACTION_TIMEOUT) {
+        Ok(_) => {
+            clear_cache(&repo);
+            refresh_result()
+        }
+        Err(GhError::Missing) => notice_result(INSTALL_HINT, "error"),
+        Err(GhError::Failed(message)) => {
+            notice_result(&format!("Merge failed: {message}"), "error")
+        }
+    }
+}
+
 /// `command.execute` for the GitHub view's toolbar and row actions.
 pub fn execute(command_id: &str, params: &Value) -> Result<Value, (i64, String)> {
     match command_id {
@@ -1806,6 +1937,7 @@ pub fn execute(command_id: &str, params: &Value) -> Result<Value, (i64, String)>
         "open" => Ok(open_row(params)),
         "checkout" => Ok(checkout_row(params)),
         "close" => Ok(close_row(params)),
+        "merge" => Ok(merge_row(params)),
         _ => Err((-32602, format!("unknown command: {command_id}"))),
     }
 }
