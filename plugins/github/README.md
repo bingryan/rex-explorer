@@ -1,6 +1,6 @@
 # GitHub official plugin
 
-Shows the focused terminal repository's open pull requests and issues in the sidebar's
+Shows the focused terminal repository's pull requests and issues in the sidebar's
 **Plugins** tab (Tab4).
 
 ## Requirements
@@ -34,15 +34,35 @@ Re-run `rex-explorer plugin install github` after an upgrade to get the newly bu
   plus `+N`.
 - **Issues** (`gh issue list --state open --limit 50`), one Open group with
   `author · N comments · age` subtitles and labels.
-- Toolbar actions: mode picker (**Pull requests** / **Issues**), **Mine** toggle
-  (`--author @me` for PRs, `--assignee @me` for issues), and **Refresh** (`R`). Mode and
-  Mine are stored per repository under the plugin data directory.
-- Row actions: **Open in browser** (`o`); for pull requests, **Checkout** (`c`),
-  **Close** (`x`), and **Merge** (`g` — `m` is the panel's row-menu key); for issues,
-  **Close issue** (`x`). Close asks for confirmation and runs `gh pr close` /
-  `gh issue close`; it leaves the PR or issue in the repository's closed list. Close,
-  merge, and checkout refuse with a notice when the row is not in the focused
-  repository's cached view (for example after switching repositories mid-dialog).
+- **Closed** (`gh pr list --state closed --limit 50` and
+  `gh issue list --state closed --limit 50`), grouped into **Closed pull requests** and
+  **Closed issues**. Closed rows keep the `pr-<n>` / `issue-<n>` row ids and show
+  **Reopen** instead of the open-only actions.
+- Toolbar actions: mode picker (**Pull requests** / **Issues** / **Closed**), **Mine**
+  toggle (`--author @me` for PRs, `--assignee @me` for issues; applies to closed rows
+  too), and **Refresh** (`R`). Mode and Mine are stored per repository under the plugin
+  data directory.
+- Row actions: **Open in browser** (`o`); **Comment** (`C`) on every row; for open pull
+  requests, **Checkout** (`c`), **Close** (`x`), **Merge** (`g` — `m` is the panel's
+  row-menu key), and **Request review** (`a`); for open issues, **Close issue** (`x`);
+  for closed PRs and issues, **Reopen** (`u` — `r` is a host-reserved panel key).
+  Close and reopen ask for confirmation and run `gh pr close` / `gh issue close` /
+  `gh pr reopen` / `gh issue reopen`; close leaves the item in the repository's closed
+  list and reopen returns it to the open list. Close, merge, checkout, reopen, comment,
+  and request review refuse with a notice when the row is not in the focused
+  repository's cached view (for example after switching repositories mid-dialog);
+  reopen checks the closed cache, while comment accepts any cached row from either list.
+- **Comment** asks for the body in the panel's text input dialog, then shows a non-danger
+  confirmation including the first 80 characters of the body. The body is written once to
+  a `0600` temporary file in the plugin data directory, passed by path via
+  `gh pr comment <n> --body-file <tmpfile>` or
+  `gh issue comment <n> --body-file <tmpfile>` (never `--body` inline), and deleted after
+  the action, whether it succeeds or fails. Empty or whitespace-only bodies are refused.
+- **Request review** asks for a GitHub login, validates it (`[A-Za-z0-9-]+`, no leading
+  hyphen), and runs `gh pr edit <n> --add-reviewer <login>` after a non-danger
+  confirmation. Success shows `Requested review from <login>`.
+- **Reopen** runs `gh pr reopen <n>` / `gh issue reopen <n>` and shows
+  `Reopened PR #<n>` / `Reopened issue #<n>`.
 - **Merge** is a danger-confirmed action that runs `gh pr merge --merge` (a merge commit;
   no squash/rebase, no auto-delete-branch) on the repository. Before merging it refuses
   when the cached row says `Conflicts`, or when a fresh
@@ -55,14 +75,17 @@ Re-run `rex-explorer plugin install github` after an upgrade to get the newly bu
 ## Safety and caching
 
 - `gh` and `git` are always invoked as argv with bounded timeouts (18 s for the
-  whole view fetch, 30 s for checkout/close/merge, 10 s for the fresh merge pre-check);
-  never through a shell.
-- Successful close/merge drops the repository's cached PR and issue rows, shows a notice
-  (`Closed PR #<n>`, `Merged PR #<n>`, or `Closed issue #<n>`), and asks the view to
+  whole view fetch, 30 s for checkout/close/merge/reopen/comment/review, 10 s for the
+  fresh merge pre-check); never through a shell.
+- Successful close/merge/reopen drops the repository's cached PR and issue rows (all
+  open/closed and Mine variants), shows a notice (`Closed PR #<n>`, `Merged PR #<n>`,
+  `Closed issue #<n>`, `Reopened PR #<n>`, or `Reopened issue #<n>`), and asks the view to
   refresh.
 - The last successful PR/issue JSON is cached per repository in the plugin data directory
-  (`<app-data>/plugin-data/github`). Fetch failures keep the cached rows and show an
-  error line with tokens redacted.
+  (`<app-data>/plugin-data/github`) in separate open/closed × all/mine cache files.
+  Fetch failures keep the cached rows and show an error line with tokens redacted.
+- Comment bodies are treated as data: they are written verbatim to a private temp file
+  and never interpolated into a command line.
 - Checkout asks for confirmation, then refuses with a notice when the work tree is dirty
   (`git status --porcelain=v1 -uno`) or a merge/rebase/cherry-pick/revert is in progress,
   before running `gh pr checkout N`.

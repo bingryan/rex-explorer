@@ -73,6 +73,13 @@ case "$1 $2" in
     exit 0
     ;;
   "pr list")
+    case "$*" in
+      *"--state closed"*)
+        if [ -n "${FAKE_GH_CLOSED_PR_ERR:-}" ]; then printf '%s' "$FAKE_GH_CLOSED_PR_ERR" >&2; fi
+        if [ -n "${FAKE_GH_CLOSED_PR_OUT:-}" ]; then printf '%s' "$FAKE_GH_CLOSED_PR_OUT"; fi
+        if [ -n "${FAKE_GH_CLOSED_PR_EXIT:-}" ]; then exit "$FAKE_GH_CLOSED_PR_EXIT"; fi
+        exit 0 ;;
+    esac
     if [ -n "${FAKE_GH_PR_ERR:-}" ]; then printf '%s' "$FAKE_GH_PR_ERR" >&2; fi
     if [ -n "${FAKE_GH_PR_OUT:-}" ]; then printf '%s' "$FAKE_GH_PR_OUT"; fi
     if [ -n "${FAKE_GH_PR_OUT_FILE:-}" ]; then cat "$FAKE_GH_PR_OUT_FILE"; fi
@@ -80,6 +87,13 @@ case "$1 $2" in
     exit 0
     ;;
   "issue list")
+    case "$*" in
+      *"--state closed"*)
+        if [ -n "${FAKE_GH_CLOSED_ISSUE_ERR:-}" ]; then printf '%s' "$FAKE_GH_CLOSED_ISSUE_ERR" >&2; fi
+        if [ -n "${FAKE_GH_CLOSED_ISSUE_OUT:-}" ]; then printf '%s' "$FAKE_GH_CLOSED_ISSUE_OUT"; fi
+        if [ -n "${FAKE_GH_CLOSED_ISSUE_EXIT:-}" ]; then exit "$FAKE_GH_CLOSED_ISSUE_EXIT"; fi
+        exit 0 ;;
+    esac
     if [ -n "${FAKE_GH_ISSUE_ERR:-}" ]; then printf '%s' "$FAKE_GH_ISSUE_ERR" >&2; fi
     if [ -n "${FAKE_GH_ISSUE_OUT:-}" ]; then printf '%s' "$FAKE_GH_ISSUE_OUT"; fi
     if [ -n "${FAKE_GH_ISSUE_EXIT:-}" ]; then exit "$FAKE_GH_ISSUE_EXIT"; fi
@@ -105,6 +119,37 @@ case "$1 $2" in
   "pr close"|"issue close")
     if [ -n "${FAKE_GH_CLOSE_ERR:-}" ]; then printf '%s' "$FAKE_GH_CLOSE_ERR" >&2; fi
     if [ -n "${FAKE_GH_CLOSE_EXIT:-}" ]; then exit "$FAKE_GH_CLOSE_EXIT"; fi
+    exit 0
+    ;;
+  "pr reopen"|"issue reopen")
+    if [ -n "${FAKE_GH_REOPEN_ERR:-}" ]; then printf '%s' "$FAKE_GH_REOPEN_ERR" >&2; fi
+    if [ -n "${FAKE_GH_REOPEN_SLEEP:-}" ]; then sleep "$FAKE_GH_REOPEN_SLEEP"; fi
+    if [ -n "${FAKE_GH_REOPEN_EXIT:-}" ]; then exit "$FAKE_GH_REOPEN_EXIT"; fi
+    exit 0
+    ;;
+  "pr edit")
+    if [ -n "${FAKE_GH_REVIEW_ERR:-}" ]; then printf '%s' "$FAKE_GH_REVIEW_ERR" >&2; fi
+    if [ -n "${FAKE_GH_REVIEW_EXIT:-}" ]; then exit "$FAKE_GH_REVIEW_EXIT"; fi
+    exit 0
+    ;;
+  "pr comment"|"issue comment")
+    if [ -n "${FAKE_GH_COMMENT_ERR:-}" ]; then printf '%s' "$FAKE_GH_COMMENT_ERR" >&2; fi
+    if [ -n "${FAKE_GH_COMMENT_SLEEP:-}" ]; then sleep "$FAKE_GH_COMMENT_SLEEP"; fi
+    prev=""
+    for arg in "$@"; do
+      if [ "$prev" = "--body-file" ] && [ -n "${FAKE_GH_COMMENT_BODY_OUT:-}" ]; then
+        cp "$arg" "$FAKE_GH_COMMENT_BODY_OUT"
+        if [ -n "${FAKE_GH_COMMENT_MODE_OUT:-}" ]; then
+          if stat -f '%Lp' "$arg" >/dev/null 2>&1; then
+            stat -f '%Lp' "$arg" > "$FAKE_GH_COMMENT_MODE_OUT"
+          else
+            stat -c '%a' "$arg" > "$FAKE_GH_COMMENT_MODE_OUT"
+          fi
+        fi
+      fi
+      prev="$arg"
+    done
+    if [ -n "${FAKE_GH_COMMENT_EXIT:-}" ]; then exit "$FAKE_GH_COMMENT_EXIT"; fi
     exit 0
     ;;
 esac
@@ -151,6 +196,22 @@ fn fixture() -> Fixture {
         EnvGuard::remove("FAKE_GH_MERGE_ERR"),
         EnvGuard::remove("FAKE_GH_CLOSE_EXIT"),
         EnvGuard::remove("FAKE_GH_CLOSE_ERR"),
+        EnvGuard::remove("FAKE_GH_CLOSED_PR_OUT"),
+        EnvGuard::remove("FAKE_GH_CLOSED_ISSUE_OUT"),
+        EnvGuard::remove("FAKE_GH_CLOSED_PR_ERR"),
+        EnvGuard::remove("FAKE_GH_CLOSED_ISSUE_ERR"),
+        EnvGuard::remove("FAKE_GH_CLOSED_PR_EXIT"),
+        EnvGuard::remove("FAKE_GH_CLOSED_ISSUE_EXIT"),
+        EnvGuard::remove("FAKE_GH_REOPEN_ERR"),
+        EnvGuard::remove("FAKE_GH_REOPEN_EXIT"),
+        EnvGuard::remove("FAKE_GH_REOPEN_SLEEP"),
+        EnvGuard::remove("FAKE_GH_COMMENT_ERR"),
+        EnvGuard::remove("FAKE_GH_COMMENT_EXIT"),
+        EnvGuard::remove("FAKE_GH_COMMENT_SLEEP"),
+        EnvGuard::remove("FAKE_GH_COMMENT_BODY_OUT"),
+        EnvGuard::remove("FAKE_GH_COMMENT_MODE_OUT"),
+        EnvGuard::remove("FAKE_GH_REVIEW_ERR"),
+        EnvGuard::remove("FAKE_GH_REVIEW_EXIT"),
     ];
     Fixture {
         _guards: guards,
@@ -286,6 +347,42 @@ fn issue_payload() -> String {
     .to_string()
 }
 
+fn closed_pr_payload() -> String {
+    json!([
+        {
+            "number": 7,
+            "title": "Closed fix",
+            "author": { "login": "zoe" },
+            "headRefName": "fix/closed",
+            "baseRefName": "main",
+            "isDraft": false,
+            "reviewDecision": "",
+            "statusCheckRollup": [],
+            "labels": [],
+            "updatedAt": ago_rfc3339(4, 0),
+            "url": "https://github.com/owner/repo/pull/7",
+            "headRefOid": "abc123",
+            "mergeable": "UNKNOWN"
+        }
+    ])
+    .to_string()
+}
+
+fn closed_issue_payload() -> String {
+    json!([
+        {
+            "number": 11,
+            "title": "Closed issue",
+            "author": { "login": "yan" },
+            "labels": [],
+            "assignees": [],
+            "updatedAt": ago_rfc3339(5, 0),
+            "url": "https://github.com/owner/repo/issues/11"
+        }
+    ])
+    .to_string()
+}
+
 fn row_by_id<'a>(view: &'a Value, id: &str) -> &'a Value {
     view["groups"]
         .as_array()
@@ -323,6 +420,13 @@ fn view_groups_prs_and_builds_badges_and_subtitles() {
         .collect();
     assert_eq!(toolbar, ["mode", "mine", "refresh"]);
     assert_eq!(view["toolbar"][0]["label"], "Pull requests");
+    let choices: Vec<&str> = view["toolbar"][0]["choices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|choice| choice["label"].as_str().unwrap())
+        .collect();
+    assert_eq!(choices, ["Pull requests", "Issues", "Closed"]);
     let group_titles: Vec<&str> = view["groups"]
         .as_array()
         .unwrap()
@@ -348,7 +452,7 @@ fn view_groups_prs_and_builds_badges_and_subtitles() {
     assert!(badge_texts(changes).contains(&"Checks pending"));
     assert!(badge_texts(changes).contains(&"Conflicts"));
     let actions = changes["actions"].as_array().unwrap();
-    assert_eq!(actions.len(), 4);
+    assert_eq!(actions.len(), 6);
     assert_eq!(actions[0]["id"], "open");
     assert_eq!(actions[0]["key"], "o");
     assert_eq!(actions[1]["id"], "checkout");
@@ -357,30 +461,45 @@ fn view_groups_prs_and_builds_badges_and_subtitles() {
         actions[1]["confirm"]["title"],
         "Check out PR #3 (`feat/changes`) in owner/repo?"
     );
-    assert_eq!(actions[2]["id"], "close");
-    assert_eq!(actions[2]["label"], "Close");
-    assert_eq!(actions[2]["key"], "x");
+    assert_eq!(actions[2]["id"], "comment");
+    assert_eq!(actions[2]["label"], "Comment");
+    assert_eq!(actions[2]["key"], "C");
+    assert_eq!(actions[2]["input"]["prompt"], "Comment on PR #3");
+    assert_eq!(actions[2]["confirm"]["title"], "Post comment on PR #3?");
+    assert_eq!(actions[2]["confirm"]["danger"], false);
+    assert_eq!(actions[3]["id"], "close");
+    assert_eq!(actions[3]["label"], "Close");
+    assert_eq!(actions[3]["key"], "x");
     assert_eq!(
-        actions[2]["confirm"]["title"],
+        actions[3]["confirm"]["title"],
         "Close PR #3 Changes requested with pending checks?"
     );
     assert_eq!(
-        actions[2]["confirm"]["detail"],
+        actions[3]["confirm"]["detail"],
         "The PR stays in the repository's closed list."
     );
-    assert_eq!(actions[2]["confirm"]["danger"], false);
-    assert_eq!(actions[3]["id"], "merge");
-    assert_eq!(actions[3]["label"], "Merge");
-    assert_eq!(actions[3]["key"], "g");
+    assert_eq!(actions[3]["confirm"]["danger"], false);
+    assert_eq!(actions[4]["id"], "merge");
+    assert_eq!(actions[4]["label"], "Merge");
+    assert_eq!(actions[4]["key"], "g");
     assert_eq!(
-        actions[3]["confirm"]["title"],
+        actions[4]["confirm"]["title"],
         "Merge PR #3 `Changes requested with pending checks` into `main`?"
     );
     assert_eq!(
-        actions[3]["confirm"]["detail"],
+        actions[4]["confirm"]["detail"],
         "Runs `gh pr merge --merge` on `owner/repo`. This changes the remote."
     );
-    assert_eq!(actions[3]["confirm"]["danger"], true);
+    assert_eq!(actions[4]["confirm"]["danger"], true);
+    assert_eq!(actions[5]["id"], "review");
+    assert_eq!(actions[5]["label"], "Request review");
+    assert_eq!(actions[5]["key"], "a");
+    assert_eq!(actions[5]["input"]["prompt"], "Reviewer login for PR #3");
+    assert_eq!(
+        actions[5]["confirm"]["title"],
+        "Request review on PR #3 Changes requested with pending checks?"
+    );
+    assert_eq!(actions[5]["confirm"]["danger"], false);
 
     let approved = row_by_id(&view, "pr-1");
     assert!(badge_texts(approved).contains(&"Approved"));
@@ -437,20 +556,22 @@ fn view_issues_mode_and_mine_toggle_args() {
     assert!(subtitle.ends_with('d'), "{subtitle}");
     assert_eq!(badge_texts(row), ["bug"]);
     let actions = row["actions"].as_array().unwrap();
-    assert_eq!(actions.len(), 2);
+    assert_eq!(actions.len(), 3);
     assert_eq!(actions[0]["id"], "open");
-    assert_eq!(actions[1]["id"], "close");
-    assert_eq!(actions[1]["label"], "Close issue");
-    assert_eq!(actions[1]["key"], "x");
+    assert_eq!(actions[1]["id"], "comment");
+    assert_eq!(actions[1]["key"], "C");
+    assert_eq!(actions[2]["id"], "close");
+    assert_eq!(actions[2]["label"], "Close issue");
+    assert_eq!(actions[2]["key"], "x");
     assert_eq!(
-        actions[1]["confirm"]["title"],
+        actions[2]["confirm"]["title"],
         "Close issue #10 Issue with labels?"
     );
     assert_eq!(
-        actions[1]["confirm"]["detail"],
+        actions[2]["confirm"]["detail"],
         "The issue stays in the repository's closed list."
     );
-    assert_eq!(actions[1]["confirm"]["danger"], false);
+    assert_eq!(actions[2]["confirm"]["danger"], false);
 
     let log = fs::read_to_string(&fixture.log).unwrap();
     assert!(log.contains("pr list"), "{log}");
@@ -727,6 +848,8 @@ fn view_action_keys_never_collide_with_host_keys() {
     assert!(keys.iter().any(|key| key == "c"));
     assert!(keys.iter().any(|key| key == "x"));
     assert!(keys.iter().any(|key| key == "g"));
+    assert!(keys.iter().any(|key| key == "C"));
+    assert!(keys.iter().any(|key| key == "a"));
     for key in keys {
         assert!(
             !is_reserved_action_key(&key),
@@ -1583,6 +1706,466 @@ fn close_and_merge_failures_surface_redacted_stderr() {
     let text = issue_closed["effects"][0]["text"].as_str().unwrap();
     assert!(text.contains("Close failed"), "{text}");
     assert!(!text.contains(close_secret), "{text}");
+}
+
+#[test]
+fn mode_picker_has_three_choices_and_closed_mode_lists_from_closed_cache() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", pr_payload());
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", issue_payload());
+    let _closed_pr = EnvGuard::set("FAKE_GH_CLOSED_PR_OUT", closed_pr_payload());
+    let _closed_issue = EnvGuard::set("FAKE_GH_CLOSED_ISSUE_OUT", closed_issue_payload());
+
+    let mut params = action_params(&fixture, "mode", None);
+    params["args"]["choice_id"] = json!("closed");
+    let result = github::execute("mode", &params).unwrap();
+    assert_eq!(effect_types(&result), ["refresh"]);
+    let settings: Value = serde_json::from_str(
+        &fs::read_to_string(fixture.data_dir.path().join("settings.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(settings.get(repo_key("repo")).unwrap()["mode"], "closed");
+
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    assert_eq!(view["toolbar"][0]["label"], "Closed");
+    let choices: Vec<&str> = view["toolbar"][0]["choices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|choice| choice["label"].as_str().unwrap())
+        .collect();
+    assert_eq!(choices, ["Pull requests", "Issues", "Closed"]);
+    let group_titles: Vec<&str> = view["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|group| group["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(group_titles, ["Closed pull requests", "Closed issues"]);
+
+    let pr = row_by_id(&view, "pr-7");
+    let pr_actions = pr["actions"].as_array().unwrap();
+    assert_eq!(pr_actions.len(), 3);
+    assert_eq!(pr_actions[0]["id"], "open");
+    assert_eq!(pr_actions[1]["id"], "comment");
+    assert_eq!(pr_actions[2]["id"], "reopen");
+    assert_eq!(pr_actions[2]["label"], "Reopen");
+    assert!(!is_reserved_action_key(
+        pr_actions[2]["key"].as_str().unwrap()
+    ));
+    assert_eq!(
+        pr_actions[2]["confirm"]["title"],
+        "Reopen PR #7 Closed fix?"
+    );
+    assert_eq!(pr_actions[2]["confirm"]["danger"], false);
+
+    let issue = row_by_id(&view, "issue-11");
+    let issue_actions = issue["actions"].as_array().unwrap();
+    assert_eq!(issue_actions.len(), 3);
+    assert_eq!(issue_actions[2]["id"], "reopen");
+    assert_eq!(
+        issue_actions[2]["confirm"]["title"],
+        "Reopen issue #11 Closed issue?"
+    );
+
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert!(
+        log.contains("pr list --state closed --limit 50"),
+        "closed pr args: {log}"
+    );
+    assert!(
+        log.contains("issue list --state closed --limit 50"),
+        "closed issue args: {log}"
+    );
+    let cache_dir = fixture.data_dir.path().join("cache");
+    let mut names: Vec<String> = fs::read_dir(&cache_dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, [format!("{}-closed-all.json", repo_key("repo"))]);
+
+    // Settings round-trip: a second view keeps the closed mode and mine filter.
+    let _mine = github::execute("mine", &action_params(&fixture, "mine", None)).unwrap();
+    let mine_view = github::view("github", &github_origin(&fixture)).unwrap();
+    assert_eq!(mine_view["toolbar"][0]["label"], "Closed");
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert!(
+        log.lines().any(|line| {
+            line.starts_with("pr list --state closed") && line.contains("--author @me")
+        }),
+        "{log}"
+    );
+    assert!(
+        log.lines().any(|line| {
+            line.starts_with("issue list --state closed") && line.contains("--assignee @me")
+        }),
+        "{log}"
+    );
+}
+
+#[test]
+fn reopen_runs_gh_clears_cache_and_refreshes() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let _closed_pr = EnvGuard::set("FAKE_GH_CLOSED_PR_OUT", closed_pr_payload());
+    let _closed_issue = EnvGuard::set("FAKE_GH_CLOSED_ISSUE_OUT", closed_issue_payload());
+    let mut mode = action_params(&fixture, "mode", None);
+    mode["args"]["choice_id"] = json!("closed");
+    github::execute("mode", &mode).unwrap();
+    github::view("github", &github_origin(&fixture)).unwrap();
+
+    let result =
+        github::execute("reopen", &action_params(&fixture, "reopen", Some("pr-7"))).unwrap();
+    assert_eq!(effect_types(&result), ["notice", "refresh"]);
+    assert_eq!(result["effects"][0]["tone"], "ok");
+    assert_eq!(result["effects"][0]["text"], "Reopened PR #7");
+    let cache_dir = fixture.data_dir.path().join("cache");
+    assert_eq!(
+        fs::read_dir(&cache_dir).unwrap().count(),
+        0,
+        "reopen drops the repository's cached rows"
+    );
+
+    github::view("github", &github_origin(&fixture)).unwrap();
+    let issue = github::execute(
+        "reopen",
+        &action_params(&fixture, "reopen", Some("issue-11")),
+    )
+    .unwrap();
+    assert_eq!(effect_types(&issue), ["notice", "refresh"]);
+    assert_eq!(issue["effects"][0]["text"], "Reopened issue #11");
+    assert_eq!(fs::read_dir(&cache_dir).unwrap().count(), 0);
+
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert!(
+        log.lines()
+            .any(|line| line == "pr reopen 7 --repo=github.com/owner/repo"),
+        "{log}"
+    );
+    assert!(
+        log.lines()
+            .any(|line| line == "issue reopen 11 --repo=github.com/owner/repo"),
+        "{log}"
+    );
+
+    // Error notices are redacted.
+    fs::write(&fixture.log, "").unwrap();
+    github::view("github", &github_origin(&fixture)).unwrap();
+    let _exit = EnvGuard::set("FAKE_GH_REOPEN_EXIT", "1");
+    let _err = EnvGuard::set("FAKE_GH_REOPEN_ERR", "rejected ghp_REOPENSECRET");
+    let failed =
+        github::execute("reopen", &action_params(&fixture, "reopen", Some("pr-7"))).unwrap();
+    assert_eq!(effect_types(&failed), ["notice"]);
+    assert_eq!(failed["effects"][0]["tone"], "error");
+    let text = failed["effects"][0]["text"].as_str().unwrap();
+    assert!(text.contains("Reopen failed"), "{text}");
+    assert!(!failed.to_string().contains("ghp_REOPENSECRET"));
+}
+
+#[test]
+fn reopen_refuses_rows_not_in_the_closed_cache() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", pr_payload());
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", issue_payload());
+    // Only the open view is cached.
+    github::view("github", &github_origin(&fixture)).unwrap();
+    fs::write(&fixture.log, "").unwrap();
+
+    let result =
+        github::execute("reopen", &action_params(&fixture, "reopen", Some("pr-1"))).unwrap();
+    assert_eq!(effect_types(&result), ["notice"]);
+    assert_eq!(result["effects"][0]["tone"], "warn");
+    assert_eq!(
+        result["effects"][0]["text"],
+        "PR #1 is not in this repository's view; refresh and try again"
+    );
+    assert!(
+        !fs::read_to_string(&fixture.log)
+            .unwrap_or_default()
+            .contains("pr reopen")
+    );
+}
+
+#[test]
+fn comment_creates_private_body_file_passes_path_and_removes_it() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", pr_payload());
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", issue_payload());
+    github::view("github", &github_origin(&fixture)).unwrap();
+    fs::write(&fixture.log, "").unwrap();
+
+    let body_out = fixture.data_dir.path().join("body.out");
+    let mode_out = fixture.data_dir.path().join("mode.out");
+    let _body_guard = EnvGuard::set(
+        "FAKE_GH_COMMENT_BODY_OUT",
+        body_out.to_string_lossy().to_string(),
+    );
+    let _mode_guard = EnvGuard::set(
+        "FAKE_GH_COMMENT_MODE_OUT",
+        mode_out.to_string_lossy().to_string(),
+    );
+    let body = "hello `rm -rf` $(whoami)\nsecond line \"quoted\" ; | &";
+
+    let mut params = action_params(&fixture, "comment", Some("pr-1"));
+    params["args"]["input_value"] = json!(body);
+    let result = github::execute("comment", &params).unwrap();
+    assert_eq!(effect_types(&result), ["notice", "refresh"]);
+    assert_eq!(result["effects"][0]["tone"], "ok");
+    assert_eq!(result["effects"][0]["text"], "Commented on PR #1");
+    assert_eq!(fs::read_to_string(&body_out).unwrap(), body);
+    assert_eq!(fs::read_to_string(&mode_out).unwrap().trim(), "600");
+
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    let line = log
+        .lines()
+        .find(|line| line.starts_with("pr comment "))
+        .expect("pr comment invocation");
+    assert!(line.contains("pr comment 1 --body-file "), "{line}");
+    assert!(
+        line.contains("--repo=github.com/owner/repo"),
+        "repo pin: {line}"
+    );
+    assert!(!line.contains("--body "), "never inline body: {line}");
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    let path = parts[parts.len() - 2];
+    assert!(
+        Path::new(path).starts_with(fixture.data_dir.path()),
+        "tmpfile lives in plugin data dir: {path}"
+    );
+    assert!(!Path::new(path).exists(), "tmpfile removed after action");
+    let leftovers: Vec<_> = fs::read_dir(fixture.data_dir.path())
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("comment-"))
+        .collect();
+    assert!(leftovers.is_empty(), "no temp files left: {leftovers:?}");
+
+    // Issue comments work the same way.
+    let mut issue_params = action_params(&fixture, "comment", Some("issue-10"));
+    issue_params["args"]["input_value"] = json!("thanks!");
+    let issue = github::execute("comment", &issue_params).unwrap();
+    assert_eq!(issue["effects"][0]["text"], "Commented on issue #10");
+    assert_eq!(fs::read_to_string(&body_out).unwrap(), "thanks!");
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert!(
+        log.lines()
+            .any(|line| line.starts_with("issue comment 10 --body-file ")),
+        "{log}"
+    );
+
+    // Empty and whitespace-only bodies refuse without running gh.
+    fs::write(&fixture.log, "").unwrap();
+    for empty in ["", "   \n\t "] {
+        let mut empty_params = action_params(&fixture, "comment", Some("pr-1"));
+        empty_params["args"]["input_value"] = json!(empty);
+        let refused = github::execute("comment", &empty_params).unwrap();
+        assert_eq!(effect_types(&refused), ["notice"]);
+        assert_eq!(refused["effects"][0]["tone"], "error");
+        assert_eq!(refused["effects"][0]["text"], "Comment body is empty");
+    }
+    let no_input =
+        github::execute("comment", &action_params(&fixture, "comment", Some("pr-1"))).unwrap();
+    assert_eq!(no_input["effects"][0]["text"], "Comment body is empty");
+    assert!(
+        !fs::read_to_string(&fixture.log)
+            .unwrap_or_default()
+            .contains("comment")
+    );
+
+    // Failures redact stderr and still remove the temp file.
+    let _exit = EnvGuard::set("FAKE_GH_COMMENT_EXIT", "1");
+    let _err = EnvGuard::set("FAKE_GH_COMMENT_ERR", "rejected ghp_COMMENTSECRET");
+    let mut fail_params = action_params(&fixture, "comment", Some("pr-1"));
+    fail_params["args"]["input_value"] = json!(body);
+    let failed = github::execute("comment", &fail_params).unwrap();
+    assert_eq!(effect_types(&failed), ["notice"]);
+    assert_eq!(failed["effects"][0]["tone"], "error");
+    let text = failed["effects"][0]["text"].as_str().unwrap();
+    assert!(text.contains("Comment failed"), "{text}");
+    assert!(!failed.to_string().contains("ghp_COMMENTSECRET"));
+    let leftovers: Vec<_> = fs::read_dir(fixture.data_dir.path())
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("comment-"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "failed comment leaves no temp file: {leftovers:?}"
+    );
+}
+
+#[test]
+fn review_validates_login_and_runs_gh_pr_edit() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", pr_payload());
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", issue_payload());
+    github::view("github", &github_origin(&fixture)).unwrap();
+    fs::write(&fixture.log, "").unwrap();
+
+    let mut params = action_params(&fixture, "review", Some("pr-1"));
+    params["args"]["input_value"] = json!("alice-1");
+    let result = github::execute("review", &params).unwrap();
+    assert_eq!(effect_types(&result), ["notice", "refresh"]);
+    assert_eq!(result["effects"][0]["tone"], "ok");
+    assert_eq!(
+        result["effects"][0]["text"],
+        "Requested review from alice-1"
+    );
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert!(
+        log.lines()
+            .any(|line| line == "pr edit 1 --add-reviewer alice-1 --repo=github.com/owner/repo"),
+        "{log}"
+    );
+
+    fs::write(&fixture.log, "").unwrap();
+    for bad in [
+        "",
+        "bad login",
+        "alice;rm",
+        "--admin",
+        "-alice",
+        "alice\n",
+        "ali@ce",
+    ] {
+        let mut bad_params = action_params(&fixture, "review", Some("pr-1"));
+        bad_params["args"]["input_value"] = json!(bad);
+        let refused = github::execute("review", &bad_params).unwrap();
+        assert_eq!(effect_types(&refused), ["notice"], "login {bad:?}");
+        assert_eq!(refused["effects"][0]["tone"], "error", "login {bad:?}");
+        assert!(
+            refused["effects"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("valid GitHub login"),
+            "login {bad:?}: {refused}"
+        );
+    }
+    let issue = execute_review_with_input(&fixture, "issue-10", "alice");
+    assert_eq!(issue["effects"][0]["tone"], "error");
+    assert_eq!(
+        issue["effects"][0]["text"],
+        "Request review is only available for pull requests"
+    );
+    assert!(
+        !fs::read_to_string(&fixture.log)
+            .unwrap_or_default()
+            .contains("pr edit"),
+        "rejected review requests must not invoke gh pr edit"
+    );
+}
+
+fn execute_review_with_input(fixture: &Fixture, row_id: &str, login: &str) -> Value {
+    let mut params = action_params(fixture, "review", Some(row_id));
+    params["args"]["input_value"] = json!(login);
+    github::execute("review", &params).unwrap()
+}
+
+#[test]
+fn reopen_comment_and_review_refuse_rows_from_another_repository() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", pr_payload());
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", issue_payload());
+    let _closed_pr = EnvGuard::set("FAKE_GH_CLOSED_PR_OUT", closed_pr_payload());
+    let _closed_issue = EnvGuard::set("FAKE_GH_CLOSED_ISSUE_OUT", closed_issue_payload());
+    let params_a = view_params(
+        &fixture,
+        vec![remote("origin", "https://github.com/owner/repo-a.git")],
+    );
+    // Cache both the open and closed view for owner/repo-a only.
+    github::view("github", &params_a).unwrap();
+    let closed_pr_views = {
+        let mut mode = json!({
+            "command_id": "mode",
+            "args": {
+                "view_id": "github",
+                "action_id": "mode",
+                "choice_id": "closed",
+                "context": {
+                    "cwd": fixture.repo_root.path().to_string_lossy(),
+                    "repo_root": fixture.repo_root.path().to_string_lossy(),
+                    "remotes": [remote("origin", "https://github.com/owner/repo-a.git")],
+                }
+            }
+        });
+        mode["args"]["choice_id"] = json!("closed");
+        github::execute("mode", &mode).unwrap()
+    };
+    assert_eq!(effect_types(&closed_pr_views), ["refresh"]);
+    github::view("github", &params_a).unwrap();
+    fs::write(&fixture.log, "").unwrap();
+
+    let other = "https://github.com/owner/repo-b.git";
+    let cases = [
+        (
+            "reopen",
+            "pr-7",
+            "alice",
+            "PR #7 is not in this repository's view; refresh and try again",
+        ),
+        (
+            "reopen",
+            "issue-11",
+            "alice",
+            "Issue #11 is not in this repository's view; refresh and try again",
+        ),
+        (
+            "comment",
+            "pr-1",
+            "hi",
+            "PR #1 is not in this repository's view; refresh and try again",
+        ),
+        (
+            "comment",
+            "issue-10",
+            "hi",
+            "Issue #10 is not in this repository's view; refresh and try again",
+        ),
+        (
+            "review",
+            "pr-1",
+            "alice",
+            "PR #1 is not in this repository's view; refresh and try again",
+        ),
+    ];
+    for (action, row_id, input, expected) in cases {
+        let mut params = action_params_for_origin(&fixture, action, Some(row_id), other);
+        params["args"]["input_value"] = json!(input);
+        let result = github::execute(action, &params).unwrap();
+        assert_eq!(
+            effect_types(&result),
+            ["notice"],
+            "{action} {row_id}: {result}"
+        );
+        assert_eq!(
+            result["effects"][0]["tone"], "warn",
+            "{action} {row_id}: {result}"
+        );
+        assert_eq!(
+            result["effects"][0]["text"], expected,
+            "{action} {row_id}: {result}"
+        );
+    }
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    for forbidden in [
+        "pr reopen",
+        "issue reopen",
+        "pr comment",
+        "issue comment",
+        "pr edit",
+    ] {
+        assert!(
+            !log.contains(forbidden),
+            "{forbidden} ran for another repo: {log}"
+        );
+    }
 }
 
 #[test]

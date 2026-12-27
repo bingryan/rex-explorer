@@ -1422,7 +1422,23 @@ fn plugin_action_dialog_completion(
     }
     if let Some(confirm) = &action.confirm {
         let title = crate::render::sanitize_plugin_text(&confirm.title);
-        let detail = crate::render::sanitize_plugin_text(&confirm.detail);
+        let mut detail = crate::render::sanitize_plugin_text(&confirm.detail);
+        if let Some(input) = &input_value {
+            let preview: String = input
+                .chars()
+                .take(80)
+                .map(|ch| if ch.is_control() { ' ' } else { ch })
+                .collect();
+            let preview = crate::render::sanitize_plugin_text(&preview);
+            let preview = preview.trim();
+            if !preview.is_empty() {
+                if detail.is_empty() {
+                    detail = preview.to_string();
+                } else {
+                    detail = format!("{detail} {preview}");
+                }
+            }
+        }
         let label = crate::render::sanitize_plugin_text(&action.label);
         let confirm_label = if label.trim().is_empty() {
             "Confirm".to_string()
