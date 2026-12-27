@@ -153,6 +153,10 @@ pub struct ActionInput {
 pub struct ActionChoice {
     pub id: String,
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm: Option<ActionConfirm>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -397,6 +401,13 @@ fn apply_action_limits(action: &mut ViewAction, warnings: &mut Vec<String>, view
         for choice in choices.iter_mut() {
             truncate_chars(&mut choice.id, MAX_VIEW_ID_CHARS);
             truncate_chars(&mut choice.label, MAX_VIEW_STRING_CHARS);
+            if let Some(subtitle) = &mut choice.subtitle {
+                truncate_chars(subtitle, MAX_VIEW_STRING_CHARS);
+            }
+            if let Some(confirm) = &mut choice.confirm {
+                truncate_chars(&mut confirm.title, MAX_VIEW_TITLE_CHARS);
+                truncate_chars(&mut confirm.detail, MAX_VIEW_STRING_CHARS);
+            }
         }
     }
     true

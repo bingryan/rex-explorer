@@ -1090,7 +1090,7 @@ end
 
 --- `explorer_pick`: generic UI-only picker dialog for the sidebar. The
 --- `items` argument is either a table or a JSON list of
---- `{ id, title, icon?, destructive? }` entries. Returns `{ id, why }`;
+--- `{ id, title, subtitle?, icon?, destructive? }` entries. Returns `{ id, why }`;
 --- argument/availability errors return `{ id = nil, why = ... }`. Errors
 --- raised by `rex.ui.pick` itself escape (pcall breaks the yield), matching
 --- the other UI-only actions. Never runs the CLI or git.
@@ -1113,6 +1113,7 @@ function M.pick(ctx, args)
           id = tostring(item.id),
           title = tostring(item.title or item.id),
         }
+        if item.subtitle ~= nil then entry.subtitle = tostring(item.subtitle) end
         if item.icon ~= nil then entry.icon = tostring(item.icon) end
         if item.destructive == true then entry.destructive = true end
         items[#items + 1] = entry

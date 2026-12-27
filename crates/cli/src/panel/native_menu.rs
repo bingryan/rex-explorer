@@ -322,6 +322,7 @@ pub(crate) fn branch_menu_job_for_target(
 pub(crate) struct PickItem {
     pub(crate) id: String,
     pub(crate) title: String,
+    pub(crate) subtitle: Option<String>,
     pub(crate) icon: Option<String>,
     pub(crate) destructive: bool,
 }
@@ -331,6 +332,7 @@ impl PickItem {
         Self {
             id: id.to_string(),
             title: title.to_string(),
+            subtitle: None,
             icon: None,
             destructive: false,
         }
@@ -340,6 +342,7 @@ impl PickItem {
         Self {
             id: id.to_string(),
             title: title.to_string(),
+            subtitle: None,
             icon: None,
             destructive: true,
         }
@@ -753,6 +756,9 @@ fn run_pick(
         .iter()
         .map(|item| {
             let mut entry = json!({ "id": item.id, "title": item.title });
+            if let Some(subtitle) = &item.subtitle {
+                entry["subtitle"] = json!(subtitle);
+            }
             if let Some(icon) = &item.icon {
                 entry["icon"] = json!(icon);
             }
@@ -1339,6 +1345,7 @@ fn plugin_row_menu_completion(
             PickItem {
                 id: action.id.clone(),
                 title,
+                subtitle: None,
                 icon: None,
                 destructive,
             }
@@ -1376,6 +1383,7 @@ fn plugin_action_dialog_completion(
     action: rex_explorer_plugin_api::ViewAction,
 ) -> NativeMenuCompletion {
     let mut choice_id = None;
+    let mut selected_choice = None;
     let mut input_value = None;
     if let Some(choices) = &action.choices {
         let valid: Vec<&rex_explorer_plugin_api::ActionChoice> = choices
@@ -1392,7 +1400,15 @@ fn plugin_action_dialog_completion(
                 } else {
                     title
                 };
-                PickItem::plain(&choice.id, &title)
+                let mut item = PickItem::plain(&choice.id, &title);
+                if let Some(subtitle) = &choice.subtitle {
+                    let subtitle = crate::render::sanitize_plugin_text(subtitle);
+                    let subtitle = subtitle.trim();
+                    if !subtitle.is_empty() {
+                        item.subtitle = Some(subtitle.to_string());
+                    }
+                }
+                item
             })
             .collect();
         if items.is_empty() {
@@ -1401,6 +1417,7 @@ fn plugin_action_dialog_completion(
         let title = crate::render::sanitize_plugin_text(&action.label);
         match run_pick(tracker, bin, session, &title, "", &items) {
             Ok(Some(choice)) if valid.iter().any(|item| item.id == choice) => {
+                selected_choice = valid.iter().copied().find(|item| item.id == choice);
                 choice_id = Some(choice);
             }
             Ok(_) => return NativeMenuCompletion::empty(),
@@ -1420,7 +1437,10 @@ fn plugin_action_dialog_completion(
             Err(failure) => return dialog_failure_completion(failure),
         }
     }
-    if let Some(confirm) = &action.confirm {
+    if let Some(confirm) = selected_choice
+        .and_then(|choice| choice.confirm.as_ref())
+        .or(action.confirm.as_ref())
+    {
         let title = crate::render::sanitize_plugin_text(&confirm.title);
         let mut detail = crate::render::sanitize_plugin_text(&confirm.detail);
         if let Some(input) = &input_value {
@@ -1431,12 +1451,15 @@ fn plugin_action_dialog_completion(
                 .collect();
             let preview = crate::render::sanitize_plugin_text(&preview);
             let preview = preview.trim();
-            if !preview.is_empty() {
-                if detail.is_empty() {
-                    detail = preview.to_string();
-                } else {
-                    detail = format!("{detail} {preview}");
-                }
+            let preview = if preview.is_empty() {
+                "(body contains no displayable text)"
+            } else {
+                preview
+            };
+            if detail.is_empty() {
+                detail = preview.to_string();
+            } else {
+                detail = format!("{detail} {preview}");
             }
         }
         let label = crate::render::sanitize_plugin_text(&action.label);

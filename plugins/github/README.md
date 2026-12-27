@@ -42,16 +42,17 @@ Re-run `rex-explorer plugin install github` after an upgrade to get the newly bu
   toggle (`--author @me` for PRs, `--assignee @me` for issues; applies to closed rows
   too), and **Refresh** (`R`). Mode and Mine are stored per repository under the plugin
   data directory.
-- Row actions: **Open in browser** (`o`); **Comment** (`C`) on every row; for open pull
-  requests, **Checkout** (`c`), **Close** (`x`), **Merge** (`g` — `m` is the panel's
-  row-menu key), and **Request review** (`a`); for open issues, **Close issue** (`x`);
-  for closed PRs and issues, **Reopen** (`u` — `r` is a host-reserved panel key).
-  Close and reopen ask for confirmation and run `gh pr close` / `gh issue close` /
-  `gh pr reopen` / `gh issue reopen`; close leaves the item in the repository's closed
-  list and reopen returns it to the open list. Close, merge, checkout, reopen, comment,
-  and request review refuse with a notice when the row is not in the focused
-  repository's cached view (for example after switching repositories mid-dialog);
-  reopen checks the closed cache, while comment accepts any cached row from either list.
+- Row actions: **Open in browser** (`o`); **Comment** (`C`) and **Labels** (`l`) on every
+  row; for open pull requests, **Checkout** (`c`), **Close** (`x`), **Merge** (`g` — `m`
+  is the panel's row-menu key), and **Request review** (`a`); for open issues, **Close
+  issue** (`x`); for closed PRs and issues, **Reopen** (`u` — `r` is a host-reserved
+  panel key). Close and reopen ask for confirmation and run `gh pr close` /
+  `gh issue close` / `gh pr reopen` / `gh issue reopen`; close leaves the item in the
+  repository's closed list and reopen returns it to the open list. Close, merge,
+  checkout, reopen, comment, request review, and labels refuse with a notice when the
+  row is not in the focused repository's cached view (for example after switching
+  repositories mid-dialog); reopen checks the closed cache, while comment and labels
+  accept any cached row from either the open or closed list.
 - **Comment** asks for the body in the panel's text input dialog, then shows a non-danger
   confirmation including the first 80 characters of the body. The body is written once to
   a `0600` temporary file in the plugin data directory, passed by path via
@@ -61,6 +62,25 @@ Re-run `rex-explorer plugin install github` after an upgrade to get the newly bu
 - **Request review** asks for a GitHub login, validates it (`[A-Za-z0-9-]+`, no leading
   hyphen), and runs `gh pr edit <n> --add-reviewer <login>` after a non-danger
   confirmation. Success shows `Requested review from <login>`.
+- **Labels** opens a picker titled `Labels on PR #<n>` / `Labels on issue #<n>` with up to
+  50 repository labels, ordered current-first (the item's labels alphabetically, then the
+  rest alphabetically) so removals stay reachable in large repositories; labels already on
+  the item carry the `current` subtitle. Choosing a label not on the item runs
+  `gh pr edit <n> --add-label <label>` / `gh issue edit <n> --add-label <label>`; choosing
+  one already on it runs `--remove-label <label>`. Each choice confirms with a non-danger
+  `Add label <label> to PR #<n>?` / `Remove label <label> from issue #<n>?` dialog, then
+  refreshes; one label changes per invocation. Before editing, the action re-fetches the
+  item's current labels with `gh pr view <n> --json labels` / `gh issue view <n> --json
+  labels` (10 s cap) and decides add-vs-remove from that fresh state; a fetch failure
+  refuses with `Could not verify the labels on PR #<n>; try again`, and a stale picker
+  whose confirm direction no longer matches the fresh state refuses with a refresh notice
+  instead of inverting the action. Only names from the fetched repository label list are
+  accepted, allowing any non-empty UTF-8 name up to 100 characters with no leading `-`
+  and no NUL, control (`Cc`), or format (`Cf`) characters; free text never reaches `gh`,
+  and the label value is passed as a separate argv element. Success shows `Added label
+  <label> to PR #<n>` / `Removed label <label> from issue #<n>`. Per-choice confirms
+  require plugin 0.4.0+; an older host ignores them, so picking a label applies the edit
+  directly.
 - **Reopen** runs `gh pr reopen <n>` / `gh issue reopen <n>` and shows
   `Reopened PR #<n>` / `Reopened issue #<n>`.
 - **Merge** is a danger-confirmed action that runs `gh pr merge --merge` (a merge commit;
@@ -75,15 +95,22 @@ Re-run `rex-explorer plugin install github` after an upgrade to get the newly bu
 ## Safety and caching
 
 - `gh` and `git` are always invoked as argv with bounded timeouts (18 s for the
-  whole view fetch, 30 s for checkout/close/merge/reopen/comment/review, 10 s for the
-  fresh merge pre-check); never through a shell.
-- Successful close/merge/reopen drops the repository's cached PR and issue rows (all
-  open/closed and Mine variants), shows a notice (`Closed PR #<n>`, `Merged PR #<n>`,
-  `Closed issue #<n>`, `Reopened PR #<n>`, or `Reopened issue #<n>`), and asks the view to
-  refresh.
+  whole view fetch and label list fetch, 30 s for
+  checkout/close/merge/reopen/comment/review/label edits, 10 s for the fresh merge
+  and label pre-checks); never through a shell.
+- Successful close/merge/reopen/label actions drop the repository's cached PR and issue
+  rows (all open/closed and Mine variants) plus the cached label list, show a notice
+  (`Closed PR #<n>`, `Merged PR #<n>`, `Closed issue #<n>`, `Reopened PR #<n>`,
+  `Reopened issue #<n>`, `Added label <label> to …`, or `Removed label <label> from …`),
+  and ask the view to refresh.
 - The last successful PR/issue JSON is cached per repository in the plugin data directory
   (`<app-data>/plugin-data/github`) in separate open/closed × all/mine cache files.
   Fetch failures keep the cached rows and show an error line with tokens redacted.
+- Repository labels (`gh label list --limit 200 --json name`) are cached per repository
+  beside the rows cache in `<key>-labels.json` for 120 s (matching the view refresh
+  interval), so each refresh cycle fetches them once; the picker offers at most 50
+  choices with the item's current labels first. A label fetch failure leaves the
+  view rows usable but refuses the Labels action with a redacted notice.
 - Comment bodies are treated as data: they are written verbatim to a private temp file
   and never interpolated into a command line.
 - Checkout asks for confirmation, then refuses with a notice when the work tree is dirty

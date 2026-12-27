@@ -7,8 +7,8 @@
 //! the platform app-data directory.
 //!
 //! Lists, view rendering, and row actions (checkout, close, merge, reopen,
-//! comment, request review) live here; `gh` and `git` are always invoked as
-//! argv (never through a shell) with bounded timeouts.
+//! comment, request review, labels) live here; `gh` and `git` are always
+//! invoked as argv (never through a shell) with bounded timeouts.
 
 use std::collections::HashMap;
 use std::io::{self, Write};
@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
+use rex_explorer_plugin_api::view::MAX_ACTION_CHOICES;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -38,6 +39,8 @@ const AUTH_TIMEOUT: Duration = Duration::from_secs(4);
 const ACTION_TIMEOUT: Duration = Duration::from_secs(30);
 /// Fresh mergeability query budget before merging.
 const MERGE_VIEW_TIMEOUT: Duration = Duration::from_secs(10);
+/// Fresh item label query budget before a label edit.
+const ITEM_VIEW_TIMEOUT: Duration = Duration::from_secs(10);
 const GIT_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 
 const INSTALL_HINT: &str = "Install the GitHub CLI: https://cli.github.com";
@@ -51,6 +54,8 @@ const PR_STATUS_JQ: &str =
     "map(.statusCheckRollup = ([.statusCheckRollup[]? | {__typename, status, conclusion, state}]))";
 /// List output cap for large repositories (rollups on many PRs).
 const LIST_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
+/// Label list cache lifetime, matching the default view refresh interval.
+const LABELS_TTL_SECS: u64 = 120;
 
 /// Declared contributions: v2 views only, no palette actions or facts.
 pub fn contributions() -> Value {
@@ -375,6 +380,122 @@ fn save_cache(repo: &Repo, mine: bool, closed: bool, record: &CacheRecord) {
     if let Ok(value) = serde_json::to_value(record) {
         let _ = write_json_atomic(&cache_path(repo, mine, closed), &value);
     }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct LabelsCache {
+    #[serde(default)]
+    fetched_at: u64,
+    #[serde(default)]
+    labels: Vec<String>,
+}
+
+fn labels_cache_path(repo: &Repo) -> PathBuf {
+    plugin_data_dir()
+        .join("cache")
+        .join(format!("{}-labels.json", repo_key(repo)))
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or_default()
+}
+
+fn load_labels_cache(repo: &Repo) -> Option<LabelsCache> {
+    read_json(&labels_cache_path(repo)).and_then(|value| serde_json::from_value(value).ok())
+}
+
+fn save_labels_cache(repo: &Repo, labels: &[String]) {
+    let cache = LabelsCache {
+        fetched_at: unix_now(),
+        labels: labels.to_vec(),
+    };
+    if let Ok(value) = serde_json::to_value(cache) {
+        let _ = write_json_atomic(&labels_cache_path(repo), &value);
+    }
+}
+
+fn labels_cache_is_fresh(cache: &LabelsCache) -> bool {
+    unix_now().saturating_sub(cache.fetched_at) < LABELS_TTL_SECS
+}
+
+fn valid_label_name(name: &str) -> bool {
+    let count = name.chars().count();
+    if !(1..=100).contains(&count) || name.starts_with('-') {
+        return false;
+    }
+    name.chars()
+        .all(|ch| ch != '\0' && !ch.is_control() && !is_format_char(ch))
+}
+
+/// Unicode `Cf` (format) code points, refused in label names alongside `Cc`.
+fn is_format_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x00AD
+            | 0x0600..=0x0605
+            | 0x061C
+            | 0x06DD
+            | 0x070F
+            | 0x0890..=0x0891
+            | 0x08E2
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x2064
+            | 0x2066..=0x206F
+            | 0xFEFF
+            | 0xFFF9..=0xFFFB
+            | 0x110BD
+            | 0x110CD
+            | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0001
+            | 0xE0020..=0xE007F
+    )
+}
+
+/// Choice ids carry the confirm-implied direction (`a:` add, `r:` remove)
+/// plus a SHA-256 of the label name, so every label name (including 100-char
+/// unicode ones) stays inside the host's `[A-Za-z0-9._:-]{1,128}` view-id rule.
+fn encode_label_id(name: &str, on_item: bool) -> String {
+    let direction = if on_item { "r:" } else { "a:" };
+    format!("{direction}{}", sha256_hex(name.as_bytes()))
+}
+
+/// Returns `(confirm_implied_remove, label_hash)`.
+fn decode_label_id(id: &str) -> Option<(bool, &str)> {
+    let (direction, digest) = id.split_once(':')?;
+    let removing = match direction {
+        "a" => false,
+        "r" => true,
+        _ => return None,
+    };
+    if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some((removing, digest))
+}
+
+fn resolve_label_choice<'a>(id: &str, labels: &'a [String]) -> Result<(bool, &'a str), Value> {
+    let Some((removing, digest)) = decode_label_id(id) else {
+        return Err(notice_result(
+            "Unknown label; reopen the label picker",
+            "error",
+        ));
+    };
+    let Some(label) = labels.iter().find(|name| {
+        valid_label_name(name) && digest.eq_ignore_ascii_case(&sha256_hex(name.as_bytes()))
+    }) else {
+        return Err(notice_result(
+            "That label is not in this repository's label list",
+            "error",
+        ));
+    };
+    Ok((removing, label.as_str()))
 }
 
 /// Parses an https, ssh, git, or scp-like remote URL into a repo spec.
@@ -798,6 +919,60 @@ fn gh_auth_status(
             "could not run gh: {error}"
         )))),
     }
+}
+
+fn fetch_labels(
+    bin: &str,
+    repo: &Repo,
+    repo_root: Option<&Path>,
+    timeout: Duration,
+) -> Result<Vec<String>, GhError> {
+    if timeout.is_zero() {
+        return Err(GhError::Failed("gh timed out after 0s".into()));
+    }
+    let args: Vec<String> = [
+        "label".to_string(),
+        "list".to_string(),
+        "--limit".to_string(),
+        "200".to_string(),
+        "--json".to_string(),
+        "name".to_string(),
+        format!("--repo={}", repo.slug()),
+    ]
+    .into_iter()
+    .collect();
+    let result = run_gh_with_cap(bin, &args, repo_root, timeout, LIST_CAPTURE_BYTES)?;
+    if result.stdout.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let raw: Vec<Value> = serde_json::from_str(&result.stdout).map_err(|error| {
+        GhError::Failed(format!("gh label list returned invalid JSON: {error}"))
+    })?;
+    let mut names: Vec<String> = Vec::new();
+    for item in raw {
+        let Some(name) = item.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        if valid_label_name(name) && !names.iter().any(|existing| existing == name) {
+            names.push(name.to_string());
+        }
+    }
+    Ok(names)
+}
+
+fn load_or_fetch_labels(
+    repo: &Repo,
+    repo_root: Option<&Path>,
+    timeout: Duration,
+) -> Result<Vec<String>, GhError> {
+    if let Some(cache) = load_labels_cache(repo)
+        && labels_cache_is_fresh(&cache)
+    {
+        return Ok(cache.labels);
+    }
+    let labels = fetch_labels(&gh_bin(), repo, repo_root, timeout)?;
+    save_labels_cache(repo, &labels);
+    Ok(labels)
 }
 
 fn list_args(kind: &str, repo: &Repo, mine: bool, closed: bool) -> Vec<String> {
@@ -1230,6 +1405,7 @@ fn pr_row(
     repo: &Repo,
     now: DateTime<Utc>,
     closed: bool,
+    repo_labels: Option<&[String]>,
 ) -> Option<(Value, String, String)> {
     let number = pr.get("number").and_then(Value::as_u64)?;
     let title = pr.get("title").and_then(Value::as_str).unwrap_or("");
@@ -1267,7 +1443,7 @@ fn pr_row(
     badges.extend(label_badges(&item_labels));
 
     let updated_at = updated.to_string();
-    let actions = if closed {
+    let mut actions = if closed {
         vec![
             open_action(),
             comment_action("pr", number),
@@ -1283,6 +1459,7 @@ fn pr_row(
             request_review_action(number, title),
         ]
     };
+    actions.push(labels_action("pr", number, &item_labels, repo_labels));
     let row = json!({
         "id": format!("pr-{number}"),
         "title": format!("#{number} {title}"),
@@ -1304,7 +1481,12 @@ fn pr_row(
     Some((row, group.to_string(), updated_at))
 }
 
-fn issue_row(issue: &Value, now: DateTime<Utc>, closed: bool) -> Option<(Value, String)> {
+fn issue_row(
+    issue: &Value,
+    now: DateTime<Utc>,
+    closed: bool,
+    repo_labels: Option<&[String]>,
+) -> Option<(Value, String)> {
     let number = issue.get("number").and_then(Value::as_u64)?;
     let title = issue.get("title").and_then(Value::as_str).unwrap_or("");
     let updated = issue.get("updatedAt").and_then(Value::as_str).unwrap_or("");
@@ -1315,7 +1497,7 @@ fn issue_row(issue: &Value, now: DateTime<Utc>, closed: bool) -> Option<(Value, 
     }
     let item_labels = labels(issue);
     let badges = label_badges(&item_labels);
-    let actions = if closed {
+    let mut actions = if closed {
         vec![
             open_action(),
             comment_action("issue", number),
@@ -1328,6 +1510,7 @@ fn issue_row(issue: &Value, now: DateTime<Utc>, closed: bool) -> Option<(Value, 
             close_issue_action(number, title),
         ]
     };
+    actions.push(labels_action("issue", number, &item_labels, repo_labels));
     let row = json!({
         "id": format!("issue-{number}"),
         "title": format!("#{number} {title}"),
@@ -1338,10 +1521,15 @@ fn issue_row(issue: &Value, now: DateTime<Utc>, closed: bool) -> Option<(Value, 
     Some((row, updated.to_string()))
 }
 
-fn pr_groups(prs: &[Value], repo: &Repo, now: DateTime<Utc>) -> Vec<Value> {
+fn pr_groups(
+    prs: &[Value],
+    repo: &Repo,
+    now: DateTime<Utc>,
+    repo_labels: Option<&[String]>,
+) -> Vec<Value> {
     let mut buckets: HashMap<&'static str, Vec<(String, Value)>> = HashMap::new();
     for pr in prs {
-        if let Some((row, group, updated_at)) = pr_row(pr, repo, now, false) {
+        if let Some((row, group, updated_at)) = pr_row(pr, repo, now, false, repo_labels) {
             let entry = match group.as_str() {
                 "changes-requested" => buckets.entry("changes-requested").or_default(),
                 "approved" => buckets.entry("approved").or_default(),
@@ -1369,10 +1557,17 @@ fn pr_groups(prs: &[Value], repo: &Repo, now: DateTime<Utc>) -> Vec<Value> {
     groups
 }
 
-fn issue_groups(issues: &[Value], now: DateTime<Utc>, closed: bool) -> Vec<Value> {
+fn issue_groups(
+    issues: &[Value],
+    now: DateTime<Utc>,
+    closed: bool,
+    repo_labels: Option<&[String]>,
+) -> Vec<Value> {
     let mut rows: Vec<(String, Value)> = issues
         .iter()
-        .filter_map(|issue| issue_row(issue, now, closed).map(|(row, updated)| (updated, row)))
+        .filter_map(|issue| {
+            issue_row(issue, now, closed, repo_labels).map(|(row, updated)| (updated, row))
+        })
         .collect();
     rows.sort_by(|a, b| b.0.cmp(&a.0));
     if rows.is_empty() {
@@ -1387,11 +1582,19 @@ fn issue_groups(issues: &[Value], now: DateTime<Utc>, closed: bool) -> Vec<Value
     vec![json!({ "id": id, "title": title, "rows": rows })]
 }
 
-fn closed_groups(prs: &[Value], issues: &[Value], repo: &Repo, now: DateTime<Utc>) -> Vec<Value> {
+fn closed_groups(
+    prs: &[Value],
+    issues: &[Value],
+    repo: &Repo,
+    now: DateTime<Utc>,
+    repo_labels: Option<&[String]>,
+) -> Vec<Value> {
     let mut groups = Vec::new();
     let mut pr_rows: Vec<(String, Value)> = prs
         .iter()
-        .filter_map(|pr| pr_row(pr, repo, now, true).map(|(row, _, updated)| (updated, row)))
+        .filter_map(|pr| {
+            pr_row(pr, repo, now, true, repo_labels).map(|(row, _, updated)| (updated, row))
+        })
         .collect();
     pr_rows.sort_by(|a, b| b.0.cmp(&a.0));
     if !pr_rows.is_empty() {
@@ -1402,7 +1605,7 @@ fn closed_groups(prs: &[Value], issues: &[Value], repo: &Repo, now: DateTime<Utc
             "rows": rows
         }));
     }
-    groups.extend(issue_groups(issues, now, true));
+    groups.extend(issue_groups(issues, now, true, repo_labels));
     groups
 }
 
@@ -1519,12 +1722,20 @@ fn view_before(view_id: &str, params: &Value, deadline: Instant) -> Result<Value
         save_cache(&repo, settings.mine, closed, &new_cache);
     }
 
+    let repo_labels = load_or_fetch_labels(&repo, root_path, remaining()).ok();
+
     let now = Utc::now();
     let (groups, empty_text) = match settings.mode {
-        ViewMode::Prs => (pr_groups(&prs, &repo, now), "No pull requests".to_string()),
-        ViewMode::Issues => (issue_groups(&issues, now, false), "No issues".to_string()),
+        ViewMode::Prs => (
+            pr_groups(&prs, &repo, now, repo_labels.as_deref()),
+            "No pull requests".to_string(),
+        ),
+        ViewMode::Issues => (
+            issue_groups(&issues, now, false, repo_labels.as_deref()),
+            "No issues".to_string(),
+        ),
         ViewMode::Closed => (
-            closed_groups(&prs, &issues, &repo, now),
+            closed_groups(&prs, &issues, &repo, now, repo_labels.as_deref()),
             "No closed pull requests or issues".to_string(),
         ),
     };
@@ -1725,6 +1936,7 @@ fn clear_cache(repo: &Repo) {
             let _ = std::fs::remove_file(cache_path(repo, mine, closed));
         }
     }
+    let _ = std::fs::remove_file(labels_cache_path(repo));
 }
 
 fn args_str<'a>(params: &'a Value, key: &str) -> Option<&'a str> {
@@ -1921,6 +2133,69 @@ fn row_label(kind: &str, number: u64) -> String {
         "issue" => format!("Issue #{number}"),
         _ => format!("Row #{number}"),
     }
+}
+
+fn row_target(kind: &str, number: u64) -> String {
+    match kind {
+        "pr" => format!("PR #{number}"),
+        _ => format!("issue #{number}"),
+    }
+}
+
+fn labels_action(
+    kind: &str,
+    number: u64,
+    item_labels: &[String],
+    repo_labels: Option<&[String]>,
+) -> Value {
+    let target = row_target(kind, number);
+    let mut action = json!({
+        "id": "labels",
+        "label": format!("Labels on {target}"),
+        "key": "l",
+    });
+    let Some(labels) = repo_labels.filter(|labels| !labels.is_empty()) else {
+        return action;
+    };
+    let mut ordered: Vec<(&String, bool)> = labels
+        .iter()
+        .map(|name| {
+            let on_item = item_labels.iter().any(|label| label == name);
+            (name, on_item)
+        })
+        .collect();
+    ordered.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let choices: Vec<Value> = ordered
+        .into_iter()
+        .take(MAX_ACTION_CHOICES)
+        .map(|(name, on_item)| {
+            let confirm_title = if on_item {
+                format!("Remove label `{name}` from {target}?")
+            } else {
+                format!("Add label `{name}` to {target}?")
+            };
+            let detail = if on_item {
+                "Removes the label on GitHub."
+            } else {
+                "Adds the label on GitHub."
+            };
+            let mut choice = json!({
+                "id": encode_label_id(name, on_item),
+                "label": name,
+                "confirm": {
+                    "title": confirm_title,
+                    "detail": detail,
+                    "danger": false
+                }
+            });
+            if on_item {
+                choice["subtitle"] = json!("current");
+            }
+            choice
+        })
+        .collect();
+    action["choices"] = json!(choices);
+    action
 }
 
 fn row_not_in_view_notice(kind: &str, number: u64) -> Value {
@@ -2194,6 +2469,128 @@ fn review_row(params: &Value) -> Value {
     }
 }
 
+fn labels_row(params: &Value) -> Value {
+    let (repo, kind, number) = match parse_action_row(params) {
+        Ok(parsed) => parsed,
+        Err(notice) => return notice,
+    };
+    if kind != "pr" && kind != "issue" {
+        return notice_result(
+            "Labels are only available for pull requests and issues",
+            "error",
+        );
+    }
+    if !cached_row_exists_any(&repo, kind, number) {
+        return row_not_in_view_notice(kind, number);
+    }
+    let root = action_repo_root(params);
+    if let Err(notice) = require_authenticated(&repo, root.as_deref()) {
+        return notice;
+    }
+    let labels = match load_or_fetch_labels(&repo, root.as_deref(), VIEW_DEADLINE) {
+        Ok(labels) => labels,
+        Err(GhError::Missing) => return notice_result(INSTALL_HINT, "error"),
+        Err(GhError::Failed(message)) => {
+            return notice_result(&format!("Could not load labels: {message}"), "error");
+        }
+    };
+    if labels.is_empty() {
+        return notice_result("This repository has no labels", "warn");
+    }
+    let Some(choice) = params
+        .get("args")
+        .and_then(|args| args.get("choice_id"))
+        .and_then(Value::as_str)
+    else {
+        return notice_result("Choose a label from the picker", "warn");
+    };
+    let (confirmed_remove, label) = match resolve_label_choice(choice, &labels) {
+        Ok(resolved) => resolved,
+        Err(notice) => return notice,
+    };
+    let target = row_target(kind, number);
+    let fresh = match fetch_item_labels(&repo, root.as_deref(), kind, number) {
+        Ok(fresh) => fresh,
+        Err(GhError::Missing) => return notice_result(INSTALL_HINT, "error"),
+        Err(GhError::Failed(_)) => {
+            return notice_result(
+                &format!("Could not verify the labels on {target}; try again"),
+                "error",
+            );
+        }
+    };
+    let on_item = fresh.iter().any(|existing| existing == label);
+    if on_item != confirmed_remove {
+        return notice_result(
+            &format!("The labels on {target} changed; refresh and try again"),
+            "warn",
+        );
+    }
+    let removing = on_item;
+    let flag = if removing {
+        "--remove-label"
+    } else {
+        "--add-label"
+    };
+    let label = label.to_string();
+    let args: Vec<String> = [
+        kind.to_string(),
+        "edit".to_string(),
+        number.to_string(),
+        flag.to_string(),
+        label.clone(),
+        format!("--repo={}", repo.slug()),
+    ]
+    .into_iter()
+    .collect();
+    match run_gh(&gh_bin(), &args, root.as_deref(), ACTION_TIMEOUT) {
+        Ok(_) => {
+            clear_cache(&repo);
+            let target = row_target(kind, number);
+            let notice = if removing {
+                format!("Removed label `{label}` from {target}")
+            } else {
+                format!("Added label `{label}` to {target}")
+            };
+            notice_and_refresh(&notice, "ok")
+        }
+        Err(GhError::Missing) => notice_result(INSTALL_HINT, "error"),
+        Err(GhError::Failed(message)) => {
+            notice_result(&format!("Label update failed: {message}"), "error")
+        }
+    }
+}
+
+/// Current labels on the item, fetched fresh with a 10 s cap rather than
+/// trusting a row cache that may be stale or belong to another view mode.
+fn fetch_item_labels(
+    repo: &Repo,
+    root: Option<&Path>,
+    kind: &str,
+    number: u64,
+) -> Result<Vec<String>, GhError> {
+    let args: Vec<String> = [
+        kind.to_string(),
+        "view".to_string(),
+        number.to_string(),
+        "--json".to_string(),
+        "labels".to_string(),
+        format!("--repo={}", repo.slug()),
+    ]
+    .into_iter()
+    .collect();
+    let result = run_gh(&gh_bin(), &args, root, ITEM_VIEW_TIMEOUT)?;
+    let fresh: Value = serde_json::from_str(result.stdout.trim()).map_err(|error| {
+        GhError::Failed(format!("gh {kind} view returned invalid JSON: {error}"))
+    })?;
+    if !fresh.get("labels").is_some_and(Value::is_array) {
+        return Err(GhError::Failed(format!(
+            "gh {kind} view returned no labels"
+        )));
+    }
+    Ok(labels(&fresh))
+}
+
 /// `gh pr view` fields used to confirm a PR can still be merged.
 fn fresh_merge_refusal(repo: &Repo, root: &Path, number: u64) -> Result<Option<String>, Value> {
     let args: Vec<String> = [
@@ -2351,6 +2748,7 @@ pub fn execute(command_id: &str, params: &Value) -> Result<Value, (i64, String)>
         "reopen" => Ok(reopen_row(params)),
         "comment" => Ok(comment_row(params)),
         "review" => Ok(review_row(params)),
+        "labels" => Ok(labels_row(params)),
         _ => Err((-32602, format!("unknown command: {command_id}"))),
     }
 }
@@ -2473,6 +2871,19 @@ mod tests {
             status_check_badge(&context_failure),
             Some(("Checks failed", "error"))
         );
+    }
+
+    #[test]
+    fn label_names_follow_github_charset_rules() {
+        assert!(valid_label_name("area: cli"));
+        assert!(valid_label_name("日本語ラベル"));
+        assert!(valid_label_name(&"a".repeat(100)));
+        assert!(!valid_label_name(&"a".repeat(101)));
+        assert!(!valid_label_name(""));
+        assert!(!valid_label_name("-leading"));
+        assert!(!valid_label_name("bell\u{0007}char"));
+        assert!(!valid_label_name("zero\u{200B}width"));
+        assert!(!valid_label_name("nul\0char"));
     }
 
     #[test]
