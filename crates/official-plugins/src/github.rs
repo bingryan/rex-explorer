@@ -6,8 +6,9 @@
 //! sets it to `<app-data>/plugin-data/github`, and direct runs fall back to
 //! the platform app-data directory.
 //!
-//! Only read-only lists and view actions live here; `gh` and `git` are always
-//! invoked as argv (never through a shell) with bounded timeouts.
+//! Lists, view rendering, and row actions (checkout, close, merge) live here;
+//! `gh` and `git` are always invoked as argv (never through a shell) with
+//! bounded timeouts.
 
 use std::collections::HashMap;
 use std::io;
@@ -32,8 +33,8 @@ const VIEW_TITLE: &str = "GitHub";
 const VIEW_DEADLINE: Duration = Duration::from_secs(18);
 /// Auth probe budget (within the view deadline).
 const AUTH_TIMEOUT: Duration = Duration::from_secs(4);
-/// `gh pr checkout` budget.
-const CHECKOUT_TIMEOUT: Duration = Duration::from_secs(30);
+/// `gh pr checkout`, `gh pr merge`, `gh pr close`, and `gh issue close` budget.
+const ACTION_TIMEOUT: Duration = Duration::from_secs(30);
 const GIT_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 
 const INSTALL_HINT: &str = "Install the GitHub CLI: https://cli.github.com";
@@ -1105,6 +1106,32 @@ fn checkout_action(number: u64, head: &str, repo: &Repo) -> Value {
     })
 }
 
+fn close_pr_action(number: u64, title: &str) -> Value {
+    json!({
+        "id": "close",
+        "label": "Close",
+        "key": "x",
+        "confirm": {
+            "title": format!("Close PR #{number} {title}?"),
+            "detail": "The PR stays in the repository's closed list.",
+            "danger": false
+        }
+    })
+}
+
+fn close_issue_action(number: u64, title: &str) -> Value {
+    json!({
+        "id": "close",
+        "label": "Close issue",
+        "key": "x",
+        "confirm": {
+            "title": format!("Close issue #{number} {title}?"),
+            "detail": "The issue stays in the repository's closed list.",
+            "danger": false
+        }
+    })
+}
+
 fn pr_row(pr: &Value, repo: &Repo, now: DateTime<Utc>) -> Option<(Value, String, String)> {
     let number = pr.get("number").and_then(Value::as_u64)?;
     let title = pr.get("title").and_then(Value::as_str).unwrap_or("");
@@ -1147,7 +1174,11 @@ fn pr_row(pr: &Value, repo: &Repo, now: DateTime<Utc>) -> Option<(Value, String,
         "title": format!("#{number} {title}"),
         "subtitle": subtitle_parts.join(" · "),
         "badges": badges,
-        "actions": [open_action(), checkout_action(number, head, repo)]
+        "actions": [
+            open_action(),
+            checkout_action(number, head, repo),
+            close_pr_action(number, title),
+        ]
     });
     let group = if is_draft {
         "draft"
@@ -1177,7 +1208,7 @@ fn issue_row(issue: &Value, now: DateTime<Utc>) -> Option<(Value, String)> {
         "title": format!("#{number} {title}"),
         "subtitle": subtitle_parts.join(" · "),
         "badges": badges,
-        "actions": [open_action()]
+        "actions": [open_action(), close_issue_action(number, title)]
     });
     Some((row, updated.to_string()))
 }
@@ -1464,7 +1495,7 @@ fn parse_row_id(row_id: &str) -> Option<(&'static str, u64)> {
     }
 }
 
-fn cached_row_url(repo: &Repo, kind: &str, number: u64) -> Option<String> {
+fn cached_row_string(repo: &Repo, kind: &str, number: u64, field: &str) -> Option<String> {
     let current_mine = load_settings(repo).mine;
     for mine in [current_mine, !current_mine] {
         let cache = load_cache(repo, mine);
@@ -1475,15 +1506,27 @@ fn cached_row_url(repo: &Repo, kind: &str, number: u64) -> Option<String> {
         }) else {
             continue;
         };
-        if let Some(url) = items
+        if let Some(value) = items
             .into_iter()
             .find(|item| item.get("number").and_then(Value::as_u64) == Some(number))
-            .and_then(|item| item.get("url").and_then(Value::as_str).map(str::to_string))
+            .and_then(|item| item.get(field).and_then(Value::as_str).map(str::to_string))
         {
-            return Some(url);
+            return Some(value);
         }
     }
     None
+}
+
+fn cached_row_url(repo: &Repo, kind: &str, number: u64) -> Option<String> {
+    cached_row_string(repo, kind, number, "url")
+}
+
+/// Drop both cached list files (all/mine filters) for the repository.
+fn clear_cache(repo: &Repo) {
+    for mine in [false, true] {
+        // Best-effort: a refresh re-fetches even when a file is already gone.
+        let _ = std::fs::remove_file(cache_path(repo, mine));
+    }
 }
 
 fn args_str<'a>(params: &'a Value, key: &str) -> Option<&'a str> {
@@ -1662,11 +1705,63 @@ fn checkout_row(params: &Value) -> Value {
     ]
     .into_iter()
     .collect();
-    match run_gh(&gh_bin(), &args, Some(&root), CHECKOUT_TIMEOUT) {
+    match run_gh(&gh_bin(), &args, Some(&root), ACTION_TIMEOUT) {
         Ok(_) => notice_and_refresh(&format!("Checked out PR #{number}"), "ok"),
         Err(GhError::Missing) => notice_result(INSTALL_HINT, "error"),
         Err(GhError::Failed(message)) => {
             notice_result(&format!("Checkout failed: {message}"), "error")
+        }
+    }
+}
+
+fn parse_action_row(params: &Value) -> Result<(Repo, &'static str, u64), Value> {
+    let Some(repo) = action_repo(params) else {
+        return Err(notice_result("Not a GitHub repository", "error"));
+    };
+    let Some(row_id) = args_str(params, "row_id") else {
+        return Err(notice_result("No row selected", "error"));
+    };
+    let Some((kind, number)) = parse_row_id(row_id) else {
+        return Err(notice_result("Unknown row", "error"));
+    };
+    Ok((repo, kind, number))
+}
+
+fn close_row(params: &Value) -> Value {
+    let (repo, kind, number) = match parse_action_row(params) {
+        Ok(parsed) => parsed,
+        Err(notice) => return notice,
+    };
+    let root = action_repo_root(params);
+    if let Err(notice) = require_authenticated(&repo, root.as_deref()) {
+        return notice;
+    }
+    let noun = match kind {
+        "pr" => "pr",
+        "issue" => "issue",
+        _ => {
+            return notice_result(
+                "Close is only available for pull requests and issues",
+                "error",
+            );
+        }
+    };
+    let args: Vec<String> = [
+        noun.to_string(),
+        "close".to_string(),
+        number.to_string(),
+        format!("--repo={}", repo.slug()),
+    ]
+    .into_iter()
+    .collect();
+    match run_gh(&gh_bin(), &args, root.as_deref(), ACTION_TIMEOUT) {
+        Ok(_) => {
+            clear_cache(&repo);
+            refresh_result()
+        }
+        Err(GhError::Missing) => notice_result(INSTALL_HINT, "error"),
+        Err(GhError::Failed(message)) => {
+            notice_result(&format!("Close failed: {message}"), "error")
         }
     }
 }
@@ -1710,6 +1805,7 @@ pub fn execute(command_id: &str, params: &Value) -> Result<Value, (i64, String)>
         }
         "open" => Ok(open_row(params)),
         "checkout" => Ok(checkout_row(params)),
+        "close" => Ok(close_row(params)),
         _ => Err((-32602, format!("unknown command: {command_id}"))),
     }
 }

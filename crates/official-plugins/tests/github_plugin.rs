@@ -90,6 +90,11 @@ case "$1 $2" in
     if [ -n "${FAKE_GH_CHECKOUT_EXIT:-}" ]; then exit "$FAKE_GH_CHECKOUT_EXIT"; fi
     exit 0
     ;;
+  "pr close"|"issue close")
+    if [ -n "${FAKE_GH_CLOSE_ERR:-}" ]; then printf '%s' "$FAKE_GH_CLOSE_ERR" >&2; fi
+    if [ -n "${FAKE_GH_CLOSE_EXIT:-}" ]; then exit "$FAKE_GH_CLOSE_EXIT"; fi
+    exit 0
+    ;;
 esac
 exit 0
 "#;
@@ -126,6 +131,8 @@ fn fixture() -> Fixture {
         EnvGuard::remove("FAKE_GH_ISSUE_ERR"),
         EnvGuard::remove("FAKE_GH_CHECKOUT_EXIT"),
         EnvGuard::remove("FAKE_GH_CHECKOUT_ERR"),
+        EnvGuard::remove("FAKE_GH_CLOSE_EXIT"),
+        EnvGuard::remove("FAKE_GH_CLOSE_ERR"),
     ];
     Fixture {
         _guards: guards,
@@ -323,6 +330,7 @@ fn view_groups_prs_and_builds_badges_and_subtitles() {
     assert!(badge_texts(changes).contains(&"Checks pending"));
     assert!(badge_texts(changes).contains(&"Conflicts"));
     let actions = changes["actions"].as_array().unwrap();
+    assert_eq!(actions.len(), 3);
     assert_eq!(actions[0]["id"], "open");
     assert_eq!(actions[0]["key"], "o");
     assert_eq!(actions[1]["id"], "checkout");
@@ -331,6 +339,18 @@ fn view_groups_prs_and_builds_badges_and_subtitles() {
         actions[1]["confirm"]["title"],
         "Check out PR #3 (`feat/changes`) in owner/repo?"
     );
+    assert_eq!(actions[2]["id"], "close");
+    assert_eq!(actions[2]["label"], "Close");
+    assert_eq!(actions[2]["key"], "x");
+    assert_eq!(
+        actions[2]["confirm"]["title"],
+        "Close PR #3 Changes requested with pending checks?"
+    );
+    assert_eq!(
+        actions[2]["confirm"]["detail"],
+        "The PR stays in the repository's closed list."
+    );
+    assert_eq!(actions[2]["confirm"]["danger"], false);
 
     let approved = row_by_id(&view, "pr-1");
     assert!(badge_texts(approved).contains(&"Approved"));
@@ -387,8 +407,20 @@ fn view_issues_mode_and_mine_toggle_args() {
     assert!(subtitle.ends_with('d'), "{subtitle}");
     assert_eq!(badge_texts(row), ["bug"]);
     let actions = row["actions"].as_array().unwrap();
-    assert_eq!(actions.len(), 1);
+    assert_eq!(actions.len(), 2);
     assert_eq!(actions[0]["id"], "open");
+    assert_eq!(actions[1]["id"], "close");
+    assert_eq!(actions[1]["label"], "Close issue");
+    assert_eq!(actions[1]["key"], "x");
+    assert_eq!(
+        actions[1]["confirm"]["title"],
+        "Close issue #10 Issue with labels?"
+    );
+    assert_eq!(
+        actions[1]["confirm"]["detail"],
+        "The issue stays in the repository's closed list."
+    );
+    assert_eq!(actions[1]["confirm"]["danger"], false);
 
     let log = fs::read_to_string(&fixture.log).unwrap();
     assert!(log.contains("pr list"), "{log}");
@@ -649,6 +681,7 @@ fn view_action_keys_never_collide_with_host_keys() {
     }
     assert!(keys.iter().any(|key| key == "o"));
     assert!(keys.iter().any(|key| key == "c"));
+    assert!(keys.iter().any(|key| key == "x"));
     for key in keys {
         assert!(
             !is_reserved_action_key(&key),
@@ -1082,6 +1115,101 @@ fn checkout_failure_notice_strips_tokens() {
     assert!(text.contains("Checkout failed"), "{text}");
     assert!(text.contains("[redacted]"), "{text}");
     assert!(!text.contains("ghp_CHECKOUTSECRET"), "{text}");
+}
+
+#[test]
+fn close_pr_and_issue_run_gh_clear_cache_and_refresh() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    init_git_repo(fixture.repo_root.path());
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", pr_payload());
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", issue_payload());
+    github::view("github", &github_origin(&fixture)).unwrap();
+
+    let result = github::execute("close", &action_params(&fixture, "close", Some("pr-1"))).unwrap();
+    assert_eq!(effect_types(&result), ["refresh"]);
+    let closing =
+        github::execute("close", &action_params(&fixture, "close", Some("issue-10"))).unwrap();
+    assert_eq!(effect_types(&closing), ["refresh"]);
+
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert!(
+        log.lines()
+            .any(|line| line == "pr close 1 --repo=github.com/owner/repo"),
+        "{log}"
+    );
+    assert!(
+        log.lines()
+            .any(|line| line == "issue close 10 --repo=github.com/owner/repo"),
+        "{log}"
+    );
+    let cache_dir = fixture.data_dir.path().join("cache");
+    assert_eq!(
+        fs::read_dir(&cache_dir).unwrap().count(),
+        0,
+        "successful close drops the repository's cached rows"
+    );
+
+    let unknown = github::execute(
+        "close",
+        &action_params(&fixture, "close", Some("discussion-5")),
+    )
+    .unwrap();
+    assert_eq!(effect_types(&unknown), ["notice"]);
+    assert_eq!(unknown["effects"][0]["text"], "Unknown row");
+}
+
+#[test]
+fn close_requires_host_authentication() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    init_git_repo(fixture.repo_root.path());
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", pr_payload());
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", issue_payload());
+    github::view("github", &github_origin(&fixture)).unwrap();
+    let _auth = EnvGuard::set("FAKE_GH_AUTH_EXIT", "1");
+    fs::write(&fixture.log, "").unwrap();
+
+    for (action, row) in [("close", "pr-1"), ("close", "issue-10")] {
+        let result = github::execute(action, &action_params(&fixture, action, Some(row))).unwrap();
+        assert_eq!(effect_types(&result), ["notice"]);
+        assert_eq!(result["effects"][0]["tone"], "error");
+        assert_eq!(result["effects"][0]["text"], "Run `gh auth login`");
+    }
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert!(!log.contains("pr close"), "{log}");
+    assert!(!log.contains("issue close"), "{log}");
+}
+
+#[test]
+fn close_failures_surface_redacted_stderr() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    init_git_repo(fixture.repo_root.path());
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", pr_payload());
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", issue_payload());
+    github::view("github", &github_origin(&fixture)).unwrap();
+
+    let close_secret = "github_pat_close_SECRET";
+    let _close_exit = EnvGuard::set("FAKE_GH_CLOSE_EXIT", "1");
+    let _close_err = EnvGuard::set(
+        "FAKE_GH_CLOSE_ERR",
+        format!("close rejected {close_secret}"),
+    );
+    let closed = github::execute("close", &action_params(&fixture, "close", Some("pr-1"))).unwrap();
+    assert_eq!(effect_types(&closed), ["notice"]);
+    assert_eq!(closed["effects"][0]["tone"], "error");
+    let text = closed["effects"][0]["text"].as_str().unwrap();
+    assert!(text.contains("Close failed"), "{text}");
+    assert!(!text.contains(close_secret), "{text}");
+    assert!(!closed.to_string().contains(close_secret));
+
+    let issue_closed =
+        github::execute("close", &action_params(&fixture, "close", Some("issue-10"))).unwrap();
+    assert_eq!(effect_types(&issue_closed), ["notice"]);
+    let text = issue_closed["effects"][0]["text"].as_str().unwrap();
+    assert!(text.contains("Close failed"), "{text}");
+    assert!(!text.contains(close_secret), "{text}");
 }
 
 #[test]
