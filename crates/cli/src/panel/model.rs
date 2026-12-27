@@ -313,7 +313,23 @@ impl PluginViewPanel {
     }
 
     pub fn has_views(&self) -> bool {
-        !self.views.is_empty() || !self.installed.is_empty()
+        !self.views.is_empty()
+    }
+
+    /// Tab4 stays reachable while there is any enabled view OR any installed
+    /// plugin row to toggle; an installed-but-disabled list must not lock the
+    /// user out of re-enabling it.
+    pub fn has_tab(&self) -> bool {
+        self.has_views() || !self.installed.is_empty()
+    }
+
+    /// Plugins falls back to Terminal only when Tab4 has nothing to show.
+    pub fn resolve_view(&self, view: PanelView) -> PanelView {
+        if view == PanelView::Plugins && !self.has_tab() {
+            PanelView::Terminal
+        } else {
+            view
+        }
     }
 
     /// True when the view currently selected in Tab4 is exactly this one.

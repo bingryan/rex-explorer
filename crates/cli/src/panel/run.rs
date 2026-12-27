@@ -375,9 +375,7 @@ pub(crate) fn run_panel_with_client(
                     installed,
                     unapproved_env,
                 };
-                if !model.plugin_views.has_views() {
-                    model.view = PanelView::Terminal;
-                }
+                model.view = model.plugin_views.resolve_view(model.view);
             }
             if initial_view == PanelView::Files {
                 // A one-shot render has no clicks to open folders with, so
@@ -978,9 +976,7 @@ pub(crate) fn run_panel_with_client(
                             }
                         }
                     };
-                    if view == PanelView::Plugins && !model.plugin_views.has_views() {
-                        view = PanelView::Terminal;
-                    }
+                    view = model.plugin_views.resolve_view(view);
                     {
                         let desired_active = if view == PanelView::Plugins {
                             model.plugin_views.selected_view().map(|installed| {
@@ -1141,7 +1137,7 @@ pub(crate) fn run_panel_with_client(
                             pane_height,
                             view,
                             kitty_logos,
-                            model.plugin_views.has_views(),
+                            model.plugin_views.has_tab(),
                         )
                     } else {
                         render_panel_frame_with_logos_and_status(

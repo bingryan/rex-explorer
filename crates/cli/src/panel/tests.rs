@@ -7738,6 +7738,71 @@ fn tab4_toolbar_icon_is_hidden_without_v2_views_and_shown_with_them() {
         == PanelTarget::Toolbar {
             action: ToolbarAction::ViewPlugins
         }));
+
+    let mut installed_only = live_model(Vec::new());
+    installed_only.plugin_views.installed = vec![InstalledPluginSummary {
+        id: "gh".to_string(),
+        version: "0.23.0".to_string(),
+        enabled: false,
+        valid: true,
+        env_passthrough: Vec::new(),
+        missing_env: Vec::new(),
+    }];
+    let frame = render_panel_frame(&installed_only, false, 80, &HashSet::new());
+    assert!(
+        frame
+            .text
+            .lines()
+            .next()
+            .unwrap()
+            .contains(PLUGIN_TOOLBAR_ICON),
+        "installed-but-disabled plugins keep the Tab4 toolbar icon: {}",
+        frame.text
+    );
+    assert!(frame.hits.iter().any(|hit| hit.target
+        == PanelTarget::Toolbar {
+            action: ToolbarAction::ViewPlugins
+        }));
+
+    installed_only.view = PanelView::Plugins;
+    let frame = render_panel_frame(&installed_only, false, 80, &HashSet::new());
+    let plain = strip_panel_ansi(&frame.text);
+    assert!(plain.contains("INSTALLED"), "{plain}");
+    assert!(plain.contains("[○] gh 0.23.0 · enable"), "{plain}");
+    assert!(plain.contains("No plugin views installed"), "{plain}");
+    assert!(installed_only.plugin_views.selected_view().is_none());
+}
+
+#[test]
+fn tab4_resolves_to_terminal_only_when_no_views_and_no_installed_plugins() {
+    let empty = PluginViewPanel::default();
+    assert_eq!(empty.resolve_view(PanelView::Plugins), PanelView::Terminal);
+    assert_eq!(empty.resolve_view(PanelView::Git), PanelView::Git);
+
+    let installed_only = PluginViewPanel {
+        installed: vec![InstalledPluginSummary {
+            id: "gh".to_string(),
+            version: "0.23.0".to_string(),
+            enabled: false,
+            valid: true,
+            env_passthrough: Vec::new(),
+            missing_env: Vec::new(),
+        }],
+        ..Default::default()
+    };
+    assert_eq!(
+        installed_only.resolve_view(PanelView::Plugins),
+        PanelView::Plugins
+    );
+
+    let views_only = PluginViewPanel {
+        views: vec![installed_view("gh", "gh.prs", "Pull Requests")],
+        ..Default::default()
+    };
+    assert_eq!(
+        views_only.resolve_view(PanelView::Plugins),
+        PanelView::Plugins
+    );
 }
 
 #[test]
@@ -8522,9 +8587,20 @@ fn tab4_render_shows_installed_rows_and_env_approval_row() {
     let frame = render_panel_frame(&model, true, 100, &HashSet::new());
     let plain = strip_panel_ansi(&frame.text);
     assert!(plain.contains("INSTALLED"), "{plain}");
-    assert!(plain.contains("[●] gh 0.23.0 · env approved"), "{plain}");
-    assert!(plain.contains("[○] zeta 1.0.0"), "{plain}");
+    assert!(
+        plain.contains("[●] gh 0.23.0 · env approved · disable"),
+        "{plain}"
+    );
+    assert!(plain.contains("[○] zeta 1.0.0 · enable"), "{plain}");
     assert!(plain.contains("(invalid)"), "{plain}");
+    assert!(
+        frame
+            .text
+            .lines()
+            .any(|line| line.contains("\x1b[2m · disable")),
+        "action word is dim: {}",
+        frame.text
+    );
     assert!(
         plain.contains("env not approved: GH_TOKEN, GITHUB_TOKEN · Enter to approve"),
         "{plain}"
@@ -8547,10 +8623,37 @@ fn tab4_render_shows_installed_rows_and_env_approval_row() {
         .find(|hit| hit.target == gh_toggle)
         .expect("gh toggle hit");
     assert_eq!(hit_at(&frame, hit.row, 0), Some(&gh_toggle));
-    assert!(frame.hits.iter().any(|hit| hit.target
-        == PanelTarget::PluginToggle {
-            plugin_id: "zeta".to_string()
-        }));
+    let gh_line = plain
+        .lines()
+        .find(|line| line.contains("[●] gh 0.23.0"))
+        .expect("gh row");
+    let action_start =
+        crate::render::visible_len(&gh_line[..gh_line.find("disable").expect("disable word")]);
+    let action_span = frame
+        .hits
+        .iter()
+        .find(|hit| hit.cols.is_some() && hit.target == gh_toggle)
+        .expect("disable action span");
+    assert_eq!(
+        action_span.cols,
+        Some((action_start, action_start + "disable".len()))
+    );
+    let zeta_toggle = PanelTarget::PluginToggle {
+        plugin_id: "zeta".to_string(),
+    };
+    assert!(frame.hits.iter().any(|hit| hit.target == zeta_toggle));
+    let zeta_line = plain
+        .lines()
+        .find(|line| line.contains("[○] zeta 1.0.0"))
+        .expect("zeta row");
+    let enable_start =
+        crate::render::visible_len(&zeta_line[..zeta_line.find("enable").expect("enable word")]);
+    assert!(
+        frame
+            .hits
+            .iter()
+            .any(|hit| hit.cols == Some((enable_start, enable_start + "enable".len())))
+    );
     assert!(
         !frame
             .hits
@@ -8580,6 +8683,10 @@ fn tab4_invalid_installed_plugin_is_not_toggleable() {
     let plain = strip_panel_ansi(&frame.text);
     assert!(plain.contains("INSTALLED"), "{plain}");
     assert!(plain.contains("(invalid)"), "{plain}");
+    assert!(
+        !plain.contains("enable") && !plain.contains("disable"),
+        "invalid rows carry no action word: {plain}"
+    );
     assert!(
         !frame
             .hits
