@@ -8,7 +8,7 @@ use std::process::Command;
 use std::sync::{Mutex, MutexGuard};
 
 use chrono::{Duration as ChronoDuration, Utc};
-use rex_explorer_plugin_api::view::is_reserved_action_key;
+use rex_explorer_plugin_api::view::{is_reserved_action_key, is_valid_view_id};
 use serde_json::{Value, json};
 
 use rex_explorer_official_plugins::github;
@@ -108,7 +108,7 @@ case "$1 $2" in
     if [ -n "${FAKE_GH_CHECKOUT_EXIT:-}" ]; then exit "$FAKE_GH_CHECKOUT_EXIT"; fi
     exit 0
     ;;
-  "pr view")
+  "pr view"|"issue view")
     if [ -n "${FAKE_GH_VIEW_SLEEP:-}" ]; then sleep "$FAKE_GH_VIEW_SLEEP"; fi
     if [ -n "${FAKE_GH_VIEW_ERR:-}" ]; then printf '%s' "$FAKE_GH_VIEW_ERR" >&2; fi
     if [ -n "${FAKE_GH_VIEW_OUT:-}" ]; then printf '%s' "$FAKE_GH_VIEW_OUT"; fi
@@ -349,6 +349,40 @@ fn pr_payload() -> String {
             "mergeable": "MERGEABLE"
         }
     ])
+    .to_string()
+}
+
+fn single_pr_payload(number: u64, labels: &[&str]) -> String {
+    let labels: Vec<Value> = labels.iter().map(|name| json!({ "name": name })).collect();
+    json!([{
+        "number": number,
+        "title": "Single PR",
+        "author": { "login": "bob" },
+        "headRefName": "feat/branch",
+        "baseRefName": "main",
+        "isDraft": false,
+        "reviewDecision": "",
+        "statusCheckRollup": [],
+        "labels": labels,
+        "updatedAt": ago_rfc3339(2, 0),
+        "url": format!("https://github.com/owner/repo/pull/{number}"),
+        "headRefOid": "abc123",
+        "mergeable": "MERGEABLE"
+    }])
+    .to_string()
+}
+
+fn single_issue_payload(number: u64, labels: &[&str]) -> String {
+    let labels: Vec<Value> = labels.iter().map(|name| json!({ "name": name })).collect();
+    json!([{
+        "number": number,
+        "title": "Single issue",
+        "author": { "login": "erin" },
+        "labels": labels,
+        "assignees": [],
+        "updatedAt": ago_rfc3339(0, 2),
+        "url": format!("https://github.com/owner/repo/issues/{number}")
+    }])
     .to_string()
 }
 
@@ -859,8 +893,9 @@ const LABEL_LIST_JSON: &str = r#"[
     {"name":"bug"}
 ]"#;
 
-fn label_choice_id(name: &str) -> String {
-    name.bytes().map(|byte| format!("{byte:02x}")).collect()
+/// A syntactically valid choice id whose hash matches no fetched label.
+fn label_choice_id(_name: &str) -> String {
+    format!("a:{}", "0".repeat(64))
 }
 
 fn labels_action(row: &Value) -> &Value {
@@ -2272,7 +2307,10 @@ fn labels_action_adds_and_removes_labels_on_prs_and_issues() {
         .iter()
         .map(|choice| choice["label"].as_str().unwrap())
         .collect();
-    assert_eq!(offered, ["bug", "help wanted", "size -- large", "triaged"]);
+    assert_eq!(
+        offered,
+        ["bad;rm", "bug", "help wanted", "size -- large", "triaged"]
+    );
     for choice in choices {
         assert_eq!(choice["confirm"]["danger"], false, "{choice}");
         assert!(choice["subtitle"].is_null(), "{choice}");
@@ -2285,6 +2323,7 @@ fn labels_action_adds_and_removes_labels_on_prs_and_issues() {
     );
 
     // Add a label to an open PR.
+    let fresh = EnvGuard::set("FAKE_GH_VIEW_OUT", r#"{"labels":[]}"#);
     let mut params = action_params(&fixture, "labels", Some("pr-2"));
     params["args"]["choice_id"] = json!(bug_choice["id"]);
     fs::write(&argv_out, "").unwrap();
@@ -2317,6 +2356,7 @@ fn labels_action_adds_and_removes_labels_on_prs_and_issues() {
         0,
         "label action drops the repository's cached rows and labels"
     );
+    drop(fresh);
 
     // Refresh in Issues mode: issue-10 already carries bug, so the picker
     // offers removal with the current subtitle.
@@ -2333,6 +2373,7 @@ fn labels_action_adds_and_removes_labels_on_prs_and_issues() {
         "Remove label `bug` from issue #10?"
     );
     assert_eq!(current["confirm"]["danger"], false);
+    let fresh = EnvGuard::set("FAKE_GH_VIEW_OUT", r#"{"labels":[{"name":"bug"}]}"#);
     let mut params = action_params(&fixture, "labels", Some("issue-10"));
     params["args"]["choice_id"] = json!(current["id"]);
     fs::write(&argv_out, "").unwrap();
@@ -2353,6 +2394,7 @@ fn labels_action_adds_and_removes_labels_on_prs_and_issues() {
             "--repo=github.com/owner/repo"
         ]
     );
+    drop(fresh);
 
     // Spaces and `--` inside a label name pass as one argv element verbatim.
     let mut mode = action_params(&fixture, "mode", None);
@@ -2361,6 +2403,7 @@ fn labels_action_adds_and_removes_labels_on_prs_and_issues() {
     let view = github::view("github", &github_origin(&fixture)).unwrap();
     let picker = labels_action(row_by_id(&view, "pr-2"));
     let spaced = choice_by_label(picker, "size -- large");
+    let fresh = EnvGuard::set("FAKE_GH_VIEW_OUT", r#"{"labels":[]}"#);
     let mut params = action_params(&fixture, "labels", Some("pr-2"));
     params["args"]["choice_id"] = json!(spaced["id"]);
     fs::write(&argv_out, "").unwrap();
@@ -2377,6 +2420,7 @@ fn labels_action_adds_and_removes_labels_on_prs_and_issues() {
             "--repo=github.com/owner/repo"
         ]
     );
+    drop(fresh);
 
     // Closed rows are label-editable too.
     let mut mode = action_params(&fixture, "mode", None);
@@ -2385,6 +2429,7 @@ fn labels_action_adds_and_removes_labels_on_prs_and_issues() {
     let view = github::view("github", &github_origin(&fixture)).unwrap();
     let picker = labels_action(row_by_id(&view, "pr-7"));
     assert_eq!(picker["label"], "Labels on PR #7");
+    let fresh = EnvGuard::set("FAKE_GH_VIEW_OUT", r#"{"labels":[]}"#);
     let mut params = action_params(&fixture, "labels", Some("pr-7"));
     params["args"]["choice_id"] = json!(choice_by_label(picker, "triaged")["id"]);
     fs::write(&argv_out, "").unwrap();
@@ -2405,6 +2450,7 @@ fn labels_action_adds_and_removes_labels_on_prs_and_issues() {
             "--repo=github.com/owner/repo"
         ]
     );
+    drop(fresh);
 }
 
 #[test]
@@ -2465,6 +2511,226 @@ fn labels_action_refuses_free_text_uncached_rows_and_non_rows() {
             "{forbidden} ran for a refused label action: {log}"
         );
     }
+}
+
+#[test]
+fn labels_action_uses_fresh_labels_and_refuses_opposite_confirm() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let _labels = EnvGuard::set("FAKE_GH_LABEL_OUT", r#"[{"name":"bug"}]"#);
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", "[]");
+
+    // Stale open cache says PR #2 carries bug.
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", single_pr_payload(2, &["bug"]));
+    github::view("github", &github_origin(&fixture)).unwrap();
+
+    // Fresh closed view says PR #2 is unlabeled, so the confirm says Add.
+    let _closed = EnvGuard::set("FAKE_GH_CLOSED_PR_OUT", single_pr_payload(2, &[]));
+    let mut mode = action_params(&fixture, "mode", None);
+    mode["args"]["choice_id"] = json!("closed");
+    github::execute("mode", &mode).unwrap();
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let picker = labels_action(row_by_id(&view, "pr-2"));
+    let add = choice_by_label(picker, "bug");
+    assert_eq!(add["confirm"]["title"], "Add label `bug` to PR #2?");
+    assert!(add["subtitle"].is_null());
+
+    // Fresh item state says not labeled: execute --add-label, not a stale
+    // cache-driven removal.
+    let _fresh = EnvGuard::set("FAKE_GH_VIEW_OUT", r#"{"labels":[]}"#);
+    let argv_out = fixture.data_dir.path().join("argv.out");
+    let _argv = EnvGuard::set("FAKE_GH_ARGV_OUT", argv_out.to_string_lossy().to_string());
+    fs::write(&fixture.log, "").unwrap();
+    let mut params = action_params(&fixture, "labels", Some("pr-2"));
+    params["args"]["choice_id"] = json!(add["id"]);
+    let result = github::execute("labels", &params).unwrap();
+    assert_eq!(effect_types(&result), ["notice", "refresh"]);
+    assert_eq!(result["effects"][0]["tone"], "ok");
+    assert_eq!(result["effects"][0]["text"], "Added label `bug` to PR #2");
+    assert_eq!(
+        read_argv(&argv_out),
+        [
+            "pr",
+            "edit",
+            "2",
+            "--add-label",
+            "bug",
+            "--repo=github.com/owner/repo"
+        ]
+    );
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert!(
+        log.lines()
+            .any(|line| line == "pr view 2 --json labels --repo=github.com/owner/repo"),
+        "{log}"
+    );
+
+    // Same stale setup, but the confirm said Remove while fresh state says
+    // the label is not on the item: refuse instead of toggling the wrong way.
+    let mut mode = action_params(&fixture, "mode", None);
+    mode["args"]["choice_id"] = json!("prs");
+    github::execute("mode", &mode).unwrap();
+    github::view("github", &github_origin(&fixture)).unwrap();
+    let _closed = EnvGuard::set("FAKE_GH_CLOSED_PR_OUT", single_pr_payload(2, &["bug"]));
+    let mut mode = action_params(&fixture, "mode", None);
+    mode["args"]["choice_id"] = json!("closed");
+    github::execute("mode", &mode).unwrap();
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let picker = labels_action(row_by_id(&view, "pr-2"));
+    let remove = choice_by_label(picker, "bug");
+    assert_eq!(remove["subtitle"], "current");
+    assert_eq!(remove["confirm"]["title"], "Remove label `bug` from PR #2?");
+    fs::write(&fixture.log, "").unwrap();
+    let mut params = action_params(&fixture, "labels", Some("pr-2"));
+    params["args"]["choice_id"] = json!(remove["id"]);
+    let refused = github::execute("labels", &params).unwrap();
+    assert_eq!(effect_types(&refused), ["notice"]);
+    assert_eq!(refused["effects"][0]["tone"], "warn");
+    assert_eq!(
+        refused["effects"][0]["text"],
+        "The labels on PR #2 changed; refresh and try again"
+    );
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert!(!log.contains("pr edit"), "{log}");
+}
+
+#[test]
+fn labels_action_refuses_when_fresh_label_fetch_fails() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", single_pr_payload(2, &[]));
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", "[]");
+    let _labels = EnvGuard::set("FAKE_GH_LABEL_OUT", r#"[{"name":"bug"}]"#);
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let picker = labels_action(row_by_id(&view, "pr-2"));
+    let add = choice_by_label(picker, "bug");
+
+    let _exit = EnvGuard::set("FAKE_GH_VIEW_EXIT", "1");
+    let _err = EnvGuard::set("FAKE_GH_VIEW_ERR", "denied ghp_VIEWSECRET");
+    fs::write(&fixture.log, "").unwrap();
+    let mut params = action_params(&fixture, "labels", Some("pr-2"));
+    params["args"]["choice_id"] = json!(add["id"]);
+    let refused = github::execute("labels", &params).unwrap();
+    assert_eq!(effect_types(&refused), ["notice"]);
+    assert_eq!(refused["effects"][0]["tone"], "error");
+    assert_eq!(
+        refused["effects"][0]["text"],
+        "Could not verify the labels on PR #2; try again"
+    );
+    assert!(!refused.to_string().contains("ghp_VIEWSECRET"));
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert!(!log.contains("pr edit"), "{log}");
+}
+
+#[test]
+fn labels_picker_orders_current_labels_first_and_caps_at_fifty() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let names: Vec<String> = (0..60).map(|index| format!("l{index:02}")).collect();
+    let labels_json: String = json!(
+        names
+            .iter()
+            .map(|name| json!({ "name": name }))
+            .collect::<Vec<_>>()
+    )
+    .to_string();
+    let _labels = EnvGuard::set("FAKE_GH_LABEL_OUT", labels_json);
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", "[]");
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", single_issue_payload(10, &["l42"]));
+    let mut mode = action_params(&fixture, "mode", None);
+    mode["args"]["choice_id"] = json!("issues");
+    github::execute("mode", &mode).unwrap();
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let picker = labels_action(row_by_id(&view, "issue-10"));
+    let choices = picker["choices"].as_array().unwrap();
+    assert_eq!(choices.len(), 50);
+    assert_eq!(choices[0]["label"], "l42");
+    assert_eq!(choices[0]["subtitle"], "current");
+    assert_eq!(choices[1]["label"], "l00");
+    assert_eq!(choices[49]["label"], "l49");
+    assert!(
+        choices
+            .iter()
+            .all(|choice| is_valid_view_id(choice["id"].as_str().unwrap()))
+    );
+}
+
+#[test]
+fn labels_picker_accepts_github_label_charset() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let hundred = "a".repeat(100);
+    let too_long = "a".repeat(101);
+    let labels_json = json!([
+        { "name": "area: cli" },
+        { "name": "-leading" },
+        { "name": "zero\u{200B}width" },
+        { "name": "bell\u{0007}char" },
+        { "name": hundred },
+        { "name": too_long }
+    ])
+    .to_string();
+    let _labels = EnvGuard::set("FAKE_GH_LABEL_OUT", labels_json);
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", single_pr_payload(2, &[]));
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", "[]");
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let picker = labels_action(row_by_id(&view, "pr-2"));
+    let offered: Vec<&str> = picker["choices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|choice| choice["label"].as_str().unwrap())
+        .collect();
+    assert_eq!(offered, [hundred.as_str(), "area: cli"]);
+    for choice in picker["choices"].as_array().unwrap() {
+        assert!(is_valid_view_id(choice["id"].as_str().unwrap()));
+    }
+
+    // `area: cli` is pickable and reaches gh as one argv element.
+    let _fresh = EnvGuard::set("FAKE_GH_VIEW_OUT", r#"{"labels":[]}"#);
+    let argv_out = fixture.data_dir.path().join("argv.out");
+    let _argv = EnvGuard::set("FAKE_GH_ARGV_OUT", argv_out.to_string_lossy().to_string());
+    let mut params = action_params(&fixture, "labels", Some("pr-2"));
+    params["args"]["choice_id"] = json!(choice_by_label(picker, "area: cli")["id"]);
+    let result = github::execute("labels", &params).unwrap();
+    assert_eq!(
+        result["effects"][0]["text"],
+        "Added label `area: cli` to PR #2"
+    );
+    assert_eq!(
+        read_argv(&argv_out),
+        [
+            "pr",
+            "edit",
+            "2",
+            "--add-label",
+            "area: cli",
+            "--repo=github.com/owner/repo"
+        ]
+    );
+
+    // The 100-char label is pickable and accepted too.
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let picker = labels_action(row_by_id(&view, "pr-2"));
+    fs::write(&argv_out, "").unwrap();
+    let mut params = action_params(&fixture, "labels", Some("pr-2"));
+    params["args"]["choice_id"] = json!(choice_by_label(picker, &hundred)["id"]);
+    let result = github::execute("labels", &params).unwrap();
+    assert_eq!(
+        result["effects"][0]["text"],
+        format!("Added label `{hundred}` to PR #2")
+    );
+    assert_eq!(
+        read_argv(&argv_out),
+        [
+            "pr",
+            "edit",
+            "2",
+            "--add-label",
+            hundred.as_str(),
+            "--repo=github.com/owner/repo"
+        ]
+    );
 }
 
 #[test]

@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
+use rex_explorer_plugin_api::view::MAX_ACTION_CHOICES;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -38,6 +39,8 @@ const AUTH_TIMEOUT: Duration = Duration::from_secs(4);
 const ACTION_TIMEOUT: Duration = Duration::from_secs(30);
 /// Fresh mergeability query budget before merging.
 const MERGE_VIEW_TIMEOUT: Duration = Duration::from_secs(10);
+/// Fresh item label query budget before a label edit.
+const ITEM_VIEW_TIMEOUT: Duration = Duration::from_secs(10);
 const GIT_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 
 const INSTALL_HINT: &str = "Install the GitHub CLI: https://cli.github.com";
@@ -420,33 +423,79 @@ fn labels_cache_is_fresh(cache: &LabelsCache) -> bool {
 
 fn valid_label_name(name: &str) -> bool {
     let count = name.chars().count();
-    if !(1..=50).contains(&count) || name.starts_with('-') {
+    if !(1..=100).contains(&count) || name.starts_with('-') {
         return false;
     }
     name.chars()
-        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | ' '))
+        .all(|ch| ch != '\0' && !ch.is_control() && !is_format_char(ch))
 }
 
-/// Choice ids are hex-encoded label names so names with spaces survive the
-/// host's view-id charset rule.
-fn encode_label_id(name: &str) -> String {
-    let mut out = String::with_capacity(name.len() * 2);
-    for byte in name.bytes() {
-        out.push_str(&format!("{byte:02x}"));
-    }
-    out
+/// Unicode `Cf` (format) code points, refused in label names alongside `Cc`.
+fn is_format_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x00AD
+            | 0x0600..=0x0605
+            | 0x061C
+            | 0x06DD
+            | 0x070F
+            | 0x0890..=0x0891
+            | 0x08E2
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x2064
+            | 0x2066..=0x206F
+            | 0xFEFF
+            | 0xFFF9..=0xFFFB
+            | 0x110BD
+            | 0x110CD
+            | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0001
+            | 0xE0020..=0xE007F
+    )
 }
 
-fn decode_label_id(id: &str) -> Option<String> {
-    if id.is_empty() || !id.len().is_multiple_of(2) || id.len() > 100 {
+/// Choice ids carry the confirm-implied direction (`a:` add, `r:` remove)
+/// plus a SHA-256 of the label name, so every label name (including 100-char
+/// unicode ones) stays inside the host's `[A-Za-z0-9._:-]{1,128}` view-id rule.
+fn encode_label_id(name: &str, on_item: bool) -> String {
+    let direction = if on_item { "r:" } else { "a:" };
+    format!("{direction}{}", sha256_hex(name.as_bytes()))
+}
+
+/// Returns `(confirm_implied_remove, label_hash)`.
+fn decode_label_id(id: &str) -> Option<(bool, &str)> {
+    let (direction, digest) = id.split_once(':')?;
+    let removing = match direction {
+        "a" => false,
+        "r" => true,
+        _ => return None,
+    };
+    if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
-    let mut bytes = Vec::with_capacity(id.len() / 2);
-    for pair in id.as_bytes().as_chunks::<2>().0 {
-        let text = std::str::from_utf8(pair).ok()?;
-        bytes.push(u8::from_str_radix(text, 16).ok()?);
-    }
-    String::from_utf8(bytes).ok()
+    Some((removing, digest))
+}
+
+fn resolve_label_choice<'a>(id: &str, labels: &'a [String]) -> Result<(bool, &'a str), Value> {
+    let Some((removing, digest)) = decode_label_id(id) else {
+        return Err(notice_result(
+            "Unknown label; reopen the label picker",
+            "error",
+        ));
+    };
+    let Some(label) = labels.iter().find(|name| {
+        valid_label_name(name) && digest.eq_ignore_ascii_case(&sha256_hex(name.as_bytes()))
+    }) else {
+        return Err(notice_result(
+            "That label is not in this repository's label list",
+            "error",
+        ));
+    };
+    Ok((removing, label.as_str()))
 }
 
 /// Parses an https, ssh, git, or scp-like remote URL into a repo spec.
@@ -2093,29 +2142,6 @@ fn row_target(kind: &str, number: u64) -> String {
     }
 }
 
-fn cached_row_labels(repo: &Repo, kind: &str, number: u64) -> Option<Vec<String>> {
-    let current_mine = load_settings(repo).mine;
-    for closed in [false, true] {
-        for mine in [current_mine, !current_mine] {
-            let cache = load_cache(repo, mine, closed);
-            let Some(items) = (match kind {
-                "pr" => cache.prs,
-                "issue" => cache.issues,
-                _ => None,
-            }) else {
-                continue;
-            };
-            if let Some(item) = items
-                .iter()
-                .find(|item| item.get("number").and_then(Value::as_u64) == Some(number))
-            {
-                return Some(labels(item));
-            }
-        }
-    }
-    None
-}
-
 fn labels_action(
     kind: &str,
     number: u64,
@@ -2131,10 +2157,18 @@ fn labels_action(
     let Some(labels) = repo_labels.filter(|labels| !labels.is_empty()) else {
         return action;
     };
-    let choices: Vec<Value> = labels
+    let mut ordered: Vec<(&String, bool)> = labels
         .iter()
         .map(|name| {
             let on_item = item_labels.iter().any(|label| label == name);
+            (name, on_item)
+        })
+        .collect();
+    ordered.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let choices: Vec<Value> = ordered
+        .into_iter()
+        .take(MAX_ACTION_CHOICES)
+        .map(|(name, on_item)| {
             let confirm_title = if on_item {
                 format!("Remove label `{name}` from {target}?")
             } else {
@@ -2146,7 +2180,7 @@ fn labels_action(
                 "Adds the label on GitHub."
             };
             let mut choice = json!({
-                "id": encode_label_id(name),
+                "id": encode_label_id(name, on_item),
                 "label": name,
                 "confirm": {
                     "title": confirm_title,
@@ -2470,19 +2504,35 @@ fn labels_row(params: &Value) -> Value {
     else {
         return notice_result("Choose a label from the picker", "warn");
     };
-    let Some(label) = decode_label_id(choice) else {
-        return notice_result("Unknown label; reopen the label picker", "error");
+    let (confirmed_remove, label) = match resolve_label_choice(choice, &labels) {
+        Ok(resolved) => resolved,
+        Err(notice) => return notice,
     };
-    if !valid_label_name(&label) || !labels.iter().any(|existing| existing == &label) {
-        return notice_result("That label is not in this repository's label list", "error");
+    let target = row_target(kind, number);
+    let fresh = match fetch_item_labels(&repo, root.as_deref(), kind, number) {
+        Ok(fresh) => fresh,
+        Err(GhError::Missing) => return notice_result(INSTALL_HINT, "error"),
+        Err(GhError::Failed(_)) => {
+            return notice_result(
+                &format!("Could not verify the labels on {target}; try again"),
+                "error",
+            );
+        }
+    };
+    let on_item = fresh.iter().any(|existing| existing == label);
+    if on_item != confirmed_remove {
+        return notice_result(
+            &format!("The labels on {target} changed; refresh and try again"),
+            "warn",
+        );
     }
-    let current = cached_row_labels(&repo, kind, number).unwrap_or_default();
-    let removing = current.iter().any(|existing| existing == &label);
+    let removing = on_item;
     let flag = if removing {
         "--remove-label"
     } else {
         "--add-label"
     };
+    let label = label.to_string();
     let args: Vec<String> = [
         kind.to_string(),
         "edit".to_string(),
@@ -2509,6 +2559,36 @@ fn labels_row(params: &Value) -> Value {
             notice_result(&format!("Label update failed: {message}"), "error")
         }
     }
+}
+
+/// Current labels on the item, fetched fresh with a 10 s cap rather than
+/// trusting a row cache that may be stale or belong to another view mode.
+fn fetch_item_labels(
+    repo: &Repo,
+    root: Option<&Path>,
+    kind: &str,
+    number: u64,
+) -> Result<Vec<String>, GhError> {
+    let args: Vec<String> = [
+        kind.to_string(),
+        "view".to_string(),
+        number.to_string(),
+        "--json".to_string(),
+        "labels".to_string(),
+        format!("--repo={}", repo.slug()),
+    ]
+    .into_iter()
+    .collect();
+    let result = run_gh(&gh_bin(), &args, root, ITEM_VIEW_TIMEOUT)?;
+    let fresh: Value = serde_json::from_str(result.stdout.trim()).map_err(|error| {
+        GhError::Failed(format!("gh {kind} view returned invalid JSON: {error}"))
+    })?;
+    if !fresh.get("labels").is_some_and(Value::is_array) {
+        return Err(GhError::Failed(format!(
+            "gh {kind} view returned no labels"
+        )));
+    }
+    Ok(labels(&fresh))
 }
 
 /// `gh pr view` fields used to confirm a PR can still be merged.
@@ -2791,6 +2871,19 @@ mod tests {
             status_check_badge(&context_failure),
             Some(("Checks failed", "error"))
         );
+    }
+
+    #[test]
+    fn label_names_follow_github_charset_rules() {
+        assert!(valid_label_name("area: cli"));
+        assert!(valid_label_name("日本語ラベル"));
+        assert!(valid_label_name(&"a".repeat(100)));
+        assert!(!valid_label_name(&"a".repeat(101)));
+        assert!(!valid_label_name(""));
+        assert!(!valid_label_name("-leading"));
+        assert!(!valid_label_name("bell\u{0007}char"));
+        assert!(!valid_label_name("zero\u{200B}width"));
+        assert!(!valid_label_name("nul\0char"));
     }
 
     #[test]
