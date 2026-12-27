@@ -1451,12 +1451,15 @@ fn plugin_action_dialog_completion(
                 .collect();
             let preview = crate::render::sanitize_plugin_text(&preview);
             let preview = preview.trim();
-            if !preview.is_empty() {
-                if detail.is_empty() {
-                    detail = preview.to_string();
-                } else {
-                    detail = format!("{detail} {preview}");
-                }
+            let preview = if preview.is_empty() {
+                "(body contains no displayable text)"
+            } else {
+                preview
+            };
+            if detail.is_empty() {
+                detail = preview.to_string();
+            } else {
+                detail = format!("{detail} {preview}");
             }
         }
         let label = crate::render::sanitize_plugin_text(&action.label);

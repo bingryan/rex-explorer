@@ -8255,20 +8255,14 @@ fn tab4_dialogs_before_execute_run_choices_input_and_confirm_in_order() {
     );
 }
 
-#[test]
-fn tab4_confirm_previews_the_first_80_chars_of_typed_input() {
-    let (registry, _registry_dir) = test_panel_registry();
-    let rex_dir = tempfile::tempdir().unwrap();
-    let bin = menu_rex_script(rex_dir.path());
-    let body: String = (0..100)
-        .map(|index| char::from(b'a' + (index % 26) as u8))
-        .collect();
+fn run_comment_confirm(registry: &Registry, bin: &std::path::Path, body: &str) -> String {
+    let rex_dir = bin.parent().unwrap();
     std::fs::write(
-        rex_dir.path().join("input"),
+        rex_dir.join("input"),
         serde_json::json!({ "text": body }).to_string(),
     )
     .unwrap();
-    std::fs::write(rex_dir.path().join("confirm"), r#"{"confirmed":true}"#).unwrap();
+    std::fs::write(rex_dir.join("confirm"), r#"{"confirmed":true}"#).unwrap();
     let action = rex_explorer_plugin_api::ViewAction {
         id: "comment".to_string(),
         label: "Comment".to_string(),
@@ -8285,7 +8279,7 @@ fn tab4_confirm_previews_the_first_80_chars_of_typed_input() {
         choices: None,
     };
     run_native_menu_job_with_bin(
-        &registry,
+        registry,
         bin.to_str().unwrap(),
         Some("session:s"),
         NativeMenuJob::PluginActionDialog {
@@ -8295,12 +8289,47 @@ fn tab4_confirm_previews_the_first_80_chars_of_typed_input() {
             action,
         },
     );
-    let calls = std::fs::read_to_string(rex_dir.path().join("calls")).unwrap();
+    std::fs::read_to_string(rex_dir.join("calls")).unwrap()
+}
+
+#[test]
+fn tab4_confirm_previews_the_first_80_chars_of_typed_input() {
+    let (registry, _registry_dir) = test_panel_registry();
+    let rex_dir = tempfile::tempdir().unwrap();
+    let bin = menu_rex_script(rex_dir.path());
+    let body: String = (0..100)
+        .map(|index| char::from(b'a' + (index % 26) as u8))
+        .collect();
+    let calls = run_comment_confirm(&registry, &bin, &body);
     let preview: String = body.chars().take(80).collect();
     assert!(calls.contains(&format!("Body: {preview}")), "{calls}");
     assert!(
         !calls.contains(&body),
         "confirm must not show 100 chars: {calls}"
+    );
+
+    // Newlines, carriage returns, and ANSI escapes become spaces; the
+    // preview stays single-line and carries no terminal escapes.
+    let calls = run_comment_confirm(&registry, &bin, "a\nb\rc\x1b[31mred");
+    assert!(calls.contains("Body: a b c [31mred"), "{calls}");
+    assert!(!calls.contains('\x1b'), "{calls:?}");
+
+    // Zero-width and bidi controls are stripped from the preview.
+    let calls = run_comment_confirm(&registry, &bin, "a\u{200B}b\u{202E}c\u{2066}");
+    assert!(calls.contains("Body: abc"), "{calls}");
+
+    // Fullwidth multibyte input is truncated by chars, never mid-character.
+    let wide = "Ａ".repeat(100);
+    let calls = run_comment_confirm(&registry, &bin, &wide);
+    let preview = "Ａ".repeat(80);
+    assert!(calls.contains(&format!("Body: {preview}")), "{calls}");
+    assert!(!calls.contains(&"Ａ".repeat(81)), "{calls}");
+
+    // An all-control body has no displayable preview text.
+    let calls = run_comment_confirm(&registry, &bin, "\n\r\t\x1b\u{7}");
+    assert!(
+        calls.contains("Body: (body contains no displayable text)"),
+        "{calls}"
     );
 }
 
