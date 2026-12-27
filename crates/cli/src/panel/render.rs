@@ -892,12 +892,8 @@ pub(crate) fn render_panel_frame_with_logos_and_status(
 
     // The toolbar is the first line, always: it is the panel's own chrome,
     // not part of any section, so it stays put as sections come and go.
-    let (toolbar, spans) = toolbar_row_with(
-        color,
-        model.view,
-        kitty_logos,
-        model.plugin_views.has_views(),
-    );
+    let (toolbar, spans) =
+        toolbar_row_with(color, model.view, kitty_logos, model.plugin_views.has_tab());
     lines.push(toolbar);
     // One blank row below gives the header native-toolbar breathing room
     // (two terminal rows ≈ the sidebar's top button height).
@@ -3381,13 +3377,33 @@ pub(crate) fn render_plugins(
                 }
             }
             let code = if summary.enabled { "1" } else { "2" };
-            lines.push(paint(color, code, &cut_to(&text, width)));
-            hits.push(HitRow::whole_row(
-                row_index,
-                PanelTarget::PluginToggle {
-                    plugin_id: summary.id.clone(),
-                },
-            ));
+            let action = if summary.enabled { "disable" } else { "enable" };
+            let target = PanelTarget::PluginToggle {
+                plugin_id: summary.id.clone(),
+            };
+            let prefix_len = crate::render::visible_len(&text);
+            let suffix = format!(" · {action}");
+            if prefix_len >= width {
+                lines.push(paint(color, code, &cut_to(&text, width)));
+            } else {
+                let remaining = width - prefix_len;
+                let mut row = paint(color, code, &text);
+                if crate::render::visible_len(&suffix) <= remaining {
+                    row.push_str(&paint(color, "2", &suffix));
+                    // " · " is three cells; the span covers the action word.
+                    let start = prefix_len + 3;
+                    hits.push(HitRow::span(
+                        row_index,
+                        start,
+                        start + action.len(),
+                        target.clone(),
+                    ));
+                } else {
+                    row.push_str(&paint(color, "2", &cut_to(&suffix, remaining)));
+                }
+                lines.push(row);
+            }
+            hits.push(HitRow::whole_row(row_index, target));
         }
     }
     if panel.views.is_empty() {
