@@ -7,8 +7,8 @@
 //! the platform app-data directory.
 //!
 //! Lists, view rendering, and row actions (checkout, close, merge, reopen,
-//! comment) live here; `gh` and `git` are always invoked as argv (never
-//! through a shell) with bounded timeouts.
+//! comment, request review) live here; `gh` and `git` are always invoked as
+//! argv (never through a shell) with bounded timeouts.
 
 use std::collections::HashMap;
 use std::io::{self, Write};
@@ -34,7 +34,7 @@ const VIEW_DEADLINE: Duration = Duration::from_secs(18);
 /// Auth probe budget (within the view deadline).
 const AUTH_TIMEOUT: Duration = Duration::from_secs(4);
 /// `gh pr checkout`, `gh pr merge`, `gh pr close`, `gh issue close`,
-/// `gh pr reopen`, `gh issue reopen`, and comment budget.
+/// `gh pr reopen`, `gh issue reopen`, `gh pr edit`, comment, and review budget.
 const ACTION_TIMEOUT: Duration = Duration::from_secs(30);
 /// Fresh mergeability query budget before merging.
 const MERGE_VIEW_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1211,6 +1211,20 @@ fn reopen_action(kind: &str, number: u64, title: &str) -> Value {
     })
 }
 
+fn request_review_action(number: u64, title: &str) -> Value {
+    json!({
+        "id": "review",
+        "label": "Request review",
+        "key": "a",
+        "input": { "prompt": format!("Reviewer login for PR #{number}") },
+        "confirm": {
+            "title": format!("Request review on PR #{number} {title}?"),
+            "detail": "Adds the reviewer on GitHub.",
+            "danger": false
+        }
+    })
+}
+
 fn pr_row(
     pr: &Value,
     repo: &Repo,
@@ -1266,6 +1280,7 @@ fn pr_row(
             comment_action("pr", number),
             close_pr_action(number, title),
             merge_pr_action(number, title, base, repo),
+            request_review_action(number, title),
         ]
     };
     let row = json!({
@@ -2127,6 +2142,58 @@ fn comment_row(params: &Value) -> Value {
     }
 }
 
+fn valid_reviewer_login(login: &str) -> bool {
+    !login.is_empty()
+        && !login.starts_with('-')
+        && login
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+fn review_row(params: &Value) -> Value {
+    let (repo, kind, number) = match parse_action_row(params) {
+        Ok(parsed) => parsed,
+        Err(notice) => return notice,
+    };
+    if kind != "pr" {
+        return notice_result(
+            "Request review is only available for pull requests",
+            "error",
+        );
+    }
+    let login = args_str(params, "input_value").unwrap_or("");
+    if !valid_reviewer_login(login) {
+        return notice_result(
+            "Enter a valid GitHub login (letters, digits, hyphens)",
+            "error",
+        );
+    }
+    if !cached_row_exists(&repo, "pr", number) {
+        return row_not_in_view_notice("pr", number);
+    }
+    let root = action_repo_root(params);
+    if let Err(notice) = require_authenticated(&repo, root.as_deref()) {
+        return notice;
+    }
+    let args: Vec<String> = [
+        "pr".to_string(),
+        "edit".to_string(),
+        number.to_string(),
+        "--add-reviewer".to_string(),
+        login.to_string(),
+        format!("--repo={}", repo.slug()),
+    ]
+    .into_iter()
+    .collect();
+    match run_gh(&gh_bin(), &args, root.as_deref(), ACTION_TIMEOUT) {
+        Ok(_) => notice_and_refresh(&format!("Requested review from {login}"), "ok"),
+        Err(GhError::Missing) => notice_result(INSTALL_HINT, "error"),
+        Err(GhError::Failed(message)) => {
+            notice_result(&format!("Review request failed: {message}"), "error")
+        }
+    }
+}
+
 /// `gh pr view` fields used to confirm a PR can still be merged.
 fn fresh_merge_refusal(repo: &Repo, root: &Path, number: u64) -> Result<Option<String>, Value> {
     let args: Vec<String> = [
@@ -2283,6 +2350,7 @@ pub fn execute(command_id: &str, params: &Value) -> Result<Value, (i64, String)>
         "merge" => Ok(merge_row(params)),
         "reopen" => Ok(reopen_row(params)),
         "comment" => Ok(comment_row(params)),
+        "review" => Ok(review_row(params)),
         _ => Err((-32602, format!("unknown command: {command_id}"))),
     }
 }

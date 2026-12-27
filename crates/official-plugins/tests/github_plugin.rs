@@ -127,6 +127,11 @@ case "$1 $2" in
     if [ -n "${FAKE_GH_REOPEN_EXIT:-}" ]; then exit "$FAKE_GH_REOPEN_EXIT"; fi
     exit 0
     ;;
+  "pr edit")
+    if [ -n "${FAKE_GH_REVIEW_ERR:-}" ]; then printf '%s' "$FAKE_GH_REVIEW_ERR" >&2; fi
+    if [ -n "${FAKE_GH_REVIEW_EXIT:-}" ]; then exit "$FAKE_GH_REVIEW_EXIT"; fi
+    exit 0
+    ;;
   "pr comment"|"issue comment")
     if [ -n "${FAKE_GH_COMMENT_ERR:-}" ]; then printf '%s' "$FAKE_GH_COMMENT_ERR" >&2; fi
     if [ -n "${FAKE_GH_COMMENT_SLEEP:-}" ]; then sleep "$FAKE_GH_COMMENT_SLEEP"; fi
@@ -205,6 +210,8 @@ fn fixture() -> Fixture {
         EnvGuard::remove("FAKE_GH_COMMENT_SLEEP"),
         EnvGuard::remove("FAKE_GH_COMMENT_BODY_OUT"),
         EnvGuard::remove("FAKE_GH_COMMENT_MODE_OUT"),
+        EnvGuard::remove("FAKE_GH_REVIEW_ERR"),
+        EnvGuard::remove("FAKE_GH_REVIEW_EXIT"),
     ];
     Fixture {
         _guards: guards,
@@ -445,7 +452,7 @@ fn view_groups_prs_and_builds_badges_and_subtitles() {
     assert!(badge_texts(changes).contains(&"Checks pending"));
     assert!(badge_texts(changes).contains(&"Conflicts"));
     let actions = changes["actions"].as_array().unwrap();
-    assert_eq!(actions.len(), 5);
+    assert_eq!(actions.len(), 6);
     assert_eq!(actions[0]["id"], "open");
     assert_eq!(actions[0]["key"], "o");
     assert_eq!(actions[1]["id"], "checkout");
@@ -484,6 +491,15 @@ fn view_groups_prs_and_builds_badges_and_subtitles() {
         "Runs `gh pr merge --merge` on `owner/repo`. This changes the remote."
     );
     assert_eq!(actions[4]["confirm"]["danger"], true);
+    assert_eq!(actions[5]["id"], "review");
+    assert_eq!(actions[5]["label"], "Request review");
+    assert_eq!(actions[5]["key"], "a");
+    assert_eq!(actions[5]["input"]["prompt"], "Reviewer login for PR #3");
+    assert_eq!(
+        actions[5]["confirm"]["title"],
+        "Request review on PR #3 Changes requested with pending checks?"
+    );
+    assert_eq!(actions[5]["confirm"]["danger"], false);
 
     let approved = row_by_id(&view, "pr-1");
     assert!(badge_texts(approved).contains(&"Approved"));
@@ -833,6 +849,7 @@ fn view_action_keys_never_collide_with_host_keys() {
     assert!(keys.iter().any(|key| key == "x"));
     assert!(keys.iter().any(|key| key == "g"));
     assert!(keys.iter().any(|key| key == "C"));
+    assert!(keys.iter().any(|key| key == "a"));
     for key in keys {
         assert!(
             !is_reserved_action_key(&key),
@@ -1983,7 +2000,75 @@ fn comment_creates_private_body_file_passes_path_and_removes_it() {
 }
 
 #[test]
-fn reopen_and_comment_refuse_rows_from_another_repository() {
+fn review_validates_login_and_runs_gh_pr_edit() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", pr_payload());
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", issue_payload());
+    github::view("github", &github_origin(&fixture)).unwrap();
+    fs::write(&fixture.log, "").unwrap();
+
+    let mut params = action_params(&fixture, "review", Some("pr-1"));
+    params["args"]["input_value"] = json!("alice-1");
+    let result = github::execute("review", &params).unwrap();
+    assert_eq!(effect_types(&result), ["notice", "refresh"]);
+    assert_eq!(result["effects"][0]["tone"], "ok");
+    assert_eq!(
+        result["effects"][0]["text"],
+        "Requested review from alice-1"
+    );
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert!(
+        log.lines()
+            .any(|line| line == "pr edit 1 --add-reviewer alice-1 --repo=github.com/owner/repo"),
+        "{log}"
+    );
+
+    fs::write(&fixture.log, "").unwrap();
+    for bad in [
+        "",
+        "bad login",
+        "alice;rm",
+        "--admin",
+        "-alice",
+        "alice\n",
+        "ali@ce",
+    ] {
+        let mut bad_params = action_params(&fixture, "review", Some("pr-1"));
+        bad_params["args"]["input_value"] = json!(bad);
+        let refused = github::execute("review", &bad_params).unwrap();
+        assert_eq!(effect_types(&refused), ["notice"], "login {bad:?}");
+        assert_eq!(refused["effects"][0]["tone"], "error", "login {bad:?}");
+        assert!(
+            refused["effects"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("valid GitHub login"),
+            "login {bad:?}: {refused}"
+        );
+    }
+    let issue = execute_review_with_input(&fixture, "issue-10", "alice");
+    assert_eq!(issue["effects"][0]["tone"], "error");
+    assert_eq!(
+        issue["effects"][0]["text"],
+        "Request review is only available for pull requests"
+    );
+    assert!(
+        !fs::read_to_string(&fixture.log)
+            .unwrap_or_default()
+            .contains("pr edit"),
+        "rejected review requests must not invoke gh pr edit"
+    );
+}
+
+fn execute_review_with_input(fixture: &Fixture, row_id: &str, login: &str) -> Value {
+    let mut params = action_params(fixture, "review", Some(row_id));
+    params["args"]["input_value"] = json!(login);
+    github::execute("review", &params).unwrap()
+}
+
+#[test]
+fn reopen_comment_and_review_refuse_rows_from_another_repository() {
     let _lock = env_lock();
     let fixture = fixture();
     let _pr = EnvGuard::set("FAKE_GH_PR_OUT", pr_payload());
@@ -2043,6 +2128,12 @@ fn reopen_and_comment_refuse_rows_from_another_repository() {
             "hi",
             "Issue #10 is not in this repository's view; refresh and try again",
         ),
+        (
+            "review",
+            "pr-1",
+            "alice",
+            "PR #1 is not in this repository's view; refresh and try again",
+        ),
     ];
     for (action, row_id, input, expected) in cases {
         let mut params = action_params_for_origin(&fixture, action, Some(row_id), other);
@@ -2063,7 +2154,13 @@ fn reopen_and_comment_refuse_rows_from_another_repository() {
         );
     }
     let log = fs::read_to_string(&fixture.log).unwrap();
-    for forbidden in ["pr reopen", "issue reopen", "pr comment", "issue comment"] {
+    for forbidden in [
+        "pr reopen",
+        "issue reopen",
+        "pr comment",
+        "issue comment",
+        "pr edit",
+    ] {
         assert!(
             !log.contains(forbidden),
             "{forbidden} ran for another repo: {log}"
