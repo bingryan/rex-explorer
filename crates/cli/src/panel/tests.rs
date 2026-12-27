@@ -7948,7 +7948,7 @@ fn tab4_renders_rows_badges_actions_with_hit_targets_and_keyboard_entries() {
         !text.contains("Open in browser") && !text.contains("(o)"),
         "row action hints are gone: {text}"
     );
-    assert!(text.contains("Refresh (R)"), "{text}");
+    assert!(text.contains("R Refresh"), "{text}");
 
     // Rows are whole-row PluginRow hits (no PluginAction spans); the keyboard
     // action lookup still reaches the row actions. Toolbar resolves to
@@ -8228,6 +8228,277 @@ fn tab4_narrow_width_below_16_drops_badge_zone() {
         .expect("row line");
     assert_eq!(crate::render::visible_len(row), 15, "{row:?}");
     assert!(!plain.contains("[Approved]"), "{plain}");
+}
+
+fn keyed_action(id: &str, label: &str, key: &str) -> rex_explorer_plugin_api::ViewAction {
+    let mut action = plugin_action(id, label);
+    action.key = Some(key.to_string());
+    action
+}
+
+#[test]
+fn tab4_toolbar_compact_form_fits_at_40_with_click_targets() {
+    let view = rex_explorer_plugin_api::View {
+        id: "gh.prs".to_string(),
+        title: "GitHub".to_string(),
+        toolbar: vec![
+            keyed_action("mode", "Pull requests", "v"),
+            keyed_action("mine", "Mine", "M"),
+            keyed_action("refresh", "Refresh", "R"),
+        ],
+        groups: Vec::new(),
+        empty_text: Some("No pull requests".to_string()),
+        error_text: None,
+    };
+    let model = plugin_row_model(view, None);
+    let frame = render_panel_frame(&model, true, 40, &HashSet::new());
+    let plain = strip_panel_ansi(&frame.text);
+    let line = plain
+        .lines()
+        .find(|line| line.contains("Pull requests"))
+        .expect("toolbar line");
+    assert_eq!(line, "  v Pull requests · M Mine · R Refresh", "{line:?}");
+    assert!(crate::render::visible_len(line) <= 40, "{line:?}");
+    let colored = frame
+        .text
+        .lines()
+        .find(|line| line.contains("Pull requests"))
+        .expect("colored toolbar line");
+    assert!(
+        colored.contains("\x1b[1;36mv\x1b[0m"),
+        "key is painted with emphasis: {colored:?}"
+    );
+    assert!(
+        colored.contains("\x1b[36mPull requests\x1b[0m"),
+        "label keeps the toolbar color: {colored:?}"
+    );
+    assert!(
+        !plain.contains("(v)"),
+        "old parenthesised hint is gone: {plain}"
+    );
+    let row = plain
+        .lines()
+        .position(|line| line.contains("Pull requests"))
+        .unwrap();
+    let target = |action_id: &str| PanelTarget::PluginToolbar {
+        plugin_id: "gh".to_string(),
+        view_id: "gh.prs".to_string(),
+        action_id: action_id.to_string(),
+    };
+    assert_eq!(hit_at(&frame, row, 2), Some(&target("mode")));
+    assert_eq!(hit_at(&frame, row, 20), Some(&target("mine")));
+    assert_eq!(hit_at(&frame, row, 29), Some(&target("refresh")));
+}
+
+#[test]
+fn tab4_toolbar_falls_back_to_keys_and_stops_when_keys_do_not_fit() {
+    let view = rex_explorer_plugin_api::View {
+        id: "gh.prs".to_string(),
+        title: "GitHub".to_string(),
+        toolbar: vec![
+            keyed_action("mode", "Pull requests", "v"),
+            keyed_action("mine", "Mine", "M"),
+            keyed_action("refresh", "Refresh", "R"),
+        ],
+        groups: Vec::new(),
+        empty_text: Some("No pull requests".to_string()),
+        error_text: None,
+    };
+    let model = plugin_row_model(view, None);
+    let frame = render_panel_frame(&model, false, 10, &HashSet::new());
+    let plain = strip_panel_ansi(&frame.text);
+    let line = plain
+        .lines()
+        .find(|line| line.contains("v · M"))
+        .expect("key-only toolbar line");
+    assert_eq!(line, "  v · M", "{line:?}");
+    assert!(
+        !line.contains("Pull requests") && !line.contains("Mine"),
+        "{line:?}"
+    );
+    assert!(!plain.contains("R"), "third key does not fit: {plain}");
+    let row = plain.lines().position(|line| line == "  v · M").unwrap();
+    let target = |action_id: &str| PanelTarget::PluginToolbar {
+        plugin_id: "gh".to_string(),
+        view_id: "gh.prs".to_string(),
+        action_id: action_id.to_string(),
+    };
+    assert_eq!(hit_at(&frame, row, 2), Some(&target("mode")));
+    assert_eq!(hit_at(&frame, row, 6), Some(&target("mine")));
+    assert!(click_for_target(&frame, &target("refresh")).is_none());
+}
+
+#[test]
+fn tab4_group_headers_are_indented_with_right_aligned_counts() {
+    let view = rex_explorer_plugin_api::View {
+        id: "gh.prs".to_string(),
+        title: "GitHub".to_string(),
+        toolbar: Vec::new(),
+        groups: vec![rex_explorer_plugin_api::ViewGroup {
+            id: "needs".to_string(),
+            title: "Needs review".to_string(),
+            rows: vec![
+                rex_explorer_plugin_api::ViewRow {
+                    id: "r1".to_string(),
+                    title: "One".to_string(),
+                    subtitle: None,
+                    badges: Vec::new(),
+                    actions: Vec::new(),
+                },
+                rex_explorer_plugin_api::ViewRow {
+                    id: "r2".to_string(),
+                    title: "Two".to_string(),
+                    subtitle: None,
+                    badges: Vec::new(),
+                    actions: Vec::new(),
+                },
+            ],
+        }],
+        empty_text: None,
+        error_text: None,
+    };
+    let model = plugin_row_model(view, None);
+    for width in [40usize, 56] {
+        let frame = render_panel_frame(&model, false, width, &HashSet::new());
+        let plain = strip_panel_ansi(&frame.text);
+        let header = plain
+            .lines()
+            .find(|line| line.contains("Needs review"))
+            .unwrap();
+        assert!(header.starts_with("  Needs review"), "{header:?}");
+        assert!(header.ends_with('2'), "count right-aligned: {header:?}");
+        assert_eq!(
+            crate::render::visible_len(header),
+            width,
+            "{header:?} at {width}"
+        );
+    }
+}
+
+#[test]
+fn tab4_subtitles_drop_trailing_segments_before_truncating_words() {
+    let row = |subtitle: &str| rex_explorer_plugin_api::ViewRow {
+        id: "r1".to_string(),
+        title: "Row".to_string(),
+        subtitle: Some(subtitle.to_string()),
+        badges: Vec::new(),
+        actions: Vec::new(),
+    };
+    let render_subtitle = |subtitle: &str, width: usize| {
+        let view = rex_explorer_plugin_api::View {
+            id: "gh.prs".to_string(),
+            title: "GitHub".to_string(),
+            toolbar: Vec::new(),
+            groups: vec![rex_explorer_plugin_api::ViewGroup {
+                id: "g".to_string(),
+                title: "Open".to_string(),
+                rows: vec![row(subtitle)],
+            }],
+            empty_text: None,
+            error_text: None,
+        };
+        let model = plugin_row_model(view, None);
+        let frame = render_panel_frame(&model, false, width, &HashSet::new());
+        strip_panel_ansi(&frame.text)
+            .lines()
+            .find(|line| line.starts_with("    "))
+            .map(str::to_string)
+            .expect("subtitle line")
+    };
+
+    let dropped_one = render_subtitle("legotime · feat/github-plugin-label · 2d", 40);
+    assert_eq!(
+        dropped_one, "    legotime · feat/github-plugin-label…",
+        "{dropped_one:?}"
+    );
+
+    let dropped_more = render_subtitle("legotime · feat/github-plugin-label-very-long · 2d", 40);
+    assert_eq!(dropped_more, "    legotime…", "{dropped_more:?}");
+
+    let no_room_for_marker = render_subtitle("legotime · feat/x", 12);
+    assert_eq!(no_room_for_marker, "    legotime", "{no_room_for_marker:?}");
+
+    let single_segment = render_subtitle("alpha beta gamma delta", 24);
+    assert_eq!(
+        single_segment, "    alpha beta gamma…",
+        "{single_segment:?}"
+    );
+
+    let no_separator_token = render_subtitle("supercalifragilistic", 16);
+    assert!(no_separator_token.ends_with('…'), "{no_separator_token:?}");
+    assert!(
+        crate::render::visible_len(&no_separator_token) <= 16,
+        "{no_separator_token:?}"
+    );
+}
+
+#[test]
+fn tab4_installed_rows_use_env_glyphs_and_drop_suffixes_whole() {
+    let installed = |id: &str, version: &str, missing: Vec<String>| InstalledPluginSummary {
+        id: id.to_string(),
+        version: version.to_string(),
+        enabled: true,
+        valid: true,
+        env_passthrough: vec!["GH_TOKEN".to_string()],
+        missing_env: missing,
+    };
+    let view = rex_explorer_plugin_api::View {
+        id: "gh.prs".to_string(),
+        title: "GitHub".to_string(),
+        toolbar: Vec::new(),
+        groups: Vec::new(),
+        empty_text: Some("No PRs".to_string()),
+        error_text: None,
+    };
+    let mut model = plugin_row_model(view, None);
+    model.plugin_views.installed = vec![
+        installed("github", "0.4.0", Vec::new()),
+        installed("warned", "0.1.0", vec!["GH_TOKEN".to_string()]),
+    ];
+    let frame = render_panel_frame(&model, false, 40, &HashSet::new());
+    let plain = strip_panel_ansi(&frame.text);
+    assert!(
+        plain.contains("  [●] github 0.4.0 · env ✓ · disable"),
+        "{plain}"
+    );
+    assert!(
+        plain.contains("  [●] warned 0.1.0 · env ✗ · disable"),
+        "{plain}"
+    );
+    assert!(!plain.contains("env approved"), "{plain}");
+
+    let frame = render_panel_frame(&model, false, 30, &HashSet::new());
+    let plain = strip_panel_ansi(&frame.text);
+    let line = plain
+        .lines()
+        .find(|line| line.contains("github 0.4.0"))
+        .expect("github row");
+    assert_eq!(line, "  [●] github 0.4.0 · disable", "{line:?}");
+    assert!(!line.contains("env"), "env glyph dropped first: {line:?}");
+
+    let frame = render_panel_frame(&model, false, 26, &HashSet::new());
+    let plain = strip_panel_ansi(&frame.text);
+    let line = plain
+        .lines()
+        .find(|line| line.contains("github 0.4.0"))
+        .expect("github row");
+    assert_eq!(line, "  [●] github 0.4.0", "{line:?}");
+    let row = plain
+        .lines()
+        .position(|l| l.contains("github 0.4.0"))
+        .unwrap();
+    let toggle = PanelTarget::PluginToggle {
+        plugin_id: "github".to_string(),
+    };
+    assert_eq!(hit_at(&frame, row, 0), Some(&toggle));
+    assert!(
+        !frame
+            .hits
+            .iter()
+            .any(|hit| hit.cols.is_some() && hit.target == toggle),
+        "no partial action word span: {:?}",
+        frame.hits
+    );
 }
 
 #[test]
@@ -8997,10 +9268,7 @@ fn tab4_render_shows_installed_rows_and_env_approval_row() {
     let frame = render_panel_frame(&model, true, 100, &HashSet::new());
     let plain = strip_panel_ansi(&frame.text);
     assert!(plain.contains("PLUGINS"), "{plain}");
-    assert!(
-        plain.contains("[●] gh 0.23.0 · env approved · disable"),
-        "{plain}"
-    );
+    assert!(plain.contains("[●] gh 0.23.0 · env ✓ · disable"), "{plain}");
     assert!(plain.contains("[○] zeta 1.0.0 · enable"), "{plain}");
     assert!(plain.contains("(invalid)"), "{plain}");
     assert!(
