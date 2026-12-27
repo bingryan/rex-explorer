@@ -23,6 +23,8 @@ names (`GH_TOKEN`, `GITHUB_TOKEN`, `GH_HOST`, `GH_ENTERPRISE_TOKEN`); re-running
 `rex-explorer plugin enable github` re-approves after a manifest change. Tokens are never
 logged, and any token-shaped string in error messages is redacted.
 
+Re-run `rex-explorer plugin install github` after an upgrade to get the newly bundled version.
+
 ## What it shows
 
 - **Pull requests** (`gh pr list --state open --limit 50`), grouped in this order:
@@ -38,22 +40,26 @@ logged, and any token-shaped string in error messages is redacted.
 - Row actions: **Open in browser** (`o`); for pull requests, **Checkout** (`c`),
   **Close** (`x`), and **Merge** (`g` — `m` is the panel's row-menu key); for issues,
   **Close issue** (`x`). Close asks for confirmation and runs `gh pr close` /
-  `gh issue close`; it leaves the PR or issue in the repository's closed list.
+  `gh issue close`; it leaves the PR or issue in the repository's closed list. Close,
+  merge, and checkout refuse with a notice when the row is not in the focused
+  repository's cached view (for example after switching repositories mid-dialog).
 - **Merge** is a danger-confirmed action that runs `gh pr merge --merge` (a merge commit;
   no squash/rebase, no auto-delete-branch) on the repository. Before merging it refuses
-  when the cached row says `Conflicts`, when a fresh
-  `gh pr view --json state,mergeable,reviewDecision` (18 s cap) reports the PR is not
-  open, conflicting, or still computing mergeability, or when a local merge/rebase/
-  cherry-pick/revert/bisect is in progress. A merge does not touch the local tree, so it
-  does not require a clean work tree. Failures show `gh`'s redacted stderr.
+  when the cached row says `Conflicts`, or when a fresh
+  `gh pr view --json state,mergeable,reviewDecision` (10 s cap; a timeout refuses with
+  "Could not verify the PR's status in time; try again") reports the PR is not open,
+  conflicting, or still computing mergeability. A merge does not touch the local tree, so
+  it neither requires a clean work tree nor checks local operation markers. Failures show
+  `gh`'s redacted stderr.
 
 ## Safety and caching
 
 - `gh` and `git` are always invoked as argv with bounded timeouts (18 s for the
-  whole view fetch, 30 s for checkout/close/merge, 18 s for the fresh merge pre-check);
+  whole view fetch, 30 s for checkout/close/merge, 10 s for the fresh merge pre-check);
   never through a shell.
-- Successful close/merge drops the repository's cached PR and issue rows and asks the
-  view to refresh.
+- Successful close/merge drops the repository's cached PR and issue rows, shows a notice
+  (`Closed PR #<n>`, `Merged PR #<n>`, or `Closed issue #<n>`), and asks the view to
+  refresh.
 - The last successful PR/issue JSON is cached per repository in the plugin data directory
   (`<app-data>/plugin-data/github`). Fetch failures keep the cached rows and show an
   error line with tokens redacted.
