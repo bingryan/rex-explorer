@@ -1485,10 +1485,12 @@ fn open_plugin_dialog_state(
     let data_dir = db_path.parent().unwrap_or_else(|| Path::new("."));
     let plugins_dir = data_dir.join("plugins");
     let bundled = crate::plugin_cmd::bundled_plugins_dirs();
-    let scanned = crate::plugin_cmd::scan_catalog(&plugins_dir, &bundled);
     let mut db =
         Database::open(db_path).map_err(|error| format!("plugin database unavailable: {error}"))?;
     db.migrate().map_err(|error| error.to_string())?;
+    let notes = crate::plugin_cmd::sync_bundled_upgrades(&db, &plugins_dir);
+    crate::plugin_cmd::print_upgrade_notes(&notes, false);
+    let scanned = crate::plugin_cmd::scan_catalog(&plugins_dir, &bundled);
     let entries = scanned.into_iter().map(|plugin| plugin.entry).collect();
     let synced = crate::plugin_cmd::sync_plugins(&db, entries).map_err(|e| e.to_string())?;
     let entry = synced

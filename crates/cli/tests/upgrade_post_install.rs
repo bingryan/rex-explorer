@@ -58,6 +58,7 @@ fn post_install(home: &Path, install: &Install, bin_dir_env: Option<&Path>) -> O
     command
         .args(["upgrade", "--post-install", "0.20.0"])
         .env("HOME", home)
+        .env_remove("XDG_DATA_HOME")
         .env_remove("REX_EXPLORER_BIN_DIR")
         .env_remove("REX_EXPLORER_DATA_DIR")
         .env("REX_EXPLORER_REX_BIN", home.join("no-such-rex"));
@@ -143,5 +144,95 @@ fn post_install_from_real_path_ignores_an_unrelated_rex_explorer_symlink() {
         std::fs::read_dir(custom_bin.path()).unwrap().count(),
         1,
         "no plugin links may be added beside an unrelated rex-explorer symlink"
+    );
+}
+
+fn data_root(home: &Path) -> PathBuf {
+    if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/rex-explorer")
+    } else {
+        home.join(".local/share/rex-explorer")
+    }
+}
+
+fn github_manifest(version: &str, env_passthrough: Option<&str>) -> String {
+    let env_line = env_passthrough
+        .map(|names| format!("env_passthrough = [{names}]\n"))
+        .unwrap_or_default();
+    format!(
+        r#"{env_line}[plugin]
+id = "github"
+name = "GitHub"
+version = "{version}"
+api_version = "1"
+
+[entrypoint]
+command = "rex-explorer-plugin-github"
+"#
+    )
+}
+
+#[test]
+fn post_install_upgrades_a_stale_user_copy_of_a_bundled_plugin() {
+    let home = tempfile::tempdir().unwrap();
+    let install = setup_install(home.path());
+    let bundled_dir = install.version_dir.join("plugins/github");
+    std::fs::create_dir_all(&bundled_dir).unwrap();
+    std::fs::write(
+        bundled_dir.join("plugin.toml"),
+        github_manifest("0.2.0", Some("\"GH_TOKEN\"")),
+    )
+    .unwrap();
+
+    let user_plugins = data_root(home.path()).join("plugins");
+    let user_dir = user_plugins.join("github");
+    std::fs::create_dir_all(&user_dir).unwrap();
+    std::fs::write(user_dir.join("plugin.toml"), github_manifest("0.1.0", None)).unwrap();
+
+    let out = post_install(home.path(), &install, None);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "post-install failed: stdout: {stdout} stderr: {stderr}"
+    );
+    assert!(
+        stdout.contains("upgraded plugin github 0.1.0 -> 0.2.0"),
+        "stdout: {stdout}"
+    );
+    assert!(
+        std::fs::read_to_string(user_dir.join("plugin.toml"))
+            .unwrap()
+            .contains("version = \"0.2.0\"")
+    );
+    let backups: Vec<PathBuf> = std::fs::read_dir(&user_plugins)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("github.upgraded-"))
+        })
+        .collect();
+    assert_eq!(backups.len(), 1, "previous copy kept: {backups:?}");
+    assert!(
+        std::fs::read_to_string(backups[0].join("plugin.toml"))
+            .unwrap()
+            .contains("version = \"0.1.0\"")
+    );
+
+    let db = rex_explorer_storage::Database::open(&data_root(home.path()).join("database.sqlite"))
+        .unwrap();
+    let record = db.plugin_repo().get("github").unwrap().expect("record");
+    assert_eq!(record.version, "0.2.0");
+    let raw = db
+        .plugin_settings_repo()
+        .get("github", "env_passthrough_approved")
+        .unwrap()
+        .expect("new env names approved");
+    assert_eq!(
+        serde_json::from_str::<Vec<String>>(&raw).unwrap(),
+        ["GH_TOKEN"]
     );
 }

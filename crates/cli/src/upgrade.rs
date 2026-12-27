@@ -765,10 +765,43 @@ fn run_post_install(
     }
     println!("completing the upgrade to {current} in the new binary");
     post_install_relink(bin_dir, version_dir);
+    sync_plugins_after_upgrade();
     rewire_adapter(root, from, current);
     respawn_panels(root);
     println!("check the result with `rex-explorer doctor`");
     Ok(())
+}
+
+/// Upgrade user copies of bundled plugins that the new release ships with a
+/// newer manifest version. Runs best-effort during post-install; the standard
+/// env opt-out and sync lock apply.
+fn sync_plugins_after_upgrade() {
+    let data_dir = crate::data_dir();
+    let plugins_dir = data_dir.join("plugins");
+    if !plugins_dir.is_dir() {
+        return;
+    }
+    let db_path = data_dir.join("database.sqlite");
+    let mut db = match rex_explorer_storage::Database::open(&db_path) {
+        Ok(db) => db,
+        Err(error) => {
+            println!("warning: could not open the plugin database: {error}");
+            return;
+        }
+    };
+    if let Err(error) = db.migrate() {
+        println!("warning: could not prepare the plugin database: {error}");
+        return;
+    }
+    let notes = crate::plugin_cmd::sync_bundled_upgrades(&db, &plugins_dir);
+    for note in &notes {
+        println!("{note}");
+    }
+    if let Err(error) =
+        crate::plugin_cmd::sync_plugins(&db, crate::plugin_cmd::scan_all_entries(&plugins_dir))
+    {
+        println!("warning: could not refresh plugin records: {error}");
+    }
 }
 
 /// Link every binary the new release ships into the bin dir. The pre-upgrade

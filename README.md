@@ -397,10 +397,25 @@ rex-explorer plugin install github
 installing from a path also works for a source checkout. Use `--force` to replace an existing
 installation. Plugin actions appear in Rex as `explorer_plugin_<id>`.
 
+Bundled plugins upgrade themselves over stale user copies: when a newer app release ships a
+newer manifest version for the same plugin id, `plugin list`, `plugin info`, the sidebar plugin
+scan, and `rex-explorer upgrade` post-install replace the user copy with the bundled one. The
+previous copy is kept beside it as `<id>.upgraded-<timestamp>` for rollback. Equal or newer user
+copies and third-party plugins are never touched. If the new manifest changes `env_passthrough`,
+the new names are re-approved and a notice names them.
+
+To refuse the automatic upgrade, pass `--no-sync` to `plugin list` or set
+`REX_EXPLORER_PLUGIN_NO_SYNC=1` (the panel and `rex-explorer upgrade` paths honour the env var).
+To pin a specific copy, install it with `plugin install <path> --force`; a version newer than
+the bundled one is left alone. `plugin install github --force` reinstalls the bundled copy
+explicitly, and `plugin list` shows each entry's origin (`bundled`, `user`, or
+`bundled-over-user`).
+
 The GitHub plugin shows the focused terminal repository's open pull requests and issues in the
 Tab4 **Plugins** view. It needs the [GitHub CLI](https://cli.github.com) (`gh auth login`) and
 approves the manifest's `GH_TOKEN` / `GITHUB_TOKEN` / `GH_HOST` / `GH_ENTERPRISE_TOKEN`
-passthrough names at install or enable time. See [plugins/github/README.md](plugins/github/README.md).
+passthrough names at install, enable, or automatic upgrade time. See
+[plugins/github/README.md](plugins/github/README.md).
 
 ## CLI
 
