@@ -414,8 +414,11 @@ malformed repo id → `Error: invalid repository id: <repo-id>`.
 
 ## plugin list
 
-`rex-explorer plugin list [--format json]` — array of discovered plugins
+`rex-explorer plugin list [--no-sync] [--format json]` — array of discovered plugins
 (user directory, shadowing bundled copies). Missing plugins dir → `[]`, exit 0.
+By default a newer bundled plugin replaces an older user copy of the same id; the previous copy
+is kept as `<id>.upgraded-<timestamp>`, upgrade notices go to stderr, and `--no-sync` skips the
+upgrade for that invocation. `REX_EXPLORER_PLUGIN_NO_SYNC=1` skips it everywhere.
 
 | Field           | Type             | Notes                                 |
 |-----------------|------------------|---------------------------------------|
@@ -427,6 +430,7 @@ malformed repo id → `Error: invalid repository id: <repo-id>`.
 | `version`       | string \| null   |                                       |
 | `api_version`   | string \| null   |                                       |
 | `error`         | string \| null   | validation error for invalid manifests|
+| `origin`        | string           | `"bundled"` \| `"user"` \| `"bundled-over-user"` (user copy upgraded from bundled) |
 
 ```json
 [
@@ -438,7 +442,8 @@ malformed repo id → `Error: invalid repository id: <repo-id>`.
     "name": "Git Integration",
     "version": "0.2.0",
     "api_version": "1",
-    "error": null
+    "error": null,
+    "origin": "user"
   }
 ]
 ```

@@ -32,7 +32,11 @@ deletes the user plugin directory and its persisted plugin/settings/contribution
 The host scans `<data-dir>/plugins/*/plugin.toml` plus bundled plugin directories at
 startup (`REX_EXPLORER_BUNDLED_PLUGINS_DIR`, or `plugins/` next to the executable; user
 installations shadow bundled plugins with the same id), validates each manifest, and starts
-only valid, enabled plugins whose `entrypoint.command` resolves on `PATH`.
+only valid, enabled plugins whose `entrypoint.command` resolves on `PATH`. When a bundled
+plugin's manifest version is newer than an installed user copy of the same id, plugin list,
+plugin info, the panel scan, and app upgrade post-install replace the user copy automatically
+and keep the previous copy as `<id>.upgraded-<timestamp>`; `--no-sync` on `plugin list` or
+`REX_EXPLORER_PLUGIN_NO_SYNC=1` opts out.
 
 ## 2. Manifest example
 

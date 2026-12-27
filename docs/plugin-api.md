@@ -593,7 +593,10 @@ disclosure); plugin processes receive only the intersection of the manifest's
 current `env_passthrough` and that approved list. A plugin with no approved
 entry receives no passthrough environment. Editing an installed manifest to
 add names disables those new names until the user reinstalls
-(`plugin install --force`) or disables and re-enables the plugin.
+(`plugin install --force`) or disables and re-enables the plugin. When a newer
+bundled manifest automatically replaces an older user copy, the host
+re-approves the new manifest's `env_passthrough` set and prints a notice naming
+the approved variables.
 
 ### 13.8 Security
 
