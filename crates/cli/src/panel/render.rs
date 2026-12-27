@@ -238,6 +238,10 @@ pub enum PanelTarget {
         row_id: Option<String>,
         action_id: String,
     },
+    /// A row of Tab4's INSTALLED list: Enter/click toggles enable/disable.
+    PluginToggle { plugin_id: String },
+    /// Tab4's yellow env-not-approved row under the selected view.
+    PluginEnvApprove { plugin_id: String },
 }
 
 /// What a toolbar icon asks for. Kept separate from `PanelTarget` so the
@@ -3341,6 +3345,51 @@ pub(crate) fn render_plugins(
     let color = palette.depth() != ColorDepth::None;
     let theme = palette.theme();
     let panel = &model.plugin_views;
+    if !panel.installed.is_empty() {
+        lines.push(with_meta(
+            color,
+            section_header(color, "  INSTALLED"),
+            &panel.installed.len().to_string(),
+            width,
+        ));
+        for summary in &panel.installed {
+            let row_index = lines.len();
+            let id = crate::render::sanitize_plugin_text(&summary.id);
+            let version = crate::render::sanitize_plugin_text(&summary.version);
+            let version = version.trim();
+            if !summary.valid {
+                let mut text = format!("  [×] {id}");
+                if !version.is_empty() {
+                    text.push(' ');
+                    text.push_str(version);
+                }
+                text.push_str(" (invalid)");
+                lines.push(paint(color, "2", &cut_to(&text, width)));
+                continue;
+            }
+            let glyph = if summary.enabled { "[●]" } else { "[○]" };
+            let mut text = format!("  {glyph} {id}");
+            if !version.is_empty() {
+                text.push(' ');
+                text.push_str(version);
+            }
+            if summary.enabled && !summary.env_passthrough.is_empty() {
+                if summary.missing_env.is_empty() {
+                    text.push_str(" · env approved");
+                } else {
+                    text.push_str(" · env not approved");
+                }
+            }
+            let code = if summary.enabled { "1" } else { "2" };
+            lines.push(paint(color, code, &cut_to(&text, width)));
+            hits.push(HitRow::whole_row(
+                row_index,
+                PanelTarget::PluginToggle {
+                    plugin_id: summary.id.clone(),
+                },
+            ));
+        }
+    }
     if panel.views.is_empty() {
         lines.push(paint(
             color,
@@ -3404,8 +3453,34 @@ pub(crate) fn render_plugins(
             &cut_to(&format!("  {declaration_title}"), width),
         ));
     };
+    let render_env_row = |lines: &mut Vec<String>, hits: &mut Vec<HitRow>| {
+        if panel.unapproved_env.is_empty() {
+            return;
+        }
+        let names: Vec<String> = panel
+            .unapproved_env
+            .iter()
+            .map(|name| crate::render::sanitize_plugin_text(name))
+            .collect();
+        let text = cut_to(
+            &format!(
+                "  env not approved: {} · Enter to approve",
+                names.join(", ")
+            ),
+            width,
+        );
+        let row_index = lines.len();
+        lines.push(paint_code(color, theme, "33", &text));
+        hits.push(HitRow::whole_row(
+            row_index,
+            PanelTarget::PluginEnvApprove {
+                plugin_id: plugin_id.clone(),
+            },
+        ));
+    };
     let Some(entry) = &panel.entry else {
         heading(lines);
+        render_env_row(&mut *lines, &mut *hits);
         lines.push(paint(color, "2", &cut_to("  loading…", width)));
         return;
     };
@@ -3416,6 +3491,7 @@ pub(crate) fn render_plugins(
     }
     let Some(view) = &entry.view else {
         heading(lines);
+        render_env_row(&mut *lines, &mut *hits);
         if entry.stale.is_none() {
             lines.push(paint(color, "2", &cut_to("  loading…", width)));
         }
@@ -3427,6 +3503,7 @@ pub(crate) fn render_plugins(
         "1",
         &cut_to(&format!("  {view_title}"), width),
     ));
+    render_env_row(&mut *lines, &mut *hits);
     if let Some(error) = &view.error_text {
         let error = crate::render::sanitize_plugin_text(error);
         let text = cut_to(&format!("  {error}"), width);

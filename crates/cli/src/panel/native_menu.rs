@@ -8,12 +8,14 @@
 //! that. Registry writes (favorite/rename/remove) happen on this thread too
 //! and the resulting effect is applied by the panel loop.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use rex_explorer_core::git::ignore::{self, IgnoreKind, IgnoreTarget};
 use rex_explorer_core::git::repo::{RepoPath, locate_worktree};
 use rex_explorer_core::registry::Registry;
+use rex_explorer_plugin_api::manifest::validate_manifest_file;
 use rex_explorer_plugin_api::view::{MAX_ACTION_CHOICES, is_valid_view_id};
+use rex_explorer_storage::Database;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -550,6 +552,11 @@ pub(crate) enum NativeMenuJob {
         row_id: Option<String>,
         action: rex_explorer_plugin_api::ViewAction,
     },
+    /// Tab4 INSTALLED row toggle: disable immediately, or prompt for env
+    /// approval before enabling a plugin whose manifest declares env names.
+    PluginToggle { plugin_id: String, db_path: PathBuf },
+    /// Tab4 env-not-approved row: prompt to approve the missing env names.
+    PluginEnvApprove { plugin_id: String, db_path: PathBuf },
 }
 
 /// What a native branch menu choice asks the panel loop to do.
@@ -667,6 +674,11 @@ pub(crate) enum NativeMenuEffect {
         input_value: Option<String>,
         choice_id: Option<String>,
         action: rex_explorer_plugin_api::ViewAction,
+    },
+    /// A plugin enable/disable or env approval write already happened on the
+    /// dialog thread; catalog and view must reload.
+    PluginSettingsChanged {
+        plugin_id: String,
     },
 }
 
@@ -1442,6 +1454,187 @@ fn plugin_action_dialog_completion(
     })
 }
 
+/// Map a Tab4 INSTALLED toggle or env-approval row to its dialog/DB job.
+pub(crate) fn plugin_settings_job_for_target(
+    target: &PanelTarget,
+    db_path: &Path,
+) -> Option<NativeMenuJob> {
+    match target {
+        PanelTarget::PluginToggle { plugin_id } => Some(NativeMenuJob::PluginToggle {
+            plugin_id: plugin_id.clone(),
+            db_path: db_path.to_path_buf(),
+        }),
+        PanelTarget::PluginEnvApprove { plugin_id } => Some(NativeMenuJob::PluginEnvApprove {
+            plugin_id: plugin_id.clone(),
+            db_path: db_path.to_path_buf(),
+        }),
+        _ => None,
+    }
+}
+
+fn plugin_db_notice(message: impl AsRef<str>) -> NativeMenuCompletion {
+    NativeMenuCompletion::notice(crate::render::sanitize_plugin_text(message.as_ref()))
+}
+
+/// Re-scan plugins and open the database on the dialog thread, returning the
+/// current enabled flag and the manifest's declared env names.
+fn open_plugin_dialog_state(
+    db_path: &Path,
+    plugin_id: &str,
+) -> Result<(Database, bool, Vec<String>), String> {
+    let data_dir = db_path.parent().unwrap_or_else(|| Path::new("."));
+    let plugins_dir = data_dir.join("plugins");
+    let bundled = crate::plugin_cmd::bundled_plugins_dirs();
+    let scanned = crate::plugin_cmd::scan_catalog(&plugins_dir, &bundled);
+    let mut db =
+        Database::open(db_path).map_err(|error| format!("plugin database unavailable: {error}"))?;
+    db.migrate().map_err(|error| error.to_string())?;
+    let entries = scanned.into_iter().map(|plugin| plugin.entry).collect();
+    let synced = crate::plugin_cmd::sync_plugins(&db, entries).map_err(|e| e.to_string())?;
+    let entry = synced
+        .into_iter()
+        .find(|entry| entry.id == plugin_id && entry.status == "valid")
+        .ok_or_else(|| format!("plugin not found: {plugin_id}"))?;
+    let manifest = validate_manifest_file(Path::new(&entry.manifest_path))
+        .map_err(|error| format!("plugin invalid: {error}"))?;
+    let enabled = db
+        .plugin_repo()
+        .get(plugin_id)
+        .map_err(|error| error.to_string())?
+        .is_some_and(|record| record.enabled);
+    Ok((db, enabled, manifest.env_passthrough))
+}
+
+fn set_plugin_enabled(db: &Database, plugin_id: &str, enabled: bool) -> Result<(), String> {
+    match db.plugin_repo().set_enabled(plugin_id, enabled) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(format!("plugin not found: {plugin_id}")),
+        Err(error) => Err(format!("could not update plugin: {error}")),
+    }
+}
+
+fn approve_plugin_env(db: &Database, plugin_id: &str, names: &[String]) -> Result<(), String> {
+    crate::plugin_cmd::approve_env_passthrough(db, plugin_id, names)
+        .map_err(|error| format!("could not record env approval: {error}"))
+}
+
+fn plugin_toggle_completion(
+    tracker: &crate::rex_do::ActiveDialog,
+    bin: &str,
+    session: &str,
+    plugin_id: String,
+    db_path: PathBuf,
+) -> NativeMenuCompletion {
+    let (db, enabled, env_passthrough) = match open_plugin_dialog_state(&db_path, &plugin_id) {
+        Ok(state) => state,
+        Err(message) => return plugin_db_notice(message),
+    };
+    if enabled {
+        if let Err(message) = set_plugin_enabled(&db, &plugin_id, false) {
+            return plugin_db_notice(message);
+        }
+        return NativeMenuCompletion::effect(NativeMenuEffect::PluginSettingsChanged { plugin_id });
+    }
+    let approved = crate::plugin_cmd::approved_env_passthrough(&db, &plugin_id);
+    let missing: Vec<String> = env_passthrough
+        .iter()
+        .filter(|name| !approved.contains(name))
+        .cloned()
+        .collect();
+    if missing.is_empty() {
+        if let Err(message) = set_plugin_enabled(&db, &plugin_id, true) {
+            return plugin_db_notice(message);
+        }
+        return NativeMenuCompletion::effect(NativeMenuEffect::PluginSettingsChanged { plugin_id });
+    }
+    let safe_id = crate::render::sanitize_plugin_text(&plugin_id);
+    let title = format!("Plugin '{safe_id}' wants to pass environment variables");
+    let placeholder = missing
+        .iter()
+        .map(|name| crate::render::sanitize_plugin_text(name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let items = vec![
+        PickItem::plain("approve", "Approve"),
+        PickItem::plain("without", "Enable without env"),
+        PickItem::plain("cancel", "Cancel"),
+    ];
+    let chosen = match run_pick(tracker, bin, session, &title, &placeholder, &items) {
+        Ok(Some(choice)) => choice,
+        Ok(None) => return NativeMenuCompletion::empty(),
+        Err(failure) => return dialog_failure_completion(failure),
+    };
+    match chosen.as_str() {
+        "approve" => {
+            if let Err(message) = set_plugin_enabled(&db, &plugin_id, true) {
+                return plugin_db_notice(message);
+            }
+            if let Err(message) = approve_plugin_env(&db, &plugin_id, &env_passthrough) {
+                return plugin_db_notice(message);
+            }
+            NativeMenuCompletion::effect(NativeMenuEffect::PluginSettingsChanged { plugin_id })
+        }
+        "without" => {
+            if let Err(message) = set_plugin_enabled(&db, &plugin_id, true) {
+                return plugin_db_notice(message);
+            }
+            NativeMenuCompletion::effect(NativeMenuEffect::PluginSettingsChanged { plugin_id })
+        }
+        _ => NativeMenuCompletion::empty(),
+    }
+}
+
+fn plugin_env_approve_completion(
+    tracker: &crate::rex_do::ActiveDialog,
+    bin: &str,
+    session: &str,
+    plugin_id: String,
+    db_path: PathBuf,
+) -> NativeMenuCompletion {
+    let (db, _enabled, env_passthrough) = match open_plugin_dialog_state(&db_path, &plugin_id) {
+        Ok(state) => state,
+        Err(message) => return plugin_db_notice(message),
+    };
+    let approved = crate::plugin_cmd::approved_env_passthrough(&db, &plugin_id);
+    let missing: Vec<String> = env_passthrough
+        .iter()
+        .filter(|name| !approved.contains(name))
+        .cloned()
+        .collect();
+    if missing.is_empty() {
+        return NativeMenuCompletion::empty();
+    }
+    let safe_id = crate::render::sanitize_plugin_text(&plugin_id);
+    let title = format!("Plugin '{safe_id}' wants to pass environment variables");
+    let placeholder = missing
+        .iter()
+        .map(|name| crate::render::sanitize_plugin_text(name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let items = vec![
+        PickItem::plain("approve", "Approve"),
+        PickItem::plain("cancel", "Cancel"),
+    ];
+    let chosen = match run_pick(tracker, bin, session, &title, &placeholder, &items) {
+        Ok(Some(choice)) => choice,
+        Ok(None) => return NativeMenuCompletion::empty(),
+        Err(failure) => return dialog_failure_completion(failure),
+    };
+    if chosen != "approve" {
+        return NativeMenuCompletion::empty();
+    }
+    let mut names = approved;
+    for name in &missing {
+        if !names.contains(name) {
+            names.push(name.clone());
+        }
+    }
+    if let Err(message) = approve_plugin_env(&db, &plugin_id, &names) {
+        return plugin_db_notice(message);
+    }
+    NativeMenuCompletion::effect(NativeMenuEffect::PluginSettingsChanged { plugin_id })
+}
+
 /// Run one menu job with an explicit Rex binary (test seam).
 #[cfg(test)]
 pub(crate) fn run_native_menu_job_with_bin(
@@ -1536,6 +1729,12 @@ fn run_native_menu_job_tracked(
         } => plugin_action_dialog_completion(
             tracker, bin, session, plugin_id, view_id, row_id, action,
         ),
+        NativeMenuJob::PluginToggle { plugin_id, db_path } => {
+            plugin_toggle_completion(tracker, bin, session, plugin_id, db_path)
+        }
+        NativeMenuJob::PluginEnvApprove { plugin_id, db_path } => {
+            plugin_env_approve_completion(tracker, bin, session, plugin_id, db_path)
+        }
     }
 }
 
