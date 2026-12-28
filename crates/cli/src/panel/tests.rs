@@ -8644,6 +8644,183 @@ fn tab4_action_keys_and_row_menu_lookup() {
 }
 
 #[test]
+fn tab4_action_keys_dispatch_from_model_without_hit_spans() {
+    let mut open_action = plugin_action("open", "Open");
+    open_action.key = Some("o".to_string());
+    let mut merge_action = plugin_action("merge", "Merge");
+    merge_action.key = Some("c".to_string());
+    merge_action.confirm = Some(rex_explorer_plugin_api::ActionConfirm {
+        title: "Merge?".to_string(),
+        detail: String::new(),
+        danger: true,
+    });
+    let mut refresh = plugin_action("refresh", "Refresh");
+    refresh.key = Some("R".to_string());
+    let view = rex_explorer_plugin_api::View {
+        id: "gh.prs".to_string(),
+        title: "PRs".to_string(),
+        toolbar: vec![refresh],
+        groups: vec![rex_explorer_plugin_api::ViewGroup {
+            id: "g".to_string(),
+            title: "Open".to_string(),
+            rows: vec![rex_explorer_plugin_api::ViewRow {
+                id: "r1".to_string(),
+                title: "Row".to_string(),
+                subtitle: None,
+                badges: Vec::new(),
+                actions: vec![open_action, merge_action],
+            }],
+        }],
+        empty_text: None,
+        error_text: None,
+    };
+    let model = plugin_row_model(view, None);
+    let frame = render_panel_frame(&model, false, 80, &HashSet::new());
+    assert!(
+        !frame
+            .hits
+            .iter()
+            .any(|hit| matches!(hit.target, PanelTarget::PluginAction { .. })),
+        "rows render no action spans: {:?}",
+        frame.hits
+    );
+
+    let view_worker = PluginViewWorker::fake();
+    let (action_worker, jobs) = PluginActionWorker::recording();
+    let (menu_worker, menu_jobs) = NativeMenuWorker::recording();
+    let mut menu_dialog = MenuDialogState::new();
+    let mut notice = None;
+    let mut inflight = 0usize;
+
+    // A selected row's key reaches the action worker directly.
+    let target = super::run::dispatch_plugin_key(
+        &model.plugin_views,
+        Some("r1"),
+        'o',
+        &view_worker,
+        &action_worker,
+        &mut menu_dialog,
+        &menu_worker,
+        &mut notice,
+        &mut inflight,
+    )
+    .expect("row action key resolves");
+    assert_eq!(
+        target,
+        PanelTarget::PluginAction {
+            plugin_id: "gh".to_string(),
+            view_id: "gh.prs".to_string(),
+            row_id: Some("r1".to_string()),
+            action_id: "open".to_string(),
+        }
+    );
+    let job = jobs
+        .recv_timeout(std::time::Duration::from_secs(1))
+        .expect("row key submits an action job");
+    assert_eq!(job.plugin_id, "gh");
+    assert_eq!(job.args.view_id, "gh.prs");
+    assert_eq!(job.args.row_id.as_deref(), Some("r1"));
+    assert_eq!(job.args.action_id, "open");
+    assert_eq!(inflight, 1);
+
+    // Toolbar keys dispatch without needing their rendered span clicked.
+    let target = super::run::dispatch_plugin_key(
+        &model.plugin_views,
+        None,
+        'R',
+        &view_worker,
+        &action_worker,
+        &mut menu_dialog,
+        &menu_worker,
+        &mut notice,
+        &mut inflight,
+    )
+    .expect("toolbar action key resolves");
+    assert_eq!(
+        target,
+        PanelTarget::PluginToolbar {
+            plugin_id: "gh".to_string(),
+            view_id: "gh.prs".to_string(),
+            action_id: "refresh".to_string(),
+        }
+    );
+    let job = jobs
+        .recv_timeout(std::time::Duration::from_secs(1))
+        .expect("toolbar key submits an action job");
+    assert_eq!(job.args.view_id, "gh.prs");
+    assert_eq!(job.args.row_id, None);
+    assert_eq!(job.args.action_id, "refresh");
+    assert_eq!(inflight, 2);
+
+    // A key bound to a confirm-style action opens the dialog, not the worker.
+    let target = super::run::dispatch_plugin_key(
+        &model.plugin_views,
+        Some("r1"),
+        'c',
+        &view_worker,
+        &action_worker,
+        &mut menu_dialog,
+        &menu_worker,
+        &mut notice,
+        &mut inflight,
+    )
+    .expect("confirm action key resolves");
+    assert_eq!(
+        target,
+        PanelTarget::PluginAction {
+            plugin_id: "gh".to_string(),
+            view_id: "gh.prs".to_string(),
+            row_id: Some("r1".to_string()),
+            action_id: "merge".to_string(),
+        }
+    );
+    match menu_jobs
+        .recv_timeout(std::time::Duration::from_secs(1))
+        .expect("confirm key opens the dialog job")
+    {
+        NativeMenuJob::PluginActionDialog {
+            plugin_id,
+            view_id,
+            row_id,
+            action,
+        } => {
+            assert_eq!(plugin_id, "gh");
+            assert_eq!(view_id, "gh.prs");
+            assert_eq!(row_id.as_deref(), Some("r1"));
+            assert_eq!(action.id, "merge");
+        }
+        other => panic!("expected action dialog, got {other:?}"),
+    }
+    assert!(menu_dialog.is_open(), "dialog state is open");
+    assert!(
+        jobs.recv_timeout(std::time::Duration::from_millis(50))
+            .is_err(),
+        "confirm action never reaches the worker before confirmation"
+    );
+    assert_eq!(inflight, 2, "dialog does not count as an in-flight action");
+
+    // An unbound key is a no-op.
+    assert!(
+        super::run::dispatch_plugin_key(
+            &model.plugin_views,
+            Some("r1"),
+            'z',
+            &view_worker,
+            &action_worker,
+            &mut menu_dialog,
+            &menu_worker,
+            &mut notice,
+            &mut inflight,
+        )
+        .is_none()
+    );
+    assert!(
+        jobs.recv_timeout(std::time::Duration::from_millis(50))
+            .is_err()
+    );
+}
+
+#[test]
 fn tab4_dialogs_before_execute_run_choices_input_and_confirm_in_order() {
     let (registry, _registry_dir) = test_panel_registry();
     let rex_dir = tempfile::tempdir().unwrap();
