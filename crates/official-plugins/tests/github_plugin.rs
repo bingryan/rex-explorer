@@ -8,6 +8,7 @@ use std::process::Command;
 use std::sync::{Mutex, MutexGuard};
 
 use chrono::{Duration as ChronoDuration, Utc};
+use rex_explorer_plugin_api::protocol::MAX_MESSAGE_BYTES;
 use rex_explorer_plugin_api::view::{is_reserved_action_key, is_valid_view_id};
 use serde_json::{Value, json};
 
@@ -81,6 +82,7 @@ case "$1 $2" in
       *"--state closed"*)
         if [ -n "${FAKE_GH_CLOSED_PR_ERR:-}" ]; then printf '%s' "$FAKE_GH_CLOSED_PR_ERR" >&2; fi
         if [ -n "${FAKE_GH_CLOSED_PR_OUT:-}" ]; then printf '%s' "$FAKE_GH_CLOSED_PR_OUT"; fi
+        if [ -n "${FAKE_GH_CLOSED_PR_OUT_FILE:-}" ]; then cat "$FAKE_GH_CLOSED_PR_OUT_FILE"; fi
         if [ -n "${FAKE_GH_CLOSED_PR_EXIT:-}" ]; then exit "$FAKE_GH_CLOSED_PR_EXIT"; fi
         exit 0 ;;
     esac
@@ -95,6 +97,7 @@ case "$1 $2" in
       *"--state closed"*)
         if [ -n "${FAKE_GH_CLOSED_ISSUE_ERR:-}" ]; then printf '%s' "$FAKE_GH_CLOSED_ISSUE_ERR" >&2; fi
         if [ -n "${FAKE_GH_CLOSED_ISSUE_OUT:-}" ]; then printf '%s' "$FAKE_GH_CLOSED_ISSUE_OUT"; fi
+        if [ -n "${FAKE_GH_CLOSED_ISSUE_OUT_FILE:-}" ]; then cat "$FAKE_GH_CLOSED_ISSUE_OUT_FILE"; fi
         if [ -n "${FAKE_GH_CLOSED_ISSUE_EXIT:-}" ]; then exit "$FAKE_GH_CLOSED_ISSUE_EXIT"; fi
         exit 0 ;;
     esac
@@ -136,6 +139,23 @@ case "$1 $2" in
     if [ -n "${FAKE_GH_LABEL_ERR:-}" ]; then printf '%s' "$FAKE_GH_LABEL_ERR" >&2; fi
     if [ -n "${FAKE_GH_LABEL_OUT:-}" ]; then printf '%s' "$FAKE_GH_LABEL_OUT"; fi
     if [ -n "${FAKE_GH_LABEL_EXIT:-}" ]; then exit "$FAKE_GH_LABEL_EXIT"; fi
+    exit 0
+    ;;
+  "api "*)
+    case "$*" in
+      *"/assignees?per_page=100"*)
+        if [ -n "${FAKE_GH_ASSIGNEES_SLEEP:-}" ]; then sleep "$FAKE_GH_ASSIGNEES_SLEEP"; fi
+        if [ -n "${FAKE_GH_ASSIGNEES_ERR:-}" ]; then printf '%s' "$FAKE_GH_ASSIGNEES_ERR" >&2; fi
+        if [ -n "${FAKE_GH_ASSIGNEES_OUT:-}" ]; then printf '%s' "$FAKE_GH_ASSIGNEES_OUT"; fi
+        if [ -n "${FAKE_GH_ASSIGNEES_EXIT:-}" ]; then exit "$FAKE_GH_ASSIGNEES_EXIT"; fi
+        exit 0 ;;
+      *"/milestones?state=all&per_page=100"*)
+        if [ -n "${FAKE_GH_MILESTONES_SLEEP:-}" ]; then sleep "$FAKE_GH_MILESTONES_SLEEP"; fi
+        if [ -n "${FAKE_GH_MILESTONES_ERR:-}" ]; then printf '%s' "$FAKE_GH_MILESTONES_ERR" >&2; fi
+        if [ -n "${FAKE_GH_MILESTONES_OUT:-}" ]; then printf '%s' "$FAKE_GH_MILESTONES_OUT"; fi
+        if [ -n "${FAKE_GH_MILESTONES_EXIT:-}" ]; then exit "$FAKE_GH_MILESTONES_EXIT"; fi
+        exit 0 ;;
+    esac
     exit 0
     ;;
   "pr edit"|"issue edit")
@@ -229,6 +249,14 @@ fn fixture() -> Fixture {
         EnvGuard::remove("FAKE_GH_LABEL_ERR"),
         EnvGuard::remove("FAKE_GH_LABEL_EXIT"),
         EnvGuard::remove("FAKE_GH_LABEL_SLEEP"),
+        EnvGuard::remove("FAKE_GH_ASSIGNEES_OUT"),
+        EnvGuard::remove("FAKE_GH_ASSIGNEES_ERR"),
+        EnvGuard::remove("FAKE_GH_ASSIGNEES_EXIT"),
+        EnvGuard::remove("FAKE_GH_ASSIGNEES_SLEEP"),
+        EnvGuard::remove("FAKE_GH_MILESTONES_OUT"),
+        EnvGuard::remove("FAKE_GH_MILESTONES_ERR"),
+        EnvGuard::remove("FAKE_GH_MILESTONES_EXIT"),
+        EnvGuard::remove("FAKE_GH_MILESTONES_SLEEP"),
         EnvGuard::remove("FAKE_GH_EDIT_ERR"),
         EnvGuard::remove("FAKE_GH_EDIT_EXIT"),
         EnvGuard::remove("FAKE_GH_ARGV_OUT"),
@@ -244,6 +272,19 @@ fn fixture() -> Fixture {
 
 fn remote(name: &str, url: &str) -> Value {
     json!({ "name": name, "url": url })
+}
+/// Writes a payload to a temp file and points a fake-gh `_FILE` env var at it.
+/// Large payloads must not go through argv/env: Linux caps one env string at
+/// 128 KiB (MAX_ARG_STRLEN), which makes spawning fake gh fail with E2BIG.
+fn payload_file_env(
+    fixture: &Fixture,
+    env_name: &str,
+    file_name: &str,
+    value: impl Into<String>,
+) -> EnvGuard {
+    let path = fixture.data_dir.path().join(file_name);
+    fs::write(&path, value.into()).unwrap();
+    EnvGuard::set(env_name, path.to_string_lossy().to_string())
 }
 
 fn view_params(fixture: &Fixture, remotes: Vec<Value>) -> Value {
@@ -270,6 +311,25 @@ fn repo_key(repo_name: &str) -> String {
         owner: "owner".into(),
         name: repo_name.into(),
     })
+}
+
+fn cache_file_names(fixture: &Fixture) -> Vec<String> {
+    let cache_dir = fixture.data_dir.path().join("cache");
+    let mut names: Vec<String> = fs::read_dir(&cache_dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Candidate lists survive item mutations; only rows and labels are dropped.
+fn surviving_list_caches() -> [String; 2] {
+    [
+        format!("{}-assignees.json", repo_key("repo")),
+        format!("{}-milestones.json", repo_key("repo")),
+    ]
 }
 
 fn ago_rfc3339(hours: i64, days: i64) -> String {
@@ -352,8 +412,21 @@ fn pr_payload() -> String {
     .to_string()
 }
 
-fn single_pr_payload(number: u64, labels: &[&str]) -> String {
+fn single_pr_with_people(
+    number: u64,
+    labels: &[&str],
+    assignees: &[&str],
+    milestone: Option<&str>,
+) -> String {
     let labels: Vec<Value> = labels.iter().map(|name| json!({ "name": name })).collect();
+    let assignees: Vec<Value> = assignees
+        .iter()
+        .map(|login| json!({ "login": login }))
+        .collect();
+    let milestone = match milestone {
+        Some(title) => json!({ "title": title }),
+        None => Value::Null,
+    };
     json!([{
         "number": number,
         "title": "Single PR",
@@ -364,6 +437,8 @@ fn single_pr_payload(number: u64, labels: &[&str]) -> String {
         "reviewDecision": "",
         "statusCheckRollup": [],
         "labels": labels,
+        "assignees": assignees,
+        "milestone": milestone,
         "updatedAt": ago_rfc3339(2, 0),
         "url": format!("https://github.com/owner/repo/pull/{number}"),
         "headRefOid": "abc123",
@@ -372,18 +447,40 @@ fn single_pr_payload(number: u64, labels: &[&str]) -> String {
     .to_string()
 }
 
-fn single_issue_payload(number: u64, labels: &[&str]) -> String {
+fn single_pr_payload(number: u64, labels: &[&str]) -> String {
+    single_pr_with_people(number, labels, &[], None)
+}
+
+fn single_issue_with_people(
+    number: u64,
+    labels: &[&str],
+    assignees: &[&str],
+    milestone: Option<&str>,
+) -> String {
     let labels: Vec<Value> = labels.iter().map(|name| json!({ "name": name })).collect();
+    let assignees: Vec<Value> = assignees
+        .iter()
+        .map(|login| json!({ "login": login }))
+        .collect();
+    let milestone = match milestone {
+        Some(title) => json!({ "title": title }),
+        None => Value::Null,
+    };
     json!([{
         "number": number,
         "title": "Single issue",
         "author": { "login": "erin" },
         "labels": labels,
-        "assignees": [],
+        "assignees": assignees,
+        "milestone": milestone,
         "updatedAt": ago_rfc3339(0, 2),
         "url": format!("https://github.com/owner/repo/issues/{number}")
     }])
     .to_string()
+}
+
+fn single_issue_payload(number: u64, labels: &[&str]) -> String {
+    single_issue_with_people(number, labels, &[], None)
 }
 
 fn issue_payload() -> String {
@@ -506,7 +603,7 @@ fn view_groups_prs_and_builds_badges_and_subtitles() {
     assert!(badge_texts(changes).contains(&"Checks pending"));
     assert!(badge_texts(changes).contains(&"Conflicts"));
     let actions = changes["actions"].as_array().unwrap();
-    assert_eq!(actions.len(), 7);
+    assert_eq!(actions.len(), 9);
     assert_eq!(actions[0]["id"], "open");
     assert_eq!(actions[0]["key"], "o");
     assert_eq!(actions[1]["id"], "checkout");
@@ -557,6 +654,12 @@ fn view_groups_prs_and_builds_badges_and_subtitles() {
     assert_eq!(actions[6]["id"], "labels");
     assert_eq!(actions[6]["label"], "Labels on PR #3");
     assert_eq!(actions[6]["key"], "l");
+    assert_eq!(actions[7]["id"], "assignees");
+    assert_eq!(actions[7]["label"], "Assignees on PR #3");
+    assert_eq!(actions[7]["key"], "A");
+    assert_eq!(actions[8]["id"], "milestone");
+    assert_eq!(actions[8]["label"], "Milestone on PR #3");
+    assert_eq!(actions[8]["key"], "i");
 
     let approved = row_by_id(&view, "pr-1");
     assert!(badge_texts(approved).contains(&"Approved"));
@@ -613,7 +716,7 @@ fn view_issues_mode_and_mine_toggle_args() {
     assert!(subtitle.ends_with('d'), "{subtitle}");
     assert_eq!(badge_texts(row), ["bug"]);
     let actions = row["actions"].as_array().unwrap();
-    assert_eq!(actions.len(), 4);
+    assert_eq!(actions.len(), 6);
     assert_eq!(actions[0]["id"], "open");
     assert_eq!(actions[1]["id"], "comment");
     assert_eq!(actions[1]["key"], "C");
@@ -632,6 +735,12 @@ fn view_issues_mode_and_mine_toggle_args() {
     assert_eq!(actions[3]["id"], "labels");
     assert_eq!(actions[3]["label"], "Labels on issue #10");
     assert_eq!(actions[3]["key"], "l");
+    assert_eq!(actions[4]["id"], "assignees");
+    assert_eq!(actions[4]["label"], "Assignees on issue #10");
+    assert_eq!(actions[4]["key"], "A");
+    assert_eq!(actions[5]["id"], "milestone");
+    assert_eq!(actions[5]["label"], "Milestone on issue #10");
+    assert_eq!(actions[5]["key"], "i");
 
     let log = fs::read_to_string(&fixture.log).unwrap();
     assert!(log.contains("pr list"), "{log}");
@@ -900,7 +1009,7 @@ const LABEL_LIST_JSON: &str = r#"[
 
 /// A syntactically valid choice id whose hash matches no fetched label.
 fn label_choice_id(_name: &str) -> String {
-    format!("a:{}", "0".repeat(64))
+    format!("a:{}", "0".repeat(16))
 }
 
 fn labels_action(row: &Value) -> &Value {
@@ -910,6 +1019,24 @@ fn labels_action(row: &Value) -> &Value {
         .iter()
         .find(|action| action["id"] == "labels")
         .unwrap_or_else(|| panic!("labels action missing from {row}"))
+}
+
+fn assignees_action(row: &Value) -> &Value {
+    row["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|action| action["id"] == "assignees")
+        .unwrap_or_else(|| panic!("assignees action missing from {row}"))
+}
+
+fn milestone_action(row: &Value) -> &Value {
+    row["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|action| action["id"] == "milestone")
+        .unwrap_or_else(|| panic!("milestone action missing from {row}"))
 }
 
 fn choice_by_label<'a>(picker: &'a Value, label: &str) -> &'a Value {
@@ -958,6 +1085,8 @@ fn view_action_keys_never_collide_with_host_keys() {
     assert!(keys.iter().any(|key| key == "C"));
     assert!(keys.iter().any(|key| key == "a"));
     assert!(keys.iter().any(|key| key == "l"));
+    assert!(keys.iter().any(|key| key == "A"));
+    assert!(keys.iter().any(|key| key == "i"));
     for key in keys {
         assert!(
             !is_reserved_action_key(&key),
@@ -1164,13 +1293,23 @@ fn cache_keys_are_hashed_and_separated_by_mine_filter() {
     let all_name = format!("{}-all.json", repo_key("repo"));
     let mine_name = format!("{}-mine.json", repo_key("repo"));
     let labels_name = format!("{}-labels.json", repo_key("repo"));
+    let assignees_name = format!("{}-assignees.json", repo_key("repo"));
+    let milestones_name = format!("{}-milestones.json", repo_key("repo"));
     let mut names: Vec<String> = fs::read_dir(&cache_dir)
         .unwrap()
         .filter_map(|entry| entry.ok())
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .collect();
     names.sort();
-    assert_eq!(names, vec![all_name.clone(), labels_name.clone()]);
+    assert_eq!(
+        names,
+        vec![
+            all_name.clone(),
+            assignees_name.clone(),
+            labels_name.clone(),
+            milestones_name.clone()
+        ]
+    );
 
     // Toggle Mine, then fail the fetch: only the all-cache exists, so the
     // view must not leak rows from the other filter.
@@ -1192,7 +1331,16 @@ fn cache_keys_are_hashed_and_separated_by_mine_filter() {
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .collect();
     names.sort();
-    assert_eq!(names, [all_name, labels_name, mine_name]);
+    assert_eq!(
+        names,
+        [
+            all_name,
+            assignees_name,
+            labels_name,
+            milestones_name,
+            mine_name
+        ]
+    );
     assert_eq!(names[0].len(), 64 + "-all.json".len());
 }
 
@@ -1442,11 +1590,10 @@ fn close_pr_and_issue_run_gh_clear_cache_and_refresh() {
             .any(|line| line == "issue close 10 --repo=github.com/owner/repo"),
         "{log}"
     );
-    let cache_dir = fixture.data_dir.path().join("cache");
     assert_eq!(
-        fs::read_dir(&cache_dir).unwrap().count(),
-        0,
-        "successful close drops the repository's cached rows"
+        cache_file_names(&fixture),
+        surviving_list_caches(),
+        "successful close drops rows and labels but keeps candidate lists"
     );
 
     let unknown = github::execute(
@@ -1559,11 +1706,10 @@ fn merge_runs_gh_merge_and_refreshes_when_fresh_state_is_mergeable() {
         log.contains("pr view 1 --json state,mergeable,reviewDecision"),
         "{log}"
     );
-    let cache_dir = fixture.data_dir.path().join("cache");
     assert_eq!(
-        fs::read_dir(&cache_dir).unwrap().count(),
-        0,
-        "successful merge drops the repository's cached rows"
+        cache_file_names(&fixture),
+        surviving_list_caches(),
+        "successful merge drops rows and labels but keeps candidate lists"
     );
 }
 
@@ -1859,7 +2005,7 @@ fn mode_picker_has_three_choices_and_closed_mode_lists_from_closed_cache() {
 
     let pr = row_by_id(&view, "pr-7");
     let pr_actions = pr["actions"].as_array().unwrap();
-    assert_eq!(pr_actions.len(), 4);
+    assert_eq!(pr_actions.len(), 6);
     assert_eq!(pr_actions[0]["id"], "open");
     assert_eq!(pr_actions[1]["id"], "comment");
     assert_eq!(pr_actions[2]["id"], "reopen");
@@ -1875,10 +2021,16 @@ fn mode_picker_has_three_choices_and_closed_mode_lists_from_closed_cache() {
     assert_eq!(pr_actions[3]["id"], "labels");
     assert_eq!(pr_actions[3]["label"], "Labels on PR #7");
     assert_eq!(pr_actions[3]["key"], "l");
+    assert_eq!(pr_actions[4]["id"], "assignees");
+    assert_eq!(pr_actions[4]["label"], "Assignees on PR #7");
+    assert_eq!(pr_actions[4]["key"], "A");
+    assert_eq!(pr_actions[5]["id"], "milestone");
+    assert_eq!(pr_actions[5]["label"], "Milestone on PR #7");
+    assert_eq!(pr_actions[5]["key"], "i");
 
     let issue = row_by_id(&view, "issue-11");
     let issue_actions = issue["actions"].as_array().unwrap();
-    assert_eq!(issue_actions.len(), 4);
+    assert_eq!(issue_actions.len(), 6);
     assert_eq!(issue_actions[2]["id"], "reopen");
     assert_eq!(
         issue_actions[2]["confirm"]["title"],
@@ -1886,6 +2038,10 @@ fn mode_picker_has_three_choices_and_closed_mode_lists_from_closed_cache() {
     );
     assert_eq!(issue_actions[3]["id"], "labels");
     assert_eq!(issue_actions[3]["label"], "Labels on issue #11");
+    assert_eq!(issue_actions[4]["id"], "assignees");
+    assert_eq!(issue_actions[4]["label"], "Assignees on issue #11");
+    assert_eq!(issue_actions[5]["id"], "milestone");
+    assert_eq!(issue_actions[5]["label"], "Milestone on issue #11");
 
     let log = fs::read_to_string(&fixture.log).unwrap();
     assert!(
@@ -1906,8 +2062,10 @@ fn mode_picker_has_three_choices_and_closed_mode_lists_from_closed_cache() {
     assert_eq!(
         names,
         [
+            format!("{}-assignees.json", repo_key("repo")),
             format!("{}-closed-all.json", repo_key("repo")),
             format!("{}-labels.json", repo_key("repo")),
+            format!("{}-milestones.json", repo_key("repo")),
         ]
     );
 
@@ -1946,11 +2104,10 @@ fn reopen_runs_gh_clears_cache_and_refreshes() {
     assert_eq!(effect_types(&result), ["notice", "refresh"]);
     assert_eq!(result["effects"][0]["tone"], "ok");
     assert_eq!(result["effects"][0]["text"], "Reopened PR #7");
-    let cache_dir = fixture.data_dir.path().join("cache");
     assert_eq!(
-        fs::read_dir(&cache_dir).unwrap().count(),
-        0,
-        "reopen drops the repository's cached rows"
+        cache_file_names(&fixture),
+        surviving_list_caches(),
+        "reopen drops rows and labels but keeps candidate lists"
     );
 
     github::view("github", &github_origin(&fixture)).unwrap();
@@ -1961,7 +2118,7 @@ fn reopen_runs_gh_clears_cache_and_refreshes() {
     .unwrap();
     assert_eq!(effect_types(&issue), ["notice", "refresh"]);
     assert_eq!(issue["effects"][0]["text"], "Reopened issue #11");
-    assert_eq!(fs::read_dir(&cache_dir).unwrap().count(), 0);
+    assert_eq!(cache_file_names(&fixture), surviving_list_caches());
 
     let log = fs::read_to_string(&fixture.log).unwrap();
     assert!(
@@ -2355,11 +2512,10 @@ fn labels_action_adds_and_removes_labels_on_prs_and_issues() {
         "{log}"
     );
     assert!(!log.contains("label list"), "fresh cache was reused: {log}");
-    let cache_dir = fixture.data_dir.path().join("cache");
     assert_eq!(
-        fs::read_dir(&cache_dir).unwrap().count(),
-        0,
-        "label action drops the repository's cached rows and labels"
+        cache_file_names(&fixture),
+        surviving_list_caches(),
+        "label action drops rows and labels but keeps candidate lists"
     );
     drop(fresh);
 
@@ -2822,6 +2978,2442 @@ fn labels_cache_ttl_refetch_and_fetch_failure_notice() {
     );
     let log = fs::read_to_string(&fixture.log).unwrap();
     assert!(!log.contains("pr edit"), "{log}");
+}
+
+#[test]
+fn badges_order_status_milestone_assignees_then_labels() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let prs = json!([{
+        "number": 5,
+        "title": "People and labels",
+        "author": { "login": "alice" },
+        "headRefName": "feat/people",
+        "baseRefName": "main",
+        "isDraft": true,
+        "reviewDecision": "APPROVED",
+        "statusCheckRollup": [
+            { "conclusion": "SUCCESS", "status": "COMPLETED" }
+        ],
+        "labels": [{ "name": "bug" }, { "name": "docs" }],
+        "assignees": [
+            { "login": "alice" },
+            { "login": "bob" },
+            { "login": "carol" },
+            { "login": "dave" }
+        ],
+        "milestone": { "title": "v1.0" },
+        "updatedAt": ago_rfc3339(1, 0),
+        "url": "https://github.com/owner/repo/pull/5",
+        "headRefOid": "abc123",
+        "mergeable": "CONFLICTING"
+    }])
+    .to_string();
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", prs);
+    let _issue = EnvGuard::set(
+        "FAKE_GH_ISSUE_OUT",
+        single_issue_with_people(10, &["bug"], &["alice"], Some("v2.0")),
+    );
+
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let row = row_by_id(&view, "pr-5");
+    assert_eq!(
+        badge_texts(row),
+        [
+            "Draft",
+            "Approved",
+            "Checks passed",
+            "Conflicts",
+            "milestone: v1.0",
+            "@alice",
+            "@bob",
+            "@carol",
+            "+1",
+            "bug",
+            "docs"
+        ]
+    );
+    let badges = row["badges"].as_array().unwrap();
+    for badge in &badges[4..9] {
+        assert_eq!(badge["tone"], "accent", "{badge}");
+    }
+
+    let mut mode = action_params(&fixture, "mode", None);
+    mode["args"]["choice_id"] = json!("issues");
+    github::execute("mode", &mode).unwrap();
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let row = row_by_id(&view, "issue-10");
+    assert_eq!(badge_texts(row), ["milestone: v2.0", "@alice", "bug"]);
+    let badges = row["badges"].as_array().unwrap();
+    assert_eq!(badges[0]["tone"], "accent");
+    assert_eq!(badges[1]["tone"], "accent");
+
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert!(
+        log.contains("--json number,title,author,headRefName,baseRefName,isDraft,reviewDecision,statusCheckRollup,labels,updatedAt,url,headRefOid,mergeable,assignees,milestone"),
+        "{log}"
+    );
+    assert!(
+        log.contains("--json number,title,author,labels,assignees,updatedAt,url,milestone"),
+        "{log}"
+    );
+}
+
+#[test]
+fn view_bounds_large_closed_response_and_keeps_current_choices() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let repo_labels: Vec<Value> = (0..50)
+        .map(|index| json!({ "name": format!("label-{index:02}") }))
+        .collect();
+    let repo_assignees: Vec<Value> = (0..50)
+        .map(|index| json!({ "login": format!("user-{index:02}") }))
+        .collect();
+    let repo_milestones: Vec<Value> = (0..30)
+        .map(|index| json!({ "title": format!("milestone-{index:02}"), "state": "open" }))
+        .collect();
+    let closed_prs: Vec<Value> = (1..=50)
+        .map(|number| {
+            json!({
+                "number": number,
+                "title": format!("Closed PR {number}"),
+                "author": { "login": "alice" },
+                "headRefName": "fix/closed",
+                "baseRefName": "main",
+                "isDraft": false,
+                "reviewDecision": "",
+                "statusCheckRollup": [],
+                "labels": [{ "name": "label-00" }, { "name": "label-01" }],
+                "assignees": [{ "login": "user-00" }, { "login": "user-01" }],
+                "milestone": { "title": if number % 2 == 0 { "milestone-00" } else { "carried-old" } },
+                "updatedAt": ago_rfc3339(0, 1),
+                "url": format!("https://github.com/owner/repo/pull/{number}"),
+                "headRefOid": "abc123",
+                "mergeable": "UNKNOWN"
+            })
+        })
+        .collect();
+    let closed_issues: Vec<Value> = (51..=100)
+        .map(|number| {
+            json!({
+                "number": number,
+                "title": format!("Closed issue {number}"),
+                "author": { "login": "erin" },
+                "labels": [{ "name": "label-00" }, { "name": "label-01" }],
+                "assignees": [{ "login": "user-00" }, { "login": "user-01" }],
+                "milestone": { "title": if number % 2 == 0 { "milestone-00" } else { "carried-old" } },
+                "updatedAt": ago_rfc3339(0, 2),
+                "url": format!("https://github.com/owner/repo/issues/{number}")
+            })
+        })
+        .collect();
+    let _closed_pr = EnvGuard::set(
+        "FAKE_GH_CLOSED_PR_OUT",
+        Value::Array(closed_prs).to_string(),
+    );
+    let _closed_issue = EnvGuard::set(
+        "FAKE_GH_CLOSED_ISSUE_OUT",
+        Value::Array(closed_issues).to_string(),
+    );
+    let _labels = EnvGuard::set("FAKE_GH_LABEL_OUT", Value::Array(repo_labels).to_string());
+    let _assignees = EnvGuard::set(
+        "FAKE_GH_ASSIGNEES_OUT",
+        Value::Array(repo_assignees).to_string(),
+    );
+    let _milestones = EnvGuard::set(
+        "FAKE_GH_MILESTONES_OUT",
+        Value::Array(repo_milestones).to_string(),
+    );
+    let mut mode = action_params(&fixture, "mode", None);
+    mode["args"]["choice_id"] = json!("closed");
+    github::execute("mode", &mode).unwrap();
+
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let serialized = serde_json::to_string(&view).unwrap();
+    assert!(
+        serialized.len() <= 850_000,
+        "serialized view exceeded budget: {}",
+        serialized.len()
+    );
+    assert!(serialized.len() < MAX_MESSAGE_BYTES, "{}", serialized.len());
+
+    let rows: Vec<&Value> = view["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|group| group["rows"].as_array().unwrap())
+        .collect();
+    assert_eq!(rows.len(), 100);
+    for row in rows {
+        let labels = labels_action(row);
+        let label_choices = labels["choices"].as_array().unwrap();
+        assert_eq!(label_choices[0]["subtitle"], "current", "{row}");
+        assert!(
+            label_choices[0]["id"].as_str().unwrap().starts_with("r:"),
+            "{row}"
+        );
+        assert!(
+            label_choices
+                .iter()
+                .any(|choice| choice["subtitle"].is_null()),
+            "non-current labels still offered on {}",
+            row["id"]
+        );
+
+        let assignees = assignees_action(row);
+        let assignee_choices = assignees["choices"].as_array().unwrap();
+        let current_assignees = assignee_choices
+            .iter()
+            .filter(|choice| choice["subtitle"] == "current")
+            .count();
+        assert_eq!(current_assignees, 2, "{row}");
+        assert!(
+            assignee_choices
+                .iter()
+                .any(|choice| choice["subtitle"].is_null()),
+            "non-current assignees still offered on {}",
+            row["id"]
+        );
+
+        let milestone = milestone_action(row);
+        let milestone_choices = milestone["choices"].as_array().unwrap();
+        assert_eq!(milestone_choices[0]["subtitle"], "current", "{row}");
+        assert!(
+            milestone_choices[0]["id"]
+                .as_str()
+                .unwrap()
+                .starts_with("c:"),
+            "{row}"
+        );
+        assert!(
+            milestone_choices
+                .iter()
+                .any(|choice| choice["subtitle"].is_null()),
+            "non-current milestones still offered on {}",
+            row["id"]
+        );
+    }
+
+    // A small view still offers the whole list.
+    fs::remove_dir_all(fixture.data_dir.path().join("cache")).unwrap();
+    let _closed_pr = EnvGuard::remove("FAKE_GH_CLOSED_PR_OUT");
+    let _closed_issue = EnvGuard::remove("FAKE_GH_CLOSED_ISSUE_OUT");
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", single_pr_payload(2, &["label-00"]));
+    let small_labels: Vec<Value> = (0..5)
+        .map(|index| json!({ "name": format!("small-{index}") }))
+        .collect();
+    let _labels = EnvGuard::set("FAKE_GH_LABEL_OUT", Value::Array(small_labels).to_string());
+    let mut mode = action_params(&fixture, "mode", None);
+    mode["args"]["choice_id"] = json!("prs");
+    github::execute("mode", &mode).unwrap();
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let labels = labels_action(row_by_id(&view, "pr-2"));
+    let offered: Vec<&str> = labels["choices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|choice| choice["label"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        offered,
+        ["small-0", "small-1", "small-2", "small-3", "small-4"]
+    );
+}
+
+fn test_pr_value(
+    number: u64,
+    title: &str,
+    labels: &[&str],
+    assignees: &[&str],
+    milestone: Option<&str>,
+) -> Value {
+    json!({
+        "number": number,
+        "title": title,
+        "author": { "login": "alice" },
+        "headRefName": "feat/cjk",
+        "baseRefName": "main",
+        "isDraft": true,
+        "reviewDecision": "APPROVED",
+        "statusCheckRollup": [{ "conclusion": "SUCCESS", "status": "COMPLETED" }],
+        "labels": labels.iter().map(|name| json!({ "name": name })).collect::<Vec<_>>(),
+        "assignees": assignees.iter().map(|login| json!({ "login": login })).collect::<Vec<_>>(),
+        "milestone": milestone.map(|title| json!({ "title": title })).unwrap_or(Value::Null),
+        "updatedAt": ago_rfc3339(0, 1),
+        "url": format!("https://github.com/owner/repo/pull/{number}"),
+        "headRefOid": "abc123",
+        "mergeable": "CONFLICTING"
+    })
+}
+
+fn test_issue_value(
+    number: u64,
+    title: &str,
+    labels: &[&str],
+    assignees: &[&str],
+    milestone: Option<&str>,
+) -> Value {
+    json!({
+        "number": number,
+        "title": title,
+        "author": { "login": "erin" },
+        "labels": labels.iter().map(|name| json!({ "name": name })).collect::<Vec<_>>(),
+        "assignees": assignees.iter().map(|login| json!({ "login": login })).collect::<Vec<_>>(),
+        "milestone": milestone.map(|title| json!({ "title": title })).unwrap_or(Value::Null),
+        "updatedAt": ago_rfc3339(0, 2),
+        "url": format!("https://github.com/owner/repo/issues/{number}")
+    })
+}
+
+fn set_repo_people_lists(
+    labels: &[String],
+    assignees: &[String],
+    milestones: &[String],
+) -> Vec<EnvGuard> {
+    let label_values: Vec<Value> = labels.iter().map(|name| json!({ "name": name })).collect();
+    let assignee_values: Vec<Value> = assignees
+        .iter()
+        .map(|login| json!({ "login": login }))
+        .collect();
+    let milestone_values: Vec<Value> = milestones
+        .iter()
+        .map(|title| json!({ "title": title, "state": "open" }))
+        .collect();
+    vec![
+        EnvGuard::set("FAKE_GH_LABEL_OUT", Value::Array(label_values).to_string()),
+        EnvGuard::set(
+            "FAKE_GH_ASSIGNEES_OUT",
+            Value::Array(assignee_values).to_string(),
+        ),
+        EnvGuard::set(
+            "FAKE_GH_MILESTONES_OUT",
+            Value::Array(milestone_values).to_string(),
+        ),
+    ]
+}
+
+fn switch_mode(fixture: &Fixture, mode: &str) {
+    let mut params = action_params(fixture, "mode", None);
+    params["args"]["choice_id"] = json!(mode);
+    github::execute("mode", &params).unwrap();
+}
+
+fn assert_view_within_budget(view: &Value) {
+    let serialized = serde_json::to_string(view).unwrap();
+    assert!(
+        serialized.len() <= 850_000,
+        "serialized view exceeded budget: {}",
+        serialized.len()
+    );
+    assert!(serialized.len() < MAX_MESSAGE_BYTES, "{}", serialized.len());
+    for group in view["groups"].as_array().unwrap() {
+        for row in group["rows"].as_array().unwrap() {
+            for action in row["actions"].as_array().unwrap() {
+                if let Some(choices) = action.get("choices") {
+                    let choices = choices.as_array().unwrap();
+                    assert!(
+                        !choices.is_empty(),
+                        "empty choices array on {} action {}",
+                        row["id"],
+                        action["id"]
+                    );
+                    for choice in choices {
+                        let id = choice["id"].as_str().unwrap();
+                        assert!(is_valid_view_id(id), "invalid choice id {id}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn cjk_label_names(count: usize) -> Vec<String> {
+    (0..count)
+        .map(|index| format!("ラベル{index:02}{}", "界".repeat(60)))
+        .collect()
+}
+
+fn cjk_milestone_titles(count: usize) -> Vec<String> {
+    (0..count)
+        .map(|index| format!("マイルストーン{index:02}{}", "界".repeat(60)))
+        .collect()
+}
+
+fn plain_assignees(count: usize) -> Vec<String> {
+    (0..count).map(|index| format!("user-{index:02}")).collect()
+}
+
+fn worst_case_cjk_rows(
+    count: u64,
+    cjk_title: &str,
+    labels: &[String],
+    assignees: &[String],
+    milestones: &[String],
+) -> (Vec<Value>, Vec<Value>) {
+    let current_labels: Vec<&str> = labels.iter().take(3).map(String::as_str).collect();
+    let current_assignees: Vec<&str> = assignees.iter().take(2).map(String::as_str).collect();
+    let current_milestone = milestones.first().map(String::as_str);
+    let prs = (1..=count)
+        .map(|number| {
+            test_pr_value(
+                number,
+                cjk_title,
+                &current_labels,
+                &current_assignees,
+                current_milestone,
+            )
+        })
+        .collect();
+    let issues = (count + 1..=count * 2)
+        .map(|number| {
+            test_issue_value(
+                number,
+                cjk_title,
+                &current_labels,
+                &current_assignees,
+                current_milestone,
+            )
+        })
+        .collect();
+    (prs, issues)
+}
+
+#[test]
+fn view_bounds_worst_case_cjk_open_rows() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let title = "界".repeat(256);
+    let labels = cjk_label_names(50);
+    let assignees = plain_assignees(50);
+    let milestones = cjk_milestone_titles(30);
+    let (prs, _issues) = worst_case_cjk_rows(50, &title, &labels, &assignees, &milestones);
+    let _pr = payload_file_env(
+        &fixture,
+        "FAKE_GH_PR_OUT_FILE",
+        "open-cjk-prs.json",
+        Value::Array(prs).to_string(),
+    );
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", "[]");
+    let _lists = set_repo_people_lists(&labels, &assignees, &milestones);
+
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    assert_view_within_budget(&view);
+    let rows = view["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|group| group["rows"].as_array().unwrap())
+        .count();
+    assert_eq!(rows, 50);
+}
+
+#[test]
+fn view_bounds_worst_case_cjk_closed_rows() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let title = "界".repeat(256);
+    let labels = cjk_label_names(50);
+    let assignees = plain_assignees(50);
+    let milestones = cjk_milestone_titles(30);
+    let (prs, issues) = worst_case_cjk_rows(50, &title, &labels, &assignees, &milestones);
+    let _closed_pr = payload_file_env(
+        &fixture,
+        "FAKE_GH_CLOSED_PR_OUT_FILE",
+        "closed-cjk-prs.json",
+        Value::Array(prs).to_string(),
+    );
+    let _closed_issue = payload_file_env(
+        &fixture,
+        "FAKE_GH_CLOSED_ISSUE_OUT_FILE",
+        "closed-cjk-issues.json",
+        Value::Array(issues).to_string(),
+    );
+    let _lists = set_repo_people_lists(&labels, &assignees, &milestones);
+    switch_mode(&fixture, "closed");
+
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    assert_view_within_budget(&view);
+    let rows = view["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|group| group["rows"].as_array().unwrap())
+        .count();
+    assert_eq!(rows, 100);
+}
+
+#[test]
+fn hard_post_pass_bounds_underestimated_cjk_rows() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let cjk = "𠀀";
+    let title = cjk.repeat(256);
+    let labels: Vec<String> = (0..50)
+        .map(|index| format!("{index:02}{}", cjk.repeat(98)))
+        .collect();
+    let assignees = plain_assignees(50);
+    let milestones: Vec<String> = (0..30)
+        .map(|index| format!("{index:02}{}", cjk.repeat(190)))
+        .collect();
+    let (prs, issues) = worst_case_cjk_rows(50, &title, &labels, &assignees, &milestones);
+    let _closed_pr = payload_file_env(
+        &fixture,
+        "FAKE_GH_CLOSED_PR_OUT_FILE",
+        "hard-post-prs.json",
+        Value::Array(prs).to_string(),
+    );
+    let _closed_issue = payload_file_env(
+        &fixture,
+        "FAKE_GH_CLOSED_ISSUE_OUT_FILE",
+        "hard-post-issues.json",
+        Value::Array(issues).to_string(),
+    );
+    let _lists = set_repo_people_lists(&labels, &assignees, &milestones);
+    switch_mode(&fixture, "closed");
+
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    assert_view_within_budget(&view);
+    let rows: Vec<&Value> = view["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|group| group["rows"].as_array().unwrap())
+        .collect();
+    assert_eq!(rows.len(), 100);
+    assert!(
+        rows.iter()
+            .any(|row| labels_action(row).get("choices").is_some()
+                || assignees_action(row).get("choices").is_some()
+                || milestone_action(row).get("choices").is_some()),
+        "all choices were dropped"
+    );
+}
+
+fn assert_row_string_caps(row: &Value) {
+    let title = row["title"].as_str().unwrap();
+    assert!(
+        title.chars().count() <= 300,
+        "row title not truncated ({} chars): {}",
+        title.chars().count(),
+        row["id"]
+    );
+    if let Some(subtitle) = row["subtitle"].as_str() {
+        assert!(
+            subtitle.chars().count() <= 200,
+            "row subtitle not truncated ({} chars): {}",
+            subtitle.chars().count(),
+            row["id"]
+        );
+    }
+    if let Some(badges) = row["badges"].as_array() {
+        assert!(badges.len() <= 12, "too many badges: {}", row["id"]);
+        for badge in badges {
+            let text = badge["text"].as_str().unwrap();
+            assert!(
+                text.chars().count() <= 200,
+                "badge text not truncated ({} chars): {}",
+                text.chars().count(),
+                row["id"]
+            );
+        }
+    }
+    for action in row["actions"].as_array().unwrap() {
+        if let Some(label) = action["label"].as_str() {
+            assert!(label.chars().count() <= 200, "{}", row["id"]);
+        }
+        if let Some(confirm_title) = action["confirm"]["title"].as_str() {
+            assert!(
+                confirm_title.chars().count() <= 300,
+                "action confirm title not truncated ({} chars): {}",
+                confirm_title.chars().count(),
+                row["id"]
+            );
+        }
+        if let Some(detail) = action["confirm"]["detail"].as_str() {
+            assert!(detail.chars().count() <= 200, "{}", row["id"]);
+        }
+        if let Some(choices) = action.get("choices").and_then(Value::as_array) {
+            for choice in choices {
+                if let Some(label) = choice["label"].as_str() {
+                    assert!(
+                        label.chars().count() <= 200,
+                        "choice label not truncated ({} chars): {}",
+                        label.chars().count(),
+                        row["id"]
+                    );
+                }
+                if let Some(subtitle) = choice["subtitle"].as_str() {
+                    assert!(subtitle.chars().count() <= 200, "{}", row["id"]);
+                }
+                if let Some(confirm_title) = choice["confirm"]["title"].as_str() {
+                    assert!(
+                        confirm_title.chars().count() <= 300,
+                        "choice confirm title not truncated ({} chars): {}",
+                        confirm_title.chars().count(),
+                        row["id"]
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn view_truncates_four_thousand_char_cjk_titles_open_rows() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let title = "界".repeat(4000);
+    let labels = cjk_label_names(50);
+    let assignees = plain_assignees(50);
+    let milestones = cjk_milestone_titles(30);
+    let prs: Vec<Value> = (1..=50)
+        .map(|number| test_pr_value(number, &title, &[], &[], None))
+        .collect();
+    let payload_file = fixture.data_dir.path().join("open-long-prs.json");
+    fs::write(&payload_file, Value::Array(prs).to_string()).unwrap();
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT_FILE", payload_file.to_str().unwrap());
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", "[]");
+    let _lists = set_repo_people_lists(&labels, &assignees, &milestones);
+
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    assert_view_within_budget(&view);
+    let rows: Vec<&Value> = view["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|group| group["rows"].as_array().unwrap())
+        .collect();
+    assert_eq!(rows.len(), 50);
+    for row in rows {
+        assert_row_string_caps(row);
+    }
+}
+
+#[test]
+fn view_truncates_long_cjk_fields_on_closed_rows() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let title = "界".repeat(4000);
+    let branch = "界".repeat(150);
+    let labels: Vec<String> = (0..50)
+        .map(|index| format!("label{index:02}{}", "界".repeat(60)))
+        .collect();
+    let assignees = plain_assignees(50);
+    let milestones = cjk_milestone_titles(30);
+    let row_labels: Vec<String> = (0..3)
+        .map(|index| format!("row{index}{}", "界".repeat(300)))
+        .collect();
+    let row_label_refs: Vec<&str> = row_labels.iter().map(String::as_str).collect();
+    let row_milestone = "界".repeat(400);
+    let prs: Vec<Value> = (1..=50)
+        .map(|number| {
+            let mut pr = test_pr_value(number, &title, &row_label_refs, &[], Some(&row_milestone));
+            pr["headRefName"] = json!(branch);
+            pr["baseRefName"] = json!(branch);
+            pr
+        })
+        .collect();
+    let issues: Vec<Value> = (51..=100)
+        .map(|number| test_issue_value(number, &title, &row_label_refs, &[], Some(&row_milestone)))
+        .collect();
+    let pr_file = fixture.data_dir.path().join("closed-long-prs.json");
+    let issue_file = fixture.data_dir.path().join("closed-long-issues.json");
+    fs::write(&pr_file, Value::Array(prs).to_string()).unwrap();
+    fs::write(&issue_file, Value::Array(issues).to_string()).unwrap();
+    let _closed_pr = EnvGuard::set("FAKE_GH_CLOSED_PR_OUT_FILE", pr_file.to_str().unwrap());
+    let _closed_issue = EnvGuard::set(
+        "FAKE_GH_CLOSED_ISSUE_OUT_FILE",
+        issue_file.to_str().unwrap(),
+    );
+    let _lists = set_repo_people_lists(&labels, &assignees, &milestones);
+    switch_mode(&fixture, "closed");
+
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    assert_view_within_budget(&view);
+    let rows: Vec<&Value> = view["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|group| group["rows"].as_array().unwrap())
+        .collect();
+    assert_eq!(rows.len(), 100);
+    for row in rows {
+        assert_row_string_caps(row);
+    }
+}
+
+#[test]
+fn sanitized_github_bounded_closed_rows_fit_without_choices() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let title = "界".repeat(256);
+    let branch = "界".repeat(150);
+    let labels: Vec<String> = (0..50)
+        .map(|index| format!("label-{index:02}{}", "界".repeat(90)))
+        .collect();
+    let assignees = plain_assignees(50);
+    let milestones: Vec<String> = (0..30)
+        .map(|index| format!("m{index:02}{}", "界".repeat(250)))
+        .collect();
+    let current_labels: Vec<&str> = labels.iter().take(3).map(String::as_str).collect();
+    let current_assignees: Vec<&str> = assignees.iter().take(2).map(String::as_str).collect();
+    let current_milestone = milestones[0].as_str();
+    let prs: Vec<Value> = (1..=50)
+        .map(|number| {
+            let mut pr = test_pr_value(
+                number,
+                &title,
+                &current_labels,
+                &current_assignees,
+                Some(current_milestone),
+            );
+            pr["headRefName"] = json!(branch);
+            pr["baseRefName"] = json!(branch);
+            pr
+        })
+        .collect();
+    let issues: Vec<Value> = (51..=100)
+        .map(|number| {
+            test_issue_value(
+                number,
+                &title,
+                &current_labels,
+                &current_assignees,
+                Some(current_milestone),
+            )
+        })
+        .collect();
+    let pr_file = fixture.data_dir.path().join("closed-bounded-prs.json");
+    let issue_file = fixture.data_dir.path().join("closed-bounded-issues.json");
+    fs::write(&pr_file, Value::Array(prs).to_string()).unwrap();
+    fs::write(&issue_file, Value::Array(issues).to_string()).unwrap();
+    let _closed_pr = EnvGuard::set("FAKE_GH_CLOSED_PR_OUT_FILE", pr_file.to_str().unwrap());
+    let _closed_issue = EnvGuard::set(
+        "FAKE_GH_CLOSED_ISSUE_OUT_FILE",
+        issue_file.to_str().unwrap(),
+    );
+    let _lists = set_repo_people_lists(&labels, &assignees, &milestones);
+    switch_mode(&fixture, "closed");
+
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    assert_view_within_budget(&view);
+    let rows: Vec<&Value> = view["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|group| group["rows"].as_array().unwrap())
+        .collect();
+    assert_eq!(rows.len(), 100);
+    for row in &rows {
+        assert_row_string_caps(row);
+    }
+    let mut raw = view.clone();
+    for group in raw["groups"].as_array_mut().unwrap() {
+        for row in group["rows"].as_array_mut().unwrap() {
+            for action in row["actions"].as_array_mut().unwrap() {
+                if let Some(object) = action.as_object_mut() {
+                    object.remove("choices");
+                }
+            }
+        }
+    }
+    let raw_len = serde_json::to_string(&raw).unwrap().len();
+    assert!(
+        raw_len <= 850_000,
+        "zero-choice rows exceeded budget: {raw_len}"
+    );
+}
+
+#[test]
+fn milestone_clear_stale_invalid_title_warns_changed_without_edit() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let _pr = EnvGuard::set(
+        "FAKE_GH_PR_OUT",
+        single_pr_with_people(2, &[], &[], Some("-dash")),
+    );
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", "[]");
+    let _milestones = EnvGuard::set(
+        "FAKE_GH_MILESTONES_OUT",
+        r#"[{"title":"v1","state":"open"}]"#,
+    );
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let picker = milestone_action(row_by_id(&view, "pr-2"));
+    let clear_id = choice_by_label(picker, "-dash")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(clear_id, "c:b693fbbf1c05e454");
+    let _fresh = EnvGuard::set("FAKE_GH_VIEW_OUT", r#"{"milestone":{"title":"v1"}}"#);
+    fs::write(&fixture.log, "").unwrap();
+    let mut params = action_params(&fixture, "milestone", Some("pr-2"));
+    params["args"]["choice_id"] = json!(clear_id);
+    let result = github::execute("milestone", &params).unwrap();
+    assert_eq!(effect_types(&result), ["notice"]);
+    assert_eq!(result["effects"][0]["tone"], "warn", "{result}");
+    assert_eq!(
+        result["effects"][0]["text"],
+        "The milestone on PR #2 changed; refresh and try again"
+    );
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert!(!log.contains("pr edit"), "{log}");
+
+    let mut params = action_params(&fixture, "milestone", Some("pr-2"));
+    params["args"]["choice_id"] = json!("c:not-a-digest");
+    let malformed = github::execute("milestone", &params).unwrap();
+    assert_eq!(malformed["effects"][0]["tone"], "error", "{malformed}");
+    assert_eq!(
+        malformed["effects"][0]["text"],
+        "Unknown milestone; reopen the picker"
+    );
+}
+
+#[test]
+fn current_cjk_milestone_stays_clearable_in_full_view() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let current_milestone = "𠀀".repeat(256);
+    let row_title = "終".repeat(80);
+    let _closed_pr = payload_file_env(
+        &fixture,
+        "FAKE_GH_CLOSED_PR_OUT_FILE",
+        "current-cjk-prs.json",
+        Value::Array(
+            (1..=50)
+                .map(|number| test_pr_value(number, &row_title, &[], &[], Some(&current_milestone)))
+                .collect(),
+        )
+        .to_string(),
+    );
+    let _closed_issue = payload_file_env(
+        &fixture,
+        "FAKE_GH_CLOSED_ISSUE_OUT_FILE",
+        "current-cjk-issues.json",
+        Value::Array(
+            (51..=100)
+                .map(|number| {
+                    test_issue_value(number, &row_title, &[], &[], Some(&current_milestone))
+                })
+                .collect(),
+        )
+        .to_string(),
+    );
+    let _milestones = EnvGuard::set(
+        "FAKE_GH_MILESTONES_OUT",
+        r#"[{"title":"next","state":"open"}]"#,
+    );
+    switch_mode(&fixture, "closed");
+
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let row = row_by_id(&view, "pr-1");
+    let picker = milestone_action(row);
+    let choices = picker["choices"].as_array().unwrap();
+    let clear_choice = choices
+        .iter()
+        .find(|choice| choice["subtitle"] == "current")
+        .unwrap_or_else(|| panic!("missing current milestone choice in {picker}"));
+    let expected_label: String = current_milestone.chars().take(200).collect();
+    assert_eq!(clear_choice["label"], expected_label);
+    let clear_id = clear_choice["id"].as_str().unwrap().to_string();
+    assert!(clear_id.starts_with("c:"), "{clear_id}");
+    let digest = &clear_id[2..];
+    assert_eq!(digest.len(), 16, "{clear_id}");
+    assert!(
+        digest.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "{clear_id}"
+    );
+
+    let argv_out = fixture.data_dir.path().join("argv.out");
+    let _argv = EnvGuard::set("FAKE_GH_ARGV_OUT", argv_out.to_string_lossy().to_string());
+    let _fresh = EnvGuard::set(
+        "FAKE_GH_VIEW_OUT",
+        json!({ "milestone": { "title": current_milestone } }).to_string(),
+    );
+    fs::write(&argv_out, "").unwrap();
+    let mut params = action_params(&fixture, "milestone", Some("pr-1"));
+    params["args"]["choice_id"] = json!(clear_id);
+    let cleared = github::execute("milestone", &params).unwrap();
+    assert_eq!(effect_types(&cleared), ["notice", "refresh"]);
+    assert_eq!(cleared["effects"][0]["tone"], "ok");
+    let expected_notice: String = format!("Cleared milestone `{current_milestone}` from PR #1")
+        .chars()
+        .take(180)
+        .collect();
+    assert_eq!(cleared["effects"][0]["text"], expected_notice);
+    assert_eq!(
+        read_argv(&argv_out),
+        [
+            "pr",
+            "edit",
+            "1",
+            "--remove-milestone",
+            "--repo=github.com/owner/repo"
+        ]
+    );
+}
+
+#[test]
+fn ordinary_pickers_are_not_over_trimmed_open_prs() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let labels: Vec<String> = (0..30).map(|index| format!("label-{index:02}")).collect();
+    let assignees = plain_assignees(10);
+    let milestones: Vec<String> = (0..8)
+        .map(|index| format!("milestone-{index:02}"))
+        .collect();
+    let _pr = EnvGuard::set(
+        "FAKE_GH_PR_OUT",
+        Value::Array(
+            (1..=50)
+                .map(|number| test_pr_value(number, "Open PR", &[], &[], None))
+                .collect(),
+        )
+        .to_string(),
+    );
+    // The open-PR view also fetches issues; they must not halve the budget.
+    let _issue = EnvGuard::set(
+        "FAKE_GH_ISSUE_OUT",
+        Value::Array(
+            (51..=100)
+                .map(|number| test_issue_value(number, "Open issue", &[], &[], None))
+                .collect(),
+        )
+        .to_string(),
+    );
+    let _lists = set_repo_people_lists(&labels, &assignees, &milestones);
+
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    assert_view_within_budget(&view);
+    let rows: Vec<&Value> = view["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|group| group["rows"].as_array().unwrap())
+        .collect();
+    assert_eq!(rows.len(), 50);
+    for row in rows {
+        assert_eq!(labels_action(row)["choices"].as_array().unwrap().len(), 30);
+        assert_eq!(
+            assignees_action(row)["choices"].as_array().unwrap().len(),
+            10
+        );
+        assert_eq!(
+            milestone_action(row)["choices"].as_array().unwrap().len(),
+            8
+        );
+    }
+}
+
+#[test]
+fn ordinary_pickers_are_not_over_trimmed_closed_rows() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let labels: Vec<String> = (0..30).map(|index| format!("label-{index:02}")).collect();
+    let assignees = plain_assignees(10);
+    let milestones: Vec<String> = (0..8)
+        .map(|index| format!("milestone-{index:02}"))
+        .collect();
+    let _closed_pr = EnvGuard::set(
+        "FAKE_GH_CLOSED_PR_OUT",
+        Value::Array(
+            (1..=50)
+                .map(|number| test_pr_value(number, "Closed PR", &[], &[], None))
+                .collect(),
+        )
+        .to_string(),
+    );
+    let _closed_issue = EnvGuard::set(
+        "FAKE_GH_CLOSED_ISSUE_OUT",
+        Value::Array(
+            (51..=100)
+                .map(|number| test_issue_value(number, "Closed issue", &[], &[], None))
+                .collect(),
+        )
+        .to_string(),
+    );
+    let _lists = set_repo_people_lists(&labels, &assignees, &milestones);
+    switch_mode(&fixture, "closed");
+
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    assert_view_within_budget(&view);
+    let rows: Vec<&Value> = view["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|group| group["rows"].as_array().unwrap())
+        .collect();
+    assert_eq!(rows.len(), 100);
+    for row in rows {
+        assert_eq!(labels_action(row)["choices"].as_array().unwrap().len(), 30);
+        assert_eq!(
+            assignees_action(row)["choices"].as_array().unwrap().len(),
+            10
+        );
+        assert_eq!(
+            milestone_action(row)["choices"].as_array().unwrap().len(),
+            8
+        );
+    }
+}
+
+#[test]
+fn ordinary_pickers_are_not_over_trimmed_fifty_labels() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let labels: Vec<String> = (0..50).map(|index| format!("label-{index:02}")).collect();
+    let _pr = EnvGuard::set(
+        "FAKE_GH_PR_OUT",
+        Value::Array(
+            (1..=50)
+                .map(|number| test_pr_value(number, "Open PR", &[], &[], None))
+                .collect(),
+        )
+        .to_string(),
+    );
+    let _issue = EnvGuard::set(
+        "FAKE_GH_ISSUE_OUT",
+        Value::Array(
+            (51..=100)
+                .map(|number| test_issue_value(number, "Open issue", &[], &[], None))
+                .collect(),
+        )
+        .to_string(),
+    );
+    let _lists = set_repo_people_lists(&labels, &[], &[]);
+
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    assert_view_within_budget(&view);
+    let rows: Vec<&Value> = view["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|group| group["rows"].as_array().unwrap())
+        .collect();
+    assert_eq!(rows.len(), 50);
+    for row in rows {
+        assert_eq!(labels_action(row)["choices"].as_array().unwrap().len(), 50);
+    }
+}
+
+#[test]
+fn milestone_picker_offers_current_milestone_without_validating_title() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let _pr = EnvGuard::set(
+        "FAKE_GH_PR_OUT",
+        single_pr_with_people(2, &[], &[], Some("-dash")),
+    );
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", "[]");
+    let _milestones = EnvGuard::set(
+        "FAKE_GH_MILESTONES_OUT",
+        r#"[{"title":"v1.0","state":"open"}]"#,
+    );
+
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let picker = milestone_action(row_by_id(&view, "pr-2"));
+    let choices = picker["choices"].as_array().unwrap();
+    assert_eq!(choices[0]["label"], "-dash");
+    assert_eq!(choices[0]["subtitle"], "current");
+    assert_eq!(choices[0]["id"], "c:b693fbbf1c05e454");
+    assert_eq!(choices[1]["label"], "v1.0");
+}
+
+#[test]
+fn badges_cap_worst_case_item_and_degrade_labels() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let prs = json!([{
+        "number": 5,
+        "title": "Worst case badges",
+        "author": { "login": "alice" },
+        "headRefName": "feat/badges",
+        "baseRefName": "main",
+        "isDraft": true,
+        "reviewDecision": "APPROVED",
+        "statusCheckRollup": [
+            { "conclusion": "SUCCESS", "status": "COMPLETED" }
+        ],
+        "labels": [
+            { "name": "label-a" },
+            { "name": "label-b" },
+            { "name": "label-c" },
+            { "name": "label-d" }
+        ],
+        "assignees": [
+            { "login": "alice" },
+            { "login": "bob" },
+            { "login": "carol" },
+            { "login": "dave" }
+        ],
+        "milestone": { "title": "v1.0" },
+        "updatedAt": ago_rfc3339(1, 0),
+        "url": "https://github.com/owner/repo/pull/5",
+        "headRefOid": "abc123",
+        "mergeable": "CONFLICTING"
+    }])
+    .to_string();
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", prs);
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", "[]");
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let row = row_by_id(&view, "pr-5");
+    let badges = badge_texts(row);
+    assert!(badges.len() <= 12, "{badges:?}");
+    assert_eq!(
+        badges,
+        [
+            "Draft",
+            "Approved",
+            "Checks passed",
+            "Conflicts",
+            "milestone: v1.0",
+            "@alice",
+            "@bob",
+            "@carol",
+            "+1",
+            "label-a",
+            "label-b",
+            "+2"
+        ]
+    );
+}
+
+#[test]
+fn assignee_and_milestone_caches_ttl_refetch_and_failure_keeps_view() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", pr_payload());
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", issue_payload());
+    let _assignees = EnvGuard::set(
+        "FAKE_GH_ASSIGNEES_OUT",
+        r#"[{"login":"alice"},{"login":"-bad"},{"login":"bob"},{"login":"alice"}]"#,
+    );
+    let _milestones = EnvGuard::set(
+        "FAKE_GH_MILESTONES_OUT",
+        r#"[{"title":"v1.0","state":"open"},{"title":"old","state":"closed"},{"title":"-bad","state":"open"}]"#,
+    );
+    github::view("github", &github_origin(&fixture)).unwrap();
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    let api_calls = |log: &str, kind: &str| {
+        log.lines()
+            .filter(|line| line.starts_with("api ") && line.contains(kind))
+            .count()
+    };
+    assert_eq!(api_calls(&log, "assignees"), 1, "{log}");
+    assert_eq!(api_calls(&log, "milestones"), 1, "{log}");
+    assert!(
+        log.lines().any(|line| {
+            line == "api --hostname=github.com repos/owner/repo/assignees?per_page=100"
+        }),
+        "{log}"
+    );
+    assert!(
+        log.lines().any(|line| {
+            line == "api --hostname=github.com repos/owner/repo/milestones?state=all&per_page=100"
+        }),
+        "{log}"
+    );
+    let cache_dir = fixture.data_dir.path().join("cache");
+    let assignees_file = cache_dir.join(format!("{}-assignees.json", repo_key("repo")));
+    let milestones_file = cache_dir.join(format!("{}-milestones.json", repo_key("repo")));
+    assert!(assignees_file.exists());
+    assert!(milestones_file.exists());
+    let cached_assignees: Value =
+        serde_json::from_str(&fs::read_to_string(&assignees_file).unwrap()).unwrap();
+    assert_eq!(cached_assignees["assignees"], json!(["alice", "bob"]));
+    let cached_milestones: Value =
+        serde_json::from_str(&fs::read_to_string(&milestones_file).unwrap()).unwrap();
+    assert_eq!(
+        cached_milestones["milestones"],
+        json!([
+            { "title": "v1.0", "state": "open" },
+            { "title": "old", "state": "closed" }
+        ])
+    );
+
+    // A fresh cache is reused without another api call.
+    fs::write(&fixture.log, "").unwrap();
+    github::view("github", &github_origin(&fixture)).unwrap();
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert_eq!(api_calls(&log, "assignees"), 0, "{log}");
+    assert_eq!(api_calls(&log, "milestones"), 0, "{log}");
+
+    // An expired cache is refetched.
+    for file in [&assignees_file, &milestones_file] {
+        let mut cache: Value = serde_json::from_str(&fs::read_to_string(file).unwrap()).unwrap();
+        cache["fetched_at"] = json!(0);
+        fs::write(file, cache.to_string()).unwrap();
+    }
+    fs::write(&fixture.log, "").unwrap();
+    github::view("github", &github_origin(&fixture)).unwrap();
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert_eq!(api_calls(&log, "assignees"), 1, "{log}");
+    assert_eq!(api_calls(&log, "milestones"), 1, "{log}");
+
+    // Api failure leaves the rows usable and drops no bad data into the cache.
+    fs::remove_file(&assignees_file).unwrap();
+    fs::remove_file(&milestones_file).unwrap();
+    let _a_exit = EnvGuard::set("FAKE_GH_ASSIGNEES_EXIT", "1");
+    let _a_err = EnvGuard::set("FAKE_GH_ASSIGNEES_ERR", "denied ghp_ASSIGNEESECRET");
+    let _m_exit = EnvGuard::set("FAKE_GH_MILESTONES_EXIT", "1");
+    let _m_err = EnvGuard::set("FAKE_GH_MILESTONES_ERR", "denied ghp_MILESTONESECRET");
+    fs::write(&fixture.log, "").unwrap();
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    assert_eq!(row_by_id(&view, "pr-1")["title"], "#1 Approved change");
+    assert!(view["error_text"].is_null(), "{view}");
+    assert!(!view.to_string().contains("ghp_ASSIGNEESECRET"));
+    assert!(!view.to_string().contains("ghp_MILESTONESECRET"));
+    assert!(!assignees_file.exists());
+    assert!(!milestones_file.exists());
+}
+
+#[test]
+fn assignees_picker_orders_current_first_filters_invalid_and_caps_at_fifty() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let _pr = EnvGuard::set(
+        "FAKE_GH_PR_OUT",
+        single_pr_with_people(2, &[], &["carol", "bob"], None),
+    );
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", "[]");
+    let long_login = "a".repeat(40);
+    let assignees_json = json!([
+        {"login":"carol"},
+        {"login":"bob"},
+        {"login":"dependabot[bot]"},
+        {"login":"alice"},
+        {"login":"-dash"},
+        {"login":"--flag"},
+        {"login":"trailing-"},
+        {"login":"two--hyphens"},
+        {"login": long_login},
+        {"login":"ünicode"},
+        {"login":"bad[bot]x"},
+        {"login":"[bot]"},
+        {"login":"carol"}
+    ])
+    .to_string();
+    let _assignees = EnvGuard::set("FAKE_GH_ASSIGNEES_OUT", assignees_json);
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let picker = assignees_action(row_by_id(&view, "pr-2"));
+    assert_eq!(picker["label"], "Assignees on PR #2");
+    assert_eq!(picker["key"], "A");
+    let choices = picker["choices"].as_array().unwrap();
+    let offered: Vec<&str> = choices
+        .iter()
+        .map(|choice| choice["label"].as_str().unwrap())
+        .collect();
+    assert_eq!(offered, ["bob", "carol", "alice", "dependabot[bot]"]);
+    for (index, choice) in choices.iter().enumerate() {
+        let current = index < 2;
+        assert_eq!(choice["subtitle"] == "current", current, "{choice}");
+        let id = choice["id"].as_str().unwrap();
+        assert!(is_valid_view_id(id), "{id}");
+        assert!(id.starts_with(if current { "r:" } else { "a:" }), "{id}");
+        assert_eq!(choice["confirm"]["danger"], false);
+    }
+    assert_eq!(
+        choice_by_label(picker, "bob")["confirm"]["title"],
+        "Unassign bob from PR #2?"
+    );
+    assert_eq!(
+        choice_by_label(picker, "alice")["confirm"]["title"],
+        "Assign alice to PR #2?"
+    );
+    assert!(choice_by_label(picker, "alice")["subtitle"].is_null());
+}
+
+#[test]
+fn assignees_picker_caps_at_fifty_keeping_current() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let names: Vec<String> = (0..60).map(|index| format!("l{index:02}")).collect();
+    let assignees_json = json!(
+        names
+            .iter()
+            .map(|login| json!({ "login": login }))
+            .collect::<Vec<_>>()
+    )
+    .to_string();
+    let _assignees = EnvGuard::set("FAKE_GH_ASSIGNEES_OUT", assignees_json);
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", "[]");
+    let _issue = EnvGuard::set(
+        "FAKE_GH_ISSUE_OUT",
+        single_issue_with_people(10, &[], &["l55"], None),
+    );
+    let mut mode = action_params(&fixture, "mode", None);
+    mode["args"]["choice_id"] = json!("issues");
+    github::execute("mode", &mode).unwrap();
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let picker = assignees_action(row_by_id(&view, "issue-10"));
+    assert_eq!(picker["label"], "Assignees on issue #10");
+    let choices = picker["choices"].as_array().unwrap();
+    assert_eq!(choices.len(), 50);
+    assert_eq!(choices[0]["label"], "l55");
+    assert_eq!(choices[0]["subtitle"], "current");
+    assert_eq!(choices[1]["label"], "l00");
+    assert_eq!(choices[49]["label"], "l48");
+    assert!(
+        choices
+            .iter()
+            .all(|choice| is_valid_view_id(choice["id"].as_str().unwrap()))
+    );
+}
+
+#[test]
+fn assignees_action_adds_and_removes_on_prs_and_issues() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let _assignees = EnvGuard::set(
+        "FAKE_GH_ASSIGNEES_OUT",
+        r#"[{"login":"alice"},{"login":"bob"},{"login":"dependabot[bot]"}]"#,
+    );
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", single_pr_with_people(2, &[], &[], None));
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", "[]");
+    let argv_out = fixture.data_dir.path().join("argv.out");
+    let _argv = EnvGuard::set("FAKE_GH_ARGV_OUT", argv_out.to_string_lossy().to_string());
+
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert!(
+        log.lines().any(|line| {
+            line == "api --hostname=github.com repos/owner/repo/assignees?per_page=100"
+        }),
+        "{log}"
+    );
+    let picker = assignees_action(row_by_id(&view, "pr-2"));
+    let add_choice = choice_by_label(picker, "alice");
+    let add_id = add_choice["id"].as_str().unwrap().to_string();
+
+    // Add an assignee to an open PR; the digest hex is case-insensitive.
+    let fresh = EnvGuard::set("FAKE_GH_VIEW_OUT", r#"{"assignees":[]}"#);
+    let uppercase_id = format!("{}{}", &add_id[..2], add_id[2..].to_ascii_uppercase());
+    let mut params = action_params(&fixture, "assignees", Some("pr-2"));
+    params["args"]["choice_id"] = json!(uppercase_id);
+    fs::write(&argv_out, "").unwrap();
+    fs::write(&fixture.log, "").unwrap();
+    let result = github::execute("assignees", &params).unwrap();
+    assert_eq!(effect_types(&result), ["notice", "refresh"], "{result}");
+    assert_eq!(result["effects"][0]["tone"], "ok", "{result}");
+    assert_eq!(
+        result["effects"][0]["text"], "Assigned alice to PR #2",
+        "{result}"
+    );
+    assert_eq!(
+        read_argv(&argv_out),
+        [
+            "pr",
+            "edit",
+            "2",
+            "--add-assignee",
+            "alice",
+            "--repo=github.com/owner/repo"
+        ]
+    );
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert!(
+        log.lines()
+            .any(|line| { line == "pr view 2 --json assignees --repo=github.com/owner/repo" }),
+        "{log}"
+    );
+    assert!(
+        !log.contains("assignees?per_page"),
+        "fresh cache reused: {log}"
+    );
+    assert_eq!(
+        cache_file_names(&fixture),
+        surviving_list_caches(),
+        "assignee action drops rows and labels but keeps candidate lists"
+    );
+    drop(fresh);
+
+    // Unassign works when fresh login casing differs from the cached login.
+    let _pr_with_assignee = EnvGuard::set(
+        "FAKE_GH_PR_OUT",
+        single_pr_with_people(2, &[], &["alice"], None),
+    );
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let picker = assignees_action(row_by_id(&view, "pr-2"));
+    let remove_choice = choice_by_label(picker, "alice");
+    assert_eq!(remove_choice["subtitle"], "current");
+    assert_eq!(
+        remove_choice["confirm"]["title"],
+        "Unassign alice from PR #2?"
+    );
+    let fresh = EnvGuard::set("FAKE_GH_VIEW_OUT", r#"{"assignees":[{"login":"Alice"}]}"#);
+    let mut params = action_params(&fixture, "assignees", Some("pr-2"));
+    params["args"]["choice_id"] = remove_choice["id"].clone();
+    fs::write(&argv_out, "").unwrap();
+    let result = github::execute("assignees", &params).unwrap();
+    assert_eq!(effect_types(&result), ["notice", "refresh"]);
+    assert_eq!(result["effects"][0]["text"], "Unassigned alice from PR #2");
+    assert_eq!(
+        read_argv(&argv_out),
+        [
+            "pr",
+            "edit",
+            "2",
+            "--remove-assignee",
+            "alice",
+            "--repo=github.com/owner/repo"
+        ]
+    );
+    drop(fresh);
+
+    // Issue rows use `gh issue edit` and accept a `[bot]` login.
+    let mut mode = action_params(&fixture, "mode", None);
+    mode["args"]["choice_id"] = json!("issues");
+    github::execute("mode", &mode).unwrap();
+    let _issue_empty = EnvGuard::set(
+        "FAKE_GH_ISSUE_OUT",
+        single_issue_with_people(10, &[], &[], None),
+    );
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let picker = assignees_action(row_by_id(&view, "issue-10"));
+    assert_eq!(picker["label"], "Assignees on issue #10");
+    let add_bot = choice_by_label(picker, "dependabot[bot]");
+    assert_eq!(
+        add_bot["confirm"]["title"],
+        "Assign dependabot[bot] to issue #10?"
+    );
+    let fresh = EnvGuard::set("FAKE_GH_VIEW_OUT", r#"{"assignees":[]}"#);
+    let mut params = action_params(&fixture, "assignees", Some("issue-10"));
+    params["args"]["choice_id"] = add_bot["id"].clone();
+    fs::write(&argv_out, "").unwrap();
+    let result = github::execute("assignees", &params).unwrap();
+    assert_eq!(effect_types(&result), ["notice", "refresh"]);
+    assert_eq!(
+        result["effects"][0]["text"],
+        "Assigned dependabot[bot] to issue #10"
+    );
+    assert_eq!(
+        read_argv(&argv_out),
+        [
+            "issue",
+            "edit",
+            "10",
+            "--add-assignee",
+            "dependabot[bot]",
+            "--repo=github.com/owner/repo"
+        ]
+    );
+    drop(fresh);
+
+    let _issue_assigned = EnvGuard::set(
+        "FAKE_GH_ISSUE_OUT",
+        single_issue_with_people(10, &[], &["dependabot[bot]"], None),
+    );
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let picker = assignees_action(row_by_id(&view, "issue-10"));
+    let remove_bot = choice_by_label(picker, "dependabot[bot]");
+    assert_eq!(remove_bot["subtitle"], "current");
+    let fresh = EnvGuard::set(
+        "FAKE_GH_VIEW_OUT",
+        r#"{"assignees":[{"login":"dependabot[bot]"}]}"#,
+    );
+    let mut params = action_params(&fixture, "assignees", Some("issue-10"));
+    params["args"]["choice_id"] = remove_bot["id"].clone();
+    fs::write(&argv_out, "").unwrap();
+    let result = github::execute("assignees", &params).unwrap();
+    assert_eq!(effect_types(&result), ["notice", "refresh"]);
+    assert_eq!(
+        result["effects"][0]["text"],
+        "Unassigned dependabot[bot] from issue #10"
+    );
+    assert_eq!(
+        read_argv(&argv_out),
+        [
+            "issue",
+            "edit",
+            "10",
+            "--remove-assignee",
+            "dependabot[bot]",
+            "--repo=github.com/owner/repo"
+        ]
+    );
+    drop(fresh);
+}
+
+#[test]
+fn assignees_action_refuses_mismatch_free_text_uncached_and_unauthenticated() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let _assignees = EnvGuard::set(
+        "FAKE_GH_ASSIGNEES_OUT",
+        r#"[{"login":"alice"},{"login":"bob"}]"#,
+    );
+    let _pr = EnvGuard::set(
+        "FAKE_GH_PR_OUT",
+        single_pr_with_people(2, &[], &["bob"], None),
+    );
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", "[]");
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let picker = assignees_action(row_by_id(&view, "pr-2"));
+    let remove_bob = choice_by_label(picker, "bob")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let add_alice = choice_by_label(picker, "alice")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    fs::write(&fixture.log, "").unwrap();
+
+    // Missing choice id.
+    let params = action_params(&fixture, "assignees", Some("pr-2"));
+    let missing = github::execute("assignees", &params).unwrap();
+    assert_eq!(effect_types(&missing), ["notice"]);
+    assert_eq!(missing["effects"][0]["tone"], "warn");
+    assert_eq!(
+        missing["effects"][0]["text"],
+        "Choose an assignee from the picker"
+    );
+
+    // Free text and malformed ids never resolve to a login.
+    for free in ["alice", "free text", "a:", "x:0000", ""] {
+        let mut params = action_params(&fixture, "assignees", Some("pr-2"));
+        params["args"]["choice_id"] = json!(free);
+        let refused = github::execute("assignees", &params).unwrap();
+        assert_eq!(refused["effects"][0]["tone"], "error", "{free:?}");
+        assert_eq!(
+            refused["effects"][0]["text"], "Unknown assignee; reopen the picker",
+            "{free:?}"
+        );
+    }
+    let fresh = EnvGuard::set("FAKE_GH_VIEW_OUT", r#"{"assignees":[]}"#);
+    let mut params = action_params(&fixture, "assignees", Some("pr-2"));
+    params["args"]["choice_id"] = json!(format!("a:{}", "0".repeat(16)));
+    let unknown = github::execute("assignees", &params).unwrap();
+    assert_eq!(unknown["effects"][0]["tone"], "error", "{unknown}");
+    assert_eq!(
+        unknown["effects"][0]["text"], "That user is not in this repository's assignee list",
+        "{unknown}"
+    );
+    drop(fresh);
+
+    // Add when the fresh state already has the user assigned.
+    let fresh = EnvGuard::set("FAKE_GH_VIEW_OUT", r#"{"assignees":[{"login":"alice"}]}"#);
+    let mut params = action_params(&fixture, "assignees", Some("pr-2"));
+    params["args"]["choice_id"] = json!(add_alice);
+    let mismatch = github::execute("assignees", &params).unwrap();
+    assert_eq!(effect_types(&mismatch), ["notice"]);
+    assert_eq!(mismatch["effects"][0]["tone"], "warn");
+    assert_eq!(
+        mismatch["effects"][0]["text"],
+        "The assignees on PR #2 changed; refresh and try again"
+    );
+    drop(fresh);
+
+    // Remove when the fresh state no longer has the user assigned.
+    let fresh = EnvGuard::set("FAKE_GH_VIEW_OUT", r#"{"assignees":[]}"#);
+    let mut params = action_params(&fixture, "assignees", Some("pr-2"));
+    params["args"]["choice_id"] = json!(remove_bob);
+    let mismatch = github::execute("assignees", &params).unwrap();
+    assert_eq!(effect_types(&mismatch), ["notice"]);
+    assert_eq!(mismatch["effects"][0]["tone"], "warn");
+    assert_eq!(
+        mismatch["effects"][0]["text"],
+        "The assignees on PR #2 changed; refresh and try again"
+    );
+    drop(fresh);
+
+    // Rows missing from every cache refuse before any gh call.
+    let mut params = action_params(&fixture, "assignees", Some("pr-999"));
+    params["args"]["choice_id"] = json!(add_alice);
+    let missing_row = github::execute("assignees", &params).unwrap();
+    assert_eq!(effect_types(&missing_row), ["notice"]);
+    assert_eq!(missing_row["effects"][0]["tone"], "warn");
+    assert_eq!(
+        missing_row["effects"][0]["text"],
+        "PR #999 is not in this repository's view; refresh and try again"
+    );
+    let mut params = action_params(&fixture, "assignees", Some("discussion-5"));
+    params["args"]["choice_id"] = json!(add_alice);
+    let unknown_row = github::execute("assignees", &params).unwrap();
+    assert_eq!(unknown_row["effects"][0]["tone"], "error");
+    assert_eq!(unknown_row["effects"][0]["text"], "Unknown row");
+
+    // Host authentication is required.
+    let _auth = EnvGuard::set("FAKE_GH_AUTH_EXIT", "1");
+    let mut params = action_params(&fixture, "assignees", Some("pr-2"));
+    params["args"]["choice_id"] = json!(add_alice);
+    let unauth = github::execute("assignees", &params).unwrap();
+    assert_eq!(effect_types(&unauth), ["notice"]);
+    assert_eq!(unauth["effects"][0]["tone"], "error");
+    assert_eq!(unauth["effects"][0]["text"], "Run `gh auth login`");
+    drop(_auth);
+
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert!(!log.contains("pr edit"), "{log}");
+    assert!(!log.contains("issue edit"), "{log}");
+}
+
+#[test]
+fn assignees_action_accepts_closed_rows_and_removes_user_missing_from_repo_list() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let _assignees = EnvGuard::set("FAKE_GH_ASSIGNEES_OUT", r#"[{"login":"alice"}]"#);
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", "[]");
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", "[]");
+    let _closed_pr = EnvGuard::set("FAKE_GH_CLOSED_PR_OUT", closed_pr_payload());
+    let _closed_issue = EnvGuard::set("FAKE_GH_CLOSED_ISSUE_OUT", closed_issue_payload());
+    let argv_out = fixture.data_dir.path().join("argv.out");
+    let _argv = EnvGuard::set("FAKE_GH_ARGV_OUT", argv_out.to_string_lossy().to_string());
+    let mut mode = action_params(&fixture, "mode", None);
+    mode["args"]["choice_id"] = json!("closed");
+    github::execute("mode", &mode).unwrap();
+
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let picker = assignees_action(row_by_id(&view, "pr-7"));
+    let add = choice_by_label(picker, "alice")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let fresh = EnvGuard::set("FAKE_GH_VIEW_OUT", r#"{"assignees":[]}"#);
+    let mut params = action_params(&fixture, "assignees", Some("pr-7"));
+    params["args"]["choice_id"] = json!(add);
+    fs::write(&argv_out, "").unwrap();
+    let result = github::execute("assignees", &params).unwrap();
+    assert_eq!(effect_types(&result), ["notice", "refresh"]);
+    assert_eq!(result["effects"][0]["text"], "Assigned alice to PR #7");
+    assert_eq!(
+        read_argv(&argv_out),
+        [
+            "pr",
+            "edit",
+            "7",
+            "--add-assignee",
+            "alice",
+            "--repo=github.com/owner/repo"
+        ]
+    );
+    drop(fresh);
+
+    // Removing an assignee no longer in the repository candidate list still
+    // resolves from the fresh item state.
+    let mut mode = action_params(&fixture, "mode", None);
+    mode["args"]["choice_id"] = json!("prs");
+    github::execute("mode", &mode).unwrap();
+    let _pr_with_ghost = EnvGuard::set(
+        "FAKE_GH_PR_OUT",
+        single_pr_with_people(2, &[], &["ghost"], None),
+    );
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let picker = assignees_action(row_by_id(&view, "pr-2"));
+    let remove = choice_by_label(picker, "ghost");
+    assert_eq!(remove["subtitle"], "current");
+    assert_eq!(remove["confirm"]["title"], "Unassign ghost from PR #2?");
+    let fresh = EnvGuard::set("FAKE_GH_VIEW_OUT", r#"{"assignees":[{"login":"ghost"}]}"#);
+    let mut params = action_params(&fixture, "assignees", Some("pr-2"));
+    params["args"]["choice_id"] = remove["id"].clone();
+    fs::write(&argv_out, "").unwrap();
+    let result = github::execute("assignees", &params).unwrap();
+    assert_eq!(effect_types(&result), ["notice", "refresh"]);
+    assert_eq!(result["effects"][0]["text"], "Unassigned ghost from PR #2");
+    assert_eq!(
+        read_argv(&argv_out),
+        [
+            "pr",
+            "edit",
+            "2",
+            "--remove-assignee",
+            "ghost",
+            "--repo=github.com/owner/repo"
+        ]
+    );
+    drop(fresh);
+}
+
+#[test]
+fn assignees_action_refuses_when_candidate_or_fresh_fetch_fails() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let _pr = EnvGuard::set(
+        "FAKE_GH_PR_OUT",
+        single_pr_with_people(2, &[], &["ghost"], None),
+    );
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", "[]");
+
+    // Candidate fetch failure leaves rows usable; a current assignee is still
+    // offered for removal, and adds still refuse with a redacted notice.
+    let argv_out = fixture.data_dir.path().join("argv.out");
+    let _argv = EnvGuard::set("FAKE_GH_ARGV_OUT", argv_out.to_string_lossy().to_string());
+    let _assignees_exit = EnvGuard::set("FAKE_GH_ASSIGNEES_EXIT", "1");
+    let _assignees_err = EnvGuard::set("FAKE_GH_ASSIGNEES_ERR", "denied ghp_ASSIGNSECRET");
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    assert_eq!(row_by_id(&view, "pr-2")["title"], "#2 Single PR");
+    assert!(view["error_text"].is_null(), "{view}");
+    let picker = assignees_action(row_by_id(&view, "pr-2"));
+    let choices = picker["choices"].as_array().unwrap();
+    assert_eq!(choices.len(), 1);
+    assert_eq!(choices[0]["label"], "ghost");
+    assert_eq!(choices[0]["subtitle"], "current");
+    assert!(choices[0]["id"].as_str().unwrap().starts_with("r:"));
+    let remove_choice = choices[0]["id"].clone();
+    fs::write(&fixture.log, "").unwrap();
+    let fresh_empty = EnvGuard::set("FAKE_GH_VIEW_OUT", r#"{"assignees":[]}"#);
+    let mut params = action_params(&fixture, "assignees", Some("pr-2"));
+    params["args"]["choice_id"] = json!(format!("a:{}", "0".repeat(16)));
+    let refused = github::execute("assignees", &params).unwrap();
+    assert_eq!(effect_types(&refused), ["notice"]);
+    assert_eq!(refused["effects"][0]["tone"], "error");
+    let text = refused["effects"][0]["text"].as_str().unwrap();
+    assert!(text.contains("Could not load assignees"), "{text}");
+    assert!(
+        !refused.to_string().contains("ghp_ASSIGNSECRET"),
+        "{refused}"
+    );
+    drop(fresh_empty);
+
+    // A well-formed removal digest missing from the fresh state still warns
+    // that the assignees changed, even without the candidate list.
+    let fresh_changed = EnvGuard::set("FAKE_GH_VIEW_OUT", r#"{"assignees":[]}"#);
+    let mut params = action_params(&fixture, "assignees", Some("pr-2"));
+    params["args"]["choice_id"] = json!(remove_choice.clone());
+    fs::write(&argv_out, "").unwrap();
+    let stale = github::execute("assignees", &params).unwrap();
+    assert_eq!(effect_types(&stale), ["notice"]);
+    assert_eq!(stale["effects"][0]["tone"], "warn", "{stale}");
+    assert_eq!(
+        stale["effects"][0]["text"],
+        "The assignees on PR #2 changed; refresh and try again"
+    );
+    assert!(
+        !read_argv(&argv_out).iter().any(|arg| arg == "edit"),
+        "{:?}",
+        read_argv(&argv_out)
+    );
+    drop(fresh_changed);
+
+    // Removal resolves the login against the fresh item state, so it still
+    // succeeds while the candidate fetch is failing.
+    let fresh_ghost = EnvGuard::set("FAKE_GH_VIEW_OUT", r#"{"assignees":[{"login":"ghost"}]}"#);
+    let mut params = action_params(&fixture, "assignees", Some("pr-2"));
+    params["args"]["choice_id"] = json!(remove_choice);
+    fs::write(&argv_out, "").unwrap();
+    let removed = github::execute("assignees", &params).unwrap();
+    assert_eq!(effect_types(&removed), ["notice", "refresh"]);
+    assert_eq!(removed["effects"][0]["tone"], "ok");
+    assert_eq!(removed["effects"][0]["text"], "Unassigned ghost from PR #2");
+    assert_eq!(
+        read_argv(&argv_out),
+        [
+            "pr",
+            "edit",
+            "2",
+            "--remove-assignee",
+            "ghost",
+            "--repo=github.com/owner/repo"
+        ]
+    );
+    drop(fresh_ghost);
+
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert!(!log.contains("--add-assignee"), "{log}");
+    drop(_assignees_exit);
+    drop(_assignees_err);
+
+    // A successful candidate fetch caches the list; fresh verification then
+    // fails with a redacted error.
+    let _assignees_out = EnvGuard::set("FAKE_GH_ASSIGNEES_OUT", r#"[{"login":"alice"}]"#);
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let picker = assignees_action(row_by_id(&view, "pr-2"));
+    let add = choice_by_label(picker, "alice")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let _view_exit = EnvGuard::set("FAKE_GH_VIEW_EXIT", "1");
+    let _view_err = EnvGuard::set("FAKE_GH_VIEW_ERR", "denied ghp_VIEWSECRET");
+    fs::write(&fixture.log, "").unwrap();
+    let mut params = action_params(&fixture, "assignees", Some("pr-2"));
+    params["args"]["choice_id"] = json!(add);
+    let refused = github::execute("assignees", &params).unwrap();
+    assert_eq!(effect_types(&refused), ["notice"]);
+    assert_eq!(refused["effects"][0]["tone"], "error");
+    assert_eq!(
+        refused["effects"][0]["text"],
+        "Could not verify the assignees on PR #2; try again"
+    );
+    assert!(!refused.to_string().contains("ghp_VIEWSECRET"), "{refused}");
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert!(!log.contains("pr edit"), "{log}");
+    drop(_view_exit);
+    drop(_view_err);
+
+    // Fresh verification slower than the 10 s cap refuses instead of
+    // spending the action budget.
+    let _slow = EnvGuard::set("FAKE_GH_VIEW_SLEEP", "11");
+    let started = std::time::Instant::now();
+    let mut params = action_params(&fixture, "assignees", Some("pr-2"));
+    params["args"]["choice_id"] = json!(add);
+    let slow = github::execute("assignees", &params).unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(13),
+        "fresh verify must be capped: {elapsed:?}"
+    );
+    assert_eq!(effect_types(&slow), ["notice"]);
+    assert_eq!(slow["effects"][0]["tone"], "error");
+    assert_eq!(
+        slow["effects"][0]["text"],
+        "Could not verify the assignees on PR #2; try again"
+    );
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert!(!log.contains("pr edit"), "{log}");
+}
+
+#[test]
+fn view_limits_keep_every_github_row_action() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", pr_payload());
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", issue_payload());
+    let raw = github::view("github", &github_origin(&fixture)).unwrap();
+    let mut view: rex_explorer_plugin_api::view::View = serde_json::from_value(raw).unwrap();
+    let warnings = view.apply_limits();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let row = view
+        .groups
+        .iter()
+        .flat_map(|group| group.rows.iter())
+        .find(|row| row.id == "pr-3")
+        .unwrap();
+    let ids: Vec<&str> = row
+        .actions
+        .iter()
+        .map(|action| action.id.as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "open",
+            "checkout",
+            "comment",
+            "close",
+            "merge",
+            "review",
+            "labels",
+            "assignees",
+            "milestone"
+        ]
+    );
+}
+
+#[test]
+fn milestone_picker_orders_current_first_excludes_closed_and_filters_invalid() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let long_title = "a".repeat(257);
+    let milestones_json = json!([
+        {"title":"v2.0","state":"open"},
+        {"title":"v1.0","state":"open"},
+        {"title":"archived","state":"closed"},
+        {"title":"legacy","state":"closed"},
+        {"title":"-dash","state":"open"},
+        {"title":"bad\u{0007}","state":"open"},
+        {"title":"zero\u{200B}width","state":"open"},
+        {"title": long_title, "state":"open"},
+        {"title":"weird","state":"pending"}
+    ])
+    .to_string();
+    let _milestones = EnvGuard::set("FAKE_GH_MILESTONES_OUT", milestones_json);
+    let _pr = EnvGuard::set(
+        "FAKE_GH_PR_OUT",
+        single_pr_with_people(2, &[], &[], Some("legacy")),
+    );
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", "[]");
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let picker = milestone_action(row_by_id(&view, "pr-2"));
+    assert_eq!(picker["label"], "Milestone on PR #2");
+    assert_eq!(picker["key"], "i");
+    let choices = picker["choices"].as_array().unwrap();
+    let offered: Vec<&str> = choices
+        .iter()
+        .map(|choice| choice["label"].as_str().unwrap())
+        .collect();
+    assert_eq!(offered, ["legacy", "v1.0", "v2.0"]);
+    for (index, choice) in choices.iter().enumerate() {
+        let current = index == 0;
+        assert_eq!(choice["subtitle"] == "current", current, "{choice}");
+        let id = choice["id"].as_str().unwrap();
+        assert!(is_valid_view_id(id), "{id}");
+        assert!(id.starts_with(if current { "c:" } else { "s:" }), "{id}");
+        assert_eq!(choice["confirm"]["danger"], false);
+    }
+    assert_eq!(
+        choice_by_label(picker, "legacy")["confirm"]["title"],
+        "Clear milestone `legacy` from PR #2?"
+    );
+    assert_eq!(
+        choice_by_label(picker, "v1.0")["confirm"]["title"],
+        "Set milestone `v1.0` on PR #2?"
+    );
+    assert!(choice_by_label(picker, "v1.0")["subtitle"].is_null());
+
+    // Issue rows get the same picker with their own labels.
+    let mut mode = action_params(&fixture, "mode", None);
+    mode["args"]["choice_id"] = json!("issues");
+    github::execute("mode", &mode).unwrap();
+    let _issue_with_milestone = EnvGuard::set(
+        "FAKE_GH_ISSUE_OUT",
+        single_issue_with_people(10, &[], &[], Some("v1.0")),
+    );
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let picker = milestone_action(row_by_id(&view, "issue-10"));
+    assert_eq!(picker["label"], "Milestone on issue #10");
+    let offered: Vec<&str> = picker["choices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|choice| choice["label"].as_str().unwrap())
+        .collect();
+    assert_eq!(offered, ["v1.0", "v2.0"]);
+}
+
+#[test]
+fn milestone_picker_caps_at_fifty_keeping_current() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let milestones: Vec<Value> = (0..60)
+        .map(|index| json!({ "title": format!("m{index:02}"), "state": "open" }))
+        .collect();
+    let _milestones = EnvGuard::set(
+        "FAKE_GH_MILESTONES_OUT",
+        Value::Array(milestones).to_string(),
+    );
+    let _pr = EnvGuard::set(
+        "FAKE_GH_PR_OUT",
+        single_pr_with_people(2, &[], &[], Some("zz-current")),
+    );
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", "[]");
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let picker = milestone_action(row_by_id(&view, "pr-2"));
+    let choices = picker["choices"].as_array().unwrap();
+    assert_eq!(choices.len(), 50);
+    assert_eq!(choices[0]["label"], "zz-current");
+    assert_eq!(choices[0]["subtitle"], "current");
+    assert_eq!(choices[1]["label"], "m00");
+    assert_eq!(choices[49]["label"], "m48");
+    assert!(
+        choices
+            .iter()
+            .all(|choice| is_valid_view_id(choice["id"].as_str().unwrap()))
+    );
+}
+
+#[test]
+fn milestone_action_sets_and_clears_on_prs_and_issues() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let _milestones = EnvGuard::set(
+        "FAKE_GH_MILESTONES_OUT",
+        r#"[{"title":"v1.0 final","state":"open"},{"title":"v2.0","state":"open"},{"title":"legacy","state":"closed"}]"#,
+    );
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", single_pr_with_people(2, &[], &[], None));
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", "[]");
+    let argv_out = fixture.data_dir.path().join("argv.out");
+    let _argv = EnvGuard::set("FAKE_GH_ARGV_OUT", argv_out.to_string_lossy().to_string());
+
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert!(
+        log.lines().any(|line| {
+            line == "api --hostname=github.com repos/owner/repo/milestones?state=all&per_page=100"
+        }),
+        "{log}"
+    );
+    let picker = milestone_action(row_by_id(&view, "pr-2"));
+    let set_choice = choice_by_label(picker, "v1.0 final");
+    let set_id = set_choice["id"].as_str().unwrap().to_string();
+
+    // Set a milestone with spaces in the title as one argv element.
+    let fresh = EnvGuard::set("FAKE_GH_VIEW_OUT", r#"{"milestone":null}"#);
+    let uppercase_id = format!("{}{}", &set_id[..2], set_id[2..].to_ascii_uppercase());
+    let mut params = action_params(&fixture, "milestone", Some("pr-2"));
+    params["args"]["choice_id"] = json!(uppercase_id);
+    fs::write(&argv_out, "").unwrap();
+    fs::write(&fixture.log, "").unwrap();
+    let result = github::execute("milestone", &params).unwrap();
+    assert_eq!(effect_types(&result), ["notice", "refresh"], "{result}");
+    assert_eq!(result["effects"][0]["tone"], "ok");
+    assert_eq!(
+        result["effects"][0]["text"],
+        "Set milestone `v1.0 final` on PR #2"
+    );
+    assert_eq!(
+        read_argv(&argv_out),
+        [
+            "pr",
+            "edit",
+            "2",
+            "--milestone",
+            "v1.0 final",
+            "--repo=github.com/owner/repo"
+        ]
+    );
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert!(
+        log.lines()
+            .any(|line| { line == "pr view 2 --json milestone --repo=github.com/owner/repo" }),
+        "{log}"
+    );
+    assert_eq!(
+        cache_file_names(&fixture),
+        surviving_list_caches(),
+        "milestone action drops rows and labels but keeps candidate lists"
+    );
+    drop(fresh);
+
+    // Clear the item's current milestone.
+    let _pr_with_milestone = EnvGuard::set(
+        "FAKE_GH_PR_OUT",
+        single_pr_with_people(2, &[], &[], Some("legacy")),
+    );
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let picker = milestone_action(row_by_id(&view, "pr-2"));
+    let clear_choice = choice_by_label(picker, "legacy");
+    assert_eq!(clear_choice["subtitle"], "current");
+    assert_eq!(
+        clear_choice["confirm"]["title"],
+        "Clear milestone `legacy` from PR #2?"
+    );
+    let fresh = EnvGuard::set("FAKE_GH_VIEW_OUT", r#"{"milestone":{"title":"legacy"}}"#);
+    let mut params = action_params(&fixture, "milestone", Some("pr-2"));
+    params["args"]["choice_id"] = clear_choice["id"].clone();
+    fs::write(&argv_out, "").unwrap();
+    let result = github::execute("milestone", &params).unwrap();
+    assert_eq!(effect_types(&result), ["notice", "refresh"]);
+    assert_eq!(
+        result["effects"][0]["text"],
+        "Cleared milestone `legacy` from PR #2"
+    );
+    assert_eq!(
+        read_argv(&argv_out),
+        [
+            "pr",
+            "edit",
+            "2",
+            "--remove-milestone",
+            "--repo=github.com/owner/repo"
+        ]
+    );
+    drop(fresh);
+
+    // Issue rows use `gh issue edit` for set and clear.
+    let mut mode = action_params(&fixture, "mode", None);
+    mode["args"]["choice_id"] = json!("issues");
+    github::execute("mode", &mode).unwrap();
+    let _issue_open = EnvGuard::set(
+        "FAKE_GH_ISSUE_OUT",
+        single_issue_with_people(10, &[], &[], None),
+    );
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let picker = milestone_action(row_by_id(&view, "issue-10"));
+    let set_issue = choice_by_label(picker, "v1.0 final");
+    let fresh = EnvGuard::set("FAKE_GH_VIEW_OUT", r#"{"milestone":null}"#);
+    let mut params = action_params(&fixture, "milestone", Some("issue-10"));
+    params["args"]["choice_id"] = set_issue["id"].clone();
+    fs::write(&argv_out, "").unwrap();
+    let result = github::execute("milestone", &params).unwrap();
+    assert_eq!(effect_types(&result), ["notice", "refresh"]);
+    assert_eq!(
+        result["effects"][0]["text"],
+        "Set milestone `v1.0 final` on issue #10"
+    );
+    assert_eq!(
+        read_argv(&argv_out),
+        [
+            "issue",
+            "edit",
+            "10",
+            "--milestone",
+            "v1.0 final",
+            "--repo=github.com/owner/repo"
+        ]
+    );
+    drop(fresh);
+
+    let _issue_with_milestone = EnvGuard::set(
+        "FAKE_GH_ISSUE_OUT",
+        single_issue_with_people(10, &[], &[], Some("legacy")),
+    );
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let picker = milestone_action(row_by_id(&view, "issue-10"));
+    let clear_issue = choice_by_label(picker, "legacy");
+    let fresh = EnvGuard::set("FAKE_GH_VIEW_OUT", r#"{"milestone":{"title":"legacy"}}"#);
+    let mut params = action_params(&fixture, "milestone", Some("issue-10"));
+    params["args"]["choice_id"] = clear_issue["id"].clone();
+    fs::write(&argv_out, "").unwrap();
+    let result = github::execute("milestone", &params).unwrap();
+    assert_eq!(effect_types(&result), ["notice", "refresh"]);
+    assert_eq!(
+        result["effects"][0]["text"],
+        "Cleared milestone `legacy` from issue #10"
+    );
+    assert_eq!(
+        read_argv(&argv_out),
+        [
+            "issue",
+            "edit",
+            "10",
+            "--remove-milestone",
+            "--repo=github.com/owner/repo"
+        ]
+    );
+    drop(fresh);
+}
+
+#[test]
+fn milestone_action_refuses_mismatch_free_text_uncached_and_unauthenticated() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let _milestones = EnvGuard::set(
+        "FAKE_GH_MILESTONES_OUT",
+        r#"[{"title":"v1.0","state":"open"},{"title":"v2.0","state":"open"}]"#,
+    );
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", single_pr_with_people(2, &[], &[], None));
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", "[]");
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let picker = milestone_action(row_by_id(&view, "pr-2"));
+    let set_id = choice_by_label(picker, "v1.0")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    fs::write(&fixture.log, "").unwrap();
+
+    // Missing choice id.
+    let params = action_params(&fixture, "milestone", Some("pr-2"));
+    let missing = github::execute("milestone", &params).unwrap();
+    assert_eq!(effect_types(&missing), ["notice"]);
+    assert_eq!(missing["effects"][0]["tone"], "warn");
+    assert_eq!(
+        missing["effects"][0]["text"],
+        "Choose a milestone from the picker"
+    );
+
+    // Free text and malformed ids never resolve to a title.
+    for free in ["v1.0", "free text", "s:", "x:0000", ""] {
+        let mut params = action_params(&fixture, "milestone", Some("pr-2"));
+        params["args"]["choice_id"] = json!(free);
+        let refused = github::execute("milestone", &params).unwrap();
+        assert_eq!(refused["effects"][0]["tone"], "error", "{free:?}");
+        assert_eq!(
+            refused["effects"][0]["text"], "Unknown milestone; reopen the picker",
+            "{free:?}"
+        );
+    }
+    let fresh = EnvGuard::set("FAKE_GH_VIEW_OUT", r#"{"milestone":null}"#);
+    let mut params = action_params(&fixture, "milestone", Some("pr-2"));
+    params["args"]["choice_id"] = json!(format!("s:{}", "0".repeat(16)));
+    let unknown = github::execute("milestone", &params).unwrap();
+    assert_eq!(unknown["effects"][0]["tone"], "error", "{unknown}");
+    assert_eq!(
+        unknown["effects"][0]["text"],
+        "That milestone is not in this repository's milestone list"
+    );
+    drop(fresh);
+
+    // Set when the fresh state already carries the milestone.
+    let fresh = EnvGuard::set("FAKE_GH_VIEW_OUT", r#"{"milestone":{"title":"v1.0"}}"#);
+    let mut params = action_params(&fixture, "milestone", Some("pr-2"));
+    params["args"]["choice_id"] = json!(set_id);
+    let mismatch = github::execute("milestone", &params).unwrap();
+    assert_eq!(effect_types(&mismatch), ["notice"]);
+    assert_eq!(mismatch["effects"][0]["tone"], "warn");
+    assert_eq!(
+        mismatch["effects"][0]["text"],
+        "The milestone on PR #2 changed; refresh and try again"
+    );
+    drop(fresh);
+
+    // Clear when the fresh state no longer carries the milestone.
+    let _pr_with_milestone = EnvGuard::set(
+        "FAKE_GH_PR_OUT",
+        single_pr_with_people(2, &[], &[], Some("v1.0")),
+    );
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let picker = milestone_action(row_by_id(&view, "pr-2"));
+    let clear_id = choice_by_label(picker, "v1.0")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let fresh = EnvGuard::set("FAKE_GH_VIEW_OUT", r#"{"milestone":null}"#);
+    let mut params = action_params(&fixture, "milestone", Some("pr-2"));
+    params["args"]["choice_id"] = json!(clear_id);
+    let mismatch = github::execute("milestone", &params).unwrap();
+    assert_eq!(mismatch["effects"][0]["tone"], "warn");
+    assert_eq!(
+        mismatch["effects"][0]["text"],
+        "The milestone on PR #2 changed; refresh and try again"
+    );
+    drop(fresh);
+
+    // Rows missing from every cache refuse before any gh call.
+    let mut params = action_params(&fixture, "milestone", Some("pr-999"));
+    params["args"]["choice_id"] = json!(set_id);
+    let missing_row = github::execute("milestone", &params).unwrap();
+    assert_eq!(missing_row["effects"][0]["tone"], "warn");
+    assert_eq!(
+        missing_row["effects"][0]["text"],
+        "PR #999 is not in this repository's view; refresh and try again"
+    );
+    let mut params = action_params(&fixture, "milestone", Some("discussion-5"));
+    params["args"]["choice_id"] = json!(set_id);
+    let unknown_row = github::execute("milestone", &params).unwrap();
+    assert_eq!(unknown_row["effects"][0]["tone"], "error");
+    assert_eq!(unknown_row["effects"][0]["text"], "Unknown row");
+
+    // Host authentication is required.
+    let _auth = EnvGuard::set("FAKE_GH_AUTH_EXIT", "1");
+    let mut params = action_params(&fixture, "milestone", Some("pr-2"));
+    params["args"]["choice_id"] = json!(set_id);
+    let unauth = github::execute("milestone", &params).unwrap();
+    assert_eq!(effect_types(&unauth), ["notice"]);
+    assert_eq!(unauth["effects"][0]["tone"], "error");
+    assert_eq!(unauth["effects"][0]["text"], "Run `gh auth login`");
+    drop(_auth);
+
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert!(!log.contains("pr edit"), "{log}");
+    assert!(!log.contains("issue edit"), "{log}");
+
+    // An empty repository milestone list with no current milestone refuses
+    // with a warning; the picker offers no choices.
+    let milestones_file = fixture
+        .data_dir
+        .path()
+        .join("cache")
+        .join(format!("{}-milestones.json", repo_key("repo")));
+    fs::remove_file(&milestones_file).unwrap();
+    let _pr_no_milestones =
+        EnvGuard::set("FAKE_GH_PR_OUT", single_pr_with_people(2, &[], &[], None));
+    let _empty = EnvGuard::set("FAKE_GH_MILESTONES_OUT", "[]");
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let picker = milestone_action(row_by_id(&view, "pr-2"));
+    assert!(picker.get("choices").is_none(), "{picker}");
+    let _fresh = EnvGuard::set("FAKE_GH_VIEW_OUT", r#"{"milestone":null}"#);
+    let mut params = action_params(&fixture, "milestone", Some("pr-2"));
+    params["args"]["choice_id"] = json!(format!("s:{}", "0".repeat(16)));
+    let no_milestones = github::execute("milestone", &params).unwrap();
+    assert_eq!(no_milestones["effects"][0]["tone"], "warn");
+    assert_eq!(
+        no_milestones["effects"][0]["text"],
+        "This repository has no milestones"
+    );
+    let active_log = fs::read_to_string(&fixture.log).unwrap();
+    assert!(!active_log.contains("pr edit"), "{active_log}");
+}
+
+#[test]
+fn milestone_action_accepts_closed_rows_and_clears_item_milestone_missing_from_repo_list() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let _milestones = EnvGuard::set(
+        "FAKE_GH_MILESTONES_OUT",
+        r#"[{"title":"v1.0","state":"open"}]"#,
+    );
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", "[]");
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", "[]");
+    let _closed_pr = EnvGuard::set(
+        "FAKE_GH_CLOSED_PR_OUT",
+        single_pr_with_people(7, &[], &[], Some("mystery")),
+    );
+    let _closed_issue = EnvGuard::set("FAKE_GH_CLOSED_ISSUE_OUT", "[]");
+    let argv_out = fixture.data_dir.path().join("argv.out");
+    let _argv = EnvGuard::set("FAKE_GH_ARGV_OUT", argv_out.to_string_lossy().to_string());
+    let mut mode = action_params(&fixture, "mode", None);
+    mode["args"]["choice_id"] = json!("closed");
+    github::execute("mode", &mode).unwrap();
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let picker = milestone_action(row_by_id(&view, "pr-7"));
+    let offered: Vec<&str> = picker["choices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|choice| choice["label"].as_str().unwrap())
+        .collect();
+    assert_eq!(offered, ["mystery", "v1.0"]);
+    let clear = choice_by_label(picker, "mystery");
+    assert_eq!(clear["subtitle"], "current");
+    let fresh = EnvGuard::set("FAKE_GH_VIEW_OUT", r#"{"milestone":{"title":"mystery"}}"#);
+    let mut params = action_params(&fixture, "milestone", Some("pr-7"));
+    params["args"]["choice_id"] = clear["id"].clone();
+    fs::write(&argv_out, "").unwrap();
+    let result = github::execute("milestone", &params).unwrap();
+    assert_eq!(effect_types(&result), ["notice", "refresh"]);
+    assert_eq!(
+        result["effects"][0]["text"],
+        "Cleared milestone `mystery` from PR #7"
+    );
+    assert_eq!(
+        read_argv(&argv_out),
+        [
+            "pr",
+            "edit",
+            "7",
+            "--remove-milestone",
+            "--repo=github.com/owner/repo"
+        ]
+    );
+    drop(fresh);
+}
+
+#[test]
+fn milestone_action_refuses_when_candidate_or_fresh_fetch_fails() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let _pr = EnvGuard::set(
+        "FAKE_GH_PR_OUT",
+        single_pr_with_people(2, &[], &[], Some("legacy")),
+    );
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", "[]");
+
+    // Candidate fetch failure leaves rows usable; a current milestone is still
+    // offered for clearing, and sets still refuse with a redacted notice.
+    let argv_out = fixture.data_dir.path().join("argv.out");
+    let _argv = EnvGuard::set("FAKE_GH_ARGV_OUT", argv_out.to_string_lossy().to_string());
+    let _milestones_exit = EnvGuard::set("FAKE_GH_MILESTONES_EXIT", "1");
+    let _milestones_err = EnvGuard::set("FAKE_GH_MILESTONES_ERR", "denied ghp_MILESTONESECRET");
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    assert_eq!(row_by_id(&view, "pr-2")["title"], "#2 Single PR");
+    assert!(view["error_text"].is_null(), "{view}");
+    let picker = milestone_action(row_by_id(&view, "pr-2"));
+    let choices = picker["choices"].as_array().unwrap();
+    assert_eq!(choices.len(), 1);
+    assert_eq!(choices[0]["label"], "legacy");
+    assert_eq!(choices[0]["subtitle"], "current");
+    assert!(choices[0]["id"].as_str().unwrap().starts_with("c:"));
+    let clear_choice = choices[0]["id"].clone();
+    fs::write(&fixture.log, "").unwrap();
+    let fresh_empty = EnvGuard::set("FAKE_GH_VIEW_OUT", r#"{"milestone":null}"#);
+    let mut params = action_params(&fixture, "milestone", Some("pr-2"));
+    params["args"]["choice_id"] = json!(format!("s:{}", "0".repeat(16)));
+    let refused = github::execute("milestone", &params).unwrap();
+    assert_eq!(effect_types(&refused), ["notice"]);
+    assert_eq!(refused["effects"][0]["tone"], "error");
+    let text = refused["effects"][0]["text"].as_str().unwrap();
+    assert!(text.contains("Could not load milestones"), "{text}");
+    assert!(
+        !refused.to_string().contains("ghp_MILESTONESECRET"),
+        "{refused}"
+    );
+    drop(fresh_empty);
+
+    // Clearing resolves the title against the fresh item state, so it still
+    // succeeds while the candidate fetch is failing.
+    let fresh_legacy = EnvGuard::set("FAKE_GH_VIEW_OUT", r#"{"milestone":{"title":"legacy"}}"#);
+    let mut params = action_params(&fixture, "milestone", Some("pr-2"));
+    params["args"]["choice_id"] = clear_choice;
+    fs::write(&argv_out, "").unwrap();
+    let cleared = github::execute("milestone", &params).unwrap();
+    assert_eq!(effect_types(&cleared), ["notice", "refresh"]);
+    assert_eq!(cleared["effects"][0]["tone"], "ok");
+    assert_eq!(
+        cleared["effects"][0]["text"],
+        "Cleared milestone `legacy` from PR #2"
+    );
+    assert_eq!(
+        read_argv(&argv_out),
+        [
+            "pr",
+            "edit",
+            "2",
+            "--remove-milestone",
+            "--repo=github.com/owner/repo"
+        ]
+    );
+    drop(fresh_legacy);
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert!(!log.contains("--milestone"), "{log}");
+    drop(_milestones_exit);
+    drop(_milestones_err);
+
+    // A successful candidate fetch caches the list; fresh verification then
+    // fails with a redacted error.
+    let _milestones_out = EnvGuard::set(
+        "FAKE_GH_MILESTONES_OUT",
+        r#"[{"title":"v1.0","state":"open"}]"#,
+    );
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let picker = milestone_action(row_by_id(&view, "pr-2"));
+    let set_id = choice_by_label(picker, "v1.0")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let _view_exit = EnvGuard::set("FAKE_GH_VIEW_EXIT", "1");
+    let _view_err = EnvGuard::set("FAKE_GH_VIEW_ERR", "denied ghp_VIEWSECRET");
+    fs::write(&fixture.log, "").unwrap();
+    let mut params = action_params(&fixture, "milestone", Some("pr-2"));
+    params["args"]["choice_id"] = json!(set_id);
+    let refused = github::execute("milestone", &params).unwrap();
+    assert_eq!(effect_types(&refused), ["notice"]);
+    assert_eq!(refused["effects"][0]["tone"], "error");
+    assert_eq!(
+        refused["effects"][0]["text"],
+        "Could not verify the milestone on PR #2; try again"
+    );
+    assert!(!refused.to_string().contains("ghp_VIEWSECRET"), "{refused}");
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert!(!log.contains("pr edit"), "{log}");
+    drop(_view_exit);
+    drop(_view_err);
+
+    // Fresh verification slower than the 10 s cap refuses instead of
+    // spending the action budget.
+    let _slow = EnvGuard::set("FAKE_GH_VIEW_SLEEP", "11");
+    let started = std::time::Instant::now();
+    let mut params = action_params(&fixture, "milestone", Some("pr-2"));
+    params["args"]["choice_id"] = json!(set_id);
+    let slow = github::execute("milestone", &params).unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(13),
+        "fresh verify must be capped: {elapsed:?}"
+    );
+    assert_eq!(effect_types(&slow), ["notice"]);
+    assert_eq!(slow["effects"][0]["tone"], "error");
+    assert_eq!(
+        slow["effects"][0]["text"],
+        "Could not verify the milestone on PR #2; try again"
+    );
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert!(!log.contains("pr edit"), "{log}");
+}
+
+#[test]
+fn milestone_clears_fresh_title_with_leading_dash_without_candidates() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let _pr = EnvGuard::set(
+        "FAKE_GH_PR_OUT",
+        single_pr_with_people(2, &[], &[], Some("-dash")),
+    );
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", "[]");
+    let _milestones_exit = EnvGuard::set("FAKE_GH_MILESTONES_EXIT", "1");
+    let argv_out = fixture.data_dir.path().join("argv.out");
+    let _argv = EnvGuard::set("FAKE_GH_ARGV_OUT", argv_out.to_string_lossy().to_string());
+    let _fresh = EnvGuard::set("FAKE_GH_VIEW_OUT", r#"{"milestone":{"title":"-dash"}}"#);
+    github::view("github", &github_origin(&fixture)).unwrap();
+
+    let mut params = action_params(&fixture, "milestone", Some("pr-2"));
+    params["args"]["choice_id"] = json!(format!("c:{}", "b693fbbf1c05e454"));
+    fs::write(&argv_out, "").unwrap();
+    let cleared = github::execute("milestone", &params).unwrap();
+    assert_eq!(effect_types(&cleared), ["notice", "refresh"]);
+    assert_eq!(cleared["effects"][0]["tone"], "ok");
+    assert_eq!(
+        cleared["effects"][0]["text"],
+        "Cleared milestone `-dash` from PR #2"
+    );
+    assert_eq!(
+        read_argv(&argv_out),
+        [
+            "pr",
+            "edit",
+            "2",
+            "--remove-milestone",
+            "--repo=github.com/owner/repo"
+        ]
+    );
 }
 
 #[test]

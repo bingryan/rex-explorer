@@ -476,11 +476,12 @@ Result:
   even when rows are also returned.
 - Unknown JSON fields are ignored (forward compatibility).
 
-Host limits (truncated, never an error): 300 rows total across groups; 8
+Host limits (truncated, never an error): 300 rows total across groups; 10
 actions per row (and for the view toolbar); 12 badges per row; 300 characters
 for titles; 200 characters for every other string; ids at most 128 characters
 matching `[A-Za-z0-9._:-]`. Rows/groups/actions with invalid ids are dropped
-with a warning. All strings are sanitized by the host before rendering.
+with a warning. All strings are sanitized by the host before rendering. Hosts
+older than this change cap at 8 actions per row and drop the extra row actions.
 
 ### 13.3 Invoking an action
 

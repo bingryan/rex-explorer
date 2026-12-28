@@ -7,8 +7,9 @@
 //! the platform app-data directory.
 //!
 //! Lists, view rendering, and row actions (checkout, close, merge, reopen,
-//! comment, request review, labels) live here; `gh` and `git` are always
-//! invoked as argv (never through a shell) with bounded timeouts.
+//! comment, request review, labels, assignees, milestone) live here; `gh` and
+//! `git` are always invoked as argv (never through a shell) with bounded
+//! timeouts.
 
 use std::collections::HashMap;
 use std::io::{self, Write};
@@ -16,7 +17,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use rex_explorer_plugin_api::view::MAX_ACTION_CHOICES;
+use rex_explorer_plugin_api::view::{
+    MAX_ACTION_CHOICES, MAX_VIEW_BADGES_PER_ROW, MAX_VIEW_STRING_CHARS, MAX_VIEW_TITLE_CHARS,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -39,7 +42,7 @@ const AUTH_TIMEOUT: Duration = Duration::from_secs(4);
 const ACTION_TIMEOUT: Duration = Duration::from_secs(30);
 /// Fresh mergeability query budget before merging.
 const MERGE_VIEW_TIMEOUT: Duration = Duration::from_secs(10);
-/// Fresh item label query budget before a label edit.
+/// Fresh item query budget before a label, assignee, or milestone edit.
 const ITEM_VIEW_TIMEOUT: Duration = Duration::from_secs(10);
 const GIT_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -48,14 +51,100 @@ const AUTH_HINT: &str = "Run `gh auth login`";
 const NO_REPO_HINT: &str = "Open a terminal inside a GitHub repo";
 const NOT_GITHUB_HINT: &str = "Not a GitHub repository";
 
-const PR_JSON_FIELDS: &str = "number,title,author,headRefName,baseRefName,isDraft,reviewDecision,statusCheckRollup,labels,updatedAt,url,headRefOid,mergeable";
-const ISSUE_JSON_FIELDS: &str = "number,title,author,labels,assignees,updatedAt,url";
+const PR_JSON_FIELDS: &str = "number,title,author,headRefName,baseRefName,isDraft,reviewDecision,statusCheckRollup,labels,updatedAt,url,headRefOid,mergeable,assignees,milestone";
+const ISSUE_JSON_FIELDS: &str = "number,title,author,labels,assignees,updatedAt,url,milestone";
 const PR_STATUS_JQ: &str =
     "map(.statusCheckRollup = ([.statusCheckRollup[]? | {__typename, status, conclusion, state}]))";
 /// List output cap for large repositories (rollups on many PRs).
 const LIST_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
-/// Label list cache lifetime, matching the default view refresh interval.
-const LABELS_TTL_SECS: u64 = 120;
+/// Repository list cache lifetime (labels, assignees, milestones), matching
+/// the default view refresh interval.
+const LIST_TTL_SECS: u64 = 120;
+/// Whole `ui.get_view` serialized response budget, roughly 198 KB below the
+/// host's 1 MiB JSON-RPC line cap.
+const VIEW_RESPONSE_BUDGET_BYTES: usize = 850_000;
+/// Per-row allowance for fields other than action choices (initial allocation;
+/// the post-pass enforces the real serialized length).
+const ROW_OVERHEAD_BYTES: usize = 1_000;
+/// View-level allowance outside rows and action choices.
+const VIEW_OVERHEAD_BYTES: usize = 4_000;
+/// Choice ids carry a 64-bit digest (16 lowercase hex chars).
+const CHOICE_DIGEST_HEX_CHARS: usize = 16;
+
+/// Per-row byte pool split between the label, assignee, and milestone
+/// pickers, derived from the view's serialized response budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ChoiceBudget {
+    labels: usize,
+    assignees: usize,
+    milestones: usize,
+}
+
+impl ChoiceBudget {
+    fn for_rows(rows_planned: usize) -> Self {
+        let rows_planned = rows_planned.max(1);
+        let per_row = (VIEW_RESPONSE_BUDGET_BYTES - VIEW_OVERHEAD_BYTES)
+            .saturating_sub(rows_planned.saturating_mul(ROW_OVERHEAD_BYTES))
+            / rows_planned;
+        let labels = per_row * 50 / 100;
+        let assignees = per_row * 25 / 100;
+        let milestones = per_row.saturating_sub(labels).saturating_sub(assignees);
+        Self {
+            labels,
+            assignees,
+            milestones,
+        }
+    }
+}
+
+/// Repository picker sources and per-picker choice budgets for row assembly.
+#[derive(Clone, Copy)]
+struct ChoiceSources<'a> {
+    labels: Option<&'a [String]>,
+    assignees: Option<&'a [String]>,
+    milestones: Option<&'a [MilestoneOption]>,
+    budget: ChoiceBudget,
+}
+
+fn choice_serialized_cost(choice: &Value) -> usize {
+    serde_json::to_string(choice)
+        .map(|serialized| serialized.len())
+        .unwrap_or(0)
+        .saturating_add(1)
+}
+
+/// Appends `choice` unless its id repeats an earlier choice in this picker
+/// (deterministic collision guard). `budget: None` exempts current-state
+/// choices from the byte pool; `MAX_ACTION_CHOICES` always applies.
+fn push_picker_choice(
+    choices: &mut Vec<Value>,
+    seen_ids: &mut Vec<String>,
+    choice: Value,
+    used: &mut usize,
+    budget: Option<usize>,
+) -> bool {
+    if choices.len() >= MAX_ACTION_CHOICES {
+        return false;
+    }
+    let id = choice
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if seen_ids.iter().any(|seen| seen == &id) {
+        return true;
+    }
+    if let Some(budget) = budget {
+        let next = used.saturating_add(choice_serialized_cost(&choice));
+        if next > budget {
+            return false;
+        }
+        *used = next;
+    }
+    seen_ids.push(id);
+    choices.push(choice);
+    true
+}
 
 /// Declared contributions: v2 views only, no palette actions or facts.
 pub fn contributions() -> Value {
@@ -390,10 +479,46 @@ struct LabelsCache {
     labels: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct MilestoneOption {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    state: String,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct AssigneesCache {
+    #[serde(default)]
+    fetched_at: u64,
+    #[serde(default)]
+    assignees: Vec<String>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct MilestonesCache {
+    #[serde(default)]
+    fetched_at: u64,
+    #[serde(default)]
+    milestones: Vec<MilestoneOption>,
+}
+
 fn labels_cache_path(repo: &Repo) -> PathBuf {
     plugin_data_dir()
         .join("cache")
         .join(format!("{}-labels.json", repo_key(repo)))
+}
+
+fn assignees_cache_path(repo: &Repo) -> PathBuf {
+    plugin_data_dir()
+        .join("cache")
+        .join(format!("{}-assignees.json", repo_key(repo)))
+}
+
+fn milestones_cache_path(repo: &Repo) -> PathBuf {
+    plugin_data_dir()
+        .join("cache")
+        .join(format!("{}-milestones.json", repo_key(repo)))
 }
 
 fn unix_now() -> u64 {
@@ -418,7 +543,43 @@ fn save_labels_cache(repo: &Repo, labels: &[String]) {
 }
 
 fn labels_cache_is_fresh(cache: &LabelsCache) -> bool {
-    unix_now().saturating_sub(cache.fetched_at) < LABELS_TTL_SECS
+    unix_now().saturating_sub(cache.fetched_at) < LIST_TTL_SECS
+}
+
+fn load_assignees_cache(repo: &Repo) -> Option<AssigneesCache> {
+    read_json(&assignees_cache_path(repo)).and_then(|value| serde_json::from_value(value).ok())
+}
+
+fn save_assignees_cache(repo: &Repo, assignees: &[String]) {
+    let cache = AssigneesCache {
+        fetched_at: unix_now(),
+        assignees: assignees.to_vec(),
+    };
+    if let Ok(value) = serde_json::to_value(cache) {
+        let _ = write_json_atomic(&assignees_cache_path(repo), &value);
+    }
+}
+
+fn assignees_cache_is_fresh(cache: &AssigneesCache) -> bool {
+    unix_now().saturating_sub(cache.fetched_at) < LIST_TTL_SECS
+}
+
+fn load_milestones_cache(repo: &Repo) -> Option<MilestonesCache> {
+    read_json(&milestones_cache_path(repo)).and_then(|value| serde_json::from_value(value).ok())
+}
+
+fn save_milestones_cache(repo: &Repo, milestones: &[MilestoneOption]) {
+    let cache = MilestonesCache {
+        fetched_at: unix_now(),
+        milestones: milestones.to_vec(),
+    };
+    if let Ok(value) = serde_json::to_value(cache) {
+        let _ = write_json_atomic(&milestones_cache_path(repo), &value);
+    }
+}
+
+fn milestones_cache_is_fresh(cache: &MilestonesCache) -> bool {
+    unix_now().saturating_sub(cache.fetched_at) < LIST_TTL_SECS
 }
 
 fn valid_label_name(name: &str) -> bool {
@@ -427,6 +588,45 @@ fn valid_label_name(name: &str) -> bool {
         return false;
     }
     name.chars()
+        .all(|ch| ch != '\0' && !ch.is_control() && !is_format_char(ch))
+}
+
+/// GitHub login with an optional `[bot]` suffix: 1..=39 ASCII characters,
+/// base alphanumeric or `-`, no leading or trailing `-`, no `--`.
+fn valid_assignee_login(login: &str) -> bool {
+    let count = login.chars().count();
+    if !(1..=39).contains(&count) || !login.is_ascii() {
+        return false;
+    }
+    let base = login.strip_suffix("[bot]").unwrap_or(login).as_bytes();
+    if base.is_empty() || base[0] == b'-' || base[base.len() - 1] == b'-' {
+        return false;
+    }
+    let mut previous_hyphen = false;
+    for &byte in base {
+        if byte == b'-' {
+            if previous_hyphen {
+                return false;
+            }
+            previous_hyphen = true;
+        } else if byte.is_ascii_alphanumeric() {
+            previous_hyphen = false;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// Milestone title rules: 1..=256 characters, no leading `-`, no NUL,
+/// control (`Cc`), or format (`Cf`) characters.
+fn valid_milestone_title(title: &str) -> bool {
+    let count = title.chars().count();
+    if !(1..=256).contains(&count) || title.starts_with('-') {
+        return false;
+    }
+    title
+        .chars()
         .all(|ch| ch != '\0' && !ch.is_control() && !is_format_char(ch))
 }
 
@@ -458,38 +658,75 @@ fn is_format_char(ch: char) -> bool {
     )
 }
 
-/// Choice ids carry the confirm-implied direction (`a:` add, `r:` remove)
-/// plus a SHA-256 of the label name, so every label name (including 100-char
-/// unicode ones) stays inside the host's `[A-Za-z0-9._:-]{1,128}` view-id rule.
-fn encode_label_id(name: &str, on_item: bool) -> String {
-    let direction = if on_item { "r:" } else { "a:" };
-    format!("{direction}{}", sha256_hex(name.as_bytes()))
+/// 16-hex (64-bit) SHA-256 prefix of a choice value; choice ids are opaque
+/// one-shot picker tokens and are never persisted.
+fn choice_digest(value: &str) -> String {
+    let hash = sha256_hex(value.as_bytes());
+    hash[..CHOICE_DIGEST_HEX_CHARS].to_string()
 }
 
-/// Returns `(confirm_implied_remove, label_hash)`.
-fn decode_label_id(id: &str) -> Option<(bool, &str)> {
+fn choice_digest_matches(value: &str, digest: &str) -> bool {
+    if digest.len() != CHOICE_DIGEST_HEX_CHARS {
+        return false;
+    }
+    let hash = sha256_hex(value.as_bytes());
+    digest.eq_ignore_ascii_case(&hash[..CHOICE_DIGEST_HEX_CHARS])
+}
+
+/// Choice ids carry the confirm-implied direction (`a:` add, `r:` remove)
+/// plus a 64-bit SHA-256 prefix of the choice value, so every value
+/// (including long unicode names) stays inside the host's
+/// `[A-Za-z0-9._:-]{1,128}` view-id rule.
+fn encode_choice_id(name: &str, on_item: bool) -> String {
+    let direction = if on_item { "r:" } else { "a:" };
+    format!("{direction}{}", choice_digest(name))
+}
+
+fn decode_direction_digest<'a>(id: &'a str, add: &str, remove: &str) -> Option<(bool, &'a str)> {
     let (direction, digest) = id.split_once(':')?;
-    let removing = match direction {
-        "a" => false,
-        "r" => true,
-        _ => return None,
+    let removing = if direction == add {
+        false
+    } else if direction == remove {
+        true
+    } else {
+        return None;
     };
-    if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    if digest.len() != CHOICE_DIGEST_HEX_CHARS
+        || !digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
         return None;
     }
     Some((removing, digest))
 }
 
+/// Returns `(confirm_implied_remove, label_hash)`.
+fn decode_choice_id(id: &str) -> Option<(bool, &str)> {
+    decode_direction_digest(id, "a", "r")
+}
+
+/// Milestone choice ids carry `s:` (set) or `c:` (clear) plus a SHA-256 of
+/// the title, so long unicode titles stay valid host view ids.
+fn encode_milestone_id(title: &str, clearing: bool) -> String {
+    let direction = if clearing { "c:" } else { "s:" };
+    format!("{direction}{}", choice_digest(title))
+}
+
+/// Returns `(confirm_implied_clear, milestone_title_hash)`.
+fn decode_milestone_id(id: &str) -> Option<(bool, &str)> {
+    decode_direction_digest(id, "s", "c")
+}
+
 fn resolve_label_choice<'a>(id: &str, labels: &'a [String]) -> Result<(bool, &'a str), Value> {
-    let Some((removing, digest)) = decode_label_id(id) else {
+    let Some((removing, digest)) = decode_choice_id(id) else {
         return Err(notice_result(
             "Unknown label; reopen the label picker",
             "error",
         ));
     };
-    let Some(label) = labels.iter().find(|name| {
-        valid_label_name(name) && digest.eq_ignore_ascii_case(&sha256_hex(name.as_bytes()))
-    }) else {
+    let Some(label) = labels
+        .iter()
+        .find(|name| valid_label_name(name) && choice_digest_matches(name, digest))
+    else {
         return Err(notice_result(
             "That label is not in this repository's label list",
             "error",
@@ -975,6 +1212,127 @@ fn load_or_fetch_labels(
     Ok(labels)
 }
 
+fn fetch_assignees(
+    bin: &str,
+    repo: &Repo,
+    repo_root: Option<&Path>,
+    timeout: Duration,
+) -> Result<Vec<String>, GhError> {
+    if timeout.is_zero() {
+        return Err(GhError::Failed("gh timed out after 0s".into()));
+    }
+    let endpoint = format!("repos/{}/{}/assignees?per_page=100", repo.owner, repo.name);
+    let args: Vec<String> = [
+        "api".to_string(),
+        format!("--hostname={}", repo.host),
+        endpoint.clone(),
+    ]
+    .into_iter()
+    .collect();
+    let result = run_gh_with_cap(bin, &args, repo_root, timeout, LIST_CAPTURE_BYTES)?;
+    if result.stdout.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let raw: Vec<Value> = serde_json::from_str(&result.stdout).map_err(|error| {
+        GhError::Failed(format!("gh api {endpoint} returned invalid JSON: {error}"))
+    })?;
+    let mut assignees: Vec<String> = Vec::new();
+    for item in raw {
+        let Some(login) = item
+            .get("login")
+            .and_then(Value::as_str)
+            .or_else(|| item.as_str())
+        else {
+            continue;
+        };
+        if !valid_assignee_login(login)
+            || assignees
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(login))
+        {
+            continue;
+        }
+        assignees.push(login.to_string());
+    }
+    Ok(assignees)
+}
+
+fn load_or_fetch_assignees(
+    repo: &Repo,
+    repo_root: Option<&Path>,
+    timeout: Duration,
+) -> Result<Vec<String>, GhError> {
+    if let Some(cache) = load_assignees_cache(repo)
+        && assignees_cache_is_fresh(&cache)
+    {
+        return Ok(cache.assignees);
+    }
+    let assignees = fetch_assignees(&gh_bin(), repo, repo_root, timeout)?;
+    save_assignees_cache(repo, &assignees);
+    Ok(assignees)
+}
+
+fn fetch_milestones(
+    bin: &str,
+    repo: &Repo,
+    repo_root: Option<&Path>,
+    timeout: Duration,
+) -> Result<Vec<MilestoneOption>, GhError> {
+    if timeout.is_zero() {
+        return Err(GhError::Failed("gh timed out after 0s".into()));
+    }
+    let endpoint = format!(
+        "repos/{}/{}/milestones?state=all&per_page=100",
+        repo.owner, repo.name
+    );
+    let args: Vec<String> = [
+        "api".to_string(),
+        format!("--hostname={}", repo.host),
+        endpoint.clone(),
+    ]
+    .into_iter()
+    .collect();
+    let result = run_gh_with_cap(bin, &args, repo_root, timeout, LIST_CAPTURE_BYTES)?;
+    if result.stdout.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let raw: Vec<Value> = serde_json::from_str(&result.stdout).map_err(|error| {
+        GhError::Failed(format!("gh api {endpoint} returned invalid JSON: {error}"))
+    })?;
+    let mut milestones: Vec<MilestoneOption> = Vec::new();
+    for item in raw {
+        let Some(title) = item.get("title").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(state) = item.get("state").and_then(Value::as_str) else {
+            continue;
+        };
+        if !valid_milestone_title(title) || !matches!(state, "open" | "closed") {
+            continue;
+        }
+        milestones.push(MilestoneOption {
+            title: title.to_string(),
+            state: state.to_string(),
+        });
+    }
+    Ok(milestones)
+}
+
+fn load_or_fetch_milestones(
+    repo: &Repo,
+    repo_root: Option<&Path>,
+    timeout: Duration,
+) -> Result<Vec<MilestoneOption>, GhError> {
+    if let Some(cache) = load_milestones_cache(repo)
+        && milestones_cache_is_fresh(&cache)
+    {
+        return Ok(cache.milestones);
+    }
+    let milestones = fetch_milestones(&gh_bin(), repo, repo_root, timeout)?;
+    save_milestones_cache(repo, &milestones);
+    Ok(milestones)
+}
+
 fn list_args(kind: &str, repo: &Repo, mine: bool, closed: bool) -> Vec<String> {
     let mut args = vec![
         kind.to_string(),
@@ -1177,15 +1535,72 @@ fn labels(item: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn label_badges(labels: &[String]) -> Vec<Value> {
-    let mut badges: Vec<Value> = labels
+fn assignee_logins(item: &Value) -> Vec<String> {
+    let Some(items) = item.get("assignees").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut logins: Vec<String> = Vec::new();
+    for entry in items {
+        let Some(login) = entry
+            .get("login")
+            .and_then(Value::as_str)
+            .or_else(|| entry.as_str())
+        else {
+            continue;
+        };
+        if !valid_assignee_login(login)
+            || logins
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(login))
+        {
+            continue;
+        }
+        logins.push(login.to_string());
+    }
+    logins
+}
+
+fn item_milestone(item: &Value) -> Option<String> {
+    item.get("milestone")
+        .filter(|milestone| !milestone.is_null())
+        .and_then(|milestone| milestone.get("title"))
+        .and_then(Value::as_str)
+        .filter(|title| !title.is_empty())
+        .map(str::to_string)
+}
+
+fn milestone_badge(milestone: Option<&str>) -> Option<Value> {
+    milestone.map(|title| json!({ "text": format!("milestone: {title}"), "tone": "accent" }))
+}
+
+fn assignee_badges(assignees: &[String]) -> Vec<Value> {
+    let mut badges: Vec<Value> = assignees
         .iter()
         .take(3)
+        .map(|login| json!({ "text": format!("@{login}"), "tone": "accent" }))
+        .collect();
+    if assignees.len() > 3 {
+        badges.push(json!({
+            "text": format!("+{}", assignees.len() - 3),
+            "tone": "accent"
+        }));
+    }
+    badges
+}
+
+fn label_badges(labels: &[String], budget: usize) -> Vec<Value> {
+    if budget == 0 {
+        return Vec::new();
+    }
+    let names = 3.min(budget.saturating_sub(1));
+    let mut badges: Vec<Value> = labels
+        .iter()
+        .take(names)
         .map(|name| json!({ "text": name, "tone": "muted" }))
         .collect();
-    if labels.len() > 3 {
+    if labels.len() > names {
         badges.push(json!({
-            "text": format!("+{}", labels.len() - 3),
+            "text": format!("+{}", labels.len() - names),
             "tone": "muted"
         }));
     }
@@ -1406,12 +1821,110 @@ fn request_review_action(number: u64, title: &str) -> Value {
     })
 }
 
+fn truncate_view_string(text: &str) -> String {
+    if text.chars().count() <= MAX_VIEW_STRING_CHARS {
+        text.to_string()
+    } else {
+        text.chars().take(MAX_VIEW_STRING_CHARS).collect()
+    }
+}
+
+fn truncate_json_string(value: &mut Value, max: usize) {
+    let Some(text) = value.as_str() else {
+        return;
+    };
+    if text.chars().count() > max {
+        let truncated: String = text.chars().take(max).collect();
+        *value = json!(truncated);
+    }
+}
+
+fn truncate_field(object: &mut Value, key: &str, max: usize) {
+    if let Some(field) = object.get_mut(key) {
+        truncate_json_string(field, max);
+    }
+}
+
+fn truncate_confirm(confirm: &mut Value) {
+    truncate_field(confirm, "title", MAX_VIEW_TITLE_CHARS);
+    truncate_field(confirm, "detail", MAX_VIEW_STRING_CHARS);
+}
+
+fn sanitize_action_strings(action: &mut Value) {
+    truncate_field(action, "label", MAX_VIEW_STRING_CHARS);
+    truncate_field(action, "key", MAX_VIEW_STRING_CHARS);
+    if let Some(confirm) = action.get_mut("confirm") {
+        truncate_confirm(confirm);
+    }
+    if let Some(input) = action.get_mut("input") {
+        truncate_field(input, "prompt", MAX_VIEW_STRING_CHARS);
+        truncate_field(input, "default", MAX_VIEW_STRING_CHARS);
+    }
+    if let Some(choices) = action.get_mut("choices").and_then(Value::as_array_mut) {
+        for choice in choices {
+            truncate_field(choice, "label", MAX_VIEW_STRING_CHARS);
+            truncate_field(choice, "subtitle", MAX_VIEW_STRING_CHARS);
+            if let Some(confirm) = choice.get_mut("confirm") {
+                truncate_confirm(confirm);
+            }
+        }
+    }
+}
+
+/// Mirrors the host's `View::apply_limits` truncation on the assembled view
+/// before budgeting so non-choice strings cannot blow the response cap.
+fn sanitize_view_strings(mut view: Value) -> Value {
+    truncate_field(&mut view, "title", MAX_VIEW_TITLE_CHARS);
+    truncate_field(&mut view, "empty_text", MAX_VIEW_STRING_CHARS);
+    truncate_field(&mut view, "error_text", MAX_VIEW_STRING_CHARS);
+    if let Some(toolbar) = view.get_mut("toolbar").and_then(Value::as_array_mut) {
+        for action in toolbar {
+            sanitize_action_strings(action);
+        }
+    }
+    if let Some(groups) = view.get_mut("groups").and_then(Value::as_array_mut) {
+        for group in groups {
+            truncate_field(group, "title", MAX_VIEW_TITLE_CHARS);
+            let Some(rows) = group.get_mut("rows").and_then(Value::as_array_mut) else {
+                continue;
+            };
+            for row in rows {
+                truncate_field(row, "title", MAX_VIEW_TITLE_CHARS);
+                truncate_field(row, "subtitle", MAX_VIEW_STRING_CHARS);
+                if let Some(badges) = row.get_mut("badges").and_then(Value::as_array_mut) {
+                    badges.truncate(MAX_VIEW_BADGES_PER_ROW);
+                    for badge in badges {
+                        truncate_field(badge, "text", MAX_VIEW_STRING_CHARS);
+                    }
+                }
+                if let Some(actions) = row.get_mut("actions").and_then(Value::as_array_mut) {
+                    for action in actions {
+                        sanitize_action_strings(action);
+                    }
+                }
+            }
+        }
+    }
+    view
+}
+
+fn truncate_badge_texts(badges: &mut [Value]) {
+    for badge in badges {
+        if let Some(text) = badge.get("text").and_then(Value::as_str)
+            && text.chars().count() > MAX_VIEW_STRING_CHARS
+        {
+            let truncated: String = text.chars().take(MAX_VIEW_STRING_CHARS).collect();
+            badge["text"] = json!(truncated);
+        }
+    }
+}
+
 fn pr_row(
     pr: &Value,
     repo: &Repo,
     now: DateTime<Utc>,
     closed: bool,
-    repo_labels: Option<&[String]>,
+    sources: ChoiceSources<'_>,
 ) -> Option<(Value, String, String)> {
     let number = pr.get("number").and_then(Value::as_u64)?;
     let title = pr.get("title").and_then(Value::as_str).unwrap_or("");
@@ -1445,8 +1958,17 @@ fn pr_row(
     if pr.get("mergeable").and_then(Value::as_str) == Some("CONFLICTING") {
         badges.push(json!({ "text": "Conflicts", "tone": "error" }));
     }
+    let item_milestone = item_milestone(pr);
+    let item_assignees = assignee_logins(pr);
+    if let Some(badge) = milestone_badge(item_milestone.as_deref()) {
+        badges.push(badge);
+    }
+    badges.extend(assignee_badges(&item_assignees));
     let item_labels = labels(pr);
-    badges.extend(label_badges(&item_labels));
+    let label_budget = MAX_VIEW_BADGES_PER_ROW.saturating_sub(badges.len());
+    badges.extend(label_badges(&item_labels, label_budget));
+    truncate_badge_texts(&mut badges);
+    let subtitle = truncate_view_string(&subtitle_parts.join(" · "));
 
     let updated_at = updated.to_string();
     let mut actions = if closed {
@@ -1465,11 +1987,31 @@ fn pr_row(
             request_review_action(number, title),
         ]
     };
-    actions.push(labels_action("pr", number, &item_labels, repo_labels));
+    actions.push(labels_action(
+        "pr",
+        number,
+        &item_labels,
+        sources.labels,
+        sources.budget.labels,
+    ));
+    actions.push(assignees_action(
+        "pr",
+        number,
+        &item_assignees,
+        sources.assignees,
+        sources.budget.assignees,
+    ));
+    actions.push(milestone_action(
+        "pr",
+        number,
+        item_milestone.as_deref(),
+        sources.milestones,
+        sources.budget.milestones,
+    ));
     let row = json!({
         "id": format!("pr-{number}"),
         "title": format!("#{number} {title}"),
-        "subtitle": subtitle_parts.join(" · "),
+        "subtitle": subtitle,
         "badges": badges,
         "actions": actions
     });
@@ -1491,7 +2033,7 @@ fn issue_row(
     issue: &Value,
     now: DateTime<Utc>,
     closed: bool,
-    repo_labels: Option<&[String]>,
+    sources: ChoiceSources<'_>,
 ) -> Option<(Value, String)> {
     let number = issue.get("number").and_then(Value::as_u64)?;
     let title = issue.get("title").and_then(Value::as_str).unwrap_or("");
@@ -1501,8 +2043,18 @@ fn issue_row(
     if !age.is_empty() {
         subtitle_parts.push(age);
     }
+    let item_milestone = item_milestone(issue);
+    let item_assignees = assignee_logins(issue);
+    let mut badges: Vec<Value> = Vec::new();
+    if let Some(badge) = milestone_badge(item_milestone.as_deref()) {
+        badges.push(badge);
+    }
+    badges.extend(assignee_badges(&item_assignees));
     let item_labels = labels(issue);
-    let badges = label_badges(&item_labels);
+    let label_budget = MAX_VIEW_BADGES_PER_ROW.saturating_sub(badges.len());
+    badges.extend(label_badges(&item_labels, label_budget));
+    truncate_badge_texts(&mut badges);
+    let subtitle = truncate_view_string(&subtitle_parts.join(" · "));
     let mut actions = if closed {
         vec![
             open_action(),
@@ -1516,11 +2068,31 @@ fn issue_row(
             close_issue_action(number, title),
         ]
     };
-    actions.push(labels_action("issue", number, &item_labels, repo_labels));
+    actions.push(labels_action(
+        "issue",
+        number,
+        &item_labels,
+        sources.labels,
+        sources.budget.labels,
+    ));
+    actions.push(assignees_action(
+        "issue",
+        number,
+        &item_assignees,
+        sources.assignees,
+        sources.budget.assignees,
+    ));
+    actions.push(milestone_action(
+        "issue",
+        number,
+        item_milestone.as_deref(),
+        sources.milestones,
+        sources.budget.milestones,
+    ));
     let row = json!({
         "id": format!("issue-{number}"),
         "title": format!("#{number} {title}"),
-        "subtitle": subtitle_parts.join(" · "),
+        "subtitle": subtitle,
         "badges": badges,
         "actions": actions
     });
@@ -1531,11 +2103,11 @@ fn pr_groups(
     prs: &[Value],
     repo: &Repo,
     now: DateTime<Utc>,
-    repo_labels: Option<&[String]>,
+    sources: ChoiceSources<'_>,
 ) -> Vec<Value> {
     let mut buckets: HashMap<&'static str, Vec<(String, Value)>> = HashMap::new();
     for pr in prs {
-        if let Some((row, group, updated_at)) = pr_row(pr, repo, now, false, repo_labels) {
+        if let Some((row, group, updated_at)) = pr_row(pr, repo, now, false, sources) {
             let entry = match group.as_str() {
                 "changes-requested" => buckets.entry("changes-requested").or_default(),
                 "approved" => buckets.entry("approved").or_default(),
@@ -1567,12 +2139,12 @@ fn issue_groups(
     issues: &[Value],
     now: DateTime<Utc>,
     closed: bool,
-    repo_labels: Option<&[String]>,
+    sources: ChoiceSources<'_>,
 ) -> Vec<Value> {
     let mut rows: Vec<(String, Value)> = issues
         .iter()
         .filter_map(|issue| {
-            issue_row(issue, now, closed, repo_labels).map(|(row, updated)| (updated, row))
+            issue_row(issue, now, closed, sources).map(|(row, updated)| (updated, row))
         })
         .collect();
     rows.sort_by(|a, b| b.0.cmp(&a.0));
@@ -1593,13 +2165,13 @@ fn closed_groups(
     issues: &[Value],
     repo: &Repo,
     now: DateTime<Utc>,
-    repo_labels: Option<&[String]>,
+    sources: ChoiceSources<'_>,
 ) -> Vec<Value> {
     let mut groups = Vec::new();
     let mut pr_rows: Vec<(String, Value)> = prs
         .iter()
         .filter_map(|pr| {
-            pr_row(pr, repo, now, true, repo_labels).map(|(row, _, updated)| (updated, row))
+            pr_row(pr, repo, now, true, sources).map(|(row, _, updated)| (updated, row))
         })
         .collect();
     pr_rows.sort_by(|a, b| b.0.cmp(&a.0));
@@ -1611,13 +2183,159 @@ fn closed_groups(
             "rows": rows
         }));
     }
-    groups.extend(issue_groups(issues, now, true, repo_labels));
+    groups.extend(issue_groups(issues, now, true, sources));
     groups
 }
 
 /// `ui.get_view` for the `github` view.
 pub fn view(view_id: &str, params: &Value) -> Result<Value, (i64, String)> {
     view_before(view_id, params, Instant::now() + VIEW_DEADLINE)
+}
+
+fn view_serialized_len(view: &Value) -> usize {
+    serde_json::to_string(view)
+        .map(|serialized| serialized.len())
+        .unwrap_or(usize::MAX)
+}
+
+fn row_positions(view: &Value) -> Vec<(usize, usize)> {
+    let mut positions = Vec::new();
+    if let Some(groups) = view.get("groups").and_then(Value::as_array) {
+        for (group_index, group) in groups.iter().enumerate() {
+            if let Some(rows) = group.get("rows").and_then(Value::as_array) {
+                for row_index in 0..rows.len() {
+                    positions.push((group_index, row_index));
+                }
+            }
+        }
+    }
+    positions
+}
+
+/// Drops one trailing choice from `picker_id` on `row`, subtracting its
+/// serialized cost from the running length estimate.
+fn drop_trailing_choice(
+    row: &mut Value,
+    picker_id: &str,
+    require_non_current: bool,
+    estimate: &mut usize,
+) -> bool {
+    let Some(actions) = row.get_mut("actions").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let Some(action) = actions
+        .iter_mut()
+        .find(|action| action.get("id").and_then(Value::as_str) == Some(picker_id))
+    else {
+        return false;
+    };
+    let Some(choices) = action.get_mut("choices").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let index = if require_non_current {
+        choices
+            .iter()
+            .rposition(|choice| choice.get("subtitle").and_then(Value::as_str) != Some("current"))
+    } else if choices.is_empty() {
+        None
+    } else {
+        Some(choices.len() - 1)
+    };
+    let Some(index) = index else {
+        return false;
+    };
+    let only_choice = choices.len() == 1;
+    let serialized_len = serde_json::to_string(&choices[index])
+        .map(|serialized| serialized.len())
+        .unwrap_or(0);
+    let removed = choices.remove(index);
+    let cost = if only_choice {
+        // Pruning the empty array also removes `,"choices":[]`.
+        serialized_len.saturating_add(13)
+    } else {
+        choice_serialized_cost(&removed)
+    };
+    *estimate = estimate.saturating_sub(cost);
+    true
+}
+
+fn drop_round_robin_choices(
+    view: &mut Value,
+    positions: &[(usize, usize)],
+    require_non_current: bool,
+    estimate: &mut usize,
+) -> bool {
+    let mut any = false;
+    loop {
+        if *estimate <= VIEW_RESPONSE_BUDGET_BYTES {
+            return any;
+        }
+        let mut round_dropped = false;
+        for &(group_index, row_index) in positions.iter().rev() {
+            for picker in ["milestone", "assignees", "labels"] {
+                if *estimate <= VIEW_RESPONSE_BUDGET_BYTES {
+                    return any;
+                }
+                let row = &mut view["groups"][group_index]["rows"][row_index];
+                if drop_trailing_choice(row, picker, require_non_current, estimate) {
+                    round_dropped = true;
+                    any = true;
+                }
+            }
+        }
+        if !round_dropped {
+            return any;
+        }
+    }
+}
+
+fn prune_empty_choices(view: &mut Value) {
+    let Some(groups) = view.get_mut("groups").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for group in groups {
+        let Some(rows) = group.get_mut("rows").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for row in rows {
+            let Some(actions) = row.get_mut("actions").and_then(Value::as_array_mut) else {
+                continue;
+            };
+            for action in actions {
+                let empty = action
+                    .get("choices")
+                    .and_then(Value::as_array)
+                    .is_some_and(|choices| choices.is_empty());
+                if empty && let Some(object) = action.as_object_mut() {
+                    object.remove("choices");
+                }
+            }
+        }
+    }
+}
+
+/// Estimate-based pool allocation is only an initial guess; this post-pass
+/// enforces the real serialized response budget.
+fn enforce_view_budget(mut view: Value) -> Value {
+    prune_empty_choices(&mut view);
+    let mut len = view_serialized_len(&view);
+    while len > VIEW_RESPONSE_BUDGET_BYTES {
+        let positions = row_positions(&view);
+        let mut estimate = len;
+        // Pass A: trailing non-current choices only, rows reversed, pickers
+        // milestones -> assignees -> labels.
+        let mut dropped = drop_round_robin_choices(&mut view, &positions, true, &mut estimate);
+        // Pass B: only when no non-current choice remains anywhere.
+        if estimate > VIEW_RESPONSE_BUDGET_BYTES {
+            dropped |= drop_round_robin_choices(&mut view, &positions, false, &mut estimate);
+        }
+        prune_empty_choices(&mut view);
+        len = view_serialized_len(&view);
+        if !dropped {
+            break;
+        }
+    }
+    view
 }
 
 fn view_before(view_id: &str, params: &Value, deadline: Instant) -> Result<Value, (i64, String)> {
@@ -1732,19 +2450,33 @@ fn view_before(view_id: &str, params: &Value, deadline: Instant) -> Result<Value
     }
 
     let repo_labels = load_or_fetch_labels(&repo, root_path, remaining()).ok();
+    let repo_assignees = load_or_fetch_assignees(&repo, root_path, remaining()).ok();
+    let repo_milestones = load_or_fetch_milestones(&repo, root_path, remaining()).ok();
 
     let now = Utc::now();
+    let rows_planned = match settings.mode {
+        ViewMode::Prs => prs.len(),
+        ViewMode::Issues => issues.len(),
+        ViewMode::Closed => prs.len() + issues.len(),
+    }
+    .max(1);
+    let sources = ChoiceSources {
+        labels: repo_labels.as_deref(),
+        assignees: repo_assignees.as_deref(),
+        milestones: repo_milestones.as_deref(),
+        budget: ChoiceBudget::for_rows(rows_planned),
+    };
     let (groups, empty_text) = match settings.mode {
         ViewMode::Prs => (
-            pr_groups(&prs, &repo, now, repo_labels.as_deref()),
+            pr_groups(&prs, &repo, now, sources),
             "No pull requests".to_string(),
         ),
         ViewMode::Issues => (
-            issue_groups(&issues, now, false, repo_labels.as_deref()),
+            issue_groups(&issues, now, false, sources),
             "No issues".to_string(),
         ),
         ViewMode::Closed => (
-            closed_groups(&prs, &issues, &repo, now, repo_labels.as_deref()),
+            closed_groups(&prs, &issues, &repo, now, sources),
             "No closed pull requests or issues".to_string(),
         ),
     };
@@ -1753,7 +2485,7 @@ fn view_before(view_id: &str, params: &Value, deadline: Instant) -> Result<Value
     } else {
         Some(errors.join("; "))
     };
-    Ok(base_view(
+    let view = base_view(
         view_id,
         settings.mode,
         false,
@@ -1761,7 +2493,8 @@ fn view_before(view_id: &str, params: &Value, deadline: Instant) -> Result<Value
         Some(&empty_text),
         error_text.as_deref(),
         Some(&repo),
-    ))
+    );
+    Ok(enforce_view_budget(sanitize_view_strings(view)))
 }
 
 fn truncate_notice(text: &str) -> String {
@@ -2157,6 +2890,7 @@ fn labels_action(
     number: u64,
     item_labels: &[String],
     repo_labels: Option<&[String]>,
+    budget: usize,
 ) -> Value {
     let target = row_target(kind, number);
     let mut action = json!({
@@ -2175,36 +2909,194 @@ fn labels_action(
         })
         .collect();
     ordered.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-    let choices: Vec<Value> = ordered
-        .into_iter()
-        .take(MAX_ACTION_CHOICES)
-        .map(|(name, on_item)| {
-            let confirm_title = if on_item {
-                format!("Remove label `{name}` from {target}?")
-            } else {
-                format!("Add label `{name}` to {target}?")
-            };
-            let detail = if on_item {
-                "Removes the label on GitHub."
-            } else {
-                "Adds the label on GitHub."
-            };
-            let mut choice = json!({
-                "id": encode_label_id(name, on_item),
-                "label": name,
-                "confirm": {
-                    "title": confirm_title,
-                    "detail": detail,
-                    "danger": false
-                }
-            });
-            if on_item {
-                choice["subtitle"] = json!("current");
+    let mut choices: Vec<Value> = Vec::new();
+    let mut seen_ids: Vec<String> = Vec::new();
+    let mut used = 0usize;
+    for (name, on_item) in ordered {
+        let confirm_title = if on_item {
+            format!("Remove label `{name}` from {target}?")
+        } else {
+            format!("Add label `{name}` to {target}?")
+        };
+        let mut choice = json!({
+            "id": encode_choice_id(name, on_item),
+            "label": name,
+            "confirm": {
+                "title": confirm_title,
+                "danger": false
             }
-            choice
-        })
-        .collect();
-    action["choices"] = json!(choices);
+        });
+        if on_item {
+            choice["subtitle"] = json!("current");
+        }
+        // Current-state choices stay reachable regardless of the byte pool.
+        let pool = if on_item { None } else { Some(budget) };
+        if !push_picker_choice(&mut choices, &mut seen_ids, choice, &mut used, pool) {
+            break;
+        }
+    }
+    if !choices.is_empty() {
+        action["choices"] = json!(choices);
+    }
+    action
+}
+
+fn assignees_action(
+    kind: &str,
+    number: u64,
+    item_assignees: &[String],
+    repo_assignees: Option<&[String]>,
+    budget: usize,
+) -> Value {
+    let target = row_target(kind, number);
+    let mut action = json!({
+        "id": "assignees",
+        "label": format!("Assignees on {target}"),
+        "key": "A",
+    });
+    let mut seen: Vec<String> = Vec::new();
+    let mut current: Vec<&str> = Vec::new();
+    for login in item_assignees {
+        if !valid_assignee_login(login) {
+            continue;
+        }
+        let key = login.to_ascii_lowercase();
+        if seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        current.push(login.as_str());
+    }
+    let mut others: Vec<&str> = Vec::new();
+    if let Some(assignees) = repo_assignees {
+        for login in assignees {
+            if !valid_assignee_login(login) {
+                continue;
+            }
+            let key = login.to_ascii_lowercase();
+            if seen.contains(&key) {
+                continue;
+            }
+            seen.push(key);
+            others.push(login.as_str());
+        }
+    }
+    let sort_logins = |logins: &mut Vec<&str>| {
+        logins.sort_by(|a, b| {
+            a.to_ascii_lowercase()
+                .cmp(&b.to_ascii_lowercase())
+                .then_with(|| a.cmp(b))
+        });
+    };
+    sort_logins(&mut current);
+    sort_logins(&mut others);
+    let ordered = current
+        .into_iter()
+        .map(|login| (login, true))
+        .chain(others.into_iter().map(|login| (login, false)));
+    let mut choices: Vec<Value> = Vec::new();
+    let mut seen_ids: Vec<String> = Vec::new();
+    let mut used = 0usize;
+    for (login, on_item) in ordered {
+        let confirm_title = if on_item {
+            format!("Unassign {login} from {target}?")
+        } else {
+            format!("Assign {login} to {target}?")
+        };
+        let mut choice = json!({
+            "id": encode_choice_id(login, on_item),
+            "label": login,
+            "confirm": {
+                "title": confirm_title,
+                "danger": false
+            }
+        });
+        if on_item {
+            choice["subtitle"] = json!("current");
+        }
+        // Current-state choices stay reachable regardless of the byte pool.
+        let pool = if on_item { None } else { Some(budget) };
+        if !push_picker_choice(&mut choices, &mut seen_ids, choice, &mut used, pool) {
+            break;
+        }
+    }
+    if !choices.is_empty() {
+        action["choices"] = json!(choices);
+    }
+    action
+}
+
+fn milestone_action(
+    kind: &str,
+    number: u64,
+    current_milestone: Option<&str>,
+    repo_milestones: Option<&[MilestoneOption]>,
+    budget: usize,
+) -> Value {
+    let target = row_target(kind, number);
+    let mut action = json!({
+        "id": "milestone",
+        "label": format!("Milestone on {target}"),
+        "key": "i",
+    });
+    // The item's current milestone is offered verbatim (even a title the repo
+    // list rules would reject) so clearing stays reachable; it is never passed
+    // to `gh` when clearing.
+    let current = current_milestone;
+    let mut entries: Vec<(&str, bool)> = Vec::new();
+    if let Some(title) = current {
+        entries.push((title, true));
+    }
+    let mut open: Vec<&str> = Vec::new();
+    if let Some(milestones) = repo_milestones {
+        for milestone in milestones {
+            if milestone.state != "open" || !valid_milestone_title(&milestone.title) {
+                continue;
+            }
+            if current == Some(milestone.title.as_str()) {
+                continue;
+            }
+            if open.contains(&milestone.title.as_str()) {
+                continue;
+            }
+            open.push(milestone.title.as_str());
+        }
+    }
+    open.sort_by(|a, b| {
+        a.to_ascii_lowercase()
+            .cmp(&b.to_ascii_lowercase())
+            .then_with(|| a.cmp(b))
+    });
+    entries.extend(open.into_iter().map(|title| (title, false)));
+    let mut choices: Vec<Value> = Vec::new();
+    let mut seen_ids: Vec<String> = Vec::new();
+    let mut used = 0usize;
+    for (title, clearing) in entries {
+        let confirm_title = if clearing {
+            format!("Clear milestone `{title}` from {target}?")
+        } else {
+            format!("Set milestone `{title}` on {target}?")
+        };
+        let mut choice = json!({
+            "id": encode_milestone_id(title, clearing),
+            "label": title,
+            "confirm": {
+                "title": confirm_title,
+                "danger": false
+            }
+        });
+        if clearing {
+            choice["subtitle"] = json!("current");
+        }
+        // Current-state choices stay reachable regardless of the byte pool.
+        let pool = if clearing { None } else { Some(budget) };
+        if !push_picker_choice(&mut choices, &mut seen_ids, choice, &mut used, pool) {
+            break;
+        }
+    }
+    if !choices.is_empty() {
+        action["choices"] = json!(choices);
+    }
     action
 }
 
@@ -2571,6 +3463,290 @@ fn labels_row(params: &Value) -> Value {
     }
 }
 
+fn assignees_row(params: &Value) -> Value {
+    let (repo, kind, number) = match parse_action_row(params) {
+        Ok(parsed) => parsed,
+        Err(notice) => return notice,
+    };
+    if !cached_row_exists_any(&repo, kind, number) {
+        return row_not_in_view_notice(kind, number);
+    }
+    let root = action_repo_root(params);
+    if let Err(notice) = require_authenticated(&repo, root.as_deref()) {
+        return notice;
+    }
+    let Some(choice) = params
+        .get("args")
+        .and_then(|args| args.get("choice_id"))
+        .and_then(Value::as_str)
+    else {
+        return notice_result("Choose an assignee from the picker", "warn");
+    };
+    let Some((confirmed_remove, digest)) = decode_choice_id(choice) else {
+        return notice_result("Unknown assignee; reopen the picker", "error");
+    };
+    let target = row_target(kind, number);
+    let fresh = match fetch_item_assignees(&repo, root.as_deref(), kind, number) {
+        Ok(fresh) => fresh,
+        Err(GhError::Missing) => return notice_result(INSTALL_HINT, "error"),
+        Err(GhError::Failed(_)) => {
+            return notice_result(
+                &format!("Could not verify the assignees on {target}; try again"),
+                "error",
+            );
+        }
+    };
+    let digest_matches =
+        |login: &str| valid_assignee_login(login) && choice_digest_matches(login, digest);
+    let login = if confirmed_remove {
+        fresh
+            .iter()
+            .find(|login| digest_matches(login))
+            .cloned()
+            .or_else(|| {
+                // Best-effort candidate lookup only to recover the login for
+                // stale-picker or casing-drift notices.
+                load_or_fetch_assignees(&repo, root.as_deref(), VIEW_DEADLINE)
+                    .ok()
+                    .and_then(|candidates| {
+                        candidates.into_iter().find(|login| digest_matches(login))
+                    })
+            })
+    } else {
+        let candidates = match load_or_fetch_assignees(&repo, root.as_deref(), VIEW_DEADLINE) {
+            Ok(candidates) => candidates,
+            Err(GhError::Missing) => return notice_result(INSTALL_HINT, "error"),
+            Err(GhError::Failed(message)) => {
+                return notice_result(&format!("Could not load assignees: {message}"), "error");
+            }
+        };
+        candidates.into_iter().find(|login| digest_matches(login))
+    };
+    let Some(login) = login else {
+        if confirmed_remove {
+            return notice_result(
+                &format!("The assignees on {target} changed; refresh and try again"),
+                "warn",
+            );
+        }
+        return notice_result(
+            "That user is not in this repository's assignee list",
+            "error",
+        );
+    };
+    let currently_assigned = fresh
+        .iter()
+        .any(|existing| existing.eq_ignore_ascii_case(&login));
+    if currently_assigned != confirmed_remove {
+        return notice_result(
+            &format!("The assignees on {target} changed; refresh and try again"),
+            "warn",
+        );
+    }
+    let flag = if confirmed_remove {
+        "--remove-assignee"
+    } else {
+        "--add-assignee"
+    };
+    let args: Vec<String> = [
+        kind.to_string(),
+        "edit".to_string(),
+        number.to_string(),
+        flag.to_string(),
+        login.clone(),
+        format!("--repo={}", repo.slug()),
+    ]
+    .into_iter()
+    .collect();
+    match run_gh(&gh_bin(), &args, root.as_deref(), ACTION_TIMEOUT) {
+        Ok(_) => {
+            clear_cache(&repo);
+            let notice = if confirmed_remove {
+                format!("Unassigned {login} from {target}")
+            } else {
+                format!("Assigned {login} to {target}")
+            };
+            notice_and_refresh(&notice, "ok")
+        }
+        Err(GhError::Missing) => notice_result(INSTALL_HINT, "error"),
+        Err(GhError::Failed(message)) => {
+            notice_result(&format!("Assignee update failed: {message}"), "error")
+        }
+    }
+}
+
+/// Current assignees on the item, fetched fresh with a 10 s cap rather than
+/// trusting a row cache that may be stale or belong to another view mode.
+fn fetch_item_assignees(
+    repo: &Repo,
+    root: Option<&Path>,
+    kind: &str,
+    number: u64,
+) -> Result<Vec<String>, GhError> {
+    let args: Vec<String> = [
+        kind.to_string(),
+        "view".to_string(),
+        number.to_string(),
+        "--json".to_string(),
+        "assignees".to_string(),
+        format!("--repo={}", repo.slug()),
+    ]
+    .into_iter()
+    .collect();
+    let result = run_gh(&gh_bin(), &args, root, ITEM_VIEW_TIMEOUT)?;
+    let fresh: Value = serde_json::from_str(result.stdout.trim()).map_err(|error| {
+        GhError::Failed(format!("gh {kind} view returned invalid JSON: {error}"))
+    })?;
+    if !fresh.get("assignees").is_some_and(Value::is_array) {
+        return Err(GhError::Failed(format!(
+            "gh {kind} view returned no assignees"
+        )));
+    }
+    Ok(assignee_logins(&fresh))
+}
+
+fn milestone_row(params: &Value) -> Value {
+    let (repo, kind, number) = match parse_action_row(params) {
+        Ok(parsed) => parsed,
+        Err(notice) => return notice,
+    };
+    if !cached_row_exists_any(&repo, kind, number) {
+        return row_not_in_view_notice(kind, number);
+    }
+    let root = action_repo_root(params);
+    if let Err(notice) = require_authenticated(&repo, root.as_deref()) {
+        return notice;
+    }
+    let Some(choice) = params
+        .get("args")
+        .and_then(|args| args.get("choice_id"))
+        .and_then(Value::as_str)
+    else {
+        return notice_result("Choose a milestone from the picker", "warn");
+    };
+    let Some((confirmed_clear, digest)) = decode_milestone_id(choice) else {
+        return notice_result("Unknown milestone; reopen the picker", "error");
+    };
+    let target = row_target(kind, number);
+    let fresh = match fetch_item_milestone(&repo, root.as_deref(), kind, number) {
+        Ok(fresh) => fresh,
+        Err(GhError::Missing) => return notice_result(INSTALL_HINT, "error"),
+        Err(GhError::Failed(_)) => {
+            return notice_result(
+                &format!("Could not verify the milestone on {target}; try again"),
+                "error",
+            );
+        }
+    };
+    let title = if confirmed_clear {
+        let Some(fresh_title) = fresh.as_deref() else {
+            return notice_result(
+                &format!("The milestone on {target} changed; refresh and try again"),
+                "warn",
+            );
+        };
+        if !choice_digest_matches(fresh_title, digest) {
+            return notice_result(
+                &format!("The milestone on {target} changed; refresh and try again"),
+                "warn",
+            );
+        }
+        fresh_title.to_string()
+    } else {
+        let milestones = match load_or_fetch_milestones(&repo, root.as_deref(), VIEW_DEADLINE) {
+            Ok(milestones) => milestones,
+            Err(GhError::Missing) => return notice_result(INSTALL_HINT, "error"),
+            Err(GhError::Failed(message)) => {
+                return notice_result(&format!("Could not load milestones: {message}"), "error");
+            }
+        };
+        if milestones.is_empty() {
+            return notice_result("This repository has no milestones", "warn");
+        }
+        let Some(title) = milestones
+            .iter()
+            .map(|milestone| milestone.title.as_str())
+            .find(|title| valid_milestone_title(title) && choice_digest_matches(title, digest))
+        else {
+            return notice_result(
+                "That milestone is not in this repository's milestone list",
+                "error",
+            );
+        };
+        title.to_string()
+    };
+    if !confirmed_clear && fresh.as_deref() == Some(title.as_str()) {
+        return notice_result(
+            &format!("The milestone on {target} changed; refresh and try again"),
+            "warn",
+        );
+    }
+    let mut args: Vec<String> = [kind.to_string(), "edit".to_string(), number.to_string()]
+        .into_iter()
+        .collect();
+    if confirmed_clear {
+        args.push("--remove-milestone".to_string());
+    } else {
+        args.push("--milestone".to_string());
+        args.push(title.clone());
+    }
+    args.push(format!("--repo={}", repo.slug()));
+    match run_gh(&gh_bin(), &args, root.as_deref(), ACTION_TIMEOUT) {
+        Ok(_) => {
+            clear_cache(&repo);
+            let notice = if confirmed_clear {
+                format!("Cleared milestone `{title}` from {target}")
+            } else {
+                format!("Set milestone `{title}` on {target}")
+            };
+            notice_and_refresh(&notice, "ok")
+        }
+        Err(GhError::Missing) => notice_result(INSTALL_HINT, "error"),
+        Err(GhError::Failed(message)) => {
+            notice_result(&format!("Milestone update failed: {message}"), "error")
+        }
+    }
+}
+
+/// Current milestone on the item, fetched fresh with a 10 s cap rather than
+/// trusting a row cache that may be stale or belong to another view mode.
+fn fetch_item_milestone(
+    repo: &Repo,
+    root: Option<&Path>,
+    kind: &str,
+    number: u64,
+) -> Result<Option<String>, GhError> {
+    let args: Vec<String> = [
+        kind.to_string(),
+        "view".to_string(),
+        number.to_string(),
+        "--json".to_string(),
+        "milestone".to_string(),
+        format!("--repo={}", repo.slug()),
+    ]
+    .into_iter()
+    .collect();
+    let result = run_gh(&gh_bin(), &args, root, ITEM_VIEW_TIMEOUT)?;
+    let fresh: Value = serde_json::from_str(result.stdout.trim()).map_err(|error| {
+        GhError::Failed(format!("gh {kind} view returned invalid JSON: {error}"))
+    })?;
+    match fresh.get("milestone") {
+        None | Some(Value::Null) => Ok(None),
+        Some(milestone) => {
+            let Some(title) = milestone.get("title").and_then(Value::as_str) else {
+                return Err(GhError::Failed(format!(
+                    "gh {kind} view returned invalid milestone"
+                )));
+            };
+            if title.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(title.to_string()))
+            }
+        }
+    }
+}
+
 /// Current labels on the item, fetched fresh with a 10 s cap rather than
 /// trusting a row cache that may be stale or belong to another view mode.
 fn fetch_item_labels(
@@ -2759,6 +3935,8 @@ pub fn execute(command_id: &str, params: &Value) -> Result<Value, (i64, String)>
         "comment" => Ok(comment_row(params)),
         "review" => Ok(review_row(params)),
         "labels" => Ok(labels_row(params)),
+        "assignees" => Ok(assignees_row(params)),
+        "milestone" => Ok(milestone_row(params)),
         _ => Err((-32602, format!("unknown command: {command_id}"))),
     }
 }
@@ -2884,6 +4062,44 @@ mod tests {
     }
 
     #[test]
+    fn assignee_logins_and_milestone_titles_follow_rules() {
+        assert!(valid_assignee_login("alice"));
+        assert!(valid_assignee_login("dependabot[bot]"));
+        assert!(valid_assignee_login(&format!("{}[bot]", "a".repeat(34))));
+        assert!(!valid_assignee_login(""));
+        assert!(!valid_assignee_login("-leading"));
+        assert!(!valid_assignee_login("trailing-"));
+        assert!(!valid_assignee_login("two--hyphens"));
+        assert!(!valid_assignee_login(&"a".repeat(40)));
+        assert!(!valid_assignee_login("non-ascii-ü"));
+        assert!(!valid_assignee_login("[bot]"));
+        assert!(!valid_assignee_login("bad[bot]x"));
+        assert!(valid_milestone_title("v1.0"));
+        assert!(valid_milestone_title(&"a".repeat(256)));
+        assert!(!valid_milestone_title(&"a".repeat(257)));
+        assert!(!valid_milestone_title(""));
+        assert!(!valid_milestone_title("-leading"));
+        assert!(!valid_milestone_title("bell\u{0007}"));
+        assert!(!valid_milestone_title("zero\u{200B}width"));
+        assert!(!valid_milestone_title("nul\0"));
+        let item = json!({
+            "assignees": [
+                {"login": "alice"},
+                "bob",
+                {"login": "alice"},
+                {"login": "-bad"},
+                {"login": "carol"}
+            ],
+            "milestone": { "title": "v1.0" }
+        });
+        assert_eq!(assignee_logins(&item), ["alice", "bob", "carol"]);
+        assert_eq!(item_milestone(&item).as_deref(), Some("v1.0"));
+        assert_eq!(item_milestone(&json!({"milestone": null})), None);
+        assert_eq!(item_milestone(&json!({})), None);
+        assert_eq!(item_milestone(&json!({"milestone": {"title": ""}})), None);
+    }
+
+    #[test]
     fn label_names_follow_github_charset_rules() {
         assert!(valid_label_name("area: cli"));
         assert!(valid_label_name("日本語ラベル"));
@@ -2894,6 +4110,42 @@ mod tests {
         assert!(!valid_label_name("bell\u{0007}char"));
         assert!(!valid_label_name("zero\u{200B}width"));
         assert!(!valid_label_name("nul\0char"));
+    }
+
+    #[test]
+    fn choice_ids_use_short_digests_and_reject_other_lengths() {
+        let id = encode_choice_id("bug", false);
+        assert!(id.starts_with("a:"), "{id}");
+        assert_eq!(id.len(), 2 + CHOICE_DIGEST_HEX_CHARS, "{id}");
+        assert_eq!(decode_choice_id(&id), Some((false, &id[2..])));
+        let upper = format!("a:{}", id[2..].to_ascii_uppercase());
+        assert_eq!(decode_choice_id(&upper), Some((false, &upper[2..])));
+
+        let long = format!("a:{}", "0".repeat(64));
+        assert_eq!(decode_choice_id(&long), None);
+        assert_eq!(decode_choice_id("a:0123"), None);
+        assert_eq!(decode_choice_id("x:0123456789abcdef"), None);
+
+        let milestone = encode_milestone_id("v1.0", true);
+        assert!(milestone.starts_with("c:"), "{milestone}");
+        assert_eq!(milestone.len(), 2 + CHOICE_DIGEST_HEX_CHARS, "{milestone}");
+        assert_eq!(
+            decode_milestone_id(&milestone),
+            Some((true, &milestone[2..]))
+        );
+    }
+
+    #[test]
+    fn picker_collision_guard_skips_duplicate_choice_ids() {
+        let labels = vec!["bug".to_string(), "bug".to_string(), "docs".to_string()];
+        let action = labels_action("pr", 1, &[], Some(&labels), usize::MAX);
+        let offered: Vec<&str> = action["choices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|choice| choice["label"].as_str().unwrap())
+            .collect();
+        assert_eq!(offered, ["bug", "docs"]);
     }
 
     #[test]
@@ -3246,5 +4498,135 @@ exit 0
                 "{reopened}"
             );
         }
+    }
+
+    #[test]
+    fn choice_budgets_keep_current_state_choices() {
+        let labels = vec!["bug".to_string(), "docs".to_string()];
+        let repo_labels = vec!["bug".to_string(), "docs".to_string(), "help".to_string()];
+        let full = labels_action("pr", 1, &labels, Some(&repo_labels), usize::MAX);
+        let offered: Vec<&str> = full["choices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|choice| choice["label"].as_str().unwrap())
+            .collect();
+        assert_eq!(offered, ["bug", "docs", "help"]);
+        let tiny = labels_action("pr", 1, &labels, Some(&repo_labels), 0);
+        let choices = tiny["choices"].as_array().unwrap();
+        assert_eq!(choices.len(), 2);
+        assert_eq!(choices[0]["label"], "bug");
+        assert_eq!(choices[0]["subtitle"], "current");
+        assert_eq!(choices[1]["label"], "docs");
+        assert_eq!(choices[1]["subtitle"], "current");
+
+        let assignees = vec!["bob".to_string()];
+        let repo_assignees = vec!["alice".to_string(), "bob".to_string()];
+        let full = assignees_action("pr", 1, &assignees, Some(&repo_assignees), usize::MAX);
+        let offered: Vec<&str> = full["choices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|choice| choice["label"].as_str().unwrap())
+            .collect();
+        assert_eq!(offered, ["bob", "alice"]);
+        let tiny = assignees_action("pr", 1, &assignees, Some(&repo_assignees), 0);
+        let choices = tiny["choices"].as_array().unwrap();
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices[0]["label"], "bob");
+        assert_eq!(choices[0]["subtitle"], "current");
+
+        let milestones = vec![MilestoneOption {
+            title: "v1".into(),
+            state: "open".into(),
+        }];
+        let full = milestone_action("pr", 1, Some("legacy"), Some(&milestones), usize::MAX);
+        let offered: Vec<&str> = full["choices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|choice| choice["label"].as_str().unwrap())
+            .collect();
+        assert_eq!(offered, ["legacy", "v1"]);
+        let tiny = milestone_action("pr", 1, Some("legacy"), Some(&milestones), 0);
+        let choices = tiny["choices"].as_array().unwrap();
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices[0]["label"], "legacy");
+        assert_eq!(choices[0]["subtitle"], "current");
+    }
+
+    #[test]
+    fn single_choice_drop_does_not_cost_a_current_choice() {
+        let edge_choice = json!({
+            "id": "a:0123456789abcdef",
+            "label": "candidate",
+            "confirm": { "title": "Set it?", "danger": false }
+        });
+        let current_choice = json!({
+            "id": "r:fedcba9876543210",
+            "label": "current",
+            "subtitle": "current",
+            "confirm": { "title": "Unset it?", "danger": false }
+        });
+        let choice_len = serde_json::to_string(&edge_choice).unwrap().len();
+        let mut view = json!({
+            "id": "github",
+            "title": "",
+            "groups": [{
+                "id": "group",
+                "title": "Group",
+                "rows": [
+                    {
+                        "id": "row-edge",
+                        "title": "Edge",
+                        "actions": [{
+                            "id": "labels",
+                            "label": "Labels",
+                            "choices": [edge_choice]
+                        }]
+                    },
+                    {
+                        "id": "row-current",
+                        "title": "Current",
+                        "actions": [{
+                            "id": "labels",
+                            "label": "Labels",
+                            "choices": [current_choice]
+                        }]
+                    }
+                ]
+            }]
+        });
+        let target_len = VIEW_RESPONSE_BUDGET_BYTES + choice_len + 1;
+        let base_len = serde_json::to_string(&view).unwrap().len();
+        view["title"] = json!("p".repeat(target_len - base_len));
+        assert_eq!(serde_json::to_string(&view).unwrap().len(), target_len);
+        let bounded = enforce_view_budget(view);
+        let rows = bounded["groups"][0]["rows"].as_array().unwrap();
+        assert!(rows[0]["actions"][0].get("choices").is_none(), "{bounded}");
+        assert!(
+            rows[1]["actions"][0]["choices"].is_array(),
+            "dropping a lone edge choice overcharged the current choice: {bounded}"
+        );
+        assert!(serde_json::to_string(&bounded).unwrap().len() <= VIEW_RESPONSE_BUDGET_BYTES);
+    }
+
+    #[test]
+    fn label_badges_respect_the_row_badge_budget() {
+        let labels: Vec<String> = ["a", "b", "c", "d"]
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
+        let texts = |badges: Vec<Value>| -> Vec<String> {
+            badges
+                .iter()
+                .map(|badge| badge["text"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert!(label_badges(&labels, 0).is_empty());
+        assert_eq!(texts(label_badges(&labels, 1)), ["+4"]);
+        assert_eq!(texts(label_badges(&labels, 2)), ["a", "+3"]);
+        assert_eq!(texts(label_badges(&labels, 3)), ["a", "b", "+2"]);
+        assert_eq!(texts(label_badges(&labels, 4)), ["a", "b", "c", "+1"]);
     }
 }
