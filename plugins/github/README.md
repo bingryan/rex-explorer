@@ -97,8 +97,7 @@ Re-run `rex-explorer plugin install github` after an upgrade to get the newly bu
   Choosing a current assignee runs `gh pr edit <n> --remove-assignee <login>` / `gh
   issue edit <n> --remove-assignee <login>`; any other choice runs `--add-assignee
   <login>`. Each choice confirms with a non-danger `Assign <login> to PR #<n>?` /
-  `Unassign <login> from PR #<n>?` dialog (`Assigns the user on GitHub.` / `Removes the
-  assignee on GitHub.`). Before editing, the action re-fetches the item's current
+  `Unassign <login> from PR #<n>?` dialog (title only). Before editing, the action re-fetches the item's current
   assignees with `gh pr view <n> --json assignees` / `gh issue view <n> --json
   assignees` (10 s cap) and compares logins case-insensitively: a stale picker whose
   confirm direction no longer matches the fresh state refuses with `The assignees on PR
@@ -128,8 +127,7 @@ Re-run `rex-explorer plugin install github` after an upgrade to get the newly bu
   --repo=<slug>` (no value argument); any other choice runs `--milestone <title>` with
   the title (spaces allowed) as one argv element. Each choice confirms with a
   non-danger ``Set milestone `<title>` on PR #<n>?`` / ``Clear milestone `<title>` from
-  PR #<n>?`` dialog (`Sets the milestone on GitHub.` / `Clears the milestone on
-  GitHub.`). Before editing, the action re-fetches the item's milestone with `gh pr
+  PR #<n>?`` dialog (title only). Before editing, the action re-fetches the item's milestone with `gh pr
   view <n> --json milestone` / `gh issue view <n> --json milestone` (10 s cap): a stale
   picker whose direction no longer matches refuses with `The milestone on PR #<n>
   changed; refresh and try again`; a fetch failure refuses with `Could not verify the

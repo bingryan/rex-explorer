@@ -994,7 +994,7 @@ const LABEL_LIST_JSON: &str = r#"[
 
 /// A syntactically valid choice id whose hash matches no fetched label.
 fn label_choice_id(_name: &str) -> String {
-    format!("a:{}", "0".repeat(64))
+    format!("a:{}", "0".repeat(16))
 }
 
 fn labels_action(row: &Value) -> &Value {
@@ -3116,7 +3116,7 @@ fn view_bounds_large_closed_response_and_keeps_current_choices() {
     let view = github::view("github", &github_origin(&fixture)).unwrap();
     let serialized = serde_json::to_string(&view).unwrap();
     assert!(
-        serialized.len() <= 700_000,
+        serialized.len() <= 850_000,
         "serialized view exceeded budget: {}",
         serialized.len()
     );
@@ -3202,6 +3202,329 @@ fn view_bounds_large_closed_response_and_keeps_current_choices() {
     assert_eq!(
         offered,
         ["small-0", "small-1", "small-2", "small-3", "small-4"]
+    );
+}
+
+fn test_pr_value(
+    number: u64,
+    title: &str,
+    labels: &[&str],
+    assignees: &[&str],
+    milestone: Option<&str>,
+) -> Value {
+    json!({
+        "number": number,
+        "title": title,
+        "author": { "login": "alice" },
+        "headRefName": "feat/cjk",
+        "baseRefName": "main",
+        "isDraft": true,
+        "reviewDecision": "APPROVED",
+        "statusCheckRollup": [{ "conclusion": "SUCCESS", "status": "COMPLETED" }],
+        "labels": labels.iter().map(|name| json!({ "name": name })).collect::<Vec<_>>(),
+        "assignees": assignees.iter().map(|login| json!({ "login": login })).collect::<Vec<_>>(),
+        "milestone": milestone.map(|title| json!({ "title": title })).unwrap_or(Value::Null),
+        "updatedAt": ago_rfc3339(0, 1),
+        "url": format!("https://github.com/owner/repo/pull/{number}"),
+        "headRefOid": "abc123",
+        "mergeable": "CONFLICTING"
+    })
+}
+
+fn test_issue_value(
+    number: u64,
+    title: &str,
+    labels: &[&str],
+    assignees: &[&str],
+    milestone: Option<&str>,
+) -> Value {
+    json!({
+        "number": number,
+        "title": title,
+        "author": { "login": "erin" },
+        "labels": labels.iter().map(|name| json!({ "name": name })).collect::<Vec<_>>(),
+        "assignees": assignees.iter().map(|login| json!({ "login": login })).collect::<Vec<_>>(),
+        "milestone": milestone.map(|title| json!({ "title": title })).unwrap_or(Value::Null),
+        "updatedAt": ago_rfc3339(0, 2),
+        "url": format!("https://github.com/owner/repo/issues/{number}")
+    })
+}
+
+fn set_repo_people_lists(
+    labels: &[String],
+    assignees: &[String],
+    milestones: &[String],
+) -> Vec<EnvGuard> {
+    let label_values: Vec<Value> = labels.iter().map(|name| json!({ "name": name })).collect();
+    let assignee_values: Vec<Value> = assignees
+        .iter()
+        .map(|login| json!({ "login": login }))
+        .collect();
+    let milestone_values: Vec<Value> = milestones
+        .iter()
+        .map(|title| json!({ "title": title, "state": "open" }))
+        .collect();
+    vec![
+        EnvGuard::set("FAKE_GH_LABEL_OUT", Value::Array(label_values).to_string()),
+        EnvGuard::set(
+            "FAKE_GH_ASSIGNEES_OUT",
+            Value::Array(assignee_values).to_string(),
+        ),
+        EnvGuard::set(
+            "FAKE_GH_MILESTONES_OUT",
+            Value::Array(milestone_values).to_string(),
+        ),
+    ]
+}
+
+fn switch_mode(fixture: &Fixture, mode: &str) {
+    let mut params = action_params(fixture, "mode", None);
+    params["args"]["choice_id"] = json!(mode);
+    github::execute("mode", &params).unwrap();
+}
+
+fn assert_view_within_budget(view: &Value) {
+    let serialized = serde_json::to_string(view).unwrap();
+    assert!(
+        serialized.len() <= 850_000,
+        "serialized view exceeded budget: {}",
+        serialized.len()
+    );
+    assert!(serialized.len() < MAX_MESSAGE_BYTES, "{}", serialized.len());
+    for group in view["groups"].as_array().unwrap() {
+        for row in group["rows"].as_array().unwrap() {
+            for action in row["actions"].as_array().unwrap() {
+                if let Some(choices) = action.get("choices") {
+                    let choices = choices.as_array().unwrap();
+                    assert!(
+                        !choices.is_empty(),
+                        "empty choices array on {} action {}",
+                        row["id"],
+                        action["id"]
+                    );
+                    for choice in choices {
+                        let id = choice["id"].as_str().unwrap();
+                        assert!(is_valid_view_id(id), "invalid choice id {id}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn cjk_label_names(count: usize) -> Vec<String> {
+    (0..count)
+        .map(|index| format!("ラベル{index:02}{}", "界".repeat(60)))
+        .collect()
+}
+
+fn cjk_milestone_titles(count: usize) -> Vec<String> {
+    (0..count)
+        .map(|index| format!("マイルストーン{index:02}{}", "界".repeat(60)))
+        .collect()
+}
+
+fn plain_assignees(count: usize) -> Vec<String> {
+    (0..count).map(|index| format!("user-{index:02}")).collect()
+}
+
+fn worst_case_cjk_rows(
+    count: u64,
+    cjk_title: &str,
+    labels: &[String],
+    assignees: &[String],
+    milestones: &[String],
+) -> (Vec<Value>, Vec<Value>) {
+    let current_labels: Vec<&str> = labels.iter().take(3).map(String::as_str).collect();
+    let current_assignees: Vec<&str> = assignees.iter().take(2).map(String::as_str).collect();
+    let current_milestone = milestones.first().map(String::as_str);
+    let prs = (1..=count)
+        .map(|number| {
+            test_pr_value(
+                number,
+                cjk_title,
+                &current_labels,
+                &current_assignees,
+                current_milestone,
+            )
+        })
+        .collect();
+    let issues = (count + 1..=count * 2)
+        .map(|number| {
+            test_issue_value(
+                number,
+                cjk_title,
+                &current_labels,
+                &current_assignees,
+                current_milestone,
+            )
+        })
+        .collect();
+    (prs, issues)
+}
+
+#[test]
+fn view_bounds_worst_case_cjk_open_rows() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let title = "界".repeat(256);
+    let labels = cjk_label_names(50);
+    let assignees = plain_assignees(50);
+    let milestones = cjk_milestone_titles(30);
+    let (prs, _issues) = worst_case_cjk_rows(50, &title, &labels, &assignees, &milestones);
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", Value::Array(prs).to_string());
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", "[]");
+    let _lists = set_repo_people_lists(&labels, &assignees, &milestones);
+
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    assert_view_within_budget(&view);
+    let rows = view["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|group| group["rows"].as_array().unwrap())
+        .count();
+    assert_eq!(rows, 50);
+}
+
+#[test]
+fn view_bounds_worst_case_cjk_closed_rows() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let title = "界".repeat(256);
+    let labels = cjk_label_names(50);
+    let assignees = plain_assignees(50);
+    let milestones = cjk_milestone_titles(30);
+    let (prs, issues) = worst_case_cjk_rows(50, &title, &labels, &assignees, &milestones);
+    let _closed_pr = EnvGuard::set("FAKE_GH_CLOSED_PR_OUT", Value::Array(prs).to_string());
+    let _closed_issue = EnvGuard::set("FAKE_GH_CLOSED_ISSUE_OUT", Value::Array(issues).to_string());
+    let _lists = set_repo_people_lists(&labels, &assignees, &milestones);
+    switch_mode(&fixture, "closed");
+
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    assert_view_within_budget(&view);
+    let rows = view["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|group| group["rows"].as_array().unwrap())
+        .count();
+    assert_eq!(rows, 100);
+}
+
+#[test]
+fn hard_post_pass_bounds_underestimated_cjk_rows() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let cjk = "𠀀";
+    let title = cjk.repeat(256);
+    let labels: Vec<String> = (0..50)
+        .map(|index| format!("{index:02}{}", cjk.repeat(98)))
+        .collect();
+    let assignees = plain_assignees(50);
+    let milestones: Vec<String> = (0..30)
+        .map(|index| format!("{index:02}{}", cjk.repeat(190)))
+        .collect();
+    let (prs, issues) = worst_case_cjk_rows(50, &title, &labels, &assignees, &milestones);
+    let _closed_pr = EnvGuard::set("FAKE_GH_CLOSED_PR_OUT", Value::Array(prs).to_string());
+    let _closed_issue = EnvGuard::set("FAKE_GH_CLOSED_ISSUE_OUT", Value::Array(issues).to_string());
+    let _lists = set_repo_people_lists(&labels, &assignees, &milestones);
+    switch_mode(&fixture, "closed");
+
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    assert_view_within_budget(&view);
+    let rows: Vec<&Value> = view["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|group| group["rows"].as_array().unwrap())
+        .collect();
+    assert_eq!(rows.len(), 100);
+    assert!(
+        rows.iter()
+            .any(|row| labels_action(row).get("choices").is_some()
+                || assignees_action(row).get("choices").is_some()
+                || milestone_action(row).get("choices").is_some()),
+        "all choices were dropped"
+    );
+}
+
+#[test]
+fn current_cjk_milestone_stays_clearable_in_full_view() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let current_milestone = "𠀀".repeat(256);
+    let row_title = "終".repeat(80);
+    let _closed_pr = EnvGuard::set(
+        "FAKE_GH_CLOSED_PR_OUT",
+        Value::Array(
+            (1..=50)
+                .map(|number| test_pr_value(number, &row_title, &[], &[], Some(&current_milestone)))
+                .collect(),
+        )
+        .to_string(),
+    );
+    let _closed_issue = EnvGuard::set(
+        "FAKE_GH_CLOSED_ISSUE_OUT",
+        Value::Array(
+            (51..=100)
+                .map(|number| {
+                    test_issue_value(number, &row_title, &[], &[], Some(&current_milestone))
+                })
+                .collect(),
+        )
+        .to_string(),
+    );
+    let _milestones = EnvGuard::set(
+        "FAKE_GH_MILESTONES_OUT",
+        r#"[{"title":"next","state":"open"}]"#,
+    );
+    switch_mode(&fixture, "closed");
+
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let row = row_by_id(&view, "pr-1");
+    let picker = milestone_action(row);
+    let choices = picker["choices"].as_array().unwrap();
+    let clear_choice = choices
+        .iter()
+        .find(|choice| choice["subtitle"] == "current")
+        .unwrap_or_else(|| panic!("missing current milestone choice in {picker}"));
+    assert_eq!(clear_choice["label"], current_milestone);
+    let clear_id = clear_choice["id"].as_str().unwrap().to_string();
+    assert!(clear_id.starts_with("c:"), "{clear_id}");
+    let digest = &clear_id[2..];
+    assert_eq!(digest.len(), 16, "{clear_id}");
+    assert!(
+        digest.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "{clear_id}"
+    );
+
+    let argv_out = fixture.data_dir.path().join("argv.out");
+    let _argv = EnvGuard::set("FAKE_GH_ARGV_OUT", argv_out.to_string_lossy().to_string());
+    let _fresh = EnvGuard::set(
+        "FAKE_GH_VIEW_OUT",
+        json!({ "milestone": { "title": current_milestone } }).to_string(),
+    );
+    fs::write(&argv_out, "").unwrap();
+    let mut params = action_params(&fixture, "milestone", Some("pr-1"));
+    params["args"]["choice_id"] = json!(clear_id);
+    let cleared = github::execute("milestone", &params).unwrap();
+    assert_eq!(effect_types(&cleared), ["notice", "refresh"]);
+    assert_eq!(cleared["effects"][0]["tone"], "ok");
+    let expected_notice: String = format!("Cleared milestone `{current_milestone}` from PR #1")
+        .chars()
+        .take(180)
+        .collect();
+    assert_eq!(cleared["effects"][0]["text"], expected_notice);
+    assert_eq!(
+        read_argv(&argv_out),
+        [
+            "pr",
+            "edit",
+            "1",
+            "--remove-milestone",
+            "--repo=github.com/owner/repo"
+        ]
     );
 }
 
@@ -3403,16 +3726,8 @@ fn assignees_picker_orders_current_first_filters_invalid_and_caps_at_fifty() {
         "Unassign bob from PR #2?"
     );
     assert_eq!(
-        choice_by_label(picker, "bob")["confirm"]["detail"],
-        "Removes the assignee on GitHub."
-    );
-    assert_eq!(
         choice_by_label(picker, "alice")["confirm"]["title"],
         "Assign alice to PR #2?"
-    );
-    assert_eq!(
-        choice_by_label(picker, "alice")["confirm"]["detail"],
-        "Assigns the user on GitHub."
     );
     assert!(choice_by_label(picker, "alice")["subtitle"].is_null());
 }
@@ -3533,10 +3848,6 @@ fn assignees_action_adds_and_removes_on_prs_and_issues() {
     assert_eq!(
         remove_choice["confirm"]["title"],
         "Unassign alice from PR #2?"
-    );
-    assert_eq!(
-        remove_choice["confirm"]["detail"],
-        "Removes the assignee on GitHub."
     );
     let fresh = EnvGuard::set("FAKE_GH_VIEW_OUT", r#"{"assignees":[{"login":"Alice"}]}"#);
     let mut params = action_params(&fixture, "assignees", Some("pr-2"));
@@ -3680,7 +3991,7 @@ fn assignees_action_refuses_mismatch_free_text_uncached_and_unauthenticated() {
     }
     let fresh = EnvGuard::set("FAKE_GH_VIEW_OUT", r#"{"assignees":[]}"#);
     let mut params = action_params(&fixture, "assignees", Some("pr-2"));
-    params["args"]["choice_id"] = json!(format!("a:{}", "0".repeat(64)));
+    params["args"]["choice_id"] = json!(format!("a:{}", "0".repeat(16)));
     let unknown = github::execute("assignees", &params).unwrap();
     assert_eq!(unknown["effects"][0]["tone"], "error", "{unknown}");
     assert_eq!(
@@ -3851,7 +4162,7 @@ fn assignees_action_refuses_when_candidate_or_fresh_fetch_fails() {
     fs::write(&fixture.log, "").unwrap();
     let fresh_empty = EnvGuard::set("FAKE_GH_VIEW_OUT", r#"{"assignees":[]}"#);
     let mut params = action_params(&fixture, "assignees", Some("pr-2"));
-    params["args"]["choice_id"] = json!(format!("a:{}", "0".repeat(64)));
+    params["args"]["choice_id"] = json!(format!("a:{}", "0".repeat(16)));
     let refused = github::execute("assignees", &params).unwrap();
     assert_eq!(effect_types(&refused), ["notice"]);
     assert_eq!(refused["effects"][0]["tone"], "error");
@@ -4022,16 +4333,8 @@ fn milestone_picker_orders_current_first_excludes_closed_and_filters_invalid() {
         "Clear milestone `legacy` from PR #2?"
     );
     assert_eq!(
-        choice_by_label(picker, "legacy")["confirm"]["detail"],
-        "Clears the milestone on GitHub."
-    );
-    assert_eq!(
         choice_by_label(picker, "v1.0")["confirm"]["title"],
         "Set milestone `v1.0` on PR #2?"
-    );
-    assert_eq!(
-        choice_by_label(picker, "v1.0")["confirm"]["detail"],
-        "Sets the milestone on GitHub."
     );
     assert!(choice_by_label(picker, "v1.0")["subtitle"].is_null());
 
@@ -4289,7 +4592,7 @@ fn milestone_action_refuses_mismatch_free_text_uncached_and_unauthenticated() {
     }
     let fresh = EnvGuard::set("FAKE_GH_VIEW_OUT", r#"{"milestone":null}"#);
     let mut params = action_params(&fixture, "milestone", Some("pr-2"));
-    params["args"]["choice_id"] = json!(format!("s:{}", "0".repeat(64)));
+    params["args"]["choice_id"] = json!(format!("s:{}", "0".repeat(16)));
     let unknown = github::execute("milestone", &params).unwrap();
     assert_eq!(unknown["effects"][0]["tone"], "error", "{unknown}");
     assert_eq!(
@@ -4378,7 +4681,7 @@ fn milestone_action_refuses_mismatch_free_text_uncached_and_unauthenticated() {
     assert!(picker.get("choices").is_none(), "{picker}");
     let _fresh = EnvGuard::set("FAKE_GH_VIEW_OUT", r#"{"milestone":null}"#);
     let mut params = action_params(&fixture, "milestone", Some("pr-2"));
-    params["args"]["choice_id"] = json!(format!("s:{}", "0".repeat(64)));
+    params["args"]["choice_id"] = json!(format!("s:{}", "0".repeat(16)));
     let no_milestones = github::execute("milestone", &params).unwrap();
     assert_eq!(no_milestones["effects"][0]["tone"], "warn");
     assert_eq!(
@@ -4472,7 +4775,7 @@ fn milestone_action_refuses_when_candidate_or_fresh_fetch_fails() {
     fs::write(&fixture.log, "").unwrap();
     let fresh_empty = EnvGuard::set("FAKE_GH_VIEW_OUT", r#"{"milestone":null}"#);
     let mut params = action_params(&fixture, "milestone", Some("pr-2"));
-    params["args"]["choice_id"] = json!(format!("s:{}", "0".repeat(64)));
+    params["args"]["choice_id"] = json!(format!("s:{}", "0".repeat(16)));
     let refused = github::execute("milestone", &params).unwrap();
     assert_eq!(effect_types(&refused), ["notice"]);
     assert_eq!(refused["effects"][0]["tone"], "error");
@@ -4581,10 +4884,7 @@ fn milestone_clears_fresh_title_with_leading_dash_without_candidates() {
     github::view("github", &github_origin(&fixture)).unwrap();
 
     let mut params = action_params(&fixture, "milestone", Some("pr-2"));
-    params["args"]["choice_id"] = json!(format!(
-        "c:{}",
-        "b693fbbf1c05e454549b8a9b4c3df4b3bbd6f640f87bfbebc5d9fcf27905a363"
-    ));
+    params["args"]["choice_id"] = json!(format!("c:{}", "b693fbbf1c05e454"));
     fs::write(&argv_out, "").unwrap();
     let cleared = github::execute("milestone", &params).unwrap();
     assert_eq!(effect_types(&cleared), ["notice", "refresh"]);
