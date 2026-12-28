@@ -3521,6 +3521,172 @@ fn assert_row_string_caps(row: &Value) {
 }
 
 #[test]
+fn view_truncates_four_thousand_char_cjk_titles_open_rows() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let title = "界".repeat(4000);
+    let labels = cjk_label_names(50);
+    let assignees = plain_assignees(50);
+    let milestones = cjk_milestone_titles(30);
+    let prs: Vec<Value> = (1..=50)
+        .map(|number| test_pr_value(number, &title, &[], &[], None))
+        .collect();
+    let payload_file = fixture.data_dir.path().join("open-long-prs.json");
+    fs::write(&payload_file, Value::Array(prs).to_string()).unwrap();
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT_FILE", payload_file.to_str().unwrap());
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", "[]");
+    let _lists = set_repo_people_lists(&labels, &assignees, &milestones);
+
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    assert_view_within_budget(&view);
+    let rows: Vec<&Value> = view["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|group| group["rows"].as_array().unwrap())
+        .collect();
+    assert_eq!(rows.len(), 50);
+    for row in rows {
+        assert_row_string_caps(row);
+    }
+}
+
+#[test]
+fn view_truncates_long_cjk_fields_on_closed_rows() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let title = "界".repeat(4000);
+    let branch = "界".repeat(150);
+    let labels: Vec<String> = (0..50)
+        .map(|index| format!("label{index:02}{}", "界".repeat(60)))
+        .collect();
+    let assignees = plain_assignees(50);
+    let milestones = cjk_milestone_titles(30);
+    let row_labels: Vec<String> = (0..3)
+        .map(|index| format!("row{index}{}", "界".repeat(300)))
+        .collect();
+    let row_label_refs: Vec<&str> = row_labels.iter().map(String::as_str).collect();
+    let row_milestone = "界".repeat(400);
+    let prs: Vec<Value> = (1..=50)
+        .map(|number| {
+            let mut pr = test_pr_value(number, &title, &row_label_refs, &[], Some(&row_milestone));
+            pr["headRefName"] = json!(branch);
+            pr["baseRefName"] = json!(branch);
+            pr
+        })
+        .collect();
+    let issues: Vec<Value> = (51..=100)
+        .map(|number| test_issue_value(number, &title, &row_label_refs, &[], Some(&row_milestone)))
+        .collect();
+    let pr_file = fixture.data_dir.path().join("closed-long-prs.json");
+    let issue_file = fixture.data_dir.path().join("closed-long-issues.json");
+    fs::write(&pr_file, Value::Array(prs).to_string()).unwrap();
+    fs::write(&issue_file, Value::Array(issues).to_string()).unwrap();
+    let _closed_pr = EnvGuard::set("FAKE_GH_CLOSED_PR_OUT_FILE", pr_file.to_str().unwrap());
+    let _closed_issue = EnvGuard::set(
+        "FAKE_GH_CLOSED_ISSUE_OUT_FILE",
+        issue_file.to_str().unwrap(),
+    );
+    let _lists = set_repo_people_lists(&labels, &assignees, &milestones);
+    switch_mode(&fixture, "closed");
+
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    assert_view_within_budget(&view);
+    let rows: Vec<&Value> = view["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|group| group["rows"].as_array().unwrap())
+        .collect();
+    assert_eq!(rows.len(), 100);
+    for row in rows {
+        assert_row_string_caps(row);
+    }
+}
+
+#[test]
+fn sanitized_github_bounded_closed_rows_fit_without_choices() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let title = "界".repeat(256);
+    let branch = "界".repeat(150);
+    let labels: Vec<String> = (0..50)
+        .map(|index| format!("label-{index:02}{}", "界".repeat(90)))
+        .collect();
+    let assignees = plain_assignees(50);
+    let milestones: Vec<String> = (0..30)
+        .map(|index| format!("m{index:02}{}", "界".repeat(250)))
+        .collect();
+    let current_labels: Vec<&str> = labels.iter().take(3).map(String::as_str).collect();
+    let current_assignees: Vec<&str> = assignees.iter().take(2).map(String::as_str).collect();
+    let current_milestone = milestones[0].as_str();
+    let prs: Vec<Value> = (1..=50)
+        .map(|number| {
+            let mut pr = test_pr_value(
+                number,
+                &title,
+                &current_labels,
+                &current_assignees,
+                Some(current_milestone),
+            );
+            pr["headRefName"] = json!(branch);
+            pr["baseRefName"] = json!(branch);
+            pr
+        })
+        .collect();
+    let issues: Vec<Value> = (51..=100)
+        .map(|number| {
+            test_issue_value(
+                number,
+                &title,
+                &current_labels,
+                &current_assignees,
+                Some(current_milestone),
+            )
+        })
+        .collect();
+    let pr_file = fixture.data_dir.path().join("closed-bounded-prs.json");
+    let issue_file = fixture.data_dir.path().join("closed-bounded-issues.json");
+    fs::write(&pr_file, Value::Array(prs).to_string()).unwrap();
+    fs::write(&issue_file, Value::Array(issues).to_string()).unwrap();
+    let _closed_pr = EnvGuard::set("FAKE_GH_CLOSED_PR_OUT_FILE", pr_file.to_str().unwrap());
+    let _closed_issue = EnvGuard::set(
+        "FAKE_GH_CLOSED_ISSUE_OUT_FILE",
+        issue_file.to_str().unwrap(),
+    );
+    let _lists = set_repo_people_lists(&labels, &assignees, &milestones);
+    switch_mode(&fixture, "closed");
+
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    assert_view_within_budget(&view);
+    let rows: Vec<&Value> = view["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|group| group["rows"].as_array().unwrap())
+        .collect();
+    assert_eq!(rows.len(), 100);
+    for row in &rows {
+        assert_row_string_caps(row);
+    }
+    let mut raw = view.clone();
+    for group in raw["groups"].as_array_mut().unwrap() {
+        for row in group["rows"].as_array_mut().unwrap() {
+            for action in row["actions"].as_array_mut().unwrap() {
+                if let Some(object) = action.as_object_mut() {
+                    object.remove("choices");
+                }
+            }
+        }
+    }
+    let raw_len = serde_json::to_string(&raw).unwrap().len();
+    assert!(
+        raw_len <= 850_000,
+        "zero-choice rows exceeded budget: {raw_len}"
+    );
+}
+
+#[test]
 fn current_cjk_milestone_stays_clearable_in_full_view() {
     let _lock = env_lock();
     let fixture = fixture();
