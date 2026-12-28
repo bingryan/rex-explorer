@@ -14,7 +14,8 @@ import {
 import * as panelModule from './panel'
 import * as workerModule from '../worker/main'
 import { SNAPSHOT_DEBOUNCE_MS } from '../worker/main'
-import { formatTokens, type FleetSnapshot } from './types'
+import { sortAgents } from './sections'
+import { formatTokens, type FleetAgent, type FleetSnapshot } from './types'
 
 const NOW = 1_700_000_000_000
 
@@ -71,7 +72,7 @@ const agentsByWorkspace: Record<string, { agents: unknown[] }> = {
         title: 'No terminal agent',
         agent: 'codex',
         state: 'blocked',
-        stateStartedAt: NOW - 10_000,
+        stateStartedAt: NOW - 50_000,
         task: null
       },
       {
@@ -127,7 +128,7 @@ const sessionList = {
       running: false
     }
   ],
-  truncated: false
+  truncated: true
 }
 
 const busyResults: Record<string, unknown> = {
@@ -226,13 +227,14 @@ test('renders workspaces, agents and history with state badges and disabled rows
   assert.equal(orphan.disabled, true)
   assert.ok(view.find({ text: /12 msgs · 1\.2k/ }))
   assert.equal(badgeTone(view, 'running'), 'accent')
+  assert.ok(view.find({ text: '+more in Orca' }), 'history truncation line rendered')
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
 })
 
 test('sorts agents with needs-attention first and done last', async () => {
   const { view } = await mountFleet({ results: busyResults })
-  const titles = ['No terminal agent', 'Waiting agent', 'Claude work', 'Done agent']
+  const titles = ['No terminal agent', 'Claude work', 'Done agent', 'Waiting agent']
   const tree = JSON.stringify(view.tree())
   const order = titles.map((title) => tree.indexOf(title))
   assert.ok(order.every((index) => index >= 0), 'all agent rows rendered')
@@ -240,6 +242,56 @@ test('sorts agents with needs-attention first and done last', async () => {
     [...order].sort((a, b) => a - b),
     order
   )
+})
+
+test('sortAgents groups by workspace and ranks attention before newer work', () => {
+  const base = { workspaceName: '', agent: 'claude', taskTitle: null }
+  const agents: FleetAgent[] = [
+    {
+      ...base,
+      workspaceId: 'a',
+      terminalId: '1',
+      title: 'A working',
+      state: 'working',
+      stateStartedAt: 300
+    },
+    {
+      ...base,
+      workspaceId: 'b',
+      terminalId: '2',
+      title: 'B done',
+      state: 'done',
+      stateStartedAt: 400
+    },
+    {
+      ...base,
+      workspaceId: 'a',
+      terminalId: null,
+      title: 'A blocked',
+      state: 'blocked',
+      stateStartedAt: 100
+    },
+    {
+      ...base,
+      workspaceId: 'b',
+      terminalId: '3',
+      title: 'B waiting',
+      state: 'waiting',
+      stateStartedAt: 200
+    }
+  ]
+  const sorted = sortAgents(agents)
+  assert.deepEqual(
+    sorted.map((agent) => agent.title),
+    ['A blocked', 'A working', 'B waiting', 'B done']
+  )
+  const runs: string[] = []
+  for (const agent of sorted) {
+    if (runs[runs.length - 1] !== agent.workspaceId) {
+      runs.push(agent.workspaceId)
+    }
+  }
+  assert.deepEqual(runs, ['a', 'b'], 'each workspace appears in exactly one run')
 })
 
 test('row presses pass ids to the host handlers', async () => {
@@ -282,6 +334,7 @@ test('fleet.updated posts re-render the panel', async () => {
     sessions: [],
     workspacesTruncated: false,
     agentsTruncated: false,
+    sessionsTruncated: false,
     fetchedAt: NOW + 1000
   }
 
@@ -307,6 +360,48 @@ test('workspace.list failure shows an error Callout and Retry reloads', async ()
   await view.press({ text: 'Retry' })
   assert.ok(view.find({ label: 'rex-explorer' }), 'workspace rendered after retry')
   assert.equal(view.find({ text: /action_failed/ }), null)
+})
+
+test('action failure shows Action failed and Retry re-runs the action', async () => {
+  const { view, workerHost } = await mountFleet({
+    results: {
+      ...busyResults,
+      'workspace.open': () => {
+        throw hostError('action_failed', 'cannot open')
+      }
+    }
+  })
+
+  await view.press({ label: 'rex-explorer' })
+  assert.ok(view.find({ text: /action_failed/ }), 'action error shown')
+  assert.match(JSON.stringify(view.tree()), /"title":"Action failed"/)
+  assert.equal(workerHost.callsOf('workspace.open').length, 1)
+
+  workerHost.respond('workspace.open', { opened: true })
+  await view.press({ text: 'Retry' })
+  assert.equal(view.find({ text: /action_failed/ }), null, 'error clears after retry')
+  assert.equal(workerHost.callsOf('workspace.open').length, 2)
+  assert.deepEqual(view.refusals, [])
+})
+
+test('partial fleet shows some agents unavailable at the end of Agents', async () => {
+  const { view } = await mountFleet({
+    results: {
+      ...busyResults,
+      'agents.list': (params: { workspaceId?: string } = {}) => {
+        if (params.workspaceId === 'ws-1') {
+          throw hostError('action_failed', 'agent list failed')
+        }
+        return agentsByWorkspace[params.workspaceId ?? ''] ?? { agents: [] }
+      }
+    }
+  })
+
+  assert.ok(view.find({ label: 'Waiting agent' }), 'other workspace agents stay')
+  assert.ok(view.find({ text: 'some agents unavailable' }), 'partial notice rendered')
+  assert.equal(view.find({ text: /action_failed/ }), null)
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
 })
 
 test('empty fleet shows the empty state', async () => {
@@ -370,6 +465,7 @@ test('worker snapshot fans out workspace, agent and session reads', async () => 
   })
   assert.equal(snapshot.workspacesTruncated, false)
   assert.equal(snapshot.agentsTruncated, false)
+  assert.equal(snapshot.sessionsTruncated, true)
   assert.equal(snapshot.partial, undefined)
   assert.deepEqual(host.callsOf('workspace.list'), [{ includeStatus: true }])
   assert.equal(host.callsOf('agents.list').length, 2)

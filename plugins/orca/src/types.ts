@@ -49,6 +49,7 @@ export type FleetSnapshot = {
   sessions: FleetSession[]
   workspacesTruncated: boolean
   agentsTruncated: boolean
+  sessionsTruncated: boolean
   partial?: true
   fetchedAt: number
 }

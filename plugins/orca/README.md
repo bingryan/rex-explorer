@@ -47,8 +47,8 @@ on demand and debounced (~500 ms) after workspace and agent events.
 Run from the repository root (the manifest lives at `orca-plugin.json`):
 
 ```sh
-orca plugin types .             # writes .orca/types (committed; extends by plugins/orca/tsconfig.json)
-npx tsc -p plugins/orca         # type check panel, worker and tests
+scripts/orca-types.sh           # regenerates .orca/types (committed) and repairs .orca/.gitignore
+npx -y -p typescript@5 tsc -p plugins/orca  # type check panel, worker and tests
 orca plugin test .              # panel + worker tests (orca/testing)
 orca plugin check .             # renders the panel scenarios without runtime errors
 orca plugin dev watch .         # load as a development plugin (needs approval in Orca), stream logs/reloads

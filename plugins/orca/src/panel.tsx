@@ -22,6 +22,15 @@ import type { FleetSnapshot } from './types'
 const snapshot = atom<FleetSnapshot | null>('fleet.snapshot', null)
 const loading = atom(false)
 const error = atom<string | null>(null)
+const errorScope = atom<'snapshot' | 'action' | null>('fleet.errorScope', null, {
+  persist: 'memory'
+})
+const failedAction = atom<FleetAction | null>('fleet.failedAction', null, { persist: 'memory' })
+
+type FleetAction =
+  | { kind: 'openWorkspace'; workspaceId: string }
+  | { kind: 'focusTerminal'; terminalId: string }
+  | { kind: 'resumeSession'; workspaceId: string; agent: string; sessionId: string }
 
 const workspacesOpen = atom('fleet.workspacesOpen', true, { persist: 'plugin' })
 const agentsOpen = atom('fleet.agentsOpen', true, { persist: 'plugin' })
@@ -48,22 +57,46 @@ async function refresh(): Promise<void> {
   refreshInFlight = true
   set(loading, true)
   set(error, null)
+  set(errorScope, null)
+  set(failedAction, null)
   try {
     const next = await plugin.request('fleet.snapshot', {})
     set(snapshot, next)
   } catch (cause) {
     set(error, errorCode(cause))
+    set(errorScope, 'snapshot')
   } finally {
     refreshInFlight = false
     set(loading, false)
   }
 }
 
-function runAction(action: Promise<unknown>): Promise<void> {
-  return action.then(
-    () => undefined,
+function actionRequest(action: FleetAction): Promise<unknown> {
+  switch (action.kind) {
+    case 'openWorkspace':
+      return plugin.request('fleet.openWorkspace', { workspaceId: action.workspaceId })
+    case 'focusTerminal':
+      return plugin.request('fleet.focusTerminal', { terminalId: action.terminalId })
+    case 'resumeSession':
+      return plugin.request('fleet.resumeSession', {
+        workspaceId: action.workspaceId,
+        agent: action.agent,
+        sessionId: action.sessionId
+      })
+  }
+}
+
+function runAction(action: FleetAction): Promise<void> {
+  return actionRequest(action).then(
+    () => {
+      set(error, null)
+      set(errorScope, null)
+      set(failedAction, null)
+    },
     (cause: unknown) => {
       set(error, errorCode(cause))
+      set(errorScope, 'action')
+      set(failedAction, action)
     }
   )
 }
@@ -74,6 +107,8 @@ export function setup(ctx: PanelContext): void {
     plugin.on('fleet.updated', ({ snapshot: next }) => {
       set(snapshot, next)
       set(error, null)
+      set(errorScope, null)
+      set(failedAction, null)
       set(loading, false)
     })
   )
@@ -84,6 +119,8 @@ export default function Panel() {
   const data = read(snapshot)
   const busy = read(loading)
   const failure = read(error)
+  const failureScope = read(errorScope)
+  const pendingAction = read(failedAction)
   const workspaces = data?.workspaces ?? []
   const agents = data?.agents ?? []
   const sessions = data?.sessions ?? []
@@ -107,7 +144,11 @@ export default function Panel() {
       </Row>
 
       {failure ? (
-        <Callout tone="danger" title="Fleet error" icon="warning">
+        <Callout
+          tone="danger"
+          title={failureScope === 'action' ? 'Action failed' : 'Fleet error'}
+          icon="warning"
+        >
           <Stack gap="xs">
             <Text>{failure}</Text>
             <Row>
@@ -115,7 +156,13 @@ export default function Panel() {
                 size="sm"
                 variant="outline"
                 disabled={busy}
-                onPress={() => refresh()}
+                onPress={() => {
+                  if (failureScope === 'action' && pendingAction) {
+                    void runAction(pendingAction)
+                  } else {
+                    void refresh()
+                  }
+                }}
               >
                 Retry
               </Button>
@@ -137,12 +184,11 @@ export default function Panel() {
             {sessions.length > 0 ? (
               <HistorySection
                 sessions={sessions}
+                truncated={data.sessionsTruncated}
                 open={read(historyOpen)}
                 onToggle={(open) => set(historyOpen, open)}
                 onResume={(workspaceId, agent, sessionId) =>
-                  runAction(
-                    plugin.request('fleet.resumeSession', { workspaceId, agent, sessionId })
-                  )
+                  runAction({ kind: 'resumeSession', workspaceId, agent, sessionId })
                 }
               />
             ) : null}
@@ -155,26 +201,26 @@ export default function Panel() {
               open={read(workspacesOpen)}
               onToggle={(open) => set(workspacesOpen, open)}
               onOpen={(workspaceId) =>
-                runAction(plugin.request('fleet.openWorkspace', { workspaceId }))
+                runAction({ kind: 'openWorkspace', workspaceId })
               }
             />
             <AgentSection
               agents={agents}
               truncated={data.agentsTruncated}
+              partial={data.partial === true}
               open={read(agentsOpen)}
               onToggle={(open) => set(agentsOpen, open)}
               onFocus={(terminalId) =>
-                runAction(plugin.request('fleet.focusTerminal', { terminalId }))
+                runAction({ kind: 'focusTerminal', terminalId })
               }
             />
             <HistorySection
               sessions={sessions}
+              truncated={data.sessionsTruncated}
               open={read(historyOpen)}
               onToggle={(open) => set(historyOpen, open)}
               onResume={(workspaceId, agent, sessionId) =>
-                runAction(
-                  plugin.request('fleet.resumeSession', { workspaceId, agent, sessionId })
-                )
+                runAction({ kind: 'resumeSession', workspaceId, agent, sessionId })
               }
             />
           </>

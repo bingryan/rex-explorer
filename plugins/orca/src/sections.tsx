@@ -117,25 +117,53 @@ export function WorkspaceSection({
 export type AgentSectionProps = {
   agents: readonly FleetAgent[]
   truncated: boolean
+  partial: boolean
   open: boolean
   onToggle: (open: boolean) => void
   onFocus: (terminalId: string) => Promise<void>
 }
 
+function agentUrgency(state: FleetAgentState): number {
+  if (state === 'blocked' || state === 'waiting') {
+    return 0
+  }
+  if (state === 'working') {
+    return 1
+  }
+  return 2
+}
+
 export function sortAgents(agents: readonly FleetAgent[]): FleetAgent[] {
-  return [...agents].sort((left, right) => {
-    const urgency =
-      (left.state === 'done' ? 1 : 0) - (right.state === 'done' ? 1 : 0)
-    if (urgency !== 0) {
-      return urgency
+  // Workspace-major: groups keep first-seen order (the snapshot's workspace
+  // order), then each group ranks needs-attention first, working next, done
+  // last, newest state first.
+  const groups = new Map<string, FleetAgent[]>()
+  for (const agent of agents) {
+    const group = groups.get(agent.workspaceId)
+    if (group) {
+      group.push(agent)
+    } else {
+      groups.set(agent.workspaceId, [agent])
     }
-    return right.stateStartedAt - left.stateStartedAt
-  })
+  }
+  const sorted: FleetAgent[] = []
+  for (const group of groups.values()) {
+    group.sort((left, right) => {
+      const urgency = agentUrgency(left.state) - agentUrgency(right.state)
+      if (urgency !== 0) {
+        return urgency
+      }
+      return right.stateStartedAt - left.stateStartedAt
+    })
+    sorted.push(...group)
+  }
+  return sorted
 }
 
 export function AgentSection({
   agents,
   truncated,
+  partial,
   open,
   onToggle,
   onFocus
@@ -192,6 +220,11 @@ export function AgentSection({
             +more in Orca
           </Text>
         ) : null}
+        {partial ? (
+          <Text muted size="xs">
+            some agents unavailable
+          </Text>
+        ) : null}
       </Stack>
     </Collapsible>
   )
@@ -199,6 +232,7 @@ export function AgentSection({
 
 export type HistorySectionProps = {
   sessions: readonly FleetSession[]
+  truncated: boolean
   open: boolean
   onToggle: (open: boolean) => void
   onResume: (workspaceId: string, agent: string, sessionId: string) => Promise<void>
@@ -206,6 +240,7 @@ export type HistorySectionProps = {
 
 export function HistorySection({
   sessions,
+  truncated,
   open,
   onToggle,
   onResume
@@ -251,6 +286,11 @@ export function HistorySection({
             })}
           </List>
         )}
+        {truncated ? (
+          <Text muted size="xs">
+            +more in Orca
+          </Text>
+        ) : null}
       </Stack>
     </Collapsible>
   )

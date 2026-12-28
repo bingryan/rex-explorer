@@ -83,9 +83,11 @@ async function buildSnapshot(orca: OrcaWorkerApi): Promise<FleetSnapshot> {
   }
 
   let sessions: FleetSession[] = []
+  let sessionsTruncated = false
   if (sessionOutcome === null) {
     partial = true
   } else {
+    sessionsTruncated = sessionOutcome.truncated
     sessions = sessionOutcome.sessions.map((session) => ({
       sessionId: session.sessionId,
       agent: session.agent,
@@ -105,6 +107,7 @@ async function buildSnapshot(orca: OrcaWorkerApi): Promise<FleetSnapshot> {
     sessions,
     workspacesTruncated,
     agentsTruncated,
+    sessionsTruncated,
     ...(partial ? { partial: true as const } : {}),
     fetchedAt: Date.now()
   }

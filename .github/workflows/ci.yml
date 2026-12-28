@@ -149,7 +149,7 @@ jobs:
         with:
           node-version: 22
       - name: Type-check Orca plugin
-        run: npx -y typescript@5 tsc -p plugins/orca
+        run: npx -y -p typescript@5 tsc -p plugins/orca
 
   audit:
     name: Security audit

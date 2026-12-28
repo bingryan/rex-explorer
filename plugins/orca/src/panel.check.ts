@@ -131,7 +131,7 @@ const busy = {
           running: false
         }
       ],
-      truncated: false
+      truncated: true
     }
   }
 }
