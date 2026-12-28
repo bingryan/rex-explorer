@@ -3204,13 +3204,6 @@ fn assignees_row(params: &Value) -> Value {
         return notice_result("Unknown assignee; reopen the picker", "error");
     };
     let target = row_target(kind, number);
-    let candidates = match load_or_fetch_assignees(&repo, root.as_deref(), VIEW_DEADLINE) {
-        Ok(candidates) => candidates,
-        Err(GhError::Missing) => return notice_result(INSTALL_HINT, "error"),
-        Err(GhError::Failed(message)) => {
-            return notice_result(&format!("Could not load assignees: {message}"), "error");
-        }
-    };
     let fresh = match fetch_item_assignees(&repo, root.as_deref(), kind, number) {
         Ok(fresh) => fresh,
         Err(GhError::Missing) => return notice_result(INSTALL_HINT, "error"),
@@ -3221,18 +3214,40 @@ fn assignees_row(params: &Value) -> Value {
             );
         }
     };
-    let login = candidates
-        .iter()
-        .map(String::as_str)
-        .chain(fresh.iter().map(String::as_str))
-        .find(|login| {
-            valid_assignee_login(login)
-                && digest.eq_ignore_ascii_case(&sha256_hex(login.as_bytes()))
-        })
-        .map(str::to_string);
+    let digest_matches = |login: &str| {
+        valid_assignee_login(login) && digest.eq_ignore_ascii_case(&sha256_hex(login.as_bytes()))
+    };
+    let login = if confirmed_remove {
+        fresh
+            .iter()
+            .find(|login| digest_matches(login))
+            .cloned()
+            .or_else(|| {
+                // Best-effort candidate lookup only to recover the login for
+                // stale-picker or casing-drift notices.
+                load_or_fetch_assignees(&repo, root.as_deref(), VIEW_DEADLINE)
+                    .ok()
+                    .and_then(|candidates| {
+                        candidates.into_iter().find(|login| digest_matches(login))
+                    })
+            })
+    } else {
+        let candidates = match load_or_fetch_assignees(&repo, root.as_deref(), VIEW_DEADLINE) {
+            Ok(candidates) => candidates,
+            Err(GhError::Missing) => return notice_result(INSTALL_HINT, "error"),
+            Err(GhError::Failed(message)) => {
+                return notice_result(&format!("Could not load assignees: {message}"), "error");
+            }
+        };
+        candidates.into_iter().find(|login| digest_matches(login))
+    };
     let Some(login) = login else {
         return notice_result(
-            "That user is not in this repository's assignee list",
+            if confirmed_remove {
+                "Unknown assignee; reopen the picker"
+            } else {
+                "That user is not in this repository's assignee list"
+            },
             "error",
         );
     };
@@ -3336,13 +3351,6 @@ fn milestone_row(params: &Value) -> Value {
         return notice_result("Unknown milestone; reopen the picker", "error");
     };
     let target = row_target(kind, number);
-    let milestones = match load_or_fetch_milestones(&repo, root.as_deref(), VIEW_DEADLINE) {
-        Ok(milestones) => milestones,
-        Err(GhError::Missing) => return notice_result(INSTALL_HINT, "error"),
-        Err(GhError::Failed(message)) => {
-            return notice_result(&format!("Could not load milestones: {message}"), "error");
-        }
-    };
     let fresh = match fetch_item_milestone(&repo, root.as_deref(), kind, number) {
         Ok(fresh) => fresh,
         Err(GhError::Missing) => return notice_result(INSTALL_HINT, "error"),
@@ -3353,21 +3361,53 @@ fn milestone_row(params: &Value) -> Value {
             );
         }
     };
-    if milestones.is_empty() && fresh.is_none() {
-        return notice_result("This repository has no milestones", "warn");
-    }
-    let title = milestones
-        .iter()
-        .map(|milestone| milestone.title.as_str())
-        .chain(fresh.as_deref())
-        .find(|title| {
-            valid_milestone_title(title)
-                && digest.eq_ignore_ascii_case(&sha256_hex(title.as_bytes()))
-        })
-        .map(str::to_string);
+    let title = if confirmed_clear {
+        fresh
+            .as_deref()
+            .filter(|title| digest.eq_ignore_ascii_case(&sha256_hex(title.as_bytes())))
+            .map(str::to_string)
+            .or_else(|| {
+                // Best-effort candidate lookup only to name the title for the
+                // stale-picker notice.
+                load_or_fetch_milestones(&repo, root.as_deref(), VIEW_DEADLINE)
+                    .ok()
+                    .and_then(|milestones| {
+                        milestones
+                            .into_iter()
+                            .map(|milestone| milestone.title)
+                            .find(|title| {
+                                valid_milestone_title(title)
+                                    && digest.eq_ignore_ascii_case(&sha256_hex(title.as_bytes()))
+                            })
+                    })
+            })
+    } else {
+        let milestones = match load_or_fetch_milestones(&repo, root.as_deref(), VIEW_DEADLINE) {
+            Ok(milestones) => milestones,
+            Err(GhError::Missing) => return notice_result(INSTALL_HINT, "error"),
+            Err(GhError::Failed(message)) => {
+                return notice_result(&format!("Could not load milestones: {message}"), "error");
+            }
+        };
+        if milestones.is_empty() {
+            return notice_result("This repository has no milestones", "warn");
+        }
+        milestones
+            .iter()
+            .map(|milestone| milestone.title.as_str())
+            .find(|title| {
+                valid_milestone_title(title)
+                    && digest.eq_ignore_ascii_case(&sha256_hex(title.as_bytes()))
+            })
+            .map(str::to_string)
+    };
     let Some(title) = title else {
         return notice_result(
-            "That milestone is not in this repository's milestone list",
+            if confirmed_clear {
+                "Unknown milestone; reopen the picker"
+            } else {
+                "That milestone is not in this repository's milestone list"
+            },
             "error",
         );
     };

@@ -3819,7 +3819,9 @@ fn assignees_action_refuses_when_candidate_or_fresh_fetch_fails() {
     let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", "[]");
 
     // Candidate fetch failure leaves rows usable; a current assignee is still
-    // offered for removal, and execute refuses with a redacted notice.
+    // offered for removal, and adds still refuse with a redacted notice.
+    let argv_out = fixture.data_dir.path().join("argv.out");
+    let _argv = EnvGuard::set("FAKE_GH_ARGV_OUT", argv_out.to_string_lossy().to_string());
     let _assignees_exit = EnvGuard::set("FAKE_GH_ASSIGNEES_EXIT", "1");
     let _assignees_err = EnvGuard::set("FAKE_GH_ASSIGNEES_ERR", "denied ghp_ASSIGNSECRET");
     let view = github::view("github", &github_origin(&fixture)).unwrap();
@@ -3831,7 +3833,9 @@ fn assignees_action_refuses_when_candidate_or_fresh_fetch_fails() {
     assert_eq!(choices[0]["label"], "ghost");
     assert_eq!(choices[0]["subtitle"], "current");
     assert!(choices[0]["id"].as_str().unwrap().starts_with("r:"));
+    let remove_choice = choices[0]["id"].clone();
     fs::write(&fixture.log, "").unwrap();
+    let fresh_empty = EnvGuard::set("FAKE_GH_VIEW_OUT", r#"{"assignees":[]}"#);
     let mut params = action_params(&fixture, "assignees", Some("pr-2"));
     params["args"]["choice_id"] = json!(format!("a:{}", "0".repeat(64)));
     let refused = github::execute("assignees", &params).unwrap();
@@ -3843,8 +3847,32 @@ fn assignees_action_refuses_when_candidate_or_fresh_fetch_fails() {
         !refused.to_string().contains("ghp_ASSIGNSECRET"),
         "{refused}"
     );
+    drop(fresh_empty);
+
+    // Removal resolves the login against the fresh item state, so it still
+    // succeeds while the candidate fetch is failing.
+    let fresh_ghost = EnvGuard::set("FAKE_GH_VIEW_OUT", r#"{"assignees":[{"login":"ghost"}]}"#);
+    let mut params = action_params(&fixture, "assignees", Some("pr-2"));
+    params["args"]["choice_id"] = remove_choice;
+    fs::write(&argv_out, "").unwrap();
+    let removed = github::execute("assignees", &params).unwrap();
+    assert_eq!(effect_types(&removed), ["notice", "refresh"]);
+    assert_eq!(removed["effects"][0]["tone"], "ok");
+    assert_eq!(removed["effects"][0]["text"], "Unassigned ghost from PR #2");
+    assert_eq!(
+        read_argv(&argv_out),
+        [
+            "pr",
+            "edit",
+            "2",
+            "--remove-assignee",
+            "ghost",
+            "--repo=github.com/owner/repo"
+        ]
+    );
+    drop(fresh_ghost);
     let log = fs::read_to_string(&fixture.log).unwrap();
-    assert!(!log.contains("pr edit"), "{log}");
+    assert!(!log.contains("--add-assignee"), "{log}");
     drop(_assignees_exit);
     drop(_assignees_err);
 
@@ -4413,7 +4441,9 @@ fn milestone_action_refuses_when_candidate_or_fresh_fetch_fails() {
     let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", "[]");
 
     // Candidate fetch failure leaves rows usable; a current milestone is still
-    // offered for clearing, and execute refuses with a redacted notice.
+    // offered for clearing, and sets still refuse with a redacted notice.
+    let argv_out = fixture.data_dir.path().join("argv.out");
+    let _argv = EnvGuard::set("FAKE_GH_ARGV_OUT", argv_out.to_string_lossy().to_string());
     let _milestones_exit = EnvGuard::set("FAKE_GH_MILESTONES_EXIT", "1");
     let _milestones_err = EnvGuard::set("FAKE_GH_MILESTONES_ERR", "denied ghp_MILESTONESECRET");
     let view = github::view("github", &github_origin(&fixture)).unwrap();
@@ -4425,7 +4455,9 @@ fn milestone_action_refuses_when_candidate_or_fresh_fetch_fails() {
     assert_eq!(choices[0]["label"], "legacy");
     assert_eq!(choices[0]["subtitle"], "current");
     assert!(choices[0]["id"].as_str().unwrap().starts_with("c:"));
+    let clear_choice = choices[0]["id"].clone();
     fs::write(&fixture.log, "").unwrap();
+    let fresh_empty = EnvGuard::set("FAKE_GH_VIEW_OUT", r#"{"milestone":null}"#);
     let mut params = action_params(&fixture, "milestone", Some("pr-2"));
     params["args"]["choice_id"] = json!(format!("s:{}", "0".repeat(64)));
     let refused = github::execute("milestone", &params).unwrap();
@@ -4437,8 +4469,34 @@ fn milestone_action_refuses_when_candidate_or_fresh_fetch_fails() {
         !refused.to_string().contains("ghp_MILESTONESECRET"),
         "{refused}"
     );
+    drop(fresh_empty);
+
+    // Clearing resolves the title against the fresh item state, so it still
+    // succeeds while the candidate fetch is failing.
+    let fresh_legacy = EnvGuard::set("FAKE_GH_VIEW_OUT", r#"{"milestone":{"title":"legacy"}}"#);
+    let mut params = action_params(&fixture, "milestone", Some("pr-2"));
+    params["args"]["choice_id"] = clear_choice;
+    fs::write(&argv_out, "").unwrap();
+    let cleared = github::execute("milestone", &params).unwrap();
+    assert_eq!(effect_types(&cleared), ["notice", "refresh"]);
+    assert_eq!(cleared["effects"][0]["tone"], "ok");
+    assert_eq!(
+        cleared["effects"][0]["text"],
+        "Cleared milestone `legacy` from PR #2"
+    );
+    assert_eq!(
+        read_argv(&argv_out),
+        [
+            "pr",
+            "edit",
+            "2",
+            "--remove-milestone",
+            "--repo=github.com/owner/repo"
+        ]
+    );
+    drop(fresh_legacy);
     let log = fs::read_to_string(&fixture.log).unwrap();
-    assert!(!log.contains("pr edit"), "{log}");
+    assert!(!log.contains("--milestone"), "{log}");
     drop(_milestones_exit);
     drop(_milestones_err);
 
@@ -4492,6 +4550,46 @@ fn milestone_action_refuses_when_candidate_or_fresh_fetch_fails() {
     );
     let log = fs::read_to_string(&fixture.log).unwrap();
     assert!(!log.contains("pr edit"), "{log}");
+}
+
+#[test]
+fn milestone_clears_fresh_title_with_leading_dash_without_candidates() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let _pr = EnvGuard::set(
+        "FAKE_GH_PR_OUT",
+        single_pr_with_people(2, &[], &[], Some("-dash")),
+    );
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", "[]");
+    let _milestones_exit = EnvGuard::set("FAKE_GH_MILESTONES_EXIT", "1");
+    let argv_out = fixture.data_dir.path().join("argv.out");
+    let _argv = EnvGuard::set("FAKE_GH_ARGV_OUT", argv_out.to_string_lossy().to_string());
+    let _fresh = EnvGuard::set("FAKE_GH_VIEW_OUT", r#"{"milestone":{"title":"-dash"}}"#);
+    github::view("github", &github_origin(&fixture)).unwrap();
+
+    let mut params = action_params(&fixture, "milestone", Some("pr-2"));
+    params["args"]["choice_id"] = json!(format!(
+        "c:{}",
+        "b693fbbf1c05e454549b8a9b4c3df4b3bbd6f640f87bfbebc5d9fcf27905a363"
+    ));
+    fs::write(&argv_out, "").unwrap();
+    let cleared = github::execute("milestone", &params).unwrap();
+    assert_eq!(effect_types(&cleared), ["notice", "refresh"]);
+    assert_eq!(cleared["effects"][0]["tone"], "ok");
+    assert_eq!(
+        cleared["effects"][0]["text"],
+        "Cleared milestone `-dash` from PR #2"
+    );
+    assert_eq!(
+        read_argv(&argv_out),
+        [
+            "pr",
+            "edit",
+            "2",
+            "--remove-milestone",
+            "--repo=github.com/owner/repo"
+        ]
+    );
 }
 
 #[test]
