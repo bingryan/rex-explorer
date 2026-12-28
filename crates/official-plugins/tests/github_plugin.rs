@@ -273,6 +273,19 @@ fn fixture() -> Fixture {
 fn remote(name: &str, url: &str) -> Value {
     json!({ "name": name, "url": url })
 }
+/// Writes a payload to a temp file and points a fake-gh `_FILE` env var at it.
+/// Large payloads must not go through argv/env: Linux caps one env string at
+/// 128 KiB (MAX_ARG_STRLEN), which makes spawning fake gh fail with E2BIG.
+fn payload_file_env(
+    fixture: &Fixture,
+    env_name: &str,
+    file_name: &str,
+    value: impl Into<String>,
+) -> EnvGuard {
+    let path = fixture.data_dir.path().join(file_name);
+    fs::write(&path, value.into()).unwrap();
+    EnvGuard::set(env_name, path.to_string_lossy().to_string())
+}
 
 fn view_params(fixture: &Fixture, remotes: Vec<Value>) -> Value {
     json!({
@@ -3374,7 +3387,12 @@ fn view_bounds_worst_case_cjk_open_rows() {
     let assignees = plain_assignees(50);
     let milestones = cjk_milestone_titles(30);
     let (prs, _issues) = worst_case_cjk_rows(50, &title, &labels, &assignees, &milestones);
-    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", Value::Array(prs).to_string());
+    let _pr = payload_file_env(
+        &fixture,
+        "FAKE_GH_PR_OUT_FILE",
+        "open-cjk-prs.json",
+        Value::Array(prs).to_string(),
+    );
     let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", "[]");
     let _lists = set_repo_people_lists(&labels, &assignees, &milestones);
 
@@ -3398,8 +3416,18 @@ fn view_bounds_worst_case_cjk_closed_rows() {
     let assignees = plain_assignees(50);
     let milestones = cjk_milestone_titles(30);
     let (prs, issues) = worst_case_cjk_rows(50, &title, &labels, &assignees, &milestones);
-    let _closed_pr = EnvGuard::set("FAKE_GH_CLOSED_PR_OUT", Value::Array(prs).to_string());
-    let _closed_issue = EnvGuard::set("FAKE_GH_CLOSED_ISSUE_OUT", Value::Array(issues).to_string());
+    let _closed_pr = payload_file_env(
+        &fixture,
+        "FAKE_GH_CLOSED_PR_OUT_FILE",
+        "closed-cjk-prs.json",
+        Value::Array(prs).to_string(),
+    );
+    let _closed_issue = payload_file_env(
+        &fixture,
+        "FAKE_GH_CLOSED_ISSUE_OUT_FILE",
+        "closed-cjk-issues.json",
+        Value::Array(issues).to_string(),
+    );
     let _lists = set_repo_people_lists(&labels, &assignees, &milestones);
     switch_mode(&fixture, "closed");
 
@@ -3428,8 +3456,18 @@ fn hard_post_pass_bounds_underestimated_cjk_rows() {
         .map(|index| format!("{index:02}{}", cjk.repeat(190)))
         .collect();
     let (prs, issues) = worst_case_cjk_rows(50, &title, &labels, &assignees, &milestones);
-    let _closed_pr = EnvGuard::set("FAKE_GH_CLOSED_PR_OUT", Value::Array(prs).to_string());
-    let _closed_issue = EnvGuard::set("FAKE_GH_CLOSED_ISSUE_OUT", Value::Array(issues).to_string());
+    let _closed_pr = payload_file_env(
+        &fixture,
+        "FAKE_GH_CLOSED_PR_OUT_FILE",
+        "hard-post-prs.json",
+        Value::Array(prs).to_string(),
+    );
+    let _closed_issue = payload_file_env(
+        &fixture,
+        "FAKE_GH_CLOSED_ISSUE_OUT_FILE",
+        "hard-post-issues.json",
+        Value::Array(issues).to_string(),
+    );
     let _lists = set_repo_people_lists(&labels, &assignees, &milestones);
     switch_mode(&fixture, "closed");
 
@@ -3736,8 +3774,10 @@ fn current_cjk_milestone_stays_clearable_in_full_view() {
     let fixture = fixture();
     let current_milestone = "𠀀".repeat(256);
     let row_title = "終".repeat(80);
-    let _closed_pr = EnvGuard::set(
-        "FAKE_GH_CLOSED_PR_OUT",
+    let _closed_pr = payload_file_env(
+        &fixture,
+        "FAKE_GH_CLOSED_PR_OUT_FILE",
+        "current-cjk-prs.json",
         Value::Array(
             (1..=50)
                 .map(|number| test_pr_value(number, &row_title, &[], &[], Some(&current_milestone)))
@@ -3745,8 +3785,10 @@ fn current_cjk_milestone_stays_clearable_in_full_view() {
         )
         .to_string(),
     );
-    let _closed_issue = EnvGuard::set(
-        "FAKE_GH_CLOSED_ISSUE_OUT",
+    let _closed_issue = payload_file_env(
+        &fixture,
+        "FAKE_GH_CLOSED_ISSUE_OUT_FILE",
+        "current-cjk-issues.json",
         Value::Array(
             (51..=100)
                 .map(|number| {
