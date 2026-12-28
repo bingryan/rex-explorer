@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use rex_explorer_plugin_api::view::{
-    MAX_ACTION_CHOICES, MAX_VIEW_BADGES_PER_ROW, MAX_VIEW_STRING_CHARS,
+    MAX_ACTION_CHOICES, MAX_VIEW_BADGES_PER_ROW, MAX_VIEW_STRING_CHARS, MAX_VIEW_TITLE_CHARS,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1829,6 +1829,85 @@ fn truncate_view_string(text: &str) -> String {
     }
 }
 
+fn truncate_json_string(value: &mut Value, max: usize) {
+    let Some(text) = value.as_str() else {
+        return;
+    };
+    if text.chars().count() > max {
+        let truncated: String = text.chars().take(max).collect();
+        *value = json!(truncated);
+    }
+}
+
+fn truncate_field(object: &mut Value, key: &str, max: usize) {
+    if let Some(field) = object.get_mut(key) {
+        truncate_json_string(field, max);
+    }
+}
+
+fn truncate_confirm(confirm: &mut Value) {
+    truncate_field(confirm, "title", MAX_VIEW_TITLE_CHARS);
+    truncate_field(confirm, "detail", MAX_VIEW_STRING_CHARS);
+}
+
+fn sanitize_action_strings(action: &mut Value) {
+    truncate_field(action, "label", MAX_VIEW_STRING_CHARS);
+    truncate_field(action, "key", MAX_VIEW_STRING_CHARS);
+    if let Some(confirm) = action.get_mut("confirm") {
+        truncate_confirm(confirm);
+    }
+    if let Some(input) = action.get_mut("input") {
+        truncate_field(input, "prompt", MAX_VIEW_STRING_CHARS);
+        truncate_field(input, "default", MAX_VIEW_STRING_CHARS);
+    }
+    if let Some(choices) = action.get_mut("choices").and_then(Value::as_array_mut) {
+        for choice in choices {
+            truncate_field(choice, "label", MAX_VIEW_STRING_CHARS);
+            truncate_field(choice, "subtitle", MAX_VIEW_STRING_CHARS);
+            if let Some(confirm) = choice.get_mut("confirm") {
+                truncate_confirm(confirm);
+            }
+        }
+    }
+}
+
+/// Mirrors the host's `View::apply_limits` truncation on the assembled view
+/// before budgeting so non-choice strings cannot blow the response cap.
+fn sanitize_view_strings(mut view: Value) -> Value {
+    truncate_field(&mut view, "title", MAX_VIEW_TITLE_CHARS);
+    truncate_field(&mut view, "empty_text", MAX_VIEW_STRING_CHARS);
+    truncate_field(&mut view, "error_text", MAX_VIEW_STRING_CHARS);
+    if let Some(toolbar) = view.get_mut("toolbar").and_then(Value::as_array_mut) {
+        for action in toolbar {
+            sanitize_action_strings(action);
+        }
+    }
+    if let Some(groups) = view.get_mut("groups").and_then(Value::as_array_mut) {
+        for group in groups {
+            truncate_field(group, "title", MAX_VIEW_TITLE_CHARS);
+            let Some(rows) = group.get_mut("rows").and_then(Value::as_array_mut) else {
+                continue;
+            };
+            for row in rows {
+                truncate_field(row, "title", MAX_VIEW_TITLE_CHARS);
+                truncate_field(row, "subtitle", MAX_VIEW_STRING_CHARS);
+                if let Some(badges) = row.get_mut("badges").and_then(Value::as_array_mut) {
+                    badges.truncate(MAX_VIEW_BADGES_PER_ROW);
+                    for badge in badges {
+                        truncate_field(badge, "text", MAX_VIEW_STRING_CHARS);
+                    }
+                }
+                if let Some(actions) = row.get_mut("actions").and_then(Value::as_array_mut) {
+                    for action in actions {
+                        sanitize_action_strings(action);
+                    }
+                }
+            }
+        }
+    }
+    view
+}
+
 fn truncate_badge_texts(badges: &mut [Value]) {
     for badge in badges {
         if let Some(text) = badge.get("text").and_then(Value::as_str)
@@ -2414,7 +2493,7 @@ fn view_before(view_id: &str, params: &Value, deadline: Instant) -> Result<Value
         error_text.as_deref(),
         Some(&repo),
     );
-    Ok(enforce_view_budget(view))
+    Ok(enforce_view_budget(sanitize_view_strings(view)))
 }
 
 fn truncate_notice(text: &str) -> String {

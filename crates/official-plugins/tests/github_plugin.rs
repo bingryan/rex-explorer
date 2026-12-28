@@ -82,6 +82,7 @@ case "$1 $2" in
       *"--state closed"*)
         if [ -n "${FAKE_GH_CLOSED_PR_ERR:-}" ]; then printf '%s' "$FAKE_GH_CLOSED_PR_ERR" >&2; fi
         if [ -n "${FAKE_GH_CLOSED_PR_OUT:-}" ]; then printf '%s' "$FAKE_GH_CLOSED_PR_OUT"; fi
+        if [ -n "${FAKE_GH_CLOSED_PR_OUT_FILE:-}" ]; then cat "$FAKE_GH_CLOSED_PR_OUT_FILE"; fi
         if [ -n "${FAKE_GH_CLOSED_PR_EXIT:-}" ]; then exit "$FAKE_GH_CLOSED_PR_EXIT"; fi
         exit 0 ;;
     esac
@@ -96,6 +97,7 @@ case "$1 $2" in
       *"--state closed"*)
         if [ -n "${FAKE_GH_CLOSED_ISSUE_ERR:-}" ]; then printf '%s' "$FAKE_GH_CLOSED_ISSUE_ERR" >&2; fi
         if [ -n "${FAKE_GH_CLOSED_ISSUE_OUT:-}" ]; then printf '%s' "$FAKE_GH_CLOSED_ISSUE_OUT"; fi
+        if [ -n "${FAKE_GH_CLOSED_ISSUE_OUT_FILE:-}" ]; then cat "$FAKE_GH_CLOSED_ISSUE_OUT_FILE"; fi
         if [ -n "${FAKE_GH_CLOSED_ISSUE_EXIT:-}" ]; then exit "$FAKE_GH_CLOSED_ISSUE_EXIT"; fi
         exit 0 ;;
     esac
@@ -3447,6 +3449,75 @@ fn hard_post_pass_bounds_underestimated_cjk_rows() {
                 || milestone_action(row).get("choices").is_some()),
         "all choices were dropped"
     );
+}
+
+fn assert_row_string_caps(row: &Value) {
+    let title = row["title"].as_str().unwrap();
+    assert!(
+        title.chars().count() <= 300,
+        "row title not truncated ({} chars): {}",
+        title.chars().count(),
+        row["id"]
+    );
+    if let Some(subtitle) = row["subtitle"].as_str() {
+        assert!(
+            subtitle.chars().count() <= 200,
+            "row subtitle not truncated ({} chars): {}",
+            subtitle.chars().count(),
+            row["id"]
+        );
+    }
+    if let Some(badges) = row["badges"].as_array() {
+        assert!(badges.len() <= 12, "too many badges: {}", row["id"]);
+        for badge in badges {
+            let text = badge["text"].as_str().unwrap();
+            assert!(
+                text.chars().count() <= 200,
+                "badge text not truncated ({} chars): {}",
+                text.chars().count(),
+                row["id"]
+            );
+        }
+    }
+    for action in row["actions"].as_array().unwrap() {
+        if let Some(label) = action["label"].as_str() {
+            assert!(label.chars().count() <= 200, "{}", row["id"]);
+        }
+        if let Some(confirm_title) = action["confirm"]["title"].as_str() {
+            assert!(
+                confirm_title.chars().count() <= 300,
+                "action confirm title not truncated ({} chars): {}",
+                confirm_title.chars().count(),
+                row["id"]
+            );
+        }
+        if let Some(detail) = action["confirm"]["detail"].as_str() {
+            assert!(detail.chars().count() <= 200, "{}", row["id"]);
+        }
+        if let Some(choices) = action.get("choices").and_then(Value::as_array) {
+            for choice in choices {
+                if let Some(label) = choice["label"].as_str() {
+                    assert!(
+                        label.chars().count() <= 200,
+                        "choice label not truncated ({} chars): {}",
+                        label.chars().count(),
+                        row["id"]
+                    );
+                }
+                if let Some(subtitle) = choice["subtitle"].as_str() {
+                    assert!(subtitle.chars().count() <= 200, "{}", row["id"]);
+                }
+                if let Some(confirm_title) = choice["confirm"]["title"].as_str() {
+                    assert!(
+                        confirm_title.chars().count() <= 300,
+                        "choice confirm title not truncated ({} chars): {}",
+                        confirm_title.chars().count(),
+                        row["id"]
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[test]
