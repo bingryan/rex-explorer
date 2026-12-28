@@ -1,0 +1,37 @@
+{
+  "manifestVersion": 2,
+  "execution": "trusted-worker",
+  "id": "rex-explorer",
+  "name": "Rex Explorer",
+  "version": "0.29.0",
+  "description": "Fleet panel for Orca: workspaces, agent states and session history, with jump-to focus from every row.",
+  "license": "MIT",
+  "repository": "https://github.com/bingryan/rex-explorer",
+  "engines": { "orca": ">=1.4.259" },
+  "pluginApi": 1,
+  "main": "plugins/orca/worker/main.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "fleet",
+        "title": "Rex Fleet",
+        "icon": "bot",
+        "entry": "plugins/orca/src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "events": [
+      { "on": "workspace.created" },
+      { "on": "workspace.removed" },
+      { "on": "workspace.changed" },
+      { "on": "agent.status.changed" }
+    ]
+  },
+  "capabilities": [
+    { "kind": "workspace:read" },
+    { "kind": "agent:read" },
+    { "kind": "history:read" },
+    { "kind": "workspace:write" },
+    { "kind": "agent:launch" }
+  ]
+}

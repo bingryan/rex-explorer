@@ -139,6 +139,18 @@ jobs:
       - name: Run prek hooks
         run: prek run --all-files
 
+  orca-plugin:
+    name: Orca plugin typecheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - name: Type-check Orca plugin
+        run: npx -y typescript@5 tsc -p plugins/orca
+
   audit:
     name: Security audit
     needs: changes

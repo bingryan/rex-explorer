@@ -411,6 +411,10 @@ the bundled one is left alone. `plugin install github --force` reinstalls the bu
 explicitly, and `plugin list` shows each entry's origin (`bundled`, `user`, or
 `bundled-over-user`).
 
+- **Orca sidebar plugin** — `orca-plugin.json` and `plugins/orca/` add the **Rex Fleet** panel to
+  [Orca](https://github.com/stablyai/orca)'s right sidebar; install with
+  `orca plugin install bingryan/rex-explorer` (see [plugins/orca/README.md](plugins/orca/README.md)).
+
 The GitHub plugin shows the focused terminal repository's open pull requests and issues in the
 Tab4 **Plugins** view. It needs the [GitHub CLI](https://cli.github.com) (`gh auth login`) and
 approves the manifest's `GH_TOKEN` / `GITHUB_TOKEN` / `GH_HOST` / `GH_ENTERPRISE_TOKEN`
