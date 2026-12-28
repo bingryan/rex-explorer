@@ -599,6 +599,18 @@ fn decode_choice_id(id: &str) -> Option<(bool, &str)> {
     decode_direction_digest(id, "a", "r")
 }
 
+/// Milestone choice ids carry `s:` (set) or `c:` (clear) plus a SHA-256 of
+/// the title, so long unicode titles stay valid host view ids.
+fn encode_milestone_id(title: &str, clearing: bool) -> String {
+    let direction = if clearing { "c:" } else { "s:" };
+    format!("{direction}{}", sha256_hex(title.as_bytes()))
+}
+
+/// Returns `(confirm_implied_clear, milestone_title_hash)`.
+fn decode_milestone_id(id: &str) -> Option<(bool, &str)> {
+    decode_direction_digest(id, "s", "c")
+}
+
 fn resolve_label_choice<'a>(id: &str, labels: &'a [String]) -> Result<(bool, &'a str), Value> {
     let Some((removing, digest)) = decode_choice_id(id) else {
         return Err(notice_result(
@@ -1706,7 +1718,7 @@ fn pr_row(
     closed: bool,
     repo_labels: Option<&[String]>,
     repo_assignees: Option<&[String]>,
-    _repo_milestones: Option<&[MilestoneOption]>,
+    repo_milestones: Option<&[MilestoneOption]>,
 ) -> Option<(Value, String, String)> {
     let number = pr.get("number").and_then(Value::as_u64)?;
     let title = pr.get("title").and_then(Value::as_str).unwrap_or("");
@@ -1773,6 +1785,12 @@ fn pr_row(
         &item_assignees,
         repo_assignees,
     ));
+    actions.push(milestone_action(
+        "pr",
+        number,
+        item_milestone.as_deref(),
+        repo_milestones,
+    ));
     let row = json!({
         "id": format!("pr-{number}"),
         "title": format!("#{number} {title}"),
@@ -1800,7 +1818,7 @@ fn issue_row(
     closed: bool,
     repo_labels: Option<&[String]>,
     repo_assignees: Option<&[String]>,
-    _repo_milestones: Option<&[MilestoneOption]>,
+    repo_milestones: Option<&[MilestoneOption]>,
 ) -> Option<(Value, String)> {
     let number = issue.get("number").and_then(Value::as_u64)?;
     let title = issue.get("title").and_then(Value::as_str).unwrap_or("");
@@ -1838,6 +1856,12 @@ fn issue_row(
         number,
         &item_assignees,
         repo_assignees,
+    ));
+    actions.push(milestone_action(
+        "issue",
+        number,
+        item_milestone.as_deref(),
+        repo_milestones,
     ));
     let row = json!({
         "id": format!("issue-{number}"),
@@ -2680,6 +2704,75 @@ fn assignees_action(
     action
 }
 
+fn milestone_action(
+    kind: &str,
+    number: u64,
+    current_milestone: Option<&str>,
+    repo_milestones: Option<&[MilestoneOption]>,
+) -> Value {
+    let target = row_target(kind, number);
+    let mut action = json!({
+        "id": "milestone",
+        "label": format!("Milestone on {target}"),
+        "key": "i",
+    });
+    let current = current_milestone.filter(|title| valid_milestone_title(title));
+    let mut entries: Vec<(&str, bool)> = Vec::new();
+    if let Some(title) = current {
+        entries.push((title, true));
+    }
+    let mut open: Vec<&str> = Vec::new();
+    if let Some(milestones) = repo_milestones {
+        for milestone in milestones {
+            if milestone.state != "open" || !valid_milestone_title(&milestone.title) {
+                continue;
+            }
+            if current == Some(milestone.title.as_str()) {
+                continue;
+            }
+            if open.contains(&milestone.title.as_str()) {
+                continue;
+            }
+            open.push(milestone.title.as_str());
+        }
+    }
+    open.sort_unstable();
+    entries.extend(open.into_iter().map(|title| (title, false)));
+    let choices: Vec<Value> = entries
+        .into_iter()
+        .take(MAX_ACTION_CHOICES)
+        .map(|(title, clearing)| {
+            let confirm_title = if clearing {
+                format!("Clear milestone `{title}` from {target}?")
+            } else {
+                format!("Set milestone `{title}` on {target}?")
+            };
+            let detail = if clearing {
+                "Clears the milestone on GitHub."
+            } else {
+                "Sets the milestone on GitHub."
+            };
+            let mut choice = json!({
+                "id": encode_milestone_id(title, clearing),
+                "label": title,
+                "confirm": {
+                    "title": confirm_title,
+                    "detail": detail,
+                    "danger": false
+                }
+            });
+            if clearing {
+                choice["subtitle"] = json!("current");
+            }
+            choice
+        })
+        .collect();
+    if !choices.is_empty() {
+        action["choices"] = json!(choices);
+    }
+    action
+}
+
 fn row_not_in_view_notice(kind: &str, number: u64) -> Value {
     notice_result(
         &format!(
@@ -3175,6 +3268,143 @@ fn fetch_item_assignees(
     Ok(assignee_logins(&fresh))
 }
 
+fn milestone_row(params: &Value) -> Value {
+    let (repo, kind, number) = match parse_action_row(params) {
+        Ok(parsed) => parsed,
+        Err(notice) => return notice,
+    };
+    if kind != "pr" && kind != "issue" {
+        return notice_result(
+            "Milestone is only available for pull requests and issues",
+            "error",
+        );
+    }
+    if !cached_row_exists_any(&repo, kind, number) {
+        return row_not_in_view_notice(kind, number);
+    }
+    let root = action_repo_root(params);
+    if let Err(notice) = require_authenticated(&repo, root.as_deref()) {
+        return notice;
+    }
+    let Some(choice) = params
+        .get("args")
+        .and_then(|args| args.get("choice_id"))
+        .and_then(Value::as_str)
+    else {
+        return notice_result("Choose a milestone from the picker", "warn");
+    };
+    let Some((confirmed_clear, digest)) = decode_milestone_id(choice) else {
+        return notice_result("Unknown milestone; reopen the picker", "error");
+    };
+    let target = row_target(kind, number);
+    let milestones = match load_or_fetch_milestones(&repo, root.as_deref(), VIEW_DEADLINE) {
+        Ok(milestones) => milestones,
+        Err(GhError::Missing) => return notice_result(INSTALL_HINT, "error"),
+        Err(GhError::Failed(message)) => {
+            return notice_result(&format!("Could not load milestones: {message}"), "error");
+        }
+    };
+    let fresh = match fetch_item_milestone(&repo, root.as_deref(), kind, number) {
+        Ok(fresh) => fresh,
+        Err(GhError::Missing) => return notice_result(INSTALL_HINT, "error"),
+        Err(GhError::Failed(_)) => {
+            return notice_result(
+                &format!("Could not verify the milestone on {target}; try again"),
+                "error",
+            );
+        }
+    };
+    if milestones.is_empty() && fresh.is_none() {
+        return notice_result("This repository has no milestones", "warn");
+    }
+    let title = milestones
+        .iter()
+        .map(|milestone| milestone.title.as_str())
+        .chain(fresh.as_deref())
+        .find(|title| {
+            valid_milestone_title(title)
+                && digest.eq_ignore_ascii_case(&sha256_hex(title.as_bytes()))
+        })
+        .map(str::to_string);
+    let Some(title) = title else {
+        return notice_result(
+            "That milestone is not in this repository's milestone list",
+            "error",
+        );
+    };
+    let currently_set = fresh.as_deref() == Some(title.as_str());
+    if confirmed_clear != currently_set {
+        return notice_result(
+            &format!("The milestone on {target} changed; refresh and try again"),
+            "warn",
+        );
+    }
+    let mut args: Vec<String> = [kind.to_string(), "edit".to_string(), number.to_string()]
+        .into_iter()
+        .collect();
+    if confirmed_clear {
+        args.push("--remove-milestone".to_string());
+    } else {
+        args.push("--milestone".to_string());
+        args.push(title.clone());
+    }
+    args.push(format!("--repo={}", repo.slug()));
+    match run_gh(&gh_bin(), &args, root.as_deref(), ACTION_TIMEOUT) {
+        Ok(_) => {
+            clear_cache(&repo);
+            let notice = if confirmed_clear {
+                format!("Cleared milestone `{title}` from {target}")
+            } else {
+                format!("Set milestone `{title}` on {target}")
+            };
+            notice_and_refresh(&notice, "ok")
+        }
+        Err(GhError::Missing) => notice_result(INSTALL_HINT, "error"),
+        Err(GhError::Failed(message)) => {
+            notice_result(&format!("Milestone update failed: {message}"), "error")
+        }
+    }
+}
+
+/// Current milestone on the item, fetched fresh with a 10 s cap rather than
+/// trusting a row cache that may be stale or belong to another view mode.
+fn fetch_item_milestone(
+    repo: &Repo,
+    root: Option<&Path>,
+    kind: &str,
+    number: u64,
+) -> Result<Option<String>, GhError> {
+    let args: Vec<String> = [
+        kind.to_string(),
+        "view".to_string(),
+        number.to_string(),
+        "--json".to_string(),
+        "milestone".to_string(),
+        format!("--repo={}", repo.slug()),
+    ]
+    .into_iter()
+    .collect();
+    let result = run_gh(&gh_bin(), &args, root, ITEM_VIEW_TIMEOUT)?;
+    let fresh: Value = serde_json::from_str(result.stdout.trim()).map_err(|error| {
+        GhError::Failed(format!("gh {kind} view returned invalid JSON: {error}"))
+    })?;
+    match fresh.get("milestone") {
+        None | Some(Value::Null) => Ok(None),
+        Some(milestone) => {
+            let Some(title) = milestone.get("title").and_then(Value::as_str) else {
+                return Err(GhError::Failed(format!(
+                    "gh {kind} view returned invalid milestone"
+                )));
+            };
+            if title.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(title.to_string()))
+            }
+        }
+    }
+}
+
 /// Current labels on the item, fetched fresh with a 10 s cap rather than
 /// trusting a row cache that may be stale or belong to another view mode.
 fn fetch_item_labels(
@@ -3364,6 +3594,7 @@ pub fn execute(command_id: &str, params: &Value) -> Result<Value, (i64, String)>
         "review" => Ok(review_row(params)),
         "labels" => Ok(labels_row(params)),
         "assignees" => Ok(assignees_row(params)),
+        "milestone" => Ok(milestone_row(params)),
         _ => Err((-32602, format!("unknown command: {command_id}"))),
     }
 }

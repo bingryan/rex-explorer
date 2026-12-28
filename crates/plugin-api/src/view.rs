@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 /// Maximum rows rendered for one view across all groups.
 pub const MAX_VIEW_ROWS: usize = 300;
 /// Maximum actions on one row (also caps the view toolbar).
-pub const MAX_VIEW_ACTIONS: usize = 8;
+pub const MAX_VIEW_ACTIONS: usize = 10;
 /// Maximum badges on one row.
 pub const MAX_VIEW_BADGES_PER_ROW: usize = 12;
 /// Maximum characters in a view/group/row/action title.
