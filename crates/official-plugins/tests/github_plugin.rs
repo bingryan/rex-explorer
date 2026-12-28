@@ -3529,6 +3529,172 @@ fn current_cjk_milestone_stays_clearable_in_full_view() {
 }
 
 #[test]
+fn ordinary_pickers_are_not_over_trimmed_open_prs() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let labels: Vec<String> = (0..30).map(|index| format!("label-{index:02}")).collect();
+    let assignees = plain_assignees(10);
+    let milestones: Vec<String> = (0..8)
+        .map(|index| format!("milestone-{index:02}"))
+        .collect();
+    let _pr = EnvGuard::set(
+        "FAKE_GH_PR_OUT",
+        Value::Array(
+            (1..=50)
+                .map(|number| test_pr_value(number, "Open PR", &[], &[], None))
+                .collect(),
+        )
+        .to_string(),
+    );
+    // The open-PR view also fetches issues; they must not halve the budget.
+    let _issue = EnvGuard::set(
+        "FAKE_GH_ISSUE_OUT",
+        Value::Array(
+            (51..=100)
+                .map(|number| test_issue_value(number, "Open issue", &[], &[], None))
+                .collect(),
+        )
+        .to_string(),
+    );
+    let _lists = set_repo_people_lists(&labels, &assignees, &milestones);
+
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    assert_view_within_budget(&view);
+    let rows: Vec<&Value> = view["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|group| group["rows"].as_array().unwrap())
+        .collect();
+    assert_eq!(rows.len(), 50);
+    for row in rows {
+        assert_eq!(labels_action(row)["choices"].as_array().unwrap().len(), 30);
+        assert_eq!(
+            assignees_action(row)["choices"].as_array().unwrap().len(),
+            10
+        );
+        assert_eq!(
+            milestone_action(row)["choices"].as_array().unwrap().len(),
+            8
+        );
+    }
+}
+
+#[test]
+fn ordinary_pickers_are_not_over_trimmed_closed_rows() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let labels: Vec<String> = (0..30).map(|index| format!("label-{index:02}")).collect();
+    let assignees = plain_assignees(10);
+    let milestones: Vec<String> = (0..8)
+        .map(|index| format!("milestone-{index:02}"))
+        .collect();
+    let _closed_pr = EnvGuard::set(
+        "FAKE_GH_CLOSED_PR_OUT",
+        Value::Array(
+            (1..=50)
+                .map(|number| test_pr_value(number, "Closed PR", &[], &[], None))
+                .collect(),
+        )
+        .to_string(),
+    );
+    let _closed_issue = EnvGuard::set(
+        "FAKE_GH_CLOSED_ISSUE_OUT",
+        Value::Array(
+            (51..=100)
+                .map(|number| test_issue_value(number, "Closed issue", &[], &[], None))
+                .collect(),
+        )
+        .to_string(),
+    );
+    let _lists = set_repo_people_lists(&labels, &assignees, &milestones);
+    switch_mode(&fixture, "closed");
+
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    assert_view_within_budget(&view);
+    let rows: Vec<&Value> = view["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|group| group["rows"].as_array().unwrap())
+        .collect();
+    assert_eq!(rows.len(), 100);
+    for row in rows {
+        assert_eq!(labels_action(row)["choices"].as_array().unwrap().len(), 30);
+        assert_eq!(
+            assignees_action(row)["choices"].as_array().unwrap().len(),
+            10
+        );
+        assert_eq!(
+            milestone_action(row)["choices"].as_array().unwrap().len(),
+            8
+        );
+    }
+}
+
+#[test]
+fn ordinary_pickers_are_not_over_trimmed_fifty_labels() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let labels: Vec<String> = (0..50).map(|index| format!("label-{index:02}")).collect();
+    let _pr = EnvGuard::set(
+        "FAKE_GH_PR_OUT",
+        Value::Array(
+            (1..=50)
+                .map(|number| test_pr_value(number, "Open PR", &[], &[], None))
+                .collect(),
+        )
+        .to_string(),
+    );
+    let _issue = EnvGuard::set(
+        "FAKE_GH_ISSUE_OUT",
+        Value::Array(
+            (51..=100)
+                .map(|number| test_issue_value(number, "Open issue", &[], &[], None))
+                .collect(),
+        )
+        .to_string(),
+    );
+    let _lists = set_repo_people_lists(&labels, &[], &[]);
+
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    assert_view_within_budget(&view);
+    let rows: Vec<&Value> = view["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|group| group["rows"].as_array().unwrap())
+        .collect();
+    assert_eq!(rows.len(), 50);
+    for row in rows {
+        assert_eq!(labels_action(row)["choices"].as_array().unwrap().len(), 50);
+    }
+}
+
+#[test]
+fn milestone_picker_offers_current_milestone_without_validating_title() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let _pr = EnvGuard::set(
+        "FAKE_GH_PR_OUT",
+        single_pr_with_people(2, &[], &[], Some("-dash")),
+    );
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", "[]");
+    let _milestones = EnvGuard::set(
+        "FAKE_GH_MILESTONES_OUT",
+        r#"[{"title":"v1.0","state":"open"}]"#,
+    );
+
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let picker = milestone_action(row_by_id(&view, "pr-2"));
+    let choices = picker["choices"].as_array().unwrap();
+    assert_eq!(choices[0]["label"], "-dash");
+    assert_eq!(choices[0]["subtitle"], "current");
+    assert_eq!(choices[0]["id"], "c:b693fbbf1c05e454");
+    assert_eq!(choices[1]["label"], "v1.0");
+}
+
+#[test]
 fn badges_cap_worst_case_item_and_degrade_labels() {
     let _lock = env_lock();
     let fixture = fixture();

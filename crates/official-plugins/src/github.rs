@@ -2374,7 +2374,12 @@ fn view_before(view_id: &str, params: &Value, deadline: Instant) -> Result<Value
     let repo_milestones = load_or_fetch_milestones(&repo, root_path, remaining()).ok();
 
     let now = Utc::now();
-    let rows_planned = (prs.len() + issues.len()).max(1);
+    let rows_planned = match settings.mode {
+        ViewMode::Prs => prs.len(),
+        ViewMode::Issues => issues.len(),
+        ViewMode::Closed => prs.len() + issues.len(),
+    }
+    .max(1);
     let sources = ChoiceSources {
         labels: repo_labels.as_deref(),
         assignees: repo_assignees.as_deref(),
@@ -2954,7 +2959,10 @@ fn milestone_action(
         "label": format!("Milestone on {target}"),
         "key": "i",
     });
-    let current = current_milestone.filter(|title| valid_milestone_title(title));
+    // The item's current milestone is offered verbatim (even a title the repo
+    // list rules would reject) so clearing stays reachable; it is never passed
+    // to `gh` when clearing.
+    let current = current_milestone;
     let mut entries: Vec<(&str, bool)> = Vec::new();
     if let Some(title) = current {
         entries.push((title, true));
