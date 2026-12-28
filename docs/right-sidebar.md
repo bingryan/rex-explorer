@@ -669,8 +669,9 @@ slot's padding stays uncoloured (no filled/reversed hover box).
   file tree, filenames or previews.
 - **Plugins (Tab4):** enabled API v2 plugin views. When several views are
   declared a selector row switches between them; otherwise the first view
-  shows directly. The content area renders the view title, its toolbar in
-  compact `{key} {label}` form, an optional `stale · <reason>` line, and each
+  shows directly. The content area renders the view title, its toolbar actions
+  compactly (`{key} {label}` when the action declares a key, the label alone
+  otherwise), an optional `stale · <reason>` line, and each
   group's rows (title, colored `[badge]` chips, dim subtitle). Hit targets are
   `PluginView`, `PluginToolbar`, and whole-row `PluginRow` spans (there are no
   per-row action spans); a row click or Enter runs the row's first action.

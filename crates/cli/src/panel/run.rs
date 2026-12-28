@@ -273,6 +273,57 @@ pub(crate) fn dispatch_plugin_key(
     Some(target)
 }
 
+/// Run-loop key dispatch: resolve the key against the currently selected
+/// target, submit it, and return the selection to keep. A row action keeps its
+/// `PluginRow` selected so the next key on the same row still resolves;
+/// toolbar actions leave the selection unchanged.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dispatch_plugin_key_for_selection(
+    panel: &PluginViewPanel,
+    selected: Option<&PanelTarget>,
+    key: char,
+    view_worker: &PluginViewWorker,
+    plugin_action_worker: &PluginActionWorker,
+    menu_dialog: &mut MenuDialogState,
+    native_menu_worker: &NativeMenuWorker,
+    action_notice: &mut Option<(String, std::time::Instant)>,
+    plugin_inflight: &mut usize,
+) -> Option<Option<PanelTarget>> {
+    let selected_row = match selected {
+        Some(PanelTarget::PluginRow { row_id, .. }) => Some(row_id.as_str()),
+        Some(PanelTarget::PluginAction {
+            row_id: Some(row_id),
+            ..
+        }) => Some(row_id.as_str()),
+        _ => None,
+    };
+    let target = dispatch_plugin_key(
+        panel,
+        selected_row,
+        key,
+        view_worker,
+        plugin_action_worker,
+        menu_dialog,
+        native_menu_worker,
+        action_notice,
+        plugin_inflight,
+    )?;
+    let selected = match target {
+        PanelTarget::PluginAction {
+            plugin_id,
+            view_id,
+            row_id: Some(row_id),
+            ..
+        } => Some(PanelTarget::PluginRow {
+            plugin_id,
+            view_id,
+            row_id,
+        }),
+        _ => selected.cloned(),
+    };
+    Some(selected)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn dispatch_plugin_action(
     plugin_id: &str,
@@ -1442,19 +1493,9 @@ pub(crate) fn run_panel_with_client(
                                         }
                                     }
                                     crate::mouse::Key::Char(ch) if view == PanelView::Plugins => {
-                                        let selected_row = match selected.as_ref() {
-                                            Some(PanelTarget::PluginRow { row_id, .. }) => {
-                                                Some(row_id.as_str())
-                                            }
-                                            Some(PanelTarget::PluginAction {
-                                                row_id: Some(row_id),
-                                                ..
-                                            }) => Some(row_id.as_str()),
-                                            _ => None,
-                                        };
-                                        if let Some(target) = dispatch_plugin_key(
+                                        if let Some(selection) = dispatch_plugin_key_for_selection(
                                             &model.plugin_views,
-                                            selected_row,
+                                            selected.as_ref(),
                                             ch,
                                             &view_worker,
                                             &plugin_action_worker,
@@ -1463,7 +1504,7 @@ pub(crate) fn run_panel_with_client(
                                             &mut action_notice,
                                             &mut plugin_inflight,
                                         ) {
-                                            selected = Some(target);
+                                            selected = selection;
                                             needs_redraw = true;
                                         }
                                     }

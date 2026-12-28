@@ -8083,91 +8083,8 @@ fn tab4_badge_zone_is_flush_right_and_cuts_title_on_word_boundary() {
     );
 }
 
-#[test]
-fn tab4_long_badge_shrinks_title_to_floor_and_stays_visible() {
-    let view = rex_explorer_plugin_api::View {
-        id: "gh.prs".to_string(),
-        title: "PRs".to_string(),
-        toolbar: Vec::new(),
-        groups: vec![rex_explorer_plugin_api::ViewGroup {
-            id: "changes".to_string(),
-            title: "Changes requested".to_string(),
-            rows: vec![rex_explorer_plugin_api::ViewRow {
-                id: "r151".to_string(),
-                title: "#151 feat: merge GitHub pull request".to_string(),
-                subtitle: None,
-                badges: vec![rex_explorer_plugin_api::ViewBadge {
-                    text: "Changes requested".to_string(),
-                    tone: rex_explorer_plugin_api::ViewTone::Warn,
-                }],
-                actions: Vec::new(),
-            }],
-        }],
-        empty_text: None,
-        error_text: None,
-    };
-    let model = plugin_row_model(view, None);
-    let frame = render_panel_frame(&model, false, 40, &HashSet::new());
-    let plain = strip_panel_ansi(&frame.text);
-    let line = plain
-        .lines()
-        .find(|line| line.contains("#151"))
-        .expect("row line");
-    assert_eq!(line, "  #151 feat: merge…  [Changes requested]", "{line:?}");
-    assert_eq!(crate::render::visible_len(line), 40, "{line:?}");
-    let title = line.trim_start().split("  ").next().expect("title segment");
-    assert!(
-        crate::render::visible_len(title) >= 40 * 2 / 5,
-        "title keeps its full-width 2/5 floor at width 40: {title:?}"
-    );
-
-    // The floor holds at the narrowest width that renders the badge zone.
-    let narrow = rex_explorer_plugin_api::ViewRow {
-        id: "r1".to_string(),
-        title: "ABCDEFGHIJKLMNOP".to_string(),
-        subtitle: None,
-        badges: vec![rex_explorer_plugin_api::ViewBadge {
-            text: "okay".to_string(),
-            tone: rex_explorer_plugin_api::ViewTone::Ok,
-        }],
-        actions: Vec::new(),
-    };
-    let narrow_view = rex_explorer_plugin_api::View {
-        id: "gh.prs".to_string(),
-        title: "PRs".to_string(),
-        toolbar: Vec::new(),
-        groups: vec![rex_explorer_plugin_api::ViewGroup {
-            id: "g".to_string(),
-            title: "Open".to_string(),
-            rows: vec![narrow],
-        }],
-        empty_text: None,
-        error_text: None,
-    };
-    let narrow_model = plugin_row_model(narrow_view, None);
-    let narrow_frame = render_panel_frame(&narrow_model, false, 16, &HashSet::new());
-    let narrow_plain = strip_panel_ansi(&narrow_frame.text);
-    let narrow_line = narrow_plain
-        .lines()
-        .find(|line| line.contains("ABCDEF"))
-        .expect("narrow row line");
-    assert!(
-        narrow_line.ends_with("[okay]"),
-        "badge zone still renders at width 16: {narrow_line:?}"
-    );
-    let narrow_title = narrow_line
-        .trim_start()
-        .split("  ")
-        .next()
-        .expect("title segment");
-    assert!(
-        crate::render::visible_len(narrow_title) >= 16 * 2 / 5,
-        "title keeps its 2/5 floor at width 16: {narrow_title:?}"
-    );
-}
-
-#[test]
-fn tab4_title_floor_holds_when_badge_zone_is_full() {
+/// Render a single Tab4 plugin row and return the plain row line.
+fn render_tab4_single_row(title: &str, badge: &str, width: usize) -> String {
     let view = rex_explorer_plugin_api::View {
         id: "gh.prs".to_string(),
         title: "PRs".to_string(),
@@ -8177,10 +8094,10 @@ fn tab4_title_floor_holds_when_badge_zone_is_full() {
             title: "Open".to_string(),
             rows: vec![rex_explorer_plugin_api::ViewRow {
                 id: "r1".to_string(),
-                title: "ABCDEFGHIJKLMNOPQRSTUVWXYZ".to_string(),
+                title: title.to_string(),
                 subtitle: None,
                 badges: vec![rex_explorer_plugin_api::ViewBadge {
-                    text: "Supercalifragilistic".to_string(),
+                    text: badge.to_string(),
                     tone: rex_explorer_plugin_api::ViewTone::Ok,
                 }],
                 actions: Vec::new(),
@@ -8190,17 +8107,86 @@ fn tab4_title_floor_holds_when_badge_zone_is_full() {
         error_text: None,
     };
     let model = plugin_row_model(view, None);
-    let frame = render_panel_frame(&model, false, 40, &HashSet::new());
+    let frame = render_panel_frame(&model, false, width, &HashSet::new());
     let plain = strip_panel_ansi(&frame.text);
-    let line = plain
-        .lines()
-        .find(|line| line.contains("ABCDEF"))
-        .expect("row line");
-    assert_eq!(crate::render::visible_len(line), 40, "{line:?}");
-    let title = line.trim_start().split("  ").next().expect("title segment");
+    let row = frame
+        .hits
+        .iter()
+        .find(|hit| matches!(hit.target, PanelTarget::PluginRow { .. }))
+        .expect("row hit")
+        .row;
+    plain.lines().nth(row).expect("row line").to_string()
+}
+
+/// Assert the rendered row structurally instead of splitting it on spaces:
+/// the title is `cut_word` at the budget left after the right-edge badge chip,
+/// the gap is at least one column, and the 2/5 width floor holds exactly
+/// (integer truncation would accept 6 columns where 6.4 is required at 16).
+fn assert_tab4_row_layout(title: &str, badge: &str, width: usize, exact: Option<&str>) -> String {
+    let line = render_tab4_single_row(title, badge, width);
+    let zone_max = (width * 3 / 5).saturating_sub(3);
+    let full_chip = format!("[{badge}]");
+    let chip_text = if crate::render::visible_len(&full_chip) <= zone_max {
+        badge.to_string()
+    } else {
+        cut_to(badge, zone_max.saturating_sub(2))
+    };
+    let chip = format!("[{chip_text}]");
+    let zone_len = crate::render::visible_len(&chip);
+    let budget = width - 2 - zone_len - 1;
+    let expected_title = cut_word(title, budget);
+    let gap = width - 2 - crate::render::visible_len(&expected_title) - zone_len;
     assert!(
-        crate::render::visible_len(title) >= 40 * 2 / 5,
-        "title keeps its 2/5 floor with a full badge zone: {title:?}"
+        gap >= 1,
+        "at least one gap column at width {width}: {line:?}"
+    );
+    let expected = format!("  {}{}{}", expected_title, " ".repeat(gap), chip);
+    assert_eq!(line, expected, "exact layout at width {width}");
+    if let Some(exact) = exact {
+        assert_eq!(line, exact, "exact line at width {width}");
+    }
+    // (a) the line is exactly the requested width in visible columns.
+    assert_eq!(crate::render::visible_len(&line), width, "{line:?}");
+    // (b) the badge chip is flush right, ending at column `width`.
+    assert!(line.ends_with(&chip), "chip at right edge: {line:?}");
+    // (c) the title is a prefix of the input title and keeps the exact floor.
+    let stem = expected_title.strip_suffix('…').unwrap_or(&expected_title);
+    assert!(
+        !stem.is_empty(),
+        "non-empty title at width {width}: {line:?}"
+    );
+    assert!(
+        title.starts_with(stem),
+        "title starts with the input prefix at width {width}: {expected_title:?}"
+    );
+    assert!(
+        crate::render::visible_len(&expected_title) * 5 >= width * 2,
+        "title keeps an exact 2/5 floor at width {width}: {expected_title:?}"
+    );
+    line
+}
+
+#[test]
+fn tab4_long_badge_shrinks_title_to_floor_and_stays_visible() {
+    assert_tab4_row_layout(
+        "#151 feat: merge GitHub pull request",
+        "Changes requested",
+        40,
+        Some("  #151 feat: merge…  [Changes requested]"),
+    );
+
+    // Boundary widths around the narrowest width that renders the badge zone.
+    assert_tab4_row_layout("ABCDEFGHIJKLMNOP", "okay", 16, Some("  ABCDEF… [okay]"));
+    assert_tab4_row_layout("ABCDEFGHIJKLMNOP", "okay", 17, Some("  ABCDEFG… [okay]"));
+}
+
+#[test]
+fn tab4_title_floor_holds_when_badge_zone_is_full() {
+    let line = assert_tab4_row_layout(
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        "Supercalifragilistic",
+        40,
+        None,
     );
     assert!(
         line.trim_end().ends_with(']'),
@@ -8798,6 +8784,8 @@ fn tab4_action_keys_dispatch_from_model_without_hit_spans() {
         detail: String::new(),
         danger: true,
     });
+    let mut close_action = plugin_action("close", "Close");
+    close_action.key = Some("x".to_string());
     let mut refresh = plugin_action("refresh", "Refresh");
     refresh.key = Some("R".to_string());
     let view = rex_explorer_plugin_api::View {
@@ -8812,7 +8800,7 @@ fn tab4_action_keys_dispatch_from_model_without_hit_spans() {
                 title: "Row".to_string(),
                 subtitle: None,
                 badges: Vec::new(),
-                actions: vec![open_action, merge_action],
+                actions: vec![open_action, merge_action, close_action],
             }],
         }],
         empty_text: None,
@@ -8942,6 +8930,77 @@ fn tab4_action_keys_dispatch_from_model_without_hit_spans() {
         "confirm action never reaches the worker before confirmation"
     );
     assert_eq!(inflight, 2, "dialog does not count as an in-flight action");
+
+    // Back-to-back row keys keep the row selected: the first action must not
+    // drop the selection, so the second key resolves on the same row without
+    // re-selecting it.
+    let selected = Some(PanelTarget::PluginRow {
+        plugin_id: "gh".to_string(),
+        view_id: "gh.prs".to_string(),
+        row_id: "r1".to_string(),
+    });
+    let selection = super::run::dispatch_plugin_key_for_selection(
+        &model.plugin_views,
+        selected.as_ref(),
+        'o',
+        &view_worker,
+        &action_worker,
+        &mut menu_dialog,
+        &menu_worker,
+        &mut notice,
+        &mut inflight,
+    )
+    .expect("first row key resolves");
+    assert_eq!(
+        selection, selected,
+        "row stays selected after its action key"
+    );
+    let job = jobs
+        .recv_timeout(std::time::Duration::from_secs(1))
+        .expect("first row key submits an action job");
+    assert_eq!(job.args.action_id, "open");
+    assert_eq!(job.args.row_id.as_deref(), Some("r1"));
+
+    let selection = super::run::dispatch_plugin_key_for_selection(
+        &model.plugin_views,
+        selection.as_ref(),
+        'x',
+        &view_worker,
+        &action_worker,
+        &mut menu_dialog,
+        &menu_worker,
+        &mut notice,
+        &mut inflight,
+    )
+    .expect("second row key resolves on the still-selected row");
+    assert_eq!(
+        selection, selected,
+        "row stays selected after the second action key"
+    );
+    let job = jobs
+        .recv_timeout(std::time::Duration::from_secs(1))
+        .expect("second row key submits an action job");
+    assert_eq!(job.args.action_id, "close");
+    assert_eq!(job.args.row_id.as_deref(), Some("r1"));
+
+    // Toolbar actions leave the selection unchanged.
+    let selection = super::run::dispatch_plugin_key_for_selection(
+        &model.plugin_views,
+        selected.as_ref(),
+        'R',
+        &view_worker,
+        &action_worker,
+        &mut menu_dialog,
+        &menu_worker,
+        &mut notice,
+        &mut inflight,
+    )
+    .expect("toolbar key resolves with a row selected");
+    assert_eq!(selection, selected, "toolbar action keeps the row selected");
+    let job = jobs
+        .recv_timeout(std::time::Duration::from_secs(1))
+        .expect("toolbar key submits an action job");
+    assert_eq!(job.args.action_id, "refresh");
 
     // An unbound key is a no-op.
     assert!(
