@@ -8,6 +8,7 @@ use std::process::Command;
 use std::sync::{Mutex, MutexGuard};
 
 use chrono::{Duration as ChronoDuration, Utc};
+use rex_explorer_plugin_api::protocol::MAX_MESSAGE_BYTES;
 use rex_explorer_plugin_api::view::{is_reserved_action_key, is_valid_view_id};
 use serde_json::{Value, json};
 
@@ -3025,6 +3026,226 @@ fn badges_order_status_milestone_assignees_then_labels() {
     assert!(
         log.contains("--json number,title,author,labels,assignees,updatedAt,url,milestone"),
         "{log}"
+    );
+}
+
+#[test]
+fn view_bounds_large_closed_response_and_keeps_current_choices() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let repo_labels: Vec<Value> = (0..50)
+        .map(|index| json!({ "name": format!("label-{index:02}") }))
+        .collect();
+    let repo_assignees: Vec<Value> = (0..50)
+        .map(|index| json!({ "login": format!("user-{index:02}") }))
+        .collect();
+    let repo_milestones: Vec<Value> = (0..30)
+        .map(|index| json!({ "title": format!("milestone-{index:02}"), "state": "open" }))
+        .collect();
+    let closed_prs: Vec<Value> = (1..=50)
+        .map(|number| {
+            json!({
+                "number": number,
+                "title": format!("Closed PR {number}"),
+                "author": { "login": "alice" },
+                "headRefName": "fix/closed",
+                "baseRefName": "main",
+                "isDraft": false,
+                "reviewDecision": "",
+                "statusCheckRollup": [],
+                "labels": [{ "name": "label-00" }, { "name": "label-01" }],
+                "assignees": [{ "login": "user-00" }, { "login": "user-01" }],
+                "milestone": { "title": if number % 2 == 0 { "milestone-00" } else { "carried-old" } },
+                "updatedAt": ago_rfc3339(0, 1),
+                "url": format!("https://github.com/owner/repo/pull/{number}"),
+                "headRefOid": "abc123",
+                "mergeable": "UNKNOWN"
+            })
+        })
+        .collect();
+    let closed_issues: Vec<Value> = (51..=100)
+        .map(|number| {
+            json!({
+                "number": number,
+                "title": format!("Closed issue {number}"),
+                "author": { "login": "erin" },
+                "labels": [{ "name": "label-00" }, { "name": "label-01" }],
+                "assignees": [{ "login": "user-00" }, { "login": "user-01" }],
+                "milestone": { "title": if number % 2 == 0 { "milestone-00" } else { "carried-old" } },
+                "updatedAt": ago_rfc3339(0, 2),
+                "url": format!("https://github.com/owner/repo/issues/{number}")
+            })
+        })
+        .collect();
+    let _closed_pr = EnvGuard::set(
+        "FAKE_GH_CLOSED_PR_OUT",
+        Value::Array(closed_prs).to_string(),
+    );
+    let _closed_issue = EnvGuard::set(
+        "FAKE_GH_CLOSED_ISSUE_OUT",
+        Value::Array(closed_issues).to_string(),
+    );
+    let _labels = EnvGuard::set("FAKE_GH_LABEL_OUT", Value::Array(repo_labels).to_string());
+    let _assignees = EnvGuard::set(
+        "FAKE_GH_ASSIGNEES_OUT",
+        Value::Array(repo_assignees).to_string(),
+    );
+    let _milestones = EnvGuard::set(
+        "FAKE_GH_MILESTONES_OUT",
+        Value::Array(repo_milestones).to_string(),
+    );
+    let mut mode = action_params(&fixture, "mode", None);
+    mode["args"]["choice_id"] = json!("closed");
+    github::execute("mode", &mode).unwrap();
+
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let serialized = serde_json::to_string(&view).unwrap();
+    assert!(
+        serialized.len() <= 700_000,
+        "serialized view exceeded budget: {}",
+        serialized.len()
+    );
+    assert!(serialized.len() < MAX_MESSAGE_BYTES, "{}", serialized.len());
+
+    let rows: Vec<&Value> = view["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|group| group["rows"].as_array().unwrap())
+        .collect();
+    assert_eq!(rows.len(), 100);
+    for row in rows {
+        let labels = labels_action(row);
+        let label_choices = labels["choices"].as_array().unwrap();
+        assert_eq!(label_choices[0]["subtitle"], "current", "{row}");
+        assert!(
+            label_choices[0]["id"].as_str().unwrap().starts_with("r:"),
+            "{row}"
+        );
+        assert!(
+            label_choices
+                .iter()
+                .any(|choice| choice["subtitle"].is_null()),
+            "non-current labels still offered on {}",
+            row["id"]
+        );
+
+        let assignees = assignees_action(row);
+        let assignee_choices = assignees["choices"].as_array().unwrap();
+        let current_assignees = assignee_choices
+            .iter()
+            .filter(|choice| choice["subtitle"] == "current")
+            .count();
+        assert_eq!(current_assignees, 2, "{row}");
+        assert!(
+            assignee_choices
+                .iter()
+                .any(|choice| choice["subtitle"].is_null()),
+            "non-current assignees still offered on {}",
+            row["id"]
+        );
+
+        let milestone = milestone_action(row);
+        let milestone_choices = milestone["choices"].as_array().unwrap();
+        assert_eq!(milestone_choices[0]["subtitle"], "current", "{row}");
+        assert!(
+            milestone_choices[0]["id"]
+                .as_str()
+                .unwrap()
+                .starts_with("c:"),
+            "{row}"
+        );
+        assert!(
+            milestone_choices
+                .iter()
+                .any(|choice| choice["subtitle"].is_null()),
+            "non-current milestones still offered on {}",
+            row["id"]
+        );
+    }
+
+    // A small view still offers the whole list.
+    fs::remove_dir_all(fixture.data_dir.path().join("cache")).unwrap();
+    let _closed_pr = EnvGuard::remove("FAKE_GH_CLOSED_PR_OUT");
+    let _closed_issue = EnvGuard::remove("FAKE_GH_CLOSED_ISSUE_OUT");
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", single_pr_payload(2, &["label-00"]));
+    let small_labels: Vec<Value> = (0..5)
+        .map(|index| json!({ "name": format!("small-{index}") }))
+        .collect();
+    let _labels = EnvGuard::set("FAKE_GH_LABEL_OUT", Value::Array(small_labels).to_string());
+    let mut mode = action_params(&fixture, "mode", None);
+    mode["args"]["choice_id"] = json!("prs");
+    github::execute("mode", &mode).unwrap();
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let labels = labels_action(row_by_id(&view, "pr-2"));
+    let offered: Vec<&str> = labels["choices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|choice| choice["label"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        offered,
+        ["small-0", "small-1", "small-2", "small-3", "small-4"]
+    );
+}
+
+#[test]
+fn badges_cap_worst_case_item_and_degrade_labels() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let prs = json!([{
+        "number": 5,
+        "title": "Worst case badges",
+        "author": { "login": "alice" },
+        "headRefName": "feat/badges",
+        "baseRefName": "main",
+        "isDraft": true,
+        "reviewDecision": "APPROVED",
+        "statusCheckRollup": [
+            { "conclusion": "SUCCESS", "status": "COMPLETED" }
+        ],
+        "labels": [
+            { "name": "label-a" },
+            { "name": "label-b" },
+            { "name": "label-c" },
+            { "name": "label-d" }
+        ],
+        "assignees": [
+            { "login": "alice" },
+            { "login": "bob" },
+            { "login": "carol" },
+            { "login": "dave" }
+        ],
+        "milestone": { "title": "v1.0" },
+        "updatedAt": ago_rfc3339(1, 0),
+        "url": "https://github.com/owner/repo/pull/5",
+        "headRefOid": "abc123",
+        "mergeable": "CONFLICTING"
+    }])
+    .to_string();
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", prs);
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", "[]");
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let row = row_by_id(&view, "pr-5");
+    let badges = badge_texts(row);
+    assert!(badges.len() <= 12, "{badges:?}");
+    assert_eq!(
+        badges,
+        [
+            "Draft",
+            "Approved",
+            "Checks passed",
+            "Conflicts",
+            "milestone: v1.0",
+            "@alice",
+            "@bob",
+            "@carol",
+            "+1",
+            "label-a",
+            "label-b",
+            "+2"
+        ]
     );
 }
 
