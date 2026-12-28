@@ -2250,7 +2250,8 @@ fn drop_trailing_choice(
         .unwrap_or(0);
     let removed = choices.remove(index);
     let cost = if only_choice {
-        serialized_len
+        // Pruning the empty array also removes `,"choices":[]`.
+        serialized_len.saturating_add(13)
     } else {
         choice_serialized_cost(&removed)
     };
@@ -3522,12 +3523,14 @@ fn assignees_row(params: &Value) -> Value {
         candidates.into_iter().find(|login| digest_matches(login))
     };
     let Some(login) = login else {
+        if confirmed_remove {
+            return notice_result(
+                &format!("The assignees on {target} changed; refresh and try again"),
+                "warn",
+            );
+        }
         return notice_result(
-            if confirmed_remove {
-                "Unknown assignee; reopen the picker"
-            } else {
-                "That user is not in this repository's assignee list"
-            },
+            "That user is not in this repository's assignee list",
             "error",
         );
     };
@@ -3636,24 +3639,19 @@ fn milestone_row(params: &Value) -> Value {
         }
     };
     let title = if confirmed_clear {
-        fresh
-            .as_deref()
-            .filter(|title| choice_digest_matches(title, digest))
-            .map(str::to_string)
-            .or_else(|| {
-                // Best-effort candidate lookup only to name the title for the
-                // stale-picker notice.
-                load_or_fetch_milestones(&repo, root.as_deref(), VIEW_DEADLINE)
-                    .ok()
-                    .and_then(|milestones| {
-                        milestones
-                            .into_iter()
-                            .map(|milestone| milestone.title)
-                            .find(|title| {
-                                valid_milestone_title(title) && choice_digest_matches(title, digest)
-                            })
-                    })
-            })
+        let Some(fresh_title) = fresh.as_deref() else {
+            return notice_result(
+                &format!("The milestone on {target} changed; refresh and try again"),
+                "warn",
+            );
+        };
+        if !choice_digest_matches(fresh_title, digest) {
+            return notice_result(
+                &format!("The milestone on {target} changed; refresh and try again"),
+                "warn",
+            );
+        }
+        fresh_title.to_string()
     } else {
         let milestones = match load_or_fetch_milestones(&repo, root.as_deref(), VIEW_DEADLINE) {
             Ok(milestones) => milestones,
@@ -3665,24 +3663,19 @@ fn milestone_row(params: &Value) -> Value {
         if milestones.is_empty() {
             return notice_result("This repository has no milestones", "warn");
         }
-        milestones
+        let Some(title) = milestones
             .iter()
             .map(|milestone| milestone.title.as_str())
             .find(|title| valid_milestone_title(title) && choice_digest_matches(title, digest))
-            .map(str::to_string)
+        else {
+            return notice_result(
+                "That milestone is not in this repository's milestone list",
+                "error",
+            );
+        };
+        title.to_string()
     };
-    let Some(title) = title else {
-        return notice_result(
-            if confirmed_clear {
-                "Unknown milestone; reopen the picker"
-            } else {
-                "That milestone is not in this repository's milestone list"
-            },
-            "error",
-        );
-    };
-    let currently_set = fresh.as_deref() == Some(title.as_str());
-    if confirmed_clear != currently_set {
+    if !confirmed_clear && fresh.as_deref() == Some(title.as_str()) {
         return notice_result(
             &format!("The milestone on {target} changed; refresh and try again"),
             "warn",
@@ -4560,6 +4553,62 @@ exit 0
         assert_eq!(choices.len(), 1);
         assert_eq!(choices[0]["label"], "legacy");
         assert_eq!(choices[0]["subtitle"], "current");
+    }
+
+    #[test]
+    fn single_choice_drop_does_not_cost_a_current_choice() {
+        let edge_choice = json!({
+            "id": "a:0123456789abcdef",
+            "label": "candidate",
+            "confirm": { "title": "Set it?", "danger": false }
+        });
+        let current_choice = json!({
+            "id": "r:fedcba9876543210",
+            "label": "current",
+            "subtitle": "current",
+            "confirm": { "title": "Unset it?", "danger": false }
+        });
+        let choice_len = serde_json::to_string(&edge_choice).unwrap().len();
+        let mut view = json!({
+            "id": "github",
+            "title": "",
+            "groups": [{
+                "id": "group",
+                "title": "Group",
+                "rows": [
+                    {
+                        "id": "row-edge",
+                        "title": "Edge",
+                        "actions": [{
+                            "id": "labels",
+                            "label": "Labels",
+                            "choices": [edge_choice]
+                        }]
+                    },
+                    {
+                        "id": "row-current",
+                        "title": "Current",
+                        "actions": [{
+                            "id": "labels",
+                            "label": "Labels",
+                            "choices": [current_choice]
+                        }]
+                    }
+                ]
+            }]
+        });
+        let target_len = VIEW_RESPONSE_BUDGET_BYTES + choice_len + 1;
+        let base_len = serde_json::to_string(&view).unwrap().len();
+        view["title"] = json!("p".repeat(target_len - base_len));
+        assert_eq!(serde_json::to_string(&view).unwrap().len(), target_len);
+        let bounded = enforce_view_budget(view);
+        let rows = bounded["groups"][0]["rows"].as_array().unwrap();
+        assert!(rows[0]["actions"][0].get("choices").is_none(), "{bounded}");
+        assert!(
+            rows[1]["actions"][0]["choices"].is_array(),
+            "dropping a lone edge choice overcharged the current choice: {bounded}"
+        );
+        assert!(serde_json::to_string(&bounded).unwrap().len() <= VIEW_RESPONSE_BUDGET_BYTES);
     }
 
     #[test]

@@ -104,12 +104,14 @@ Re-run `rex-explorer plugin install github` after an upgrade to get the newly bu
   #<n> changed; refresh and try again`, and a fetch failure refuses with `Could not
   verify the assignees on PR #<n>; try again`. Removal resolves the chosen digest
   against the fresh assignees (with a best-effort cached-candidate lookup only to
-  recover the login casing), so it works without the repository candidate list; an
-  unknown removal digest refuses with `Unknown assignee; reopen the picker`. A
-  non-current (add) choice resolves its digest against the repository candidate list
-  and an unknown digest refuses with `That user is not in this repository's assignee
-  list`. A missing choice id refuses with `Choose an assignee from the picker`; free
-  text never reaches `gh`, and the login is passed as one argv element. Success shows
+  recover the login casing), so it works without the repository candidate list; a
+  well-formed removal digest that no longer matches the fresh state refuses with the
+  stale-picker refresh notice, and only a malformed id refuses with `Unknown
+  assignee; reopen the picker`. A non-current (add) choice resolves its digest
+  against the repository candidate list and an unknown digest refuses with `That
+  user is not in this repository's assignee list`. A missing choice id refuses with
+  `Choose an assignee from the picker`; free text never reaches `gh`, and the login is
+  passed as one argv element. Success shows
   `Assigned <login> to PR #<n>` / `Unassigned <login> from PR #<n>`; update failures
   show `Assignee update failed: <gh stderr>` (tokens redacted). One assignee changes
   per invocation. If the candidate fetch fails, the view rows stay usable: removal
@@ -131,20 +133,20 @@ Re-run `rex-explorer plugin install github` after an upgrade to get the newly bu
   view <n> --json milestone` / `gh issue view <n> --json milestone` (10 s cap): a stale
   picker whose direction no longer matches refuses with `The milestone on PR #<n>
   changed; refresh and try again`; a fetch failure refuses with `Could not verify the
-  milestone on PR #<n>; try again`. Clearing resolves the chosen digest against the
-  fresh milestone title (no candidate list needed, and a fresh title with a leading `-`
-  can still be cleared; a best-effort cached-candidate lookup only recovers the title
-  for the stale-picker notice), with an unknown clear digest refused as `Unknown
-  milestone; reopen the picker`. Setting resolves the digest against the repository
-  milestone candidate list: an empty list warns `This repository has no milestones`,
-  and an unknown digest refuses with `That milestone is not in this repository's
-  milestone list`. A missing choice id refuses with `Choose a milestone from the
-  picker`; free text never reaches `gh`. Success shows ``Set milestone `<title>` on PR
-  #<n>`` / ``Cleared milestone `<title>` from PR #<n>``; update failures show
-  `Milestone update failed: <gh stderr>` (tokens redacted). One milestone changes per
-  invocation. If the candidate fetch fails, the view rows stay usable: clearing still
-  works from the fresh item state, while a set refuses with `Could not load
-  milestones: <message>` (tokens redacted).
+  milestone on PR #<n>; try again`. Clearing resolves the chosen digest only against
+  the fresh milestone title (no candidate list needed, and a fresh title with a leading
+  `-` can still be cleared): a well-formed digest that does not match the fresh title
+  refuses with the stale-picker refresh notice, and only a malformed id refuses as
+  `Unknown milestone; reopen the picker`. Setting resolves the digest against the
+  repository milestone candidate list: an empty list warns `This repository has no
+  milestones`, and an unknown digest refuses with `That milestone is not in this
+  repository's milestone list`. A missing choice id refuses with `Choose a milestone
+  from the picker`; free text never reaches `gh`. Success shows ``Set milestone
+  `<title>` on PR #<n>`` / ``Cleared milestone `<title>` from PR #<n>``; update
+  failures show `Milestone update failed: <gh stderr>` (tokens redacted). One
+  milestone changes per invocation. If the candidate fetch fails, the view rows stay
+  usable: clearing still works from the fresh item state, while a set refuses with
+  `Could not load milestones: <message>` (tokens redacted).
 - **Reopen** runs `gh pr reopen <n>` / `gh issue reopen <n>` and shows
   `Reopened PR #<n>` / `Reopened issue #<n>`.
 - **Merge** is a danger-confirmed action that runs `gh pr merge --merge` (a merge commit;

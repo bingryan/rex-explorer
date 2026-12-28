@@ -3687,6 +3687,50 @@ fn sanitized_github_bounded_closed_rows_fit_without_choices() {
 }
 
 #[test]
+fn milestone_clear_stale_invalid_title_warns_changed_without_edit() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let _pr = EnvGuard::set(
+        "FAKE_GH_PR_OUT",
+        single_pr_with_people(2, &[], &[], Some("-dash")),
+    );
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", "[]");
+    let _milestones = EnvGuard::set(
+        "FAKE_GH_MILESTONES_OUT",
+        r#"[{"title":"v1","state":"open"}]"#,
+    );
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let picker = milestone_action(row_by_id(&view, "pr-2"));
+    let clear_id = choice_by_label(picker, "-dash")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(clear_id, "c:b693fbbf1c05e454");
+    let _fresh = EnvGuard::set("FAKE_GH_VIEW_OUT", r#"{"milestone":{"title":"v1"}}"#);
+    fs::write(&fixture.log, "").unwrap();
+    let mut params = action_params(&fixture, "milestone", Some("pr-2"));
+    params["args"]["choice_id"] = json!(clear_id);
+    let result = github::execute("milestone", &params).unwrap();
+    assert_eq!(effect_types(&result), ["notice"]);
+    assert_eq!(result["effects"][0]["tone"], "warn", "{result}");
+    assert_eq!(
+        result["effects"][0]["text"],
+        "The milestone on PR #2 changed; refresh and try again"
+    );
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert!(!log.contains("pr edit"), "{log}");
+
+    let mut params = action_params(&fixture, "milestone", Some("pr-2"));
+    params["args"]["choice_id"] = json!("c:not-a-digest");
+    let malformed = github::execute("milestone", &params).unwrap();
+    assert_eq!(malformed["effects"][0]["tone"], "error", "{malformed}");
+    assert_eq!(
+        malformed["effects"][0]["text"],
+        "Unknown milestone; reopen the picker"
+    );
+}
+
+#[test]
 fn current_cjk_milestone_stays_clearable_in_full_view() {
     let _lock = env_lock();
     let fixture = fixture();
@@ -3726,7 +3770,8 @@ fn current_cjk_milestone_stays_clearable_in_full_view() {
         .iter()
         .find(|choice| choice["subtitle"] == "current")
         .unwrap_or_else(|| panic!("missing current milestone choice in {picker}"));
-    assert_eq!(clear_choice["label"], current_milestone);
+    let expected_label: String = current_milestone.chars().take(200).collect();
+    assert_eq!(clear_choice["label"], expected_label);
     let clear_id = clear_choice["id"].as_str().unwrap().to_string();
     assert!(clear_id.starts_with("c:"), "{clear_id}");
     let digest = &clear_id[2..];
@@ -4577,11 +4622,31 @@ fn assignees_action_refuses_when_candidate_or_fresh_fetch_fails() {
     );
     drop(fresh_empty);
 
+    // A well-formed removal digest missing from the fresh state still warns
+    // that the assignees changed, even without the candidate list.
+    let fresh_changed = EnvGuard::set("FAKE_GH_VIEW_OUT", r#"{"assignees":[]}"#);
+    let mut params = action_params(&fixture, "assignees", Some("pr-2"));
+    params["args"]["choice_id"] = json!(remove_choice.clone());
+    fs::write(&argv_out, "").unwrap();
+    let stale = github::execute("assignees", &params).unwrap();
+    assert_eq!(effect_types(&stale), ["notice"]);
+    assert_eq!(stale["effects"][0]["tone"], "warn", "{stale}");
+    assert_eq!(
+        stale["effects"][0]["text"],
+        "The assignees on PR #2 changed; refresh and try again"
+    );
+    assert!(
+        !read_argv(&argv_out).iter().any(|arg| arg == "edit"),
+        "{:?}",
+        read_argv(&argv_out)
+    );
+    drop(fresh_changed);
+
     // Removal resolves the login against the fresh item state, so it still
     // succeeds while the candidate fetch is failing.
     let fresh_ghost = EnvGuard::set("FAKE_GH_VIEW_OUT", r#"{"assignees":[{"login":"ghost"}]}"#);
     let mut params = action_params(&fixture, "assignees", Some("pr-2"));
-    params["args"]["choice_id"] = remove_choice;
+    params["args"]["choice_id"] = json!(remove_choice);
     fs::write(&argv_out, "").unwrap();
     let removed = github::execute("assignees", &params).unwrap();
     assert_eq!(effect_types(&removed), ["notice", "refresh"]);
@@ -4599,6 +4664,7 @@ fn assignees_action_refuses_when_candidate_or_fresh_fetch_fails() {
         ]
     );
     drop(fresh_ghost);
+
     let log = fs::read_to_string(&fixture.log).unwrap();
     assert!(!log.contains("--add-assignee"), "{log}");
     drop(_assignees_exit);
