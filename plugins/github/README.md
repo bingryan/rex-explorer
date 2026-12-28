@@ -55,7 +55,10 @@ Re-run `rex-explorer plugin install github` after an upgrade to get the newly bu
   labels, assignees, and milestone refuse with a notice when the row is not in the
   focused repository's cached view (for example after switching repositories
   mid-dialog); reopen checks the closed cache, while comment, labels, assignees, and
-  milestone accept any cached row from either the open or closed list.
+  milestone accept any cached row from either the open or closed list. Open PR rows
+  carry 9 actions (including **Assignees** and **Milestone**), which needs a host with
+  the 10-action row cap; an older host caps at 8 and silently drops the 9th
+  (**Milestone**).
 - **Comment** asks for the body in the panel's text input dialog, then shows a non-danger
   confirmation including the first 80 characters of the body. The body is written once to
   a `0600` temporary file in the plugin data directory, passed by path via
@@ -100,36 +103,50 @@ Re-run `rex-explorer plugin install github` after an upgrade to get the newly bu
   assignees` (10 s cap) and compares logins case-insensitively: a stale picker whose
   confirm direction no longer matches the fresh state refuses with `The assignees on PR
   #<n> changed; refresh and try again`, and a fetch failure refuses with `Could not
-  verify the assignees on PR #<n>; try again`. A choice whose digest matches no login
-  in the fetched repository list or fresh item state is refused with `That user is not
-  in this repository's assignee list`; free text never reaches `gh`, and the login is
-  passed as one argv element. Success shows `Assigned <login> to PR #<n>` /
-  `Unassigned <login> from PR #<n>`. One assignee changes per invocation. If the
-  candidate fetch fails, the view rows stay usable and the action refuses with `Could
-  not load assignees: <message>` (tokens redacted).
+  verify the assignees on PR #<n>; try again`. Removal resolves the chosen digest
+  against the fresh assignees (with a best-effort cached-candidate lookup only to
+  recover the login casing), so it works without the repository candidate list; an
+  unknown removal digest refuses with `Unknown assignee; reopen the picker`. A
+  non-current (add) choice resolves its digest against the repository candidate list
+  and an unknown digest refuses with `That user is not in this repository's assignee
+  list`. A missing choice id refuses with `Choose an assignee from the picker`; free
+  text never reaches `gh`, and the login is passed as one argv element. Success shows
+  `Assigned <login> to PR #<n>` / `Unassigned <login> from PR #<n>`; update failures
+  show `Assignee update failed: <gh stderr>` (tokens redacted). One assignee changes
+  per invocation. If the candidate fetch fails, the view rows stay usable: removal
+  still works from the fresh item state, while an add refuses with `Could not load
+  assignees: <message>` (tokens redacted).
 - **Milestone** opens a picker titled `Milestone on PR #<n>` / `Milestone on issue
   #<n>` with up to 50 candidates: the item's current milestone first (whether open or
   closed, `current` subtitle, clear), then the repository's open milestones sorted by
-  title. Closed non-current milestones are not offered. Repository milestones come
-  from `gh api --hostname=<host> repos/<owner>/<name>/milestones?state=all&per_page=100`;
-  titles are validated (1–256 characters, no leading `-`, no NUL, control, or format
-  characters) and only states `open`/`closed` are kept. Choosing the current milestone
-  runs `gh pr edit <n> --remove-milestone --repo=<slug>` / `gh issue edit <n>
-  --remove-milestone` (no value argument); any other choice runs `--milestone <title>`
-  with the title (spaces allowed) as one argv element. Each choice confirms with a
-  non-danger ``Set milestone `<title>` on PR #<n>?`` / ``Clear milestone `<title>`
-  from PR #<n>?`` dialog (`Sets the milestone on GitHub.` / `Clears the milestone on
+  title case-insensitively. Closed non-current milestones are not offered. Repository
+  milestones come from `gh api --hostname=<host>
+  repos/<owner>/<name>/milestones?state=all&per_page=100`; titles are validated (1–256
+  characters, no leading `-`, no NUL, control, or format characters) and only states
+  `open`/`closed` are kept. Choosing the current milestone runs `gh pr edit <n>
+  --remove-milestone --repo=<slug>` / `gh issue edit <n> --remove-milestone
+  --repo=<slug>` (no value argument); any other choice runs `--milestone <title>` with
+  the title (spaces allowed) as one argv element. Each choice confirms with a
+  non-danger ``Set milestone `<title>` on PR #<n>?`` / ``Clear milestone `<title>` from
+  PR #<n>?`` dialog (`Sets the milestone on GitHub.` / `Clears the milestone on
   GitHub.`). Before editing, the action re-fetches the item's milestone with `gh pr
   view <n> --json milestone` / `gh issue view <n> --json milestone` (10 s cap): a stale
   picker whose direction no longer matches refuses with `The milestone on PR #<n>
   changed; refresh and try again`; a fetch failure refuses with `Could not verify the
-  milestone on PR #<n>; try again`; an empty repository list with no fresh milestone
-  warns `This repository has no milestones`; a digest matching no fetched title is
-  refused with `That milestone is not in this repository's milestone list`; free text
-  never reaches `gh`. Success shows ``Set milestone `<title>` on PR #<n>`` / ``Cleared
-  milestone `<title>` from PR #<n>``. One milestone changes per invocation. If the
-  candidate fetch fails, the view rows stay usable and the action refuses with `Could
-  not load milestones: <message>` (tokens redacted).
+  milestone on PR #<n>; try again`. Clearing resolves the chosen digest against the
+  fresh milestone title (no candidate list needed, and a fresh title with a leading `-`
+  can still be cleared; a best-effort cached-candidate lookup only recovers the title
+  for the stale-picker notice), with an unknown clear digest refused as `Unknown
+  milestone; reopen the picker`. Setting resolves the digest against the repository
+  milestone candidate list: an empty list warns `This repository has no milestones`,
+  and an unknown digest refuses with `That milestone is not in this repository's
+  milestone list`. A missing choice id refuses with `Choose a milestone from the
+  picker`; free text never reaches `gh`. Success shows ``Set milestone `<title>` on PR
+  #<n>`` / ``Cleared milestone `<title>` from PR #<n>``; update failures show
+  `Milestone update failed: <gh stderr>` (tokens redacted). One milestone changes per
+  invocation. If the candidate fetch fails, the view rows stay usable: clearing still
+  works from the fresh item state, while a set refuses with `Could not load
+  milestones: <message>` (tokens redacted).
 - **Reopen** runs `gh pr reopen <n>` / `gh issue reopen <n>` and shows
   `Reopened PR #<n>` / `Reopened issue #<n>`.
 - **Merge** is a danger-confirmed action that runs `gh pr merge --merge` (a merge commit;
@@ -152,12 +169,13 @@ Re-run `rex-explorer plugin install github` after an upgrade to get the newly bu
   `repos/<owner>/<name>/milestones?state=all&per_page=100`, with the host and path
   built from the validated remote.
 - Successful close/merge/reopen/label/assignee/milestone actions drop the repository's
-  cached PR and issue rows (all open/closed and Mine variants) plus the cached label,
-  assignee, and milestone lists, show a notice (`Closed PR #<n>`, `Merged PR #<n>`,
-  `Closed issue #<n>`, `Reopened PR #<n>`, `Reopened issue #<n>`, `Added label <label>
-  to …`, `Removed label <label> from …`, `Assigned <login> to …`, `Unassigned <login>
-  from …`, ``Set milestone `<title>` on …``, ``Cleared milestone `<title>` from …``),
-  and ask the view to refresh.
+  cached PR and issue rows (all open/closed and Mine variants) and the cached label
+  list, show a notice (`Closed PR #<n>`, `Merged PR #<n>`, `Closed issue #<n>`,
+  `Reopened PR #<n>`, `Reopened issue #<n>`, `Added label <label> to …`, `Removed label
+  <label> from …`, `Assigned <login> to …`, `Unassigned <login> from …`, ``Set
+  milestone `<title>` on …``, ``Cleared milestone `<title>` from …``), and ask the view
+  to refresh. The cached assignee and milestone candidate lists are kept (item edits
+  do not change repository candidate lists).
 - The last successful PR/issue JSON is cached per repository in the plugin data directory
   (`<app-data>/plugin-data/github`) in separate open/closed × all/mine cache files.
   Fetch failures keep the cached rows and show an error line with tokens redacted.
@@ -167,9 +185,10 @@ Re-run `rex-explorer plugin install github` after an upgrade to get the newly bu
   cached per repository beside the rows cache in `<key>-labels.json`,
   `<key>-assignees.json`, and `<key>-milestones.json` for 120 s (matching the view
   refresh interval), so each refresh cycle fetches them once; each picker offers at
-  most 50 choices with the item's current value first. A candidate fetch failure
-  leaves the view rows usable but refuses the corresponding action with a redacted
-  `Could not load ...` notice.
+  most 50 choices with the item's current value first. A candidate fetch failure leaves
+  the view rows usable and refuses only actions that need the candidate list
+  (adds/sets) with a redacted `Could not load ...` notice; removals and clears resolve
+  from the freshly fetched item state.
 - Comment bodies are treated as data: they are written verbatim to a private temp file
   and never interpolated into a command line.
 - Checkout asks for confirmation, then refuses with a notice when the work tree is dirty

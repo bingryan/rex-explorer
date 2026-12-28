@@ -298,6 +298,25 @@ fn repo_key(repo_name: &str) -> String {
     })
 }
 
+fn cache_file_names(fixture: &Fixture) -> Vec<String> {
+    let cache_dir = fixture.data_dir.path().join("cache");
+    let mut names: Vec<String> = fs::read_dir(&cache_dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Candidate lists survive item mutations; only rows and labels are dropped.
+fn surviving_list_caches() -> [String; 2] {
+    [
+        format!("{}-assignees.json", repo_key("repo")),
+        format!("{}-milestones.json", repo_key("repo")),
+    ]
+}
+
 fn ago_rfc3339(hours: i64, days: i64) -> String {
     (Utc::now() - ChronoDuration::hours(hours) - ChronoDuration::days(days)).to_rfc3339()
 }
@@ -1556,11 +1575,10 @@ fn close_pr_and_issue_run_gh_clear_cache_and_refresh() {
             .any(|line| line == "issue close 10 --repo=github.com/owner/repo"),
         "{log}"
     );
-    let cache_dir = fixture.data_dir.path().join("cache");
     assert_eq!(
-        fs::read_dir(&cache_dir).unwrap().count(),
-        0,
-        "successful close drops the repository's cached rows"
+        cache_file_names(&fixture),
+        surviving_list_caches(),
+        "successful close drops rows and labels but keeps candidate lists"
     );
 
     let unknown = github::execute(
@@ -1673,11 +1691,10 @@ fn merge_runs_gh_merge_and_refreshes_when_fresh_state_is_mergeable() {
         log.contains("pr view 1 --json state,mergeable,reviewDecision"),
         "{log}"
     );
-    let cache_dir = fixture.data_dir.path().join("cache");
     assert_eq!(
-        fs::read_dir(&cache_dir).unwrap().count(),
-        0,
-        "successful merge drops the repository's cached rows"
+        cache_file_names(&fixture),
+        surviving_list_caches(),
+        "successful merge drops rows and labels but keeps candidate lists"
     );
 }
 
@@ -2072,11 +2089,10 @@ fn reopen_runs_gh_clears_cache_and_refreshes() {
     assert_eq!(effect_types(&result), ["notice", "refresh"]);
     assert_eq!(result["effects"][0]["tone"], "ok");
     assert_eq!(result["effects"][0]["text"], "Reopened PR #7");
-    let cache_dir = fixture.data_dir.path().join("cache");
     assert_eq!(
-        fs::read_dir(&cache_dir).unwrap().count(),
-        0,
-        "reopen drops the repository's cached rows"
+        cache_file_names(&fixture),
+        surviving_list_caches(),
+        "reopen drops rows and labels but keeps candidate lists"
     );
 
     github::view("github", &github_origin(&fixture)).unwrap();
@@ -2087,7 +2103,7 @@ fn reopen_runs_gh_clears_cache_and_refreshes() {
     .unwrap();
     assert_eq!(effect_types(&issue), ["notice", "refresh"]);
     assert_eq!(issue["effects"][0]["text"], "Reopened issue #11");
-    assert_eq!(fs::read_dir(&cache_dir).unwrap().count(), 0);
+    assert_eq!(cache_file_names(&fixture), surviving_list_caches());
 
     let log = fs::read_to_string(&fixture.log).unwrap();
     assert!(
@@ -2481,11 +2497,10 @@ fn labels_action_adds_and_removes_labels_on_prs_and_issues() {
         "{log}"
     );
     assert!(!log.contains("label list"), "fresh cache was reused: {log}");
-    let cache_dir = fixture.data_dir.path().join("cache");
     assert_eq!(
-        fs::read_dir(&cache_dir).unwrap().count(),
-        0,
-        "label action drops the repository's cached rows and labels"
+        cache_file_names(&fixture),
+        surviving_list_caches(),
+        "label action drops rows and labels but keeps candidate lists"
     );
     drop(fresh);
 
@@ -3499,11 +3514,10 @@ fn assignees_action_adds_and_removes_on_prs_and_issues() {
         !log.contains("assignees?per_page"),
         "fresh cache reused: {log}"
     );
-    let cache_dir = fixture.data_dir.path().join("cache");
     assert_eq!(
-        fs::read_dir(&cache_dir).unwrap().count(),
-        0,
-        "assignee action drops cached rows and lists"
+        cache_file_names(&fixture),
+        surviving_list_caches(),
+        "assignee action drops rows and labels but keeps candidate lists"
     );
     drop(fresh);
 
@@ -4128,11 +4142,10 @@ fn milestone_action_sets_and_clears_on_prs_and_issues() {
             .any(|line| { line == "pr view 2 --json milestone --repo=github.com/owner/repo" }),
         "{log}"
     );
-    let cache_dir = fixture.data_dir.path().join("cache");
     assert_eq!(
-        fs::read_dir(&cache_dir).unwrap().count(),
-        0,
-        "milestone action drops cached rows and lists"
+        cache_file_names(&fixture),
+        surviving_list_caches(),
+        "milestone action drops rows and labels but keeps candidate lists"
     );
     drop(fresh);
 

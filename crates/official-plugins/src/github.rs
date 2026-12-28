@@ -57,7 +57,7 @@ const PR_STATUS_JQ: &str =
 const LIST_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
 /// Repository list cache lifetime (labels, assignees, milestones), matching
 /// the default view refresh interval.
-const LABELS_TTL_SECS: u64 = 120;
+const LIST_TTL_SECS: u64 = 120;
 /// Whole `ui.get_view` serialized response budget, below the host's 1 MiB
 /// JSON-RPC line cap.
 const VIEW_RESPONSE_BUDGET_BYTES: usize = 700_000;
@@ -524,7 +524,7 @@ fn save_labels_cache(repo: &Repo, labels: &[String]) {
 }
 
 fn labels_cache_is_fresh(cache: &LabelsCache) -> bool {
-    unix_now().saturating_sub(cache.fetched_at) < LABELS_TTL_SECS
+    unix_now().saturating_sub(cache.fetched_at) < LIST_TTL_SECS
 }
 
 fn load_assignees_cache(repo: &Repo) -> Option<AssigneesCache> {
@@ -542,7 +542,7 @@ fn save_assignees_cache(repo: &Repo, assignees: &[String]) {
 }
 
 fn assignees_cache_is_fresh(cache: &AssigneesCache) -> bool {
-    unix_now().saturating_sub(cache.fetched_at) < LABELS_TTL_SECS
+    unix_now().saturating_sub(cache.fetched_at) < LIST_TTL_SECS
 }
 
 fn load_milestones_cache(repo: &Repo) -> Option<MilestonesCache> {
@@ -560,7 +560,7 @@ fn save_milestones_cache(repo: &Repo, milestones: &[MilestoneOption]) {
 }
 
 fn milestones_cache_is_fresh(cache: &MilestonesCache) -> bool {
-    unix_now().saturating_sub(cache.fetched_at) < LABELS_TTL_SECS
+    unix_now().saturating_sub(cache.fetched_at) < LIST_TTL_SECS
 }
 
 fn valid_label_name(name: &str) -> bool {
@@ -2388,8 +2388,6 @@ fn clear_cache(repo: &Repo) {
         }
     }
     let _ = std::fs::remove_file(labels_cache_path(repo));
-    let _ = std::fs::remove_file(assignees_cache_path(repo));
-    let _ = std::fs::remove_file(milestones_cache_path(repo));
 }
 
 fn args_str<'a>(params: &'a Value, key: &str) -> Option<&'a str> {
@@ -2775,7 +2773,11 @@ fn milestone_action(
             open.push(milestone.title.as_str());
         }
     }
-    open.sort_unstable();
+    open.sort_by(|a, b| {
+        a.to_ascii_lowercase()
+            .cmp(&b.to_ascii_lowercase())
+            .then_with(|| a.cmp(b))
+    });
     entries.extend(open.into_iter().map(|title| (title, false)));
     let mut choices: Vec<Value> = Vec::new();
     let mut used = 0usize;
@@ -3180,12 +3182,6 @@ fn assignees_row(params: &Value) -> Value {
         Ok(parsed) => parsed,
         Err(notice) => return notice,
     };
-    if kind != "pr" && kind != "issue" {
-        return notice_result(
-            "Assignees are only available for pull requests and issues",
-            "error",
-        );
-    }
     if !cached_row_exists_any(&repo, kind, number) {
         return row_not_in_view_notice(kind, number);
     }
@@ -3327,12 +3323,6 @@ fn milestone_row(params: &Value) -> Value {
         Ok(parsed) => parsed,
         Err(notice) => return notice,
     };
-    if kind != "pr" && kind != "issue" {
-        return notice_result(
-            "Milestone is only available for pull requests and issues",
-            "error",
-        );
-    }
     if !cached_row_exists_any(&repo, kind, number) {
         return row_not_in_view_notice(kind, number);
     }
