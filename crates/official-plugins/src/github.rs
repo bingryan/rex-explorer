@@ -572,20 +572,21 @@ fn is_format_char(ch: char) -> bool {
 }
 
 /// Choice ids carry the confirm-implied direction (`a:` add, `r:` remove)
-/// plus a SHA-256 of the label name, so every label name (including 100-char
-/// unicode ones) stays inside the host's `[A-Za-z0-9._:-]{1,128}` view-id rule.
-fn encode_label_id(name: &str, on_item: bool) -> String {
+/// plus a SHA-256 of the choice value, so every value (including long unicode
+/// names) stays inside the host's `[A-Za-z0-9._:-]{1,128}` view-id rule.
+fn encode_choice_id(name: &str, on_item: bool) -> String {
     let direction = if on_item { "r:" } else { "a:" };
     format!("{direction}{}", sha256_hex(name.as_bytes()))
 }
 
-/// Returns `(confirm_implied_remove, label_hash)`.
-fn decode_label_id(id: &str) -> Option<(bool, &str)> {
+fn decode_direction_digest<'a>(id: &'a str, add: &str, remove: &str) -> Option<(bool, &'a str)> {
     let (direction, digest) = id.split_once(':')?;
-    let removing = match direction {
-        "a" => false,
-        "r" => true,
-        _ => return None,
+    let removing = if direction == add {
+        false
+    } else if direction == remove {
+        true
+    } else {
+        return None;
     };
     if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
@@ -593,8 +594,13 @@ fn decode_label_id(id: &str) -> Option<(bool, &str)> {
     Some((removing, digest))
 }
 
+/// Returns `(confirm_implied_remove, label_hash)`.
+fn decode_choice_id(id: &str) -> Option<(bool, &str)> {
+    decode_direction_digest(id, "a", "r")
+}
+
 fn resolve_label_choice<'a>(id: &str, labels: &'a [String]) -> Result<(bool, &'a str), Value> {
-    let Some((removing, digest)) = decode_label_id(id) else {
+    let Some((removing, digest)) = decode_choice_id(id) else {
         return Err(notice_result(
             "Unknown label; reopen the label picker",
             "error",
@@ -1699,7 +1705,7 @@ fn pr_row(
     now: DateTime<Utc>,
     closed: bool,
     repo_labels: Option<&[String]>,
-    _repo_assignees: Option<&[String]>,
+    repo_assignees: Option<&[String]>,
     _repo_milestones: Option<&[MilestoneOption]>,
 ) -> Option<(Value, String, String)> {
     let number = pr.get("number").and_then(Value::as_u64)?;
@@ -1761,6 +1767,12 @@ fn pr_row(
         ]
     };
     actions.push(labels_action("pr", number, &item_labels, repo_labels));
+    actions.push(assignees_action(
+        "pr",
+        number,
+        &item_assignees,
+        repo_assignees,
+    ));
     let row = json!({
         "id": format!("pr-{number}"),
         "title": format!("#{number} {title}"),
@@ -1787,7 +1799,7 @@ fn issue_row(
     now: DateTime<Utc>,
     closed: bool,
     repo_labels: Option<&[String]>,
-    _repo_assignees: Option<&[String]>,
+    repo_assignees: Option<&[String]>,
     _repo_milestones: Option<&[MilestoneOption]>,
 ) -> Option<(Value, String)> {
     let number = issue.get("number").and_then(Value::as_u64)?;
@@ -1821,6 +1833,12 @@ fn issue_row(
         ]
     };
     actions.push(labels_action("issue", number, &item_labels, repo_labels));
+    actions.push(assignees_action(
+        "issue",
+        number,
+        &item_assignees,
+        repo_assignees,
+    ));
     let row = json!({
         "id": format!("issue-{number}"),
         "title": format!("#{number} {title}"),
@@ -2558,7 +2576,7 @@ fn labels_action(
                 "Adds the label on GitHub."
             };
             let mut choice = json!({
-                "id": encode_label_id(name, on_item),
+                "id": encode_choice_id(name, on_item),
                 "label": name,
                 "confirm": {
                     "title": confirm_title,
@@ -2573,6 +2591,92 @@ fn labels_action(
         })
         .collect();
     action["choices"] = json!(choices);
+    action
+}
+
+fn assignees_action(
+    kind: &str,
+    number: u64,
+    item_assignees: &[String],
+    repo_assignees: Option<&[String]>,
+) -> Value {
+    let target = row_target(kind, number);
+    let mut action = json!({
+        "id": "assignees",
+        "label": format!("Assignees on {target}"),
+        "key": "A",
+    });
+    let mut seen: Vec<String> = Vec::new();
+    let mut current: Vec<&str> = Vec::new();
+    for login in item_assignees {
+        if !valid_assignee_login(login) {
+            continue;
+        }
+        let key = login.to_ascii_lowercase();
+        if seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        current.push(login.as_str());
+    }
+    let mut others: Vec<&str> = Vec::new();
+    if let Some(assignees) = repo_assignees {
+        for login in assignees {
+            if !valid_assignee_login(login) {
+                continue;
+            }
+            let key = login.to_ascii_lowercase();
+            if seen.contains(&key) {
+                continue;
+            }
+            seen.push(key);
+            others.push(login.as_str());
+        }
+    }
+    let sort_logins = |logins: &mut Vec<&str>| {
+        logins.sort_by(|a, b| {
+            a.to_ascii_lowercase()
+                .cmp(&b.to_ascii_lowercase())
+                .then_with(|| a.cmp(b))
+        });
+    };
+    sort_logins(&mut current);
+    sort_logins(&mut others);
+    let ordered = current
+        .into_iter()
+        .map(|login| (login, true))
+        .chain(others.into_iter().map(|login| (login, false)));
+    let choices: Vec<Value> = ordered
+        .take(MAX_ACTION_CHOICES)
+        .map(|(login, on_item)| {
+            let confirm_title = if on_item {
+                format!("Unassign {login} from {target}?")
+            } else {
+                format!("Assign {login} to {target}?")
+            };
+            let detail = if on_item {
+                "Removes the assignee on GitHub."
+            } else {
+                "Assigns the user on GitHub."
+            };
+            let mut choice = json!({
+                "id": encode_choice_id(login, on_item),
+                "label": login,
+                "confirm": {
+                    "title": confirm_title,
+                    "detail": detail,
+                    "danger": false
+                }
+            });
+            if on_item {
+                choice["subtitle"] = json!("current");
+            }
+            choice
+        })
+        .collect();
+    if !choices.is_empty() {
+        action["choices"] = json!(choices);
+    }
     action
 }
 
@@ -2939,6 +3043,138 @@ fn labels_row(params: &Value) -> Value {
     }
 }
 
+fn assignees_row(params: &Value) -> Value {
+    let (repo, kind, number) = match parse_action_row(params) {
+        Ok(parsed) => parsed,
+        Err(notice) => return notice,
+    };
+    if kind != "pr" && kind != "issue" {
+        return notice_result(
+            "Assignees are only available for pull requests and issues",
+            "error",
+        );
+    }
+    if !cached_row_exists_any(&repo, kind, number) {
+        return row_not_in_view_notice(kind, number);
+    }
+    let root = action_repo_root(params);
+    if let Err(notice) = require_authenticated(&repo, root.as_deref()) {
+        return notice;
+    }
+    let Some(choice) = params
+        .get("args")
+        .and_then(|args| args.get("choice_id"))
+        .and_then(Value::as_str)
+    else {
+        return notice_result("Choose an assignee from the picker", "warn");
+    };
+    let Some((confirmed_remove, digest)) = decode_choice_id(choice) else {
+        return notice_result("Unknown assignee; reopen the picker", "error");
+    };
+    let target = row_target(kind, number);
+    let candidates = match load_or_fetch_assignees(&repo, root.as_deref(), VIEW_DEADLINE) {
+        Ok(candidates) => candidates,
+        Err(GhError::Missing) => return notice_result(INSTALL_HINT, "error"),
+        Err(GhError::Failed(message)) => {
+            return notice_result(&format!("Could not load assignees: {message}"), "error");
+        }
+    };
+    let fresh = match fetch_item_assignees(&repo, root.as_deref(), kind, number) {
+        Ok(fresh) => fresh,
+        Err(GhError::Missing) => return notice_result(INSTALL_HINT, "error"),
+        Err(GhError::Failed(_)) => {
+            return notice_result(
+                &format!("Could not verify the assignees on {target}; try again"),
+                "error",
+            );
+        }
+    };
+    let login = candidates
+        .iter()
+        .map(String::as_str)
+        .chain(fresh.iter().map(String::as_str))
+        .find(|login| {
+            valid_assignee_login(login)
+                && digest.eq_ignore_ascii_case(&sha256_hex(login.as_bytes()))
+        })
+        .map(str::to_string);
+    let Some(login) = login else {
+        return notice_result(
+            "That user is not in this repository's assignee list",
+            "error",
+        );
+    };
+    let currently_assigned = fresh
+        .iter()
+        .any(|existing| existing.eq_ignore_ascii_case(&login));
+    if currently_assigned != confirmed_remove {
+        return notice_result(
+            &format!("The assignees on {target} changed; refresh and try again"),
+            "warn",
+        );
+    }
+    let flag = if confirmed_remove {
+        "--remove-assignee"
+    } else {
+        "--add-assignee"
+    };
+    let args: Vec<String> = [
+        kind.to_string(),
+        "edit".to_string(),
+        number.to_string(),
+        flag.to_string(),
+        login.clone(),
+        format!("--repo={}", repo.slug()),
+    ]
+    .into_iter()
+    .collect();
+    match run_gh(&gh_bin(), &args, root.as_deref(), ACTION_TIMEOUT) {
+        Ok(_) => {
+            clear_cache(&repo);
+            let notice = if confirmed_remove {
+                format!("Unassigned {login} from {target}")
+            } else {
+                format!("Assigned {login} to {target}")
+            };
+            notice_and_refresh(&notice, "ok")
+        }
+        Err(GhError::Missing) => notice_result(INSTALL_HINT, "error"),
+        Err(GhError::Failed(message)) => {
+            notice_result(&format!("Assignee update failed: {message}"), "error")
+        }
+    }
+}
+
+/// Current assignees on the item, fetched fresh with a 10 s cap rather than
+/// trusting a row cache that may be stale or belong to another view mode.
+fn fetch_item_assignees(
+    repo: &Repo,
+    root: Option<&Path>,
+    kind: &str,
+    number: u64,
+) -> Result<Vec<String>, GhError> {
+    let args: Vec<String> = [
+        kind.to_string(),
+        "view".to_string(),
+        number.to_string(),
+        "--json".to_string(),
+        "assignees".to_string(),
+        format!("--repo={}", repo.slug()),
+    ]
+    .into_iter()
+    .collect();
+    let result = run_gh(&gh_bin(), &args, root, ITEM_VIEW_TIMEOUT)?;
+    let fresh: Value = serde_json::from_str(result.stdout.trim()).map_err(|error| {
+        GhError::Failed(format!("gh {kind} view returned invalid JSON: {error}"))
+    })?;
+    if !fresh.get("assignees").is_some_and(Value::is_array) {
+        return Err(GhError::Failed(format!(
+            "gh {kind} view returned no assignees"
+        )));
+    }
+    Ok(assignee_logins(&fresh))
+}
+
 /// Current labels on the item, fetched fresh with a 10 s cap rather than
 /// trusting a row cache that may be stale or belong to another view mode.
 fn fetch_item_labels(
@@ -3127,6 +3363,7 @@ pub fn execute(command_id: &str, params: &Value) -> Result<Value, (i64, String)>
         "comment" => Ok(comment_row(params)),
         "review" => Ok(review_row(params)),
         "labels" => Ok(labels_row(params)),
+        "assignees" => Ok(assignees_row(params)),
         _ => Err((-32602, format!("unknown command: {command_id}"))),
     }
 }

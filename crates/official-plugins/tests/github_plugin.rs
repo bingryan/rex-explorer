@@ -568,7 +568,7 @@ fn view_groups_prs_and_builds_badges_and_subtitles() {
     assert!(badge_texts(changes).contains(&"Checks pending"));
     assert!(badge_texts(changes).contains(&"Conflicts"));
     let actions = changes["actions"].as_array().unwrap();
-    assert_eq!(actions.len(), 7);
+    assert_eq!(actions.len(), 8);
     assert_eq!(actions[0]["id"], "open");
     assert_eq!(actions[0]["key"], "o");
     assert_eq!(actions[1]["id"], "checkout");
@@ -619,6 +619,9 @@ fn view_groups_prs_and_builds_badges_and_subtitles() {
     assert_eq!(actions[6]["id"], "labels");
     assert_eq!(actions[6]["label"], "Labels on PR #3");
     assert_eq!(actions[6]["key"], "l");
+    assert_eq!(actions[7]["id"], "assignees");
+    assert_eq!(actions[7]["label"], "Assignees on PR #3");
+    assert_eq!(actions[7]["key"], "A");
 
     let approved = row_by_id(&view, "pr-1");
     assert!(badge_texts(approved).contains(&"Approved"));
@@ -675,7 +678,7 @@ fn view_issues_mode_and_mine_toggle_args() {
     assert!(subtitle.ends_with('d'), "{subtitle}");
     assert_eq!(badge_texts(row), ["bug"]);
     let actions = row["actions"].as_array().unwrap();
-    assert_eq!(actions.len(), 4);
+    assert_eq!(actions.len(), 5);
     assert_eq!(actions[0]["id"], "open");
     assert_eq!(actions[1]["id"], "comment");
     assert_eq!(actions[1]["key"], "C");
@@ -694,6 +697,9 @@ fn view_issues_mode_and_mine_toggle_args() {
     assert_eq!(actions[3]["id"], "labels");
     assert_eq!(actions[3]["label"], "Labels on issue #10");
     assert_eq!(actions[3]["key"], "l");
+    assert_eq!(actions[4]["id"], "assignees");
+    assert_eq!(actions[4]["label"], "Assignees on issue #10");
+    assert_eq!(actions[4]["key"], "A");
 
     let log = fs::read_to_string(&fixture.log).unwrap();
     assert!(log.contains("pr list"), "{log}");
@@ -974,6 +980,15 @@ fn labels_action(row: &Value) -> &Value {
         .unwrap_or_else(|| panic!("labels action missing from {row}"))
 }
 
+fn assignees_action(row: &Value) -> &Value {
+    row["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|action| action["id"] == "assignees")
+        .unwrap_or_else(|| panic!("assignees action missing from {row}"))
+}
+
 fn choice_by_label<'a>(picker: &'a Value, label: &str) -> &'a Value {
     picker["choices"]
         .as_array()
@@ -1020,6 +1035,7 @@ fn view_action_keys_never_collide_with_host_keys() {
     assert!(keys.iter().any(|key| key == "C"));
     assert!(keys.iter().any(|key| key == "a"));
     assert!(keys.iter().any(|key| key == "l"));
+    assert!(keys.iter().any(|key| key == "A"));
     for key in keys {
         assert!(
             !is_reserved_action_key(&key),
@@ -1940,7 +1956,7 @@ fn mode_picker_has_three_choices_and_closed_mode_lists_from_closed_cache() {
 
     let pr = row_by_id(&view, "pr-7");
     let pr_actions = pr["actions"].as_array().unwrap();
-    assert_eq!(pr_actions.len(), 4);
+    assert_eq!(pr_actions.len(), 5);
     assert_eq!(pr_actions[0]["id"], "open");
     assert_eq!(pr_actions[1]["id"], "comment");
     assert_eq!(pr_actions[2]["id"], "reopen");
@@ -1956,10 +1972,13 @@ fn mode_picker_has_three_choices_and_closed_mode_lists_from_closed_cache() {
     assert_eq!(pr_actions[3]["id"], "labels");
     assert_eq!(pr_actions[3]["label"], "Labels on PR #7");
     assert_eq!(pr_actions[3]["key"], "l");
+    assert_eq!(pr_actions[4]["id"], "assignees");
+    assert_eq!(pr_actions[4]["label"], "Assignees on PR #7");
+    assert_eq!(pr_actions[4]["key"], "A");
 
     let issue = row_by_id(&view, "issue-11");
     let issue_actions = issue["actions"].as_array().unwrap();
-    assert_eq!(issue_actions.len(), 4);
+    assert_eq!(issue_actions.len(), 5);
     assert_eq!(issue_actions[2]["id"], "reopen");
     assert_eq!(
         issue_actions[2]["confirm"]["title"],
@@ -1967,6 +1986,8 @@ fn mode_picker_has_three_choices_and_closed_mode_lists_from_closed_cache() {
     );
     assert_eq!(issue_actions[3]["id"], "labels");
     assert_eq!(issue_actions[3]["label"], "Labels on issue #11");
+    assert_eq!(issue_actions[4]["id"], "assignees");
+    assert_eq!(issue_actions[4]["label"], "Assignees on issue #11");
 
     let log = fs::read_to_string(&fixture.log).unwrap();
     assert!(
@@ -3073,6 +3094,565 @@ fn assignee_and_milestone_caches_ttl_refetch_and_failure_keeps_view() {
     assert!(!view.to_string().contains("ghp_MILESTONESECRET"));
     assert!(!assignees_file.exists());
     assert!(!milestones_file.exists());
+}
+
+#[test]
+fn assignees_picker_orders_current_first_filters_invalid_and_caps_at_fifty() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let _pr = EnvGuard::set(
+        "FAKE_GH_PR_OUT",
+        single_pr_with_people(2, &[], &["carol", "bob"], None),
+    );
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", "[]");
+    let long_login = "a".repeat(40);
+    let assignees_json = json!([
+        {"login":"carol"},
+        {"login":"bob"},
+        {"login":"dependabot[bot]"},
+        {"login":"alice"},
+        {"login":"-dash"},
+        {"login":"--flag"},
+        {"login":"trailing-"},
+        {"login":"two--hyphens"},
+        {"login": long_login},
+        {"login":"ünicode"},
+        {"login":"bad[bot]x"},
+        {"login":"[bot]"},
+        {"login":"carol"}
+    ])
+    .to_string();
+    let _assignees = EnvGuard::set("FAKE_GH_ASSIGNEES_OUT", assignees_json);
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let picker = assignees_action(row_by_id(&view, "pr-2"));
+    assert_eq!(picker["label"], "Assignees on PR #2");
+    assert_eq!(picker["key"], "A");
+    let choices = picker["choices"].as_array().unwrap();
+    let offered: Vec<&str> = choices
+        .iter()
+        .map(|choice| choice["label"].as_str().unwrap())
+        .collect();
+    assert_eq!(offered, ["bob", "carol", "alice", "dependabot[bot]"]);
+    for (index, choice) in choices.iter().enumerate() {
+        let current = index < 2;
+        assert_eq!(choice["subtitle"] == "current", current, "{choice}");
+        let id = choice["id"].as_str().unwrap();
+        assert!(is_valid_view_id(id), "{id}");
+        assert!(id.starts_with(if current { "r:" } else { "a:" }), "{id}");
+        assert_eq!(choice["confirm"]["danger"], false);
+    }
+    assert_eq!(
+        choice_by_label(picker, "bob")["confirm"]["title"],
+        "Unassign bob from PR #2?"
+    );
+    assert_eq!(
+        choice_by_label(picker, "bob")["confirm"]["detail"],
+        "Removes the assignee on GitHub."
+    );
+    assert_eq!(
+        choice_by_label(picker, "alice")["confirm"]["title"],
+        "Assign alice to PR #2?"
+    );
+    assert_eq!(
+        choice_by_label(picker, "alice")["confirm"]["detail"],
+        "Assigns the user on GitHub."
+    );
+    assert!(choice_by_label(picker, "alice")["subtitle"].is_null());
+}
+
+#[test]
+fn assignees_picker_caps_at_fifty_keeping_current() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let names: Vec<String> = (0..60).map(|index| format!("l{index:02}")).collect();
+    let assignees_json = json!(
+        names
+            .iter()
+            .map(|login| json!({ "login": login }))
+            .collect::<Vec<_>>()
+    )
+    .to_string();
+    let _assignees = EnvGuard::set("FAKE_GH_ASSIGNEES_OUT", assignees_json);
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", "[]");
+    let _issue = EnvGuard::set(
+        "FAKE_GH_ISSUE_OUT",
+        single_issue_with_people(10, &[], &["l55"], None),
+    );
+    let mut mode = action_params(&fixture, "mode", None);
+    mode["args"]["choice_id"] = json!("issues");
+    github::execute("mode", &mode).unwrap();
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let picker = assignees_action(row_by_id(&view, "issue-10"));
+    assert_eq!(picker["label"], "Assignees on issue #10");
+    let choices = picker["choices"].as_array().unwrap();
+    assert_eq!(choices.len(), 50);
+    assert_eq!(choices[0]["label"], "l55");
+    assert_eq!(choices[0]["subtitle"], "current");
+    assert_eq!(choices[1]["label"], "l00");
+    assert_eq!(choices[49]["label"], "l48");
+    assert!(
+        choices
+            .iter()
+            .all(|choice| is_valid_view_id(choice["id"].as_str().unwrap()))
+    );
+}
+
+#[test]
+fn assignees_action_adds_and_removes_on_prs_and_issues() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let _assignees = EnvGuard::set(
+        "FAKE_GH_ASSIGNEES_OUT",
+        r#"[{"login":"alice"},{"login":"bob"},{"login":"dependabot[bot]"}]"#,
+    );
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", single_pr_with_people(2, &[], &[], None));
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", "[]");
+    let argv_out = fixture.data_dir.path().join("argv.out");
+    let _argv = EnvGuard::set("FAKE_GH_ARGV_OUT", argv_out.to_string_lossy().to_string());
+
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert!(
+        log.lines().any(|line| {
+            line == "api --hostname=github.com repos/owner/repo/assignees?per_page=100"
+        }),
+        "{log}"
+    );
+    let picker = assignees_action(row_by_id(&view, "pr-2"));
+    let add_choice = choice_by_label(picker, "alice");
+    let add_id = add_choice["id"].as_str().unwrap().to_string();
+
+    // Add an assignee to an open PR; the digest hex is case-insensitive.
+    let fresh = EnvGuard::set("FAKE_GH_VIEW_OUT", r#"{"assignees":[]}"#);
+    let uppercase_id = format!("{}{}", &add_id[..2], add_id[2..].to_ascii_uppercase());
+    let mut params = action_params(&fixture, "assignees", Some("pr-2"));
+    params["args"]["choice_id"] = json!(uppercase_id);
+    fs::write(&argv_out, "").unwrap();
+    fs::write(&fixture.log, "").unwrap();
+    let result = github::execute("assignees", &params).unwrap();
+    assert_eq!(effect_types(&result), ["notice", "refresh"], "{result}");
+    assert_eq!(result["effects"][0]["tone"], "ok", "{result}");
+    assert_eq!(
+        result["effects"][0]["text"], "Assigned alice to PR #2",
+        "{result}"
+    );
+    assert_eq!(
+        read_argv(&argv_out),
+        [
+            "pr",
+            "edit",
+            "2",
+            "--add-assignee",
+            "alice",
+            "--repo=github.com/owner/repo"
+        ]
+    );
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert!(
+        log.lines()
+            .any(|line| { line == "pr view 2 --json assignees --repo=github.com/owner/repo" }),
+        "{log}"
+    );
+    assert!(
+        !log.contains("assignees?per_page"),
+        "fresh cache reused: {log}"
+    );
+    let cache_dir = fixture.data_dir.path().join("cache");
+    assert_eq!(
+        fs::read_dir(&cache_dir).unwrap().count(),
+        0,
+        "assignee action drops cached rows and lists"
+    );
+    drop(fresh);
+
+    // Unassign works when fresh login casing differs from the cached login.
+    let _pr_with_assignee = EnvGuard::set(
+        "FAKE_GH_PR_OUT",
+        single_pr_with_people(2, &[], &["alice"], None),
+    );
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let picker = assignees_action(row_by_id(&view, "pr-2"));
+    let remove_choice = choice_by_label(picker, "alice");
+    assert_eq!(remove_choice["subtitle"], "current");
+    assert_eq!(
+        remove_choice["confirm"]["title"],
+        "Unassign alice from PR #2?"
+    );
+    assert_eq!(
+        remove_choice["confirm"]["detail"],
+        "Removes the assignee on GitHub."
+    );
+    let fresh = EnvGuard::set("FAKE_GH_VIEW_OUT", r#"{"assignees":[{"login":"Alice"}]}"#);
+    let mut params = action_params(&fixture, "assignees", Some("pr-2"));
+    params["args"]["choice_id"] = remove_choice["id"].clone();
+    fs::write(&argv_out, "").unwrap();
+    let result = github::execute("assignees", &params).unwrap();
+    assert_eq!(effect_types(&result), ["notice", "refresh"]);
+    assert_eq!(result["effects"][0]["text"], "Unassigned alice from PR #2");
+    assert_eq!(
+        read_argv(&argv_out),
+        [
+            "pr",
+            "edit",
+            "2",
+            "--remove-assignee",
+            "alice",
+            "--repo=github.com/owner/repo"
+        ]
+    );
+    drop(fresh);
+
+    // Issue rows use `gh issue edit` and accept a `[bot]` login.
+    let mut mode = action_params(&fixture, "mode", None);
+    mode["args"]["choice_id"] = json!("issues");
+    github::execute("mode", &mode).unwrap();
+    let _issue_empty = EnvGuard::set(
+        "FAKE_GH_ISSUE_OUT",
+        single_issue_with_people(10, &[], &[], None),
+    );
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let picker = assignees_action(row_by_id(&view, "issue-10"));
+    assert_eq!(picker["label"], "Assignees on issue #10");
+    let add_bot = choice_by_label(picker, "dependabot[bot]");
+    assert_eq!(
+        add_bot["confirm"]["title"],
+        "Assign dependabot[bot] to issue #10?"
+    );
+    let fresh = EnvGuard::set("FAKE_GH_VIEW_OUT", r#"{"assignees":[]}"#);
+    let mut params = action_params(&fixture, "assignees", Some("issue-10"));
+    params["args"]["choice_id"] = add_bot["id"].clone();
+    fs::write(&argv_out, "").unwrap();
+    let result = github::execute("assignees", &params).unwrap();
+    assert_eq!(effect_types(&result), ["notice", "refresh"]);
+    assert_eq!(
+        result["effects"][0]["text"],
+        "Assigned dependabot[bot] to issue #10"
+    );
+    assert_eq!(
+        read_argv(&argv_out),
+        [
+            "issue",
+            "edit",
+            "10",
+            "--add-assignee",
+            "dependabot[bot]",
+            "--repo=github.com/owner/repo"
+        ]
+    );
+    drop(fresh);
+
+    let _issue_assigned = EnvGuard::set(
+        "FAKE_GH_ISSUE_OUT",
+        single_issue_with_people(10, &[], &["dependabot[bot]"], None),
+    );
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let picker = assignees_action(row_by_id(&view, "issue-10"));
+    let remove_bot = choice_by_label(picker, "dependabot[bot]");
+    assert_eq!(remove_bot["subtitle"], "current");
+    let fresh = EnvGuard::set(
+        "FAKE_GH_VIEW_OUT",
+        r#"{"assignees":[{"login":"dependabot[bot]"}]}"#,
+    );
+    let mut params = action_params(&fixture, "assignees", Some("issue-10"));
+    params["args"]["choice_id"] = remove_bot["id"].clone();
+    fs::write(&argv_out, "").unwrap();
+    let result = github::execute("assignees", &params).unwrap();
+    assert_eq!(effect_types(&result), ["notice", "refresh"]);
+    assert_eq!(
+        result["effects"][0]["text"],
+        "Unassigned dependabot[bot] from issue #10"
+    );
+    assert_eq!(
+        read_argv(&argv_out),
+        [
+            "issue",
+            "edit",
+            "10",
+            "--remove-assignee",
+            "dependabot[bot]",
+            "--repo=github.com/owner/repo"
+        ]
+    );
+    drop(fresh);
+}
+
+#[test]
+fn assignees_action_refuses_mismatch_free_text_uncached_and_unauthenticated() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let _assignees = EnvGuard::set(
+        "FAKE_GH_ASSIGNEES_OUT",
+        r#"[{"login":"alice"},{"login":"bob"}]"#,
+    );
+    let _pr = EnvGuard::set(
+        "FAKE_GH_PR_OUT",
+        single_pr_with_people(2, &[], &["bob"], None),
+    );
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", "[]");
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let picker = assignees_action(row_by_id(&view, "pr-2"));
+    let remove_bob = choice_by_label(picker, "bob")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let add_alice = choice_by_label(picker, "alice")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    fs::write(&fixture.log, "").unwrap();
+
+    // Missing choice id.
+    let params = action_params(&fixture, "assignees", Some("pr-2"));
+    let missing = github::execute("assignees", &params).unwrap();
+    assert_eq!(effect_types(&missing), ["notice"]);
+    assert_eq!(missing["effects"][0]["tone"], "warn");
+    assert_eq!(
+        missing["effects"][0]["text"],
+        "Choose an assignee from the picker"
+    );
+
+    // Free text and malformed ids never resolve to a login.
+    for free in ["alice", "free text", "a:", "x:0000", ""] {
+        let mut params = action_params(&fixture, "assignees", Some("pr-2"));
+        params["args"]["choice_id"] = json!(free);
+        let refused = github::execute("assignees", &params).unwrap();
+        assert_eq!(refused["effects"][0]["tone"], "error", "{free:?}");
+        assert_eq!(
+            refused["effects"][0]["text"], "Unknown assignee; reopen the picker",
+            "{free:?}"
+        );
+    }
+    let fresh = EnvGuard::set("FAKE_GH_VIEW_OUT", r#"{"assignees":[]}"#);
+    let mut params = action_params(&fixture, "assignees", Some("pr-2"));
+    params["args"]["choice_id"] = json!(format!("a:{}", "0".repeat(64)));
+    let unknown = github::execute("assignees", &params).unwrap();
+    assert_eq!(unknown["effects"][0]["tone"], "error", "{unknown}");
+    assert_eq!(
+        unknown["effects"][0]["text"], "That user is not in this repository's assignee list",
+        "{unknown}"
+    );
+    drop(fresh);
+
+    // Add when the fresh state already has the user assigned.
+    let fresh = EnvGuard::set("FAKE_GH_VIEW_OUT", r#"{"assignees":[{"login":"alice"}]}"#);
+    let mut params = action_params(&fixture, "assignees", Some("pr-2"));
+    params["args"]["choice_id"] = json!(add_alice);
+    let mismatch = github::execute("assignees", &params).unwrap();
+    assert_eq!(effect_types(&mismatch), ["notice"]);
+    assert_eq!(mismatch["effects"][0]["tone"], "warn");
+    assert_eq!(
+        mismatch["effects"][0]["text"],
+        "The assignees on PR #2 changed; refresh and try again"
+    );
+    drop(fresh);
+
+    // Remove when the fresh state no longer has the user assigned.
+    let fresh = EnvGuard::set("FAKE_GH_VIEW_OUT", r#"{"assignees":[]}"#);
+    let mut params = action_params(&fixture, "assignees", Some("pr-2"));
+    params["args"]["choice_id"] = json!(remove_bob);
+    let mismatch = github::execute("assignees", &params).unwrap();
+    assert_eq!(effect_types(&mismatch), ["notice"]);
+    assert_eq!(mismatch["effects"][0]["tone"], "warn");
+    assert_eq!(
+        mismatch["effects"][0]["text"],
+        "The assignees on PR #2 changed; refresh and try again"
+    );
+    drop(fresh);
+
+    // Rows missing from every cache refuse before any gh call.
+    let mut params = action_params(&fixture, "assignees", Some("pr-999"));
+    params["args"]["choice_id"] = json!(add_alice);
+    let missing_row = github::execute("assignees", &params).unwrap();
+    assert_eq!(effect_types(&missing_row), ["notice"]);
+    assert_eq!(missing_row["effects"][0]["tone"], "warn");
+    assert_eq!(
+        missing_row["effects"][0]["text"],
+        "PR #999 is not in this repository's view; refresh and try again"
+    );
+    let mut params = action_params(&fixture, "assignees", Some("discussion-5"));
+    params["args"]["choice_id"] = json!(add_alice);
+    let unknown_row = github::execute("assignees", &params).unwrap();
+    assert_eq!(unknown_row["effects"][0]["tone"], "error");
+    assert_eq!(unknown_row["effects"][0]["text"], "Unknown row");
+
+    // Host authentication is required.
+    let _auth = EnvGuard::set("FAKE_GH_AUTH_EXIT", "1");
+    let mut params = action_params(&fixture, "assignees", Some("pr-2"));
+    params["args"]["choice_id"] = json!(add_alice);
+    let unauth = github::execute("assignees", &params).unwrap();
+    assert_eq!(effect_types(&unauth), ["notice"]);
+    assert_eq!(unauth["effects"][0]["tone"], "error");
+    assert_eq!(unauth["effects"][0]["text"], "Run `gh auth login`");
+    drop(_auth);
+
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert!(!log.contains("pr edit"), "{log}");
+    assert!(!log.contains("issue edit"), "{log}");
+}
+
+#[test]
+fn assignees_action_accepts_closed_rows_and_removes_user_missing_from_repo_list() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let _assignees = EnvGuard::set("FAKE_GH_ASSIGNEES_OUT", r#"[{"login":"alice"}]"#);
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", "[]");
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", "[]");
+    let _closed_pr = EnvGuard::set("FAKE_GH_CLOSED_PR_OUT", closed_pr_payload());
+    let _closed_issue = EnvGuard::set("FAKE_GH_CLOSED_ISSUE_OUT", closed_issue_payload());
+    let argv_out = fixture.data_dir.path().join("argv.out");
+    let _argv = EnvGuard::set("FAKE_GH_ARGV_OUT", argv_out.to_string_lossy().to_string());
+    let mut mode = action_params(&fixture, "mode", None);
+    mode["args"]["choice_id"] = json!("closed");
+    github::execute("mode", &mode).unwrap();
+
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let picker = assignees_action(row_by_id(&view, "pr-7"));
+    let add = choice_by_label(picker, "alice")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let fresh = EnvGuard::set("FAKE_GH_VIEW_OUT", r#"{"assignees":[]}"#);
+    let mut params = action_params(&fixture, "assignees", Some("pr-7"));
+    params["args"]["choice_id"] = json!(add);
+    fs::write(&argv_out, "").unwrap();
+    let result = github::execute("assignees", &params).unwrap();
+    assert_eq!(effect_types(&result), ["notice", "refresh"]);
+    assert_eq!(result["effects"][0]["text"], "Assigned alice to PR #7");
+    assert_eq!(
+        read_argv(&argv_out),
+        [
+            "pr",
+            "edit",
+            "7",
+            "--add-assignee",
+            "alice",
+            "--repo=github.com/owner/repo"
+        ]
+    );
+    drop(fresh);
+
+    // Removing an assignee no longer in the repository candidate list still
+    // resolves from the fresh item state.
+    let mut mode = action_params(&fixture, "mode", None);
+    mode["args"]["choice_id"] = json!("prs");
+    github::execute("mode", &mode).unwrap();
+    let _pr_with_ghost = EnvGuard::set(
+        "FAKE_GH_PR_OUT",
+        single_pr_with_people(2, &[], &["ghost"], None),
+    );
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let picker = assignees_action(row_by_id(&view, "pr-2"));
+    let remove = choice_by_label(picker, "ghost");
+    assert_eq!(remove["subtitle"], "current");
+    assert_eq!(remove["confirm"]["title"], "Unassign ghost from PR #2?");
+    let fresh = EnvGuard::set("FAKE_GH_VIEW_OUT", r#"{"assignees":[{"login":"ghost"}]}"#);
+    let mut params = action_params(&fixture, "assignees", Some("pr-2"));
+    params["args"]["choice_id"] = remove["id"].clone();
+    fs::write(&argv_out, "").unwrap();
+    let result = github::execute("assignees", &params).unwrap();
+    assert_eq!(effect_types(&result), ["notice", "refresh"]);
+    assert_eq!(result["effects"][0]["text"], "Unassigned ghost from PR #2");
+    assert_eq!(
+        read_argv(&argv_out),
+        [
+            "pr",
+            "edit",
+            "2",
+            "--remove-assignee",
+            "ghost",
+            "--repo=github.com/owner/repo"
+        ]
+    );
+    drop(fresh);
+}
+
+#[test]
+fn assignees_action_refuses_when_candidate_or_fresh_fetch_fails() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let _pr = EnvGuard::set(
+        "FAKE_GH_PR_OUT",
+        single_pr_with_people(2, &[], &["ghost"], None),
+    );
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", "[]");
+
+    // Candidate fetch failure leaves rows usable; a current assignee is still
+    // offered for removal, and execute refuses with a redacted notice.
+    let _assignees_exit = EnvGuard::set("FAKE_GH_ASSIGNEES_EXIT", "1");
+    let _assignees_err = EnvGuard::set("FAKE_GH_ASSIGNEES_ERR", "denied ghp_ASSIGNSECRET");
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    assert_eq!(row_by_id(&view, "pr-2")["title"], "#2 Single PR");
+    assert!(view["error_text"].is_null(), "{view}");
+    let picker = assignees_action(row_by_id(&view, "pr-2"));
+    let choices = picker["choices"].as_array().unwrap();
+    assert_eq!(choices.len(), 1);
+    assert_eq!(choices[0]["label"], "ghost");
+    assert_eq!(choices[0]["subtitle"], "current");
+    assert!(choices[0]["id"].as_str().unwrap().starts_with("r:"));
+    fs::write(&fixture.log, "").unwrap();
+    let mut params = action_params(&fixture, "assignees", Some("pr-2"));
+    params["args"]["choice_id"] = json!(format!("a:{}", "0".repeat(64)));
+    let refused = github::execute("assignees", &params).unwrap();
+    assert_eq!(effect_types(&refused), ["notice"]);
+    assert_eq!(refused["effects"][0]["tone"], "error");
+    let text = refused["effects"][0]["text"].as_str().unwrap();
+    assert!(text.contains("Could not load assignees"), "{text}");
+    assert!(
+        !refused.to_string().contains("ghp_ASSIGNSECRET"),
+        "{refused}"
+    );
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert!(!log.contains("pr edit"), "{log}");
+    drop(_assignees_exit);
+    drop(_assignees_err);
+
+    // A successful candidate fetch caches the list; fresh verification then
+    // fails with a redacted error.
+    let _assignees_out = EnvGuard::set("FAKE_GH_ASSIGNEES_OUT", r#"[{"login":"alice"}]"#);
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let picker = assignees_action(row_by_id(&view, "pr-2"));
+    let add = choice_by_label(picker, "alice")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let _view_exit = EnvGuard::set("FAKE_GH_VIEW_EXIT", "1");
+    let _view_err = EnvGuard::set("FAKE_GH_VIEW_ERR", "denied ghp_VIEWSECRET");
+    fs::write(&fixture.log, "").unwrap();
+    let mut params = action_params(&fixture, "assignees", Some("pr-2"));
+    params["args"]["choice_id"] = json!(add);
+    let refused = github::execute("assignees", &params).unwrap();
+    assert_eq!(effect_types(&refused), ["notice"]);
+    assert_eq!(refused["effects"][0]["tone"], "error");
+    assert_eq!(
+        refused["effects"][0]["text"],
+        "Could not verify the assignees on PR #2; try again"
+    );
+    assert!(!refused.to_string().contains("ghp_VIEWSECRET"), "{refused}");
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert!(!log.contains("pr edit"), "{log}");
+    drop(_view_exit);
+    drop(_view_err);
+
+    // Fresh verification slower than the 10 s cap refuses instead of
+    // spending the action budget.
+    let _slow = EnvGuard::set("FAKE_GH_VIEW_SLEEP", "11");
+    let started = std::time::Instant::now();
+    let mut params = action_params(&fixture, "assignees", Some("pr-2"));
+    params["args"]["choice_id"] = json!(add);
+    let slow = github::execute("assignees", &params).unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(13),
+        "fresh verify must be capped: {elapsed:?}"
+    );
+    assert_eq!(effect_types(&slow), ["notice"]);
+    assert_eq!(slow["effects"][0]["tone"], "error");
+    assert_eq!(
+        slow["effects"][0]["text"],
+        "Could not verify the assignees on PR #2; try again"
+    );
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert!(!log.contains("pr edit"), "{log}");
 }
 
 #[test]
