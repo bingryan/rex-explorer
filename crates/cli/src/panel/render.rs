@@ -3649,9 +3649,10 @@ pub(crate) fn render_plugins(
             continue;
         }
         let group_title = crate::render::sanitize_plugin_text(&group.title);
+        let label = cut_word(&format!("  {group_title}"), width);
         lines.push(with_meta(
             color,
-            section_header(color, &format!("  {group_title}")),
+            section_header(color, &label),
             &group.rows.len().to_string(),
             width,
         ));
@@ -3659,10 +3660,15 @@ pub(crate) fn render_plugins(
             rendered_rows += 1;
             let row_index = lines.len();
             let title = crate::render::sanitize_plugin_text(&row.title);
-            // Badges live in a right-aligned zone capped at 3/5 of the row so
-            // the title always keeps at least 40%. Plugin order is priority:
-            // the zone stops at the first chip that does not fit.
-            let zone_max = if width >= 16 { (width - 2) * 3 / 5 } else { 0 };
+            // Badges live in a right-aligned zone capped at 3/5 of the row,
+            // with the indent (2) and gap (1) charged to the zone side, so the
+            // title budget keeps at least 2/5 of the width. Plugin order is
+            // priority: the zone stops at the first chip that does not fit.
+            let zone_max = if width >= 16 {
+                (width * 3 / 5).saturating_sub(3)
+            } else {
+                0
+            };
             let mut chips: Vec<(String, usize)> = Vec::new();
             let mut zone_len = 0usize;
             if zone_max > 0 {

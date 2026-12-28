@@ -8117,8 +8117,94 @@ fn tab4_long_badge_shrinks_title_to_floor_and_stays_visible() {
     assert_eq!(crate::render::visible_len(line), 40, "{line:?}");
     let title = line.trim_start().split("  ").next().expect("title segment");
     assert!(
-        crate::render::visible_len(title) >= 38 * 2 / 5,
-        "title keeps its floor: {title:?}"
+        crate::render::visible_len(title) >= 40 * 2 / 5,
+        "title keeps its full-width 2/5 floor at width 40: {title:?}"
+    );
+
+    // The floor holds at the narrowest width that renders the badge zone.
+    let narrow = rex_explorer_plugin_api::ViewRow {
+        id: "r1".to_string(),
+        title: "ABCDEFGHIJKLMNOP".to_string(),
+        subtitle: None,
+        badges: vec![rex_explorer_plugin_api::ViewBadge {
+            text: "okay".to_string(),
+            tone: rex_explorer_plugin_api::ViewTone::Ok,
+        }],
+        actions: Vec::new(),
+    };
+    let narrow_view = rex_explorer_plugin_api::View {
+        id: "gh.prs".to_string(),
+        title: "PRs".to_string(),
+        toolbar: Vec::new(),
+        groups: vec![rex_explorer_plugin_api::ViewGroup {
+            id: "g".to_string(),
+            title: "Open".to_string(),
+            rows: vec![narrow],
+        }],
+        empty_text: None,
+        error_text: None,
+    };
+    let narrow_model = plugin_row_model(narrow_view, None);
+    let narrow_frame = render_panel_frame(&narrow_model, false, 16, &HashSet::new());
+    let narrow_plain = strip_panel_ansi(&narrow_frame.text);
+    let narrow_line = narrow_plain
+        .lines()
+        .find(|line| line.contains("ABCDEF"))
+        .expect("narrow row line");
+    assert!(
+        narrow_line.ends_with("[okay]"),
+        "badge zone still renders at width 16: {narrow_line:?}"
+    );
+    let narrow_title = narrow_line
+        .trim_start()
+        .split("  ")
+        .next()
+        .expect("title segment");
+    assert!(
+        crate::render::visible_len(narrow_title) >= 16 * 2 / 5,
+        "title keeps its 2/5 floor at width 16: {narrow_title:?}"
+    );
+}
+
+#[test]
+fn tab4_title_floor_holds_when_badge_zone_is_full() {
+    let view = rex_explorer_plugin_api::View {
+        id: "gh.prs".to_string(),
+        title: "PRs".to_string(),
+        toolbar: Vec::new(),
+        groups: vec![rex_explorer_plugin_api::ViewGroup {
+            id: "g".to_string(),
+            title: "Open".to_string(),
+            rows: vec![rex_explorer_plugin_api::ViewRow {
+                id: "r1".to_string(),
+                title: "ABCDEFGHIJKLMNOPQRSTUVWXYZ".to_string(),
+                subtitle: None,
+                badges: vec![rex_explorer_plugin_api::ViewBadge {
+                    text: "Supercalifragilistic".to_string(),
+                    tone: rex_explorer_plugin_api::ViewTone::Ok,
+                }],
+                actions: Vec::new(),
+            }],
+        }],
+        empty_text: None,
+        error_text: None,
+    };
+    let model = plugin_row_model(view, None);
+    let frame = render_panel_frame(&model, false, 40, &HashSet::new());
+    let plain = strip_panel_ansi(&frame.text);
+    let line = plain
+        .lines()
+        .find(|line| line.contains("ABCDEF"))
+        .expect("row line");
+    assert_eq!(crate::render::visible_len(line), 40, "{line:?}");
+    let title = line.trim_start().split("  ").next().expect("title segment");
+    assert!(
+        crate::render::visible_len(title) >= 40 * 2 / 5,
+        "title keeps its 2/5 floor with a full badge zone: {title:?}"
+    );
+    assert!(
+        line.trim_end().ends_with(']'),
+        "badge stays visible: {line:?}"
     );
 }
 
@@ -8190,8 +8276,12 @@ fn tab4_multi_badge_rows_keep_order_and_drop_overflow_chips() {
         .find(|line| line.contains("Overflow"))
         .unwrap();
     assert!(
-        overflow_wide.contains("[Approved] [Checks passed] [ok]"),
+        overflow_wide.contains("[Approved] [Checks passed]"),
         "{overflow_wide:?}"
+    );
+    assert!(
+        !overflow_wide.contains("[ok]"),
+        "the 30-cell badge zone stops before the third chip: {overflow_wide:?}"
     );
     assert_eq!(crate::render::visible_len(overflow_wide), 56);
 }
@@ -8234,6 +8324,57 @@ fn keyed_action(id: &str, label: &str, key: &str) -> rex_explorer_plugin_api::Vi
     let mut action = plugin_action(id, label);
     action.key = Some(key.to_string());
     action
+}
+
+#[test]
+fn tab4_long_group_title_is_cut_to_one_line_and_drops_count() {
+    let view = rex_explorer_plugin_api::View {
+        id: "gh.prs".to_string(),
+        title: "PRs".to_string(),
+        toolbar: Vec::new(),
+        groups: vec![rex_explorer_plugin_api::ViewGroup {
+            id: "needs".to_string(),
+            title: "Very long group name more words here".to_string(),
+            rows: vec![rex_explorer_plugin_api::ViewRow {
+                id: "r1".to_string(),
+                title: "One".to_string(),
+                subtitle: None,
+                badges: Vec::new(),
+                actions: Vec::new(),
+            }],
+        }],
+        empty_text: None,
+        error_text: None,
+    };
+    let model = plugin_row_model(view, None);
+    let frame = render_panel_frame(&model, false, 24, &HashSet::new());
+    let plain = strip_panel_ansi(&frame.text);
+    let header = plain
+        .lines()
+        .find(|line| line.contains("Very long"))
+        .expect("group header line");
+    assert!(
+        crate::render::visible_len(header) <= 24,
+        "group header fits the pane: {header:?}"
+    );
+    let header_count = plain
+        .lines()
+        .filter(|line| line.contains("Very long"))
+        .count();
+    assert_eq!(header_count, 1, "group header stays on one line: {plain}");
+    assert!(
+        !header.trim_end().ends_with('1'),
+        "count is dropped when it collides: {header:?}"
+    );
+    assert!(
+        header.trim_end().ends_with('…'),
+        "group title cut at word boundary: {header:?}"
+    );
+    assert!(
+        frame.text.matches("Very long").count() == 1,
+        "header painted once: {:?}",
+        frame.text
+    );
 }
 
 #[test]
