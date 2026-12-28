@@ -1119,8 +1119,8 @@ fn base_view(
     repo: Option<&Repo>,
 ) -> Value {
     let title = match repo {
-        Some(repo) => format!("{VIEW_TITLE} · {}", repo.short()),
-        None => VIEW_TITLE.to_string(),
+        Some(repo) if repo.host == "github.com" => format!("{VIEW_TITLE} · {}", repo.short()),
+        _ => VIEW_TITLE.to_string(),
     };
     let mut view = json!({
         "id": view_id,

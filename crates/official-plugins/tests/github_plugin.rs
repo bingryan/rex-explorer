@@ -723,6 +723,10 @@ fn view_handles_missing_gh_auth_failure_and_non_github_remotes() {
     );
     let view = github::view("github", &gitlab).unwrap();
     assert_eq!(view["empty_text"], "Not a GitHub repository");
+    assert_eq!(
+        view["title"], "GitHub",
+        "non-GitHub host does not get a repo-suffixed title"
+    );
 
     // No context repo at all.
     let none = github::view("github", &json!({ "view_id": "github", "context": {} })).unwrap();

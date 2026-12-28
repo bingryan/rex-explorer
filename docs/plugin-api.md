@@ -437,7 +437,7 @@ Result:
             {
               "id": "merge",
               "label": "Merge",
-              "key": "m",
+              "key": "e",
               "confirm": {
                 "title": "Merge PR?",
                 "detail": "Squash and merge",
@@ -484,8 +484,10 @@ with a warning. All strings are sanitized by the host before rendering.
 
 ### 13.3 Invoking an action
 
-Clicking an action (or pressing Enter on a row, which runs the row's first
-action) calls `command.execute` with `command_id = action_id` and:
+Clicking a row (or pressing Enter on it, which runs the row's first action),
+clicking a toolbar action, or pressing an action's bound `key` on the selected
+row (then the toolbar) calls `command.execute` with `command_id = action_id`
+and:
 
 ```json
 {

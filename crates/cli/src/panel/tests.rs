@@ -8457,7 +8457,10 @@ fn tab4_toolbar_falls_back_to_keys_and_stops_when_keys_do_not_fit() {
         !line.contains("Pull requests") && !line.contains("Mine"),
         "{line:?}"
     );
-    assert!(!plain.contains("R"), "third key does not fit: {plain}");
+    assert!(
+        line.contains('v') && line.contains('M') && !line.contains('R'),
+        "first two keys present and third key absent from toolbar line: {line:?}"
+    );
     let row = plain.lines().position(|line| line == "  v · M").unwrap();
     let target = |action_id: &str| PanelTarget::PluginToolbar {
         plugin_id: "gh".to_string(),

@@ -2213,12 +2213,13 @@ pub(crate) fn cut_word(text: &str, width: usize) -> String {
 /// at a time (keeping the first) and a trailing `…` marks the omission when
 /// it fits. A single field that still does not fit is cut at a word boundary.
 fn fit_subtitle(text: &str, budget: usize) -> String {
-    if crate::render::visible_len(text) <= budget {
-        return text.to_string();
+    let text = crate::render::sanitize_plugin_text(text);
+    if crate::render::visible_len(&text) <= budget {
+        return text;
     }
     let segments: Vec<&str> = text.split(" · ").collect();
     if segments.len() == 1 {
-        return cut_word(text, budget);
+        return cut_word(&text, budget);
     }
     for keep in (1..segments.len()).rev() {
         let joined = segments[..keep].join(" · ");
@@ -3478,7 +3479,7 @@ pub(crate) fn render_plugins(
                     hits.push(HitRow::span(
                         row_index,
                         start,
-                        start + action.len(),
+                        start + crate::render::visible_len(action),
                         target.clone(),
                     ));
                     lines.push(row);
@@ -3489,7 +3490,7 @@ pub(crate) fn render_plugins(
                     hits.push(HitRow::span(
                         row_index,
                         start,
-                        start + action.len(),
+                        start + crate::render::visible_len(action),
                         target.clone(),
                     ));
                     lines.push(row);
