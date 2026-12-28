@@ -10,5 +10,5 @@ cd "$repo_root"
 
 orca plugin types .
 printf 'shots/\n' > .orca/.gitignore
-git add -f .orca
+git add .orca
 printf 'Orca types regenerated and staged; review and commit the .orca changes.\n'
