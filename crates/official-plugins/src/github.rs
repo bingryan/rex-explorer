@@ -7,8 +7,9 @@
 //! the platform app-data directory.
 //!
 //! Lists, view rendering, and row actions (checkout, close, merge, reopen,
-//! comment, request review, labels) live here; `gh` and `git` are always
-//! invoked as argv (never through a shell) with bounded timeouts.
+//! comment, request review, labels, assignees, milestone) live here; `gh` and
+//! `git` are always invoked as argv (never through a shell) with bounded
+//! timeouts.
 
 use std::collections::HashMap;
 use std::io::{self, Write};
@@ -39,7 +40,7 @@ const AUTH_TIMEOUT: Duration = Duration::from_secs(4);
 const ACTION_TIMEOUT: Duration = Duration::from_secs(30);
 /// Fresh mergeability query budget before merging.
 const MERGE_VIEW_TIMEOUT: Duration = Duration::from_secs(10);
-/// Fresh item label query budget before a label edit.
+/// Fresh item query budget before a label, assignee, or milestone edit.
 const ITEM_VIEW_TIMEOUT: Duration = Duration::from_secs(10);
 const GIT_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -48,13 +49,14 @@ const AUTH_HINT: &str = "Run `gh auth login`";
 const NO_REPO_HINT: &str = "Open a terminal inside a GitHub repo";
 const NOT_GITHUB_HINT: &str = "Not a GitHub repository";
 
-const PR_JSON_FIELDS: &str = "number,title,author,headRefName,baseRefName,isDraft,reviewDecision,statusCheckRollup,labels,updatedAt,url,headRefOid,mergeable";
-const ISSUE_JSON_FIELDS: &str = "number,title,author,labels,assignees,updatedAt,url";
+const PR_JSON_FIELDS: &str = "number,title,author,headRefName,baseRefName,isDraft,reviewDecision,statusCheckRollup,labels,updatedAt,url,headRefOid,mergeable,assignees,milestone";
+const ISSUE_JSON_FIELDS: &str = "number,title,author,labels,assignees,updatedAt,url,milestone";
 const PR_STATUS_JQ: &str =
     "map(.statusCheckRollup = ([.statusCheckRollup[]? | {__typename, status, conclusion, state}]))";
 /// List output cap for large repositories (rollups on many PRs).
 const LIST_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
-/// Label list cache lifetime, matching the default view refresh interval.
+/// Repository list cache lifetime (labels, assignees, milestones), matching
+/// the default view refresh interval.
 const LABELS_TTL_SECS: u64 = 120;
 
 /// Declared contributions: v2 views only, no palette actions or facts.
@@ -390,10 +392,46 @@ struct LabelsCache {
     labels: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct MilestoneOption {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    state: String,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct AssigneesCache {
+    #[serde(default)]
+    fetched_at: u64,
+    #[serde(default)]
+    assignees: Vec<String>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct MilestonesCache {
+    #[serde(default)]
+    fetched_at: u64,
+    #[serde(default)]
+    milestones: Vec<MilestoneOption>,
+}
+
 fn labels_cache_path(repo: &Repo) -> PathBuf {
     plugin_data_dir()
         .join("cache")
         .join(format!("{}-labels.json", repo_key(repo)))
+}
+
+fn assignees_cache_path(repo: &Repo) -> PathBuf {
+    plugin_data_dir()
+        .join("cache")
+        .join(format!("{}-assignees.json", repo_key(repo)))
+}
+
+fn milestones_cache_path(repo: &Repo) -> PathBuf {
+    plugin_data_dir()
+        .join("cache")
+        .join(format!("{}-milestones.json", repo_key(repo)))
 }
 
 fn unix_now() -> u64 {
@@ -421,12 +459,87 @@ fn labels_cache_is_fresh(cache: &LabelsCache) -> bool {
     unix_now().saturating_sub(cache.fetched_at) < LABELS_TTL_SECS
 }
 
+fn load_assignees_cache(repo: &Repo) -> Option<AssigneesCache> {
+    read_json(&assignees_cache_path(repo)).and_then(|value| serde_json::from_value(value).ok())
+}
+
+fn save_assignees_cache(repo: &Repo, assignees: &[String]) {
+    let cache = AssigneesCache {
+        fetched_at: unix_now(),
+        assignees: assignees.to_vec(),
+    };
+    if let Ok(value) = serde_json::to_value(cache) {
+        let _ = write_json_atomic(&assignees_cache_path(repo), &value);
+    }
+}
+
+fn assignees_cache_is_fresh(cache: &AssigneesCache) -> bool {
+    unix_now().saturating_sub(cache.fetched_at) < LABELS_TTL_SECS
+}
+
+fn load_milestones_cache(repo: &Repo) -> Option<MilestonesCache> {
+    read_json(&milestones_cache_path(repo)).and_then(|value| serde_json::from_value(value).ok())
+}
+
+fn save_milestones_cache(repo: &Repo, milestones: &[MilestoneOption]) {
+    let cache = MilestonesCache {
+        fetched_at: unix_now(),
+        milestones: milestones.to_vec(),
+    };
+    if let Ok(value) = serde_json::to_value(cache) {
+        let _ = write_json_atomic(&milestones_cache_path(repo), &value);
+    }
+}
+
+fn milestones_cache_is_fresh(cache: &MilestonesCache) -> bool {
+    unix_now().saturating_sub(cache.fetched_at) < LABELS_TTL_SECS
+}
+
 fn valid_label_name(name: &str) -> bool {
     let count = name.chars().count();
     if !(1..=100).contains(&count) || name.starts_with('-') {
         return false;
     }
     name.chars()
+        .all(|ch| ch != '\0' && !ch.is_control() && !is_format_char(ch))
+}
+
+/// GitHub login with an optional `[bot]` suffix: 1..=39 ASCII characters,
+/// base alphanumeric or `-`, no leading or trailing `-`, no `--`.
+fn valid_assignee_login(login: &str) -> bool {
+    let count = login.chars().count();
+    if !(1..=39).contains(&count) || !login.is_ascii() {
+        return false;
+    }
+    let base = login.strip_suffix("[bot]").unwrap_or(login).as_bytes();
+    if base.is_empty() || base[0] == b'-' || base[base.len() - 1] == b'-' {
+        return false;
+    }
+    let mut previous_hyphen = false;
+    for &byte in base {
+        if byte == b'-' {
+            if previous_hyphen {
+                return false;
+            }
+            previous_hyphen = true;
+        } else if byte.is_ascii_alphanumeric() {
+            previous_hyphen = false;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// Milestone title rules: 1..=256 characters, no leading `-`, no NUL,
+/// control (`Cc`), or format (`Cf`) characters.
+fn valid_milestone_title(title: &str) -> bool {
+    let count = title.chars().count();
+    if !(1..=256).contains(&count) || title.starts_with('-') {
+        return false;
+    }
+    title
+        .chars()
         .all(|ch| ch != '\0' && !ch.is_control() && !is_format_char(ch))
 }
 
@@ -975,6 +1088,127 @@ fn load_or_fetch_labels(
     Ok(labels)
 }
 
+fn fetch_assignees(
+    bin: &str,
+    repo: &Repo,
+    repo_root: Option<&Path>,
+    timeout: Duration,
+) -> Result<Vec<String>, GhError> {
+    if timeout.is_zero() {
+        return Err(GhError::Failed("gh timed out after 0s".into()));
+    }
+    let endpoint = format!("repos/{}/{}/assignees?per_page=100", repo.owner, repo.name);
+    let args: Vec<String> = [
+        "api".to_string(),
+        format!("--hostname={}", repo.host),
+        endpoint.clone(),
+    ]
+    .into_iter()
+    .collect();
+    let result = run_gh_with_cap(bin, &args, repo_root, timeout, LIST_CAPTURE_BYTES)?;
+    if result.stdout.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let raw: Vec<Value> = serde_json::from_str(&result.stdout).map_err(|error| {
+        GhError::Failed(format!("gh api {endpoint} returned invalid JSON: {error}"))
+    })?;
+    let mut assignees: Vec<String> = Vec::new();
+    for item in raw {
+        let Some(login) = item
+            .get("login")
+            .and_then(Value::as_str)
+            .or_else(|| item.as_str())
+        else {
+            continue;
+        };
+        if !valid_assignee_login(login)
+            || assignees
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(login))
+        {
+            continue;
+        }
+        assignees.push(login.to_string());
+    }
+    Ok(assignees)
+}
+
+fn load_or_fetch_assignees(
+    repo: &Repo,
+    repo_root: Option<&Path>,
+    timeout: Duration,
+) -> Result<Vec<String>, GhError> {
+    if let Some(cache) = load_assignees_cache(repo)
+        && assignees_cache_is_fresh(&cache)
+    {
+        return Ok(cache.assignees);
+    }
+    let assignees = fetch_assignees(&gh_bin(), repo, repo_root, timeout)?;
+    save_assignees_cache(repo, &assignees);
+    Ok(assignees)
+}
+
+fn fetch_milestones(
+    bin: &str,
+    repo: &Repo,
+    repo_root: Option<&Path>,
+    timeout: Duration,
+) -> Result<Vec<MilestoneOption>, GhError> {
+    if timeout.is_zero() {
+        return Err(GhError::Failed("gh timed out after 0s".into()));
+    }
+    let endpoint = format!(
+        "repos/{}/{}/milestones?state=all&per_page=100",
+        repo.owner, repo.name
+    );
+    let args: Vec<String> = [
+        "api".to_string(),
+        format!("--hostname={}", repo.host),
+        endpoint.clone(),
+    ]
+    .into_iter()
+    .collect();
+    let result = run_gh_with_cap(bin, &args, repo_root, timeout, LIST_CAPTURE_BYTES)?;
+    if result.stdout.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let raw: Vec<Value> = serde_json::from_str(&result.stdout).map_err(|error| {
+        GhError::Failed(format!("gh api {endpoint} returned invalid JSON: {error}"))
+    })?;
+    let mut milestones: Vec<MilestoneOption> = Vec::new();
+    for item in raw {
+        let Some(title) = item.get("title").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(state) = item.get("state").and_then(Value::as_str) else {
+            continue;
+        };
+        if !valid_milestone_title(title) || !matches!(state, "open" | "closed") {
+            continue;
+        }
+        milestones.push(MilestoneOption {
+            title: title.to_string(),
+            state: state.to_string(),
+        });
+    }
+    Ok(milestones)
+}
+
+fn load_or_fetch_milestones(
+    repo: &Repo,
+    repo_root: Option<&Path>,
+    timeout: Duration,
+) -> Result<Vec<MilestoneOption>, GhError> {
+    if let Some(cache) = load_milestones_cache(repo)
+        && milestones_cache_is_fresh(&cache)
+    {
+        return Ok(cache.milestones);
+    }
+    let milestones = fetch_milestones(&gh_bin(), repo, repo_root, timeout)?;
+    save_milestones_cache(repo, &milestones);
+    Ok(milestones)
+}
+
 fn list_args(kind: &str, repo: &Repo, mine: bool, closed: bool) -> Vec<String> {
     let mut args = vec![
         kind.to_string(),
@@ -1175,6 +1409,59 @@ fn labels(item: &Value) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn assignee_logins(item: &Value) -> Vec<String> {
+    let Some(items) = item.get("assignees").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut logins: Vec<String> = Vec::new();
+    for entry in items {
+        let Some(login) = entry
+            .get("login")
+            .and_then(Value::as_str)
+            .or_else(|| entry.as_str())
+        else {
+            continue;
+        };
+        if !valid_assignee_login(login)
+            || logins
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(login))
+        {
+            continue;
+        }
+        logins.push(login.to_string());
+    }
+    logins
+}
+
+fn item_milestone(item: &Value) -> Option<String> {
+    item.get("milestone")
+        .filter(|milestone| !milestone.is_null())
+        .and_then(|milestone| milestone.get("title"))
+        .and_then(Value::as_str)
+        .filter(|title| !title.is_empty())
+        .map(str::to_string)
+}
+
+fn milestone_badge(milestone: Option<&str>) -> Option<Value> {
+    milestone.map(|title| json!({ "text": format!("milestone: {title}"), "tone": "accent" }))
+}
+
+fn assignee_badges(assignees: &[String]) -> Vec<Value> {
+    let mut badges: Vec<Value> = assignees
+        .iter()
+        .take(3)
+        .map(|login| json!({ "text": format!("@{login}"), "tone": "accent" }))
+        .collect();
+    if assignees.len() > 3 {
+        badges.push(json!({
+            "text": format!("+{}", assignees.len() - 3),
+            "tone": "accent"
+        }));
+    }
+    badges
 }
 
 fn label_badges(labels: &[String]) -> Vec<Value> {
@@ -1412,6 +1699,8 @@ fn pr_row(
     now: DateTime<Utc>,
     closed: bool,
     repo_labels: Option<&[String]>,
+    _repo_assignees: Option<&[String]>,
+    _repo_milestones: Option<&[MilestoneOption]>,
 ) -> Option<(Value, String, String)> {
     let number = pr.get("number").and_then(Value::as_u64)?;
     let title = pr.get("title").and_then(Value::as_str).unwrap_or("");
@@ -1445,6 +1734,12 @@ fn pr_row(
     if pr.get("mergeable").and_then(Value::as_str) == Some("CONFLICTING") {
         badges.push(json!({ "text": "Conflicts", "tone": "error" }));
     }
+    let item_milestone = item_milestone(pr);
+    let item_assignees = assignee_logins(pr);
+    if let Some(badge) = milestone_badge(item_milestone.as_deref()) {
+        badges.push(badge);
+    }
+    badges.extend(assignee_badges(&item_assignees));
     let item_labels = labels(pr);
     badges.extend(label_badges(&item_labels));
 
@@ -1492,6 +1787,8 @@ fn issue_row(
     now: DateTime<Utc>,
     closed: bool,
     repo_labels: Option<&[String]>,
+    _repo_assignees: Option<&[String]>,
+    _repo_milestones: Option<&[MilestoneOption]>,
 ) -> Option<(Value, String)> {
     let number = issue.get("number").and_then(Value::as_u64)?;
     let title = issue.get("title").and_then(Value::as_str).unwrap_or("");
@@ -1501,8 +1798,15 @@ fn issue_row(
     if !age.is_empty() {
         subtitle_parts.push(age);
     }
+    let item_milestone = item_milestone(issue);
+    let item_assignees = assignee_logins(issue);
+    let mut badges: Vec<Value> = Vec::new();
+    if let Some(badge) = milestone_badge(item_milestone.as_deref()) {
+        badges.push(badge);
+    }
+    badges.extend(assignee_badges(&item_assignees));
     let item_labels = labels(issue);
-    let badges = label_badges(&item_labels);
+    badges.extend(label_badges(&item_labels));
     let mut actions = if closed {
         vec![
             open_action(),
@@ -1532,10 +1836,20 @@ fn pr_groups(
     repo: &Repo,
     now: DateTime<Utc>,
     repo_labels: Option<&[String]>,
+    repo_assignees: Option<&[String]>,
+    repo_milestones: Option<&[MilestoneOption]>,
 ) -> Vec<Value> {
     let mut buckets: HashMap<&'static str, Vec<(String, Value)>> = HashMap::new();
     for pr in prs {
-        if let Some((row, group, updated_at)) = pr_row(pr, repo, now, false, repo_labels) {
+        if let Some((row, group, updated_at)) = pr_row(
+            pr,
+            repo,
+            now,
+            false,
+            repo_labels,
+            repo_assignees,
+            repo_milestones,
+        ) {
             let entry = match group.as_str() {
                 "changes-requested" => buckets.entry("changes-requested").or_default(),
                 "approved" => buckets.entry("approved").or_default(),
@@ -1568,11 +1882,21 @@ fn issue_groups(
     now: DateTime<Utc>,
     closed: bool,
     repo_labels: Option<&[String]>,
+    repo_assignees: Option<&[String]>,
+    repo_milestones: Option<&[MilestoneOption]>,
 ) -> Vec<Value> {
     let mut rows: Vec<(String, Value)> = issues
         .iter()
         .filter_map(|issue| {
-            issue_row(issue, now, closed, repo_labels).map(|(row, updated)| (updated, row))
+            issue_row(
+                issue,
+                now,
+                closed,
+                repo_labels,
+                repo_assignees,
+                repo_milestones,
+            )
+            .map(|(row, updated)| (updated, row))
         })
         .collect();
     rows.sort_by(|a, b| b.0.cmp(&a.0));
@@ -1594,12 +1918,23 @@ fn closed_groups(
     repo: &Repo,
     now: DateTime<Utc>,
     repo_labels: Option<&[String]>,
+    repo_assignees: Option<&[String]>,
+    repo_milestones: Option<&[MilestoneOption]>,
 ) -> Vec<Value> {
     let mut groups = Vec::new();
     let mut pr_rows: Vec<(String, Value)> = prs
         .iter()
         .filter_map(|pr| {
-            pr_row(pr, repo, now, true, repo_labels).map(|(row, _, updated)| (updated, row))
+            pr_row(
+                pr,
+                repo,
+                now,
+                true,
+                repo_labels,
+                repo_assignees,
+                repo_milestones,
+            )
+            .map(|(row, _, updated)| (updated, row))
         })
         .collect();
     pr_rows.sort_by(|a, b| b.0.cmp(&a.0));
@@ -1611,7 +1946,14 @@ fn closed_groups(
             "rows": rows
         }));
     }
-    groups.extend(issue_groups(issues, now, true, repo_labels));
+    groups.extend(issue_groups(
+        issues,
+        now,
+        true,
+        repo_labels,
+        repo_assignees,
+        repo_milestones,
+    ));
     groups
 }
 
@@ -1732,19 +2074,43 @@ fn view_before(view_id: &str, params: &Value, deadline: Instant) -> Result<Value
     }
 
     let repo_labels = load_or_fetch_labels(&repo, root_path, remaining()).ok();
+    let repo_assignees = load_or_fetch_assignees(&repo, root_path, remaining()).ok();
+    let repo_milestones = load_or_fetch_milestones(&repo, root_path, remaining()).ok();
 
     let now = Utc::now();
     let (groups, empty_text) = match settings.mode {
         ViewMode::Prs => (
-            pr_groups(&prs, &repo, now, repo_labels.as_deref()),
+            pr_groups(
+                &prs,
+                &repo,
+                now,
+                repo_labels.as_deref(),
+                repo_assignees.as_deref(),
+                repo_milestones.as_deref(),
+            ),
             "No pull requests".to_string(),
         ),
         ViewMode::Issues => (
-            issue_groups(&issues, now, false, repo_labels.as_deref()),
+            issue_groups(
+                &issues,
+                now,
+                false,
+                repo_labels.as_deref(),
+                repo_assignees.as_deref(),
+                repo_milestones.as_deref(),
+            ),
             "No issues".to_string(),
         ),
         ViewMode::Closed => (
-            closed_groups(&prs, &issues, &repo, now, repo_labels.as_deref()),
+            closed_groups(
+                &prs,
+                &issues,
+                &repo,
+                now,
+                repo_labels.as_deref(),
+                repo_assignees.as_deref(),
+                repo_milestones.as_deref(),
+            ),
             "No closed pull requests or issues".to_string(),
         ),
     };
@@ -1947,6 +2313,8 @@ fn clear_cache(repo: &Repo) {
         }
     }
     let _ = std::fs::remove_file(labels_cache_path(repo));
+    let _ = std::fs::remove_file(assignees_cache_path(repo));
+    let _ = std::fs::remove_file(milestones_cache_path(repo));
 }
 
 fn args_str<'a>(params: &'a Value, key: &str) -> Option<&'a str> {
@@ -2881,6 +3249,44 @@ mod tests {
             status_check_badge(&context_failure),
             Some(("Checks failed", "error"))
         );
+    }
+
+    #[test]
+    fn assignee_logins_and_milestone_titles_follow_rules() {
+        assert!(valid_assignee_login("alice"));
+        assert!(valid_assignee_login("dependabot[bot]"));
+        assert!(valid_assignee_login(&format!("{}[bot]", "a".repeat(34))));
+        assert!(!valid_assignee_login(""));
+        assert!(!valid_assignee_login("-leading"));
+        assert!(!valid_assignee_login("trailing-"));
+        assert!(!valid_assignee_login("two--hyphens"));
+        assert!(!valid_assignee_login(&"a".repeat(40)));
+        assert!(!valid_assignee_login("non-ascii-ü"));
+        assert!(!valid_assignee_login("[bot]"));
+        assert!(!valid_assignee_login("bad[bot]x"));
+        assert!(valid_milestone_title("v1.0"));
+        assert!(valid_milestone_title(&"a".repeat(256)));
+        assert!(!valid_milestone_title(&"a".repeat(257)));
+        assert!(!valid_milestone_title(""));
+        assert!(!valid_milestone_title("-leading"));
+        assert!(!valid_milestone_title("bell\u{0007}"));
+        assert!(!valid_milestone_title("zero\u{200B}width"));
+        assert!(!valid_milestone_title("nul\0"));
+        let item = json!({
+            "assignees": [
+                {"login": "alice"},
+                "bob",
+                {"login": "alice"},
+                {"login": "-bad"},
+                {"login": "carol"}
+            ],
+            "milestone": { "title": "v1.0" }
+        });
+        assert_eq!(assignee_logins(&item), ["alice", "bob", "carol"]);
+        assert_eq!(item_milestone(&item).as_deref(), Some("v1.0"));
+        assert_eq!(item_milestone(&json!({"milestone": null})), None);
+        assert_eq!(item_milestone(&json!({})), None);
+        assert_eq!(item_milestone(&json!({"milestone": {"title": ""}})), None);
     }
 
     #[test]

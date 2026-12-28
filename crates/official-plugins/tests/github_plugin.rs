@@ -138,6 +138,23 @@ case "$1 $2" in
     if [ -n "${FAKE_GH_LABEL_EXIT:-}" ]; then exit "$FAKE_GH_LABEL_EXIT"; fi
     exit 0
     ;;
+  "api "*)
+    case "$*" in
+      *"/assignees?per_page=100"*)
+        if [ -n "${FAKE_GH_ASSIGNEES_SLEEP:-}" ]; then sleep "$FAKE_GH_ASSIGNEES_SLEEP"; fi
+        if [ -n "${FAKE_GH_ASSIGNEES_ERR:-}" ]; then printf '%s' "$FAKE_GH_ASSIGNEES_ERR" >&2; fi
+        if [ -n "${FAKE_GH_ASSIGNEES_OUT:-}" ]; then printf '%s' "$FAKE_GH_ASSIGNEES_OUT"; fi
+        if [ -n "${FAKE_GH_ASSIGNEES_EXIT:-}" ]; then exit "$FAKE_GH_ASSIGNEES_EXIT"; fi
+        exit 0 ;;
+      *"/milestones?state=all&per_page=100"*)
+        if [ -n "${FAKE_GH_MILESTONES_SLEEP:-}" ]; then sleep "$FAKE_GH_MILESTONES_SLEEP"; fi
+        if [ -n "${FAKE_GH_MILESTONES_ERR:-}" ]; then printf '%s' "$FAKE_GH_MILESTONES_ERR" >&2; fi
+        if [ -n "${FAKE_GH_MILESTONES_OUT:-}" ]; then printf '%s' "$FAKE_GH_MILESTONES_OUT"; fi
+        if [ -n "${FAKE_GH_MILESTONES_EXIT:-}" ]; then exit "$FAKE_GH_MILESTONES_EXIT"; fi
+        exit 0 ;;
+    esac
+    exit 0
+    ;;
   "pr edit"|"issue edit")
     if [ -n "${FAKE_GH_EDIT_ERR:-}" ]; then printf '%s' "$FAKE_GH_EDIT_ERR" >&2; fi
     if [ -n "${FAKE_GH_EDIT_EXIT:-}" ]; then exit "$FAKE_GH_EDIT_EXIT"; fi
@@ -229,6 +246,14 @@ fn fixture() -> Fixture {
         EnvGuard::remove("FAKE_GH_LABEL_ERR"),
         EnvGuard::remove("FAKE_GH_LABEL_EXIT"),
         EnvGuard::remove("FAKE_GH_LABEL_SLEEP"),
+        EnvGuard::remove("FAKE_GH_ASSIGNEES_OUT"),
+        EnvGuard::remove("FAKE_GH_ASSIGNEES_ERR"),
+        EnvGuard::remove("FAKE_GH_ASSIGNEES_EXIT"),
+        EnvGuard::remove("FAKE_GH_ASSIGNEES_SLEEP"),
+        EnvGuard::remove("FAKE_GH_MILESTONES_OUT"),
+        EnvGuard::remove("FAKE_GH_MILESTONES_ERR"),
+        EnvGuard::remove("FAKE_GH_MILESTONES_EXIT"),
+        EnvGuard::remove("FAKE_GH_MILESTONES_SLEEP"),
         EnvGuard::remove("FAKE_GH_EDIT_ERR"),
         EnvGuard::remove("FAKE_GH_EDIT_EXIT"),
         EnvGuard::remove("FAKE_GH_ARGV_OUT"),
@@ -352,8 +377,21 @@ fn pr_payload() -> String {
     .to_string()
 }
 
-fn single_pr_payload(number: u64, labels: &[&str]) -> String {
+fn single_pr_with_people(
+    number: u64,
+    labels: &[&str],
+    assignees: &[&str],
+    milestone: Option<&str>,
+) -> String {
     let labels: Vec<Value> = labels.iter().map(|name| json!({ "name": name })).collect();
+    let assignees: Vec<Value> = assignees
+        .iter()
+        .map(|login| json!({ "login": login }))
+        .collect();
+    let milestone = match milestone {
+        Some(title) => json!({ "title": title }),
+        None => Value::Null,
+    };
     json!([{
         "number": number,
         "title": "Single PR",
@@ -364,6 +402,8 @@ fn single_pr_payload(number: u64, labels: &[&str]) -> String {
         "reviewDecision": "",
         "statusCheckRollup": [],
         "labels": labels,
+        "assignees": assignees,
+        "milestone": milestone,
         "updatedAt": ago_rfc3339(2, 0),
         "url": format!("https://github.com/owner/repo/pull/{number}"),
         "headRefOid": "abc123",
@@ -372,18 +412,40 @@ fn single_pr_payload(number: u64, labels: &[&str]) -> String {
     .to_string()
 }
 
-fn single_issue_payload(number: u64, labels: &[&str]) -> String {
+fn single_pr_payload(number: u64, labels: &[&str]) -> String {
+    single_pr_with_people(number, labels, &[], None)
+}
+
+fn single_issue_with_people(
+    number: u64,
+    labels: &[&str],
+    assignees: &[&str],
+    milestone: Option<&str>,
+) -> String {
     let labels: Vec<Value> = labels.iter().map(|name| json!({ "name": name })).collect();
+    let assignees: Vec<Value> = assignees
+        .iter()
+        .map(|login| json!({ "login": login }))
+        .collect();
+    let milestone = match milestone {
+        Some(title) => json!({ "title": title }),
+        None => Value::Null,
+    };
     json!([{
         "number": number,
         "title": "Single issue",
         "author": { "login": "erin" },
         "labels": labels,
-        "assignees": [],
+        "assignees": assignees,
+        "milestone": milestone,
         "updatedAt": ago_rfc3339(0, 2),
         "url": format!("https://github.com/owner/repo/issues/{number}")
     }])
     .to_string()
+}
+
+fn single_issue_payload(number: u64, labels: &[&str]) -> String {
+    single_issue_with_people(number, labels, &[], None)
 }
 
 fn issue_payload() -> String {
@@ -1164,13 +1226,23 @@ fn cache_keys_are_hashed_and_separated_by_mine_filter() {
     let all_name = format!("{}-all.json", repo_key("repo"));
     let mine_name = format!("{}-mine.json", repo_key("repo"));
     let labels_name = format!("{}-labels.json", repo_key("repo"));
+    let assignees_name = format!("{}-assignees.json", repo_key("repo"));
+    let milestones_name = format!("{}-milestones.json", repo_key("repo"));
     let mut names: Vec<String> = fs::read_dir(&cache_dir)
         .unwrap()
         .filter_map(|entry| entry.ok())
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .collect();
     names.sort();
-    assert_eq!(names, vec![all_name.clone(), labels_name.clone()]);
+    assert_eq!(
+        names,
+        vec![
+            all_name.clone(),
+            assignees_name.clone(),
+            labels_name.clone(),
+            milestones_name.clone()
+        ]
+    );
 
     // Toggle Mine, then fail the fetch: only the all-cache exists, so the
     // view must not leak rows from the other filter.
@@ -1192,7 +1264,16 @@ fn cache_keys_are_hashed_and_separated_by_mine_filter() {
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .collect();
     names.sort();
-    assert_eq!(names, [all_name, labels_name, mine_name]);
+    assert_eq!(
+        names,
+        [
+            all_name,
+            assignees_name,
+            labels_name,
+            milestones_name,
+            mine_name
+        ]
+    );
     assert_eq!(names[0].len(), 64 + "-all.json".len());
 }
 
@@ -1906,8 +1987,10 @@ fn mode_picker_has_three_choices_and_closed_mode_lists_from_closed_cache() {
     assert_eq!(
         names,
         [
+            format!("{}-assignees.json", repo_key("repo")),
             format!("{}-closed-all.json", repo_key("repo")),
             format!("{}-labels.json", repo_key("repo")),
+            format!("{}-milestones.json", repo_key("repo")),
         ]
     );
 
@@ -2822,6 +2905,174 @@ fn labels_cache_ttl_refetch_and_fetch_failure_notice() {
     );
     let log = fs::read_to_string(&fixture.log).unwrap();
     assert!(!log.contains("pr edit"), "{log}");
+}
+
+#[test]
+fn badges_order_status_milestone_assignees_then_labels() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let prs = json!([{
+        "number": 5,
+        "title": "People and labels",
+        "author": { "login": "alice" },
+        "headRefName": "feat/people",
+        "baseRefName": "main",
+        "isDraft": true,
+        "reviewDecision": "APPROVED",
+        "statusCheckRollup": [
+            { "conclusion": "SUCCESS", "status": "COMPLETED" }
+        ],
+        "labels": [{ "name": "bug" }, { "name": "docs" }],
+        "assignees": [
+            { "login": "alice" },
+            { "login": "bob" },
+            { "login": "carol" },
+            { "login": "dave" }
+        ],
+        "milestone": { "title": "v1.0" },
+        "updatedAt": ago_rfc3339(1, 0),
+        "url": "https://github.com/owner/repo/pull/5",
+        "headRefOid": "abc123",
+        "mergeable": "CONFLICTING"
+    }])
+    .to_string();
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", prs);
+    let _issue = EnvGuard::set(
+        "FAKE_GH_ISSUE_OUT",
+        single_issue_with_people(10, &["bug"], &["alice"], Some("v2.0")),
+    );
+
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let row = row_by_id(&view, "pr-5");
+    assert_eq!(
+        badge_texts(row),
+        [
+            "Draft",
+            "Approved",
+            "Checks passed",
+            "Conflicts",
+            "milestone: v1.0",
+            "@alice",
+            "@bob",
+            "@carol",
+            "+1",
+            "bug",
+            "docs"
+        ]
+    );
+    let badges = row["badges"].as_array().unwrap();
+    for badge in &badges[4..9] {
+        assert_eq!(badge["tone"], "accent", "{badge}");
+    }
+
+    let mut mode = action_params(&fixture, "mode", None);
+    mode["args"]["choice_id"] = json!("issues");
+    github::execute("mode", &mode).unwrap();
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    let row = row_by_id(&view, "issue-10");
+    assert_eq!(badge_texts(row), ["milestone: v2.0", "@alice", "bug"]);
+    let badges = row["badges"].as_array().unwrap();
+    assert_eq!(badges[0]["tone"], "accent");
+    assert_eq!(badges[1]["tone"], "accent");
+
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert!(
+        log.contains("--json number,title,author,headRefName,baseRefName,isDraft,reviewDecision,statusCheckRollup,labels,updatedAt,url,headRefOid,mergeable,assignees,milestone"),
+        "{log}"
+    );
+    assert!(
+        log.contains("--json number,title,author,labels,assignees,updatedAt,url,milestone"),
+        "{log}"
+    );
+}
+
+#[test]
+fn assignee_and_milestone_caches_ttl_refetch_and_failure_keeps_view() {
+    let _lock = env_lock();
+    let fixture = fixture();
+    let _pr = EnvGuard::set("FAKE_GH_PR_OUT", pr_payload());
+    let _issue = EnvGuard::set("FAKE_GH_ISSUE_OUT", issue_payload());
+    let _assignees = EnvGuard::set(
+        "FAKE_GH_ASSIGNEES_OUT",
+        r#"[{"login":"alice"},{"login":"-bad"},{"login":"bob"},{"login":"alice"}]"#,
+    );
+    let _milestones = EnvGuard::set(
+        "FAKE_GH_MILESTONES_OUT",
+        r#"[{"title":"v1.0","state":"open"},{"title":"old","state":"closed"},{"title":"-bad","state":"open"}]"#,
+    );
+    github::view("github", &github_origin(&fixture)).unwrap();
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    let api_calls = |log: &str, kind: &str| {
+        log.lines()
+            .filter(|line| line.starts_with("api ") && line.contains(kind))
+            .count()
+    };
+    assert_eq!(api_calls(&log, "assignees"), 1, "{log}");
+    assert_eq!(api_calls(&log, "milestones"), 1, "{log}");
+    assert!(
+        log.lines().any(|line| {
+            line == "api --hostname=github.com repos/owner/repo/assignees?per_page=100"
+        }),
+        "{log}"
+    );
+    assert!(
+        log.lines().any(|line| {
+            line == "api --hostname=github.com repos/owner/repo/milestones?state=all&per_page=100"
+        }),
+        "{log}"
+    );
+    let cache_dir = fixture.data_dir.path().join("cache");
+    let assignees_file = cache_dir.join(format!("{}-assignees.json", repo_key("repo")));
+    let milestones_file = cache_dir.join(format!("{}-milestones.json", repo_key("repo")));
+    assert!(assignees_file.exists());
+    assert!(milestones_file.exists());
+    let cached_assignees: Value =
+        serde_json::from_str(&fs::read_to_string(&assignees_file).unwrap()).unwrap();
+    assert_eq!(cached_assignees["assignees"], json!(["alice", "bob"]));
+    let cached_milestones: Value =
+        serde_json::from_str(&fs::read_to_string(&milestones_file).unwrap()).unwrap();
+    assert_eq!(
+        cached_milestones["milestones"],
+        json!([
+            { "title": "v1.0", "state": "open" },
+            { "title": "old", "state": "closed" }
+        ])
+    );
+
+    // A fresh cache is reused without another api call.
+    fs::write(&fixture.log, "").unwrap();
+    github::view("github", &github_origin(&fixture)).unwrap();
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert_eq!(api_calls(&log, "assignees"), 0, "{log}");
+    assert_eq!(api_calls(&log, "milestones"), 0, "{log}");
+
+    // An expired cache is refetched.
+    for file in [&assignees_file, &milestones_file] {
+        let mut cache: Value = serde_json::from_str(&fs::read_to_string(file).unwrap()).unwrap();
+        cache["fetched_at"] = json!(0);
+        fs::write(file, cache.to_string()).unwrap();
+    }
+    fs::write(&fixture.log, "").unwrap();
+    github::view("github", &github_origin(&fixture)).unwrap();
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert_eq!(api_calls(&log, "assignees"), 1, "{log}");
+    assert_eq!(api_calls(&log, "milestones"), 1, "{log}");
+
+    // Api failure leaves the rows usable and drops no bad data into the cache.
+    fs::remove_file(&assignees_file).unwrap();
+    fs::remove_file(&milestones_file).unwrap();
+    let _a_exit = EnvGuard::set("FAKE_GH_ASSIGNEES_EXIT", "1");
+    let _a_err = EnvGuard::set("FAKE_GH_ASSIGNEES_ERR", "denied ghp_ASSIGNEESECRET");
+    let _m_exit = EnvGuard::set("FAKE_GH_MILESTONES_EXIT", "1");
+    let _m_err = EnvGuard::set("FAKE_GH_MILESTONES_ERR", "denied ghp_MILESTONESECRET");
+    fs::write(&fixture.log, "").unwrap();
+    let view = github::view("github", &github_origin(&fixture)).unwrap();
+    assert_eq!(row_by_id(&view, "pr-1")["title"], "#1 Approved change");
+    assert!(view["error_text"].is_null(), "{view}");
+    assert!(!view.to_string().contains("ghp_ASSIGNEESECRET"));
+    assert!(!view.to_string().contains("ghp_MILESTONESECRET"));
+    assert!(!assignees_file.exists());
+    assert!(!milestones_file.exists());
 }
 
 #[test]
