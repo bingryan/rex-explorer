@@ -345,7 +345,7 @@ async fn github_plugin_manifest_serves_v2_view_through_runtime() {
     assert_eq!(view.title, "GitHub");
     assert_eq!(
         view.empty_text.as_deref(),
-        Some("Open a terminal in a GitHub repository")
+        Some("Open a terminal inside a GitHub repo")
     );
     manager.stop_all().await;
 }

@@ -465,7 +465,7 @@ fn view_groups_prs_and_builds_badges_and_subtitles() {
 
     let view = github::view("github", &github_origin(&fixture)).unwrap();
     assert_eq!(view["id"], "github");
-    assert_eq!(view["title"], "GitHub");
+    assert_eq!(view["title"], "GitHub · owner/repo");
     let toolbar: Vec<&str> = view["toolbar"]
         .as_array()
         .unwrap()
@@ -723,10 +723,15 @@ fn view_handles_missing_gh_auth_failure_and_non_github_remotes() {
     );
     let view = github::view("github", &gitlab).unwrap();
     assert_eq!(view["empty_text"], "Not a GitHub repository");
+    assert_eq!(
+        view["title"], "GitHub",
+        "non-GitHub host does not get a repo-suffixed title"
+    );
 
     // No context repo at all.
     let none = github::view("github", &json!({ "view_id": "github", "context": {} })).unwrap();
-    assert_eq!(none["empty_text"], "Open a terminal in a GitHub repository");
+    assert_eq!(none["empty_text"], "Open a terminal inside a GitHub repo");
+    assert_eq!(none["title"], "GitHub");
 
     // Auth failure.
     let _auth = EnvGuard::set("FAKE_GH_AUTH_EXIT", "1");

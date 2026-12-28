@@ -797,6 +797,33 @@ impl PluginActionWorker {
     }
 }
 
+#[cfg(test)]
+impl PluginActionWorker {
+    /// Deterministic test double: records submitted jobs without running a
+    /// plugin host.
+    pub(crate) fn recording() -> (Self, std::sync::mpsc::Receiver<PluginActionJob>) {
+        let (job_tx, job_rx) = std::sync::mpsc::channel::<ActionWorkerMessage>();
+        let (record_tx, record_rx) = std::sync::mpsc::channel::<PluginActionJob>();
+        std::thread::spawn(move || {
+            while let Ok(message) = job_rx.recv() {
+                if let ActionWorkerMessage::Job(job) = message
+                    && record_tx.send(*job).is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let (_done_tx, done_rx) = std::sync::mpsc::channel::<PluginActionCompletion>();
+        (
+            Self {
+                jobs: job_tx,
+                results: done_rx,
+            },
+            record_rx,
+        )
+    }
+}
+
 /// The view currently shown in Tab4's cache entry, if one has been fetched.
 pub(crate) fn plugin_view(panel: &super::PluginViewPanel) -> Option<&View> {
     panel.entry.as_ref().and_then(|entry| entry.view.as_ref())
@@ -1212,6 +1239,15 @@ impl PluginViewWorker {
 
     pub fn shared(&self) -> Arc<Mutex<PluginViewState>> {
         Arc::clone(&self.shared)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fake() -> Self {
+        let (trigger, _rx) = std::sync::mpsc::channel();
+        Self {
+            trigger,
+            shared: Arc::new(Mutex::new(PluginViewState::default())),
+        }
     }
 
     /// Re-resolve the focused terminal context (debounced 1 s on change).

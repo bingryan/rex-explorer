@@ -2174,7 +2174,68 @@ pub(crate) fn cut_to(text: &str, width: usize) -> String {
     out
 }
 
-/// The file view's header: the home-contracted path (`~/VScode/...`), cut
+/// Cut `text` to `width` columns preferring a word boundary. When it has to
+/// be shortened, the prefix ends at the last space that leaves room for the
+/// trailing `…`; a single long token falls back to `cut_to`'s character cut.
+/// Multibyte glyphs are never split.
+pub(crate) fn cut_word(text: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let text = sanitize_terminal_text(text);
+    if crate::render::visible_len(&text) <= width {
+        return text;
+    }
+    let room = width - 1;
+    let mut used = 0usize;
+    let mut last_space: Option<usize> = None;
+    for (byte_index, c) in text.char_indices() {
+        let cells = crate::render::visible_len(&c.to_string());
+        if used + cells > room {
+            break;
+        }
+        if c == ' ' {
+            last_space = Some(byte_index);
+        }
+        used += cells;
+    }
+    if let Some(byte_index) = last_space {
+        let prefix = text[..byte_index].trim_end_matches(' ');
+        if !prefix.is_empty() {
+            return format!("{prefix}…");
+        }
+    }
+    cut_to(&text, width)
+}
+
+/// Fit a plugin subtitle into `budget` cells. Subtitles separate fields with
+/// `" · "`; when the full text does not fit, trailing fields are dropped one
+/// at a time (keeping the first) and a trailing `…` marks the omission when
+/// it fits. A single field that still does not fit is cut at a word boundary.
+fn fit_subtitle(text: &str, budget: usize) -> String {
+    let text = crate::render::sanitize_plugin_text(text);
+    if crate::render::visible_len(&text) <= budget {
+        return text;
+    }
+    let segments: Vec<&str> = text.split(" · ").collect();
+    if segments.len() == 1 {
+        return cut_word(&text, budget);
+    }
+    for keep in (1..segments.len()).rev() {
+        let joined = segments[..keep].join(" · ");
+        let len = crate::render::visible_len(&joined);
+        if len <= budget {
+            let mut out = joined;
+            if len < budget {
+                out.push('…');
+            }
+            return out;
+        }
+    }
+    cut_word(segments[0], budget)
+}
+
+/// The file view's header: the home-contracted path (`~/VSCode/...`), cut
 /// from the middle when it is wider than the pane so the trailing file name
 /// survives and the line cannot wrap.
 pub(crate) fn file_path_header(color: bool, path: &std::path::Path, rule_width: usize) -> String {
@@ -3276,21 +3337,12 @@ fn push_plugin_action_spans(
     actions: &[rex_explorer_plugin_api::ViewAction],
     plugin_id: &str,
     view_id: &str,
-    row_id: Option<&str>,
     color: bool,
     theme: Theme,
-    toolbar: bool,
 ) -> bool {
     let mut any = false;
     let mut first = true;
     for action in actions {
-        if !first {
-            if *col + 3 >= width {
-                break;
-            }
-            line.push_str(&paint(color, "2", " · "));
-            *col += 3;
-        }
         let label = crate::render::sanitize_plugin_text(&action.label);
         if label.is_empty() {
             continue;
@@ -3300,35 +3352,45 @@ fn push_plugin_action_spans(
             .as_deref()
             .map(crate::render::sanitize_plugin_text)
             .filter(|key| !key.is_empty());
-        let text = match &key {
-            Some(key) => format!("{label} ({key})"),
-            None => label,
+        let sep_len = if first { 0 } else { 3 };
+        let remaining = width.saturating_sub(*col + sep_len);
+        let (rendered, rendered_len) = match &key {
+            Some(key) => {
+                let key_len = crate::render::visible_len(key);
+                let pair_len = key_len + 1 + crate::render::visible_len(&label);
+                if pair_len <= remaining {
+                    let rendered = format!(
+                        "{} {}",
+                        paint_code(color, theme, "1;36", key),
+                        paint_code(color, theme, "36", &label)
+                    );
+                    (rendered, pair_len)
+                } else if key_len <= remaining {
+                    (paint_code(color, theme, "1;36", key), key_len)
+                } else {
+                    break;
+                }
+            }
+            None => {
+                let label_len = crate::render::visible_len(&label);
+                if label_len <= remaining {
+                    (paint_code(color, theme, "36", &label), label_len)
+                } else {
+                    break;
+                }
+            }
         };
-        let budget = width.saturating_sub(*col);
-        if budget == 0 {
-            break;
-        }
-        let text = cut_to(&text, budget);
-        let len = crate::render::visible_len(&text);
-        if len == 0 {
-            break;
+        if !first {
+            line.push_str(&paint(color, "2", " · "));
+            *col += 3;
         }
         let start = *col;
-        *col += len;
-        line.push_str(&paint_code(color, theme, "36", &text));
-        let target = if toolbar {
-            PanelTarget::PluginToolbar {
-                plugin_id: plugin_id.to_string(),
-                view_id: view_id.to_string(),
-                action_id: action.id.clone(),
-            }
-        } else {
-            PanelTarget::PluginAction {
-                plugin_id: plugin_id.to_string(),
-                view_id: view_id.to_string(),
-                row_id: row_id.map(str::to_string),
-                action_id: action.id.clone(),
-            }
+        *col += rendered_len;
+        line.push_str(&rendered);
+        let target = PanelTarget::PluginToolbar {
+            plugin_id: plugin_id.to_string(),
+            view_id: view_id.to_string(),
+            action_id: action.id.clone(),
         };
         hits.push(HitRow::span(row_index, start, *col, target));
         any = true;
@@ -3386,39 +3448,54 @@ pub(crate) fn render_plugins(
                     text.push(' ');
                     text.push_str(version);
                 }
-                if summary.enabled && !summary.env_passthrough.is_empty() {
-                    if summary.missing_env.is_empty() {
-                        text.push_str(" · env approved");
+                let env_suffix = if summary.enabled && !summary.env_passthrough.is_empty() {
+                    Some(if summary.missing_env.is_empty() {
+                        " · env ✓"
                     } else {
-                        text.push_str(" · env not approved");
-                    }
-                }
+                        " · env ✗"
+                    })
+                } else {
+                    None
+                };
                 let code = if summary.enabled { "1" } else { "2" };
                 let action = if summary.enabled { "disable" } else { "enable" };
+                let action_suffix = format!(" · {action}");
                 let target = PanelTarget::PluginToggle {
                     plugin_id: summary.id.clone(),
                 };
-                let prefix_len = crate::render::visible_len(&text);
-                let suffix = format!(" · {action}");
-                if prefix_len >= width {
-                    lines.push(paint(color, code, &cut_to(&text, width)));
-                } else {
-                    let remaining = width - prefix_len;
+                let base_len = crate::render::visible_len(&text);
+                let env_len = env_suffix.map(crate::render::visible_len).unwrap_or(0);
+                let action_len = crate::render::visible_len(&action_suffix);
+                // Tight rows drop the env glyph before the action word, and the
+                // action word is shown whole or not at all.
+                if base_len + env_len + action_len <= width {
                     let mut row = paint(color, code, &text);
-                    if crate::render::visible_len(&suffix) <= remaining {
-                        row.push_str(&paint(color, "2", &suffix));
-                        // " · " is three cells; the span covers the action word.
-                        let start = prefix_len + 3;
-                        hits.push(HitRow::span(
-                            row_index,
-                            start,
-                            start + action.len(),
-                            target.clone(),
-                        ));
-                    } else {
-                        row.push_str(&paint(color, "2", &cut_to(&suffix, remaining)));
+                    if let Some(env) = env_suffix {
+                        row.push_str(&paint(color, "2", env));
                     }
+                    row.push_str(&paint(color, "2", &action_suffix));
+                    // " · " is three cells; the span covers the action word.
+                    let start = base_len + env_len + 3;
+                    hits.push(HitRow::span(
+                        row_index,
+                        start,
+                        start + crate::render::visible_len(action),
+                        target.clone(),
+                    ));
                     lines.push(row);
+                } else if base_len + action_len <= width {
+                    let mut row = paint(color, code, &text);
+                    row.push_str(&paint(color, "2", &action_suffix));
+                    let start = base_len + 3;
+                    hits.push(HitRow::span(
+                        row_index,
+                        start,
+                        start + crate::render::visible_len(action),
+                        target.clone(),
+                    ));
+                    lines.push(row);
+                } else {
+                    lines.push(paint(color, code, &cut_to(&text, width)));
                 }
                 hits.push(HitRow::whole_row(row_index, target));
             }
@@ -3559,10 +3636,8 @@ pub(crate) fn render_plugins(
             &view.toolbar,
             &plugin_id,
             &view_id,
-            None,
             color,
             theme,
-            true,
         );
         if col > 2 {
             lines.push(row);
@@ -3575,9 +3650,10 @@ pub(crate) fn render_plugins(
             continue;
         }
         let group_title = crate::render::sanitize_plugin_text(&group.title);
+        let label = cut_word(&format!("  {group_title}"), width);
         lines.push(with_meta(
             color,
-            section_header(color, &group_title),
+            section_header(color, &label),
             &group.rows.len().to_string(),
             width,
         ));
@@ -3585,71 +3661,79 @@ pub(crate) fn render_plugins(
             rendered_rows += 1;
             let row_index = lines.len();
             let title = crate::render::sanitize_plugin_text(&row.title);
-            let title = cut_to(&title, width.saturating_sub(2));
+            // Badges live in a right-aligned zone capped at 3/5 of the row,
+            // with the indent (2) and gap (1) charged to the zone side, so the
+            // title budget keeps at least 2/5 of the width. Plugin order is
+            // priority: the zone stops at the first chip that does not fit.
+            let zone_max = if width >= 16 {
+                (width * 3 / 5).saturating_sub(3)
+            } else {
+                0
+            };
+            let mut chips: Vec<(String, usize)> = Vec::new();
+            let mut zone_len = 0usize;
+            if zone_max > 0 {
+                for badge in &row.badges {
+                    let text = crate::render::sanitize_plugin_text(&badge.text);
+                    if text.is_empty() {
+                        continue;
+                    }
+                    let sep = usize::from(!chips.is_empty());
+                    let full_chip = format!("[{text}]");
+                    let full_len = crate::render::visible_len(&full_chip);
+                    let chip_text = if zone_len + sep + full_len <= zone_max {
+                        text
+                    } else if chips.is_empty() {
+                        // An over-long single chip is cut to the zone budget,
+                        // then re-checked against it.
+                        let cut = cut_to(&text, zone_max.saturating_sub(2));
+                        if cut.is_empty() {
+                            break;
+                        }
+                        cut
+                    } else {
+                        break;
+                    };
+                    let chip = format!("[{chip_text}]");
+                    let chip_len = crate::render::visible_len(&chip);
+                    if zone_len + sep + chip_len > zone_max {
+                        break;
+                    }
+                    let painted = paint_code(color, theme, badge_tone_code(badge.tone), &chip);
+                    chips.push((painted, chip_len));
+                    zone_len += sep + chip_len;
+                }
+            }
+            let title_budget = if zone_len > 0 {
+                width.saturating_sub(2 + zone_len + 1)
+            } else {
+                width.saturating_sub(2)
+            };
+            let title = cut_word(&title, title_budget);
             let mut line = format!("  {}", paint(color, "1", &title));
-            let mut col = 2 + crate::render::visible_len(&title);
-            for badge in &row.badges {
-                let text = crate::render::sanitize_plugin_text(&badge.text);
-                if text.is_empty() {
-                    continue;
+            if zone_len > 0 {
+                let col = 2 + crate::render::visible_len(&title);
+                let gap = width.saturating_sub(col + zone_len);
+                line.push_str(&" ".repeat(gap));
+                for (index, (chip, _)) in chips.iter().enumerate() {
+                    if index > 0 {
+                        line.push(' ');
+                    }
+                    line.push_str(chip);
                 }
-                let text = cut_to(&text, width.saturating_sub(col).saturating_sub(3));
-                if text.is_empty() {
-                    continue;
-                }
-                let chip = format!("[{text}]");
-                let chip_len = crate::render::visible_len(&chip);
-                if col + 1 + chip_len > width {
-                    break;
-                }
-                line.push(' ');
-                line.push_str(&paint_code(
-                    color,
-                    theme,
-                    badge_tone_code(badge.tone),
-                    &chip,
-                ));
-                col += 1 + chip_len;
             }
-            let row_span_end = col.max(1);
-            let mut action_hits = Vec::new();
-            let has_actions = if row.actions.is_empty() {
-                false
-            } else if col + 2 < width {
-                line.push_str("  ");
-                col += 2;
-                push_plugin_action_spans(
-                    &mut action_hits,
-                    &mut line,
-                    &mut col,
-                    row_index,
-                    width,
-                    &row.actions,
-                    &plugin_id,
-                    &view_id,
-                    Some(&row.id),
-                    color,
-                    theme,
-                    false,
-                )
-            } else {
-                false
-            };
-            let row_target = PanelTarget::PluginRow {
-                plugin_id: plugin_id.clone(),
-                view_id: view_id.clone(),
-                row_id: row.id.clone(),
-            };
-            if has_actions {
-                hits.push(HitRow::span(row_index, 0, row_span_end, row_target));
-            } else {
-                hits.push(HitRow::whole_row(row_index, row_target));
-            }
-            hits.extend(action_hits);
+            hits.push(HitRow::whole_row(
+                row_index,
+                PanelTarget::PluginRow {
+                    plugin_id: plugin_id.clone(),
+                    view_id: view_id.clone(),
+                    row_id: row.id.clone(),
+                },
+            ));
             lines.push(line);
             if let Some(subtitle) = &row.subtitle {
                 let subtitle = crate::render::sanitize_plugin_text(subtitle);
-                let subtitle = cut_to(&subtitle, width.saturating_sub(4));
+                let subtitle = fit_subtitle(&subtitle, width.saturating_sub(4));
                 if !subtitle.is_empty() {
                     lines.push(paint(color, "2", &format!("    {subtitle}")));
                 }
@@ -3663,7 +3747,12 @@ pub(crate) fn render_plugins(
             .or_else(|| view.error_text.is_none().then_some("Nothing to show"))
     {
         let text = crate::render::sanitize_plugin_text(text);
-        lines.push(paint(color, "2", &cut_to(&format!("  {text}"), width)));
+        let line = if width >= 2 {
+            format!("  {}", cut_word(&text, width - 2))
+        } else {
+            cut_to(&format!("  {text}"), width)
+        };
+        lines.push(paint(color, "2", &line));
     }
 }
 

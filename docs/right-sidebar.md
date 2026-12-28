@@ -669,13 +669,15 @@ slot's padding stays uncoloured (no filled/reversed hover box).
   file tree, filenames or previews.
 - **Plugins (Tab4):** enabled API v2 plugin views. When several views are
   declared a selector row switches between them; otherwise the first view
-  shows directly. The content area renders the view title, its toolbar
-  actions, an optional `stale · <reason>` line, and each group's rows (title,
-  colored `[badge]` chips, dim subtitle, clickable action labels with key
-  hints). Hit targets are `PluginView`, `PluginToolbar`, `PluginRow` (the row
-  title/badge span), and `PluginAction` spans; a row click or Enter runs the
-  row's first action. Action `key`s run bound actions on the selected row
-  (then the toolbar); `m`/right-click opens a native picker of the row's
+  shows directly. The content area renders the view title, its toolbar actions
+  compactly (`{key} {label}` when the action declares a key, the label alone
+  otherwise), an optional `stale · <reason>` line, and each
+  group's rows (title, colored `[badge]` chips, dim subtitle). Hit targets are
+  `PluginView`, `PluginToolbar`, and whole-row `PluginRow` spans (there are no
+  per-row action spans); a row click or Enter runs the row's first action.
+  Per-row action `key`s dispatch directly from the view model on the selected
+  row, then toolbar action keys dispatch the same way — independent of what
+  the renderer drew. `m`/right-click opens a native picker of the row's
   actions. Actions declaring `confirm`/`input`/`choices` run the native Rex
   dialogs first (cancel sends nothing). `r` refreshes the view and reloads the
   catalog. A `run_in_pane` split opens beside the panel and a tab effect

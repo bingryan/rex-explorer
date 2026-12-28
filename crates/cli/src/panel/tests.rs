@@ -7944,11 +7944,15 @@ fn tab4_renders_rows_badges_actions_with_hit_targets_and_keyboard_entries() {
     assert!(text.contains("Fix the thing"), "{text}");
     assert!(text.contains("#1 · alice"), "{text}");
     assert!(text.contains("[ready]") && text.contains("[wip]"), "{text}");
-    assert!(text.contains("Open in browser (o)"), "{text}");
-    assert!(text.contains("Refresh (R)"), "{text}");
+    assert!(
+        !text.contains("Open in browser") && !text.contains("(o)"),
+        "row action hints are gone: {text}"
+    );
+    assert!(text.contains("R Refresh"), "{text}");
 
-    // Row hit resolves to PluginRow on title columns; action spans resolve to
-    // PluginAction; toolbar action resolves to PluginToolbar.
+    // Rows are whole-row PluginRow hits (no PluginAction spans); the keyboard
+    // action lookup still reaches the row actions. Toolbar resolves to
+    // PluginToolbar.
     let row_hit = frame
         .hits
         .iter()
@@ -7959,6 +7963,10 @@ fn tab4_renders_rows_badges_actions_with_hit_targets_and_keyboard_entries() {
             )
         })
         .expect("row hit");
+    assert!(
+        row_hit.cols.is_none(),
+        "row target is whole-row: {row_hit:?}"
+    );
     assert_eq!(
         hit_at(&frame, row_hit.row, 4),
         Some(&PanelTarget::PluginRow {
@@ -7967,14 +7975,28 @@ fn tab4_renders_rows_badges_actions_with_hit_targets_and_keyboard_entries() {
             row_id: "r1".to_string(),
         })
     );
-    let open_target = PanelTarget::PluginAction {
-        plugin_id: "gh".to_string(),
-        view_id: "gh.prs".to_string(),
-        row_id: Some("r1".to_string()),
-        action_id: "open".to_string(),
-    };
-    let click = click_for_target(&frame, &open_target).expect("action click");
-    assert_eq!(hit_at(&frame, click.row, click.col), Some(&open_target));
+    assert!(
+        hit_at(&frame, row_hit.row, 40)
+            .is_some_and(|target| matches!(target, PanelTarget::PluginRow { .. })),
+        "badge columns click the row"
+    );
+    assert!(
+        !frame
+            .hits
+            .iter()
+            .any(|hit| matches!(hit.target, PanelTarget::PluginAction { .. })),
+        "no row action spans: {:?}",
+        frame.hits
+    );
+    assert_eq!(
+        plugin_action_for_key(&model.plugin_views, Some("r1"), 'o'),
+        Some(PanelTarget::PluginAction {
+            plugin_id: "gh".to_string(),
+            view_id: "gh.prs".to_string(),
+            row_id: Some("r1".to_string()),
+            action_id: "open".to_string(),
+        })
+    );
     let toolbar_target = PanelTarget::PluginToolbar {
         plugin_id: "gh".to_string(),
         view_id: "gh.prs".to_string(),
@@ -7995,6 +8017,617 @@ fn tab4_renders_rows_badges_actions_with_hit_targets_and_keyboard_entries() {
         row_targets.iter().any(
             |target| matches!(target, PanelTarget::PluginRow { row_id, .. } if row_id == "r2")
         )
+    );
+}
+
+#[test]
+fn cut_word_breaks_on_word_boundaries_and_falls_back_to_char_cut() {
+    assert_eq!(cut_word("hello", 5), "hello");
+    assert_eq!(cut_word("hello", 10), "hello");
+    assert_eq!(cut_word("hello", 0), "");
+    assert_eq!(cut_word("hello", 1), "…");
+    assert_eq!(cut_word("hello world again", 13), "hello world…");
+    assert_eq!(cut_word("abcdefghij", 5), cut_to("abcdefghij", 5));
+    // CJK glyphs occupy two cells and are never split in half.
+    assert_eq!(cut_word("项目工程改进建议", 10), "项目工程…");
+    let mixed = cut_word("项目 工程改进", 7);
+    assert!(crate::render::visible_len(&mixed) <= 7, "{mixed:?}");
+    assert_eq!(mixed, "项目…");
+}
+
+#[test]
+fn tab4_badge_zone_is_flush_right_and_cuts_title_on_word_boundary() {
+    let view = rex_explorer_plugin_api::View {
+        id: "gh.prs".to_string(),
+        title: "GitHub · bingryan/rex-explorer".to_string(),
+        toolbar: Vec::new(),
+        groups: vec![rex_explorer_plugin_api::ViewGroup {
+            id: "approved".to_string(),
+            title: "Approved".to_string(),
+            rows: vec![rex_explorer_plugin_api::ViewRow {
+                id: "r157".to_string(),
+                title: "#157 feat: GitHub plugin rewrite".to_string(),
+                subtitle: Some("legotime · feat/github-plugin-label · 2d".to_string()),
+                badges: vec![rex_explorer_plugin_api::ViewBadge {
+                    text: "Approved".to_string(),
+                    tone: rex_explorer_plugin_api::ViewTone::Ok,
+                }],
+                actions: Vec::new(),
+            }],
+        }],
+        empty_text: None,
+        error_text: None,
+    };
+    let model = plugin_row_model(view, None);
+    let frame = render_panel_frame(&model, false, 40, &HashSet::new());
+    let plain = strip_panel_ansi(&frame.text);
+    let line = plain
+        .lines()
+        .find(|line| line.contains("#157"))
+        .expect("row line");
+    assert_eq!(
+        line, "  #157 feat: GitHub plugin…   [Approved]",
+        "title cut at word boundary, badge flush right: {line:?}"
+    );
+    assert_eq!(crate::render::visible_len(line), 40, "{line:?}");
+    assert!(!line.contains("rewri"), "no partial word: {line:?}");
+    let row = plain.lines().position(|l| l.contains("#157")).unwrap();
+    assert_eq!(
+        hit_at(&frame, row, 38),
+        Some(&PanelTarget::PluginRow {
+            plugin_id: "gh".to_string(),
+            view_id: "gh.prs".to_string(),
+            row_id: "r157".to_string(),
+        }),
+        "badge cell clicks the row"
+    );
+}
+
+/// Render a single Tab4 plugin row and return the plain row line.
+fn render_tab4_single_row(title: &str, badge: &str, width: usize) -> String {
+    let view = rex_explorer_plugin_api::View {
+        id: "gh.prs".to_string(),
+        title: "PRs".to_string(),
+        toolbar: Vec::new(),
+        groups: vec![rex_explorer_plugin_api::ViewGroup {
+            id: "g".to_string(),
+            title: "Open".to_string(),
+            rows: vec![rex_explorer_plugin_api::ViewRow {
+                id: "r1".to_string(),
+                title: title.to_string(),
+                subtitle: None,
+                badges: vec![rex_explorer_plugin_api::ViewBadge {
+                    text: badge.to_string(),
+                    tone: rex_explorer_plugin_api::ViewTone::Ok,
+                }],
+                actions: Vec::new(),
+            }],
+        }],
+        empty_text: None,
+        error_text: None,
+    };
+    let model = plugin_row_model(view, None);
+    let frame = render_panel_frame(&model, false, width, &HashSet::new());
+    let plain = strip_panel_ansi(&frame.text);
+    let row = frame
+        .hits
+        .iter()
+        .find(|hit| matches!(hit.target, PanelTarget::PluginRow { .. }))
+        .expect("row hit")
+        .row;
+    plain.lines().nth(row).expect("row line").to_string()
+}
+
+/// Assert the rendered row structurally instead of splitting it on spaces:
+/// the title is `cut_word` at the budget left after the right-edge badge chip,
+/// the gap is at least one column, and the 2/5 width floor holds exactly
+/// (integer truncation would accept 6 columns where 6.4 is required at 16).
+fn assert_tab4_row_layout(title: &str, badge: &str, width: usize, exact: Option<&str>) -> String {
+    let line = render_tab4_single_row(title, badge, width);
+    let zone_max = (width * 3 / 5).saturating_sub(3);
+    let full_chip = format!("[{badge}]");
+    let chip_text = if crate::render::visible_len(&full_chip) <= zone_max {
+        badge.to_string()
+    } else {
+        cut_to(badge, zone_max.saturating_sub(2))
+    };
+    let chip = format!("[{chip_text}]");
+    let zone_len = crate::render::visible_len(&chip);
+    let budget = width - 2 - zone_len - 1;
+    let expected_title = cut_word(title, budget);
+    let gap = width - 2 - crate::render::visible_len(&expected_title) - zone_len;
+    assert!(
+        gap >= 1,
+        "at least one gap column at width {width}: {line:?}"
+    );
+    let expected = format!("  {}{}{}", expected_title, " ".repeat(gap), chip);
+    assert_eq!(line, expected, "exact layout at width {width}");
+    if let Some(exact) = exact {
+        assert_eq!(line, exact, "exact line at width {width}");
+    }
+    // (a) the line is exactly the requested width in visible columns.
+    assert_eq!(crate::render::visible_len(&line), width, "{line:?}");
+    // (b) the badge chip is flush right, ending at column `width`.
+    assert!(line.ends_with(&chip), "chip at right edge: {line:?}");
+    // (c) the title is a prefix of the input title and keeps the exact floor.
+    let stem = expected_title.strip_suffix('…').unwrap_or(&expected_title);
+    assert!(
+        !stem.is_empty(),
+        "non-empty title at width {width}: {line:?}"
+    );
+    assert!(
+        title.starts_with(stem),
+        "title starts with the input prefix at width {width}: {expected_title:?}"
+    );
+    assert!(
+        crate::render::visible_len(&expected_title) * 5 >= width * 2,
+        "title keeps an exact 2/5 floor at width {width}: {expected_title:?}"
+    );
+    line
+}
+
+#[test]
+fn tab4_long_badge_shrinks_title_to_floor_and_stays_visible() {
+    assert_tab4_row_layout(
+        "#151 feat: merge GitHub pull request",
+        "Changes requested",
+        40,
+        Some("  #151 feat: merge…  [Changes requested]"),
+    );
+
+    // Boundary widths around the narrowest width that renders the badge zone.
+    assert_tab4_row_layout("ABCDEFGHIJKLMNOP", "okay", 16, Some("  ABCDEF… [okay]"));
+    assert_tab4_row_layout("ABCDEFGHIJKLMNOP", "okay", 17, Some("  ABCDEFG… [okay]"));
+}
+
+#[test]
+fn tab4_title_floor_holds_when_badge_zone_is_full() {
+    let line = assert_tab4_row_layout(
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        "Supercalifragilistic",
+        40,
+        None,
+    );
+    assert!(
+        line.trim_end().ends_with(']'),
+        "badge stays visible: {line:?}"
+    );
+}
+
+#[test]
+fn tab4_multi_badge_rows_keep_order_and_drop_overflow_chips() {
+    let badge = |text: &str, tone| rex_explorer_plugin_api::ViewBadge {
+        text: text.to_string(),
+        tone,
+    };
+    let view = rex_explorer_plugin_api::View {
+        id: "gh.prs".to_string(),
+        title: "PRs".to_string(),
+        toolbar: Vec::new(),
+        groups: vec![rex_explorer_plugin_api::ViewGroup {
+            id: "g".to_string(),
+            title: "Open".to_string(),
+            rows: vec![
+                rex_explorer_plugin_api::ViewRow {
+                    id: "order".to_string(),
+                    title: "Fix".to_string(),
+                    subtitle: None,
+                    badges: vec![
+                        badge("wip", rex_explorer_plugin_api::ViewTone::Warn),
+                        badge("ready", rex_explorer_plugin_api::ViewTone::Ok),
+                    ],
+                    actions: Vec::new(),
+                },
+                rex_explorer_plugin_api::ViewRow {
+                    id: "overflow".to_string(),
+                    title: "Overflow".to_string(),
+                    subtitle: None,
+                    badges: vec![
+                        badge("Approved", rex_explorer_plugin_api::ViewTone::Ok),
+                        badge("Checks passed", rex_explorer_plugin_api::ViewTone::Warn),
+                        badge("ok", rex_explorer_plugin_api::ViewTone::Ok),
+                    ],
+                    actions: Vec::new(),
+                },
+            ],
+        }],
+        empty_text: None,
+        error_text: None,
+    };
+    let model = plugin_row_model(view, None);
+    let frame = render_panel_frame(&model, false, 40, &HashSet::new());
+    let plain = strip_panel_ansi(&frame.text);
+    let order = plain.lines().find(|line| line.contains("Fix")).unwrap();
+    let wip = order.find("[wip]").expect("wip chip");
+    let ready = order.find("[ready]").expect("ready chip");
+    assert!(wip < ready, "plugin badge order preserved: {order:?}");
+    let overflow = plain
+        .lines()
+        .find(|line| line.contains("Overflow"))
+        .unwrap();
+    assert!(overflow.contains("[Approved]"), "{overflow:?}");
+    assert!(!overflow.contains("Checks passed"), "{overflow:?}");
+    assert!(
+        !overflow.contains("[ok]"),
+        "overflow stops at the first non-fitting chip: {overflow:?}"
+    );
+    for line in plain.lines() {
+        assert!(crate::render::visible_len(line) <= 40, "{line:?}");
+    }
+
+    let wide = render_panel_frame(&model, false, 56, &HashSet::new());
+    let wide_plain = strip_panel_ansi(&wide.text);
+    let overflow_wide = wide_plain
+        .lines()
+        .find(|line| line.contains("Overflow"))
+        .unwrap();
+    assert!(
+        overflow_wide.contains("[Approved] [Checks passed]"),
+        "{overflow_wide:?}"
+    );
+    assert!(
+        !overflow_wide.contains("[ok]"),
+        "the 30-cell badge zone stops before the third chip: {overflow_wide:?}"
+    );
+    assert_eq!(crate::render::visible_len(overflow_wide), 56);
+}
+
+#[test]
+fn tab4_narrow_width_below_16_drops_badge_zone() {
+    let view = rex_explorer_plugin_api::View {
+        id: "gh.prs".to_string(),
+        title: "PRs".to_string(),
+        toolbar: Vec::new(),
+        groups: vec![rex_explorer_plugin_api::ViewGroup {
+            id: "g".to_string(),
+            title: "Open".to_string(),
+            rows: vec![rex_explorer_plugin_api::ViewRow {
+                id: "r1".to_string(),
+                title: "Fix the thing".to_string(),
+                subtitle: None,
+                badges: vec![rex_explorer_plugin_api::ViewBadge {
+                    text: "Approved".to_string(),
+                    tone: rex_explorer_plugin_api::ViewTone::Ok,
+                }],
+                actions: Vec::new(),
+            }],
+        }],
+        empty_text: None,
+        error_text: None,
+    };
+    let model = plugin_row_model(view, None);
+    let frame = render_panel_frame(&model, false, 15, &HashSet::new());
+    let plain = strip_panel_ansi(&frame.text);
+    let row = plain
+        .lines()
+        .find(|line| line.contains("Fix the thing"))
+        .expect("row line");
+    assert_eq!(crate::render::visible_len(row), 15, "{row:?}");
+    assert!(!plain.contains("[Approved]"), "{plain}");
+}
+
+fn keyed_action(id: &str, label: &str, key: &str) -> rex_explorer_plugin_api::ViewAction {
+    let mut action = plugin_action(id, label);
+    action.key = Some(key.to_string());
+    action
+}
+
+#[test]
+fn tab4_long_group_title_is_cut_to_one_line_and_drops_count() {
+    let view = rex_explorer_plugin_api::View {
+        id: "gh.prs".to_string(),
+        title: "PRs".to_string(),
+        toolbar: Vec::new(),
+        groups: vec![rex_explorer_plugin_api::ViewGroup {
+            id: "needs".to_string(),
+            title: "Very long group name more words here".to_string(),
+            rows: vec![rex_explorer_plugin_api::ViewRow {
+                id: "r1".to_string(),
+                title: "One".to_string(),
+                subtitle: None,
+                badges: Vec::new(),
+                actions: Vec::new(),
+            }],
+        }],
+        empty_text: None,
+        error_text: None,
+    };
+    let model = plugin_row_model(view, None);
+    let frame = render_panel_frame(&model, false, 24, &HashSet::new());
+    let plain = strip_panel_ansi(&frame.text);
+    let header = plain
+        .lines()
+        .find(|line| line.contains("Very long"))
+        .expect("group header line");
+    assert!(
+        crate::render::visible_len(header) <= 24,
+        "group header fits the pane: {header:?}"
+    );
+    let header_count = plain
+        .lines()
+        .filter(|line| line.contains("Very long"))
+        .count();
+    assert_eq!(header_count, 1, "group header stays on one line: {plain}");
+    assert!(
+        !header.trim_end().ends_with('1'),
+        "count is dropped when it collides: {header:?}"
+    );
+    assert!(
+        header.trim_end().ends_with('…'),
+        "group title cut at word boundary: {header:?}"
+    );
+    assert!(
+        frame.text.matches("Very long").count() == 1,
+        "header painted once: {:?}",
+        frame.text
+    );
+}
+
+#[test]
+fn tab4_toolbar_compact_form_fits_at_40_with_click_targets() {
+    let view = rex_explorer_plugin_api::View {
+        id: "gh.prs".to_string(),
+        title: "GitHub".to_string(),
+        toolbar: vec![
+            keyed_action("mode", "Pull requests", "v"),
+            keyed_action("mine", "Mine", "M"),
+            keyed_action("refresh", "Refresh", "R"),
+        ],
+        groups: Vec::new(),
+        empty_text: Some("No pull requests".to_string()),
+        error_text: None,
+    };
+    let model = plugin_row_model(view, None);
+    let frame = render_panel_frame(&model, true, 40, &HashSet::new());
+    let plain = strip_panel_ansi(&frame.text);
+    let line = plain
+        .lines()
+        .find(|line| line.contains("Pull requests"))
+        .expect("toolbar line");
+    assert_eq!(line, "  v Pull requests · M Mine · R Refresh", "{line:?}");
+    assert!(crate::render::visible_len(line) <= 40, "{line:?}");
+    let colored = frame
+        .text
+        .lines()
+        .find(|line| line.contains("Pull requests"))
+        .expect("colored toolbar line");
+    assert!(
+        colored.contains("\x1b[1;36mv\x1b[0m"),
+        "key is painted with emphasis: {colored:?}"
+    );
+    assert!(
+        colored.contains("\x1b[36mPull requests\x1b[0m"),
+        "label keeps the toolbar color: {colored:?}"
+    );
+    assert!(
+        !plain.contains("(v)"),
+        "old parenthesised hint is gone: {plain}"
+    );
+    let row = plain
+        .lines()
+        .position(|line| line.contains("Pull requests"))
+        .unwrap();
+    let target = |action_id: &str| PanelTarget::PluginToolbar {
+        plugin_id: "gh".to_string(),
+        view_id: "gh.prs".to_string(),
+        action_id: action_id.to_string(),
+    };
+    assert_eq!(hit_at(&frame, row, 2), Some(&target("mode")));
+    assert_eq!(hit_at(&frame, row, 20), Some(&target("mine")));
+    assert_eq!(hit_at(&frame, row, 29), Some(&target("refresh")));
+}
+
+#[test]
+fn tab4_toolbar_falls_back_to_keys_and_stops_when_keys_do_not_fit() {
+    let view = rex_explorer_plugin_api::View {
+        id: "gh.prs".to_string(),
+        title: "GitHub".to_string(),
+        toolbar: vec![
+            keyed_action("mode", "Pull requests", "v"),
+            keyed_action("mine", "Mine", "M"),
+            keyed_action("refresh", "Refresh", "R"),
+        ],
+        groups: Vec::new(),
+        empty_text: Some("No pull requests".to_string()),
+        error_text: None,
+    };
+    let model = plugin_row_model(view, None);
+    let frame = render_panel_frame(&model, false, 10, &HashSet::new());
+    let plain = strip_panel_ansi(&frame.text);
+    let line = plain
+        .lines()
+        .find(|line| line.contains("v · M"))
+        .expect("key-only toolbar line");
+    assert_eq!(line, "  v · M", "{line:?}");
+    assert!(
+        !line.contains("Pull requests") && !line.contains("Mine"),
+        "{line:?}"
+    );
+    assert!(
+        line.contains('v') && line.contains('M') && !line.contains('R'),
+        "first two keys present and third key absent from toolbar line: {line:?}"
+    );
+    let row = plain.lines().position(|line| line == "  v · M").unwrap();
+    let target = |action_id: &str| PanelTarget::PluginToolbar {
+        plugin_id: "gh".to_string(),
+        view_id: "gh.prs".to_string(),
+        action_id: action_id.to_string(),
+    };
+    assert_eq!(hit_at(&frame, row, 2), Some(&target("mode")));
+    assert_eq!(hit_at(&frame, row, 6), Some(&target("mine")));
+    assert!(click_for_target(&frame, &target("refresh")).is_none());
+}
+
+#[test]
+fn tab4_group_headers_are_indented_with_right_aligned_counts() {
+    let view = rex_explorer_plugin_api::View {
+        id: "gh.prs".to_string(),
+        title: "GitHub".to_string(),
+        toolbar: Vec::new(),
+        groups: vec![rex_explorer_plugin_api::ViewGroup {
+            id: "needs".to_string(),
+            title: "Needs review".to_string(),
+            rows: vec![
+                rex_explorer_plugin_api::ViewRow {
+                    id: "r1".to_string(),
+                    title: "One".to_string(),
+                    subtitle: None,
+                    badges: Vec::new(),
+                    actions: Vec::new(),
+                },
+                rex_explorer_plugin_api::ViewRow {
+                    id: "r2".to_string(),
+                    title: "Two".to_string(),
+                    subtitle: None,
+                    badges: Vec::new(),
+                    actions: Vec::new(),
+                },
+            ],
+        }],
+        empty_text: None,
+        error_text: None,
+    };
+    let model = plugin_row_model(view, None);
+    for width in [40usize, 56] {
+        let frame = render_panel_frame(&model, false, width, &HashSet::new());
+        let plain = strip_panel_ansi(&frame.text);
+        let header = plain
+            .lines()
+            .find(|line| line.contains("Needs review"))
+            .unwrap();
+        assert!(header.starts_with("  Needs review"), "{header:?}");
+        assert!(header.ends_with('2'), "count right-aligned: {header:?}");
+        assert_eq!(
+            crate::render::visible_len(header),
+            width,
+            "{header:?} at {width}"
+        );
+    }
+}
+
+#[test]
+fn tab4_subtitles_drop_trailing_segments_before_truncating_words() {
+    let row = |subtitle: &str| rex_explorer_plugin_api::ViewRow {
+        id: "r1".to_string(),
+        title: "Row".to_string(),
+        subtitle: Some(subtitle.to_string()),
+        badges: Vec::new(),
+        actions: Vec::new(),
+    };
+    let render_subtitle = |subtitle: &str, width: usize| {
+        let view = rex_explorer_plugin_api::View {
+            id: "gh.prs".to_string(),
+            title: "GitHub".to_string(),
+            toolbar: Vec::new(),
+            groups: vec![rex_explorer_plugin_api::ViewGroup {
+                id: "g".to_string(),
+                title: "Open".to_string(),
+                rows: vec![row(subtitle)],
+            }],
+            empty_text: None,
+            error_text: None,
+        };
+        let model = plugin_row_model(view, None);
+        let frame = render_panel_frame(&model, false, width, &HashSet::new());
+        strip_panel_ansi(&frame.text)
+            .lines()
+            .find(|line| line.starts_with("    "))
+            .map(str::to_string)
+            .expect("subtitle line")
+    };
+
+    let dropped_one = render_subtitle("legotime · feat/github-plugin-label · 2d", 40);
+    assert_eq!(
+        dropped_one, "    legotime · feat/github-plugin-label…",
+        "{dropped_one:?}"
+    );
+
+    let dropped_more = render_subtitle("legotime · feat/github-plugin-label-very-long · 2d", 40);
+    assert_eq!(dropped_more, "    legotime…", "{dropped_more:?}");
+
+    let no_room_for_marker = render_subtitle("legotime · feat/x", 12);
+    assert_eq!(no_room_for_marker, "    legotime", "{no_room_for_marker:?}");
+
+    let single_segment = render_subtitle("alpha beta gamma delta", 24);
+    assert_eq!(
+        single_segment, "    alpha beta gamma…",
+        "{single_segment:?}"
+    );
+
+    let no_separator_token = render_subtitle("supercalifragilistic", 16);
+    assert!(no_separator_token.ends_with('…'), "{no_separator_token:?}");
+    assert!(
+        crate::render::visible_len(&no_separator_token) <= 16,
+        "{no_separator_token:?}"
+    );
+}
+
+#[test]
+fn tab4_installed_rows_use_env_glyphs_and_drop_suffixes_whole() {
+    let installed = |id: &str, version: &str, missing: Vec<String>| InstalledPluginSummary {
+        id: id.to_string(),
+        version: version.to_string(),
+        enabled: true,
+        valid: true,
+        env_passthrough: vec!["GH_TOKEN".to_string()],
+        missing_env: missing,
+    };
+    let view = rex_explorer_plugin_api::View {
+        id: "gh.prs".to_string(),
+        title: "GitHub".to_string(),
+        toolbar: Vec::new(),
+        groups: Vec::new(),
+        empty_text: Some("No PRs".to_string()),
+        error_text: None,
+    };
+    let mut model = plugin_row_model(view, None);
+    model.plugin_views.installed = vec![
+        installed("github", "0.4.0", Vec::new()),
+        installed("warned", "0.1.0", vec!["GH_TOKEN".to_string()]),
+    ];
+    let frame = render_panel_frame(&model, false, 40, &HashSet::new());
+    let plain = strip_panel_ansi(&frame.text);
+    assert!(
+        plain.contains("  [●] github 0.4.0 · env ✓ · disable"),
+        "{plain}"
+    );
+    assert!(
+        plain.contains("  [●] warned 0.1.0 · env ✗ · disable"),
+        "{plain}"
+    );
+    assert!(!plain.contains("env approved"), "{plain}");
+
+    let frame = render_panel_frame(&model, false, 30, &HashSet::new());
+    let plain = strip_panel_ansi(&frame.text);
+    let line = plain
+        .lines()
+        .find(|line| line.contains("github 0.4.0"))
+        .expect("github row");
+    assert_eq!(line, "  [●] github 0.4.0 · disable", "{line:?}");
+    assert!(!line.contains("env"), "env glyph dropped first: {line:?}");
+
+    let frame = render_panel_frame(&model, false, 26, &HashSet::new());
+    let plain = strip_panel_ansi(&frame.text);
+    let line = plain
+        .lines()
+        .find(|line| line.contains("github 0.4.0"))
+        .expect("github row");
+    assert_eq!(line, "  [●] github 0.4.0", "{line:?}");
+    let row = plain
+        .lines()
+        .position(|l| l.contains("github 0.4.0"))
+        .unwrap();
+    let toggle = PanelTarget::PluginToggle {
+        plugin_id: "github".to_string(),
+    };
+    assert_eq!(hit_at(&frame, row, 0), Some(&toggle));
+    assert!(
+        !frame
+            .hits
+            .iter()
+            .any(|hit| hit.cols.is_some() && hit.target == toggle),
+        "no partial action word span: {:?}",
+        frame.hits
     );
 }
 
@@ -8137,6 +8770,256 @@ fn tab4_action_keys_and_row_menu_lookup() {
             &model
         )
         .is_none()
+    );
+}
+
+#[test]
+fn tab4_action_keys_dispatch_from_model_without_hit_spans() {
+    let mut open_action = plugin_action("open", "Open");
+    open_action.key = Some("o".to_string());
+    let mut merge_action = plugin_action("merge", "Merge");
+    merge_action.key = Some("c".to_string());
+    merge_action.confirm = Some(rex_explorer_plugin_api::ActionConfirm {
+        title: "Merge?".to_string(),
+        detail: String::new(),
+        danger: true,
+    });
+    let mut close_action = plugin_action("close", "Close");
+    close_action.key = Some("x".to_string());
+    let mut refresh = plugin_action("refresh", "Refresh");
+    refresh.key = Some("R".to_string());
+    let view = rex_explorer_plugin_api::View {
+        id: "gh.prs".to_string(),
+        title: "PRs".to_string(),
+        toolbar: vec![refresh],
+        groups: vec![rex_explorer_plugin_api::ViewGroup {
+            id: "g".to_string(),
+            title: "Open".to_string(),
+            rows: vec![rex_explorer_plugin_api::ViewRow {
+                id: "r1".to_string(),
+                title: "Row".to_string(),
+                subtitle: None,
+                badges: Vec::new(),
+                actions: vec![open_action, merge_action, close_action],
+            }],
+        }],
+        empty_text: None,
+        error_text: None,
+    };
+    let model = plugin_row_model(view, None);
+    let frame = render_panel_frame(&model, false, 80, &HashSet::new());
+    assert!(
+        !frame
+            .hits
+            .iter()
+            .any(|hit| matches!(hit.target, PanelTarget::PluginAction { .. })),
+        "rows render no action spans: {:?}",
+        frame.hits
+    );
+
+    let view_worker = PluginViewWorker::fake();
+    let (action_worker, jobs) = PluginActionWorker::recording();
+    let (menu_worker, menu_jobs) = NativeMenuWorker::recording();
+    let mut menu_dialog = MenuDialogState::new();
+    let mut notice = None;
+    let mut inflight = 0usize;
+
+    // A selected row's key reaches the action worker directly.
+    let target = super::run::dispatch_plugin_key(
+        &model.plugin_views,
+        Some("r1"),
+        'o',
+        &view_worker,
+        &action_worker,
+        &mut menu_dialog,
+        &menu_worker,
+        &mut notice,
+        &mut inflight,
+    )
+    .expect("row action key resolves");
+    assert_eq!(
+        target,
+        PanelTarget::PluginAction {
+            plugin_id: "gh".to_string(),
+            view_id: "gh.prs".to_string(),
+            row_id: Some("r1".to_string()),
+            action_id: "open".to_string(),
+        }
+    );
+    let job = jobs
+        .recv_timeout(std::time::Duration::from_secs(1))
+        .expect("row key submits an action job");
+    assert_eq!(job.plugin_id, "gh");
+    assert_eq!(job.args.view_id, "gh.prs");
+    assert_eq!(job.args.row_id.as_deref(), Some("r1"));
+    assert_eq!(job.args.action_id, "open");
+    assert_eq!(inflight, 1);
+
+    // Toolbar keys dispatch without needing their rendered span clicked.
+    let target = super::run::dispatch_plugin_key(
+        &model.plugin_views,
+        None,
+        'R',
+        &view_worker,
+        &action_worker,
+        &mut menu_dialog,
+        &menu_worker,
+        &mut notice,
+        &mut inflight,
+    )
+    .expect("toolbar action key resolves");
+    assert_eq!(
+        target,
+        PanelTarget::PluginToolbar {
+            plugin_id: "gh".to_string(),
+            view_id: "gh.prs".to_string(),
+            action_id: "refresh".to_string(),
+        }
+    );
+    let job = jobs
+        .recv_timeout(std::time::Duration::from_secs(1))
+        .expect("toolbar key submits an action job");
+    assert_eq!(job.args.view_id, "gh.prs");
+    assert_eq!(job.args.row_id, None);
+    assert_eq!(job.args.action_id, "refresh");
+    assert_eq!(inflight, 2);
+
+    // A key bound to a confirm-style action opens the dialog, not the worker.
+    let target = super::run::dispatch_plugin_key(
+        &model.plugin_views,
+        Some("r1"),
+        'c',
+        &view_worker,
+        &action_worker,
+        &mut menu_dialog,
+        &menu_worker,
+        &mut notice,
+        &mut inflight,
+    )
+    .expect("confirm action key resolves");
+    assert_eq!(
+        target,
+        PanelTarget::PluginAction {
+            plugin_id: "gh".to_string(),
+            view_id: "gh.prs".to_string(),
+            row_id: Some("r1".to_string()),
+            action_id: "merge".to_string(),
+        }
+    );
+    match menu_jobs
+        .recv_timeout(std::time::Duration::from_secs(1))
+        .expect("confirm key opens the dialog job")
+    {
+        NativeMenuJob::PluginActionDialog {
+            plugin_id,
+            view_id,
+            row_id,
+            action,
+        } => {
+            assert_eq!(plugin_id, "gh");
+            assert_eq!(view_id, "gh.prs");
+            assert_eq!(row_id.as_deref(), Some("r1"));
+            assert_eq!(action.id, "merge");
+        }
+        other => panic!("expected action dialog, got {other:?}"),
+    }
+    assert!(menu_dialog.is_open(), "dialog state is open");
+    assert!(
+        jobs.recv_timeout(std::time::Duration::from_millis(50))
+            .is_err(),
+        "confirm action never reaches the worker before confirmation"
+    );
+    assert_eq!(inflight, 2, "dialog does not count as an in-flight action");
+
+    // Back-to-back row keys keep the row selected: the first action must not
+    // drop the selection, so the second key resolves on the same row without
+    // re-selecting it.
+    let selected = Some(PanelTarget::PluginRow {
+        plugin_id: "gh".to_string(),
+        view_id: "gh.prs".to_string(),
+        row_id: "r1".to_string(),
+    });
+    let selection = super::run::dispatch_plugin_key_for_selection(
+        &model.plugin_views,
+        selected.as_ref(),
+        'o',
+        &view_worker,
+        &action_worker,
+        &mut menu_dialog,
+        &menu_worker,
+        &mut notice,
+        &mut inflight,
+    )
+    .expect("first row key resolves");
+    assert_eq!(
+        selection, selected,
+        "row stays selected after its action key"
+    );
+    let job = jobs
+        .recv_timeout(std::time::Duration::from_secs(1))
+        .expect("first row key submits an action job");
+    assert_eq!(job.args.action_id, "open");
+    assert_eq!(job.args.row_id.as_deref(), Some("r1"));
+
+    let selection = super::run::dispatch_plugin_key_for_selection(
+        &model.plugin_views,
+        selection.as_ref(),
+        'x',
+        &view_worker,
+        &action_worker,
+        &mut menu_dialog,
+        &menu_worker,
+        &mut notice,
+        &mut inflight,
+    )
+    .expect("second row key resolves on the still-selected row");
+    assert_eq!(
+        selection, selected,
+        "row stays selected after the second action key"
+    );
+    let job = jobs
+        .recv_timeout(std::time::Duration::from_secs(1))
+        .expect("second row key submits an action job");
+    assert_eq!(job.args.action_id, "close");
+    assert_eq!(job.args.row_id.as_deref(), Some("r1"));
+
+    // Toolbar actions leave the selection unchanged.
+    let selection = super::run::dispatch_plugin_key_for_selection(
+        &model.plugin_views,
+        selected.as_ref(),
+        'R',
+        &view_worker,
+        &action_worker,
+        &mut menu_dialog,
+        &menu_worker,
+        &mut notice,
+        &mut inflight,
+    )
+    .expect("toolbar key resolves with a row selected");
+    assert_eq!(selection, selected, "toolbar action keeps the row selected");
+    let job = jobs
+        .recv_timeout(std::time::Duration::from_secs(1))
+        .expect("toolbar key submits an action job");
+    assert_eq!(job.args.action_id, "refresh");
+
+    // An unbound key is a no-op.
+    assert!(
+        super::run::dispatch_plugin_key(
+            &model.plugin_views,
+            Some("r1"),
+            'z',
+            &view_worker,
+            &action_worker,
+            &mut menu_dialog,
+            &menu_worker,
+            &mut notice,
+            &mut inflight,
+        )
+        .is_none()
+    );
+    assert!(
+        jobs.recv_timeout(std::time::Duration::from_millis(50))
+            .is_err()
     );
 }
 
@@ -8765,10 +9648,7 @@ fn tab4_render_shows_installed_rows_and_env_approval_row() {
     let frame = render_panel_frame(&model, true, 100, &HashSet::new());
     let plain = strip_panel_ansi(&frame.text);
     assert!(plain.contains("PLUGINS"), "{plain}");
-    assert!(
-        plain.contains("[●] gh 0.23.0 · env approved · disable"),
-        "{plain}"
-    );
+    assert!(plain.contains("[●] gh 0.23.0 · env ✓ · disable"), "{plain}");
     assert!(plain.contains("[○] zeta 1.0.0 · enable"), "{plain}");
     assert!(plain.contains("(invalid)"), "{plain}");
     assert!(

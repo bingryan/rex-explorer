@@ -53,6 +53,11 @@ impl MenuDialogState {
         self.open = false;
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_open(&self) -> bool {
+        self.open
+    }
+
     pub(crate) fn submit(
         &mut self,
         worker: &NativeMenuWorker,
@@ -1785,6 +1790,9 @@ fn run_native_menu_job_tracked(
 pub(crate) struct NativeMenuWorker {
     jobs: Option<std::sync::mpsc::Sender<NativeMenuJob>>,
     results: std::sync::mpsc::Receiver<NativeMenuCompletion>,
+    /// Test doubles own no dialog, so dropping one must not cancel the real
+    /// process-wide active dialog.
+    owns_dialog: bool,
 }
 
 impl NativeMenuWorker {
@@ -1822,6 +1830,7 @@ impl NativeMenuWorker {
         Self {
             jobs: Some(job_tx),
             results: result_rx,
+            owns_dialog: true,
         }
     }
 
@@ -1834,11 +1843,35 @@ impl NativeMenuWorker {
     pub(crate) fn try_recv(&self) -> Option<NativeMenuCompletion> {
         self.results.try_recv().ok()
     }
+
+    #[cfg(test)]
+    pub(crate) fn recording() -> (Self, std::sync::mpsc::Receiver<NativeMenuJob>) {
+        let (job_tx, job_rx) = std::sync::mpsc::channel::<NativeMenuJob>();
+        let (record_tx, record_rx) = std::sync::mpsc::channel::<NativeMenuJob>();
+        std::thread::spawn(move || {
+            while let Ok(job) = job_rx.recv() {
+                if record_tx.send(job).is_err() {
+                    break;
+                }
+            }
+        });
+        let (_result_tx, result_rx) = std::sync::mpsc::channel::<NativeMenuCompletion>();
+        (
+            Self {
+                jobs: Some(job_tx),
+                results: result_rx,
+                owns_dialog: false,
+            },
+            record_rx,
+        )
+    }
 }
 
 impl Drop for NativeMenuWorker {
     fn drop(&mut self) {
         self.jobs.take();
-        kill_active_dialog();
+        if self.owns_dialog {
+            kill_active_dialog();
+        }
     }
 }
