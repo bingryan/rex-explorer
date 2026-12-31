@@ -887,6 +887,41 @@ pub(crate) fn render_panel_frame_with_logos_and_status(
     palette: Palette,
     hover: Option<(usize, usize)>,
 ) -> PanelFrame {
+    render_panel_frame_with_logos_and_status_and_sections(
+        model,
+        color,
+        rule_width,
+        height,
+        collapsed,
+        project_open,
+        scroll,
+        kitty_logos,
+        history,
+        status,
+        palette,
+        hover,
+        &SidebarSection::ALL,
+    )
+}
+
+/// Same as [`render_panel_frame_with_logos_and_status`], with an explicit
+/// Tab1 workspace sidebar section order.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_panel_frame_with_logos_and_status_and_sections(
+    model: &PanelModel,
+    color: bool,
+    rule_width: usize,
+    height: Option<usize>,
+    collapsed: &HashSet<String>,
+    project_open: &HashMap<String, bool>,
+    scroll: usize,
+    kitty_logos: bool,
+    history: &crate::history::HistoryFeed,
+    status: Option<&str>,
+    palette: Palette,
+    hover: Option<(usize, usize)>,
+    sidebar_sections: &[SidebarSection],
+) -> PanelFrame {
     let rule_width = rule_width.max(1);
     let theme = palette.theme();
     let mut lines: Vec<String> = Vec::new();
@@ -960,6 +995,7 @@ pub(crate) fn render_panel_frame_with_logos_and_status(
             kitty_logos,
             history,
             theme,
+            sidebar_sections,
         )
     };
     // Tab2/Tab3 scroll their own content without the Tab1 shortcut footer;
@@ -1805,107 +1841,182 @@ pub(crate) fn workspace_content(
     kitty_logos: bool,
     history: &crate::history::HistoryFeed,
     theme: Theme,
+    sidebar_sections: &[SidebarSection],
 ) -> (Vec<String>, Vec<HitRow>) {
     let width = width.max(1);
     let mut lines: Vec<String> = Vec::new();
     let mut hits: Vec<HitRow> = Vec::new();
 
-    if let Some(sessions) = &model.sessions {
-        render_spaces(
-            sessions,
-            color,
-            width,
-            collapsed,
-            kitty_logos,
-            &mut lines,
-            &mut hits,
-            theme,
-        );
-        render_agents(
-            sessions,
-            history,
-            color,
-            width,
-            collapsed,
-            kitty_logos,
-            &mut lines,
-            &mut hits,
-            theme,
-        );
+    for section in sidebar_sections {
+        match section {
+            SidebarSection::Spaces => {
+                if let Some(sessions) = &model.sessions {
+                    push_blank_before(&mut lines);
+                    render_spaces(
+                        sessions,
+                        color,
+                        width,
+                        collapsed,
+                        kitty_logos,
+                        &mut lines,
+                        &mut hits,
+                        theme,
+                    );
+                }
+            }
+            SidebarSection::Agents => {
+                if let Some(sessions) = &model.sessions {
+                    push_blank_before(&mut lines);
+                    render_agents(
+                        sessions,
+                        history,
+                        color,
+                        width,
+                        collapsed,
+                        kitty_logos,
+                        &mut lines,
+                        &mut hits,
+                        theme,
+                    );
+                }
+            }
+            SidebarSection::History => {
+                if !history.rows.is_empty() {
+                    push_blank_before(&mut lines);
+                    render_history(
+                        history,
+                        color,
+                        width,
+                        collapsed,
+                        kitty_logos,
+                        &mut lines,
+                        &mut hits,
+                        theme,
+                    );
+                }
+            }
+            SidebarSection::Projects => {
+                push_blank_before(&mut lines);
+                render_projects(
+                    model,
+                    color,
+                    width,
+                    project_open,
+                    &mut lines,
+                    &mut hits,
+                    theme,
+                );
+            }
+            SidebarSection::Usage => {
+                if history.today.sessions > 0 || !history.today.per_agent.is_empty() {
+                    push_blank_before(&mut lines);
+                    render_usage(&history.today, color, width, kitty_logos, &mut lines, theme);
+                }
+            }
+        }
     }
 
-    if !history.rows.is_empty() {
-        lines.push(with_meta(
-            color,
-            section_header(color, "HISTORY"),
-            &history.rows.len().to_string(),
-            width,
-        ));
-        let now = crate::history::now_secs();
-        // The reserved `history` key in the fold set marks the preview
-        // expanded: the fold set is the storage of this memory-only
-        // toggle, like the session and agent folds. Expanded shows every
-        // row the feed carries; collapsed keeps the five-row preview.
-        let expanded = collapsed.contains("history");
-        let limit = if expanded { history.rows.len() } else { 5 };
-        let preview = history_preview(&history.rows, limit);
-        let shown = preview.len();
-        for session in preview {
-            let logo = crate::history::history_logo(session);
-            let agent = logo.label().unwrap_or("Agent");
-            let (logo, _logo_width) = logo_prefix(color, &logo, kitty_logos, theme);
-            let prefix = format!("  {logo}");
-            let mut meta = format!(
-                "{} {}",
-                agent,
-                crate::history::last_active_age(session, now)
-            );
-            if let Some(model) = session
-                .model
-                .as_deref()
-                .map(str::trim)
-                .filter(|model| !model.is_empty())
-            {
-                meta.push_str(&format!(" · {model}"));
-            }
-            let meta_len = crate::render::visible_len(&meta);
-            let reserve = if 5 + 2 + meta_len <= width.saturating_sub(1) {
-                meta_len + 2
-            } else {
-                0
-            };
-            let label = cut_to(&session.title, width.saturating_sub(5 + reserve));
-            let row = format!("{prefix}{label}");
-            let row = if reserve > 0 {
-                with_meta(color, row, &meta, width)
-            } else {
-                row
-            };
-            let row_index = lines.len();
-            lines.push(row);
-            hits.push(HitRow::whole_row(
-                row_index,
-                PanelTarget::OpenHistory {
-                    agent: session.agent.clone(),
-                    id: session.id.clone(),
-                    cwd: session.cwd.clone(),
-                },
-            ));
-        }
-        let hidden = history.rows.len() - shown;
-        if hidden > 0 || expanded {
-            let more_index = lines.len();
-            let text = if expanded {
-                "  ◂ show fewer"
-            } else {
-                &format!("  +{hidden} more")
-            };
-            lines.push(paint(color, "2", &cut_to(text, width)));
-            hits.push(HitRow::whole_row(more_index, PanelTarget::MoreHistory));
-        }
+    (lines, hits)
+}
+
+fn push_blank_before(lines: &mut Vec<String>) {
+    if lines.last().is_some_and(|line| !line.is_empty()) {
         lines.push(String::new());
     }
+}
 
+#[allow(clippy::too_many_arguments)]
+fn render_history(
+    history: &crate::history::HistoryFeed,
+    color: bool,
+    width: usize,
+    collapsed: &HashSet<String>,
+    kitty_logos: bool,
+    lines: &mut Vec<String>,
+    hits: &mut Vec<HitRow>,
+    theme: Theme,
+) {
+    lines.push(with_meta(
+        color,
+        section_header(color, "HISTORY"),
+        &history.rows.len().to_string(),
+        width,
+    ));
+    let now = crate::history::now_secs();
+    // The reserved `history` key in the fold set marks the preview
+    // expanded: the fold set is the storage of this memory-only
+    // toggle, like the session and agent folds. Expanded shows every
+    // row the feed carries; collapsed keeps the five-row preview.
+    let expanded = collapsed.contains("history");
+    let limit = if expanded { history.rows.len() } else { 5 };
+    let preview = history_preview(&history.rows, limit);
+    let shown = preview.len();
+    for session in preview {
+        let logo = crate::history::history_logo(session);
+        let agent = logo.label().unwrap_or("Agent");
+        let (logo, _logo_width) = logo_prefix(color, &logo, kitty_logos, theme);
+        let prefix = format!("  {logo}");
+        let mut meta = format!(
+            "{} {}",
+            agent,
+            crate::history::last_active_age(session, now)
+        );
+        if let Some(model) = session
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+        {
+            meta.push_str(&format!(" · {model}"));
+        }
+        let meta_len = crate::render::visible_len(&meta);
+        let reserve = if 5 + 2 + meta_len <= width.saturating_sub(1) {
+            meta_len + 2
+        } else {
+            0
+        };
+        let label = cut_to(&session.title, width.saturating_sub(5 + reserve));
+        let row = format!("{prefix}{label}");
+        let row = if reserve > 0 {
+            with_meta(color, row, &meta, width)
+        } else {
+            row
+        };
+        let row_index = lines.len();
+        lines.push(row);
+        hits.push(HitRow::whole_row(
+            row_index,
+            PanelTarget::OpenHistory {
+                agent: session.agent.clone(),
+                id: session.id.clone(),
+                cwd: session.cwd.clone(),
+            },
+        ));
+    }
+    let hidden = history.rows.len() - shown;
+    if hidden > 0 || expanded {
+        let more_index = lines.len();
+        let text = if expanded {
+            "  ◂ show fewer"
+        } else {
+            &format!("  +{hidden} more")
+        };
+        lines.push(paint(color, "2", &cut_to(text, width)));
+        hits.push(HitRow::whole_row(more_index, PanelTarget::MoreHistory));
+    }
+    lines.push(String::new());
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_projects(
+    model: &PanelModel,
+    color: bool,
+    width: usize,
+    project_open: &HashMap<String, bool>,
+    lines: &mut Vec<String>,
+    hits: &mut Vec<HitRow>,
+    theme: Theme,
+) {
     lines.push(with_meta(
         color,
         section_header(color, "PROJECTS"),
@@ -2067,13 +2178,6 @@ pub(crate) fn workspace_content(
             }
         }
     }
-
-    if history.today.sessions > 0 || !history.today.per_agent.is_empty() {
-        lines.push(String::new());
-        render_usage(&history.today, color, width, kitty_logos, &mut lines, theme);
-    }
-
-    (lines, hits)
 }
 
 fn render_usage(

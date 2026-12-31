@@ -445,6 +445,7 @@ pub(crate) fn run_panel_with_client(
     // Rex's Kitty graphics support lets each window row show its real native
     // logo asset. Pipe/plain runs and other terminals keep the text glyphs.
     let kitty_logos = crate::kitty::enabled(io::stdout().is_terminal(), colorize);
+    let sidebar_sections = load_sidebar_sections(&data_dir.join("config.toml"));
     let synchronized = crate::render::synchronized_output(io::stdout().is_terminal());
     let stdout = io::stdout();
     let mut out = stdout.lock();
@@ -504,7 +505,7 @@ pub(crate) fn run_panel_with_client(
             let rule_width = panel_rule_width().unwrap_or(DIVIDER_WIDTH);
             let collapsed = HashSet::from(["plugins:installed".to_string()]);
             let project_open = HashMap::new();
-            let frame = render_panel_frame_with_logos(
+            let frame = render_panel_frame_with_logos_and_status_and_sections(
                 &model,
                 colorize,
                 rule_width,
@@ -514,7 +515,10 @@ pub(crate) fn run_panel_with_client(
                 0,
                 kitty_logos,
                 &crate::history::recent_history(20),
+                None,
                 base_palette.with_theme(initial_theme),
+                None,
+                &sidebar_sections,
             );
             crate::render::begin_synchronized(&mut out, synchronized)?;
             if kitty_logos {
@@ -1250,7 +1254,7 @@ pub(crate) fn run_panel_with_client(
                             model.plugin_views.has_tab(),
                         )
                     } else {
-                        render_panel_frame_with_logos_and_status(
+                        render_panel_frame_with_logos_and_status_and_sections(
                             &model,
                             colorize,
                             rule_width,
@@ -1263,6 +1267,7 @@ pub(crate) fn run_panel_with_client(
                             status_message.as_deref(),
                             git_palette,
                             mouse_at.map(|click| (click.row, click.col)),
+                            &sidebar_sections,
                         )
                     };
                     // Keep the active view's offset inside the range the last

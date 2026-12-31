@@ -11,6 +11,9 @@ pub struct GlobalConfig {
     pub discovery: DiscoveryConfig,
     #[serde(default)]
     pub tui: TuiConfig,
+    /// Workspace sidebar section configuration.
+    #[serde(default)]
+    pub sidebar: SidebarConfig,
     /// Action name -> key spec overrides (spec §7.5).
     #[serde(default)]
     pub keybindings: std::collections::BTreeMap<String, String>,
@@ -32,6 +35,15 @@ impl Default for GeneralConfig {
             confirm_destructive_actions: true,
         }
     }
+}
+
+/// Workspace sidebar (Tab1) configuration. `sections` is the ordered list of
+/// section ids to show; an omitted or empty list means all five sections in
+/// the default order (`spaces`, `agents`, `history`, `projects`, `usage`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SidebarConfig {
+    pub sections: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

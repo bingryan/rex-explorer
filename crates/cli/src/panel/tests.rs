@@ -9911,6 +9911,175 @@ fn plugin_toggle_enable_without_env_is_immediate() {
     );
 }
 
+fn sidebar_sections_test_model() -> PanelModel {
+    PanelModel {
+        sessions: Some(Vec::new()),
+        projects: Vec::new(),
+        selected_name: None,
+        selected: None,
+        view: PanelView::Terminal,
+        files: FileTree::default(),
+        git: GitHeader::default(),
+        plugin_views: PluginViewPanel::default(),
+    }
+}
+
+fn sidebar_sections_test_history() -> crate::history::HistoryFeed {
+    crate::history::HistoryFeed {
+        rows: vec![crate::history::HistorySession {
+            id: "session:1".to_string(),
+            agent: "claude".to_string(),
+            cwd: None,
+            title: "Earlier work".to_string(),
+            last_active: 0,
+            tokens: 0,
+            cost: None,
+            model: None,
+        }],
+        today: crate::history::TodaySummary {
+            sessions: 1,
+            tokens: 42,
+            cost: None,
+            magpie_credits: None,
+            agents: 1,
+            per_agent: vec![crate::history::AgentUsageToday {
+                agent: "claude".to_string(),
+                tokens: 42,
+                cost: 0.0,
+            }],
+        },
+    }
+}
+
+fn sidebar_section_headers(lines: &[String]) -> Vec<&'static str> {
+    const HEADERS: [&str; 5] = ["SPACES", "AGENTS", "HISTORY", "PROJECTS", "USAGE"];
+    lines
+        .iter()
+        .filter_map(|line| {
+            HEADERS
+                .iter()
+                .copied()
+                .find(|header| line.starts_with(header))
+        })
+        .collect()
+}
+
+fn render_sidebar_sections(sections: &[SidebarSection]) -> Vec<String> {
+    let model = sidebar_sections_test_model();
+    let history = sidebar_sections_test_history();
+    workspace_content(
+        &model,
+        false,
+        80,
+        &HashSet::new(),
+        &HashMap::new(),
+        false,
+        &history,
+        crate::appearance::Theme::DARK,
+        sections,
+    )
+    .0
+}
+
+#[test]
+fn sidebar_sections_default_order_when_config_missing_or_empty() {
+    let (sections, unknown) = parse_sidebar_sections(&[]);
+    assert_eq!(sections, SidebarSection::ALL.to_vec());
+    assert!(unknown.is_empty());
+
+    let config: rex_explorer_core::config::GlobalConfig = toml::from_str(
+        r#"
+        [sidebar]
+        sections = []
+        "#,
+    )
+    .unwrap();
+    let (sections, unknown) = parse_sidebar_sections(&config.sidebar.sections);
+    assert_eq!(sections, SidebarSection::ALL.to_vec());
+    assert!(unknown.is_empty());
+
+    let lines = render_sidebar_sections(&SidebarSection::ALL);
+    assert_eq!(
+        sidebar_section_headers(&lines),
+        ["SPACES", "AGENTS", "HISTORY", "PROJECTS", "USAGE"]
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(
+        load_sidebar_sections(&dir.path().join("missing.toml")),
+        SidebarSection::ALL.to_vec()
+    );
+}
+
+#[test]
+fn sidebar_sections_reordered_follow_config_order() {
+    let ids: Vec<String> = ["usage", "projects", "spaces", "agents", "history"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let (sections, unknown) = parse_sidebar_sections(&ids);
+    assert!(unknown.is_empty());
+    let lines = render_sidebar_sections(&sections);
+    assert_eq!(
+        sidebar_section_headers(&lines),
+        ["USAGE", "PROJECTS", "SPACES", "AGENTS", "HISTORY"]
+    );
+}
+
+#[test]
+fn sidebar_sections_hidden_when_omitted_and_spaces_agents_decoupled() {
+    let (sections, unknown) = parse_sidebar_sections(&["spaces".to_string(), "usage".to_string()]);
+    assert!(unknown.is_empty());
+    let lines = render_sidebar_sections(&sections);
+    assert_eq!(sidebar_section_headers(&lines), ["SPACES", "USAGE"]);
+
+    // Hiding SPACES must not hide AGENTS (they no longer share one guard),
+    // and hiding AGENTS must not hide SPACES.
+    let (agents_only, _) = parse_sidebar_sections(&["agents".to_string()]);
+    assert_eq!(
+        sidebar_section_headers(&render_sidebar_sections(&agents_only)),
+        ["AGENTS"]
+    );
+    let (spaces_only, _) = parse_sidebar_sections(&["spaces".to_string()]);
+    assert_eq!(
+        sidebar_section_headers(&render_sidebar_sections(&spaces_only)),
+        ["SPACES"]
+    );
+}
+
+#[test]
+fn sidebar_sections_unknown_ids_are_ignored_and_warned() {
+    let ids = vec![
+        "Spaces".to_string(),
+        "bogus".to_string(),
+        "usage".to_string(),
+    ];
+    let (sections, unknown) = parse_sidebar_sections(&ids);
+    assert_eq!(
+        sections,
+        vec![SidebarSection::Spaces, SidebarSection::Usage]
+    );
+    assert_eq!(unknown, vec!["bogus".to_string()]);
+    assert_eq!(
+        sidebar_section_headers(&render_sidebar_sections(&sections)),
+        ["SPACES", "USAGE"]
+    );
+
+    // A config with only unknown ids falls back to the default order rather
+    // than a blank sidebar.
+    let (sections, unknown) = parse_sidebar_sections(&["bogus".to_string()]);
+    assert_eq!(sections, SidebarSection::ALL.to_vec());
+    assert_eq!(unknown, vec!["bogus".to_string()]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "[sidebar]\nsections = [\"usage\", \"projects\"]\n").unwrap();
+    assert_eq!(
+        load_sidebar_sections(&path),
+        vec![SidebarSection::Usage, SidebarSection::Projects]
+    );
+}
+
 #[test]
 fn plugin_env_approve_writes_only_missing_names_into_approval() {
     let (registry, _registry_dir) = test_panel_registry();

@@ -128,6 +128,114 @@ pub enum PanelView {
     Plugins,
 }
 
+/// One configurable section of the Tab1 workspace sidebar. The order of the
+/// configured list is the display order; sections missing from the list are
+/// hidden.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarSection {
+    Spaces,
+    Agents,
+    History,
+    Projects,
+    Usage,
+}
+
+impl SidebarSection {
+    /// The default order shown when `sidebar.sections` is omitted or empty.
+    pub const ALL: [Self; 5] = [
+        Self::Spaces,
+        Self::Agents,
+        Self::History,
+        Self::Projects,
+        Self::Usage,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Spaces => "spaces",
+            Self::Agents => "agents",
+            Self::History => "history",
+            Self::Projects => "projects",
+            Self::Usage => "usage",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id.trim().to_ascii_lowercase().as_str() {
+            "spaces" => Some(Self::Spaces),
+            "agents" => Some(Self::Agents),
+            "history" => Some(Self::History),
+            "projects" => Some(Self::Projects),
+            "usage" => Some(Self::Usage),
+            _ => None,
+        }
+    }
+}
+
+/// Parse `sidebar.sections`: an ordered list of section ids. An omitted or
+/// empty list means all five sections in the default order. Unknown ids are
+/// ignored and returned for the caller to warn about; duplicate ids keep
+/// their first position only.
+pub fn parse_sidebar_sections(ids: &[String]) -> (Vec<SidebarSection>, Vec<String>) {
+    if ids.is_empty() {
+        return (SidebarSection::ALL.to_vec(), Vec::new());
+    }
+    let mut sections = Vec::new();
+    let mut unknown = Vec::new();
+    for id in ids {
+        match SidebarSection::from_id(id) {
+            Some(section) => {
+                if !sections.contains(&section) {
+                    sections.push(section);
+                }
+            }
+            None => unknown.push(id.clone()),
+        }
+    }
+    if sections.is_empty() {
+        // Every configured id was unknown: fall back to the default view
+        // rather than rendering a blank sidebar.
+        sections = SidebarSection::ALL.to_vec();
+    }
+    (sections, unknown)
+}
+
+/// Warn once about unknown `sidebar.sections` ids.
+pub fn warn_unknown_sidebar_sections(unknown: &[String]) {
+    if unknown.is_empty() {
+        return;
+    }
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        let ids = unknown
+            .iter()
+            .map(|id| format!("{id:?}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        eprintln!(
+            "warning: unknown sidebar.sections {ids}; expected spaces, agents, history, projects, or usage — ignoring"
+        );
+    }
+}
+
+/// Resolve the effective sidebar section order from a loaded config.
+pub fn sidebar_sections_from_config(
+    config: &rex_explorer_core::config::GlobalConfig,
+) -> Vec<SidebarSection> {
+    let (sections, unknown) = parse_sidebar_sections(&config.sidebar.sections);
+    warn_unknown_sidebar_sections(&unknown);
+    sections
+}
+
+/// Load the sidebar section order from `config.toml`, defaulting to all
+/// sections in the default order when the file is missing or unreadable.
+pub fn load_sidebar_sections(path: &std::path::Path) -> Vec<SidebarSection> {
+    match rex_explorer_core::config::GlobalConfig::load(path) {
+        Ok(config) => sidebar_sections_from_config(&config),
+        Err(_) => SidebarSection::ALL.to_vec(),
+    }
+}
+
 impl std::str::FromStr for PanelView {
     type Err = String;
 
